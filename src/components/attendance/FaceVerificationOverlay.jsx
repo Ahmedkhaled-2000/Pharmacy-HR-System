@@ -1,5 +1,5 @@
 import React, { useRef, useEffect, useState } from 'react';
-import { initFaceRecognition, getFaceEmbedding, compareFaces, checkLiveness } from '../../utils/faceApiHelper';
+import { initFaceRecognition, getFaceEmbedding, compareFaces, checkLiveness, isFaceEngineReady } from '../../utils/faceApiHelper';
 import { initHandRecognition, getHandEmbedding, compareHands } from '../../utils/handApiHelper';
 import { loadFaceDescriptor, loadHandDescriptor } from '../../utils/faceStorage';
 
@@ -7,7 +7,11 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
   const videoRef = useRef(null);
   const nativeInputRef = useRef(null);
 
-  const [status, setStatus] = useState('جارِ تشغيل الكاميرا...');
+  const [status, setStatus] = useState(() => (
+    biometricType === 'face' && isFaceEngineReady()
+      ? 'جارِ تشغيل الكاميرا والتحقق الفوري...'
+      : 'جارِ تشغيل الكاميرا وتجهيز المحرك...'
+  ));
   const [errorMsg, setErrorMsg] = useState(null);
   const [isInitializing, setIsInitializing] = useState(true);
   const [isAiFallbackMode, setIsAiFallbackMode] = useState(false);
@@ -34,9 +38,11 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
       setErrorMsg(null);
       setIsAiFallbackMode(false);
       setHasCameraStream(false);
-      setStatus('جارِ تشغيل الكاميرا...');
 
-      // 1. بدء تشغيل الكاميرا أولاً وبشكل مستقل عن محرك الذكاء الاصطناعي
+      const alreadyReady = !isHand && isFaceEngineReady();
+      setStatus(alreadyReady ? 'جارِ فتح الكاميرا...' : 'جارِ تشغيل الكاميرا وتجهيز المحرك...');
+
+      // دالة تشغيل الكاميرا
       const startCamera = async () => {
         if (!navigator.mediaDevices?.getUserMedia) {
           const isSecure = window.isSecureContext || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
@@ -75,16 +81,45 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
         return camStream;
       };
 
-      try {
-        const camStream = await startCamera();
-        if (isCancelled) {
-          camStream?.getTracks()?.forEach(t => t.stop());
-          return;
+      // ── إطلاق تجهيز الكاميرا ومحرك الذكاء الاصطناعي بالتوازي الفوري (Zero-Wait Concurrency) ──
+      const enginePromise = (async () => {
+        try {
+          if (isHand) {
+            await initHandRecognition();
+          } else {
+            if (!isFaceEngineReady()) {
+              setStatus('جارِ تجهيز محرك الذكاء الاصطناعي للوجه...');
+            }
+            await initFaceRecognition();
+          }
+          return { ok: true };
+        } catch (mErr) {
+          return { ok: false, error: mErr };
         }
+      })();
 
-        stream = camStream;
+      const cameraPromise = (async () => {
+        try {
+          const cam = await startCamera();
+          return { ok: true, stream: cam };
+        } catch (cErr) {
+          return { ok: false, error: cErr };
+        }
+      })();
+
+      const [camRes, engineRes] = await Promise.all([cameraPromise, enginePromise]);
+      if (isCancelled) {
+        if (camRes.ok && camRes.stream) {
+          camRes.stream.getTracks().forEach(t => t.stop());
+        }
+        return;
+      }
+
+      // 1. معالجة نتيجة الكاميرا
+      if (camRes.ok && camRes.stream) {
+        stream = camRes.stream;
         if (videoRef.current) {
-          videoRef.current.srcObject = camStream;
+          videoRef.current.srcObject = camRes.stream;
           videoRef.current.muted = true;
           videoRef.current.defaultMuted = true;
           videoRef.current.playsInline = true;
@@ -100,7 +135,8 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
           }
           setHasCameraStream(true);
         }
-      } catch (camErr) {
+      } else {
+        const camErr = camRes.error || new Error('تعذر تشغيل الكاميرا');
         console.warn('Camera startup note:', camErr);
         setHasCameraStream(false);
         if (camErr.name === 'NotAllowedError' || camErr.name === 'PermissionDeniedError') {
@@ -112,23 +148,18 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
         }
       }
 
-      // 2. تحميل محرك الذكاء الاصطناعي بشكل مستقل دون إيقاف الكاميرا
-      try {
-        setStatus(isHand ? 'جارِ تجهيز محرك بصمة اليد...' : 'جارِ تجهيز محرك الذكاء الاصطناعي للوجه...');
-        await (isHand ? initHandRecognition() : initFaceRecognition());
-        if (isCancelled) return;
-
+      // 2. معالجة نتيجة محرك الذكاء الاصطناعي
+      if (engineRes.ok) {
         setIsInitializing(false);
         setIsAiFallbackMode(false);
         setStatus(isHand ? 'يرجى وضع يدك وفتح أصابعك أمام الكاميرا...' : 'يرجى النظر مباشرة للكاميرا والابتسام أو الرمش بعينيك 😉');
         setLivenessStage(1);
-      } catch (modelErr) {
+      } else {
+        const modelErr = engineRes.error;
         console.warn('[FaceVerification] AI model init note, switching to photo fallback mode:', modelErr);
-        if (isCancelled) return;
-
         setIsInitializing(false);
         setIsAiFallbackMode(true);
-        setErrorMsg('تعذر تشغيل محرك الذكاء الاصطناعي التلقائي: ' + (modelErr.message || ''));
+        setErrorMsg('تعذر تشغيل محرك الذكاء الاصطناعي التلقائي: ' + (modelErr?.message || ''));
         setStatus('⚠️ تعذر تشغيل الذكاء الاصطناعي التلقائي. تم تفعيل الإجراء الاحتياطي: يمكنك التقاط صورتك الآن وإرسالها للإدارة للاعتماد.');
       }
     };
@@ -137,8 +168,11 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
 
     return () => {
       isCancelled = true;
+      if (stream) {
+        try { stream.getTracks().forEach(t => t.stop()); } catch {}
+      }
       if (videoRef.current && videoRef.current.srcObject) {
-        videoRef.current.srcObject.getTracks().forEach(track => track.stop());
+        try { videoRef.current.srcObject.getTracks().forEach(track => track.stop()); } catch {}
       }
     };
   }, [isHand, facingMode, processTrigger]);
@@ -156,56 +190,21 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
     setProcessTrigger(prev => prev + 1);
   };
 
-  // حلقة فحص الحيوية التلقائية ومطابقة البصمة
-  useEffect(() => {
-    if (isInitializing || isAiFallbackMode || !videoRef.current) return;
-    
-    // For hand tracking
-    if (isHand) {
-      const checkInterval = setInterval(() => {
-        if (livenessStage === 1) {
-          performMatch();
-          setLivenessStage(2);
-        }
-      }, 1000);
-      return () => clearInterval(checkInterval);
+  function handleFailure(msg) {
+    const newFails = failedAttempts + 1;
+    setFailedAttempts(newFails);
+    setErrorMsg(`❌ ${msg}`);
+    setLivenessStage(0);
+    setIsWaitingRetry(true);
+
+    if (newFails >= 3) {
+      setStatus('تعذر التحقق بعد 3 محاولات متتالية. يرجى الضغط على الزر أدناه لالتقاط صورة حية واعتماد الحضور من الإدارة.');
+    } else {
+      setStatus('تعذر مطابقة البصمة. يرجى الوقوف بثبات والتأكد من إضاءة الوجه ثم الضغط على "محاولة مرة أخرى".');
     }
+  }
 
-    // For Face tracking, use smart adaptive liveness check (blink, smile, head turn, or steady gaze)
-    let faceStableFrames = 0;
-    const checkInterval = setInterval(async () => {
-      try {
-        if (!videoRef.current) return;
-        const liveness = checkLiveness(videoRef.current, 0); 
-        
-        if (!liveness || !liveness.hasFace) {
-          faceStableFrames = Math.max(0, faceStableFrames - 1);
-          return;
-        }
-
-        faceStableFrames++;
-
-        if (livenessStage === 1) {
-          setStatus('يرجى النظر مباشرة للكاميرا والابتسام أو الرمش بعينيك 😉');
-          const hasMicroAction = liveness.isBlinking || liveness.isSmiling || liveness.isLookingLeft || liveness.isLookingRight;
-          
-          // نجاح الحيوية إما بحركة وجه صريحة أو بالثبات الواضح أمام الكاميرا لثانية ونصف (FaceID Style)
-          if (hasMicroAction || faceStableFrames >= 4) {
-            setLivenessStage(2); // Liveness passed
-            setStatus('✅ تم التحقق من الحيوية بنجاح! جاري مطابقة الوجه...');
-            clearInterval(checkInterval);
-            performMatch();
-          }
-        }
-      } catch (err) {
-        // fail silently for liveness loop
-      }
-    }, 350);
-
-    return () => clearInterval(checkInterval);
-  }, [isInitializing, isAiFallbackMode, livenessStage, isHand]);
-
-  const performMatch = async () => {
+  async function performMatch() {
     try {
       if (isHand) {
         const result = getHandEmbedding(videoRef.current, 0);
@@ -303,21 +302,56 @@ export default function FaceVerificationOverlay({ employee, actionType, onVerify
       setIsAiFallbackMode(true);
       handleFailure(`حدث خطأ أثناء معالجة الذكاء الاصطناعي. يمكنك التقاط صورة واعتمادها كإجراء احتياطي.`);
     }
-  };
+  }
 
-  const handleFailure = (msg) => {
-    const newFails = failedAttempts + 1;
-    setFailedAttempts(newFails);
-    setErrorMsg(`❌ ${msg}`);
-    setLivenessStage(0);
-    setIsWaitingRetry(true);
-
-    if (newFails >= 3) {
-      setStatus('تعذر التحقق بعد 3 محاولات متتالية. يرجى الضغط على الزر أدناه لالتقاط صورة حية واعتماد الحضور من الإدارة.');
-    } else {
-      setStatus('تعذر مطابقة البصمة. يرجى الوقوف بثبات والتأكد من إضاءة الوجه ثم الضغط على "محاولة مرة أخرى".');
+  // حلقة فحص الحيوية التلقائية ومطابقة البصمة
+  useEffect(() => {
+    if (isInitializing || isAiFallbackMode || !videoRef.current) return;
+    
+    // For hand tracking
+    if (isHand) {
+      const checkInterval = setInterval(() => {
+        if (livenessStage === 1) {
+          performMatch();
+          setLivenessStage(2);
+        }
+      }, 1000);
+      return () => clearInterval(checkInterval);
     }
-  };
+
+    // For Face tracking, use smart adaptive liveness check (blink, smile, head turn, or steady gaze)
+    let faceStableFrames = 0;
+    const checkInterval = setInterval(async () => {
+      try {
+        if (!videoRef.current) return;
+        const liveness = checkLiveness(videoRef.current, 0); 
+        
+        if (!liveness || !liveness.hasFace) {
+          faceStableFrames = Math.max(0, faceStableFrames - 1);
+          return;
+        }
+
+        faceStableFrames++;
+
+        if (livenessStage === 1) {
+          setStatus('يرجى النظر مباشرة للكاميرا والابتسام أو الرمش بعينيك 😉');
+          const hasMicroAction = liveness.isBlinking || liveness.isSmiling || liveness.isLookingLeft || liveness.isLookingRight;
+          
+          // نجاح الحيوية إما بحركة وجه صريحة أو بالثبات الواضح أمام الكاميرا لثانية ونصف (FaceID Style)
+          if (hasMicroAction || faceStableFrames >= 4) {
+            setLivenessStage(2); // Liveness passed
+            setStatus('✅ تم التحقق من الحيوية بنجاح! جاري مطابقة الوجه...');
+            clearInterval(checkInterval);
+            performMatch();
+          }
+        }
+      } catch (err) {
+        // fail silently for liveness loop
+      }
+    }, 350);
+
+    return () => clearInterval(checkInterval);
+  }, [isInitializing, isAiFallbackMode, livenessStage, isHand]);
 
   const handleRetry = () => {
     setIsWaitingRetry(false);

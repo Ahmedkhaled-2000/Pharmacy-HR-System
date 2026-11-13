@@ -1,23 +1,17 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   CreditCard,
-  Calendar,
   Clock,
   CheckCircle2,
-  AlertTriangle,
-  Receipt,
   Gift,
   Copy,
-  ExternalLink,
   Printer,
   Sparkles,
-  ShieldCheck,
   Zap,
-  ArrowUpRight,
   RefreshCw,
-  Info,
-  QrCode,
-  Download
+  Lock,
+  ShieldCheck,
+  UploadCloud
 } from 'lucide-react';
 
 export default function SubscriptionBillingCard({
@@ -32,12 +26,14 @@ export default function SubscriptionBillingCard({
   const [applyingPromo, setApplyingPromo] = useState(false);
   const [activeInvoiceForPrint, setActiveInvoiceForPrint] = useState(null);
   const [isRenewModalOpen, setIsRenewModalOpen] = useState(false);
-  const [renewMonths, setRenewMonths] = useState(1);
   const [renewMethod, setRenewMethod] = useState('instapay');
   const [transactionRef, setTransactionRef] = useState('');
   const [submittingRenewal, setSubmittingRenewal] = useState(false);
   const [paymentMethods, setPaymentMethods] = useState([]);
-  const [invoiceSettings, setInvoiceSettings] = useState(null);
+  const [_invoiceSettings, setInvoiceSettings] = useState(null);
+  const [receiptBase64, setReceiptBase64] = useState('');
+  const [receiptFileName, setReceiptFileName] = useState('');
+  const [renewalNotes, setRenewalNotes] = useState('');
 
   const orgSettings = state.orgSettings || {};
 
@@ -46,13 +42,14 @@ export default function SubscriptionBillingCard({
     if (isManual) setRefreshing(true);
     try {
       const token = localStorage.getItem('app_auth_token');
-      const compId = orgSettings.companyId || '';
-      const storageKey = orgSettings.companyCode ? `tenant_${orgSettings.companyCode.toLowerCase()}` : '';
+      const compId = orgSettings.companyId || localStorage.getItem('app_company_id') || '';
+      const compCode = orgSettings.companyCode || localStorage.getItem('app_company_code') || '';
+      const storageKey = orgSettings.storageKey || localStorage.getItem('app_storage_key') || (orgSettings.companyCode ? `tenant_${orgSettings.companyCode.toLowerCase()}` : '');
 
       const headers = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const url = `/api/tenant/subscription-details?company_id=${encodeURIComponent(compId)}&storage_key=${encodeURIComponent(storageKey)}`;
+      const url = `/api/tenant/subscription-details?company_id=${encodeURIComponent(compId)}&company_code=${encodeURIComponent(compCode)}&storage_key=${encodeURIComponent(storageKey)}`;
       const res = await fetch(url, { headers });
       const data = await res.json();
 
@@ -60,40 +57,28 @@ export default function SubscriptionBillingCard({
         setSubscriptionData(data);
         localStorage.setItem('app_company_subscription', JSON.stringify(data.company));
       } else {
-        // توليد بيانات افتراضية للشركة الأساسية في حالة العمل دون اتصال
+        // قراءة بيانات التخزين المحلية للشركة عند العمل دون اتصال
+        const savedSub = orgSettings.subscription || {};
+        let localCached = null;
+        try {
+          localCached = localStorage.getItem('app_company_subscription') ? JSON.parse(localStorage.getItem('app_company_subscription')) : null;
+        } catch (_) { }
+
         setSubscriptionData({
-          company: {
-            id: 'comp_primary_default',
+          company: localCached || {
+            id: compId || 'comp_primary_default',
             company_name: orgSettings.orgName || 'منظومة الصيدليات الطبية (المركز الرئيسي)',
             company_code: orgSettings.companyCode || 'MAIN-001',
-            plan_name: 'الباقة المتكاملة (Enterprise ERP)',
-            base_price: 1100,
-            status: 'active',
-            subscription_start: new Date(Date.now() - 1000 * 60 * 60 * 24 * 30).toISOString(),
-            subscription_end: new Date(Date.now() + 1000 * 60 * 60 * 24 * 365 * 10).toISOString(),
-            grace_period_days: 30,
-            enabled_modules: ['dashboard', 'branches', 'biometrics', 'payroll', 'requests', 'bylaws', 'accounts', 'income_expenses', 'pharmacy_archive', 'whatsapp_center'],
-            applied_discount_code: 'LIFETIME_VIP',
-            discount_type: 'percentage',
-            discount_value: 100,
-            discount_duration_months: 120,
-            discount_months_remaining: 120
+            plan_name: savedSub.planId === 'pro' ? 'باقة السلاسل المتوسطة (Pro Series)' : savedSub.planId === 'starter' ? 'باقة الصيدلية الفردية (Starter)' : (savedSub.planId || 'Pro Series'),
+            plan_id: savedSub.planId || 'pro',
+            base_price: 850,
+            status: savedSub.status || 'active',
+            subscription_start: savedSub.startDate || new Date(Date.now() - 1000 * 60 * 60 * 24 * 30).toISOString(),
+            subscription_end: savedSub.endDate || new Date(Date.now() + 1000 * 60 * 60 * 24 * 365).toISOString(),
+            grace_period_days: 15,
+            enabled_modules: orgSettings.enabledModules || ['dashboard', 'branches', 'biometrics', 'payroll', 'requests', 'bylaws']
           },
-          invoices: [
-            {
-              id: 'inv_default_01',
-              invoice_number: 'INV-2026-VIP01',
-              amount: 1100,
-              discount_amount: 1100,
-              net_amount: 0,
-              discount_code: 'LIFETIME_VIP',
-              status: 'approved',
-              period_months: 120,
-              payment_method: 'free_grant',
-              created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 30).toISOString(),
-              notes: 'اشتراك المنظومة الأساسية الشامل والدائم لمالك المؤسسة'
-            }
-          ]
+          invoices: []
         });
       }
     } catch (err) {
@@ -132,14 +117,36 @@ export default function SubscriptionBillingCard({
 
   const company = subscriptionData?.company || {};
   const invoices = subscriptionData?.invoices || [];
+  const contract = subscriptionData?.contract || null;
+  const pendingRenewal = subscriptionData?.pending_renewal || null;
+
+  const modelLabels = {
+    monthly: 'اشتراك شهري (1 شهر)',
+    quarterly: 'اشتراك ربع سنوي (3 أشهر)',
+    semi_annual: 'اشتراك نصف سنوي (6 أشهر)',
+    annual: 'اشتراك سنوي معتمد (12 شهر)',
+    lifetime: 'اشتراك دائم مدى الحياة'
+  };
+
+  const modelMonths = {
+    monthly: 1,
+    quarterly: 3,
+    semi_annual: 6,
+    annual: 12,
+    lifetime: 120
+  };
+
+  const contractModel = contract?.subscription_model || (company.plan_id === 'starter' ? 'monthly' : 'annual');
+  const contractPrice = Number(contract?.subscription_price || (company.plan_id === 'starter' ? 3500 : 6000));
+  const contractNumber = contract?.contract_number || `CNT-2026-${company.company_code || 'MAIN-001'}`;
+  const contractMonths = modelMonths[contractModel] || 12;
+  const contractModelLabel = modelLabels[contractModel] || `${contractMonths} شهر`;
 
   // التحقق مما إذا كانت الشركة على الباقة المجانية الدائمة
   const isFreePlan = Boolean(
     subscriptionData?.is_free_plan ||
     company.is_free_plan ||
-    company.plan_id === 'free' ||
-    company.id === 'comp_primary_default' ||
-    (parseFloat(company.base_price) === 0 && !company.plan_id)
+    company.plan_id === 'free'
   );
 
   // حساب الأيام المتبقية وحالة فترة السماح
@@ -151,7 +158,7 @@ export default function SubscriptionBillingCard({
     const graceDays = parseInt(company.grace_period_days || 7, 10);
     const isInGrace = diffDays <= 0 && diffDays >= -graceDays;
     const isExpired = diffDays < -graceDays;
-    const isLifetime = diffDays > 365 * 5;
+    const isLifetime = company.plan_id === 'free' || (!company.subscription_end && isFreePlan);
 
     let statusText = 'نشط وسارٍ 🟢';
     let statusColor = '#10b981';
@@ -167,8 +174,12 @@ export default function SubscriptionBillingCard({
       statusBg = 'rgba(239, 68, 68, 0.15)';
     }
 
+    const formattedEnd = isLifetime ? 'اشتراك دائم مفتوح (غير منتهي)' : end.toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' });
+    const formattedStart = company.subscription_start ? new Date(company.subscription_start).toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' }) : '—';
+
     return {
       diffDays,
+      daysLeft: diffDays,
       isInGrace,
       isExpired,
       isLifetime,
@@ -176,8 +187,10 @@ export default function SubscriptionBillingCard({
       statusText,
       statusColor,
       statusBg,
-      endDateFormatted: isLifetime ? 'اشتراك دائم مفتوح (غير منتهي)' : end.toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' }),
-      startDateFormatted: company.subscription_start ? new Date(company.subscription_start).toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' }) : '—'
+      formattedEnd,
+      formattedStart,
+      endDateFormatted: formattedEnd,
+      startDateFormatted: formattedStart
     };
   }, [company]);
 
@@ -221,33 +234,54 @@ export default function SubscriptionBillingCard({
     }
   };
 
-  // إرسال طلب تجديد اشتراك
+  const handleReceiptFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      showToast?.('⚠️ حجم صورة الإيصال يجب ألا يتجاوز 5 ميجابايت');
+      return;
+    }
+    setReceiptFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      setReceiptBase64(ev.target.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // إرسال طلب تجديد اشتراك معتمد بالعقد
   const handleRenewSubmit = async (e) => {
     e.preventDefault();
     setSubmittingRenewal(true);
     try {
-      const baseMonthly = company.base_price || 500;
-      const totalAmount = baseMonthly * renewMonths;
-      const res = await fetch('/api/tenant/renew-request', {
+      const token = localStorage.getItem('app_auth_token');
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      const res = await fetch('/api/tenant/subscription/renew', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           company_id: company.id,
-          months: renewMonths,
-          amount: totalAmount,
+          company_code: company.company_code,
+          contract_number: contractNumber,
+          months: contractMonths,
+          amount: contractPrice,
           payment_method: renewMethod,
-          transaction_reference: transactionRef
+          transaction_reference: transactionRef,
+          receipt_url: receiptBase64,
+          notes: renewalNotes
         })
       });
       const data = await res.json();
       if (data.success) {
-        showToast?.('🎉 تم تسجيل طلب التجديد بنجاح! يرجى إرسال الإشعار لتأكيد التفعيل.');
+        showToast?.('🎉 تم تسجيل وإرسال طلب التجديد بنجاح! جاري مراجعته واعتماده فوراً من المطور.');
         setIsRenewModalOpen(false);
+        setReceiptBase64('');
+        setReceiptFileName('');
+        setRenewalNotes('');
+        setTransactionRef('');
         fetchSubscriptionDetails(true);
-
-        // فتح الواتساب تلقائياً مع تفاصيل الفاتورة
-        const msg = `السلام عليكم ورحمة الله،\nأرغب في تأكيد تجديد اشتراك منظومة الصيدليات:\nاسم الشركة: ${company.company_name}\nكود الشركة: ${company.company_code}\nرقم الفاتورة: ${data.invoice_number}\nالمبلغ: ${data.net_amount} ج.م\nالمدة: ${renewMonths} شهر\nطريقة السداد: ${renewMethod}\nرقم الحوالة/المرجع: ${transactionRef || 'مرفق إشعار التحويل'}`;
-        window.open(`https://wa.me/201000000000?text=${encodeURIComponent(msg)}`, '_blank');
       } else {
         showToast?.(`⚠️ ${data.error || 'تعذر إرسال طلب التجديد'}`);
       }
@@ -356,7 +390,9 @@ export default function SubscriptionBillingCard({
               style={{
                 padding: '9px 18px',
                 borderRadius: '10px',
-                background: 'linear-gradient(135deg, #0ea5e9 0%, #3b82f6 100%)',
+                background: pendingRenewal && pendingRenewal.status === 'pending'
+                  ? 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)'
+                  : 'linear-gradient(135deg, #0ea5e9 0%, #3b82f6 100%)',
                 color: '#ffffff',
                 border: 'none',
                 fontWeight: 800,
@@ -365,15 +401,67 @@ export default function SubscriptionBillingCard({
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '6px',
-                boxShadow: '0 4px 14px rgba(14, 165, 233, 0.25)'
+                boxShadow: pendingRenewal && pendingRenewal.status === 'pending'
+                  ? '0 4px 14px rgba(245, 158, 11, 0.25)'
+                  : '0 4px 14px rgba(14, 165, 233, 0.25)'
               }}
             >
-              <Zap size={15} />
-              <span>تجديد الاشتراك / سداد</span>
+              {pendingRenewal && pendingRenewal.status === 'pending' ? <Clock size={15} /> : <Zap size={15} />}
+              <span>{pendingRenewal && pendingRenewal.status === 'pending' ? 'متابعة طلب التجديد المعلق ⏳' : 'تجديد الاشتراك / سداد'}</span>
             </button>
           )}
         </div>
       </div>
+
+      {/* ── PENDING RENEWAL BANNER ── */}
+      {pendingRenewal && pendingRenewal.status === 'pending' && (
+        <div style={{
+          background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.12), rgba(217, 119, 6, 0.08))',
+          border: '1.5px solid #f59e0b',
+          borderRadius: '16px',
+          padding: '16px 20px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '12px',
+          boxShadow: '0 4px 15px rgba(245, 158, 11, 0.08)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+            <div style={{
+              width: '42px',
+              height: '42px',
+              borderRadius: '10px',
+              background: 'rgba(245, 158, 11, 0.2)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#d97706'
+            }}>
+              <Clock size={22} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 900, fontSize: '14.5px', color: '#92400e' }}>
+                طلب تجديد الاشتراك قيد المراجعة والاعتماد لدى مطور المنظومة ⏳
+              </div>
+              <div style={{ fontSize: '12px', color: '#b45309', marginTop: '3px' }}>
+                رقم العقد: <b>{pendingRenewal.contract_number}</b> · مبلغ التجديد: <b>{Number(pendingRenewal.amount).toLocaleString()} ج.م</b> · المدة التعاقدية: <b>{pendingRenewal.months} شهر</b> · سيتم تفعيل التجديد وإرسال الفاتورة عبر الواتساب فور الاعتماد.
+              </div>
+            </div>
+          </div>
+          <span style={{
+            background: '#fef3c7',
+            color: '#b45309',
+            border: '1px solid #fde68a',
+            padding: '5px 14px',
+            borderRadius: '99px',
+            fontSize: '11.5px',
+            fontWeight: 800
+          }}>
+            قيد التدقيق (Pending)
+          </span>
+        </div>
+      )}
 
       {/* ── 2. HERO STATUS & COUNTDOWN METRICS (3 CARDS) ── */}
       <div style={{
@@ -845,116 +933,283 @@ export default function SubscriptionBillingCard({
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <div style={{ width: '38px', height: '38px', borderRadius: '10px', background: 'rgba(14, 165, 233, 0.15)', color: '#0ea5e9', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Zap size={20} />
+                <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: 'rgba(14, 165, 233, 0.15)', color: '#0ea5e9', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <ShieldCheck size={22} />
                 </div>
                 <div>
-                  <h4 style={{ margin: 0, fontSize: '16px', fontWeight: 900 }}>طلب تجديد اشتراك المؤسسة</h4>
-                  <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--muted)' }}>تحديد المدة وطريقة الدفع والحصول على التفعيل الفوري</p>
+                  <h4 style={{ margin: 0, fontSize: '17px', fontWeight: 900, color: 'var(--text)' }}>طلب تجديد اشتراك المؤسسة</h4>
+                  <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--muted)' }}>تجديد فوري معتمد ومقفل تلقائياً بموجب بنود العقد الرسمي</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setIsRenewModalOpen(false)}
-                style={{ background: 'none', border: 'none', fontSize: '20px', color: 'var(--muted)', cursor: 'pointer' }}
+                style={{ background: 'none', border: 'none', fontSize: '20px', color: 'var(--muted)', cursor: 'pointer', padding: '4px' }}
               >
                 ✕
               </button>
             </div>
 
+            {/* If pending request already exists */}
+            {pendingRenewal && pendingRenewal.status === 'pending' && (
+              <div style={{
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1.5px solid #f59e0b',
+                borderRadius: '12px',
+                padding: '12px 14px',
+                marginBottom: '16px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px'
+              }}>
+                <Clock size={18} color="#d97706" />
+                <div style={{ fontSize: '12px', color: '#92400e', lineHeight: 1.5 }}>
+                  <b>تنبيه:</b> يوجد طلب تجديد سابق معلق حالياً بمبلغ <b>{Number(pendingRenewal.amount).toLocaleString()} ج.م</b>. يمكنك إرسال تحديث للطلب أو بيانات إضافية في النموذج أدناه.
+                </div>
+              </div>
+            )}
+
             <form onSubmit={handleRenewSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+
+              {/* Contract-Locked Details Card */}
+              <div style={{
+                background: 'linear-gradient(135deg, rgba(14, 165, 233, 0.05) 0%, rgba(99, 102, 241, 0.05) 100%)',
+                border: '1.5px solid #0ea5e9',
+                borderRadius: '14px',
+                padding: '16px',
+                position: 'relative'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <Lock size={15} color="#0284c7" />
+                    <span style={{ fontWeight: 800, fontSize: '12.5px', color: '#0284c7' }}>
+                      بيانات التجديد مقفلة ومحمية بموجب العقد
+                    </span>
+                  </div>
+                  <span style={{
+                    fontSize: '11px',
+                    fontWeight: 800,
+                    color: '#0284c7',
+                    background: 'rgba(14, 165, 233, 0.12)',
+                    padding: '2px 8px',
+                    borderRadius: '6px'
+                  }}>
+                    {contractNumber}
+                  </span>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '12.5px' }}>
+                  <div style={{ background: 'var(--surface)', padding: '10px', borderRadius: '10px', border: '1px solid var(--border)' }}>
+                    <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>نظام الاشتراك التعاقدي:</span>
+                    <b style={{ color: 'var(--text)', fontSize: '13px' }}>{contractModelLabel}</b>
+                  </div>
+                  <div style={{ background: 'var(--surface)', padding: '10px', borderRadius: '10px', border: '1px solid var(--border)' }}>
+                    <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>مبلغ التجديد المعتمد:</span>
+                    <b style={{ color: '#059669', fontSize: '15px' }}>{contractPrice.toLocaleString()} ج.م</b>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '10px', fontSize: '11px', color: '#64748b' }}>
+                  <ShieldCheck size={13} color="#059669" />
+                  <span>المبلغ ومدة التجديد ثابتة قانونياً ولا يمكن تعديلها يدوياً لضمان شروط التعاقد.</span>
+                </div>
+              </div>
+
+              {/* Payment Method Selector */}
               <div>
-                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>مدة التجديد المطلوبة:</label>
+                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>
+                  طريقة السداد المتبعة:
+                </label>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
                   {[
-                    { months: 1, label: 'شهر واحد' },
-                    { months: 3, label: '3 أشهر (ربع سنوي)' },
-                    { months: 12, label: 'سنة كاملة (خصم إضافي)' }
+                    { id: 'instapay', label: 'انستاباي (InstaPay)', desc: 'تحويل لحظي فوري' },
+                    { id: 'vodafone_cash', label: 'فودافون كاش', desc: 'محافظ الهاتف' },
+                    { id: 'bank_transfer', label: 'تحويل بنكي رسمي', desc: 'حساب IBAN' }
                   ].map((m) => (
                     <button
-                      key={m.months}
+                      key={m.id}
                       type="button"
-                      onClick={() => setRenewMonths(m.months)}
+                      onClick={() => setRenewMethod(m.id)}
                       style={{
-                        padding: '10px',
+                        padding: '10px 8px',
                         borderRadius: '10px',
-                        border: renewMonths === m.months ? '2px solid var(--primary)' : '1px solid var(--border)',
-                        background: renewMonths === m.months ? 'rgba(14, 165, 233, 0.1)' : 'var(--background)',
-                        color: renewMonths === m.months ? 'var(--primary)' : 'var(--text)',
+                        border: renewMethod === m.id ? '2px solid #0ea5e9' : '1px solid var(--border)',
+                        background: renewMethod === m.id ? 'rgba(14, 165, 233, 0.08)' : 'var(--background)',
+                        color: renewMethod === m.id ? '#0ea5e9' : 'var(--text)',
                         fontWeight: 800,
-                        fontSize: '12px',
-                        cursor: 'pointer'
+                        fontSize: '11.5px',
+                        cursor: 'pointer',
+                        textAlign: 'center'
                       }}
                     >
-                      {m.label}
+                      <div>{m.label}</div>
+                      <div style={{ fontSize: '10px', color: 'var(--muted)', marginTop: '2px', fontWeight: 600 }}>{m.desc}</div>
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Price Calculation Summary */}
-              {(() => {
-                const baseMonthly = company.base_price || 500;
-                const rawTotal = baseMonthly * renewMonths;
-                let discountAmt = 0;
-                if (company.discount_months_remaining > 0 && company.discount_value > 0) {
-                  if (company.discount_type === 'percentage') {
-                    discountAmt = (rawTotal * company.discount_value) / 100;
-                  } else {
-                    discountAmt = Math.min(rawTotal, company.discount_value * renewMonths);
-                  }
-                }
-                const finalNet = Math.max(0, rawTotal - discountAmt);
-
-                return (
-                  <div style={{ background: 'var(--surface-muted)', borderRadius: '12px', padding: '14px', border: '1px solid var(--border)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px', marginBottom: '6px' }}>
-                      <span style={{ color: 'var(--muted)' }}>المبلغ الأساسي ({renewMonths} شهر):</span>
-                      <span style={{ fontWeight: 700 }}>{rawTotal.toLocaleString()} ج.م</span>
-                    </div>
-                    {discountAmt > 0 && (
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px', color: '#059669', marginBottom: '6px' }}>
-                        <span>الخصم المطبق ({company.applied_discount_code}):</span>
-                        <span style={{ fontWeight: 800 }}>-{discountAmt.toLocaleString()} ج.م</span>
-                      </div>
-                    )}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '15px', fontWeight: 900, borderTop: '1px solid var(--border)', paddingTop: '8px', marginTop: '6px' }}>
-                      <span>صافي المبلغ المطلوب سداده:</span>
-                      <span style={{ color: 'var(--primary)' }}>{finalNet.toLocaleString()} ج.م</span>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <div>
-                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>طريقة السداد:</label>
-                <select
-                  value={renewMethod}
-                  onChange={(e) => setRenewMethod(e.target.value)}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--background)', fontSize: '13px', fontWeight: 700 }}
-                >
-                  <option value="instapay">انستاباي (InstaPay)</option>
-                  <option value="vodafone_cash">فودافون كاش / محافظ الهاتف</option>
-                  <option value="bank_transfer">تحويل بنكي رسمي (IBAN)</option>
-                </select>
+              {/* Payment Destination Details Box */}
+              <div style={{
+                background: 'var(--surface-muted)',
+                borderRadius: '12px',
+                padding: '12px 14px',
+                border: '1px solid var(--border)',
+                fontSize: '12px'
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <span style={{ fontWeight: 800, color: 'var(--text)' }}>
+                    {renewMethod === 'instapay' ? '⚡ بيانات الدفع عبر انستاباي (InstaPay):' :
+                     renewMethod === 'vodafone_cash' ? '📱 بيانات الدفع عبر فودافون كاش:' :
+                     '🏛️ بيانات الحساب البنكي الرسمي:'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const val = renewMethod === 'instapay' ? '01080739315' :
+                                  renewMethod === 'vodafone_cash' ? '01080739315' :
+                                  'EG1200030000000001080739315';
+                      copyToClipboard(val, 'بيانات التحويل');
+                    }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#0284c7',
+                      fontSize: '11px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px'
+                    }}
+                  >
+                    <Copy size={12} />
+                    <span>نسخ الرقم</span>
+                  </button>
+                </div>
+                <div style={{ fontSize: '13px', fontWeight: 900, color: '#0ea5e9', direction: 'ltr', textAlign: 'right' }}>
+                  {renewMethod === 'instapay' ? '01080739315 (InstaPay / Vodafone Cash)' :
+                   renewMethod === 'vodafone_cash' ? '01080739315' :
+                   'IBAN: EG1200030000000001080739315 - البنك الأهلي'}
+                </div>
+                <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
+                  {renewMethod === 'instapay' ? 'يرجى كتابة كود المؤسسة في وصف التحويل إن أمكن.' :
+                   renewMethod === 'vodafone_cash' ? 'يرجى تحويل صافي المبلغ المحدد بالعقد بالضبط.' :
+                   'اسم المستفيد: منظومة فارماكور السحابية.'}
+                </div>
               </div>
 
+              {/* Receipt Image Upload */}
               <div>
-                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>رقم مرجع التحويل أو الملاحظات:</label>
+                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>
+                  إرفاق إيصال السداد أو لقطة شاشة التحويل:
+                </label>
+                {receiptBase64 ? (
+                  <div style={{
+                    position: 'relative',
+                    borderRadius: '12px',
+                    border: '1.5px solid #10b981',
+                    background: 'rgba(16, 185, 129, 0.05)',
+                    padding: '10px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <img
+                        src={receiptBase64}
+                        alt="إيصال السداد"
+                        style={{ width: '50px', height: '50px', objectFit: 'cover', borderRadius: '8px', border: '1px solid #10b981' }}
+                      />
+                      <div>
+                        <div style={{ fontSize: '12px', fontWeight: 800, color: '#059669' }}>
+                          ✅ تم إرفاق صورة الإيصال بنجاح
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#64748b' }}>{receiptFileName || 'صورة التحويل'}</div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { setReceiptBase64(''); setReceiptFileName(''); }}
+                      style={{
+                        background: 'rgba(239, 68, 68, 0.1)',
+                        border: '1px solid #ef4444',
+                        color: '#ef4444',
+                        padding: '5px 10px',
+                        borderRadius: '6px',
+                        fontSize: '11px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      إزالة الصورة
+                    </button>
+                  </div>
+                ) : (
+                  <label style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: '16px',
+                    borderRadius: '12px',
+                    border: '2px dashed var(--border)',
+                    background: 'var(--background)',
+                    cursor: 'pointer',
+                    transition: 'border-color 0.2s ease'
+                  }}>
+                    <UploadCloud size={24} color="#0ea5e9" style={{ marginBottom: '6px' }} />
+                    <span style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--text)' }}>
+                      انقر لاختيار صورة إيصال التحويل (PNG / JPG)
+                    </span>
+                    <span style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '2px' }}>
+                      سيتم فحص الإيصال ومطابقته آلياً عبر الذكاء الاصطناعي
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleReceiptFileChange}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+                )}
+              </div>
+
+              {/* Transaction Reference */}
+              <div>
+                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>
+                  رقم مرجع التحويل أو اسم المحول:
+                </label>
                 <input
                   type="text"
-                  placeholder="مثال: رقم العملية أو اسم المحول..."
+                  placeholder="مثال: رقم مرجع InstaPay أو اسم صاحب الحساب..."
                   value={transactionRef}
                   onChange={(e) => setTransactionRef(e.target.value)}
                   style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--background)', fontSize: '13px' }}
                 />
               </div>
 
+              {/* Optional Notes */}
+              <div>
+                <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, marginBottom: '6px' }}>
+                  ملاحظات إضافية (اختياري):
+                </label>
+                <input
+                  type="text"
+                  placeholder="أي تفاصيل ترغب في إبلاغ المطور بها..."
+                  value={renewalNotes}
+                  onChange={(e) => setRenewalNotes(e.target.value)}
+                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--background)', fontSize: '13px' }}
+                />
+              </div>
+
+              {/* Actions */}
               <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
                 <button
                   type="button"
                   onClick={() => setIsRenewModalOpen(false)}
-                  style={{ flex: 1, padding: '10px', borderRadius: '10px', border: '1px solid var(--border)', background: 'transparent', cursor: 'pointer', fontWeight: 700 }}
+                  style={{ flex: 1, padding: '11px', borderRadius: '10px', border: '1px solid var(--border)', background: 'transparent', cursor: 'pointer', fontWeight: 700, fontSize: '13px' }}
                 >
                   إلغاء
                 </button>
@@ -963,21 +1218,27 @@ export default function SubscriptionBillingCard({
                   disabled={submittingRenewal}
                   style={{
                     flex: 2,
-                    padding: '10px',
+                    padding: '11px',
                     borderRadius: '10px',
                     border: 'none',
-                    background: 'var(--primary)',
+                    background: 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)',
                     color: '#fff',
-                    fontWeight: 800,
-                    cursor: 'pointer',
+                    fontWeight: 900,
+                    fontSize: '13.5px',
+                    cursor: submittingRenewal ? 'wait' : 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    gap: '6px'
+                    gap: '8px',
+                    boxShadow: '0 4px 14px rgba(14, 165, 233, 0.3)'
                   }}
                 >
-                  <span>تأكيد وإرسال عبر الواتساب</span>
-                  <ExternalLink size={15} />
+                  {submittingRenewal ? (
+                    <RefreshCw size={16} className="spin" />
+                  ) : (
+                    <Zap size={16} />
+                  )}
+                  <span>{submittingRenewal ? 'جاري إرسال الطلب...' : 'تأكيد وإرسال طلب التجديد للمطور'}</span>
                 </button>
               </div>
             </form>

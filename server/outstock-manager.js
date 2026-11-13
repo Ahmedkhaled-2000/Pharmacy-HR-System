@@ -28,6 +28,7 @@ import {
   searchActiveIngredients,
   SEED_EDA_DRUG_EYE_MEDICATIONS
 } from './eda-drugeye-catalog.js';
+import { deductStockAtomic } from './stock-manager.js';
 
 // ── طابور إرسال رسائل الواتساب الذكي وتوزيع الأحمال (WhatsApp Queue & Rate Limiter) ──
 const whatsAppDispatchQueue = [];
@@ -132,7 +133,7 @@ async function dispatchSingleWhatsApp({
             return true;
           }
         }
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
     }
   }
   return false;
@@ -321,6 +322,7 @@ export async function initOutstockTables(db) {
           unit_type VARCHAR(20) NOT NULL DEFAULT 'pack',
           available_quantity INTEGER NOT NULL DEFAULT 0,
           delivered_quantity INTEGER NOT NULL DEFAULT 0,
+          unit_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
           last_procured_at TIMESTAMPTZ NULL,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           CONSTRAINT uq_outstock_branch_stock UNIQUE (branch_id, medication_name, unit_type)
@@ -724,6 +726,11 @@ export async function initOutstockTables(db) {
         CREATE INDEX IF NOT EXISTS idx_outstock_items_proc_reply ON public.outstock_order_items (procurement_replied_at);
         CREATE INDEX IF NOT EXISTS idx_outstock_orders_type_branch ON public.outstock_orders (order_type, branch_id);
 
+        -- فهارس تسريع الأداء الفائقة لنظام النواقص والمشتريات
+        CREATE INDEX IF NOT EXISTS idx_outstock_items_proc_perf ON public.outstock_order_items (item_status, item_type, order_id) WHERE pruned_from_bill = false;
+        CREATE INDEX IF NOT EXISTS idx_outstock_orders_active_perf ON public.outstock_orders (order_status, branch_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_outstock_orders_transferred_perf ON public.outstock_orders (delivery_type, delivery_target_branch_id, branch_id) WHERE delivery_type = 'other_branch_pickup';
+
         ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS item_type VARCHAR(30) DEFAULT 'medication';
         ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS image_url TEXT NULL;
         ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS brand VARCHAR(150) NULL;
@@ -890,19 +897,29 @@ export async function initOutstockTables(db) {
         ALTER TABLE public.outstock_order_items ADD COLUMN IF NOT EXISTS procurement_notes TEXT NULL;
         ALTER TABLE public.outstock_order_items ADD COLUMN IF NOT EXISTS suggested_substitutes JSONB DEFAULT '[]'::jsonb;
 
-        -- 5. توسيع حقل معرف رصيد الفرع لمنع خطأ تجاوز الطول character varying(36)
+        -- 5. توسيع حقل معرف رصيد الفرع وإضافة سعر الوحدة لمنع أخطاء الاستعلامات
         ALTER TABLE public.outstock_branch_stock ALTER COLUMN id TYPE VARCHAR(120);
+        ALTER TABLE public.outstock_branch_stock ADD COLUMN IF NOT EXISTS unit_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
       `);
     } catch (migErr) {
       console.warn('⚠️ [OutStock Schema Migrations Warning]:', migErr.message);
     }
 
-    // 6. تفعيل امتداد البحث الثلاثي السريع (pg_trgm) وفهارس GIN لتسريع البحث في الأدوية والعملاء
+    // 6. تفعيل امتداد البحث الثلاثي السريع (pg_trgm) وفهارس GIN وفهارس المطابقة التامة لتسريع البحث في الأدوية والعملاء
     try {
       await db.query(`
         CREATE EXTENSION IF NOT EXISTS pg_trgm;
-        CREATE INDEX IF NOT EXISTS idx_outstock_meds_trgm_name ON public.outstock_medications USING gin (name gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_trgm_ar ON public.outstock_medications USING gin (trade_name_ar gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_trgm_en ON public.outstock_medications USING gin (trade_name_en gin_trgm_ops);
         CREATE INDEX IF NOT EXISTS idx_outstock_meds_trgm_norm ON public.outstock_medications USING gin (search_normalized gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_lower_trim_ar ON public.outstock_medications (LOWER(TRIM(trade_name_ar)));
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_lower_trim_en ON public.outstock_medications (LOWER(TRIM(trade_name_en)));
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_lower_ar_trgm ON public.outstock_medications USING gin (LOWER(trade_name_ar) gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_lower_en_trgm ON public.outstock_medications USING gin (LOWER(trade_name_en) gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_barcode ON public.outstock_medications (barcode);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_gtin_barcode ON public.outstock_medications (gtin_barcode);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_category ON public.outstock_medications (category);
+        CREATE INDEX IF NOT EXISTS idx_outstock_meds_created_at ON public.outstock_medications (created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_outstock_cust_trgm_name ON public.outstock_customers USING gin (full_name gin_trgm_ops);
       `);
     } catch (trgmErr) {
@@ -915,7 +932,7 @@ export async function initOutstockTables(db) {
         CREATE INDEX IF NOT EXISTS idx_outstock_orders_created ON public.outstock_orders (created_at);
         CREATE INDEX IF NOT EXISTS idx_outstock_orders_resp_pharm ON public.outstock_orders (responsible_pharmacist);
       `);
-    } catch (_) {}
+    } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
 
     // تهيئة كتالوج أدوية هيئة الدواء المصرية ودراج آي والأسعار الرسمية
     await initEdaMedicationTables(db);
@@ -1139,16 +1156,90 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         const s = await getSettingsFromStorage(STORAGE_KEY);
         if (s && typeof s === 'object') return s;
       }
-    } catch (e) {}
+    } catch (_) { /* intentional: safe fallback */ }
     try {
       const sRes = await db.query("SELECT value_data FROM public.app_settings WHERE key_name = 'pharmacy-tracker-data'");
       if (sRes.rows.length > 0) {
         const val = sRes.rows[0].value_data;
         return typeof val === 'string' ? JSON.parse(val) : val;
       }
-    } catch (e) {}
+    } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
     return null;
   };
+
+  // كاش ذاكرة سريع لأسماء الفروع لتسريع استعلامات الطلبات اللحظية
+  const branchNamesCache = new Map();
+  const getCachedBranchName = async (branchId) => {
+    if (!branchId) return null;
+    const cleanId = String(branchId).replace(/^usr_branch_/, '');
+    if (branchNamesCache.has(cleanId)) return branchNamesCache.get(cleanId);
+    try {
+      const bLook = await db.query('SELECT name FROM public.outstock_branches WHERE id = $1', [cleanId]);
+      const name = bLook.rows[0]?.name || null;
+      if (name) branchNamesCache.set(cleanId, name);
+      return name;
+    } catch {
+      return null;
+    }
+  };
+
+  // خدمة صور طلبات وأدوية النواقص بأعلى سرعة مع كاش المتصفح وتفريغ حمولة الـ JSON
+  app.get('/api/outstock/orders/:id/image', async (req, res) => {
+    try {
+      const { id } = req.params;
+      const result = await db.query('SELECT medication_image_url FROM public.outstock_orders WHERE id = $1', [id]);
+      const raw = result.rows[0]?.medication_image_url;
+      if (!raw) return res.status(404).send('Not Found');
+
+      if (raw.startsWith('data:image/')) {
+        const matches = raw.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
+        if (matches) {
+          const mimeType = matches[1];
+          const imgBuffer = Buffer.from(matches[2], 'base64');
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+          return res.send(imgBuffer);
+        }
+      }
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        return res.redirect(raw);
+      }
+      return res.status(404).send('Invalid Image');
+    } catch {
+      return res.status(500).send('Error');
+    }
+  });
+
+  app.get('/api/outstock/order-items/:id/image', async (req, res) => {
+    try {
+      const { id } = req.params;
+      const result = await db.query(`
+        SELECT COALESCE(i.image_url, o.medication_image_url) as img
+        FROM public.outstock_order_items i
+        JOIN public.outstock_orders o ON i.order_id = o.id
+        WHERE i.id = $1
+      `, [id]);
+      const raw = result.rows[0]?.img;
+      if (!raw) return res.status(404).send('Not Found');
+
+      if (raw.startsWith('data:image/')) {
+        const matches = raw.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
+        if (matches) {
+          const mimeType = matches[1];
+          const imgBuffer = Buffer.from(matches[2], 'base64');
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+          return res.send(imgBuffer);
+        }
+      }
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        return res.redirect(raw);
+      }
+      return res.status(404).send('Invalid Image');
+    } catch {
+      return res.status(500).send('Error');
+    }
+  });
 
   // دالة بث موحدة وآمنة عبر Socket.io
   const broadcastOutstock = (event, data) => {
@@ -1250,7 +1341,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               payload.allowedBranches = empAccess.permissions.outstockHandling.assignedBranchIds;
             }
           }
-        } catch (e) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
 
       if (['owner', 'admin', 'developer'].includes(cleanRole) || payload.username === 'saif') {
@@ -1313,7 +1404,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             }
             if (uRow.rows[0].role) payload.role = uRow.rows[0].role;
           }
-        } catch (e) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
 
       // إذا كان المستخدم مسؤول مستحضرات تجميل، تأكيد صلاحيات التوريد والرد والاعتماد وتغيير الحالة والمرتجعات
@@ -1383,7 +1474,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             } else if (payload.permissions?.allowed_branches && Array.isArray(payload.permissions.allowed_branches) && payload.permissions.allowed_branches.length > 0) {
               payload.allowedBranches = payload.permissions.allowed_branches;
             }
-          } catch (_) {}
+          } catch (_) { /* intentional: safe fallback */ }
         }
       }
 
@@ -2612,7 +2703,21 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     try {
       const { branchId, status, search, limit, orderType, dateFrom, dateTo, transferredOnly, transferDirection } = req.query;
       let query = `
-        SELECT o.*, c.full_name as customer_name, c.whatsapp_phone as customer_phone, c.address as customer_address,
+        SELECT o.id, o.order_number, o.branch_id, o.customer_id, o.total_amount, o.paid_amount,
+               o.remaining_amount, o.discount_type, o.discount_value, o.net_amount, o.order_status,
+               o.expected_pickup_date, o.expected_pickup_time, o.responsible_pharmacist, o.customer_notes,
+               o.barcode_data, o.delivered_at, o.whatsapp_notified_at, o.created_at, o.updated_at,
+               o.delivery_type, o.delivery_target_branch, o.delivery_target_branch_id, o.order_category,
+               o.order_receiver_code, o.order_receiver_name, o.delivered_by_code, o.delivered_by_name,
+               o.payment_splits, o.order_type, o.branch_request_reason, o.sent_to_procurement_at,
+               o.procurement_replied_at, o.procurement_replied_by,
+               (o.medication_image_url IS NOT NULL AND o.medication_image_url <> '') as has_medication_image,
+               CASE 
+                 WHEN o.medication_image_url IS NULL OR o.medication_image_url = '' THEN NULL
+                 WHEN o.medication_image_url LIKE 'http%' THEN o.medication_image_url
+                 ELSE ('/api/outstock/orders/' || o.id || '/image')
+               END as medication_image_url,
+               c.full_name as customer_name, c.whatsapp_phone as customer_phone, c.address as customer_address,
                b.name as branch_name,
                COALESCE(tb.name, o.delivery_target_branch) as target_branch_name,
                COALESCE(json_agg(
@@ -2636,8 +2741,17 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                    'itemStatus', i.item_status,
                    'item_status', i.item_status,
                    'status', i.item_status,
-                   'imageUrl', i.image_url,
-                   'image_url', i.image_url,
+                   'hasImage', (i.image_url IS NOT NULL AND i.image_url <> ''),
+                   'imageUrl', CASE 
+                     WHEN i.image_url IS NULL OR i.image_url = '' THEN NULL
+                     WHEN i.image_url LIKE 'http%' THEN i.image_url
+                     ELSE ('/api/outstock/order-items/' || i.id || '/image')
+                   END,
+                   'image_url', CASE 
+                     WHEN i.image_url IS NULL OR i.image_url = '' THEN NULL
+                     WHEN i.image_url LIKE 'http%' THEN i.image_url
+                     ELSE ('/api/outstock/order-items/' || i.id || '/image')
+                   END,
                    'itemLink', i.item_link,
                    'item_link', i.item_link,
                    'procurementNotes', i.procurement_notes,
@@ -2682,12 +2796,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       if (isTransferredQuery) {
         query += ` AND o.delivery_type = 'other_branch_pickup'`;
         if (targetBranchParam) {
-          // جلب اسم الفرع إن وجد للمطابقة بالمعرف أو الاسم
-          let targetBranchName = null;
-          try {
-            const bLook = await db.query('SELECT name FROM public.outstock_branches WHERE id = $1', [targetBranchParam]);
-            if (bLook.rows.length > 0) targetBranchName = bLook.rows[0].name;
-          } catch (_) {}
+          // جلب اسم الفرع من كاش الذاكرة اللحظي لتسريع الاستجابة
+          const targetBranchName = await getCachedBranchName(targetBranchParam);
 
           if (transferDirection === 'to') {
             // محولة إلى هذا الفرع (واردة للاستلام لدينا)
@@ -2963,12 +3073,12 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           try {
             const bRes = await db.query('SELECT name FROM public.outstock_branches WHERE id = $1', [finalTargetBranchId]);
             if (bRes.rows.length > 0) finalTargetBranchName = bRes.rows[0].name;
-          } catch (_) {}
+          } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
         } else if (!finalTargetBranchId && finalTargetBranchName) {
           try {
             const bRes = await db.query('SELECT id FROM public.outstock_branches WHERE LOWER(name) = LOWER($1)', [finalTargetBranchName.trim()]);
             if (bRes.rows.length > 0) finalTargetBranchId = bRes.rows[0].id;
-          } catch (_) {}
+          } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
         }
       }
 
@@ -3055,7 +3165,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         if (bRes.rows.length > 0 && bRes.rows[0].name) {
           currentBranchName = bRes.rows[0].name;
         }
-      } catch (_) {}
+      } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
 
       const fullOrder = {
         id: orderId,
@@ -3218,7 +3328,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                       break;
                     }
                   }
-                } catch (_) {}
+                } catch (_) { /* intentional: safe fallback */ }
               }
             }
           }
@@ -3876,7 +3986,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                   break;
                 }
               }
-            } catch (_) {}
+            } catch (_) { /* intentional: safe fallback */ }
           }
         }
       }
@@ -3930,9 +4040,18 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           );
           const existingItems = existingItemsRes.rows;
 
-          const isApproved = (itm) => {
+          const isDecidedOrProtected = (itm) => {
             const s = String(itm.item_status || '').toLowerCase();
-            return s === 'available_by_procurement' || s === 'delivered' || s === 'available';
+            return [
+              'available_by_procurement',
+              'available',
+              'delivered',
+              'in_preparation',
+              'unavailable_in_market',
+              'unavailable',
+              'cancelled_by_customer',
+              'returned'
+            ].includes(s);
           };
 
           const submittedWithId = items.filter((it) => it.id).map((it) => String(it.id));
@@ -3955,15 +4074,31 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             if (it.id) {
               const matchedExisting = existingItems.find((ex) => String(ex.id) === String(it.id));
               if (matchedExisting) {
-                // إذا كان الصنف معتمداً، نتركه كما هو دون تعديل حماية للطلب
-                if (isApproved(matchedExisting)) {
-                  continue;
-                }
                 const oldName = String(matchedExisting.medication_name || '').trim();
                 const newName = String(it.medicationName || '').trim();
                 const oldQty = parseInt(matchedExisting.quantity || 1, 10);
                 const isNameDiff = oldName.toLowerCase() !== newName.toLowerCase();
                 const isQtyDiff = oldQty !== qty;
+
+                // 🛡️ حماية سيادية للقرارات: إذا كان الصنف معتمداً أو اتُخذ فيه قرار سارٍ ولم يتغير اسمه، نحافظ على قراره وحالته بالكامل
+                if (isDecidedOrProtected(matchedExisting) && !isNameDiff) {
+                  // إذا تغيرت الكمية أو السعر فقط، نحدث السعر والكمية مع الحفاظ الصارم على حالة البند وقرار المشتريات
+                  if (isQtyDiff || price !== parseFloat(matchedExisting.unit_price || 0)) {
+                    await db.query(`
+                      UPDATE public.outstock_order_items
+                      SET quantity = $1,
+                          unit_price = $2,
+                          total_price = $3,
+                          is_price_estimated = $4,
+                          price_min = $5,
+                          price_max = $6,
+                          updated_at = CURRENT_TIMESTAMP
+                      WHERE id = $7 AND order_id = $8
+                    `, [qty, price, total, isEst, pMin, pMax, matchedExisting.id, orderId]);
+                  }
+                  continue;
+                }
+
                 if (isNameDiff || isQtyDiff) {
                   modifiedItems.push({
                     changeType: isNameDiff ? 'modified' : 'quantity_changed',
@@ -3978,7 +4113,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                   });
                 }
 
-                // الصنف غير متوفر أو معلق: نحدثه ونعيده كـ pending لإدارة المشتريات
+                // صنف معلق أو تغير اسمه بالكامل: يعاد كـ pending لإدارة المشتريات
                 await db.query(`
                   UPDATE public.outstock_order_items
                   SET medication_name = $1,
@@ -4039,7 +4174,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
           // ب) حذف أي صنف غير معتمد تم حذفه من قبل المستخدم
           for (const ex of existingItems) {
-            if (!isApproved(ex) && !submittedWithId.includes(String(ex.id))) {
+            if (!isDecidedOrProtected(ex) && !submittedWithId.includes(String(ex.id))) {
               modifiedItems.push({
                 changeType: 'removed',
                 medicationName: ex.medication_name,
@@ -4128,7 +4263,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             if (bRes.rows.length > 0 && bRes.rows[0].name) {
               branchDisplayName = bRes.rows[0].name;
             }
-          } catch (_) {}
+          } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
 
           const allCurrentRes = await db.query(
             'SELECT medication_name, quantity, unit_type, item_type FROM public.outstock_order_items WHERE order_id = $1 AND (pruned_from_bill = false OR pruned_from_bill IS NULL) ORDER BY created_at ASC',
@@ -4381,7 +4516,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           if (bRes.rows.length > 0 && bRes.rows[0].name) {
             branchDisplayName = bRes.rows[0].name;
           }
-        } catch (_) {}
+        } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
 
         sendOrderModificationWhatsAppNotification({
           order: { ...existingOrder, paid_amount: paid, remaining_amount: remaining, net_amount: netAmount },
@@ -4938,7 +5073,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             branchName: effBranchName
           }).catch((err) => console.warn('[Wallet Adjust WA Warn]:', err?.message));
         }
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
 
       res.json({
         success: true,
@@ -4949,7 +5084,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         receiptNumber: genReceiptNum
       });
     } catch (err) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
+      try { await client.query('ROLLBACK'); } catch (_) { /* intentional: safe rollback */ }
       client.release();
       res.status(500).json({ success: false, error: err.message });
     }
@@ -5848,7 +5983,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       let qrCodeImage = null;
       try {
         qrCodeImage = await QRCode.toDataURL(qrData, { width: 220, margin: 1 });
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
 
       res.json({
         success: true,
@@ -5964,7 +6099,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             const personalizedMsg = message.replace(/{customer_name}/g, c.full_name);
             await sendOutstockWhatsApp({ phone: c.whatsapp_phone, message: personalizedMsg });
             sentCount++;
-          } catch (_) {}
+          } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
         }
       }
       res.json({ success: true, message: `تم إرسال الحملة الترويجية لـ ${sentCount} عميل بنجاح`, sentCount });
@@ -6005,7 +6140,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             return true;
           }
         }
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
     }
 
     // 3. فحص مالك النظام out في outstock_users
@@ -6017,7 +6152,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           return true;
         }
       }
-    } catch (_) {}
+    } catch (_) { /* intentional: safe fallback */ }
 
     // 4. فحص إعدادات المنظومة الرئيسية وملاك الـ HR
     try {
@@ -6034,7 +6169,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         });
         if (match) return true;
       }
-    } catch (_) {}
+    } catch (_) { /* intentional: safe fallback */ }
 
     return false;
   };
@@ -6296,7 +6431,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       const backupDir = path.resolve(process.cwd(), 'backups', 'outstock');
       try {
         fs.mkdirSync(backupDir, { recursive: true });
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
       const backupFilePath = path.join(backupDir, `${backupId}.json`);
       const backupJsonStr = JSON.stringify(backupPayload);
       fs.writeFileSync(backupFilePath, backupJsonStr, 'utf8');
@@ -6327,26 +6462,26 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
         // حذف السجلات المرتبطة بالطلبات بالترتيب لتجنب أي قيود Foreign Keys
         await client.query('DELETE FROM public.outstock_order_complaints');
-        try { await client.query('DELETE FROM public.outstock_order_returns'); } catch (_) {}
-        try { await client.query('DELETE FROM public.outstock_order_receipt_items'); } catch (_) {}
+        try { await client.query('DELETE FROM public.outstock_order_returns'); } catch (_) { /* intentional: table may not exist */ }
+        try { await client.query('DELETE FROM public.outstock_order_receipt_items'); } catch (_) { /* intentional: table may not exist */ }
         await client.query('DELETE FROM public.outstock_order_receipts');
         await client.query('DELETE FROM public.outstock_branch_sales');
-        try { await client.query('DELETE FROM public.outstock_branch_withdrawals'); } catch (_) {}
-        try { await client.query('DELETE FROM public.outstock_medication_requests'); } catch (_) {}
+        try { await client.query('DELETE FROM public.outstock_branch_withdrawals'); } catch (_) { /* intentional: table may not exist */ }
+        try { await client.query('DELETE FROM public.outstock_medication_requests'); } catch (_) { /* intentional: table may not exist */ }
         await client.query('DELETE FROM public.outstock_deficiencies');
         await client.query('DELETE FROM public.outstock_order_items');
         await client.query('DELETE FROM public.outstock_orders');
 
         // إذا كان التصفير شاملاً لدورة العمل التشغيلية بالكامل
         if (scope === 'full_operational') {
-          try { await client.query('DELETE FROM public.outstock_supplier_invoice_items'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_supplier_invoices'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_supplier_payments'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_customer_wallet_transactions'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_branch_stock'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_pharmafly_branch_stock'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_pharmafly_sync_logs'); } catch (_) {}
-          try { await client.query('DELETE FROM public.outstock_isupply_market_feeds'); } catch (_) {}
+          try { await client.query('DELETE FROM public.outstock_supplier_invoice_items'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_supplier_invoices'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_supplier_payments'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_customer_wallet_transactions'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_branch_stock'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_pharmafly_branch_stock'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_pharmafly_sync_logs'); } catch (_) { /* intentional: table may not exist */ }
+          try { await client.query('DELETE FROM public.outstock_isupply_market_feeds'); } catch (_) { /* intentional: table may not exist */ }
         }
 
         // تصفير عداد طلبات العملاء مع الحفاظ الكامل على بيانات العملاء وأرقام هواتفهم
@@ -6471,7 +6606,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         try {
           const raw = fs.readFileSync(record.file_path, 'utf8');
           backupPayload = JSON.parse(raw);
-        } catch (_) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
 
       if (!backupPayload) {
@@ -6521,7 +6656,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         try {
           const raw = fs.readFileSync(record.file_path, 'utf8');
           backupPayload = JSON.parse(raw);
-        } catch (_) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
 
       if (!backupPayload || !backupPayload.tables) {
@@ -6536,12 +6671,12 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
         // حذف السجلات الحالية تمهيداً للاستعادة النظيفة
         await client.query('DELETE FROM public.outstock_order_complaints');
-        try { await client.query('DELETE FROM public.outstock_order_returns'); } catch (_) {}
-        try { await client.query('DELETE FROM public.outstock_order_receipt_items'); } catch (_) {}
+        try { await client.query('DELETE FROM public.outstock_order_returns'); } catch (_) { /* intentional: table may not exist */ }
+        try { await client.query('DELETE FROM public.outstock_order_receipt_items'); } catch (_) { /* intentional: table may not exist */ }
         await client.query('DELETE FROM public.outstock_order_receipts');
         await client.query('DELETE FROM public.outstock_branch_sales');
-        try { await client.query('DELETE FROM public.outstock_branch_withdrawals'); } catch (_) {}
-        try { await client.query('DELETE FROM public.outstock_medication_requests'); } catch (_) {}
+        try { await client.query('DELETE FROM public.outstock_branch_withdrawals'); } catch (_) { /* intentional: table may not exist */ }
+        try { await client.query('DELETE FROM public.outstock_medication_requests'); } catch (_) { /* intentional: table may not exist */ }
         await client.query('DELETE FROM public.outstock_deficiencies');
         await client.query('DELETE FROM public.outstock_order_items');
         await client.query('DELETE FROM public.outstock_orders');
@@ -6608,7 +6743,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 ON CONFLICT (id) DO NOTHING
               `, [r.id, r.receipt_number, r.branch_id, r.supplier_id, r.total_amount, r.paid_amount, r.status, r.created_at]);
-            } catch (_) {}
+            } catch (_) { /* intentional: safe fallback */ }
           }
         }
 
@@ -6621,7 +6756,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (id) DO NOTHING
               `, [s.id, s.order_id, s.branch_id, s.customer_id, s.sale_amount, s.payment_method, s.created_at]);
-            } catch (_) {}
+            } catch (_) { /* intentional: safe fallback */ }
           }
         }
 
@@ -6634,7 +6769,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                 SET total_orders_count = $1, wallet_balance = COALESCE($2, wallet_balance)
                 WHERE id = $3
               `, [c.total_orders_count || 0, c.wallet_balance || 0, c.id]);
-            } catch (_) {}
+            } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
           }
         }
 
@@ -6723,7 +6858,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         try {
           const parsed = JSON.parse(selectedItemsJson);
           specificMedicationName = parsed.map(p => p.medicationName).filter(Boolean).join('، ');
-        } catch (_) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
       if (specificItemId && !specificMedicationName) {
         const matchedItem = itemsRes.rows.find(it => String(it.id) === String(specificItemId));
@@ -6948,7 +7083,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                     return `  ${idx + 1}. ${it.medication_name} (${it.quantity} ${uLabel})`;
                   }).join('\n');
                 }
-              } catch (_) {}
+              } catch (_) { /* intentional: safe fallback */ }
 
               const waMsg = `💬 *رد وتوضيح إدارة المشتريات على شكوى الفرع*\n` +
                             `🏢 *الفرع المصعد:* ${updatedComplaint.branch_name}\n` +
@@ -7347,6 +7482,27 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         console.warn('[Pending Returns Count Warn]:', retErr?.message);
       }
 
+      // 8. عدد الأصناف غير المتوفرة بالسوق حالياً (عجز سوقي)
+      let marketUnavailableItemsCount = 0;
+      try {
+        let unavailSql = `
+          SELECT COUNT(DISTINCT i.id) as count
+          FROM public.outstock_order_items i
+          JOIN public.outstock_orders o ON i.order_id = o.id
+          WHERE i.item_status = 'unavailable'
+            AND COALESCE(i.pruned_from_bill, false) = false
+        `;
+        if (isCosmeticsOfficer) {
+          unavailSql += ` AND i.item_type = 'cosmetics'`;
+        } else if (['procurement_manager', 'procurement_officer', 'procurement'].includes(user.role) || req.query.category_scope === 'medication' || req.query.categoryScope === 'medication') {
+          unavailSql += ` AND COALESCE(i.item_type, 'medication') = 'medication'`;
+        }
+        const unavailRes = await db.query(unavailSql);
+        marketUnavailableItemsCount = parseInt(unavailRes.rows[0]?.count || 0, 10);
+      } catch (uErr) {
+        console.warn('[Market Unavailable Count Warn]:', uErr?.message);
+      }
+
       const summaryData = {
         pendingBranchOrdersCount,
         pendingInquiriesCount,
@@ -7357,7 +7513,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         procurementPendingComplaintsCount,
         branchPendingComplaintsCount,
         pendingReturnsCount,
-        branchPendingReturnsCount
+        branchPendingReturnsCount,
+        marketUnavailableItemsCount
       };
 
       res.json({
@@ -7457,7 +7614,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                END as branch_name,
                SUM(i.quantity) as total_requested_qty,
                COUNT(DISTINCT o.id) as orders_count,
-               MAX(NULLIF(COALESCE(i.image_url, o.medication_image_url), '')) as medication_image_url,
+               MAX(CASE 
+                 WHEN COALESCE(i.image_url, o.medication_image_url) IS NULL OR COALESCE(i.image_url, o.medication_image_url) = '' THEN NULL
+                 WHEN COALESCE(i.image_url, o.medication_image_url) LIKE 'http%' THEN COALESCE(i.image_url, o.medication_image_url)
+                 ELSE ('/api/outstock/order-items/' || i.id || '/image')
+               END) as medication_image_url,
                MAX(NULLIF(i.item_link, '')) as item_link,
                json_agg(json_build_object(
                  'itemId', i.id,
@@ -7486,9 +7647,18 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                  'createdAt', o.created_at,
                  'sentToProcurementAt', COALESCE(i.sent_to_procurement_at, o.created_at),
                  'customerName', CASE WHEN o.order_type = 'branch' THEN 'طلب خاص برصيد الفرع' ELSE 'طلب عميل نقدي' END,
-                 'imageUrl', i.image_url,
+                 'hasImage', (COALESCE(i.image_url, o.medication_image_url) IS NOT NULL AND COALESCE(i.image_url, o.medication_image_url) <> ''),
+                 'imageUrl', CASE 
+                   WHEN i.image_url IS NULL OR i.image_url = '' THEN NULL
+                   WHEN i.image_url LIKE 'http%' THEN i.image_url
+                   ELSE ('/api/outstock/order-items/' || i.id || '/image')
+                 END,
                  'itemLink', i.item_link,
-                 'medicationImageUrl', COALESCE(i.image_url, o.medication_image_url)
+                 'medicationImageUrl', CASE 
+                   WHEN COALESCE(i.image_url, o.medication_image_url) IS NULL OR COALESCE(i.image_url, o.medication_image_url) = '' THEN NULL
+                   WHEN COALESCE(i.image_url, o.medication_image_url) LIKE 'http%' THEN COALESCE(i.image_url, o.medication_image_url)
+                   ELSE ('/api/outstock/order-items/' || i.id || '/image')
+                 END
                )) as item_details
         FROM public.outstock_order_items i
         JOIN public.outstock_orders o ON i.order_id = o.id
@@ -7516,9 +7686,57 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
       const result = await db.query(query, params);
 
+      // استخراج أعلى خصم ومورد مطابق لكل صنف مجمع (Supplier Best-Price Matcher)
+      const uniqueMedNames = [...new Set((result.rows || []).map(r => String(r.medication_name || '').trim()).filter(Boolean))];
+      const bestSuppliersMap = new Map();
+
+      if (uniqueMedNames.length > 0) {
+        try {
+          const suppDiscRes = await db.query(`
+            SELECT DISTINCT ON (TRIM(itm.medication_name))
+              TRIM(itm.medication_name) as medication_name,
+              s.id as supplier_id,
+              s.name as supplier_name,
+              s.supplier_code,
+              itm.discount_percent,
+              itm.unit_price,
+              COALESCE(itm.public_price, itm.unit_price * 1.25) as public_price,
+              (COALESCE(itm.public_price, itm.unit_price * 1.25) - itm.unit_price) as savings_per_pack
+            FROM public.outstock_supplier_invoice_items itm
+            JOIN public.outstock_supplier_invoices i ON itm.invoice_id = i.id
+            JOIN public.outstock_suppliers s ON i.supplier_id = s.id
+            WHERE TRIM(itm.medication_name) = ANY($1) AND itm.discount_percent > 0
+            ORDER BY TRIM(itm.medication_name), itm.discount_percent DESC
+          `, [uniqueMedNames]);
+
+          suppDiscRes.rows.forEach(r => {
+            bestSuppliersMap.set(r.medication_name.toLowerCase(), {
+              supplierId: r.supplier_id,
+              supplierName: r.supplier_name,
+              supplierCode: r.supplier_code,
+              discountPercent: parseFloat(Number(r.discount_percent || 0).toFixed(2)),
+              unitPrice: parseFloat(Number(r.unit_price || 0).toFixed(2)),
+              publicPrice: parseFloat(Number(r.public_price || 0).toFixed(2)),
+              savingsPerPack: parseFloat(Number(r.savings_per_pack || 0).toFixed(2))
+            });
+          });
+        } catch (e) {
+          console.warn('[Supplier Best-Price Matcher query warning]:', e.message);
+        }
+      }
+
+      // إرفاق بيانات المورد الأفضل بكل صنف مجمع
+      const aggregatedWithBestSupplier = (result.rows || []).map(row => {
+        const key = String(row.medication_name || '').trim().toLowerCase();
+        return {
+          ...row,
+          bestSupplierMatch: bestSuppliersMap.get(key) || null
+        };
+      });
+
       // استخراج قائمة الطلبات الفردية التفصيلية (Individual Branch Requests)
       const individualOrders = [];
-      (result.rows || []).forEach(group => {
+      aggregatedWithBestSupplier.forEach(group => {
         (group.item_details || []).forEach(d => {
           individualOrders.push({
             ...d,
@@ -7526,7 +7744,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             unitType: group.unit_type,
             itemType: group.item_type,
             branchId: group.branch_id,
-            branchName: group.branch_name
+            branchName: group.branch_name,
+            bestSupplierMatch: group.bestSupplierMatch
           });
         });
       });
@@ -7534,7 +7753,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
       res.json({
         success: true,
-        aggregated: result.rows,
+        aggregated: aggregatedWithBestSupplier,
         individualOrders,
         totalItemsCount: individualOrders.length
       });
@@ -7742,7 +7961,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                END,
                updated_at = CURRENT_TIMESTAMP
            FROM public.outstock_orders o
-           WHERE i.order_id = o.id AND (i.medication_name ILIKE $1 OR i.medication_name = $1) AND i.item_status = 'pending'
+           WHERE i.order_id = o.id AND (i.medication_name ILIKE $1 OR i.medication_name = $1) AND i.item_status IN ('pending', 'pending_procurement', 'in_preparation')
            ${branchClause}
            RETURNING i.id, o.branch_id`,
           params
@@ -7785,7 +8004,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             })
           ]
         );
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
 
       // 4. بث لحظي عبر Socket.io لكافة شاشات المشتريات ومسؤولي التجميل والفروع
       broadcastOutstock('outstock:item_type_converted', {
@@ -9641,7 +9860,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           if (medCheck.rows.length > 0) {
             finalItemType = medCheck.rows[0].item_type || (medCheck.rows[0].category?.includes('تجميل') ? 'cosmetics' : 'medication');
           }
-        } catch (_) {}
+        } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
       }
       if (!finalItemType) {
         const cat = (req.body?.category || finalRequestedData?.category || medicationName || '');
@@ -9883,6 +10102,57 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       });
 
       res.json({ success: true, message: 'تم تحويل الاستعلام إلى طلب عميل بنجاح 🛍️' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 💄 تحويل نوع الصنف بالاستعلام/المعاملة بين أدوية ومستحضرات تجميل
+  app.put('/api/outstock/medication-requests/:id/convert-type', authMiddleware, async (req, res) => {
+    try {
+      const reqId = req.params.id;
+      const { targetItemType = 'cosmetics', updateCatalog = true } = req.body || {};
+
+      if (!['cosmetics', 'medication'].includes(targetItemType)) {
+        return res.status(400).json({ success: false, error: 'نوع الصنف المستهدف غير صالح' });
+      }
+
+      const qRes = await db.query('SELECT * FROM public.outstock_medication_requests WHERE id = $1', [reqId]);
+      if (qRes.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'المعاملة غير موجودة' });
+      }
+
+      const reqRow = qRes.rows[0];
+
+      await db.query(`
+        UPDATE public.outstock_medication_requests
+        SET item_type = $1,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+      `, [targetItemType, reqId]);
+
+      if (updateCatalog && reqRow.medication_name) {
+        try {
+          await db.query(`
+            UPDATE public.outstock_catalog
+            SET item_type = $1,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE LOWER(trade_name) = LOWER($2) OR LOWER(scientific_name) = LOWER($2)
+          `, [targetItemType, reqRow.medication_name.trim()]);
+        } catch (_) { /* intentional: safe fallback */ }
+      }
+
+      broadcastOutstock('outstock:requests_updated', {
+        id: reqId,
+        itemType: targetItemType
+      });
+      broadcastOutstock('outstock:refresh_notifications', {});
+
+      res.json({
+        success: true,
+        message: targetItemType === 'cosmetics' ? 'تم تحويل المعاملة بنجاح إلى مسؤول مستحضرات التجميل 💄' : 'تم تحويل المعاملة بنجاح إلى مدير المشتريات 💊',
+        itemType: targetItemType
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -12544,7 +12814,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                 public_price = CASE WHEN EXCLUDED.public_price > public.outstock_medications.public_price THEN EXCLUDED.public_price ELSE public.outstock_medications.public_price END,
                 updated_at = CURRENT_TIMESTAMP
             `, [tradeNameAr, tradeNameEn || tradeNameAr, barcode, pubPrice, packSize]);
-          } catch (e) {}
+          } catch (_) { /* intentional: safe fallback */ }
         }
 
         insertedCount++;
@@ -12917,25 +13187,40 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               address: b.address || 'القاهرة'
             }));
           }
-        } catch (e) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
 
-      // فحص المخزون الفعلي الحقيقي من منظومة المخازن inventory_balances و outstock_branch_stock
+      // فحص المخزون الفعلي الحقيقي من منظومة المخازن inventory_balances ومخازن الفروع الفرعية
       let realStockMap = {};
+      let subWarehouseMap = {};
       try {
         const invStockRes = await db.query(`
-          SELECT loc.branch_id, COALESCE(SUM(b.quantity_on_hand), 0) as total_qty
-          FROM public.inventory_balances b
-          JOIN public.inventory_locations loc ON b.location_id = loc.id
-          JOIN public.outstock_medications m ON b.medication_id = m.id
-          WHERE loc.branch_id IS NOT NULL 
+          SELECT loc.id as location_id, loc.name_ar as location_name, loc.branch_id,
+                 loc.is_sub_warehouse, loc.sub_warehouse_type,
+                 COALESCE(SUM(b.quantity_on_hand), 0) as total_qty
+          FROM public.inventory_locations loc
+          LEFT JOIN public.inventory_balances b ON b.location_id = loc.id
+          LEFT JOIN public.outstock_medications m ON b.medication_id = m.id
             AND (LOWER(m.trade_name_ar) = LOWER($1) OR LOWER(m.trade_name_en) = LOWER($1) OR m.gtin_barcode = $2)
-          GROUP BY loc.branch_id;
+          WHERE loc.branch_id IS NOT NULL AND loc.is_active = true
+          GROUP BY loc.id, loc.name_ar, loc.branch_id, loc.is_sub_warehouse, loc.sub_warehouse_type;
         `, [cleanName, cleanBarcode || '']);
 
         invStockRes.rows.forEach((r) => {
           if (r.branch_id) {
-            realStockMap[r.branch_id] = parseFloat(r.total_qty || 0);
+            const qty = parseFloat(r.total_qty || 0);
+            if (!r.is_sub_warehouse) {
+              realStockMap[r.branch_id] = (realStockMap[r.branch_id] || 0) + qty;
+            } else {
+              if (!subWarehouseMap[r.branch_id]) subWarehouseMap[r.branch_id] = [];
+              subWarehouseMap[r.branch_id].push({
+                locationId: r.location_id,
+                name: r.location_name,
+                type: r.sub_warehouse_type,
+                boxes: Math.floor(Math.max(0, qty)),
+                totalQty: qty
+              });
+            }
           }
         });
 
@@ -12955,7 +13240,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         console.warn('⚠️ [Stock Query Warning in inter-branch]:', stkErr.message);
       }
 
-      // بناء قائمة الأرصدة الواقعية الحقيقية لكل فرع بدون أي أرقام وهمية أو عشوائية
+      // بناء قائمة الأرصدة الواقعية الحقيقية لكل فرع مع تفاصيل المخازن الفرعية
       const branchStockResults = branches.map((b) => {
         const isCurrent = String(b.id) === String(currentBranchId);
         const actualBoxes = realStockMap[b.id] !== undefined ? parseFloat(realStockMap[b.id]) : 0;
@@ -12970,7 +13255,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           isCurrent,
           boxes: wholeBoxes,
           strips: fractionStrips,
-          status: actualBoxes > 5 ? 'high' : actualBoxes > 0 ? 'low' : 'empty'
+          status: actualBoxes > 5 ? 'high' : actualBoxes > 0 ? 'low' : 'empty',
+          subWarehouses: subWarehouseMap[b.id] || []
         };
       });
 
@@ -13113,44 +13399,37 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                 : soldQty;
 
               if (medicationId) {
+                let targetBatchId = item.chosenBatchId || item.selectedBatch?.id || item.batchId || null;
+
+                // إذا كان الصنف مدخلاً يدوياً من العلبة أثناء الأوفلاين
+                if (!targetBatchId && (item.selectedBatch?.batchNumber || item.batchNumber)) {
+                  const bNum = (item.selectedBatch?.batchNumber || item.batchNumber).trim();
+                  const bExp = item.selectedBatch?.expiryDate || item.expiryDate || '2028-12-31';
+                  const genBatchId = `batch_${medicationId}_${bNum.replace(/[^a-zA-Z0-9]/g, '_')}`;
+
+                  await db.query(`
+                    INSERT INTO public.inventory_batches (
+                      id, medication_id, batch_number, expiry_date, cost_price, public_price
+                    ) VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (id) DO NOTHING;
+                  `, [genBatchId, medicationId, bNum, bExp, unitCost, item.unitPrice || 0]);
+
+                  targetBatchId = genBatchId;
+                }
+
                 const ledgerIdempKey = `pos_sale_${branchId}_${invoiceNumber}_${medicationId}_${itIdx}`;
-                const balanceId = `${locId}_${medicationId}_default`;
-
-                // أ) تسجيل حركة بالدفتر المركزي
-                await db.query(`
-                  INSERT INTO public.inventory_ledger (
-                    transaction_id, idempotency_key, movement_type, location_id,
-                    medication_id, batch_id, quantity_base, unit_cost, total_cost,
-                    document_type, document_number, document_id, performed_by_id,
-                    performed_by_name, performed_by_role, notes, created_at
-                  ) VALUES (
-                    $1, $2, 'pos_sale', $3, $4, NULL, -$5, $6, ($5 * $6),
-                    'pos_invoice', $7, $8, $9, $10, 'cashier', 'مبيعات نقاط البيع POS', CURRENT_TIMESTAMP
-                  )
-                  ON CONFLICT (idempotency_key) DO NOTHING;
-                `, [
-                  `tx_${id || Date.now()}`,
-                  ledgerIdempKey,
-                  locId,
+                await deductStockAtomic(db, {
+                  locationId: locId,
                   medicationId,
-                  baseQty,
-                  unitCost,
-                  invoiceNumber,
-                  id,
-                  cashierEmpCode || cashierId || 'pos',
-                  cashierName || 'كاشير الفرع'
-                ]);
-
-                // ب) تحديث رصيد الصنف اللحظي (يدعم المخزون السالب المؤقت لمبيعات الأوفلاين)
-                await db.query(`
-                  INSERT INTO public.inventory_balances (
-                    id, location_id, medication_id, batch_id, quantity_on_hand, avg_unit_cost, last_movement_at, updated_at
-                  ) VALUES ($1, $2, $3, NULL, -$4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                  ON CONFLICT (location_id, medication_id, batch_id) DO UPDATE SET
-                    quantity_on_hand = public.inventory_balances.quantity_on_hand + EXCLUDED.quantity_on_hand,
-                    last_movement_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP;
-                `, [balanceId, locId, medicationId, baseQty, unitCost]);
+                  quantity: baseQty,
+                  specifiedBatchId: targetBatchId,
+                  documentType: 'pos_invoice',
+                  documentNumber: invoiceNumber,
+                  idempotencyKey: ledgerIdempKey,
+                  user: { id: cashierEmpCode || cashierId || 'pos', name: cashierName || 'كاشير الفرع', role: 'cashier' },
+                  allowNegative: true,
+                  notes: item.isProvisionalStock ? 'بيع مؤقت لحين المزامنة' : 'مبيعات نقاط البيع POS'
+                });
               }
             } catch (dedErr) {
               console.warn('[POS Sync Stock Deduction Warning]:', dedErr.message);
@@ -13416,6 +13695,413 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       res.status(500).json({ success: false, error: err.message });
     }
   });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 🌟 [OUTSTOCK AI SUITE]: المنظومات الذكية الأربعة
+  // ───────────────────────────────────────────────────────────────────────────
+
+  // 1. فحص وقراءة صورة الروشتة والأدوية بالرؤية الحاسوبية (Gemini Vision OCR Reader)
+  app.post('/api/outstock/ai/scan-prescription', authMiddleware, async (req, res) => {
+    try {
+      const { imageBase64, mimeType = 'image/jpeg' } = req.body || {};
+      if (!imageBase64) {
+        return res.status(400).json({ success: false, error: 'صورة الروشتة أو علبة الدواء مطلوبة للفحص' });
+      }
+
+      // جلب مفتاح Gemini API من قاعدة البيانات أو البيئة
+      let apiKey = process.env.GEMINI_API_KEY || '';
+      try {
+        const cfgRes = await db.query("SELECT config_value FROM public.developer_system_config WHERE config_key = 'main_config'");
+        if (cfgRes.rows.length > 0 && cfgRes.rows[0].config_value?.gemini_api_key) {
+          apiKey = cfgRes.rows[0].config_value.gemini_api_key;
+        }
+      } catch (err) { console.warn("⚠️ [Outstock Audit Warn]:", err.message); /* intentional: non-fatal */ }
+
+      if (!apiKey) {
+        return res.status(400).json({
+          success: false,
+          error: 'مفتاح Google Gemini API غير مضبوط بالسيرفر. يرجى تفعيله من بوابة المطور.'
+        });
+      }
+
+      let cleanBase64 = imageBase64;
+      let detectedMime = mimeType;
+      if (cleanBase64.includes(';base64,')) {
+        const parts = cleanBase64.split(';base64,');
+        detectedMime = parts[0].replace('data:', '') || mimeType;
+        cleanBase64 = parts[1];
+      }
+
+      const promptText = `أنت خبير صيدلي واستشاري قراءة وتدقيق الروشتات الطبية المكتوبة بخط اليد وعلب ومستحضرات الأدوية والتجميل.
+قم بفحص هذه الصورة واستخراج كافة أسماء الأدوية والمستحضرات المكتوبة فيها بدقة عالية جداً.
+فك شفرة خط يد الطبيب واعتمد أسماء الأدوية المتداولة في السوق المصري والعربي.
+أرجع النتيجة حصراً بصيغة JSON التالية الصالحة مباشرة لـ JSON.parse وبدون أي علامات markdown إضافية:
+{
+  "patientName": "اسم المريض إن وجد بالروشتة أو null",
+  "doctorSpecialty": "تخصص الطبيب أو العيادة إن وجد أو null",
+  "notes": "أي تشخيص أو تعليمات عامة مدونة",
+  "items": [
+    {
+      "medicationName": "اسم الصنف التجاري أو العلمي الصحيح بالإنجليزية أو العربية",
+      "form": "أقراص أو كبسولات أو شراب أو مرهم أو حقن أو قطرة أو كريم أو لوشن",
+      "dosageInstructions": "طريقة الاستخدام والجرعة إن وجدت مثلا: قرص بعد الأكل كل 12 ساعة",
+      "quantity": 1,
+      "itemType": "medication"
+    }
+  ]
+}
+إذا كان الصنف مستحضر تجميل أو شامبو أو غسول بشرة أو واقي شمس، اجعل itemType قيمته "cosmetics"، وإلا اجعلها "medication".`;
+
+      const candidateModels = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+      let lastErr = null;
+      let parsedData = null;
+
+      for (const model of candidateModels) {
+        try {
+          const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+          const bodyPayload = {
+            contents: [
+              {
+                parts: [
+                  { text: promptText },
+                  {
+                    inlineData: {
+                      mimeType: detectedMime,
+                      data: cleanBase64
+                    }
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: "application/json"
+            }
+          };
+
+          const apiResp = await fetch(geminiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyPayload)
+          });
+
+          if (!apiResp.ok) {
+            const errTxt = await apiResp.text();
+            lastErr = new Error(`Gemini ${model} HTTP ${apiResp.status}: ${errTxt.slice(0, 120)}`);
+            continue;
+          }
+
+          const resJson = await apiResp.json();
+          const rawText = resJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (rawText) {
+            let sanitized = rawText.trim();
+            if (sanitized.startsWith('```json')) sanitized = sanitized.replace(/^```json/, '').replace(/```$/, '').trim();
+            else if (sanitized.startsWith('```')) sanitized = sanitized.replace(/^```/, '').replace(/```$/, '').trim();
+            parsedData = JSON.parse(sanitized);
+            break;
+          }
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+
+      if (!parsedData || !Array.isArray(parsedData.items)) {
+        throw new Error(lastErr?.message || 'لم يتمكن الذكاء الاصطناعي من استخراج أدوية من الصورة');
+      }
+
+      res.json({
+        success: true,
+        patientName: parsedData.patientName || null,
+        doctorSpecialty: parsedData.doctorSpecialty || null,
+        notes: parsedData.notes || '',
+        items: parsedData.items,
+        detectedCount: parsedData.items.length
+      });
+    } catch (err) {
+      console.warn('[Gemini Vision OCR Error]:', err.message);
+      res.status(500).json({ success: false, error: `فشل فحص الروشتة بالذكاء الاصطناعي: ${err.message}` });
+    }
+  });
+
+  // 2. اقتراح الفروع المتوفر بها رصيد للصنف للتحويل الفوري (Smart Stock Transfer Matcher)
+  app.get('/api/outstock/transfer-suggestions', authMiddleware, async (req, res) => {
+    try {
+      const { medicationName, excludeBranchId } = req.query;
+      const cleanMed = String(medicationName || '').trim();
+      if (!cleanMed || cleanMed.length < 2) {
+        return res.json({ success: true, matches: [] });
+      }
+
+      // تجهيز مصطلحات البحث الذكية لدعم الأسماء المركبة (عربي / إنجليزي / الاسم الأساسي بدون تفاصيل العبوة)
+      const searchTerms = new Set();
+      searchTerms.add(cleanMed);
+
+      // استخراج الاسم قبل الأقواس (مثلاً: "بوننا 3 - 10 اكياس" من "بوننا 3 - 10 اكياس (bonna 3 - 10 sachets)")
+      const parenMatch = cleanMed.match(/^([^(]+)\s*\(([^)]+)\)/);
+      if (parenMatch) {
+        const beforeParen = parenMatch[1].trim();
+        const insideParen = parenMatch[2].trim();
+        if (beforeParen.length >= 2) searchTerms.add(beforeParen);
+        if (insideParen.length >= 2) searchTerms.add(insideParen);
+      }
+
+      // استخراج الاسم الأساسي قبل الشرطة (مثلاً: "بوننا 3" من "بوننا 3 - 10 اكياس")
+      const dashParts = cleanMed.split(/\s*[-–—]\s*/);
+      if (dashParts.length > 1 && dashParts[0].trim().length >= 2) {
+        searchTerms.add(dashParts[0].trim());
+      }
+
+      const termConditions = [];
+      const params = [];
+      let paramIdx = 1;
+
+      for (const term of searchTerms) {
+        const sanitized = term.replace(/[%_]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (sanitized.length >= 2) {
+          termConditions.push(`s.medication_name ILIKE $${paramIdx}`);
+          params.push(`%${sanitized}%`);
+          paramIdx++;
+
+          // مطابقة عكسية إذا كان اسم الصنف في المخزون أقصر وموجوداً داخل جملة البحث
+          if (sanitized.length >= 4) {
+            termConditions.push(`($${paramIdx} ILIKE ('%' || TRIM(s.medication_name) || '%') AND LENGTH(TRIM(s.medication_name)) >= 3)`);
+            params.push(sanitized);
+            paramIdx++;
+          }
+        }
+      }
+
+      if (termConditions.length === 0) {
+        return res.json({ success: true, matches: [] });
+      }
+
+      let query = `
+        SELECT 
+          s.id,
+          s.branch_id,
+          COALESCE(b.name, s.branch_id) as branch_name,
+          s.medication_name,
+          s.unit_type,
+          s.available_quantity,
+          COALESCE(NULLIF(s.unit_price, 0), m.unit_price, m.public_price, 0.00) as unit_price,
+          s.updated_at
+        FROM public.outstock_branch_stock s
+        LEFT JOIN public.outstock_branches b ON s.branch_id = b.id
+        LEFT JOIN public.outstock_medications m ON (
+          LOWER(TRIM(m.trade_name_ar)) = LOWER(TRIM(s.medication_name))
+          OR LOWER(TRIM(m.trade_name_en)) = LOWER(TRIM(s.medication_name))
+        )
+        WHERE (${termConditions.join(' OR ')})
+          AND s.available_quantity > 0
+      `;
+
+      if (excludeBranchId && String(excludeBranchId).trim()) {
+        params.push(String(excludeBranchId).trim());
+        query += ` AND s.branch_id <> $${paramIdx}`;
+        paramIdx++;
+      }
+
+      query += ` ORDER BY s.available_quantity DESC LIMIT 6`;
+
+      const result = await db.query(query, params);
+      res.json({
+        success: true,
+        matches: result.rows.map(r => ({
+          branch_id: r.branch_id,
+          branch_name: r.branch_name,
+          branchId: r.branch_id,
+          branchName: r.branch_name,
+          medication_name: r.medication_name,
+          medicationName: r.medication_name,
+          available_quantity: parseInt(r.available_quantity, 10),
+          availableQuantity: parseInt(r.available_quantity, 10),
+          unit_price: parseFloat(Number(r.unit_price || 0).toFixed(2)),
+          unitPrice: parseFloat(Number(r.unit_price || 0).toFixed(2)),
+          unit_type: r.unit_type || 'علبة',
+          unitType: r.unit_type || 'علبة'
+        }))
+      });
+    } catch (err) {
+      console.warn('⚠️ [Transfer Suggestions Error]:', err.message);
+      res.status(500).json({ success: false, error: err.message, matches: [] });
+    }
+  });
+
+  // 3. التنبؤ الاستباقي بنواقص الأدوية ومعدل السحب (AI Predictive Restocking)
+  app.get('/api/outstock/predictive/restock-suggestions', authMiddleware, async (req, res) => {
+    try {
+      const { branchId, limit = 40 } = req.query;
+
+      // أ) تحليل استهلاك النواقص والطلبات للفرع خلال آخر 30 يوماً
+      let demandSql = `
+        SELECT 
+          TRIM(i.medication_name) as medication_name,
+          COALESCE(i.item_type, 'medication') as item_type,
+          COALESCE(i.unit_type, 'علبة') as unit_type,
+          COUNT(i.id) as request_count,
+          SUM(COALESCE(i.quantity, 1)) as total_units_requested,
+          MAX(o.created_at) as last_requested_at
+        FROM public.outstock_order_items i
+        JOIN public.outstock_orders o ON i.order_id = o.id
+        WHERE o.created_at >= CURRENT_DATE - INTERVAL '30 days'
+      `;
+      const demandParams = [];
+      if (branchId && branchId !== 'all') {
+        demandParams.push(branchId);
+        demandSql += ` AND (o.branch_id = $1 OR o.delivery_target_branch_id = $1)`;
+      }
+      demandSql += ` GROUP BY TRIM(i.medication_name), COALESCE(i.item_type, 'medication'), COALESCE(i.unit_type, 'علبة') ORDER BY total_units_requested DESC LIMIT 150`;
+
+      const demandRes = await db.query(demandSql, demandParams);
+      if (demandRes.rows.length === 0) {
+        return res.json({ success: true, suggestions: [], summary: { totalCritical: 0, totalHigh: 0, totalModerate: 0 } });
+      }
+
+      // ب) فحص الرصيد الحالي المتوفر في مخزون الفرع لكل صنف
+      const medNames = demandRes.rows.map(r => r.medication_name);
+      let stockSql = `
+        SELECT 
+          TRIM(medication_name) as medication_name,
+          SUM(available_quantity) as current_stock,
+          COALESCE(AVG(unit_price), 0.00) as avg_price
+        FROM public.outstock_branch_stock
+        WHERE TRIM(medication_name) = ANY($1)
+      `;
+      const stockParams = [medNames];
+      if (branchId && branchId !== 'all') {
+        stockParams.push(branchId);
+        stockSql += ` AND branch_id = $2`;
+      }
+      stockSql += ` GROUP BY TRIM(medication_name)`;
+      const stockRes = await db.query(stockSql, stockParams);
+      const stockMap = new Map();
+      stockRes.rows.forEach(r => {
+        stockMap.set(r.medication_name.toLowerCase(), {
+          stock: parseInt(r.current_stock || 0, 10),
+          price: parseFloat(Number(r.avg_price || 0).toFixed(2))
+        });
+      });
+
+      // ج) حساب معدل السحب اليومي وتوقع الأيام المتبقية
+      const suggestions = [];
+      demandRes.rows.forEach(row => {
+        const medKey = row.medication_name.toLowerCase();
+        const currentStockData = stockMap.get(medKey) || { stock: 0, price: 0 };
+        const currentStock = currentStockData.stock;
+        const totalUnits = parseInt(row.total_units_requested || 1, 10);
+        const dailyBurnRate = totalUnits / 30;
+
+        const daysRemaining = dailyBurnRate > 0 ? Math.floor(currentStock / dailyBurnRate) : 999;
+
+        if (daysRemaining <= 7 || currentStock === 0) {
+          let urgency = 'MODERATE';
+          if (currentStock === 0 || daysRemaining <= 1) {
+            urgency = 'CRITICAL';
+          } else if (daysRemaining <= 3) {
+            urgency = 'HIGH';
+          }
+
+          const suggestedReorderQty = Math.max(3, Math.ceil(dailyBurnRate * 14));
+
+          suggestions.push({
+            medicationName: row.medication_name,
+            itemType: row.item_type,
+            unitType: row.unit_type,
+            currentStock,
+            monthlyDemand: totalUnits,
+            dailyBurnRate: parseFloat(dailyBurnRate.toFixed(2)),
+            daysRemaining,
+            urgency,
+            suggestedReorderQty,
+            estimatedUnitPrice: currentStockData.price,
+            lastRequestedAt: row.last_requested_at
+          });
+        }
+      });
+
+      const urgencyScore = { CRITICAL: 0, HIGH: 1, MODERATE: 2 };
+      suggestions.sort((a, b) => {
+        if (urgencyScore[a.urgency] !== urgencyScore[b.urgency]) {
+          return urgencyScore[a.urgency] - urgencyScore[b.urgency];
+        }
+        return a.daysRemaining - b.daysRemaining;
+      });
+
+      res.json({
+        success: true,
+        suggestions: suggestions.slice(0, parseInt(limit, 10)),
+        summary: {
+          totalCritical: suggestions.filter(s => s.urgency === 'CRITICAL').length,
+          totalHigh: suggestions.filter(s => s.urgency === 'HIGH').length,
+          totalModerate: suggestions.filter(s => s.urgency === 'MODERATE').length
+        }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 4. تحويل التنبؤ الاستباقي إلى طلب عجز فرع فوري بنقرة واحدة
+  app.post('/api/outstock/predictive/convert-to-order', authMiddleware, async (req, res) => {
+    try {
+      const { branchId, medicationName, quantity, unitType, itemType, pharmacistName } = req.body;
+      if (!branchId || !medicationName) {
+        return res.status(400).json({ success: false, error: 'الفرع واسم الصنف مطلوبان' });
+      }
+
+      const orderId = `ord_pred_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      const orderNumber = `PRD-${Date.now().toString().slice(-6)}`;
+      const qty = parseInt(quantity || 3, 10);
+
+      // إنشاء الطلب في جدول outstock_orders
+      await db.query(`
+        INSERT INTO public.outstock_orders (
+          id, order_number, branch_id, order_type, order_status,
+          responsible_pharmacist, customer_notes, branch_request_reason,
+          created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, 'branch', 'pending_procurement',
+          $4, 'طلب استباقي آلي بناءً على تنبؤات معدل السحب (AI Predictive Restock)', 'نقص وشيك متوقع بناءً على معدل السحب',
+          CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+        )
+      `, [orderId, orderNumber, branchId, pharmacistName || 'النظام الذكي']);
+
+      // إنشاء البند في جدول outstock_order_items
+      const itemId = `itm_pred_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      await db.query(`
+        INSERT INTO public.outstock_order_items (
+          id, order_id, medication_name, quantity, original_quantity,
+          unit_type, item_type, item_status, sent_to_procurement_at,
+          created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $4,
+          $5, $6, 'pending_procurement', CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+        )
+      `, [itemId, orderId, medicationName, qty, unitType || 'علبة', itemType || 'medication']);
+
+      const io = getIO();
+      if (io) {
+        io.emit('outstock:order_created', {
+          orderId,
+          orderNumber,
+          branchId,
+          orderType: 'branch',
+          isPredictive: true,
+          medicationName
+        });
+      }
+
+      res.json({
+        success: true,
+        orderId,
+        orderNumber,
+        message: `تم إنشاء طلب التوريد الاستباقي برقم #${orderNumber} بنجاح وإرساله للمشتريات ⚡`
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
 }
 
 // ── دوال مساعدة لإعادة الحساب وتحديث حالات الطلبات ─────────────────────────
@@ -13564,7 +14250,7 @@ async function getBranchContactInfo(db, branchId) {
         branchPhone = String(waPh || ph || '').trim();
       }
     }
-  } catch (_) {}
+  } catch (_) { /* intentional: safe fallback */ }
 
   // إذا كان الرقم ما زال أرضياً أو غير موجود، نبحث في بيانات الـ HR المحفوظة في app_settings
 
@@ -13582,7 +14268,7 @@ async function getBranchContactInfo(db, branchId) {
           }
         }
       }
-    } catch (_) {}
+    } catch (_) { /* intentional: safe fallback */ }
   }
 
   return { name: branchName, phone: branchPhone };
@@ -13632,7 +14318,7 @@ async function resolveEmployeeCleanName(db, userOrId, fallback = 'إدارة ا�
         .replace(/\s*\(?\s*\d+\s*\)?$/g, '')
         .trim();
     }
-  } catch (_) {}
+  } catch (_) { /* intentional: safe fallback */ }
 
   // البحث في جدول outstock_users
   try {
@@ -13646,7 +14332,7 @@ async function resolveEmployeeCleanName(db, userOrId, fallback = 'إدارة ا�
         .replace(/\s*\(?\s*\d+\s*\)?$/g, '')
         .trim();
     }
-  } catch (_) {}
+  } catch (_) { /* intentional: safe fallback */ }
 
   return (candidateName && !/^\d+$/.test(candidateName.trim())) ? candidateName : fallback;
 }
@@ -13678,7 +14364,7 @@ async function sendGenericOutstockWhatsApp({ phone, message, sessions = ['procur
           const resData = await wRes.json().catch(() => ({}));
           if (resData?.success) return true;
         }
-      } catch (_) {}
+      } catch (_) { /* intentional: safe fallback */ }
     }
   }
   return false;
@@ -13804,7 +14490,7 @@ async function sendProcurementDecisionWhatsAppToBranch({ db, branchId, replierNa
               break;
             }
           }
-        } catch (_) {}
+        } catch (_) { /* intentional: safe fallback */ }
       }
     }
 
@@ -13848,7 +14534,7 @@ async function executeSingleItemProcurementAction(db, {
        FROM public.outstock_order_items i
        JOIN public.outstock_orders o ON i.order_id = o.id
        WHERE (CASE WHEN o.delivery_type = 'other_branch_pickup' AND o.delivery_target_branch_id IS NOT NULL THEN o.delivery_target_branch_id ELSE o.branch_id END) = $1
-         AND LOWER(i.medication_name) = LOWER($2) AND i.unit_type = $3 AND i.item_status IN ('pending', 'in_preparation')`,
+         AND LOWER(i.medication_name) = LOWER($2) AND i.unit_type = $3 AND i.item_status IN ('pending', 'pending_procurement', 'in_preparation')`,
       [branchId, medicationName, unitType]
     );
     itemsToUpdate = itmRes.rows;
@@ -14046,15 +14732,18 @@ async function executeSingleItemProcurementAction(db, {
   if (action === 'available' && totalProcuredQty > 0) {
     const safeBranchTag = String(branchId).replace(/\D/g, '').slice(-8) || 'br';
     const stockId = `stk_${safeBranchTag}_${crypto.randomBytes(6).toString('hex')}`;
+    const firstItem = itemsToUpdate[0];
+    const itemUnitPrice = parseFloat(firstItem?.unit_price || 0);
     await db.query(`
       INSERT INTO public.outstock_branch_stock (
-        id, branch_id, medication_name, unit_type, available_quantity, last_procured_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        id, branch_id, medication_name, unit_type, available_quantity, unit_price, last_procured_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
       ON CONFLICT (branch_id, medication_name, unit_type) DO UPDATE SET
         available_quantity = public.outstock_branch_stock.available_quantity + EXCLUDED.available_quantity,
+        unit_price = CASE WHEN EXCLUDED.unit_price > 0 THEN EXCLUDED.unit_price ELSE public.outstock_branch_stock.unit_price END,
         last_procured_at = CURRENT_TIMESTAMP,
         updated_at = CURRENT_TIMESTAMP
-    `, [stockId, branchId, medicationName, unitType || 'pack', totalProcuredQty]);
+    `, [stockId, branchId, medicationName, unitType || 'pack', totalProcuredQty, itemUnitPrice]);
   }
 
   let hasPendingItems = false;
@@ -14062,7 +14751,7 @@ async function executeSingleItemProcurementAction(db, {
     try {
       const pendRes = await db.query(`
         SELECT 1 FROM public.outstock_order_items
-        WHERE order_id = ANY($1) AND item_status = 'pending' AND COALESCE(pruned_from_bill, false) = false
+        WHERE order_id = ANY($1) AND item_status IN ('pending', 'pending_procurement') AND COALESCE(pruned_from_bill, false) = false
         LIMIT 1
       `, [Array.from(affectedOrders)]);
       hasPendingItems = pendRes.rows.length > 0;

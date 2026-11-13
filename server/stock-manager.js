@@ -20,6 +20,12 @@ export async function initStockTables(db) {
     const ddl = `
       -- 1. جدول المواقع ونقاط التخزين
       
+      -- أعمدة إضافية للأدوية لضمان التوافق المطلق مع الباركود والتكلفة
+      ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS barcode VARCHAR(100);
+      ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS cost_price NUMERIC(12,2) DEFAULT 0;
+      CREATE INDEX IF NOT EXISTS idx_outstock_meds_barcode ON public.outstock_medications (barcode);
+      CREATE INDEX IF NOT EXISTS idx_outstock_meds_gtin ON public.outstock_medications (gtin_barcode);
+
       -- أعمدة إضافية للتشغيلات والتحويلات
       ALTER TABLE public.inventory_batches ADD COLUMN IF NOT EXISTS label_barcode VARCHAR(100) UNIQUE NULL;
       ALTER TABLE public.inventory_batches ADD COLUMN IF NOT EXISTS supplier_code_snapshot VARCHAR(50) NULL;
@@ -65,8 +71,13 @@ export async function initStockTables(db) {
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE public.inventory_locations ADD COLUMN IF NOT EXISTS parent_location_id VARCHAR(50) NULL REFERENCES public.inventory_locations(id) ON DELETE SET NULL;
+      ALTER TABLE public.inventory_locations ADD COLUMN IF NOT EXISTS is_sub_warehouse BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE public.inventory_locations ADD COLUMN IF NOT EXISTS sub_warehouse_type VARCHAR(50) NULL DEFAULT 'general';
       CREATE INDEX IF NOT EXISTS idx_inv_loc_type ON public.inventory_locations (location_type);
       CREATE INDEX IF NOT EXISTS idx_inv_loc_branch ON public.inventory_locations (branch_id);
+      CREATE INDEX IF NOT EXISTS idx_inv_loc_sub ON public.inventory_locations (is_sub_warehouse);
+      CREATE INDEX IF NOT EXISTS idx_inv_loc_parent ON public.inventory_locations (parent_location_id);
 
       -- 2. جدول التشغيلات وتواريخ الصلاحية وتكلفة الشراء
       CREATE TABLE IF NOT EXISTS public.inventory_batches (
@@ -235,6 +246,37 @@ export async function initStockTables(db) {
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_inv_audit_created ON public.inventory_audit_logs (created_at DESC);
+
+      -- 10. جداول التأمين الصحي والروشتات التعاقدية (Medical Insurance & Co-Pay Policies)
+      CREATE TABLE IF NOT EXISTS public.pos_insurance_policies (
+          id VARCHAR(50) PRIMARY KEY,
+          name VARCHAR(150) NOT NULL,
+          code VARCHAR(50) NOT NULL UNIQUE,
+          copay_percent NUMERIC(5, 2) NOT NULL DEFAULT 10.00,
+          max_claim_limit NUMERIC(12, 2) NULL,
+          is_active BOOLEAN NOT NULL DEFAULT true,
+          notes TEXT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS public.pos_insurance_claims (
+          id VARCHAR(64) PRIMARY KEY,
+          policy_id VARCHAR(50) NOT NULL,
+          policy_name VARCHAR(150) NOT NULL,
+          invoice_id VARCHAR(64) NOT NULL,
+          invoice_number VARCHAR(50) NOT NULL,
+          branch_id VARCHAR(50) NOT NULL,
+          patient_name VARCHAR(150) NOT NULL,
+          prescription_number VARCHAR(100) NULL,
+          total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          copay_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          claim_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          status VARCHAR(30) NOT NULL DEFAULT 'pending',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_claims_invoice ON public.pos_insurance_claims (invoice_number);
+      CREATE INDEX IF NOT EXISTS idx_claims_policy ON public.pos_insurance_claims (policy_id);
     `;
 
     await db.query(ddl);
@@ -504,7 +546,9 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
       if (io && typeof io.emit === 'function') {
         io.emit(event, data);
       }
-    } catch (_) {}
+    } catch (e) {
+      // intentional: socket emit failure is non-fatal
+    }
   };
 
   // وسيط المصادقة المشترك
@@ -531,7 +575,9 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
         if (parts.length === 3) {
           payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
         }
-      } catch (e) {}
+      } catch (e) {
+        // intentional: invalid JWT structure
+      }
 
       if (!payload) {
         return res.status(401).json({ success: false, error: 'توكن غير صالح' });
@@ -645,12 +691,14 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
   app.get('/api/stock/locations', authMiddleware, async (req, res) => {
     try {
       const locsRes = await db.query(`
-        SELECT l.*, b.name as branch_name,
+        SELECT l.*, b.name as branch_name, p.name_ar as parent_location_name,
           (SELECT COUNT(DISTINCT medication_id) FROM public.inventory_balances WHERE location_id = l.id AND quantity_on_hand > 0) as distinct_skus,
-          (SELECT COALESCE(SUM(quantity_on_hand), 0) FROM public.inventory_balances WHERE location_id = l.id) as total_units
+          (SELECT COALESCE(SUM(quantity_on_hand), 0) FROM public.inventory_balances WHERE location_id = l.id) as total_units,
+          (SELECT COALESCE(SUM(quantity_on_hand * avg_unit_cost), 0) FROM public.inventory_balances WHERE location_id = l.id) as total_valuation
         FROM public.inventory_locations l
         LEFT JOIN public.outstock_branches b ON l.branch_id = b.id
-        ORDER BY l.is_central DESC, l.created_at ASC
+        LEFT JOIN public.inventory_locations p ON l.parent_location_id = p.id
+        ORDER BY l.is_central DESC, l.is_sub_warehouse ASC, l.created_at ASC
       `);
       res.json({ success: true, locations: locsRes.rows });
     } catch (err) {
@@ -660,18 +708,477 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
 
   app.post('/api/stock/locations', authMiddleware, async (req, res) => {
     try {
-      const { code, name_ar, location_type = 'branch_store', branch_id, manager_name, allow_negative_stock = false } = req.body;
+      const {
+        code,
+        name_ar,
+        location_type = 'branch_store',
+        branch_id,
+        parent_location_id,
+        is_sub_warehouse = false,
+        sub_warehouse_type = 'general',
+        manager_name,
+        allow_negative_stock = false
+      } = req.body;
       if (!code || !name_ar) return res.status(400).json({ success: false, error: 'الكود واسم الموقع حقول إلزامية' });
 
-      const id = `loc_${code.toLowerCase().replace(/[^a-z0-9_]/g, '_')}_${Date.now()}`;
+      const cleanCode = code.trim().toUpperCase();
+      const id = `loc_${cleanCode.toLowerCase().replace(/[^a-z0-9_]/g, '_')}_${Date.now()}`;
       await db.query(`
-        INSERT INTO public.inventory_locations (id, code, name_ar, location_type, branch_id, manager_name, allow_negative_stock)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
-      `, [id, code, name_ar, location_type, branch_id || null, manager_name || null, Boolean(allow_negative_stock)]);
+        INSERT INTO public.inventory_locations (
+          id, code, name_ar, location_type, branch_id, parent_location_id,
+          is_sub_warehouse, sub_warehouse_type, manager_name, allow_negative_stock
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `, [
+        id, cleanCode, name_ar.trim(), location_type, branch_id || null, parent_location_id || null,
+        Boolean(is_sub_warehouse), sub_warehouse_type, manager_name || null, Boolean(allow_negative_stock)
+      ]);
 
       res.json({ success: true, message: 'تم إنشاء موقع التخزين بنجاح', locationId: id });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // إضافة مخزن فرعي لفرع بواسطة مدير المخازن المركزية
+  app.post('/api/stock/sub-warehouses', authMiddleware, async (req, res) => {
+    try {
+      const {
+        branch_id,
+        parent_location_id,
+        name_ar,
+        code,
+        sub_warehouse_type = 'general',
+        manager_name,
+        allow_negative_stock = false
+      } = req.body;
+
+      if (!name_ar || (!branch_id && !parent_location_id)) {
+        return res.status(400).json({ success: false, error: 'اسم المخزن الفرعي والفرع التابع له حقول إلزامية' });
+      }
+
+      let parentLocId = parent_location_id;
+      let branchId = branch_id;
+      if (!parentLocId && branchId) {
+        const pRes = await db.query('SELECT id FROM public.inventory_locations WHERE branch_id = $1 AND is_sub_warehouse = false LIMIT 1', [branchId]);
+        if (pRes.rows.length > 0) parentLocId = pRes.rows[0].id;
+      }
+      if (!branchId && parentLocId) {
+        const bRes = await db.query('SELECT branch_id FROM public.inventory_locations WHERE id = $1', [parentLocId]);
+        if (bRes.rows.length > 0) branchId = bRes.rows[0].branch_id;
+      }
+
+      const generatedCode = code ? code.trim().toUpperCase() : `SUB-${Date.now().toString().slice(-6)}`;
+      const id = `subloc_${generatedCode.toLowerCase().replace(/[^a-z0-9_]/g, '_')}_${Date.now()}`;
+
+      await db.query(`
+        INSERT INTO public.inventory_locations (
+          id, code, name_ar, location_type, branch_id, parent_location_id,
+          is_sub_warehouse, sub_warehouse_type, manager_name, allow_negative_stock
+        )
+        VALUES ($1, $2, $3, 'branch_sub_store', $4, $5, true, $6, $7, $8)
+      `, [
+        id, generatedCode, name_ar.trim(), branchId || null, parentLocId || null,
+        sub_warehouse_type, manager_name || null, Boolean(allow_negative_stock)
+      ]);
+
+      res.json({ success: true, message: 'تم إنشاء المخزن الفرعي للفرع بنجاح', subWarehouseId: id });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // جلب المخازن الفرعية لفرع معين (لنظام نقاط البيع POS والمخازن)
+  app.get('/api/stock/branches/:branchId/sub-warehouses', authMiddleware, async (req, res) => {
+    try {
+      const { branchId } = req.params;
+      const subRes = await db.query(`
+        SELECT l.*,
+          (SELECT COUNT(DISTINCT medication_id) FROM public.inventory_balances WHERE location_id = l.id AND quantity_on_hand > 0) as distinct_skus,
+          (SELECT COALESCE(SUM(quantity_on_hand), 0) FROM public.inventory_balances WHERE location_id = l.id) as total_units
+        FROM public.inventory_locations l
+        WHERE (l.branch_id = $1 OR l.parent_location_id IN (SELECT id FROM public.inventory_locations WHERE branch_id = $1))
+          AND l.is_sub_warehouse = true AND l.is_active = true
+        ORDER BY l.name_ar ASC
+      `, [branchId]);
+      res.json({ success: true, subWarehouses: subRes.rows });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // تعديل اسم أو بيانات مخزن / مخزن فرعي
+  app.put('/api/stock/locations/:id', authMiddleware, async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { name_ar, manager_name, allow_negative_stock, sub_warehouse_type, is_active } = req.body;
+      await db.query(`
+        UPDATE public.inventory_locations
+        SET 
+          name_ar = COALESCE($1, name_ar),
+          manager_name = COALESCE($2, manager_name),
+          allow_negative_stock = COALESCE($3, allow_negative_stock),
+          sub_warehouse_type = COALESCE($4, sub_warehouse_type),
+          is_active = COALESCE($5, is_active),
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $6
+      `, [
+        name_ar ? name_ar.trim() : null,
+        manager_name !== undefined ? manager_name : null,
+        allow_negative_stock !== undefined ? Boolean(allow_negative_stock) : null,
+        sub_warehouse_type || null,
+        is_active !== undefined ? Boolean(is_active) : null,
+        id
+      ]);
+      res.json({ success: true, message: 'تم تحديث بيانات المخزن بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── دوال مساعدة لمطابقة وتوليد الأصناف بدقة فائقة ──
+  function cleanInvoiceMedTokens(name = '') {
+    const stopWords = new Set([
+      'tab', 'tabs', 'cap', 'caps', 'syr', 'susp', 'amp', 'amps', 'vial', 'vials',
+      'cream', 'oint', 'drops', 'gel', 'sol', 'sachets', 'lotion', 'spray', 'f.c.tab', 'eff',
+      'قرص', 'اقراص', 'كبسول', 'كبسولات', 'شراب', 'معلق', 'امبول', 'امبولات', 'حقن', 'فيال', 'مرهم', 'كريم', 'نقط', 'فوار',
+      '100mg', '200mg', '250mg', '500mg', '1gm', '100ml', '150ml', '200ml', '20t', '30t', '24t', '14t', '10t'
+    ]);
+    const cleaned = String(name || '').replace(/[\/\-_,.()]/g, ' ').toLowerCase();
+    const words = cleaned.split(/\s+/).filter(w => w.length >= 2 && !stopWords.has(w));
+    return words;
+  }
+
+  async function matchOrCreateMedication(databaseClient, item) {
+    let matchedMed = null;
+    const barcode = (item.barcode || '').trim();
+    const rawTradeName = String(item.tradeName || '').trim();
+
+    // 1. المطابقة الدقيقة عبر الباركود إن وجد
+    if (barcode) {
+      const bRes = await databaseClient.query(
+        `SELECT id, trade_name_ar, trade_name_en, COALESCE(barcode, gtin_barcode) as barcode,
+                public_price, COALESCE(cost_price, last_cost_price, public_price * 0.75) as cost_price
+         FROM public.outstock_medications
+         WHERE gtin_barcode = $1 OR barcode = $1
+         LIMIT 1`,
+        [barcode]
+      );
+      if (bRes.rows.length > 0) matchedMed = bRes.rows[0];
+    }
+
+    // 2. المطابقة الذكية عبر الكلمات المفتاحية في الكتالوج المصري
+    if (!matchedMed && rawTradeName) {
+      const tokens = cleanInvoiceMedTokens(rawTradeName);
+      if (tokens.length >= 2) {
+        const t0 = tokens[0];
+        const t1 = tokens[1];
+        const tokRes = await databaseClient.query(
+          `SELECT id, trade_name_ar, trade_name_en, COALESCE(barcode, gtin_barcode) as barcode,
+                  public_price, COALESCE(cost_price, last_cost_price, public_price * 0.75) as cost_price
+           FROM public.outstock_medications
+           WHERE (search_normalized ILIKE $1 AND search_normalized ILIKE $2)
+              OR (LOWER(trade_name_en) ILIKE $1 AND LOWER(trade_name_en) ILIKE $2)
+              OR (LOWER(trade_name_ar) ILIKE $1 AND LOWER(trade_name_ar) ILIKE $2)
+           ORDER BY LENGTH(COALESCE(trade_name_en, trade_name_ar)) ASC LIMIT 1`,
+          [`%${t0}%`, `%${t1}%`]
+        );
+        if (tokRes.rows.length > 0) matchedMed = tokRes.rows[0];
+      }
+
+      // 3. مطابقة الكلمة الأساسية الأولى (مثل: Augmentin, Panadol, Congestal)
+      if (!matchedMed && tokens.length >= 1) {
+        const t0 = tokens[0];
+        const oneRes = await databaseClient.query(
+          `SELECT id, trade_name_ar, trade_name_en, COALESCE(barcode, gtin_barcode) as barcode,
+                  public_price, COALESCE(cost_price, last_cost_price, public_price * 0.75) as cost_price
+           FROM public.outstock_medications
+           WHERE search_normalized ILIKE $1
+              OR LOWER(trade_name_en) ILIKE $1
+              OR LOWER(trade_name_ar) ILIKE $1
+           ORDER BY LENGTH(COALESCE(trade_name_en, trade_name_ar)) ASC LIMIT 1`,
+          [`%${t0}%`]
+        );
+        if (oneRes.rows.length > 0) matchedMed = oneRes.rows[0];
+      }
+    }
+
+    // 4. مطابقة جزء من الاسم الخام كحل بديل
+    if (!matchedMed && rawTradeName) {
+      const cleanStr = rawTradeName.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]/g, ' ').trim();
+      if (cleanStr.length >= 3) {
+        const subRes = await databaseClient.query(
+          `SELECT id, trade_name_ar, trade_name_en, COALESCE(barcode, gtin_barcode) as barcode,
+                  public_price, COALESCE(cost_price, last_cost_price, public_price * 0.75) as cost_price
+           FROM public.outstock_medications
+           WHERE search_normalized ILIKE $1 OR LOWER(trade_name_ar) ILIKE $1 OR LOWER(trade_name_en) ILIKE $1
+           ORDER BY LENGTH(COALESCE(trade_name_en, trade_name_ar)) ASC LIMIT 1`,
+          [`%${cleanStr.slice(0, 10)}%`]
+        );
+        if (subRes.rows.length > 0) matchedMed = subRes.rows[0];
+      }
+    }
+
+    // 5. إذا كان الصنف جديداً تماماً وغير موجود بالكتالوج: يتم تسجيله وتكويده آلياً بدون أي توقف
+    if (!matchedMed && rawTradeName) {
+      const newId = `med_auto_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const pubPrice = parseFloat(item.publicPrice || 0);
+      const buyPrice = parseFloat(item.buyingPrice || (pubPrice > 0 ? pubPrice * 0.75 : 0));
+      const autoNorm = `${rawTradeName} ${barcode}`.toLowerCase();
+      const genericName = String(item.genericName || rawTradeName || 'دواء مسجل آلياً').trim();
+      const dosageForm = String(item.dosageForm || 'أقراص/عبوة').trim();
+
+      try {
+        await databaseClient.query(`
+          INSERT INTO public.outstock_medications (
+            id, trade_name_ar, trade_name_en, generic_name, dosage_form, pack_size, unit_name,
+            gtin_barcode, barcode, public_price, unit_price, last_cost_price, cost_price,
+            search_normalized, created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, 1, 'علبة',
+            $6, $6, $7, $8, $8, $8,
+            $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+          )
+          ON CONFLICT (id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+        `, [
+          newId,
+          rawTradeName,
+          rawTradeName,
+          genericName,
+          dosageForm,
+          barcode || null,
+          pubPrice,
+          buyPrice,
+          autoNorm
+        ]);
+      } catch (insertErr) {
+        console.warn(`[Auto-Register Medication Non-Fatal Warning] for "${rawTradeName}":`, insertErr.message);
+      }
+
+      matchedMed = {
+        id: newId,
+        trade_name_ar: rawTradeName,
+        trade_name_en: rawTradeName,
+        barcode: barcode || null,
+        public_price: pubPrice,
+        cost_price: buyPrice,
+        is_newly_registered: true
+      };
+    }
+
+    return matchedMed;
+  }
+
+  // ── فحص صورة الفاتورة واستخراج بياناتها بالذكاء الاصطناعي (Gemini Vision Invoice OCR) ──
+  app.post('/api/stock/ai-scan-invoice', authMiddleware, async (req, res) => {
+    try {
+      const { imageBase64, mimeType = 'image/jpeg' } = req.body || {};
+      if (!imageBase64) {
+        return res.status(400).json({ success: false, error: 'صورة الفاتورة مطلوبة للفحص والتحليل' });
+      }
+
+      // جلب إعدادات الذكاء الاصطناعي المركزي من إعدادات المطور
+      let apiKey = process.env.GEMINI_API_KEY || '';
+      let centralModel = 'gemini-3.5-flash';
+      try {
+        const cfgRes = await db.query("SELECT config_value FROM public.developer_system_config WHERE config_key = 'main_config'");
+        if (cfgRes.rows.length > 0 && cfgRes.rows[0].config_value) {
+          if (cfgRes.rows[0].config_value.gemini_api_key) {
+            apiKey = cfgRes.rows[0].config_value.gemini_api_key;
+          }
+          if (cfgRes.rows[0].config_value.gemini_model) {
+            centralModel = cfgRes.rows[0].config_value.gemini_model;
+          }
+        }
+      } catch (cfgErr) {
+        console.warn('⚠️ [Stock AI Config Load Warn]:', cfgErr.message); // intentional: fallback to env
+      }
+
+      if (!apiKey) {
+        return res.status(400).json({
+          success: false,
+          error: 'مفتاح Google Gemini API غير مضبوط بالسيرفر. يرجى تفعيله من إعدادات المطور.'
+        });
+      }
+
+      let cleanBase64 = imageBase64;
+      let detectedMime = mimeType;
+      if (cleanBase64.includes(';base64,')) {
+        const parts = cleanBase64.split(';base64,');
+        detectedMime = parts[0].replace('data:', '') || mimeType;
+        cleanBase64 = parts[1];
+      }
+
+      const promptText = `أنت خبير صيدلي ومحاسب تدقيق فواتير توريد الأدوية والمستلزمات الطبية في جمهورية مصر العربية.
+قم بفحص صورة هذه الفاتورة الصيدلانية (المطبوعة من شركات التوزيع كالمتحدة، ابن سينا، فارما أوفرسيز، رامكو، أو الفواتير اليدوية) واستخرج بدقة متناهية:
+1. اسم المورد / شركة التوزيع (مثل: ابن سينا فارما، المتحدة للصيادلة، فارما أوفرسيز، أو غيرها).
+2. رقم الفاتورة أو إذن الاستلام.
+3. تاريخ الفاتورة بصيغة YYYY-MM-DD.
+4. إجمالي الفاتورة المطلوب سداده (الصافي).
+5. جدول بنود الفاتورة كاملاً بدقة تامة:
+   - اسم الصنف التجاري (Trade Name) كاملاً مع استبعاد الاختصارات الزائدة.
+   - الباركود الدولي أو كود الصنف إن وجد.
+   - الكمية المستلمة الفعلية (عدد العلب / Quantity).
+   - البونص المجاني إن وجد أو 0 (Bonus).
+   - سعر الجمهور الرسمي للعلبة (Public Price / P.P).
+   - سعر الشراء / التكلفة للعلبة بعد الخصم (Buying Price).
+   - نسبة الخصم التجاري % (Discount Percent).
+   - رقم التشغيلة (Batch Number / Lot) حتى لو كان مطبوعاً أسفل اسم الدواء.
+   - تاريخ انتهاء الصلاحية (Expiry Date) بصيغة YYYY-MM-DD أو MM/YY.
+
+أرجع النتيجة حصراً بصيغة JSON مهيكلة وصالحة مباشرة لـ JSON.parse وبدون أي تعليقات أو علامات markdown code blocks:
+{
+  "supplierName": "اسم المورد أو null",
+  "invoiceNumber": "رقم الفاتورة أو null",
+  "invoiceDate": "YYYY-MM-DD أو null",
+  "totalAmount": 0,
+  "discountAmount": 0,
+  "netAmount": 0,
+  "items": [
+    {
+      "tradeName": "اسم الدواء التجاري بدقة",
+      "barcode": "الباركود إن وجد أو null",
+      "quantity": 10,
+      "bonusQuantity": 0,
+      "publicPrice": 0,
+      "buyingPrice": 0,
+      "discountPercent": 0,
+      "batchNumber": "رقم التشغيلة أو null",
+      "expiryDate": "YYYY-MM-DD أو null"
+    }
+  ]
+}`;
+
+      // قائمة النماذج النشطة المعتمدة حصراً بنظام الذكاء الاصطناعي المركزي
+      const candidateModels = [
+        centralModel,
+        'gemini-3.5-flash',
+        'gemini-3.5-flash-lite'
+      ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+
+      let lastErr = null;
+      let parsedData = null;
+      let usedModel = centralModel;
+
+      for (const model of candidateModels) {
+        try {
+          const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+          const bodyPayload = {
+            contents: [
+              {
+                parts: [
+                  { text: promptText },
+                  {
+                    inlineData: {
+                      mimeType: detectedMime,
+                      data: cleanBase64
+                    }
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: 'application/json'
+            }
+          };
+
+          const apiResp = await fetch(geminiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyPayload),
+            signal: AbortSignal.timeout(20000)
+          });
+
+          if (!apiResp.ok) {
+            const errTxt = await apiResp.text().catch(() => '');
+            lastErr = new Error(`Gemini ${model} HTTP ${apiResp.status}: ${errTxt.slice(0, 120)}`);
+            continue;
+          }
+
+          const apiJson = await apiResp.json();
+          const rawText = apiJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const cleanedText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+          parsedData = JSON.parse(cleanedText);
+          if (parsedData) {
+            usedModel = model;
+            break;
+          }
+        } catch (mErr) {
+          lastErr = mErr;
+        }
+      }
+
+      if (!parsedData) {
+        return res.status(500).json({
+          success: false,
+          error: `تعذر استخراج بيانات الفاتورة بالذكاء الاصطناعي: ${lastErr ? lastErr.message : 'استجابة غير صالحة'}`
+        });
+      }
+
+      // مطابقة الأصناف آلياً بدقة متناهية مع كتالوج الصيدلية الدائم وتوليد معرّف لكل صنف
+      if (Array.isArray(parsedData.items) && parsedData.items.length > 0) {
+        const enrichedItems = await Promise.all(
+          parsedData.items.map(async (item) => {
+            const matchedMed = await matchOrCreateMedication(db, item);
+
+            return {
+              ...item,
+              medication_id: matchedMed ? matchedMed.id : `med_auto_${Date.now()}`,
+              matched_name: matchedMed ? (matchedMed.trade_name_ar || matchedMed.trade_name_en) : item.tradeName,
+              matched_barcode: matchedMed ? matchedMed.barcode : item.barcode,
+              is_matched: true,
+              is_newly_registered: Boolean(matchedMed?.is_newly_registered),
+              publicPrice: item.publicPrice || (matchedMed ? parseFloat(matchedMed.public_price || 0) : 0),
+              buyingPrice: item.buyingPrice || (matchedMed ? parseFloat(matchedMed.cost_price || 0) : 0)
+            };
+          })
+        );
+        parsedData.items = enrichedItems;
+      }
+
+      // مطابقة المورد أو تسجيل مورد جديد تلقائياً
+      if (parsedData.supplierName) {
+        const sClean = parsedData.supplierName.trim().toLowerCase();
+        let sRes = await db.query(
+          'SELECT id, name FROM public.outstock_suppliers WHERE LOWER(name) LIKE $1 LIMIT 1',
+          [`%${sClean}%`]
+        );
+        if (sRes.rows.length === 0) {
+          const firstWord = sClean.split(/\s+/)[0];
+          if (firstWord && firstWord.length >= 3) {
+            sRes = await db.query(
+              'SELECT id, name FROM public.outstock_suppliers WHERE LOWER(name) LIKE $1 LIMIT 1',
+              [`%${firstWord}%`]
+            );
+          }
+        }
+
+        if (sRes.rows.length > 0) {
+          parsedData.supplierId = sRes.rows[0].id;
+          parsedData.matchedSupplierName = sRes.rows[0].name;
+        } else {
+          // استحداث مورد جديد لضمان عدم توقف الفاتورة
+          const newSupId = `sup_auto_${Date.now()}`;
+          await db.query(`
+            INSERT INTO public.outstock_suppliers (id, name, created_at)
+            VALUES ($1, $2, CURRENT_TIMESTAMP)
+            ON CONFLICT (id) DO NOTHING
+          `, [newSupId, parsedData.supplierName.trim()]);
+          parsedData.supplierId = newSupId;
+          parsedData.matchedSupplierName = parsedData.supplierName.trim();
+        }
+      }
+
+      res.json({
+        success: true,
+        message: `تم فحص الفاتورة واستخراج الأصناف بنجاح فائق عبر الذكاء الاصطناعي المركزي (${usedModel})`,
+        modelUsed: usedModel,
+        invoiceData: parsedData
+      });
+    } catch (err) {
+      console.error('[AI Invoice Scanner Error]:', err);
+      res.status(500).json({ success: false, error: `فشل فحص الفاتورة: ${err.message}` });
     }
   });
 
@@ -783,7 +1290,12 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
   // ── 4. دليل التشغيلات والصلاحيات (Batches & FEFO Inspector) ──
   app.get('/api/stock/batches', authMiddleware, async (req, res) => {
     try {
-      const { medicationId, status = 'all' } = req.query;
+      const { medicationId, status = 'all', locationId, location_id, branchId } = req.query;
+      let targetLoc = locationId || location_id || '';
+      if (!targetLoc && branchId && branchId !== 'all') {
+        targetLoc = branchId.startsWith('loc_') ? branchId : `loc_branch_${branchId}`;
+      }
+
       let where = 'WHERE 1=1';
       const params = [];
 
@@ -798,6 +1310,12 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
         where += ` AND ib.expiry_date < CURRENT_DATE`;
       }
 
+      let locParamIdx = null;
+      if (targetLoc) {
+        params.push(targetLoc);
+        locParamIdx = params.length;
+      }
+
       const batchesRes = await db.query(`
         SELECT 
           ib.*,
@@ -805,7 +1323,8 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
           m.trade_name_en,
           m.pack_size,
           s.name as supplier_name,
-          COALESCE(SUM(b.quantity_on_hand), 0) as total_stock_on_hand
+          COALESCE(SUM(b.quantity_on_hand), 0) as total_stock_on_hand,
+          COALESCE(SUM(CASE WHEN ${locParamIdx ? `b.location_id = $${locParamIdx}` : 'TRUE'} THEN b.quantity_on_hand ELSE 0 END), 0) as branch_stock_on_hand
         FROM public.inventory_batches ib
         JOIN public.outstock_medications m ON ib.medication_id = m.id
         LEFT JOIN public.outstock_suppliers s ON ib.supplier_id = s.id
@@ -816,6 +1335,288 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
       `, params);
 
       res.json({ success: true, batches: batchesRes.rows });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── 4.1 مسار الخصم المخزني الذري لنقاط البيع (PharmaOS POS Atomic Checkout) ──
+  app.post('/api/stock/pos/sale-checkout', authMiddleware, async (req, res) => {
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+
+      const {
+        id,
+        invoiceNumber,
+        branchId = 'main',
+        branchName = 'الفرع الرئيسي',
+        cashierId,
+        cashierName,
+        cashierEmpCode,
+        invoiceType = 'otc',
+        paymentMethod = 'cash',
+        totalAmount = 0,
+        discountAmount = 0,
+        paidAmount = 0,
+        remainingAmount = 0,
+        items = [],
+        customerName,
+        customerPhone,
+        customerId,
+        deliveryDetails,
+        rxImage,
+        insuranceDetails,
+        createdAt
+      } = req.body || {};
+
+      const effectiveKey = req.body.idempotencyKey || `pos_${branchId}_${invoiceNumber}_${id || Date.now()}`;
+      const locId = branchId.startsWith('loc_') ? branchId : `loc_branch_${branchId}`;
+
+      // التأكد من وجود الموقع في inventory_locations
+      await client.query(`
+        INSERT INTO public.inventory_locations (id, code, name_ar, location_type, branch_id, is_central, allow_negative_stock)
+        VALUES ($1, $2, $3, 'branch_store', $4, false, true)
+        ON CONFLICT (id) DO UPDATE SET allow_negative_stock = true;
+      `, [locId, `BR-${branchId}`, `مخزن ${branchName}`, branchId]);
+
+      // 1. تسجيل الفاتورة في pharma_pos_sales لمنع التكرار
+      const insertRes = await client.query(`
+        INSERT INTO public.pharma_pos_sales (
+          id, invoice_number, idempotency_key, branch_id, branch_name,
+          cashier_id, cashier_name, employee_code, employee_name,
+          invoice_type, payment_method, total_amount, discount_amount,
+          paid_amount, change_amount, items_count,
+          customer_name, customer_phone, delivery_details, rx_image,
+          sale_data, synced_at, created_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9,
+          $10, $11, $12, $13,
+          $14, $15, $16,
+          $17, $18, $19, $20,
+          $21, CURRENT_TIMESTAMP, COALESCE($22::timestamptz, CURRENT_TIMESTAMP)
+        )
+        ON CONFLICT (idempotency_key) DO UPDATE SET
+          synced_at = CURRENT_TIMESTAMP
+        RETURNING (xmax = 0) AS is_new_insert;
+      `, [
+        id || `sale_${Date.now()}`,
+        invoiceNumber || `INV-${Date.now()}`,
+        effectiveKey,
+        branchId,
+        branchName,
+        cashierId || req.stockUser?.id || null,
+        cashierName || req.stockUser?.name || 'كاشير الصيدلية',
+        cashierEmpCode || null,
+        cashierName || req.stockUser?.name || null,
+        invoiceType,
+        paymentMethod,
+        parseFloat(totalAmount) || 0,
+        parseFloat(discountAmount) || 0,
+        parseFloat(paidAmount) || 0,
+        parseFloat(remainingAmount) || 0,
+        Array.isArray(items) ? items.length : 0,
+        customerName || null,
+        customerPhone || null,
+        deliveryDetails ? JSON.stringify(deliveryDetails) : null,
+        rxImage ? String(rxImage) : null,
+        JSON.stringify(req.body),
+        createdAt || new Date().toISOString()
+      ]);
+
+      const isNewSale = Boolean(insertRes?.rows?.[0]?.is_new_insert);
+      const deductions = [];
+
+      // 2. إذا كانت فاتورة جديدة -> تنفيذ الخصم الذري على مستوى التشغيلات بنظام FEFO
+      if (isNewSale && Array.isArray(items) && items.length > 0) {
+        for (let itIdx = 0; itIdx < items.length; itIdx++) {
+          const item = items[itIdx];
+          const medName = item.tradeNameAr || item.tradeNameEn || item.name;
+          const soldQty = parseFloat(item.quantity) || 1;
+          const unitType = item.unitType || 'base';
+
+          // البحث عن الصنف بالكتالوج إذا لم يكن معرفاً
+          let medicationId = item.productId || item.medicationId || null;
+          let packSize = parseInt(item.packSize || 1, 10);
+          let unitCost = item.unitCost ? parseFloat(item.unitCost) : 0;
+
+          if (!medicationId && medName) {
+            const medRes = await client.query(`
+              SELECT id, pack_size, unit_price FROM public.outstock_medications
+              WHERE LOWER(trade_name_ar) = LOWER($1) OR LOWER(trade_name_en) = LOWER($1) OR gtin_barcode = $2 OR barcode = $2
+              LIMIT 1
+            `, [medName, item.barcode || '']);
+            if (medRes.rows.length > 0) {
+              medicationId = medRes.rows[0].id;
+              packSize = Math.max(1, parseInt(medRes.rows[0].pack_size || 1, 10));
+              if (!unitCost) unitCost = parseFloat(medRes.rows[0].unit_price || 0) * 0.75;
+            }
+          }
+
+          if (medicationId) {
+            const baseQty = (unitType === 'strip' || unitType === 'sub')
+              ? soldQty / packSize
+              : (unitType === 'piece')
+              ? soldQty / (packSize * (item.piecesPerSubUnit || 10))
+              : soldQty;
+
+            // استخراج التشغيلة المحددة إن وجدت أو تم إدخالها من العلبة
+            let targetBatchId = item.chosenBatchId || item.selectedBatch?.id || item.batchId || null;
+
+            // إذا كان صنفاً تم إدخال تشغيلته يدوياً من العلبة (Provisional package entry)
+            if (!targetBatchId && (item.selectedBatch?.batchNumber || item.batchNumber)) {
+              const bNum = (item.selectedBatch?.batchNumber || item.batchNumber).trim();
+              const bExp = item.selectedBatch?.expiryDate || item.expiryDate || '2028-12-31';
+              const genBatchId = `batch_${medicationId}_${bNum.replace(/[^a-zA-Z0-9]/g, '_')}`;
+
+              await client.query(`
+                INSERT INTO public.inventory_batches (
+                  id, medication_id, batch_number, expiry_date, cost_price, public_price
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (id) DO NOTHING;
+              `, [genBatchId, medicationId, bNum, bExp, unitCost, item.unitPrice || 0]);
+
+              targetBatchId = genBatchId;
+            }
+
+            const itemKey = `pos_sale_${branchId}_${invoiceNumber}_${medicationId}_${itIdx}`;
+            const deductResult = await deductStockAtomic(client, {
+              locationId: locId,
+              medicationId,
+              quantity: baseQty,
+              specifiedBatchId: targetBatchId,
+              documentType: 'pos_invoice',
+              documentNumber: invoiceNumber,
+              idempotencyKey: itemKey,
+              user: req.stockUser || { id: cashierId, name: cashierName, role: 'cashier' },
+              allowNegative: true, // يتيح البيع المؤقت للأوفلاين كما حدد المستخدم
+              notes: item.isProvisionalStock ? 'بيع مؤقت لحين المزامنة' : 'مبيعات كاشير نقاط البيع'
+            });
+
+            deductions.push({ medicationId, baseQty, result: deductResult });
+          }
+        }
+
+        // 3. معالجة مطالبات التأمين إن وجدت
+        if (insuranceDetails && insuranceDetails.policyId) {
+          const claimId = `claim_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+          await client.query(`
+            INSERT INTO public.pos_insurance_claims (
+              id, policy_id, policy_name, invoice_id, invoice_number, branch_id,
+              patient_name, prescription_number, total_amount, copay_amount, claim_amount, status, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', CURRENT_TIMESTAMP)
+            ON CONFLICT (id) DO NOTHING;
+          `, [
+            claimId,
+            insuranceDetails.policyId,
+            insuranceDetails.policyName || 'جهة التأمين',
+            id || invoiceNumber,
+            invoiceNumber,
+            branchId,
+            customerName || insuranceDetails.patientName || 'مريض التأمين',
+            insuranceDetails.prescriptionNumber || null,
+            parseFloat(insuranceDetails.totalAmount || totalAmount),
+            parseFloat(insuranceDetails.copayAmount || 0),
+            parseFloat(insuranceDetails.claimAmount || 0)
+          ]);
+        }
+      }
+
+      await client.query('COMMIT');
+
+      // بث إشعار لحظي عبر السوكت
+      broadcastStock('pos:sale_synced', {
+        invoiceNumber,
+        branchId,
+        branchName,
+        cashierEmpCode,
+        cashierName,
+        invoiceType,
+        totalAmount,
+        createdAt: createdAt || new Date().toISOString()
+      });
+
+      res.json({
+        success: true,
+        isNew: isNewSale,
+        invoiceNumber,
+        deductionsCount: deductions.length
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error('[POS Atomic Sale Checkout Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // ── 4.2 مسارات سياسات ومطالبات التأمين الصحي (Medical Insurance Engine APIs) ──
+  app.get('/api/pos/insurance/policies', authMiddleware, async (req, res) => {
+    try {
+      const pRes = await db.query(`
+        SELECT * FROM public.pos_insurance_policies
+        ORDER BY name ASC;
+      `);
+      res.json({ success: true, policies: pRes.rows });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/pos/insurance/policies', authMiddleware, async (req, res) => {
+    try {
+      const { id, name, code, copay_percent = 10, max_claim_limit = null, is_active = true, notes } = req.body;
+      const policyId = id || `policy_${Date.now()}`;
+      const policyCode = (code || `POL-${Date.now()}`).toUpperCase().trim();
+
+      await db.query(`
+        INSERT INTO public.pos_insurance_policies (
+          id, name, code, copay_percent, max_claim_limit, is_active, notes, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+        ON CONFLICT (id) DO UPDATE SET
+          name = EXCLUDED.name,
+          code = EXCLUDED.code,
+          copay_percent = EXCLUDED.copay_percent,
+          max_claim_limit = EXCLUDED.max_claim_limit,
+          is_active = EXCLUDED.is_active,
+          notes = EXCLUDED.notes,
+          updated_at = CURRENT_TIMESTAMP;
+      `, [policyId, name, policyCode, parseFloat(copay_percent) || 0, max_claim_limit ? parseFloat(max_claim_limit) : null, Boolean(is_active), notes || null]);
+
+      res.json({ success: true, policyId });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/pos/insurance/claims/summary', authMiddleware, async (req, res) => {
+    try {
+      const { branchId, date } = req.query;
+      let where = 'WHERE 1=1';
+      const params = [];
+
+      if (branchId && branchId !== 'all') {
+        params.push(branchId);
+        where += ` AND branch_id = $${params.length}`;
+      }
+      if (date) {
+        params.push(`${date}%`);
+        where += ` AND created_at::text LIKE $${params.length}`;
+      }
+
+      const summaryRes = await db.query(`
+        SELECT 
+          COUNT(*) as claims_count,
+          COALESCE(SUM(total_amount), 0) as total_invoices_amount,
+          COALESCE(SUM(copay_amount), 0) as total_copay_collected,
+          COALESCE(SUM(claim_amount), 0) as total_claims_receivable
+        FROM public.pos_insurance_claims
+        ${where};
+      `, params);
+
+      res.json({ success: true, summary: summaryRes.rows[0] });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -1291,7 +2092,25 @@ export function registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStor
       let idx = 0;
       for (const item of items) {
         idx++;
-        const medId = item.medication_id;
+        let medId = item.medication_id;
+        if (!medId) {
+          const autoMed = await matchOrCreateMedication(client, {
+            tradeName: item.medication_name || item.med_name || item.tradeName,
+            barcode: item.barcode,
+            publicPrice: item.public_price,
+            buyingPrice: item.cost_price || item.buying_price
+          });
+          if (autoMed) medId = autoMed.id;
+        }
+        if (!medId) {
+          medId = `med_auto_${Date.now()}_${idx}`;
+          await client.query(`
+            INSERT INTO public.outstock_medications (id, trade_name_ar, trade_name_en, public_price, last_cost_price, cost_price, created_at, updated_at)
+            VALUES ($1, $2, $2, $3, $4, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (id) DO NOTHING
+          `, [medId, item.medication_name || item.med_name || 'صنف دوائي مستلم', parseFloat(item.public_price || 0), parseFloat(item.cost_price || 0)]);
+        }
+
         const qtyReceived = parseFloat(item.quantity_received || item.quantity || 1);
         const publicPrice = parseFloat(item.public_price || 0);
         const costPrice = parseFloat(item.cost_price || item.unit_price || (publicPrice * 0.75));

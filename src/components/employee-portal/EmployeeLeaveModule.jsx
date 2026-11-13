@@ -45,6 +45,34 @@ export default function EmployeeLeaveModule({
   const [reason, setReason] = useState('');
   const [showForm, setShowForm] = useState(false);
 
+  const availableBranches = React.useMemo(() => {
+    if (emp?.branchesDetails && Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 0) {
+      return emp.branchesDetails.map(b => ({
+        id: b.branchId || b.id,
+        name: b.branchName || b.name || (state.branches || []).find(sb => sb.id === (b.branchId || b.id))?.name || 'فرع غير مسمى'
+      }));
+    }
+    if (emp?.assignedBranches && Array.isArray(emp.assignedBranches) && emp.assignedBranches.length > 0) {
+      return emp.assignedBranches.map(bid => {
+        const bObj = (state.branches || []).find(sb => sb.id === bid);
+        return { id: bid, name: bObj?.name || bid };
+      });
+    }
+    if (emp?.branchId) {
+      const bObj = (state.branches || []).find(sb => sb.id === emp.branchId);
+      return [{ id: emp.branchId, name: bObj?.name || emp.branchName || 'الفرع الرئيسي' }];
+    }
+    return [];
+  }, [emp, state.branches]);
+
+  const [targetBranchId, setTargetBranchId] = useState(() => selectedBranchId || emp?.branchId || (availableBranches[0]?.id || 'all'));
+
+  React.useEffect(() => {
+    if (selectedBranchId && selectedBranchId !== 'all') {
+      setTargetBranchId(selectedBranchId);
+    }
+  }, [selectedBranchId]);
+
   const activeCycleMonth = getActivePayrollMonth(state?.orgSettings || {});
   const cycleRange = React.useMemo(() => {
     return getCycleDateRange(activeCycleMonth, state?.orgSettings || {});
@@ -209,7 +237,14 @@ export default function EmployeeLeaveModule({
     }
 
     const daysCount = currentDaysCount;
-    const reqBranchId = selectedBranchId || emp.branchesDetails?.[0]?.branchId || emp.branchId;
+    const effectiveBranchId = targetBranchId || selectedBranchId || emp.branchesDetails?.[0]?.branchId || emp.branchId || 'all';
+    const effectiveBranchName = effectiveBranchId === 'all'
+      ? 'كافة الفروع'
+      : (state.branches || []).find(b => String(b.id) === String(effectiveBranchId))?.name ||
+        availableBranches.find(b => String(b.id) === String(effectiveBranchId))?.name ||
+        emp.branchName || '';
+
+    const reqBranchId = effectiveBranchId !== 'all' ? effectiveBranchId : (selectedBranchId || emp.branchesDetails?.[0]?.branchId || emp.branchId);
     const noBranchMgr = isBranchWithoutManager(reqBranchId, state);
     const isDirectAdmin = noBranchMgr || shouldRouteDirectToAdmin(emp, reqBranchId, state);
     const targetApproval = (isDirectAdmin || willExceedThreeDays) ? 'admin_only' : 'branch_and_admin';
@@ -219,7 +254,10 @@ export default function EmployeeLeaveModule({
       employeeId: emp.id,
       employeeName: emp.name,
       employeeCode: emp.code,
-      branchId: reqBranchId,
+      branchId: effectiveBranchId,
+      branchName: effectiveBranchName,
+      targetBranchId: effectiveBranchId,
+      applyOnlyToBranch: effectiveBranchId !== 'all',
       type: 'leave',
       leaveType, // 'annual' or 'unpaid'
       startDate,
@@ -258,11 +296,12 @@ export default function EmployeeLeaveModule({
         newRequest.leaveType === 'bereavement' ? 'وفاة / حداد' :
         newRequest.leaveType === 'comp_off' ? 'بدل راحة' :
         newRequest.leaveType === 'weekly_rest' ? 'راحة أسبوعية' : 'اعتيادية'
-      }) لمدة ${daysCount} يوم من ${startDate} إلى ${endDate}. السبب: ${reason.trim() || '—'}`,
+      }) لمدة ${daysCount} يوم من ${startDate} إلى ${endDate}${effectiveBranchName ? ` للفرع: ${effectiveBranchName}` : ''}. السبب: ${reason.trim() || '—'}`,
       employeeId: emp.id,
       employeeName: emp.name,
       employeeCode: emp.code,
-      branchId: emp.branchId,
+      branchId: effectiveBranchId !== 'all' ? effectiveBranchId : emp.branchId,
+      branchName: effectiveBranchName,
       date: new Date().toISOString().slice(0, 10),
       timestamp: new Date().toISOString(),
       read: false
@@ -381,6 +420,20 @@ export default function EmployeeLeaveModule({
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px' }}>
+            {availableBranches.length > 1 && (
+              <div className="field" style={{ flex: '1 1 200px' }}>
+                <label style={{ fontWeight: '700' }}>الفرع المطلوب للإجازة</label>
+                <select value={targetBranchId} onChange={(e) => setTargetBranchId(e.target.value)}>
+                  <option value="all">🌐 كافة فروع الموظف</option>
+                  {availableBranches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      📍 {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="field" style={{ flex: '1 1 180px' }}>
               <label style={{ fontWeight: '700' }}>نوع الإجازة</label>
               <select value={leaveType} onChange={(e) => setLeaveType(e.target.value)}>

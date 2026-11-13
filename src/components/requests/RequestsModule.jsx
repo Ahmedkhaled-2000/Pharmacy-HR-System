@@ -223,7 +223,7 @@ export function getFormattedRequestBadge(type, leaveType, targetAction, fullReq 
   return <span className="badge badge-primary">{type || 'طلب إداري'}</span>;
 }
 
-export default function RequestsModule({
+function RequestsModule({
   state,
   setState,
   saveState,
@@ -940,82 +940,94 @@ export default function RequestsModule({
     return String(timeVal);
   };
 
-  const filteredRequests = requests.filter((r) => {
-    if (!r) return false;
-
-    // Filter by Modern Inbox Tab (All, Pending, Approved, Rejected, Outbox)
-    if (inboxTab !== 'all') {
-      const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target' || r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-      const isApproved = r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true;
-      const isRejected = r.status === 'rejected';
-      const isOutbox = r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-
-      if (inboxTab === 'pending' && !isPending) return false;
-      if ((inboxTab === 'approved' || inboxTab === 'completed') && !isApproved) return false;
-      if (inboxTab === 'rejected' && !isRejected) return false;
-      if (inboxTab === 'outbox' && !isOutbox) return false;
+  // ⚡ تسريع فائق: فهرسة الموظفين للوصول O(1) بدلاً من البحث الخطي المتكرر find() لكل طلب
+  const employeesMap = useMemo(() => {
+    const map = new Map();
+    for (const e of state.employees || []) {
+      if (e.id) map.set(String(e.id), e);
+      if (e.code) map.set(String(e.code), e);
     }
+    return map;
+  }, [state.employees]);
 
-    if (filterType !== 'all') {
-      if (!isRequestMatchingFilterType(r, filterType)) return false;
-    }
-    if (filterStatus !== 'all') {
-      if (filterStatus === 'pending') {
-        if (r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true || r.status === 'rejected' || r.status === 'cancelled') return false;
-      } else if (filterStatus === 'approved') {
-        if (r.status !== 'approved' && r.status !== 'paid' && r.status !== 'partial' && r.adminApproved !== true) return false;
-      } else if (filterStatus === 'pending_admin') {
-        if (r.status !== 'pending_admin' || r.adminApproved === true) return false;
-      } else if (r.status !== filterStatus) {
-        return false;
+  const filteredRequests = useMemo(() => {
+    return requests.filter((r) => {
+      if (!r) return false;
+
+      // Filter by Modern Inbox Tab (All, Pending, Approved, Rejected, Outbox)
+      if (inboxTab !== 'all') {
+        const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target' || r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
+        const isApproved = r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true;
+        const isRejected = r.status === 'rejected';
+        const isOutbox = r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
+
+        if (inboxTab === 'pending' && !isPending) return false;
+        if ((inboxTab === 'approved' || inboxTab === 'completed') && !isApproved) return false;
+        if (inboxTab === 'rejected' && !isRejected) return false;
+        if (inboxTab === 'outbox' && !isOutbox) return false;
       }
-    }
-    if (filterEmp !== 'all') {
-      if (String(r.employeeId) !== String(filterEmp)) return false;
-    }
 
-    // Filter by Branch
-    if (filterBranch !== 'all') {
-      const bId = String(filterBranch);
-      const emp = (state.employees || []).find(e => String(e.id) === String(r.employeeId) || (r.employeeCode && String(e.code) === String(r.employeeCode)));
-      const matchesBranch =
-        String(r.branchId || '') === bId ||
-        String(emp?.branchId || '') === bId ||
-        (emp?.branchesDetails && emp.branchesDetails.some(bd => String(bd.branchId) === bId));
-      if (!matchesBranch) return false;
-    }
-
-    // Live Search across Employee Name, Code, Request ID, Branch, Details
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      const emp = (state.employees || []).find(e => String(e.id) === String(r.employeeId) || (r.employeeCode && String(e.code) === String(r.employeeCode)));
-      const empName = (emp ? getEmpDisplayName(emp) : (r.employeeName || '')).toLowerCase();
-      const empCode = String(r.employeeCode || emp?.code || '').toLowerCase();
-      const reqIdStr = String(r.id || '').toLowerCase();
-      const detailsStr = String(r.details || r.reason || r.typeLabel || r.type || '').toLowerCase();
-      const branchStr = String(r.branchName || emp?.branchName || '').toLowerCase();
-      const matchesSearch = empName.includes(q) || empCode.includes(q) || reqIdStr.includes(q) || detailsStr.includes(q) || branchStr.includes(q);
-      if (!matchesSearch) return false;
-    }
-
-    const rDate = getRequestDate(r);
-    const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target';
-    
-    // Period & Date Filtering (Custom Period / Month Cycle / Specific Date)
-    if (filterDate) {
-      if (rDate && !rDate.startsWith(filterDate)) return false;
-    } else if (!isPending) {
-      // الطلبات المعالجة والمنتهية فقط تخضع لتصفية دورة الشهر عند عدم تحديد تاريخ خاص
-      if ((filterMode === 'custom' || filterMode === 'range') && customFrom && customTo) {
-        const from = customFrom <= customTo ? customFrom : customTo;
-        const to = customFrom <= customTo ? customTo : customFrom;
-        if (rDate && (rDate < from || rDate > to)) return false;
-      } else if (typeof filterFn === 'function' && rDate) {
-        if (!filterFn(rDate)) return false;
+      if (filterType !== 'all') {
+        if (!isRequestMatchingFilterType(r, filterType)) return false;
       }
-    }
-    return true;
-  });
+      if (filterStatus !== 'all') {
+        if (filterStatus === 'pending') {
+          if (r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true || r.status === 'rejected' || r.status === 'cancelled') return false;
+        } else if (filterStatus === 'approved') {
+          if (r.status !== 'approved' && r.status !== 'paid' && r.status !== 'partial' && r.adminApproved !== true) return false;
+        } else if (filterStatus === 'pending_admin') {
+          if (r.status !== 'pending_admin' || r.adminApproved === true) return false;
+        } else if (r.status !== filterStatus) {
+          return false;
+        }
+      }
+      if (filterEmp !== 'all') {
+        if (String(r.employeeId) !== String(filterEmp)) return false;
+      }
+
+      // Filter by Branch
+      if (filterBranch !== 'all') {
+        const bId = String(filterBranch);
+        const emp = (r.employeeId && employeesMap.get(String(r.employeeId))) || (r.employeeCode && employeesMap.get(String(r.employeeCode)));
+        const matchesBranch =
+          String(r.branchId || '') === bId ||
+          String(emp?.branchId || '') === bId ||
+          (emp?.branchesDetails && emp.branchesDetails.some(bd => String(bd.branchId) === bId));
+        if (!matchesBranch) return false;
+      }
+
+      // Live Search across Employee Name, Code, Request ID, Branch, Details
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        const emp = (r.employeeId && employeesMap.get(String(r.employeeId))) || (r.employeeCode && employeesMap.get(String(r.employeeCode)));
+        const empName = (emp ? getEmpDisplayName(emp) : (r.employeeName || '')).toLowerCase();
+        const empCode = String(r.employeeCode || emp?.code || '').toLowerCase();
+        const reqIdStr = String(r.id || '').toLowerCase();
+        const detailsStr = String(r.details || r.reason || r.typeLabel || r.type || '').toLowerCase();
+        const branchStr = String(r.branchName || emp?.branchName || '').toLowerCase();
+        const matchesSearch = empName.includes(q) || empCode.includes(q) || reqIdStr.includes(q) || detailsStr.includes(q) || branchStr.includes(q);
+        if (!matchesSearch) return false;
+      }
+
+      const rDate = getRequestDate(r);
+      const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target';
+      
+      // Period & Date Filtering (Custom Period / Month Cycle / Specific Date)
+      if (filterDate) {
+        if (rDate && !rDate.startsWith(filterDate)) return false;
+      } else if (!isPending) {
+        // الطلبات المعالجة والمنتهية فقط تخضع لتصفية دورة الشهر عند عدم تحديد تاريخ خاص
+        if ((filterMode === 'custom' || filterMode === 'range') && customFrom && customTo) {
+          const from = customFrom <= customTo ? customFrom : customTo;
+          const to = customFrom <= customTo ? customTo : customFrom;
+          if (rDate && (rDate < from || rDate > to)) return false;
+        } else if (typeof filterFn === 'function' && rDate) {
+          if (!filterFn(rDate)) return false;
+        }
+      }
+      return true;
+    });
+  }, [requests, inboxTab, filterType, filterStatus, filterEmp, filterBranch, searchQuery, filterDate, filterMode, customFrom, customTo, filterFn, employeesMap]);
 
   // Calculate Executive KPI Stats strictly scoped to active request type and filters
   const kpis = useMemo(() => {
@@ -2558,6 +2570,8 @@ export default function RequestsModule({
           employeeId: approvedTargetReq.employeeId,
           employeeCode: approvedTargetReq.employeeCode,
           employeeName: approvedTargetReq.employeeName,
+          branchId: approvedTargetReq.branchId || approvedTargetReq.targetBranchId || '',
+          branchName: approvedTargetReq.branchName || approvedTargetReq.targetBranchName || '',
           leaveType: leaveTypeResolved,
           startDate: approvedTargetReq.startDate || approvedTargetReq.date,
           endDate: approvedTargetReq.endDate || approvedTargetReq.startDate || approvedTargetReq.date,
@@ -7749,3 +7763,5 @@ export default function RequestsModule({
     </div>
   );
 }
+
+export default React.memo(RequestsModule);

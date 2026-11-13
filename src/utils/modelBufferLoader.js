@@ -11,6 +11,89 @@
  */
 
 const CACHE_NAME = 'pharmacy-biometric-models-v2';
+const IDB_NAME = 'pharmacy_ai_models_db';
+const IDB_STORE = 'models';
+const IDB_VERSION = 1;
+
+/**
+ * فتح قاعدة بيانات IndexedDB المخصصة للنماذج الحيوية
+ * تعمل بكفاءة مطلقة على كل من HTTP و HTTPS دون أي قيود متصفح
+ */
+function openModelsDatabase() {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      return resolve(null);
+    }
+    try {
+      const request = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+      request.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * استرجاع بايتات النموذج مباشرة من IndexedDB (0ms Instant)
+ */
+async function getModelFromIndexedDb(fileName, minBytes) {
+  try {
+    const db = await openModelsDatabase();
+    if (!db) return null;
+
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction([IDB_STORE], 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.get(fileName);
+        req.onsuccess = () => {
+          const val = req.result;
+          if (val && val instanceof ArrayBuffer && val.byteLength >= minBytes) {
+            resolve(new Uint8Array(val));
+          } else {
+            resolve(null);
+          }
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * حفظ بايتات النموذج في IndexedDB لضمان البقاء الفوري بدون اتصال
+ */
+async function saveModelToIndexedDb(fileName, arrayBuffer) {
+  try {
+    const db = await openModelsDatabase();
+    if (!db) return;
+
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction([IDB_STORE], 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        store.put(arrayBuffer, fileName);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    // Non-blocking
+  }
+}
 
 /**
  * استخراج النطاق الأساسي لبيئة التشغيل (Electron, Web, Mobile PWA)
@@ -38,7 +121,7 @@ export const isWasmSimdSupported = () => {
 };
 
 /**
- * جلب بايتات النموذج كـ Uint8Array مع الحماية من أخطاء 403/404 وتخزينها في CacheStorage
+ * جلب بايتات النموذج كـ Uint8Array مع الحماية من أخطاء 403/404 وتخزينها في CacheStorage و IndexedDB
  * @param {string} fileName اسم الملف (مثل 'w600k_mbf.onnx' أو 'face_landmarker.task')
  * @param {string[]} extraCandidateUrls روابط إضافية بديلة
  * @param {number} minBytes الحجم الأدنى المقبول للبايتات (لضمان سلامة الملف وعدم كونه صفحة HTML)
@@ -58,7 +141,14 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
     }
   }
 
-  // 2. فحص ذاكرة CacheStorage المستمرة في المتصفح / الهاتف (تحميل فوري 0ms وبدون استهلاك للإنترنت)
+  // 2. فحص IndexedDB أولاً (يعمل على HTTP و HTTPS ولا يتأثر نهائياً بمسح الـ Service Worker)
+  const idbBuffer = await getModelFromIndexedDb(fileName, minBytes);
+  if (idbBuffer) {
+    console.log(`⚡ [ModelLoader] ${fileName} loaded from persistent IndexedDB (${idbBuffer.byteLength} bytes) [0ms Instant]`);
+    return idbBuffer;
+  }
+
+  // 3. فحص ذاكرة CacheStorage المستمرة في المتصفح / الهاتف (تحميل فوري 0ms وبدون استهلاك للإنترنت)
   if (typeof window !== 'undefined' && 'caches' in window) {
     try {
       const cache = await window.caches.open(CACHE_NAME);
@@ -67,6 +157,8 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
         const buffer = await cachedResponse.arrayBuffer();
         if (buffer && buffer.byteLength >= minBytes) {
           console.log(`⚡ [ModelLoader] ${fileName} loaded from persistent CacheStorage (${buffer.byteLength} bytes) [0ms Instant]`);
+          // نسخه احتياطياً إلى IndexedDB لضمان دوامه واستقراره
+          saveModelToIndexedDb(fileName, buffer).catch(() => {});
           return new Uint8Array(buffer);
         } else {
           // ملف تالف أو أصغر من المتوقع، نقوم بحذفه من الكاش لتحديثه
@@ -78,13 +170,11 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
     }
   }
 
-  // 3. إعداد الروابط المرشحة بالترتيب الأفضل للأداء والموثوقية
+  // 4. إعداد الروابط المرشحة بالترتيب الأفضل للأداء والموثوقية
   const baseUrl = getAssetBaseUrl();
   const defaultCandidates = [
     baseUrl ? `${baseUrl}/models/${fileName}` : `/models/${fileName}`,
     `/models/${fileName}`,
-    baseUrl ? `${baseUrl}/api/models/${fileName}` : `/api/models/${fileName}`,
-    `/api/models/${fileName}`,
     `./models/${fileName}`
   ];
 
@@ -97,7 +187,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
       console.log(`🌐 [ModelLoader] Fetching ${fileName} from: ${url}`);
       
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 25000); // 25s timeout for large models
+      const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout for large models
 
       const response = await fetch(url, {
         method: 'GET',
@@ -126,7 +216,12 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
       const uint8 = new Uint8Array(arrayBuffer);
       console.log(`✅ [ModelLoader] Successfully downloaded ${fileName} (${uint8.byteLength} bytes) from ${url}`);
 
-      // حفظ الملف في CacheStorage لاستخدامه في المرات القادمة بدون أي استهلاك للشبكة
+      // 1. الحفظ الفوري في IndexedDB المنيع ضد أي مسح
+      saveModelToIndexedDb(fileName, arrayBuffer).catch((err) => {
+        console.warn(`[ModelLoader] IndexedDB save note for ${fileName}:`, err);
+      });
+
+      // 2. حفظ الملف في CacheStorage لاستخدامه في المرات القادمة بدون أي استهلاك للشبكة
       if (typeof window !== 'undefined' && 'caches' in window) {
         try {
           const cache = await window.caches.open(CACHE_NAME);

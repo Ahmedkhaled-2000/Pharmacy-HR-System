@@ -70,7 +70,7 @@ class EnterpriseDrawer extends StatelessWidget {
                         ? CachedNetworkImage(
                             imageUrl: user.fullPhotoUrl!,
                             fit: BoxFit.cover,
-                            placeholder: (_, __) => CircleAvatar(
+                            placeholder: (_, _) => CircleAvatar(
                               backgroundColor: AppColors.primary,
                               child: Text(
                                 user.name.isNotEmpty ? user.name[0] : 'أ',
@@ -81,7 +81,7 @@ class EnterpriseDrawer extends StatelessWidget {
                                 ),
                               ),
                             ),
-                            errorWidget: (_, __, ___) => CircleAvatar(
+                            errorWidget: (_, _, _) => CircleAvatar(
                               backgroundColor: AppColors.primary,
                               child: Text(
                                 user.name.isNotEmpty ? user.name[0] : 'أ',

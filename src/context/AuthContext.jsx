@@ -580,6 +580,11 @@ export function AuthProvider({ children }) {
       localStorage.removeItem('app_pos_branch_id');
       localStorage.removeItem('app_pos_branch_name');
       localStorage.removeItem('app_pos_branch_data');
+      localStorage.removeItem('app_tenant_storage_key');
+      localStorage.removeItem('app_tenant_company_id');
+      localStorage.removeItem('app_company_subscription');
+      localStorage.removeItem('app_is_impersonating');
+      localStorage.removeItem('app_impersonated_company');
       sessionStorage.removeItem('app_owner_authenticated');
       sessionStorage.removeItem('app_settings_owner_tab_unlocked');
     } catch {}

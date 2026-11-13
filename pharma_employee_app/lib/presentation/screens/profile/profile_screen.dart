@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
@@ -45,7 +46,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       try {
         final decoded = img.decodeImage(rawBytes);
         if (decoded != null) {
-          final resized = img.copyResize(decoded, width: 400, height: 400, interpolation: img.Interpolation.linear);
+          final resized = img.copyResize(
+            decoded,
+            width: 400,
+            height: 400,
+            interpolation: img.Interpolation.linear,
+          );
           finalBytes = Uint8List.fromList(img.encodeJpg(resized, quality: 85));
         }
       } catch (err) {
@@ -72,14 +78,18 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('✅ تم حفظ وتحديث صورتك الشخصية بنجاح في قاعدة البيانات'),
+            content: Text(
+              '✅ تم حفظ وتحديث صورتك الشخصية بنجاح في قاعدة البيانات',
+            ),
             backgroundColor: AppColors.primary,
           ),
         );
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('⚠️ تعذر حفظ الصورة بقاعدة البيانات، يرجى المحاولة لاحقاً'),
+            content: Text(
+              '⚠️ تعذر حفظ الصورة بقاعدة البيانات، يرجى المحاولة لاحقاً',
+            ),
             backgroundColor: AppColors.danger,
           ),
         );
@@ -144,13 +154,26 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           decoration: BoxDecoration(
                             color: AppColors.primary.withValues(alpha: 0.1),
                             borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
+                            border: Border.all(
+                              color: AppColors.primary.withValues(alpha: 0.3),
+                            ),
                           ),
                           child: const Column(
                             children: [
-                              Icon(Icons.camera_alt_rounded, color: AppColors.primary, size: 30),
+                              Icon(
+                                Icons.camera_alt_rounded,
+                                color: AppColors.primary,
+                                size: 30,
+                              ),
                               SizedBox(height: 8),
-                              Text('التقاط بالكاميرا', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.primary)),
+                              Text(
+                                'التقاط بالكاميرا',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                  color: AppColors.primary,
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -166,13 +189,28 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           decoration: BoxDecoration(
                             color: AppColors.accentCyan.withValues(alpha: 0.1),
                             borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: AppColors.accentCyan.withValues(alpha: 0.3)),
+                            border: Border.all(
+                              color: AppColors.accentCyan.withValues(
+                                alpha: 0.3,
+                              ),
+                            ),
                           ),
                           child: const Column(
                             children: [
-                              Icon(Icons.photo_library_rounded, color: AppColors.accentCyan, size: 30),
+                              Icon(
+                                Icons.photo_library_rounded,
+                                color: AppColors.accentCyan,
+                                size: 30,
+                              ),
                               SizedBox(height: 8),
-                              Text('اختيار من المعرض', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.accentCyan)),
+                              Text(
+                                'اختيار من المعرض',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                  color: AppColors.accentCyan,
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -224,14 +262,17 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 ),
                 borderRadius: BorderRadius.circular(22),
                 border: Border.all(
-                  color: isDark ? AppColors.primary.withValues(alpha: 0.3) : const Color(0xFFE2E8F0),
+                  color: isDark
+                      ? AppColors.primary.withValues(alpha: 0.3)
+                      : const Color(0xFFE2E8F0),
                   width: 1.2,
                 ),
                 boxShadow: isDark
                     ? null
                     : [
                         BoxShadow(
-                          color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                          color: const Color(0xFF0F172A)
+                              .withValues(alpha: 0.04),
                           blurRadius: 12,
                           offset: const Offset(0, 4),
                         ),
@@ -246,7 +287,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         height: 86,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          border: Border.all(color: AppColors.primary, width: 2.5),
+                          border: Border.all(
+                            color: AppColors.primary,
+                            width: 2.5,
+                          ),
                           boxShadow: [
                             BoxShadow(
                               color: AppColors.primary.withValues(alpha: 0.25),
@@ -257,33 +301,55 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         ),
                         child: ClipOval(
                           child: _isUploadingPhoto
-                              ? const Center(child: CircularProgressIndicator(strokeWidth: 2.5))
+                              ? const Center(
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.5,
+                                  ),
+                                )
                               : (photoUrl != null && photoUrl.isNotEmpty)
-                                  ? CachedNetworkImage(
-                                      imageUrl: photoUrl,
-                                      fit: BoxFit.cover,
-                                      placeholder: (_, __) => CircleAvatar(
-                                        backgroundColor: AppColors.primary,
-                                        child: Text(
-                                          currentUser.name.isNotEmpty ? currentUser.name[0] : 'أ',
-                                          style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Colors.white),
-                                        ),
-                                      ),
-                                      errorWidget: (_, __, ___) => CircleAvatar(
-                                        backgroundColor: AppColors.primary,
-                                        child: Text(
-                                          currentUser.name.isNotEmpty ? currentUser.name[0] : 'أ',
-                                          style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Colors.white),
-                                        ),
-                                      ),
-                                    )
-                                  : CircleAvatar(
-                                      backgroundColor: AppColors.primary,
-                                      child: Text(
-                                        currentUser.name.isNotEmpty ? currentUser.name[0] : 'أ',
-                                        style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Colors.white),
+                              ? CachedNetworkImage(
+                                  imageUrl: photoUrl,
+                                  fit: BoxFit.cover,
+                                  placeholder: (_, _) => CircleAvatar(
+                                    backgroundColor: AppColors.primary,
+                                    child: Text(
+                                      currentUser.name.isNotEmpty
+                                          ? currentUser.name[0]
+                                          : 'أ',
+                                      style: const TextStyle(
+                                        fontSize: 28,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white,
                                       ),
                                     ),
+                                  ),
+                                  errorWidget: (_, _, _) => CircleAvatar(
+                                    backgroundColor: AppColors.primary,
+                                    child: Text(
+                                      currentUser.name.isNotEmpty
+                                          ? currentUser.name[0]
+                                          : 'أ',
+                                      style: const TextStyle(
+                                        fontSize: 28,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              : CircleAvatar(
+                                  backgroundColor: AppColors.primary,
+                                  child: Text(
+                                    currentUser.name.isNotEmpty
+                                        ? currentUser.name[0]
+                                        : 'أ',
+                                    style: const TextStyle(
+                                      fontSize: 28,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
                         ),
                       ),
                       Positioned(
@@ -329,16 +395,28 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                     '${currentUser.jobTitle} • كود: ${currentUser.code}',
                     style: TextStyle(
                       fontSize: 12.5,
-                      color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+                      color: isDark
+                          ? Colors.grey.shade400
+                          : const Color(0xFF64748B),
                     ),
                   ),
                   const SizedBox(height: 16),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      _buildMiniBadge(context, 'الرصيد السنوي', '${currentUser.annualLeaveBalance} يوم', AppColors.primary),
+                      _buildMiniBadge(
+                        context,
+                        'الرصيد السنوي',
+                        '${currentUser.annualLeaveBalance} يوم',
+                        AppColors.primary,
+                      ),
                       const SizedBox(width: 12),
-                      _buildMiniBadge(context, 'حالة الحساب', 'نشط ومفعل ✅', AppColors.accentCyan),
+                      _buildMiniBadge(
+                        context,
+                        'حالة الحساب',
+                        'نشط ومفعل ✅',
+                        AppColors.accentCyan,
+                      ),
                     ],
                   ),
                 ],
@@ -354,9 +432,20 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               items: [
                 {'label': 'المسمى الوظيفي', 'value': currentUser.jobTitle},
                 {'label': 'كود الموظف الرسمي', 'value': currentUser.code},
-                {'label': 'الفرع الأساسي', 'value': currentUser.branchName ?? 'الفرع الرئيسي'},
-                {'label': 'الموظفون متعددو الفروع', 'value': currentUser.isMultiBranch ? 'مفعل (يعمل بأكثر من فرع)' : 'فرع واحد'},
-                {'label': 'نوع احتساب الأجر', 'value': 'دوام مرن بالساعات الفعلية'},
+                {
+                  'label': 'الفرع الأساسي',
+                  'value': currentUser.branchName ?? 'الفرع الرئيسي',
+                },
+                {
+                  'label': 'الموظفون متعددو الفروع',
+                  'value': currentUser.isMultiBranch
+                      ? 'مفعل (يعمل بأكثر من فرع)'
+                      : 'فرع واحد',
+                },
+                {
+                  'label': 'نوع احتساب الأجر',
+                  'value': 'دوام مرن بالساعات الفعلية',
+                },
               ],
             ),
             const SizedBox(height: 16),
@@ -366,7 +455,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               context,
               title: 'الفروع المصرح بالعمل بها',
               icon: Icons.storefront_outlined,
-              items: currentUser.branches.map((b) => {'label': b.code ?? 'BR', 'value': b.name}).toList(),
+              items: currentUser.branches
+                  .map((b) => {'label': b.code ?? 'BR', 'value': b.name})
+                  .toList(),
             ),
           ],
         ),
@@ -374,13 +465,20 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     );
   }
 
-  Widget _buildSection(BuildContext context, {required String title, required IconData icon, required List<Map<String, String>> items}) {
+  Widget _buildSection(
+    BuildContext context, {
+    required String title,
+    required IconData icon,
+    required List<Map<String, String>> items,
+  }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
           color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
@@ -413,7 +511,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               ),
             ],
           ),
-          Divider(height: 20, color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+          Divider(
+            height: 20,
+            color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+          ),
           ...items.map((item) {
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
@@ -444,7 +545,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     );
   }
 
-  Widget _buildMiniBadge(BuildContext context, String title, String val, Color color) {
+  Widget _buildMiniBadge(
+    BuildContext context,
+    String title,
+    String val,
+    Color color,
+  ) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
@@ -464,7 +570,14 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
             ),
           ),
-          Text(val, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: color)),
+          Text(
+            val,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
         ],
       ),
     );

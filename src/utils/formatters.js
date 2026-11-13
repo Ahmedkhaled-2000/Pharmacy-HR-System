@@ -1,6 +1,5 @@
 import { isManagementJob, isBranchWithoutManager, getJobsList, shouldRouteDirectToAdmin, isDualApprovalRequest, isEmployeeBranchManager, isUpperManagementEmp } from './jobsHelper.js';
 import { getActivePayrollMonth, reconcileCycleTerminatedBranches } from './periodEngine.js';
-import { isVariableScheduleEmployee } from './latePenaltyEngine.js';
 export { getRealDate, getRealTodayStr, getRealNowTimeStr } from './timeEngine.js';
 import { getRealDate, getRealTodayStr } from './timeEngine.js';
 
@@ -575,23 +574,47 @@ export function normalizeState(parsed) {
   };
 
   try {
-    if (Object.keys(effectiveOwnerLocks).length > 0) {
-      localStorage.setItem('pharmacy-owner-locks', JSON.stringify(effectiveOwnerLocks));
+    if (typeof localStorage !== 'undefined') {
+      const setIfChanged = (key, val) => {
+        try {
+          if (val === undefined || val === null) return;
+          const str = String(val);
+          if (localStorage.getItem(key) !== str) {
+            localStorage.setItem(key, str);
+          }
+        } catch {}
+      };
+
+      if (Object.keys(effectiveOwnerLocks).length > 0) {
+        const jsonLocks = JSON.stringify(effectiveOwnerLocks);
+        setIfChanged('pharmacy-owner-locks', jsonLocks);
+      }
+      if (effectiveGmailConfig && (effectiveGmailConfig.userEmail || effectiveGmailConfig.targetAdminEmail || effectiveGmailConfig.dailyDigestTime)) {
+        const jsonGmail = JSON.stringify(effectiveGmailConfig);
+        setIfChanged('pharmacy_gmail_config', jsonGmail);
+      }
+      if (effectiveOwnerUser) {
+        setIfChanged('pharmacy_owner_username', effectiveOwnerUser);
+      }
+      if (effectiveOwnerPass) {
+        setIfChanged('pharmacy_owner_password', effectiveOwnerPass);
+      }
+      if (orgSettings.payrollPayoutStartDay !== undefined) {
+        setIfChanged('payroll_payout_start_day', String(orgSettings.payrollPayoutStartDay));
+      }
+      if (orgSettings.payrollPayoutEndDay !== undefined) {
+        setIfChanged('payroll_payout_end_day', String(orgSettings.payrollPayoutEndDay));
+      }
+      if (orgSettings.payrollPeriodType) {
+        setIfChanged('payroll_period_type', orgSettings.payrollPeriodType);
+      }
+      if (orgSettings.payrollCustomFrom) {
+        setIfChanged('payroll_custom_from', orgSettings.payrollCustomFrom);
+      }
+      if (orgSettings.payrollCustomTo) {
+        setIfChanged('payroll_custom_to', orgSettings.payrollCustomTo);
+      }
     }
-    if (effectiveGmailConfig && (effectiveGmailConfig.userEmail || effectiveGmailConfig.targetAdminEmail || effectiveGmailConfig.dailyDigestTime)) {
-      localStorage.setItem('pharmacy_gmail_config', JSON.stringify(effectiveGmailConfig));
-    }
-    if (effectiveOwnerUser) {
-      localStorage.setItem('pharmacy_owner_username', effectiveOwnerUser);
-    }
-    if (effectiveOwnerPass) {
-      localStorage.setItem('pharmacy_owner_password', effectiveOwnerPass);
-    }
-    localStorage.setItem('payroll_payout_start_day', String(orgSettings.payrollPayoutStartDay));
-    localStorage.setItem('payroll_payout_end_day', String(orgSettings.payrollPayoutEndDay));
-    localStorage.setItem('payroll_period_type', orgSettings.payrollPeriodType);
-    if (orgSettings.payrollCustomFrom) localStorage.setItem('payroll_custom_from', orgSettings.payrollCustomFrom);
-    if (orgSettings.payrollCustomTo) localStorage.setItem('payroll_custom_to', orgSettings.payrollCustomTo);
   } catch {}
 
   let rawShifts = toSafeArray(parsed.shifts)
@@ -857,6 +880,15 @@ export function normalizeState(parsed) {
       ...r,
       employeeId: remapEmpId(r.employeeId)
     }));
+  const secondments = toSafeArray(parsed.secondments)
+    .filter((s) => s && typeof s === 'object' && s.id && !deletedSet.has(String(s.id).trim().toLowerCase()) && s.status !== 'CANCELLED')
+    .map((s) => ({
+      ...s,
+      employeeId: remapEmpId(s.employeeId),
+      hourlyRate: parseFloat(s.hourlyRate) || 0,
+      secondmentAllowance: parseFloat(s.secondmentAllowance) || 0,
+      status: s.status || 'ACTIVE'
+    }));
   let lateIncidents = toSafeArray(parsed.lateIncidents)
     .filter((i) => i && typeof i === 'object')
     .map((i) => ({
@@ -1077,7 +1109,7 @@ export function normalizeState(parsed) {
   // ── الاستشفاء الذاتي وتنظيف وقائع التأخير (Self-Healing & Deduplication for Late Incidents) ──
   // 1. إعفاء وحذف أي وقائع أو طلبات تأخير لموظفي الدوام المرن (ليس له جدول شهري)
   const variableScheduleEmpIds = new Set(
-    employees.filter(e => isVariableScheduleEmployee(e)).map(e => String(e.id))
+    employees.filter(e => e && (e.scheduleType === 'variable' || e.schedule_type === 'variable')).map(e => String(e.id))
   );
 
   if (variableScheduleEmpIds.size > 0) {
@@ -1329,6 +1361,7 @@ export function normalizeState(parsed) {
     logs,
     approvalRules,
     rosters,
+    secondments,
     ipRestrictions,
     bylaws,
     recruitmentApplications: toSafeArray(parsed.recruitmentApplications),
@@ -1473,9 +1506,24 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
     if (sDate && seenDateKeySet.has(sigKey)) return;
     if (sDate) seenDateKeySet.add(sigKey);
 
+    let bId = r.branchId;
+    if (!bId) {
+      const matchReq = (state?.requests || []).find(req => req.id === r.id || req.id === r.originalRequestId);
+      if (matchReq && matchReq.branchId) bId = matchReq.branchId;
+    }
+    if (!bId) {
+      const matchLeaveReq = (state?.leaveRequests || []).find(lr => lr.id === r.id || lr.id === r.originalRequestId);
+      if (matchLeaveReq && matchLeaveReq.branchId) bId = matchLeaveReq.branchId;
+    }
+    if (!bId) {
+      bId = emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId) || '';
+    }
+
     const rId = String(r.id || sigKey);
     uniqueMap.set(rId, {
       ...r,
+      branchId: bId,
+      branchName: r.branchName || (state?.branches || []).find(b => String(b.id) === String(bId))?.name || '',
       leaveType: cleanLeaveType,
       startDate: sDate,
       endDate: eDate,

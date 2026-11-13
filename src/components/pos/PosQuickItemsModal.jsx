@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { usePOS } from '../../context/POSContext';
 import {
-  PHARMA_FAST_OTC_ITEMS,
   FAST_OTC_CATEGORIES
 } from '../../utils/posEngine';
 import {
@@ -17,9 +17,10 @@ import {
 /**
  * PosQuickItemsModal
  * نافذة منبثقة عائمة للأصناف السريعة الأكثر مبيعاً (OTC Fast Picks)
- * تظهر فوق نافذة البيع مع خلفية زجاجية شفافة طبيعية تتيح رؤية سلة الفاتورة وشاشة البيع بالكامل
+ * تعتمد كلياً على الكتالوج الحقيقي المدخل بالمستودع بدون أي بيانات أو أرصدة وهمية
  */
 export default function PosQuickItemsModal({ isOpen, onClose, onSelectItem }) {
+  const { productsCatalog } = usePOS();
   const [activeGroup, setActiveGroup] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [lastAddedId, setLastAddedId] = useState(null);
@@ -53,23 +54,27 @@ export default function PosQuickItemsModal({ isOpen, onClose, onSelectItem }) {
     }
   }, [isOpen]);
 
-  // تصفية الأصناف حسب المجموعة ونص البحث
+  // تصفية الأصناف الحقيقية المدخلة حسب المجموعة ونص البحث
   const filteredItems = useMemo(() => {
-    let items = PHARMA_FAST_OTC_ITEMS;
+    // جلب الأصناف المصنفة كـ OTC أو الأصناف السريعة من الكتالوج الفعلي فقط
+    let items = (productsCatalog || []).filter(
+      (p) => p && (p.isFastOtc || p.isQuickItem || p.category === 'otc' || p.category === 'مسكنات وخافضات حرارة' || p.group || p.is_fast_otc)
+    );
     if (activeGroup !== 'all') {
-      items = items.filter((item) => item.group === activeGroup);
+      items = items.filter((item) => item.group === activeGroup || item.category === activeGroup);
     }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
-      items = items.filter((item) =>
-        item.tradeName.toLowerCase().includes(q) ||
-        (item.tradeNameEn && item.tradeNameEn.toLowerCase().includes(q)) ||
-        (item.activeIngredient && item.activeIngredient.toLowerCase().includes(q)) ||
-        (item.barcode && item.barcode.includes(q))
-      );
+      items = items.filter((item) => {
+        const nameAr = (item.tradeNameAr || item.tradeName || '').toLowerCase();
+        const nameEn = (item.tradeNameEn || '').toLowerCase();
+        const gen = (item.genericName || item.activeIngredient || '').toLowerCase();
+        const bar = (item.barcode || '');
+        return nameAr.includes(q) || nameEn.includes(q) || gen.includes(q) || bar.includes(q);
+      });
     }
     return items;
-  }, [activeGroup, searchQuery]);
+  }, [productsCatalog, activeGroup, searchQuery]);
 
   if (!isOpen) return null;
 
@@ -303,15 +308,22 @@ export default function PosQuickItemsModal({ isOpen, onClose, onSelectItem }) {
             <div
               style={{
                 gridColumn: '1 / -1',
-                padding: '40px 20px',
+                padding: '48px 24px',
                 textAlign: 'center',
-                color: '#64748b'
+                color: '#64748b',
+                background: '#f8fafc',
+                borderRadius: '16px',
+                border: '1.5px dashed #cbd5e1'
               }}
             >
-              <Package size={42} style={{ margin: '0 auto 10px', opacity: 0.4 }} />
-              <div style={{ fontSize: '15px', fontWeight: 800 }}>لا توجد أصناف سريعة مطابقة</div>
-              <div style={{ fontSize: '12px', marginTop: '4px' }}>
-                جرب تغيير التصنيف أو البحث بكلمات أخرى
+              <Package size={44} style={{ margin: '0 auto 12px', color: '#0d9488', opacity: 0.6 }} />
+              <div style={{ fontSize: '15px', fontWeight: 900, color: '#0f172a' }}>
+                {searchQuery.trim() ? 'لا توجد نتائج مطابقة لبحثك' : 'لا توجد أصناف سريعة مسجلة بعد'}
+              </div>
+              <div style={{ fontSize: '12.5px', marginTop: '6px', color: '#64748b', maxWidth: '420px', margin: '6px auto 0', lineHeight: 1.5 }}>
+                {searchQuery.trim()
+                  ? 'جرب البحث باسم الصنف التجاري أو المادة الفعالة أو الباركود الدولي.'
+                  : 'يعتمد هذا المودال كلياً على الأدوية المسجلة فعلياً في دليل الأصناف. يمكنك تصنيف أي صنف كـ (OTC / سريع) أو استخدام البحث الفوري بـ [F3] لإدراج الأصناف بالسلة مباشرة.'}
               </div>
             </div>
           ) : (
@@ -400,7 +412,7 @@ export default function PosQuickItemsModal({ isOpen, onClose, onSelectItem }) {
                         marginBottom: '4px'
                       }}
                     >
-                      {item.tradeName}
+                      {item.tradeNameAr || item.tradeName}
                     </div>
 
                     {item.tradeNameEn && (
@@ -416,7 +428,7 @@ export default function PosQuickItemsModal({ isOpen, onClose, onSelectItem }) {
                       </div>
                     )}
 
-                    {item.activeIngredient && (
+                    {(item.genericName || item.activeIngredient) && (
                       <div
                         style={{
                           fontSize: '11px',
@@ -427,7 +439,7 @@ export default function PosQuickItemsModal({ isOpen, onClose, onSelectItem }) {
                           marginBottom: '8px'
                         }}
                       >
-                        🧪 {item.activeIngredient}
+                        🧪 {item.genericName || item.activeIngredient}
                       </div>
                     )}
                   </div>

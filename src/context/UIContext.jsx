@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import QRCode from 'qrcode';
 import { getRealDate, getRealTodayStr } from '../utils/timeEngine';
 import { getActivePayrollMonth, createDatePredicate } from '../utils/periodEngine';
@@ -185,7 +185,7 @@ export function UIProvider({ children }) {
   const [selectedEmpCard, setSelectedEmpCard] = useState(null);
   const [qrCardDataUrl, setQrCardDataUrl] = useState('');
 
-  const openEmpCard = async (emp) => {
+  const openEmpCard = useCallback(async (emp) => {
     setSelectedEmpCard(emp);
     try {
       const url = await QRCode.toDataURL(emp.code || 'EMP', { width: 220, margin: 2 });
@@ -193,30 +193,30 @@ export function UIProvider({ children }) {
     } catch {
       setQrCardDataUrl('');
     }
-  };
+  }, []);
 
   // Shift Edit Modal
   const [editingShift, setEditingShift] = useState(null);
-  const openEditShift = (shift) => {
+  const openEditShift = useCallback((shift) => {
     setEditingShift({
       ...shift,
       breakHours: shift.breakHours !== undefined ? shift.breakHours : 0
     });
-  };
+  }, []);
 
   // Employee File & Directory Modals
   const [isEmpFileModalOpen, setIsEmpFileModalOpen] = useState(false);
   const [editingEmpFile, setEditingEmpFile] = useState(null);
   const [isEmpPhonesModalOpen, setIsEmpPhonesModalOpen] = useState(false);
 
-  const openEmpFileModal = (emp) => {
+  const openEmpFileModal = useCallback((emp) => {
     setEditingEmpFile(emp);
     setIsEmpFileModalOpen(true);
-  };
+  }, []);
 
-  const openEmpPhonesModal = () => {
+  const openEmpPhonesModal = useCallback(() => {
     setIsEmpPhonesModalOpen(true);
-  };
+  }, []);
 
   // Export Payroll Modal
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
@@ -226,11 +226,11 @@ export function UIProvider({ children }) {
   const [exportStartDate, setExportStartDate] = useState('');
   const [exportEndDate, setExportEndDate] = useState('');
 
-  const openExportModal = ({ type = 'all', empId = '' } = {}) => {
+  const openExportModal = useCallback(({ type = 'all', empId = '' } = {}) => {
     setExportType(type);
     if (empId) setExportEmpId(empId);
     setIsExportModalOpen(true);
-  };
+  }, []);
 
   // Kiosk Modals
   const [kioskConfirmModal, setKioskConfirmModal] = useState({ open: false });
@@ -239,7 +239,7 @@ export function UIProvider({ children }) {
   // Inspected Employee Shift Sheet Modal
   const [inspectedEmp, setInspectedEmp] = useState(null);
 
-  const value = {
+  const value = useMemo(() => ({
     toast,
     showToast,
     adminFilterMode,
@@ -295,7 +295,63 @@ export function UIProvider({ children }) {
     confirmModal,
     showConfirm,
     handleConfirmAction
-  };
+  }), [
+    toast,
+    showToast,
+    adminFilterMode,
+    setAdminFilterMode,
+    monthPicker,
+    setMonthPicker,
+    adminCustomFrom,
+    setAdminCustomFrom,
+    adminCustomTo,
+    setAdminCustomTo,
+    currentFilterFn,
+    ownerOverrideModal,
+    setOwnerOverrideModal,
+    executeWithOwnerGuard,
+    isEmpModalOpen,
+    setIsEmpModalOpen,
+    editingEmp,
+    setEditingEmp,
+    selectedEmpCard,
+    setSelectedEmpCard,
+    qrCardDataUrl,
+    openEmpCard,
+    editingShift,
+    setEditingShift,
+    openEditShift,
+    isEmpFileModalOpen,
+    setIsEmpFileModalOpen,
+    editingEmpFile,
+    setEditingEmpFile,
+    openEmpFileModal,
+    isEmpPhonesModalOpen,
+    setIsEmpPhonesModalOpen,
+    openEmpPhonesModal,
+    isExportModalOpen,
+    setIsExportModalOpen,
+    exportType,
+    setExportType,
+    exportEmpId,
+    setExportEmpId,
+    exportRangeMode,
+    setExportRangeMode,
+    exportStartDate,
+    setExportStartDate,
+    exportEndDate,
+    setExportEndDate,
+    openExportModal,
+    kioskConfirmModal,
+    setKioskConfirmModal,
+    kioskInquiryModal,
+    setKioskInquiryModal,
+    inspectedEmp,
+    setInspectedEmp,
+    confirmModal,
+    showConfirm,
+    handleConfirmAction
+  ]);
 
   return <UIContext.Provider value={value}>{children}</UIContext.Provider>;
 }

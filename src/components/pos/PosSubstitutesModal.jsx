@@ -259,9 +259,9 @@ export default function PosSubstitutesModal() {
           manufacturer: onlineSub.manufacturer || 'محلية',
           profitMargin,
           profitPct: Math.round(profitPct),
-          nearestExpiryDays: 360,
+          nearestExpiryDays: 9999,
           totalStock: 0,
-          batches: [{ id: `b_${onlineSub.id}`, expiryDate: '2028-12-31', qtyBase: 10 }]
+          batches: []
         });
       }
     });
@@ -304,9 +304,7 @@ export default function PosSubstitutesModal() {
       baseUnit: 'علبة',
       subUnit: 'شريط',
       packSize: sub.packSize || 1,
-      batches: sub.batches && sub.batches.length > 0 ? sub.batches : [
-        { id: `b_${sub.id}`, batchNo: 'BATCH-SUB', expiryDate: '2028-12-31', qtyBase: 10 }
-      ]
+      batches: Array.isArray(sub.batches) ? sub.batches : []
     };
 
     if (cartIndex >= 0 && targetWinId && replaceCartItemWithProduct) {

@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { getResolvedEmployeeRoster, getDayScheduleFromMap, getDayShiftsList } from '../../utils/rosterEngine';
+import { getSecondedEmployeesForBranch } from '../../utils/secondmentEngine';
 import { getEmpDisplayName, isEmployeeActive, getRealTodayStr, arabicMonthLabel } from '../../utils/formatters';
 import { loadExcelJS, mergedTitle, tableHeaderRow, dataRow } from '../../utils/excelExport';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
@@ -826,14 +827,15 @@ export default function BranchMonthlyRosterModule({
     return (branches || []).find(b => b && String(b.id) === String(selectedBranchId)) || (branches || [])[0] || null;
   }, [branches, selectedBranchId]);
 
-  // Branch Employees (primary branch or secondary branchDetails, excluding Branch Manager when in branch manager mode)
+  // Branch Employees (primary branch, secondary branchDetails, or active secondments in selected month)
   const branchEmployees = useMemo(() => {
     if (!currentBranch) return [];
     const bIdStr = String(currentBranch?.id || '').trim();
     const bCodeStr = String(currentBranch?.branchCode || currentBranch?.code || '').trim().toLowerCase();
     const bNameStr = String(currentBranch?.name || '').trim().toLowerCase();
 
-    return employees.filter(emp => {
+    // 1. الموظفون الأساسيون والإضافيون في الفرع
+    const regularEmps = employees.filter(emp => {
       if (!isEmployeeActive(emp)) return false;
 
       // Exclude Branch Manager from employee lists when viewed by branch manager
@@ -878,7 +880,20 @@ export default function BranchMonthlyRosterModule({
 
       return isPrimary || isSecondary;
     });
-  }, [employees, currentBranch, isBranchManager, state.currentUserId]);
+
+    // 2. الموظفون المنتدبون لهذا الفرع خلال الشهر المحدد (مع استبعاد المنتهي صلاحيتهم للشهر الحالي)
+    const todayStr = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
+    const isCurrentOrFutureMonth = selectedMonth >= todayStr.slice(0, 7);
+    const secondedEmps = getSecondedEmployeesForBranch(currentBranch.id, selectedMonth, state, {
+      currentActiveOnly: isCurrentOrFutureMonth
+    });
+
+    // دمج وتفادي التكرار
+    const existingIds = new Set(regularEmps.map(e => String(e.id)));
+    const uniqueSeconded = secondedEmps.filter(e => e && !existingIds.has(String(e.id)));
+
+    return [...regularEmps, ...uniqueSeconded];
+  }, [employees, currentBranch, isBranchManager, state.currentUserId, selectedMonth, state.secondments]);
 
   // 1. Dynamic Jobs List from registered system jobs & branch employees
   const systemJobs = useMemo(() => {
@@ -994,7 +1009,7 @@ export default function BranchMonthlyRosterModule({
   const unapprovedStaff = useMemo(() => {
     if (!currentBranch) return [];
     return branchEmployees.filter(emp => {
-      if (emp.noMonthlySchedule || emp.isVariableHours) return false;
+      if (emp.noMonthlySchedule || emp.isVariableHours || (emp.isSecondedToThisBranch && emp.secondmentScheduleType === 'variable')) return false;
       return !resolvedRostersMap.get(String(emp.id))?.schedule;
     });
   }, [branchEmployees, currentBranch, resolvedRostersMap]);
@@ -2018,8 +2033,13 @@ export default function BranchMonthlyRosterModule({
                                           <div style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text)' }}>
                                             {getEmpDisplayName(st.employee)}
                                           </div>
-                                          <div style={{ fontSize: '10.5px', color: 'var(--muted)' }}>
-                                            {st.employee.jobTitle || 'موظف'}
+                                          <div style={{ fontSize: '10.5px', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                            <span>{st.employee.jobTitle || 'موظف'}</span>
+                                            {st.employee.isSecondedToThisBranch && (
+                                              <span style={{ fontSize: '9px', background: '#dbeafe', color: '#1e40af', border: '1px solid #93c5fd', borderRadius: '4px', padding: '0 4px', fontWeight: 800 }}>
+                                                🔄 منتدب
+                                              </span>
+                                            )}
                                           </div>
                                         </div>
                                       </div>
@@ -2068,6 +2088,9 @@ export default function BranchMonthlyRosterModule({
                               >
                                 <span>👤 {getEmpDisplayName(st.employee)}</span>
                                 <span style={{ fontSize: '9.5px', color: '#a16207' }}>({st.employee.jobTitle || 'موظف'})</span>
+                                {st.employee.isSecondedToThisBranch && (
+                                  <span style={{ fontSize: '9px', color: '#1d4ed8', fontWeight: 700 }}>[منتدب]</span>
+                                )}
                               </span>
                             ))}
                           </div>
@@ -2122,6 +2145,23 @@ export default function BranchMonthlyRosterModule({
                               <div style={{ fontSize: '11px', color: 'var(--muted)' }}>
                                 {employee.jobTitle || 'موظف'}
                               </div>
+                              {employee.isSecondedToThisBranch && (
+                                <span
+                                  style={{
+                                    fontSize: '9.5px',
+                                    background: '#dbeafe',
+                                    color: '#1e40af',
+                                    border: '1px solid #93c5fd',
+                                    borderRadius: '4px',
+                                    padding: '1px 6px',
+                                    fontWeight: 800,
+                                    display: 'inline-block',
+                                    marginTop: '2px'
+                                  }}
+                                >
+                                  🔄 منتدب من: {employee.secondmentInfo?.homeBranchName || 'فرع آخر'}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </td>
@@ -2129,6 +2169,15 @@ export default function BranchMonthlyRosterModule({
                         {/* 7 Days Columns */}
                         {DAYS_OF_WEEK.map(d => {
                           if (!isApproved || !schedule) {
+                            if (employee.isSecondedToThisBranch && employee.secondmentScheduleType === 'variable') {
+                              return (
+                                <td key={d.key} style={{ textAlign: 'center', verticalAlign: 'middle', padding: '8px 6px' }}>
+                                  <span style={{ fontSize: '10.5px', color: '#1d4ed8', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '3px 8px', borderRadius: '6px', fontWeight: 800 }}>
+                                    ⏱️ دوام متغير (انتداب)
+                                  </span>
+                                </td>
+                              );
+                            }
                             if (employee.noMonthlySchedule || employee.isVariableHours) {
                               return (
                                 <td key={d.key} style={{ textAlign: 'center', verticalAlign: 'middle', padding: '8px 6px' }}>
@@ -2183,8 +2232,16 @@ export default function BranchMonthlyRosterModule({
                                     </div>
                                   ))}
                                   {localShifts.length === 1 && (
-                                    <span style={{ fontSize: '10px', color: '#15803d', fontWeight: 600 }}>
-                                      🟢 وردية عمل
+                                    <span style={{
+                                      fontSize: '9.5px',
+                                      color: employee.isSecondedToThisBranch ? '#047857' : '#15803d',
+                                      background: employee.isSecondedToThisBranch ? '#ecfdf5' : '#f0fdf4',
+                                      border: employee.isSecondedToThisBranch ? '1px solid #a7f3d0' : 'none',
+                                      borderRadius: '4px',
+                                      padding: '1px 5px',
+                                      fontWeight: 700
+                                    }}>
+                                      {employee.isSecondedToThisBranch ? '🔄 وردية انتداب' : '🟢 وردية عمل'}
                                     </span>
                                   )}
                                   {dInfo.otherBranchSummary && (
@@ -2262,7 +2319,11 @@ export default function BranchMonthlyRosterModule({
 
                         {/* Weekly Totals */}
                         <td style={{ textAlign: 'center', verticalAlign: 'middle' }}>
-                          {employee.noMonthlySchedule || employee.isVariableHours ? (
+                          {employee.isSecondedToThisBranch && employee.secondmentScheduleType === 'variable' ? (
+                            <div style={{ fontWeight: 800, color: '#1d4ed8', fontSize: '12px' }}>
+                              دوام حر / ساعات فعلية (انتداب)
+                            </div>
+                          ) : (employee.noMonthlySchedule || employee.isVariableHours) ? (
                             <div style={{ fontWeight: 800, color: '#0369a1', fontSize: '12px' }}>
                               دوام حر / ساعات فعلية
                             </div>

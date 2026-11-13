@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+
 import '../../../core/constants/app_colors.dart';
 import '../../../data/models/request_models.dart';
 import '../../providers/requests_provider.dart';
@@ -18,7 +19,8 @@ class RequestsHubScreen extends ConsumerStatefulWidget {
   ConsumerState<RequestsHubScreen> createState() => _RequestsHubScreenState();
 }
 
-class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with SingleTickerProviderStateMixin {
+class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
+    with SingleTickerProviderStateMixin {
   late TabController _tabController;
 
   @override
@@ -38,8 +40,12 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
 
     showModalBottomSheet(
       context: context,
-      backgroundColor: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      backgroundColor:
+          Theme.of(context).cardTheme.color ??
+          (isDark ? AppColors.darkSurface : Colors.white),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
       builder: (ctx) {
         return Padding(
           padding: const EdgeInsets.all(20),
@@ -57,48 +63,108 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
               ),
               const SizedBox(height: 14),
               ListTile(
-                leading: const Icon(Icons.beach_access_rounded, color: AppColors.primary),
-                title: Text('طلب إجازة رسمي (سنوية / مرضية / عارضة)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: isDark ? Colors.white : const Color(0xFF0F172A))),
+                leading: const Icon(
+                  Icons.beach_access_rounded,
+                  color: AppColors.primary,
+                ),
+                title: Text(
+                  'طلب إجازة رسمي (سنوية / مرضية / عارضة)',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _openModal(const LeaveRequestFormModal());
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.timer_outlined, color: AppColors.warning),
-                title: Text('طلب إذن خروج / استئذان مؤقت', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: isDark ? Colors.white : const Color(0xFF0F172A))),
+                leading: const Icon(
+                  Icons.timer_outlined,
+                  color: AppColors.warning,
+                ),
+                title: Text(
+                  'طلب إذن خروج / استئذان مؤقت',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _openModal(const PermissionFormModal());
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.payments_rounded, color: AppColors.eveningShift),
-                title: Text('طلب سلفة مالية أو شراء أدوية آجل', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: isDark ? Colors.white : const Color(0xFF0F172A))),
+                leading: const Icon(
+                  Icons.payments_rounded,
+                  color: AppColors.eveningShift,
+                ),
+                title: Text(
+                  'طلب سلفة مالية أو شراء أدوية آجل',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _openModal(const LoanRequestFormModal());
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.swap_horiz_rounded, color: AppColors.accentCyan),
-                title: Text('طلب تبديل ونقل وردية مع زميل', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: isDark ? Colors.white : const Color(0xFF0F172A))),
+                leading: const Icon(
+                  Icons.swap_horiz_rounded,
+                  color: AppColors.accentCyan,
+                ),
+                title: Text(
+                  'طلب تبديل ونقل وردية مع زميل',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _openModal(const ShiftSwapFormModal());
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.fingerprint_rounded, color: AppColors.primary),
-                title: Text('طلب توثيق وردية يدوي / بصمة منسية', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: isDark ? Colors.white : const Color(0xFF0F172A))),
+                leading: const Icon(
+                  Icons.fingerprint_rounded,
+                  color: AppColors.primary,
+                ),
+                title: Text(
+                  'طلب توثيق وردية يدوي / بصمة منسية',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _openModal(const MissedPunchFormModal());
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.assignment_return_rounded, color: AppColors.danger),
-                title: Text('طلب استقالة وإخلاء طرف رسمي', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: isDark ? Colors.white : const Color(0xFF0F172A))),
+                leading: const Icon(
+                  Icons.assignment_return_rounded,
+                  color: AppColors.danger,
+                ),
+                title: Text(
+                  'طلب استقالة وإخلاء طرف رسمي',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _openModal(const ResignationFormModal());
@@ -140,7 +206,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
           indicatorColor: AppColors.primary,
           labelColor: AppColors.primary,
           unselectedLabelColor: isDark ? Colors.grey : const Color(0xFF64748B),
-          labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+          labelStyle: const TextStyle(
+            fontWeight: FontWeight.bold,
+            fontSize: 12,
+          ),
           tabs: const [
             Tab(text: 'الكل'),
             Tab(text: 'قيد المراجعة ⏳'),
@@ -154,7 +223,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
         backgroundColor: AppColors.primary,
         foregroundColor: Colors.white,
         icon: const Icon(Icons.add_rounded),
-        label: const Text('طلب جديد', style: TextStyle(fontWeight: FontWeight.bold)),
+        label: const Text(
+          'طلب جديد',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
       ),
       body: TabBarView(
         controller: _tabController,
@@ -175,90 +247,107 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
     // الإجازات
     for (final l in state.leaves) {
       if (filter == null || l.status == filter) {
-        allItems.add(_buildCard(
-          title: 'طلب إجازة: ${l.type.labelAr}',
-          subtitle: 'الفترة: ${df.format(l.startDate)} إلى ${df.format(l.endDate)} (${l.daysCount} يوم)',
-          reason: l.reason,
-          status: l.status,
-          adminNote: l.adminNote,
-          icon: Icons.beach_access_rounded,
-          color: AppColors.primary,
-        ));
+        allItems.add(
+          _buildCard(
+            title: 'طلب إجازة: ${l.type.labelAr}',
+            subtitle:
+                'الفترة: ${df.format(l.startDate)} إلى ${df.format(l.endDate)} (${l.daysCount} يوم)',
+            reason: l.reason,
+            status: l.status,
+            adminNote: l.adminNote,
+            icon: Icons.beach_access_rounded,
+            color: AppColors.primary,
+          ),
+        );
       }
     }
 
     // السلف
     for (final ln in state.loans) {
       if (filter == null || ln.status == filter) {
-        allItems.add(_buildCard(
-          title: 'طلب ${ln.loanType.labelAr}: ${ln.amount.toStringAsFixed(0)} ج.م',
-          subtitle: 'السداد على ${ln.installmentsCount} شهر • القسط: ${ln.monthlyDeduction.toStringAsFixed(0)} ج.م',
-          reason: ln.reason,
-          status: ln.status,
-          adminNote: ln.adminNote,
-          icon: Icons.payments_rounded,
-          color: AppColors.eveningShift,
-        ));
+        allItems.add(
+          _buildCard(
+            title:
+                'طلب ${ln.loanType.labelAr}: ${ln.amount.toStringAsFixed(0)} ج.م',
+            subtitle:
+                'السداد على ${ln.installmentsCount} شهر • القسط: ${ln.monthlyDeduction.toStringAsFixed(0)} ج.م',
+            reason: ln.reason,
+            status: ln.status,
+            adminNote: ln.adminNote,
+            icon: Icons.payments_rounded,
+            color: AppColors.eveningShift,
+          ),
+        );
       }
     }
 
     // التبديل
     for (final sw in state.swaps) {
       if (filter == null || sw.status == filter) {
-        allItems.add(_buildCard(
-          title: 'تبديل وردية مع: ${sw.targetEmployeeName}',
-          subtitle: 'التاريخ: ${df.format(sw.shiftDate)} • ${sw.branchName}',
-          reason: sw.reason,
-          status: sw.status,
-          adminNote: sw.adminNote,
-          icon: Icons.swap_horiz_rounded,
-          color: AppColors.accentCyan,
-        ));
+        allItems.add(
+          _buildCard(
+            title: 'تبديل وردية مع: ${sw.targetEmployeeName}',
+            subtitle: 'التاريخ: ${df.format(sw.shiftDate)} • ${sw.branchName}',
+            reason: sw.reason,
+            status: sw.status,
+            adminNote: sw.adminNote,
+            icon: Icons.swap_horiz_rounded,
+            color: AppColors.accentCyan,
+          ),
+        );
       }
     }
 
     // الأذونات
     for (final p in state.permissions) {
       if (filter == null || p.status == filter) {
-        allItems.add(_buildCard(
-          title: 'إذن خروج مؤقت: ${p.hours.toStringAsFixed(1)} ساعة',
-          subtitle: 'التاريخ: ${df.format(p.date)} (${p.exitTime} - ${p.returnTime})',
-          reason: p.reason,
-          status: p.status,
-          adminNote: p.adminNote,
-          icon: Icons.timer_outlined,
-          color: AppColors.warning,
-        ));
+        allItems.add(
+          _buildCard(
+            title: 'إذن خروج مؤقت: ${p.hours.toStringAsFixed(1)} ساعة',
+            subtitle:
+                'التاريخ: ${df.format(p.date)} (${p.exitTime} - ${p.returnTime})',
+            reason: p.reason,
+            status: p.status,
+            adminNote: p.adminNote,
+            icon: Icons.timer_outlined,
+            color: AppColors.warning,
+          ),
+        );
       }
     }
 
     // البصمة المنسية
     for (final mp in state.missedPunches) {
       if (filter == null || mp.status == filter) {
-        allItems.add(_buildCard(
-          title: 'توثيق وردية يدوية / بصمة منسية',
-          subtitle: 'التاريخ: ${df.format(mp.punchDate)} (${mp.checkIn} إلى ${mp.checkOut})',
-          reason: mp.reason,
-          status: mp.status,
-          adminNote: mp.adminNote,
-          icon: Icons.fingerprint_rounded,
-          color: AppColors.primary,
-        ));
+        allItems.add(
+          _buildCard(
+            title: 'توثيق وردية يدوية / بصمة منسية',
+            subtitle:
+                'التاريخ: ${df.format(mp.punchDate)} (${mp.checkIn} إلى ${mp.checkOut})',
+            reason: mp.reason,
+            status: mp.status,
+            adminNote: mp.adminNote,
+            icon: Icons.fingerprint_rounded,
+            color: AppColors.primary,
+          ),
+        );
       }
     }
 
     // الاستقالة
     for (final r in state.resignations) {
       if (filter == null || r.status == filter) {
-        allItems.add(_buildCard(
-          title: 'طلب استقالة وإخلاء طرف',
-          subtitle: 'آخر يوم عمل: ${df.format(r.lastWorkingDay)}',
-          reason: r.reason,
-          status: r.status,
-          adminNote: r.adminNote,
-          icon: Icons.assignment_return_rounded,
-          color: AppColors.danger,
-        ));
+        allItems.add(
+          _buildCard(
+            title: 'طلب استقالة وإخلاء طرف',
+            subtitle: 'آخر يوم عمل: ${df.format(r.lastWorkingDay)}',
+            reason: r.reason,
+            status: r.status,
+            adminNote: r.adminNote,
+            icon: Icons.assignment_return_rounded,
+            color: AppColors.danger,
+          ),
+        );
       }
     }
 
@@ -268,7 +357,11 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.inbox_outlined, size: 54, color: isDark ? Colors.grey.shade600 : const Color(0xFFCBD5E1)),
+            Icon(
+              Icons.inbox_outlined,
+              size: 54,
+              color: isDark ? Colors.grey.shade600 : const Color(0xFFCBD5E1),
+            ),
             const SizedBox(height: 12),
             Text(
               'لا توجد طلبات في هذا القسم حالياً',
@@ -285,7 +378,7 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
     return ListView.separated(
       padding: const EdgeInsets.all(16),
       itemCount: allItems.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 12),
+      separatorBuilder: (_, _) => const SizedBox(height: 12),
       itemBuilder: (_, index) => allItems[index],
     );
   }
@@ -318,7 +411,9 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
           color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
@@ -369,7 +464,11 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
                 ),
                 child: Text(
                   status.labelAr,
-                  style: TextStyle(color: statusColor, fontWeight: FontWeight.bold, fontSize: 11),
+                  style: TextStyle(
+                    color: statusColor,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 11,
+                  ),
                 ),
               ),
             ],
@@ -395,20 +494,32 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen> with Sing
             Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF1F5F9),
+                color: isDark
+                    ? Colors.black.withValues(alpha: 0.25)
+                    : const Color(0xFFF1F5F9),
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(
-                  color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+                  color: isDark
+                      ? AppColors.darkBorder
+                      : const Color(0xFFE2E8F0),
                 ),
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.admin_panel_settings, size: 15, color: AppColors.primary),
+                  const Icon(
+                    Icons.admin_panel_settings,
+                    size: 15,
+                    color: AppColors.primary,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       'رد الإدارة: $adminNote',
-                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.primary),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.primary,
+                      ),
                     ),
                   ),
                 ],

@@ -1333,13 +1333,13 @@ tbody tr:hover {
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
   display: flex !important;
-  align-items: center !important; /* Center vertically so modals never get pushed down */
+  align-items: flex-start !important; /* Safe vertical alignment with auto margins so modals never get clipped above viewport */
   justify-content: center !important;
   overflow-y: auto !important; /* VERTICAL SCROLL ONLY */
   overflow-x: hidden !important; /* STRICTLY NO HORIZONTAL SCROLL */
   -webkit-overflow-scrolling: touch !important;
   touch-action: pan-y !important;
-  padding: clamp(10px, 2vh, 20px) clamp(8px, 2vw, 16px) !important;
+  padding: clamp(16px, 3vh, 32px) clamp(10px, 2vw, 24px) !important;
   z-index: 999999 !important; /* Always on top of all headers and navigation */
   direction: rtl;
   box-sizing: border-box !important;
@@ -3331,4 +3331,49 @@ tbody tr:hover {
     transform: translateY(0);
     opacity: 1;
   }
-}
+}
+
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   ⚡ HYPER-SPEED RENDERING ENGINE: CONTENT-VISIBILITY & GPU ACCELERATION
+   ───────────────────────────────────────────────────────────────────────────── */
+.employee-card,
+.employee-card-item,
+.payroll-table-row,
+.roster-cell,
+.log-row,
+.request-card-item {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 120px;
+}
+
+/* تسريع معالجة الحركة للطبقات النشطة */
+.modal-overlay,
+.desktop-dropdown-animate {
+  transform: translateZ(0);
+  backface-visibility: hidden;
+  perspective: 1000px;
+}
+
+/* تحسين رسم ونقاء النصوص العربية بدون تكسير */
+* {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* ? ZERO-LATENCY INSTANT NAVIGATION & TAB HOVER OPTIMIZATION */
+.desktop-menubar-btn {
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease !important;
+  will-change: background-color, color;
+}
+.desktop-menubar-btn:hover:not(.active):not(.is-keyboard-focused) {
+  background-color: var(--hover) !important;
+}
+.desktop-menu-item-btn {
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease !important;
+  will-change: background-color, color;
+}
+.desktop-menu-item-btn:hover:not(.active):not(.is-keyboard-focused) {
+  background-color: var(--hover) !important;
+}

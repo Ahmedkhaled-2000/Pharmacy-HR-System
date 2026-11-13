@@ -2,9 +2,8 @@
 //  Gmail & HTML Email Notification Service
 // ─────────────────────────────────────────
 
-import { fmt, getRealTodayStr } from './formatters';
-import { compileDailyDigestData } from './digestDataEngine';
-import { getPublicSystemOrigin } from './systemUrlHelper';
+import { fmt, getRealTodayStr } from './formatters.js';
+import { getPublicSystemOrigin } from './systemUrlHelper.js';
 
 /**
  * دالة استخراج إعدادات الجيميل الموثقة بأعلى أولوية (LocalStorage أولاً ثم State)
@@ -333,13 +332,14 @@ export function generateDailyDigestHTML(digestDataOrParams, orgSettings = {}) {
     const timeStr = data.timeGenerated || new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: false });
     const emps = data.employeesCount || 0;
     const present = data.presentCount || 0;
-    const absent = data.absentCount || 0;
     const active = data.activeShiftsCount || 0;
     const totalHours = data.totalHoursToday || 0;
     const req = data.requestsSummary || {};
     const fin = data.financeSummary || {};
 
     const attendanceRate = emps > 0 ? Math.round((present / emps) * 100) : 0;
+
+    const systemUrl = getSystemAppUrl(orgSettings);
 
     // Branches Attendance Cards HTML
     const branchesHtml = (data.branchSummaries || []).map((b) => {
@@ -358,26 +358,49 @@ export function generateDailyDigestHTML(digestDataOrParams, orgSettings = {}) {
           </div>
           
           ${presentList.length > 0 ? `
-            <table style="width: 100%; border-collapse: collapse; font-size: 12.5px; margin-bottom: 8px;">
+            <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 8px;">
               <thead>
-                <tr style="background: #f8fafc; color: #475569; text-align: right;">
-                  <th style="padding: 6px 8px;">الموظف</th>
-                  <th style="padding: 6px 8px;">الوظيفة</th>
-                  <th style="padding: 6px 8px;">الحالة</th>
-                  <th style="padding: 6px 8px;">وقت البصمة</th>
-                  <th style="padding: 6px 8px;">نوع التسجيل</th>
+                <tr style="background: #f8fafc; color: #475569; text-align: right; border-bottom: 2px solid #e2e8f0;">
+                  <th style="padding: 7px 8px;">الموظف والكود</th>
+                  <th style="padding: 7px 8px;">الوردية</th>
+                  <th style="padding: 7px 8px;">الحضور</th>
+                  <th style="padding: 7px 8px;">الانصراف</th>
+                  <th style="padding: 7px 8px;">مدة العمل</th>
+                  <th style="padding: 7px 8px;">الحالة التشغيلية</th>
+                  <th style="padding: 7px 8px;">نوع التسجيل</th>
                 </tr>
               </thead>
               <tbody>
-                ${presentList.map((p) => `
-                  <tr style="border-bottom: 1px solid #f1f5f9;">
-                    <td style="padding: 6px 8px; font-weight: 600;">${p.name} <span style="color: #94a3b8; font-size: 11px;">(${p.code})</span></td>
-                    <td style="padding: 6px 8px; color: #64748b;">${p.role}</td>
-                    <td style="padding: 6px 8px;"><span style="color: #16a34a; font-weight: bold;">${p.status}</span></td>
-                    <td style="padding: 6px 8px; direction: ltr; text-align: right;">${p.timeIn}</td>
-                    <td style="padding: 6px 8px; color: #0f766e;">${p.punchType}</td>
-                  </tr>
-                `).join('')}
+                ${presentList.map((p) => {
+                  const isCompleted = p.isCompleted || (p.timeOut && p.timeOut !== 'قيد التشغيل ⏳' && p.timeOut !== '—');
+                  const statusBg = isCompleted ? '#eff6ff' : '#dcfce7';
+                  const statusTextColor = isCompleted ? '#1d4ed8' : '#15803d';
+                  const hoursDisplay = p.hours > 0 ? `${fmt(p.hours)} س` : '—';
+                  const hoursBadge = isCompleted 
+                    ? `<span style="font-weight: 800; color: #1e40af;">${hoursDisplay}</span>`
+                    : `<span style="font-weight: 800; color: #0d9488;">${hoursDisplay} (جارية)</span>`;
+
+                  return `
+                    <tr style="border-bottom: 1px solid #f1f5f9;">
+                      <td style="padding: 7px 8px; font-weight: 700; color: #0f172a;">
+                        ${p.name}
+                        <div style="color: #64748b; font-size: 10.5px; font-weight: normal;">${p.role} · كود: ${p.code}</div>
+                      </td>
+                      <td style="padding: 7px 8px; font-weight: 600; color: #334155;">${p.shiftName || 'دوام حر'}</td>
+                      <td style="padding: 7px 8px; direction: ltr; text-align: right; font-weight: 600; color: #0f172a;">${p.timeIn || '—'}</td>
+                      <td style="padding: 7px 8px; direction: ltr; text-align: right; font-weight: 600; color: #0f172a;">
+                        ${isCompleted ? p.timeOut : '<span style="color: #0284c7; font-weight: bold; font-size: 11px;">قيد التشغيل ⏳</span>'}
+                      </td>
+                      <td style="padding: 7px 8px; text-align: right;">${hoursBadge}</td>
+                      <td style="padding: 7px 8px;">
+                        <span style="background: ${statusBg}; color: ${statusTextColor}; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px; display: inline-block;">
+                          ${p.status}
+                        </span>
+                      </td>
+                      <td style="padding: 7px 8px; color: #0f766e; font-size: 11px;">${p.punchType || 'بصمة حية'}</td>
+                    </tr>
+                  `;
+                }).join('')}
               </tbody>
             </table>
           ` : '<p style="color: #94a3b8; font-size: 12.5px; margin: 6px 0;">لم يتم تسجيل أي بصمة حضور بهذا الفرع اليوم.</p>'}
@@ -392,37 +415,16 @@ export function generateDailyDigestHTML(digestDataOrParams, orgSettings = {}) {
       `;
     }).join('');
 
-    // Requests badges & table
+    // Requests badges
     const reqTypesHtml = Object.entries(req.byType || {}).map(([typeLabel, count]) => `
       <span style="display: inline-block; background: #e0f2fe; color: #0369a1; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; margin: 2px 4px;">
         ${typeLabel}: ${count}
       </span>
     `).join('') || '<span style="color: #64748b; font-size: 12.5px;">لا توجد طلبات جديدة اليوم</span>';
 
-    const recentReqsHtml = (req.recentRequests || []).length > 0 ? `
-      <table style="width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px;">
-        <thead>
-          <tr style="background: #f8fafc; color: #475569; text-align: right;">
-            <th style="padding: 6px 8px;">الموظف</th>
-            <th style="padding: 6px 8px;">الفرع</th>
-            <th style="padding: 6px 8px;">النوع</th>
-            <th style="padding: 6px 8px;">التفاصيل والمبرر</th>
-            <th style="padding: 6px 8px;">الحالة</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${(req.recentRequests || []).map((r) => `
-            <tr style="border-bottom: 1px solid #f1f5f9;">
-              <td style="padding: 6px 8px; font-weight: 600;">${r.empName}</td>
-              <td style="padding: 6px 8px; color: #64748b;">${r.branchName}</td>
-              <td style="padding: 6px 8px; font-weight: bold; color: #0f766e;">${r.typeLabel}</td>
-              <td style="padding: 6px 8px; color: #334155;">${r.details}</td>
-              <td style="padding: 6px 8px;"><span style="color: ${r.statusColor}; font-weight: bold;">${r.statusLabel}</span></td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-    ` : '<p style="color: #64748b; font-size: 13px;">لا توجد طلبات مسجلة اليوم.</p>';
+    // Lists of Pending and Approved Requests
+    const pendingList = req.pendingAdminRequests || req.recentRequests || [];
+    const approvedList = req.approvedTodayRequests || [];
 
     // Branch Sales Table & Breakdown
     const hasAnySalesToday = (fin.totalSalesToday || 0) > 0;
@@ -503,7 +505,19 @@ export function generateDailyDigestHTML(digestDataOrParams, orgSettings = {}) {
     }).join('');
 
     const bodyContent = `
-      <p style="font-size: 14.5px; line-height: 1.6; color: #334155; margin-top: 0;">
+      <!-- Operational Health & Discipline Banner -->
+      <div style="background: ${attendanceRate >= 75 ? '#f0fdf4' : (attendanceRate >= 50 ? '#fffbeb' : '#fef2f2')}; border: 1px solid ${attendanceRate >= 75 ? '#86efac' : (attendanceRate >= 50 ? '#fde68a' : '#fecaca')}; border-radius: 12px; padding: 12px 16px; margin: 0 0 16px 0;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+          <span style="font-size: 14px; font-weight: 800; color: ${attendanceRate >= 75 ? '#166534' : (attendanceRate >= 50 ? '#92400e' : '#991b1b')};">
+            ${attendanceRate >= 75 ? '🟢 الحالة التشغيلية: انتظام عالي ومستقر بالفروع' : (attendanceRate >= 50 ? '🟡 الحالة التشغيلية: تشغيل متوسط — متابعة حضور الكوادر' : '🔴 الحالة التشغيلية: انخفاض ملحوظ في الحضور')}
+          </span>
+          <span style="font-size: 12px; color: #475569; font-weight: 600;">
+            توقيت الرصد: <strong>${timeStr}</strong> · نسبة الحضور: <strong>${attendanceRate}%</strong> (${active} على رأس العمل الآن)
+          </span>
+        </div>
+      </div>
+
+      <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-top: 0;">
         إليك التقرير التنفيذي الشامل والملخص الكامل لأداء وتشغيل الصيدليات ليوم <strong>${dateStr}</strong> حتى توقيت الرصد (<strong>${timeStr}</strong>):
       </p>
 
@@ -518,12 +532,14 @@ export function generateDailyDigestHTML(digestDataOrParams, orgSettings = {}) {
           <td style="width: 25%; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 12px; padding: 12px; text-align: center;">
             <div style="font-size: 11.5px; color: #1e40af; font-weight: bold; margin-bottom: 4px;">⏱️ ساعات العمل الفعلية</div>
             <div style="font-size: 20px; font-weight: 900; color: #1d4ed8;">${fmt(totalHours)}</div>
-            <div style="font-size: 11px; color: #3b82f6; margin-top: 3px;">ساعة منجزة بالورديات</div>
+            <div style="font-size: 11px; color: #3b82f6; margin-top: 3px;">ساعة منجزة وجارية اليوم</div>
           </td>
           <td style="width: 25%; background: #fefce8; border: 1px solid #fef08a; border-radius: 12px; padding: 12px; text-align: center;">
             <div style="font-size: 11.5px; color: #854d0e; font-weight: bold; margin-bottom: 4px;">📋 طلبات بانتظار القرار</div>
-            <div style="font-size: 20px; font-weight: 900; color: #b45309;">${req.pendingCount || 0}</div>
-            <div style="font-size: 11px; color: #d97706; margin-top: 3px;">من إجمالي ${req.totalToday || 0} طلبات</div>
+            <div style="font-size: 20px; font-weight: 900; color: #b45309;">${req.pendingAdminCount ?? req.pendingCount ?? 0}</div>
+            <div style="font-size: 11px; color: #d97706; margin-top: 3px;">
+              ${(req.approvedTodayCount || 0) > 0 ? `(${req.approvedTodayCount} معتمد اليوم)` : (req.totalToday > 0 ? `${req.totalToday} طلبات اليوم` : 'لا توجد طلبات جديدة اليوم')}
+            </div>
           </td>
           <td style="width: 25%; background: #faf5ff; border: 1px solid #e9d5ff; border-radius: 12px; padding: 12px; text-align: center;">
             <div style="font-size: 11.5px; color: #6b21a8; font-weight: bold; margin-bottom: 4px;">💰 مبيعات الفروع اليوم</div>
@@ -545,13 +561,102 @@ export function generateDailyDigestHTML(digestDataOrParams, orgSettings = {}) {
 
       <!-- Section 2: Requests Details -->
       <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin: 20px 0;">
-        <h3 style="color: #0f766e; margin: 0 0 10px 0; font-size: 16px; border-bottom: 2px solid #ccfbf1; padding-bottom: 6px;">
-          📋 2. تفاصيل وحركة طلبات الموظفين اليوم
-        </h3>
+        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #ccfbf1; padding-bottom: 8px; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+          <h3 style="color: #0f766e; margin: 0; font-size: 16px;">
+            📋 2. تفاصيل وحركة طلبات الموظفين وقرارات الإدارة
+          </h3>
+          <span style="background: #fef3c7; color: #92400e; font-size: 12px; font-weight: bold; padding: 3px 10px; border-radius: 12px;">
+            ${pendingList.length} بانتظار قرار الإدارة · ${approvedList.length} معتمدة اليوم
+          </span>
+        </div>
+
         <div style="margin-bottom: 12px;">
           ${reqTypesHtml}
         </div>
-        ${recentReqsHtml}
+
+        <!-- 2.1 طلبات بانتظار قرار الإدارة العليا -->
+        <div style="margin-top: 14px;">
+          <h4 style="margin: 0 0 8px 0; font-size: 13.5px; color: #b45309;">
+            ⏳ طلبات بانتظار قرار الإدارة العليا (${pendingList.length}):
+          </h4>
+          ${pendingList.length > 0 ? `
+            <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 14px;">
+              <thead>
+                <tr style="background: #fffbeb; color: #78350f; text-align: right; border-bottom: 1px solid #fde68a;">
+                  <th style="padding: 6px 8px;">الموظف والفرع</th>
+                  <th style="padding: 6px 8px;">النوع</th>
+                  <th style="padding: 6px 8px;">التفاصيل والمبرر</th>
+                  <th style="padding: 6px 8px;">مدة الانتظار</th>
+                  <th style="padding: 6px 8px;">الإجراء</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${pendingList.map((r) => `
+                  <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <td style="padding: 6px 8px; font-weight: 700; color: #0f172a;">
+                      ${r.empName}
+                      <div style="color: #64748b; font-size: 10.5px; font-weight: normal;">🏢 ${r.branchName}</div>
+                    </td>
+                    <td style="padding: 6px 8px; font-weight: bold; color: #0f766e;">${r.typeLabel}</td>
+                    <td style="padding: 6px 8px; color: #334155;">${r.details}</td>
+                    <td style="padding: 6px 8px; color: #b45309; font-weight: 600; font-size: 11px;">${r.waitingTime || 'اليوم'}</td>
+                    <td style="padding: 6px 8px;">
+                      <a href="${systemUrl}/?tab=${r.actionTab || 'requests'}" style="display: inline-block; background: #0f766e; color: #ffffff !important; text-decoration: none; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: bold;">
+                        بت في الطلب ↗
+                      </a>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          ` : `
+            <div style="background: #f0fdf4; border: 1px dashed #86efac; border-radius: 8px; padding: 10px; text-align: center; color: #166534; font-size: 12px; margin-bottom: 12px;">
+              ✅ ممتاز! لا توجد طلبات معلقة بانتظار قرار الإدارة حالياً.
+            </div>
+          `}
+        </div>
+
+        <!-- 2.2 طلبات تم اعتمادها اليوم فقط -->
+        <div style="margin-top: 14px;">
+          <h4 style="margin: 0 0 8px 0; font-size: 13.5px; color: #15803d;">
+            ✅ طلبات تم اعتمادها اليوم فقط (${approvedList.length}):
+          </h4>
+          ${approvedList.length > 0 ? `
+            <table style="width: 100%; border-collapse: collapse; font-size: 12px;">
+              <thead>
+                <tr style="background: #f0fdf4; color: #14532d; text-align: right; border-bottom: 1px solid #bbf7d0;">
+                  <th style="padding: 6px 8px;">الموظف والفرع</th>
+                  <th style="padding: 6px 8px;">النوع</th>
+                  <th style="padding: 6px 8px;">التفاصيل المعتمدة</th>
+                  <th style="padding: 6px 8px;">جهة الاعتماد</th>
+                  <th style="padding: 6px 8px;">الحالة</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${approvedList.map((r) => `
+                  <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <td style="padding: 6px 8px; font-weight: 700; color: #0f172a;">
+                      ${r.empName}
+                      <div style="color: #64748b; font-size: 10.5px; font-weight: normal;">🏢 ${r.branchName}</div>
+                    </td>
+                    <td style="padding: 6px 8px; font-weight: bold; color: #0f766e;">${r.typeLabel}</td>
+                    <td style="padding: 6px 8px; color: #334155;">${r.details}</td>
+                    <td style="padding: 6px 8px; color: #64748b; font-size: 11px;">${r.approvedBy || 'الإدارة العليا'}</td>
+                    <td style="padding: 6px 8px;">
+                      <span style="background: #dcfce7; color: #15803d; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px;">
+                        معتمد اليوم ✅
+                      </span>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          ` : `
+            <div style="background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 10px; text-align: center; color: #64748b; font-size: 12px;">
+              ℹ️ لم يتم اعتماد أي طلبات جديدة خلال تاريخ اليوم حتى الآن.
+            </div>
+          `}
+        </div>
       </div>
 
       <!-- Section 3: Finance and Branch Sales -->

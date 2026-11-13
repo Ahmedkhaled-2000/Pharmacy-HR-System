@@ -12,7 +12,7 @@
 
 import { arabicWeekday } from './formatters.js';
 import { getEmployeeDaySchedule } from './rosterEngine.js';
-import { getAuthoritativeShiftHours, calculateShiftMetrics, calcRawDurationMinutes } from './workHoursEngine.js';
+import { getAuthoritativeShiftHours, calculateShiftMetrics } from './workHoursEngine.js';
 import { getActiveSecondment } from './secondmentEngine.js';
 import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
 
@@ -21,6 +21,21 @@ import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
  */
 export function isVariableScheduleEmployee(emp, dateStr = null, state = null) {
   if (!emp) return false;
+
+  // 1. فحص الانتداب النشط للموظف في هذا التاريخ أولاً (إذا كان الانتداب بجدول محدد، يخضع للائحة التأخيرات)
+  if (state && state.secondments && dateStr) {
+    const sec = getActiveSecondment(emp.id, dateStr, state);
+    if (sec) {
+      if (sec.scheduleType === 'fixed') {
+        return false; // له جدول مواعيد ملزم في الانتداب، تحسب عليه التأخيرات!
+      }
+      if (sec.scheduleType === 'variable') {
+        return true; // دوام حر أثناء الانتداب
+      }
+    }
+  }
+
+  // 2. فحص الوضع الأساسي للموظف
   if (
     emp.noMonthlySchedule === true ||
     emp.noMonthlySchedule === 'true' ||
@@ -32,13 +47,6 @@ export function isVariableScheduleEmployee(emp, dateStr = null, state = null) {
     emp.scheduleType === 'variable'
   ) {
     return true;
-  }
-  // فحص ما إذا كان الموظف في فترة انتداب ذات مواعيد متغيرة
-  if (state && state.secondments && dateStr) {
-    const sec = getActiveSecondment(emp.id, dateStr, state);
-    if (sec && sec.scheduleType === 'variable') {
-      return true;
-    }
   }
   return false;
 }
@@ -345,7 +353,7 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
 
   if (approvedShiftAdj) {
     const schedItem = (approvedShiftAdj.schedule && approvedShiftAdj.schedule[dateStr]) ||
-                      (approvedShiftAdj.newSchedule && approvedShiftAdj.newSchedule[dateStr]);
+      (approvedShiftAdj.newSchedule && approvedShiftAdj.newSchedule[dateStr]);
     if (schedItem) {
       const isOff = schedItem.type === 'off' || schedItem.isOff === true;
       if (isOff) {
@@ -401,6 +409,42 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
           branchId: approvedSwap.targetBranchId || approvedSwap.branchId || emp?.branchId || '',
           source: 'swap'
         };
+      }
+    }
+  }
+
+  // 2.5 فحص جدول الوردية الخاص بفترة الانتداب النشط
+  if (state && state.secondments) {
+    const sec = getActiveSecondment(empIdStr, dateStr, state);
+    if (sec && sec.scheduleType === 'fixed' && sec.schedule) {
+      const jsDay = new Date(dateStr + 'T12:00:00Z').getUTCDay();
+      const AR_DAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+      const arDay = AR_DAYS[jsDay];
+      const secItem = sec.schedule[dateStr] || sec.schedule[arDay] || sec.schedule[String(jsDay)];
+      if (secItem) {
+        const isOff = secItem.type === 'off' || secItem.isOff === true;
+        if (isOff) {
+          return {
+            type: 'off',
+            isOff: true,
+            start: '',
+            end: '',
+            branchId: sec.targetBranchId,
+            secondmentId: sec.id,
+            source: 'secondment_fixed_schedule_off'
+          };
+        }
+        if (secItem.start) {
+          return {
+            start: secItem.start.slice(0, 5),
+            end: secItem.end ? secItem.end.slice(0, 5) : '',
+            type: 'work',
+            isOff: false,
+            branchId: sec.targetBranchId,
+            secondmentId: sec.id,
+            source: 'secondment_fixed_schedule'
+          };
+        }
       }
     }
   }
@@ -465,7 +509,7 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
           }
 
           // 3. فحص الجداول الشهرية المعتمدة في state.rosters للفرع المستهدف
-          const bRoster = (state.rosters || []).find((r) => 
+          const bRoster = (state.rosters || []).find((r) =>
             (r.status === 'approved' || r.adminApproved || !r.status) &&
             (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
             String(r.branchId) === String(targetBranchId) &&
@@ -765,13 +809,8 @@ export function recalculateEmployeeCycleLateness({
     lastShiftPayrollCycle = shiftPayrollCycle;
 
     // 🛡️ حماية حاسمة: إذا كانت الوردية معفاة من جزاء التأخير يدوياً أو بقرار إداري معتمد
-    if (shift.latePenaltyExempt === true) {
-      const oldInc = existingIncidentsByShift.get(`${emp.id}_${shift.id}`) || existingIncidentsByDate.get(`${emp.id}_${shift.date}`);
-      if (oldInc && oldInc.id) {
-        supersededIncidentIds.push(String(oldInc.id));
-      }
-      continue;
-    }
+    // لا نحذفها أو نتجاهلها بل نواصل المعالجة لتوثيق الإعفاء رسمياً في newIncidents بدون أي خصم مالي وبدون زيادة عداد التكرارات
+    const isShiftDirectlyExempt = shift.latePenaltyExempt === true || shift.latePenaltyWaived === true;
 
     // استخراج بداية الشيفت المجدول مع مطابقة فرع الوردية الفعلي
     let sched = getScheduledShiftForDate(emp.id, shift.date, state, shift.branchId);
@@ -827,7 +866,7 @@ export function recalculateEmployeeCycleLateness({
     const incId = `late_inc_${emp.id}_${shift.date}_${shift.timeIn.replace(':', '')}`;
     const canonicalDateKey = `${emp.id}_${shift.date}`;
     const shiftKey = shift.id ? `${emp.id}_${shift.id}` : null;
-    
+
     // مطابقة ذكية: البحث عن واقعة سابقة بالمعرف المباشر أولاً، ثم بالوردية، ثم بتاريخ اليوم
     const prevInc = existingIncidentsMap.get(incId) || (shiftKey && existingIncidentsByShift.get(shiftKey)) || existingIncidentsByDate.get(canonicalDateKey);
     if (prevInc && prevInc.id && String(prevInc.id) !== incId) {
@@ -855,17 +894,37 @@ export function recalculateEmployeeCycleLateness({
       (approvedObjReq && (approvedObjReq.type === 'penalty_objection' || approvedObjReq.isCancelled || approvedObjReq.status === 'cancelled' || approvedObjReq.objection?.status === 'approved'))
     );
 
+    // 🛡️ فحص حاسم وشامل: هل الوردية أو واقعة التأخير معفاة أو ملغاة صراحة بقرار إداري أو استثناء لائحي معتمد؟
+    const isExplicitlyWaived = Boolean(
+      isShiftDirectlyExempt ||
+      shift.latePenaltyExempt === true ||
+      shift.latePenaltyWaived === true ||
+      prevInc?.waived === true ||
+      prevInc?.isCancelled === true ||
+      prevInc?.status === 'cancelled' ||
+      prevInc?.status === 'waived' ||
+      prevInc?.actionType === 'grace' ||
+      isObjectionApproved ||
+      (state.requests || []).some(
+        (r) =>
+          (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
+          r.date === shift.date &&
+          (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_')) &&
+          (r.status === 'cancelled' || r.isCancelled === true || r.waived === true)
+      )
+    );
+
     const isObjectionPending = Boolean(
       !isObjectionApproved &&
       (prevInc?.objection?.status === 'pending' ||
-       prevInc?.status === 'objection_pending' ||
-       (state.requests || []).some(
-         (r) =>
-           (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
-           (r.type === 'penalty_objection' || r.type === 'objection') &&
-           r.status === 'pending' &&
-           (r.penaltyId === incId || r.id === `obj_inc_${incId}` || (r.date === shift.date && r.subType === 'lateness'))
-       ))
+        prevInc?.status === 'objection_pending' ||
+        (state.requests || []).some(
+          (r) =>
+            (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
+            (r.type === 'penalty_objection' || r.type === 'objection') &&
+            r.status === 'pending' &&
+            (r.penaltyId === incId || r.id === `obj_inc_${incId}` || (r.date === shift.date && r.subType === 'lateness'))
+        ))
     );
 
     let occurrenceNumber = 0;
@@ -921,7 +980,18 @@ export function recalculateEmployeeCycleLateness({
       prevInc.objection?.status !== 'approved'
     );
 
-    if (hasAdminConfirmedPenalty) {
+    if (isExplicitlyWaived) {
+      // 🛡️ صمام الأمان الحاسم: الجزاء معفى أو ملغي رسمياً بقرار إداري ولا يجوز ارتداده إطلاقاً
+      actionType = 'grace';
+      actionLabel = prevInc?.actionLabel?.includes('إلغاء') ? prevInc.actionLabel : 'سماح (تم إلغاء الجزاء بقرار الإدارة)';
+      deductionMins = 0;
+      penaltyAmount = 0;
+      status = 'cancelled';
+      isCancelled = true;
+      cancellationReason = shift.waiveReason || prevInc?.cancellationReason || prevInc?.overrideReason || 'تم إلغاء الجزاء والخصم بقرار الإدارة العليا';
+      overrideReason = shift.waiveReason || prevInc?.overrideReason || 'إعفاء لائحي معتمد';
+      occurrenceNumber = 0;
+    } else if (hasAdminConfirmedPenalty) {
       occurrenceNumber = prevInc.occurrenceNumber || (tierCounters[tierKey] = (tierCounters[tierKey] || 0) + 1);
       tierCounters[tierKey] = Math.max(tierCounters[tierKey] || 0, occurrenceNumber);
       actionType = prevInc.actionType || 'deduction';
@@ -1022,6 +1092,7 @@ export function recalculateEmployeeCycleLateness({
       payrollCycleId: payrollCycleId || shift.date.slice(0, 7),
       status: status,
       isCancelled: isCancelled,
+      waived: Boolean(isCancelled || status === 'cancelled' || shift.latePenaltyWaived || prevInc?.waived || isExplicitlyWaived),
       cancellationReason: cancellationReason,
       objection: objectionData,
       overrideReason: overrideReason,
@@ -1040,14 +1111,12 @@ export function recalculateEmployeeCycleLateness({
     newIncidents.push(incident);
   }
 
-  // 🛡️ صمام الأمان الذهبي: الحفاظ على أي جزاءات إدارية معتمدة مسبقاً للموظف لم تتطابق مع شفت جديد
+  // 🛡️ صمام الأمان الذهبي: الحفاظ على أي جزاءات إدارية معتمدة مسبقاً أو ملغاة للموظف لم تتطابق مع شفت جديد
   (state.lateIncidents || []).forEach((oldInc) => {
     if (!oldInc) return;
     const isEmp = String(oldInc.employeeId) === empIdStr || (empCodeStr && (String(oldInc.employeeCode) === empCodeStr || String(oldInc.employeeId) === empCodeStr));
     if (!isEmp) return;
     if (cycleFilterFn && !cycleFilterFn(oldInc.date)) return;
-    if (oldInc.status === 'cancelled' || oldInc.isCancelled || oldInc.objection?.status === 'approved') return;
-    if (!(parseFloat(oldInc.deductionMinutes) > 0 || parseFloat(oldInc.penaltyAmount) > 0)) return;
 
     // هل تم تضمين واقعة لهذا التاريخ ونفس الفرع في newIncidents؟
     const alreadyIncluded = newIncidents.some(
@@ -1065,8 +1134,36 @@ export function recalculateEmployeeCycleLateness({
   // 2. تحديث الطلبات والتسويات (Requests) لتعكس الجزاءات المحدثة
   const existingReqs = state.requests || [];
   const otherReqs = existingReqs.filter(
-    (r) => !((String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) && (r.subType === 'lateness' || r.type === 'late_penalty') && (!cycleFilterFn || cycleFilterFn(r.date)))
+    (r) => !((String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) && (r.subType === 'lateness' || r.type === 'late_penalty' || (r.type === 'penalty' && (String(r.id).startsWith('req_late_') || (typeof r.ruleTitle === 'string' && r.ruleTitle.includes('تأخير'))))) && (!cycleFilterFn || cycleFilterFn(r.date)))
   );
+
+  // تجميع تواريخ الوقائع المعفاة أو الملغاة رسمياً لهذا الموظف
+  const waivedDates = new Set(
+    newIncidents
+      .filter((inc) => inc.status === 'cancelled' || inc.isCancelled || inc.waived || inc.actionType === 'grace')
+      .map((inc) => inc.date)
+  );
+
+  // تحديث أي طلبات سابقة للموظف مطابقة للتواريخ المعفاة لتصبح ملغاة ومصفرة فورياً
+  const processedOtherReqs = otherReqs.map((r) => {
+    const isEmp = (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr)));
+    if (isEmp && r.date && waivedDates.has(r.date)) {
+      const isLateReq = r.subType === 'lateness' || r.type === 'late_penalty' || r.type === 'penalty' || String(r.id).startsWith('req_late_');
+      if (isLateReq) {
+        return {
+          ...r,
+          status: 'cancelled',
+          isCancelled: true,
+          waived: true,
+          amount: 0,
+          deductionMinutes: 0,
+          impactVal: 0,
+          cancellationReason: r.cancellationReason || 'تم إلغاء الجزاء بقرار الإدارة'
+        };
+      }
+    }
+    return r;
+  });
 
   const newLateRequests = newIncidents
     .filter((inc) => inc.status !== 'approved_permission_exempt' && inc.status !== 'cancelled' && !inc.isCancelled && inc.objection?.status !== 'approved' && inc.actionType !== 'grace' && (inc.deductionMinutes > 0 || inc.penaltyAmount > 0))
@@ -1108,7 +1205,7 @@ export function recalculateEmployeeCycleLateness({
 
   return {
     incidents: newIncidents,
-    updatedRequests: [...newLateRequests, ...otherReqs],
+    updatedRequests: [...newLateRequests, ...processedOtherReqs],
     supersededIncidentIds
   };
 }
@@ -1389,13 +1486,13 @@ export function reconcileEmployeeScheduleOrPunchChange({
   const recRes = isFlex
     ? { incidents: [], updatedRequests: state.requests || [], supersededIncidentIds: [] }
     : recalculateEmployeeCycleLateness({
-        employeeId: emp.id,
-        cycleFilterFn: cycleFilterFn,
-        state,
-        payrollCycleId: targetCycles.size === 1 ? Array.from(targetCycles)[0] : null,
-        changedDates,
-        clearPenaltiesOnChangedDates: clearPenaltiesOnChanged
-      });
+      employeeId: emp.id,
+      cycleFilterFn: cycleFilterFn,
+      state,
+      payrollCycleId: targetCycles.size === 1 ? Array.from(targetCycles)[0] : null,
+      changedDates,
+      clearPenaltiesOnChangedDates: clearPenaltiesOnChanged
+    });
 
   const newIncidentsForEmp = isFlex ? [] : (recRes.incidents || []);
   const newIncidentsMap = new Map(newIncidentsForEmp.map((i) => [i.id, i]));
@@ -1452,8 +1549,8 @@ export function reconcileEmployeeScheduleOrPunchChange({
 
     const reqIncId = req.penaltyId || (String(req.id || '').startsWith('req_') ? req.id.replace('req_', '') : null);
     const hasActiveNewIncidentOnDate = newIncidentsForEmp.some(i => i.date === req.date && (parseFloat(i.deductionMinutes) || 0) > 0);
-    const isTargetIncident = (reqIncId && waivedIncidentIds.has(reqIncId)) || 
-                             (req.date && waivedDates.has(req.date) && !hasActiveNewIncidentOnDate);
+    const isTargetIncident = (reqIncId && waivedIncidentIds.has(reqIncId)) ||
+      (req.date && waivedDates.has(req.date) && !hasActiveNewIncidentOnDate);
 
     if (isTargetIncident && req.status !== 'cancelled') {
       return {
@@ -1860,8 +1957,8 @@ export function getUnifiedEmployeeLatePenalties(employee, state, options = {}) {
         (r.deductionDays
           ? `خصم ${r.deductionDays} يوم`
           : amount > 0
-          ? `خصم ${amount} ج.م`
-          : 'تنبيه موثق'),
+            ? `خصم ${amount} ج.م`
+            : 'تنبيه موثق'),
       status: r.status || (r.adminApproved ? 'approved' : 'pending_admin'),
       isCancelled: Boolean(r.isCancelled || r.status === 'cancelled'),
       cancellationReason: r.cancellationReason || '',

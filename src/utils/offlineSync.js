@@ -40,10 +40,20 @@ const syncChannel = typeof window !== 'undefined' && 'BroadcastChannel' in windo
   ? new BroadcastChannel('pharmacy-hr-live-sync')
   : null;
 
-export function broadcastStateChange(state) {
+export function broadcastStateChange(state, maybeSliceData) {
   try {
-    if (syncChannel && state) {
-      syncChannel.postMessage({ type: 'STATE_UPDATED', state, timestamp: Date.now() });
+    if (!syncChannel || !state) return;
+    let payload = state;
+    if (typeof state === 'string') {
+      if (maybeSliceData !== undefined) {
+        payload = { [state]: maybeSliceData };
+      } else {
+        // حظر بث النصوص المجردة حتى لا تتسبب في أخطاء تحليل JSON في التبويبات الأخرى
+        return;
+      }
+    }
+    if (payload && typeof payload === 'object') {
+      syncChannel.postMessage({ type: 'STATE_UPDATED', state: payload, timestamp: Date.now() });
     }
   } catch {}
 }

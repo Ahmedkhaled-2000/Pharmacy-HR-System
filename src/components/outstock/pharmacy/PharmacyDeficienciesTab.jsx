@@ -1,6 +1,27 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Search, AlertTriangle, Users, RotateCcw, Package, X, Phone, CheckCircle, RefreshCw } from 'lucide-react';
-import { outstockGetDeficiencies, outstockReorderDeficiency, outstockGetBranchStock } from '../../../utils/outstockApiClient';
+import {
+  Search,
+  AlertTriangle,
+  Users,
+  RotateCcw,
+  Package,
+  X,
+  Phone,
+  CheckCircle,
+  RefreshCw,
+  Sparkles,
+  Zap,
+  TrendingDown,
+  Clock,
+  ShieldAlert
+} from 'lucide-react';
+import {
+  outstockGetDeficiencies,
+  outstockReorderDeficiency,
+  outstockGetBranchStock,
+  outstockGetPredictiveRestock,
+  outstockConvertPredictiveToOrder
+} from '../../../utils/outstockApiClient';
 import OutstockConfirmModal from '../common/OutstockConfirmModal';
 
 /**
@@ -17,6 +38,11 @@ export default function PharmacyDeficienciesTab({ branchId, currentPharmacist = 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedMedForCustomers, setSelectedMedForCustomers] = useState(null);
   const [isReorderingId, setIsReorderingId] = useState(null);
+
+  // حالة محرك التنبؤ الذكي بالنواقص
+  const [predictiveSuggestions, setPredictiveSuggestions] = useState([]);
+  const [isLoadingPredictive, setIsLoadingPredictive] = useState(false);
+  const [convertingMedName, setConvertingMedName] = useState(null);
 
   const fetchDeficienciesData = async () => {
     setIsLoading(true);
@@ -39,8 +65,50 @@ export default function PharmacyDeficienciesTab({ branchId, currentPharmacist = 
     }
   };
 
+  const fetchPredictiveData = async () => {
+    setIsLoadingPredictive(true);
+    try {
+      const res = await outstockGetPredictiveRestock(branchId, 30);
+      if (res?.success && Array.isArray(res.suggestions)) {
+        setPredictiveSuggestions(res.suggestions);
+      }
+    } catch (e) {
+      console.warn('Predictive restock error:', e);
+    } finally {
+      setIsLoadingPredictive(false);
+    }
+  };
+
+  const handleConvertPredictive = async (sugg) => {
+    setConvertingMedName(sugg.medicationName);
+    try {
+      const res = await outstockConvertPredictiveToOrder({
+        branchId,
+        medicationName: sugg.medicationName,
+        quantity: sugg.suggestedRestockQty,
+        unitType: sugg.unitType || 'pack',
+        itemType: sugg.itemType || 'medication',
+        pharmacistName: currentPharmacist
+      });
+      if (res?.success) {
+        showToast?.(`⚡ تم إنشاء طلب عجز برقم #${res.orderNumber || ''} للصنف (${sugg.medicationName}) وإرساله للمشتريات`);
+        setPredictiveSuggestions(prev => prev.filter(s => s.medicationName !== sugg.medicationName));
+        fetchDeficienciesData();
+      } else {
+        showToast?.(`⚠️ ${res?.error || 'تعذر إنشاء الطلب'}`);
+      }
+    } catch {
+      showToast?.('حدث خطأ أثناء إرسال طلب الصنف');
+    } finally {
+      setConvertingMedName(null);
+    }
+  };
+
   useEffect(() => {
-    if (branchId) fetchDeficienciesData();
+    if (branchId) {
+      fetchDeficienciesData();
+      fetchPredictiveData();
+    }
   }, [branchId]);
 
   // حالة نافذة تأكيد إعادة طلب الصنف
@@ -141,6 +209,141 @@ export default function PharmacyDeficienciesTab({ branchId, currentPharmacist = 
                 <span className="outstock-badge ready" style={{ fontSize: '11px' }}>جاهز للتسليم</span>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* ── محرك التنبؤ الذكي بنواقص الأدوية والطلب الاستباقي (AI Restock Predictor) ── */}
+      <div className="outstock-card" style={{ padding: '16px', border: '1.5px solid #c7d2fe', background: '#faf5ff' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+          <div>
+            <h4 style={{ margin: 0, fontSize: '15px', fontWeight: '900', color: '#4338ca', display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Sparkles size={18} color="#6366f1" />
+              <span>🔮 التنبؤ الذكي بنواقص الأدوية والطلب الاستباقي (AI Restock Predictor)</span>
+            </h4>
+            <div style={{ fontSize: '11.5px', color: '#6b7280', marginTop: '2px' }}>
+              تحليل خوارزمي لمعدل سحب الـ 30 يوماً ومقارنته بالرصيد الحي للتنبؤ بنفاد المخزون قبل 48 إلى 72 ساعة
+            </div>
+          </div>
+          <button
+            type="button"
+            className="outstock-btn"
+            style={{
+              padding: '5px 12px',
+              fontSize: '12px',
+              fontWeight: '800',
+              background: '#ffffff',
+              border: '1.5px solid #a5b4fc',
+              color: '#4338ca',
+              borderRadius: '8px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              cursor: 'pointer'
+            }}
+            onClick={fetchPredictiveData}
+            disabled={isLoadingPredictive}
+          >
+            <RefreshCw size={13} className={isLoadingPredictive ? 'spin' : ''} />
+            <span>{isLoadingPredictive ? 'جارٍ التحليل...' : 'تحديث التنبؤات'}</span>
+          </button>
+        </div>
+
+        {isLoadingPredictive ? (
+          <div style={{ textAlign: 'center', padding: '24px', color: '#6366f1', fontSize: '13px', fontWeight: 'bold' }}>
+            <Sparkles size={20} style={{ display: 'inline-block', verticalAlign: 'middle', marginLeft: '6px' }} />
+            جارٍ تشغيل الخوارزمية التنبؤية وتحليل معدلات الاستهلاك والمخزون...
+          </div>
+        ) : predictiveSuggestions.length === 0 ? (
+          <div style={{ fontSize: '12.5px', color: '#15803d', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '8px', padding: '10px 14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <CheckCircle size={16} />
+            <span>حالة المخزون ممتازة! لا توجد مؤشرات لنفاد وشيك في الأدوية أو المستحضرات خلال الأيام القادمة.</span>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
+            {predictiveSuggestions.map((sugg, sIdx) => {
+              const isCrit = sugg.urgencyLevel === 'CRITICAL';
+              const isHigh = sugg.urgencyLevel === 'HIGH';
+              const badgeBg = isCrit ? '#fef2f2' : (isHigh ? '#fff7ed' : '#eff6ff');
+              const badgeBorder = isCrit ? '#fecaca' : (isHigh ? '#fed7aa' : '#bfdbfe');
+              const badgeColor = isCrit ? '#b91c1c' : (isHigh ? '#c2410c' : '#1d4ed8');
+              const badgeLabel = isCrit ? '🔴 نفاد وشيك (أقل من يومين)' : (isHigh ? '🟠 نفاد متوقع (3-5 أيام)' : '🔵 إعادة طلب وقائية');
+
+              return (
+                <div
+                  key={sIdx}
+                  style={{
+                    background: '#ffffff',
+                    border: `1.5px solid ${isCrit ? '#fca5a5' : '#e2e8f0'}`,
+                    borderRadius: '12px',
+                    padding: '12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    boxShadow: '0 2px 4px rgba(0,0,0,0.03)',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                      <span
+                        style={{
+                          fontSize: '11px',
+                          fontWeight: '800',
+                          padding: '2px 8px',
+                          borderRadius: '6px',
+                          background: badgeBg,
+                          border: `1px solid ${badgeBorder}`,
+                          color: badgeColor
+                        }}
+                      >
+                        {badgeLabel}
+                      </span>
+                      <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 'bold' }}>
+                        {sugg.itemType === 'cosmetics' ? '💄 مستحضر' : '💊 دواء'}
+                      </span>
+                    </div>
+
+                    <div style={{ fontSize: '13.5px', fontWeight: '900', color: '#0f172a', marginBottom: '6px' }}>
+                      {sugg.medicationName}
+                    </div>
+
+                    <div style={{ fontSize: '11.5px', color: '#475569', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px', marginBottom: '8px', background: '#f8fafc', padding: '6px 8px', borderRadius: '6px' }}>
+                      <div>الرصيد: <strong>{sugg.currentStock}</strong> {sugg.unitType === 'strip' ? 'شريط' : 'علبة'}</div>
+                      <div>سحب 30 يوم: <strong>{sugg.thirtyDayDemand}</strong></div>
+                      <div>الرصيد يكفي: <strong style={{ color: isCrit ? '#dc2626' : '#d97706' }}>{sugg.daysRemaining != null ? `${sugg.daysRemaining} يوم` : '0 يوم'}</strong></div>
+                      <div>الطلب المقترح: <strong style={{ color: '#0d9488' }}>{sugg.suggestedRestockQty} علبة</strong></div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleConvertPredictive(sugg)}
+                    disabled={convertingMedName === sugg.medicationName}
+                    className="outstock-btn"
+                    style={{
+                      width: '100%',
+                      padding: '7px 10px',
+                      fontSize: '12px',
+                      fontWeight: '800',
+                      background: isCrit ? 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)' : 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
+                      color: '#ffffff',
+                      border: 'none',
+                      borderRadius: '8px',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '5px',
+                      cursor: convertingMedName === sugg.medicationName ? 'wait' : 'pointer',
+                      boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
+                    }}
+                  >
+                    <Zap size={13} />
+                    <span>{convertingMedName === sugg.medicationName ? 'جارٍ إرسال الطلب...' : `طلب فوري للفرع (${sugg.suggestedRestockQty} علبة) ⚡`}</span>
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

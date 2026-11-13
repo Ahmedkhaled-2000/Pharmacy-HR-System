@@ -43,6 +43,9 @@ class PayrollCycleRange {
     required this.endDateTime,
   });
 
+  String get startDateStr => startDate;
+  String get endDateStr => endDate;
+
   bool containsDate(DateTime date) {
     final d = DateTime(date.year, date.month, date.day);
     final s = DateTime(startDateTime.year, startDateTime.month, startDateTime.day);
@@ -279,5 +282,26 @@ class PeriodCycleService {
       total += s.workedHours;
     }
     return total;
+  }
+
+  /// حساب الشهر المحاسبي لتاريخ معين YYYY-MM
+  static String getPayrollMonthForDate(String dateStr, Map<String, dynamic>? orgSettings) {
+    if (dateStr.length < 10) return getActivePayrollMonth(orgSettings);
+    final dt = DateTime.tryParse(dateStr);
+    if (dt == null) return getActivePayrollMonth(orgSettings);
+    return getActivePayrollMonth(orgSettings, dt);
+  }
+
+  /// حساب الفرق بالأشهر بين شهرين YYYY-MM
+  static int getMonthDiff(String startMonthStr, String targetMonthStr) {
+    if (startMonthStr.length < 7 || targetMonthStr.length < 7) return 0;
+    final p1 = startMonthStr.substring(0, 7).split('-');
+    final p2 = targetMonthStr.substring(0, 7).split('-');
+    final y1 = int.tryParse(p1[0]) ?? 0;
+    final m1 = int.tryParse(p1[1]) ?? 0;
+    final y2 = int.tryParse(p2[0]) ?? 0;
+    final m2 = int.tryParse(p2[1]) ?? 0;
+    if (y1 == 0 || m1 == 0 || y2 == 0 || m2 == 0) return 0;
+    return (y2 - y1) * 12 + (m2 - m1);
   }
 }

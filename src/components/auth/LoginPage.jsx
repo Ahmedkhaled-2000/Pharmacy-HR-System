@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Eye, EyeOff, Fingerprint, Sparkles } from 'lucide-react';
+import { Eye, EyeOff, Fingerprint, Building2, Globe, ChevronRight, X, Hash } from 'lucide-react';
 import { isBiometricAvailable, authenticateUserBiometrics } from '../../utils/webauthn';
-import { BiometricAuth } from '@aparajita/capacitor-biometric-auth';
+import { API_BASE_URL, extractValidSubdomain } from '../../utils/apiClient';
 
 export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, state, themeMode = 'light', toggleTheme }) {
   const [username, setUsername] = useState('');
@@ -11,8 +11,77 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
   const [focusedField, setFocusedField] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // Multi-tenant & Workspace Switcher States
+  const [detectedSubdomain] = useState(() => {
+    try {
+      if (typeof extractValidSubdomain === 'function') {
+        return extractValidSubdomain(window.location?.hostname || '');
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  });
+
+  const [authSettings, setAuthSettings] = useState(() => {
+    try {
+      const cached = localStorage.getItem('cached_auth_settings');
+      return cached ? JSON.parse(cached) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  // مزامنة سياسات المصادقة السحابية مع السيرفر
+  useEffect(() => {
+    let isMounted = true;
+    const loadAuthSettings = async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/system/auth-settings`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && data.settings && isMounted) {
+            setAuthSettings(data.settings);
+            localStorage.setItem('cached_auth_settings', JSON.stringify(data.settings));
+          }
+        }
+      } catch (err) {
+        console.warn('[AuthSettings Fetch Error]:', err.message);
+      }
+    };
+
+    loadAuthSettings();
+
+    const handleSettingsUpdate = (e) => {
+      if (e?.detail && isMounted) {
+        setAuthSettings(e.detail);
+      }
+    };
+    window.addEventListener('auth_settings_updated', handleSettingsUpdate);
+
+    return () => {
+      isMounted = false;
+      window.removeEventListener('auth_settings_updated', handleSettingsUpdate);
+    };
+  }, []);
+
+  const [companyCode, setCompanyCode] = useState('');
+  const [showCompanyCodeInput, setShowCompanyCodeInput] = useState(false);
+  const [workspaceList, setWorkspaceList] = useState([]);
+  const [isWorkspaceModalOpen, setIsWorkspaceModalOpen] = useState(false);
+  const [selectedWorkspaceLoading, setSelectedWorkspaceLoading] = useState(false);
+
   const [hasBiometricSupport, setHasBiometricSupport] = useState(false);
-  const [savedBiometricUser, setSavedBiometricUser] = useState(null);
+  const [savedBiometricUser, setSavedBiometricUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem('app_saved_biometric_user');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && parsed.username) return parsed;
+      }
+    } catch { }
+    return null;
+  });
   const [rememberBiometric, setRememberBiometric] = useState(() => {
     try {
       const saved = localStorage.getItem('app_biometric_enabled');
@@ -22,33 +91,69 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
     }
   });
 
+  const companyCodeMode = authSettings?.company_code_mode || 'smart';
+  const isHiddenMode = companyCodeMode === 'hidden';
+  const isMandatoryMode = companyCodeMode === 'required' || companyCodeMode === 'mandatory';
+  const isSubdomainActive = Boolean(detectedSubdomain && authSettings?.enable_subdomain_routing !== false);
+  // إخفاء حقل كود الشركة بالكامل عند الدخول بالدومين الفرعي (أو في النمط المخفي)
+  const shouldDisplayCompanyCodeInput = !isHiddenMode && !isSubdomainActive && (isMandatoryMode || showCompanyCodeInput);
+  const shouldDisplayToggleBtn = !isHiddenMode && !isSubdomainActive && !isMandatoryMode && !showCompanyCodeInput;
+
+  // جلب الهوية البصرية واسم المؤسسة والمدير العام ديناميكياً حسب النطاق
+  const [tenantBranding, setTenantBranding] = useState(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    const fetchBranding = async () => {
+      try {
+        const query = detectedSubdomain ? `?subdomain=${encodeURIComponent(detectedSubdomain)}` : '';
+        const res = await fetch(`${API_BASE_URL}/system/tenant-branding${query}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && isMounted) {
+            setTenantBranding(data);
+          }
+        }
+      } catch (e) {
+        console.warn('[Branding fetch error]:', e);
+      }
+    };
+    fetchBranding();
+    return () => { isMounted = false; };
+  }, [detectedSubdomain]);
+
   const orgRaw = state?.orgSettings?.orgName?.trim();
   const isCorrupted = !orgRaw || orgRaw.includes('?') || orgRaw.includes('الموارد البشرية');
-  const orgName = isCorrupted ? 'نظام إدارة الصيدليات' : orgRaw;
-  const orgLogo = state?.orgSettings?.logoUrl;
-  const generalManager = state?.orgSettings?.generalManagerName;
+
+  // إذا كنا داخل دومين فرعي للشركة: نأخذ اسمها الخاص؛ وإذا كنا بالدومين المركزي: تكون بوابة مركزية محايدة
+  const orgName = isSubdomainActive && tenantBranding?.company_name
+    ? tenantBranding.company_name
+    : (!isSubdomainActive ? 'بوابة تسجيل الدخول المركزية' : (isCorrupted ? 'نظام إدارة الصيدليات' : orgRaw));
+
+  // إخفاء اسم المدير بالكامل على الدومين الرئيسي؛ وإظهاره فقط إذا كان دوميناً فرعياً لشركة محددة
+  const generalManager = isSubdomainActive
+    ? (tenantBranding?.general_manager || state?.orgSettings?.generalManagerName || '')
+    : null;
+
+  const brandColor = tenantBranding?.brand_color || '#0d9488';
+  const orgLogo = tenantBranding?.logo_url || state?.orgSettings?.logoUrl;
 
   // فحص توفر البصمة الحيوية على الجهاز واسترجاع الحساب المحفوظ
   useEffect(() => {
-    // 1. استرجاع الحساب المحفوظ مسبقاً على هذا الجهاز أو المتصفح
-    try {
-      const saved = localStorage.getItem('app_saved_biometric_user');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && parsed.username) {
-          setSavedBiometricUser(parsed);
-          setHasBiometricSupport(true);
-        }
+    if (savedBiometricUser) {
+      if (savedBiometricUser.companyCode) {
+        setCompanyCode(savedBiometricUser.companyCode);
       }
-    } catch {}
+      setHasBiometricSupport(true);
+    }
 
-    // 2. التحقق من دعم عتاد البصمة أو المتصفح
+    // التحقق من دعم عتاد البصمة أو المتصفح
     isBiometricAvailable().then((available) => {
       if (available) {
         setHasBiometricSupport(true);
       }
-    }).catch(() => {});
-  }, []);
+    }).catch(() => { });
+  }, [savedBiometricUser]);
 
   const handleBiometricLogin = async () => {
     if (isSubmitting) return;
@@ -59,7 +164,7 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
       try {
         const raw = localStorage.getItem('app_saved_biometric_user');
         if (raw) targetUser = JSON.parse(raw);
-      } catch {}
+      } catch { }
     }
 
     const typedUser = String(username || '').trim();
@@ -79,6 +184,17 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
       return;
     }
 
+    // ⛔ التحقق الإجباري من كود المؤسسة في البصمة (يُستثنى مطور النظام السيادي فقط)
+    const targetU = String(targetUser.username || '').trim().toLowerCase();
+    const isDevBio = targetU === 'developer';
+    const effectiveBioCompanyCode = isHiddenMode ? '' : String(targetUser.companyCode || companyCode || '').trim();
+
+    if (!isDevBio && isMandatoryMode && !isSubdomainActive && !effectiveBioCompanyCode) {
+      setErrorMsg('كود المؤسسة / الصيدلية إجباري لتسجيل الدخول ببصمة الإصبع. يرجى كتابة كود المؤسسة أولاً.');
+      setShowCompanyCodeInput(true);
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       // 1. استدعاء المصادقة بالبصمة (تطبيق أندرويد + متصفح الويب)
@@ -89,8 +205,18 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
       });
 
       // 2. تسجيل الدخول المباشر
-      const res = await onLogin(targetUser.username, targetUser.password);
+      const res = await onLogin(targetUser.username, targetUser.password, effectiveBioCompanyCode);
       if (res && typeof res === 'object' && !res.success) {
+        if (res.require_workspace_selection) {
+          setWorkspaceList(res.workspaces || []);
+          setIsWorkspaceModalOpen(true);
+          return;
+        }
+        if (res.require_company_code) {
+          setShowCompanyCodeInput(true);
+          setErrorMsg(res.error || 'يرجى إدخال كود المؤسسة / الصيدلية للمتابعة.');
+          return;
+        }
         setErrorMsg(res.error || 'اسم المستخدم أو كلمة المرور للبصمة المحفوظة غير صحيحة');
       } else {
         // تحديث بيانات البصمة المحفوظة
@@ -98,9 +224,10 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
           localStorage.setItem('app_biometric_enabled', 'true');
           localStorage.setItem('app_saved_biometric_user', JSON.stringify({
             ...targetUser,
+            companyCode: targetUser.companyCode || companyCode,
             credentialId: authRes?.credentialId || targetUser.credentialId || null
           }));
-        } catch {}
+        } catch { }
       }
     } catch (err) {
       console.warn('[BiometricAuth Error]:', err);
@@ -110,23 +237,42 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
     }
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const handleSubmit = async (e, overrideCompanyCode) => {
+    if (e && e.preventDefault) e.preventDefault();
     if (isSubmitting) return;
 
     setErrorMsg('');
     const cleanU = String(username || '').trim();
     const cleanP = String(password || '').trim();
+    const codeToUse = isHiddenMode ? '' : (overrideCompanyCode !== undefined ? overrideCompanyCode : String(companyCode || '').trim());
 
     if (!cleanU || !cleanP) {
       setErrorMsg('يرجى إدخال اسم المستخدم / الكود وكلمة المرور');
       return;
     }
 
+    // ⛔ التحقق الإجباري من كود المؤسسة / الصيدلية (يُستثنى مطور النظام السيادي فقط)
+    const isDev = cleanU.toLowerCase() === 'developer';
+    if (!isDev && isMandatoryMode && !isSubdomainActive && !codeToUse) {
+      setErrorMsg('كود المؤسسة / الصيدلية إجباري لتسجيل الدخول. يرجى كتابة كود المؤسسة للمتابعة.');
+      setShowCompanyCodeInput(true);
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      const res = await onLogin(cleanU, cleanP);
+      const res = await onLogin(cleanU, cleanP, codeToUse);
       if (res && typeof res === 'object') {
+        if (res.require_workspace_selection) {
+          setWorkspaceList(res.workspaces || []);
+          setIsWorkspaceModalOpen(true);
+          return;
+        }
+        if (res.require_company_code && !isHiddenMode) {
+          setShowCompanyCodeInput(true);
+          setErrorMsg(res.error || 'يرجى إدخال كود المؤسسة / الصيدلية لتحديد مساحة العمل.');
+          return;
+        }
         if (!res.success) {
           setErrorMsg(res.error || 'اسم المستخدم أو كلمة المرور غير صحيحة');
         } else if (rememberBiometric) {
@@ -136,9 +282,10 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
             localStorage.setItem('app_saved_biometric_user', JSON.stringify({
               username: cleanU,
               password: cleanP,
+              companyCode: codeToUse,
               displayName: cleanU
             }));
-          } catch {}
+          } catch { }
         }
       } else if (!res) {
         setErrorMsg('اسم المستخدم أو كلمة المرور غير صحيحة');
@@ -148,15 +295,36 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
           localStorage.setItem('app_saved_biometric_user', JSON.stringify({
             username: cleanU,
             password: cleanP,
+            companyCode: codeToUse,
             displayName: cleanU
           }));
-        } catch {}
+        } catch { }
       }
     } catch (err) {
       console.error('[LoginPage Error]:', err);
       setErrorMsg('حدث خطأ أثناء تسجيل الدخول، يرجى التحقق من الاتصال والمحاولة ثانية');
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleSelectWorkspace = async (ws) => {
+    if (selectedWorkspaceLoading) return;
+    setSelectedWorkspaceLoading(true);
+    try {
+      const code = ws.company_code || ws.code || ws.subdomain;
+      setCompanyCode(code);
+      const res = await onLogin(String(username || '').trim(), String(password || '').trim(), code);
+      if (res && res.success) {
+        setIsWorkspaceModalOpen(false);
+      } else {
+        setErrorMsg(res?.error || 'تعذر الدخول إلى مساحة العمل المختارة');
+      }
+    } catch (err) {
+      console.error('[handleSelectWorkspace Error]:', err);
+      setErrorMsg('فشل الدخول لمساحة العمل المختارة');
+    } finally {
+      setSelectedWorkspaceLoading(false);
     }
   };
 
@@ -292,7 +460,7 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
         {/* Subtitle / Management Tag */}
         <div
           style={{
-            margin: '0 0 20px 0',
+            margin: '0 0 16px 0',
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
@@ -311,6 +479,29 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
             <span>بوابة تسجيل الدخول إلى النظام</span>
           </div>
         </div>
+
+        {/* Subdomain Visual Badge (If loaded from valid tenant subdomain) */}
+        {isSubdomainActive && (
+          <div
+            style={{
+              marginBottom: '16px',
+              padding: '6px 14px',
+              background: '#eff6ff',
+              border: '1px solid #bfdbfe',
+              borderRadius: '20px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '12px',
+              color: '#1d4ed8',
+              fontWeight: 700
+            }}
+          >
+            <Globe size={14} />
+            <span>مساحة عمل فرعية:</span>
+            <span style={{ direction: 'ltr', fontFamily: 'monospace', fontWeight: 800 }}>{detectedSubdomain}</span>
+          </div>
+        )}
 
         {/* Error Notification */}
         {errorMsg && (
@@ -465,6 +656,92 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
               </button>
             </div>
           </div>
+
+          {/* Optional / Required Company Code Field (Controlled by company_code_mode) */}
+          {shouldDisplayCompanyCodeInput && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', textAlign: 'right', animation: 'fadeIn 0.2s ease-out' }}>
+              <label
+                style={{
+                  fontSize: '13px',
+                  fontWeight: 800,
+                  color: '#334155',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between'
+                }}
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Building2 size={15} color="#0d9488" />
+                  <span>كود المؤسسة / الصيدلية (للشركات المتعددة)</span>
+                  {isMandatoryMode && (
+                    <span style={{ color: '#ef4444', fontSize: '11px', fontWeight: 800 }}>* (إجباري)</span>
+                  )}
+                </span>
+                {!isMandatoryMode && showCompanyCodeInput && (
+                  <button
+                    type="button"
+                    onClick={() => { setShowCompanyCodeInput(false); setCompanyCode(''); }}
+                    style={{ background: 'none', border: 'none', color: '#64748b', fontSize: '11px', cursor: 'pointer' }}
+                  >
+                    إلغاء التحديد
+                  </button>
+                )}
+              </label>
+              <div style={{ position: 'relative', width: '100%' }}>
+                <input
+                  type="text"
+                  placeholder="مثال: AMAL-9421 أو كود الصيدلية"
+                  value={companyCode}
+                  onChange={(e) => setCompanyCode(e.target.value.toUpperCase())}
+                  onFocus={() => setFocusedField('companyCode')}
+                  onBlur={() => setFocusedField(null)}
+                  style={{
+                    width: '100%',
+                    height: '44px',
+                    borderRadius: '12px',
+                    border: `1.8px solid ${focusedField === 'companyCode' ? '#0d9488' : '#cbd5e1'}`,
+                    background: focusedField === 'companyCode' ? '#ffffff' : '#f8fafc',
+                    padding: '0 38px 0 14px',
+                    fontSize: '14px',
+                    fontFamily: 'monospace',
+                    color: '#0f172a',
+                    outline: 'none',
+                    boxSizing: 'border-box',
+                    transition: 'all 0.2s ease',
+                    boxShadow: focusedField === 'companyCode' ? '0 0 0 3.5px rgba(13, 148, 136, 0.15)' : 'none',
+                    direction: 'ltr',
+                    textAlign: 'left'
+                  }}
+                />
+                <Hash size={16} style={{ position: 'absolute', right: '12px', top: '14px', color: '#94a3b8' }} />
+              </div>
+            </div>
+          )}
+
+          {shouldDisplayToggleBtn && (
+            <div style={{ textAlign: 'center', marginTop: '-4px' }}>
+              <button
+                type="button"
+                onClick={() => setShowCompanyCodeInput(true)}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#0d9488',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  padding: '4px 8px',
+                  borderRadius: '6px'
+                }}
+              >
+                <Building2 size={13} />
+                <span>تسجيل الدخول بمساحة عمل / صيدلية محددة</span>
+              </button>
+            </div>
+          )}
 
           {/* Remember Biometric Switch */}
           {hasBiometricSupport && (
@@ -633,6 +910,122 @@ export default function LoginPage({ onLogin, onOpenRegister, onOpenDeveloper, st
           <span>{orgName}</span> · <span>جميع الحقوق محفوظة © {new Date().getFullYear()}</span>
         </div>
       </div>
+
+      {/* Workspace Switcher Modal */}
+      {isWorkspaceModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            background: 'rgba(15, 23, 42, 0.65)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px'
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '460px',
+              background: '#ffffff',
+              borderRadius: '24px',
+              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
+              border: '1px solid #e2e8f0',
+              padding: '24px',
+              direction: 'rtl',
+              fontFamily: "'Cairo', sans-serif",
+              animation: 'fadeIn 0.2s ease-out'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ width: '38px', height: '38px', borderRadius: '10px', background: '#ecfdf5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Building2 size={20} />
+                </div>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#0f172a' }}>اختر مساحة العمل (الشركة / الصيدلية)</h3>
+                  <p style={{ margin: 0, fontSize: '12px', color: '#64748b' }}>تم العثور على حسابك في أكثر من مؤسسة</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsWorkspaceModalOpen(false)}
+                style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', width: '32px', height: '32px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#64748b' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '340px', overflowY: 'auto', paddingRight: '2px' }}>
+              {workspaceList.map((ws, idx) => (
+                <div
+                  key={ws.company_id || ws.id || idx}
+                  onClick={() => handleSelectWorkspace(ws)}
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: '16px',
+                    border: '1.5px solid #e2e8f0',
+                    background: '#ffffff',
+                    cursor: selectedWorkspaceLoading ? 'wait' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    transition: 'all 0.2s ease',
+                    boxShadow: '0 2px 4px rgba(0,0,0,0.02)'
+                  }}
+                  onMouseOver={(e) => {
+                    e.currentTarget.style.borderColor = '#0d9488';
+                    e.currentTarget.style.background = '#f0fdfa';
+                    e.currentTarget.style.transform = 'translateY(-1px)';
+                  }}
+                  onMouseOut={(e) => {
+                    e.currentTarget.style.borderColor = '#e2e8f0';
+                    e.currentTarget.style.background = '#ffffff';
+                    e.currentTarget.style.transform = 'none';
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{
+                      width: '42px',
+                      height: '42px',
+                      borderRadius: '12px',
+                      background: 'linear-gradient(135deg, #0d9488, #0f766e)',
+                      color: '#fff',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontWeight: 900,
+                      fontSize: '15px'
+                    }}>
+                      {(ws.company_name || ws.name || 'P')[0]}
+                    </div>
+                    <div>
+                      <div style={{ fontSize: '14.5px', fontWeight: 800, color: '#0f172a' }}>
+                        {ws.company_name || ws.name || 'مؤسسة غير معروفة'}
+                      </div>
+                      <div style={{ fontSize: '12px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
+                        <span>كود: {ws.company_code || ws.code || 'COMP'}</span>
+                        {ws.employee_name && <span>• {ws.employee_name}</span>}
+                        {ws.branch_name && <span>({ws.branch_name})</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ color: '#0d9488' }}>
+                    <ChevronRight size={18} />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ marginTop: '16px', textAlign: 'center', fontSize: '12px', color: '#94a3b8' }}>
+              عند اختيار مساحة العمل سيتم تسجيل الدخول واستدعاء بيانات المؤسسة المحددة تلقائياً
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>معاينة واجهة المنظومة — لوحة التحكم التنفيذية ونقاط البيع</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Cairo', sans-serif; }
+    .preview-frame { transition: all 0.3s ease-in-out; }
+  </style>
+</head>
+<body class="bg-slate-100 min-h-screen flex flex-col">
+
+  <!-- Header & Viewport Switcher -->
+  <header class="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+    <div class="flex items-center gap-3">
+      <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-bold text-xl shadow-md">
+        💊
+      </div>
+      <div>
+        <h1 class="text-lg font-bold text-slate-800">معاينة الواجهة التفاعلية (Live UI Preview)</h1>
+        <p class="text-xs text-slate-500">نظام إدارة الصيدليات والموارد البشرية — الثيم الفاتح النقي 100%</p>
+      </div>
+    </div>
+
+    <!-- Responsive Switcher -->
+    <div class="flex items-center gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200">
+      <button onclick="setViewport('100%')" id="btn-desktop" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-white shadow-sm text-emerald-700 transition">
+        💻 شاشة سطح المكتب (Desktop)
+      </button>
+      <button onclick="setViewport('768px')" id="btn-tablet" class="px-3 py-1.5 text-xs font-semibold rounded-lg text-slate-600 hover:text-slate-900 transition">
+        📱 أجهزة لوحية (Tablet)
+      </button>
+      <button onclick="setViewport('420px')" id="btn-mobile" class="px-3 py-1.5 text-xs font-semibold rounded-lg text-slate-600 hover:text-slate-900 transition">
+        📱 هاتف محمول (Mobile)
+      </button>
+    </div>
+  </header>
+
+  <!-- Preview Container Area -->
+  <main class="flex-1 p-6 flex justify-center items-start overflow-auto">
+    <div id="preview-wrapper" class="preview-frame w-full max-w-full bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden">
+      
+      <!-- Top Executive Navigation Bar -->
+      <nav class="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between">
+        <div class="flex items-center gap-6">
+          <span class="font-extrabold text-slate-800 text-base">منظومة فارما التنفيذية</span>
+          <div class="hidden md:flex items-center gap-4 text-sm font-medium text-slate-600">
+            <a href="#" class="text-emerald-600 font-bold border-b-2 border-emerald-600 pb-1">نقطة البيع (POS)</a>
+            <a href="#" class="hover:text-slate-900">المخزون والأصناف</a>
+            <a href="#" class="hover:text-slate-900">الموارد البشرية (HR)</a>
+            <a href="#" class="hover:text-slate-900">حسابات الطيارين</a>
+            <a href="#" class="text-amber-600 font-semibold bg-amber-50 px-2.5 py-0.5 rounded-full text-xs">Owner Hub 1511</a>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-3">
+          <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+            <span class="w-2 h-2 rounded-full bg-emerald-500 ml-1.5 animate-pulse"></span>
+            السيرفر متصل: 200 OK
+          </span>
+          <div class="w-8 h-8 rounded-full bg-slate-200 flex items-center justify-center text-xs font-bold text-slate-700">
+            ص.ر
+          </div>
+        </div>
+      </nav>
+
+      <!-- Main Dashboard Grid -->
+      <div class="p-6 space-y-6">
+        
+        <!-- Summary Stats Cards -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="bg-white p-5 rounded-xl border border-slate-200 shadow-sm hover:border-emerald-300 transition">
+            <span class="text-xs font-semibold text-slate-500">إجمالي مبيعات اليوم</span>
+            <div class="text-2xl font-extrabold text-slate-900 mt-2">18,450 ج.م</div>
+            <span class="text-xs font-semibold text-emerald-600 mt-1 inline-block">↑ 14% مقارنة بالأمس</span>
+          </div>
+
+          <div class="bg-white p-5 rounded-xl border border-slate-200 shadow-sm hover:border-blue-300 transition">
+            <span class="text-xs font-semibold text-slate-500">طلبات التوصيل النشطة</span>
+            <div class="text-2xl font-extrabold text-blue-600 mt-2">24 طلب</div>
+            <span class="text-xs text-slate-500 mt-1 inline-block">6 طيارين في الميدان</span>
+          </div>
+
+          <div class="bg-white p-5 rounded-xl border border-slate-200 shadow-sm hover:border-purple-300 transition">
+            <span class="text-xs font-semibold text-slate-500">حضور الموظفين اليوم</span>
+            <div class="text-2xl font-extrabold text-purple-600 mt-2">32 / 35</div>
+            <span class="text-xs text-slate-500 mt-1 inline-block">عبر GPS وتطبيق الموظف</span>
+          </div>
+
+          <div class="bg-white p-5 rounded-xl border border-slate-200 shadow-sm hover:border-amber-300 transition">
+            <span class="text-xs font-semibold text-slate-500">تنبيهات نواقص وصلاحيات</span>
+            <div class="text-2xl font-extrabold text-amber-600 mt-2">5 أصناف</div>
+            <span class="text-xs font-semibold text-amber-600 mt-1 inline-block">تتطلب إعادة طلب فورية</span>
+          </div>
+        </div>
+
+        <!-- POS Interactive Section & Order Dispatcher -->
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          
+          <!-- Products / Barcode Scanner Mock -->
+          <div class="lg:col-span-2 bg-slate-50 p-5 rounded-xl border border-slate-200">
+            <div class="flex items-center justify-between mb-4">
+              <h2 class="font-bold text-slate-800 text-base">مسح الباركود ونقطة البيع السريعة</h2>
+              <span class="text-xs text-slate-500">فرع: الفرع الرئيسي (101)</span>
+            </div>
+
+            <div class="flex gap-2 mb-4">
+              <input type="text" placeholder="امسح الباركود أو ابحث عن اسم الدواء..." class="flex-1 bg-white border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" value="Panadol Extra 500mg">
+              <button class="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl text-sm font-bold shadow-sm transition">
+                + إضافة للسلة
+              </button>
+            </div>
+
+            <div class="space-y-2">
+              <div class="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between">
+                <div>
+                  <div class="font-bold text-sm text-slate-800">Panadol Extra 500mg (24 Tab)</div>
+                  <div class="text-xs text-slate-500">كود: 622300120340 | تشغيلة: B894 | الصلاحية: 2028-06</div>
+                </div>
+                <div class="flex items-center gap-4">
+                  <span class="font-bold text-sm text-emerald-700">45.00 ج.م</span>
+                  <div class="flex items-center border border-slate-200 rounded-lg overflow-hidden text-xs">
+                    <button class="px-2 py-1 bg-slate-100 hover:bg-slate-200">-</button>
+                    <span class="px-3 py-1 font-bold">2</span>
+                    <button class="px-2 py-1 bg-slate-100 hover:bg-slate-200">+</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between">
+                <div>
+                  <div class="font-bold text-sm text-slate-800">Augmentin 1g (14 Tab)</div>
+                  <div class="text-xs text-slate-500">كود: 622114400231 | تشغيلة: C412 | الصلاحية: 2027-11</div>
+                </div>
+                <div class="flex items-center gap-4">
+                  <span class="font-bold text-sm text-emerald-700">110.00 ج.م</span>
+                  <div class="flex items-center border border-slate-200 rounded-lg overflow-hidden text-xs">
+                    <button class="px-2 py-1 bg-slate-100 hover:bg-slate-200">-</button>
+                    <span class="px-3 py-1 font-bold">1</span>
+                    <button class="px-2 py-1 bg-slate-100 hover:bg-slate-200">+</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Invoice Summary & Payment -->
+          <div class="bg-white p-5 rounded-xl border border-slate-200 flex flex-col justify-between">
+            <div>
+              <h2 class="font-bold text-slate-800 text-base mb-4 pb-2 border-b border-slate-100">ملخص الفاتورة والدفع</h2>
+              
+              <div class="space-y-3 text-sm">
+                <div class="flex justify-between text-slate-600">
+                  <span>المجموع الفرعي:</span>
+                  <span class="font-semibold text-slate-800">200.00 ج.م</span>
+                </div>
+                <div class="flex justify-between text-emerald-600 font-medium">
+                  <span>خصم الموظف التلقائي (10%):</span>
+                  <span>-20.00 ج.م</span>
+                </div>
+                <div class="flex justify-between text-slate-600">
+                  <span>كود الخصم (Promo Code):</span>
+                  <span class="text-xs bg-slate-100 px-2 py-0.5 rounded text-slate-700">PHARMA1511</span>
+                </div>
+                <div class="pt-3 border-t border-slate-200 flex justify-between items-center">
+                  <span class="font-extrabold text-base text-slate-900">الإجمالي المستحق:</span>
+                  <span class="font-black text-xl text-emerald-700">180.00 ج.م</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="mt-6 space-y-2">
+              <button class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl shadow-md transition text-sm">
+                💳 إتمام البيع وطباعة الإيصال (F10)
+              </button>
+              <button class="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-2.5 rounded-xl transition text-xs">
+                🛵 تحويل لأمر توصيل طيار
+              </button>
+            </div>
+          </div>
+
+        </div>
+
+      </div>
+
+    </div>
+  </main>
+
+  <script>
+    function setViewport(width) {
+      const wrapper = document.getElementById('preview-wrapper');
+      wrapper.style.maxWidth = width;
+      
+      const buttons = ['btn-desktop', 'btn-tablet', 'btn-mobile'];
+      buttons.forEach(id => {
+        const btn = document.getElementById(id);
+        btn.classList.remove('bg-white', 'shadow-sm', 'text-emerald-700');
+        btn.classList.add('text-slate-600');
+      });
+
+      if (width === '100%') document.getElementById('btn-desktop').classList.add('bg-white', 'shadow-sm', 'text-emerald-700');
+      if (width === '768px') document.getElementById('btn-tablet').classList.add('bg-white', 'shadow-sm', 'text-emerald-700');
+      if (width === '420px') document.getElementById('btn-mobile').classList.add('bg-white', 'shadow-sm', 'text-emerald-700');
+    }
+  </script>
+
+</body>
+</html>
+

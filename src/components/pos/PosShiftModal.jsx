@@ -24,6 +24,8 @@ export default function PosShiftModal() {
   const walletSales = parseFloat(currentShift?.walletSalesAmount || 0);
   const otherSales = parseFloat(currentShift?.otherSalesAmount || 0);
   const cashRefunds = parseFloat(currentShift?.cashRefunds || 0);
+  const insuranceClaimsTotal = parseFloat(currentShift?.insuranceClaimsTotal || 0);
+  const insuranceClaimsCount = parseInt(currentShift?.insuranceClaimsCount || 0, 10);
 
   // النقدية الفعلية المتوقعة بالدرج تحسب حصراً من العمليات النقدية والعهدة مع خصم المرتجعات
   const expectedCashInDrawer = Math.max(0, parseFloat((openingCash + cashSales - cashRefunds).toFixed(2)));
@@ -46,6 +48,8 @@ export default function PosShiftModal() {
       walletSales,
       otherSales,
       cashRefunds,
+      insuranceClaimsTotal,
+      insuranceClaimsCount,
       expectedCash: expectedCashInDrawer,
       physicalCash: countedCash,
       variance,
@@ -190,6 +194,19 @@ export default function PosShiftModal() {
                 <span>بطاقات بنكية / فيزا: <strong>{visaSales.toFixed(2)} ج</strong></span>
                 <span>محافظ إلكترونية: <strong>{walletSales.toFixed(2)} ج</strong></span>
                 <span>إجمالي مبيعات الوردية الكلي: <strong>{totalSales.toFixed(2)} ج</strong></span>
+              </div>
+            </div>
+          )}
+
+          {/* مطالبات التأمين الصحي والشركات */}
+          {insuranceClaimsTotal > 0 && (
+            <div style={{ background: '#eff6ff', padding: '10px 14px', borderRadius: '10px', border: '1px solid #bfdbfe', fontSize: '11.5px' }}>
+              <div style={{ fontWeight: 800, color: '#1e40af', marginBottom: '4px' }}>
+                🏥 مطالبات التأمين والنقابات (تسوية مع الشركات خارج الدرج):
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#1d4ed8' }}>
+                <span>عدد المطالبات: <strong>{insuranceClaimsCount} مطالبة</strong></span>
+                <span>إجمالي المطالبات المستحقة: <strong>{insuranceClaimsTotal.toFixed(2)} جنيه</strong></span>
               </div>
             </div>
           )}

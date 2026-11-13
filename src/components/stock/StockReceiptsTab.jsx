@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   FilePlus,
   Plus,
@@ -18,9 +18,16 @@ import {
   TrendingUp,
   Receipt,
   Tag,
-  FileSpreadsheet
+  FileSpreadsheet,
+  PackageCheck,
+  AlertCircle,
+  Check,
+  RefreshCw
 } from 'lucide-react';
 import StockExcelInvoiceImportModal from './StockExcelInvoiceImportModal';
+import AiInvoiceScannerModal from './AiInvoiceScannerModal';
+import { outstockGetOrderReceipts } from '../../utils/outstockApiClient';
+import { stockSearchMedications } from '../../utils/stockApiClient';
 
 export default function StockReceiptsTab({
   locations = [],
@@ -37,6 +44,18 @@ export default function StockReceiptsTab({
 
   // استيراد الإكسيل
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  // فحص الفاتورة بالذكاء الاصطناعي
+  const [isAiScannerOpen, setIsAiScannerOpen] = useState(false);
+
+  // ── ربط استلام الطلبيات والملء التلقائي الذكي ──
+  const [supplierOrders, setSupplierOrders] = useState([]);
+  const [isLoadingOrders, setIsLoadingOrders] = useState(false);
+  const [selectedOrderId, setSelectedOrderId] = useState('');
+  const [activeOrderBaseline, setActiveOrderBaseline] = useState(null);
+
+  // ── محرك البحث الدوائي الذكي (30,000 صنف) ──
+  const [searchResults, setSearchResults] = useState([]);
+  const [isSearchingMed, setIsSearchingMed] = useState(false);
 
   // مسح الباركود السريع
   const [barcodeInput, setBarcodeInput] = useState('');
@@ -61,8 +80,168 @@ export default function StockReceiptsTab({
     }
   ]);
 
+  // ── البحث في الأصناف والسطر النشط للبحث ──
   const [searchMedQuery, setSearchMedQuery] = useState('');
   const [activeItemIndexForSearch, setActiveItemIndexForSearch] = useState(null);
+
+  // ── استرجاع طلبيات المورد المستلمة فور اختيار الشركة الموردة ──
+  useEffect(() => {
+    if (!supplierId) {
+      setSupplierOrders([]);
+      setSelectedOrderId('');
+      setActiveOrderBaseline(null);
+      return;
+    }
+
+    let isMounted = true;
+    setIsLoadingOrders(true);
+    outstockGetOrderReceipts({ supplierId })
+      .then((res) => {
+        if (!isMounted) return;
+        const orders = res?.orderReceipts || res?.receipts || (Array.isArray(res) ? res : []);
+        setSupplierOrders(orders);
+      })
+      .catch((err) => {
+        console.warn('[Supplier Orders Fetch Error]:', err);
+        if (isMounted) setSupplierOrders([]);
+      })
+      .finally(() => {
+        if (isMounted) setIsLoadingOrders(false);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [supplierId]);
+
+  // ── تطبيق الملء التلقائي الذكي من الطلبية المستلمة ──
+  const handleApplyOrderAutoFill = (orderToApply) => {
+    const order = orderToApply || supplierOrders.find((o) => String(o.id) === String(selectedOrderId));
+    if (!order) return;
+
+    if (order.invoice_number) {
+      setInvoiceNumber(order.invoice_number);
+    }
+    if (order.receipt_date) {
+      setInvoiceDate(String(order.receipt_date).slice(0, 10));
+    }
+    if (order.notes && !notes) {
+      setNotes(`مطابقة استلام طلبية #${order.id.slice(0, 8)}: ${order.notes}`);
+    }
+
+    const orderItems = Array.isArray(order.items) ? order.items : [];
+    if (orderItems.length > 0) {
+      const mappedRows = orderItems.map((itm) => {
+        const pub = parseFloat(itm.public_price || 0);
+        const buy = parseFloat(itm.buying_price || (pub > 0 ? pub * 0.75 : 0));
+        return calculateRowValues({
+          medication_id: itm.medication_id || itm.id || '',
+          med_name: itm.medication_name || itm.trade_name_en || 'صنف مستلم',
+          barcode: itm.barcode || '',
+          batch_number: itm.batch_number || '',
+          expiry_date: itm.expiry_date ? String(itm.expiry_date).slice(0, 10) : '',
+          quantity: parseFloat(itm.quantity_received || itm.quantity || 1),
+          bonus_quantity: parseFloat(itm.bonus_quantity || 0),
+          public_price: pub,
+          buying_price: buy,
+          discount_percent: itm.discount_percent !== undefined ? parseFloat(itm.discount_percent) : 25
+        });
+      });
+
+      setItems(mappedRows);
+      setActiveOrderBaseline(order);
+    }
+  };
+
+  // ── صمام الأمان والإنذار اللحظي للبنود مقارنة بالطلبية المستلمة ──
+  const getItemAuditStatus = (it) => {
+    if (!activeOrderBaseline || !Array.isArray(activeOrderBaseline.items) || activeOrderBaseline.items.length === 0) {
+      return null;
+    }
+
+    const itName = (it.med_name || '').trim().toLowerCase();
+    const itBar = (it.barcode || '').trim().toLowerCase();
+    if (!itName && !itBar) return null;
+
+    const matchInOrder = activeOrderBaseline.items.find((oItem) => {
+      const oName = (oItem.medication_name || oItem.trade_name_en || '').trim().toLowerCase();
+      const oBar = (oItem.barcode || '').trim().toLowerCase();
+      if (itBar && oBar && itBar === oBar) return true;
+      if (itName && oName && (itName === oName || oName.includes(itName) || itName.includes(oName))) return true;
+      return false;
+    });
+
+    if (!matchInOrder) {
+      return {
+        status: 'extra',
+        message: '⚠️ صنف إضافي غير وارد بإذن الاستلام'
+      };
+    }
+
+    const expectedQty = parseFloat(matchInOrder.quantity_received || matchInOrder.quantity || 0);
+    const currentQty = parseFloat(it.quantity || 0);
+
+    if (currentQty !== expectedQty) {
+      return {
+        status: 'qty_mismatch',
+        expectedQty,
+        currentQty,
+        message: `⚠️ الكمية المدخلة (${currentQty}) تختلف عن المستلم بالطلبية (${expectedQty})`
+      };
+    }
+
+    return {
+      status: 'matched',
+      expectedQty,
+      currentQty,
+      message: '✅ مطابق لإذن الاستلام'
+    };
+  };
+
+  // ── محرك البحث الدوائي المركزي الفوري (30,000 صنف) ──
+  useEffect(() => {
+    const query = searchMedQuery.trim();
+    if (query.length < 3) {
+      setSearchResults([]);
+      setIsSearchingMed(false);
+      return;
+    }
+
+    setIsSearchingMed(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await stockSearchMedications({ q: query, locationId });
+        const fetchedMeds = res?.medications || [];
+
+        // قائمة أصناف الطلبية المستلمة المرجعية لرفع أولويتها في رأس البحث (Priority Hoisting)
+        const orderItems = activeOrderBaseline?.items || [];
+
+        const sorted = [...fetchedMeds].sort((a, b) => {
+          const aInOrder = orderItems.some((o) =>
+            (o.barcode && o.barcode === (a.barcode || a.gtin_barcode)) ||
+            (o.medication_name && a.trade_name_ar && o.medication_name.includes(a.trade_name_ar)) ||
+            (o.medication_name && a.trade_name_en && o.medication_name.toLowerCase().includes(a.trade_name_en.toLowerCase()))
+          );
+          const bInOrder = orderItems.some((o) =>
+            (o.barcode && o.barcode === (b.barcode || b.gtin_barcode)) ||
+            (o.medication_name && b.trade_name_ar && o.medication_name.includes(b.trade_name_ar)) ||
+            (o.medication_name && b.trade_name_en && o.medication_name.toLowerCase().includes(b.trade_name_en.toLowerCase()))
+          );
+          if (aInOrder && !bInOrder) return -1;
+          if (!aInOrder && bInOrder) return 1;
+          return 0;
+        });
+
+        setSearchResults(sorted);
+      } catch (err) {
+        console.warn('[Medication Central Search Error]:', err);
+      } finally {
+        setIsSearchingMed(false);
+      }
+    }, 180);
+
+    return () => clearTimeout(timer);
+  }, [searchMedQuery, activeOrderBaseline, locationId]);
 
   // حساب الحقول الرياضية لكل سطر تلقائياً وفق معادلة فارمافلاي المحاسبية
   const calculateRowValues = (row) => {
@@ -126,6 +305,38 @@ export default function StockReceiptsTab({
     }
   };
 
+  // تطبيق بيانات الفاتورة المستخرجة بالذكاء الاصطناعي
+  const handleApplyAiExtractedItems = (header, extractedItems) => {
+    if (header.supplierId) {
+      setSupplierId(header.supplierId);
+    } else if (header.supplierName && suppliers.length > 0) {
+      const match = suppliers.find(s => s.name?.toLowerCase().includes(header.supplierName.toLowerCase()));
+      if (match) setSupplierId(match.id);
+    }
+    if (header.invoiceNumber) setInvoiceNumber(header.invoiceNumber);
+    if (header.invoiceDate) setInvoiceDate(header.invoiceDate);
+
+    const convertedRows = extractedItems.map(it => {
+      return calculateRowValues({
+        medication_id: it.medication_id || '',
+        med_name: it.tradeName || '',
+        barcode: it.barcode || '',
+        batch_number: it.batchNumber || '',
+        expiry_date: it.expiryDate || '',
+        quantity: it.quantity || 1,
+        bonus_quantity: it.bonusQuantity || 0,
+        public_price: it.publicPrice || 0,
+        buying_price: it.buyingPrice || (it.publicPrice ? it.publicPrice * 0.75 : 0),
+        discount_percent: it.discountPercent !== undefined ? it.discountPercent : 25
+      });
+    });
+
+    setItems((prev) => {
+      const isFirstRowEmpty = prev.length === 1 && !prev[0].medication_id && (!prev[0].med_name || prev[0].med_name === '');
+      return isFirstRowEmpty ? convertedRows : [...prev, ...convertedRows];
+    });
+  };
+
   const handleRemoveItemRow = (idx) => {
     if (items.length <= 1) return;
     setItems((prev) => prev.filter((_, i) => i !== idx));
@@ -143,13 +354,44 @@ export default function StockReceiptsTab({
   const handleSelectMedication = (idx, med) => {
     setItems((prev) => {
       const updated = [...prev];
-      const pub = parseFloat(med.publicPrice || med.public_price || 0);
-      const cost = parseFloat(med.costPrice || med.cost_price || (pub > 0 ? pub * 0.75 : 0));
+      const pub = parseFloat(med.public_price || med.publicPrice || 0);
+      const cost = parseFloat(med.cost_price || med.costPrice || (pub > 0 ? pub * 0.75 : 0));
+      const tradeName = med.trade_name_ar || med.tradeNameAr || med.trade_name_en || med.tradeNameEn || med.name_ar || 'صنف دوائي';
+      const barcode = med.barcode || med.gtin_barcode || '';
+
+      // فحص ما إذا كان الصنف جزءاً من إذن الاستلام المرجعي الحالي لنقل التشغيلة والصلاحية والكمية
+      let batchNumber = updated[idx]?.batch_number || '';
+      let expiryDate = updated[idx]?.expiry_date || '';
+      let qty = updated[idx]?.quantity || 10;
+      let bonus = updated[idx]?.bonus_quantity || 0;
+
+      if (activeOrderBaseline?.items) {
+        const orderMatch = activeOrderBaseline.items.find(
+          (o) =>
+            (barcode && o.barcode === barcode) ||
+            (o.medication_name && (o.medication_name === tradeName || tradeName.includes(o.medication_name)))
+        );
+        if (orderMatch) {
+          if (orderMatch.batch_number) batchNumber = orderMatch.batch_number;
+          if (orderMatch.expiry_date) expiryDate = String(orderMatch.expiry_date).slice(0, 10);
+          if (orderMatch.quantity_received || orderMatch.quantity) {
+            qty = parseFloat(orderMatch.quantity_received || orderMatch.quantity);
+          }
+          if (orderMatch.bonus_quantity) {
+            bonus = parseFloat(orderMatch.bonus_quantity);
+          }
+        }
+      }
+
       const cur = {
         ...updated[idx],
         medication_id: med.id,
-        med_name: med.tradeNameAr || med.name_ar || med.trade_name_ar || 'صنف دوائي',
-        barcode: med.barcode || '',
+        med_name: tradeName,
+        barcode: barcode,
+        batch_number: batchNumber,
+        expiry_date: expiryDate,
+        quantity: qty,
+        bonus_quantity: bonus,
         public_price: pub,
         buying_price: cost
       };
@@ -158,6 +400,7 @@ export default function StockReceiptsTab({
     });
     setActiveItemIndexForSearch(null);
     setSearchMedQuery('');
+    setSearchResults([]);
   };
 
   // المسح السريع بالباركود
@@ -234,7 +477,7 @@ export default function StockReceiptsTab({
       return;
     }
 
-    const validItems = items.filter((it) => it.medication_id && (parseFloat(it.quantity) > 0 || parseFloat(it.bonus_quantity) > 0));
+    const validItems = items.filter((it) => (it.medication_id || it.med_name) && (parseFloat(it.quantity) > 0 || parseFloat(it.bonus_quantity) > 0));
     if (validItems.length === 0) {
       alert('⚠️ يرجى إضافة صنف دوائي واحد على الأقل بكمية صالحة.');
       return;
@@ -271,16 +514,19 @@ export default function StockReceiptsTab({
     ]);
   };
 
-  const filteredMeds = medications
-    .filter((m) => {
-      if (!searchMedQuery.trim()) return false;
-      const q = searchMedQuery.trim().toLowerCase();
-      const ar = (m.tradeNameAr || m.name_ar || '').toLowerCase();
-      const en = (m.tradeNameEn || m.name_en || '').toLowerCase();
-      const bar = (m.barcode || '').toLowerCase();
-      return ar.includes(q) || en.includes(q) || bar.includes(q);
-    })
-    .slice(0, 10);
+  // قائمة الأدوية المعروضة في البحث (تعتمد على الكتالوج المركزي 30,000 صنف عند كتابة >= 3 أحرف)
+  const displayMeds = searchMedQuery.trim().length >= 3
+    ? searchResults
+    : medications
+        .filter((m) => {
+          if (!searchMedQuery.trim()) return false;
+          const q = searchMedQuery.trim().toLowerCase();
+          const ar = (m.trade_name_ar || m.tradeNameAr || m.name_ar || '').toLowerCase();
+          const en = (m.trade_name_en || m.tradeNameEn || m.name_en || '').toLowerCase();
+          const bar = (m.barcode || '').toLowerCase();
+          return ar.includes(q) || en.includes(q) || bar.includes(q);
+        })
+        .slice(0, 10);
 
   const selectedSupplierObj = suppliers.find((s) => s.id === supplierId);
 
@@ -340,7 +586,7 @@ export default function StockReceiptsTab({
               <option value="">-- اختر مستودع الاستلام --</option>
               {locations.map((loc) => (
                 <option key={loc.id} value={loc.id}>
-                  {loc.name || loc.name_ar} {loc.is_central ? '⭐ (المخزن الرئيسي)' : ''}
+                  {loc.is_sub_warehouse ? `↳ ${loc.name_ar || loc.name} (فرعي)` : (loc.name || loc.name_ar)} {loc.is_central ? '⭐ (المخزن الرئيسي)' : ''}
                 </option>
               ))}
             </select>
@@ -396,6 +642,105 @@ export default function StockReceiptsTab({
             />
           </div>
         </div>
+
+        {/* ── بطاقة ربط استلام الطلبيات والملء التلقائي الذكي للمورد ── */}
+        {supplierId && (
+          <div
+            style={{
+              marginTop: '14px',
+              padding: '12px 16px',
+              background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(6, 182, 212, 0.06) 100%)',
+              border: '1.5px dashed #10b981',
+              borderRadius: '8px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '12px'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div
+                style={{
+                  width: '36px',
+                  height: '36px',
+                  borderRadius: '8px',
+                  background: '#dcfce7',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  border: '1px solid #bbf7d0'
+                }}
+              >
+                <PackageCheck size={20} color="#059669" />
+              </div>
+              <div>
+                <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#065f46', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span>ربط استلام الطلبيات والملء التلقائي الذكي</span>
+                  {activeOrderBaseline && (
+                    <span className="stock-status-chip success" style={{ fontSize: '11px', padding: '1px 8px' }}>
+                      إذن استلام نشط: #{activeOrderBaseline.invoice_number || activeOrderBaseline.id.slice(0, 8)}
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: '12px', color: '#047857', marginTop: '2px' }}>
+                  {isLoadingOrders ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                      <RefreshCw size={12} className="animate-spin" />
+                      جاري فحص طلبيات المورد المسجلة بالمستودع...
+                    </span>
+                  ) : supplierOrders.length > 0 ? (
+                    `تم العثور على (${supplierOrders.length}) إذن استلام بضاعة مسجل لهذا المورد. اختر طلبية لتعبئة الفاتورة والبنود والتشغيلات آلياً.`
+                  ) : (
+                    'لا توجد أذون استلام طلبية مسجلة لهذا المورد حالياً (يمكنك الإدخال اليدوي أو فحص صورة الفاتورة بالذكاء الاصطناعي).'
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {supplierOrders.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <select
+                  className="stock-select-filter"
+                  style={{ height: '36px', fontSize: '12.5px', fontWeight: 700, borderColor: '#10b981', minWidth: '240px' }}
+                  value={selectedOrderId}
+                  onChange={(e) => {
+                    setSelectedOrderId(e.target.value);
+                    const ord = supplierOrders.find((o) => String(o.id) === String(e.target.value));
+                    if (ord) handleApplyOrderAutoFill(ord);
+                  }}
+                >
+                  <option value="">-- اختر طلبية مستلمة للمطابقة والملء --</option>
+                  {supplierOrders.map((ord) => (
+                    <option key={ord.id} value={ord.id}>
+                      {ord.invoice_number ? `فاتورة #${ord.invoice_number}` : `إذن #${ord.id.slice(0, 8)}`} | {ord.receipt_date?.slice(0, 10)} | ({ord.items?.length || ord.total_items_count || 0} صنف)
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  className="stock-quick-action-btn primary"
+                  onClick={() => handleApplyOrderAutoFill()}
+                  disabled={!selectedOrderId}
+                  style={{
+                    height: '36px',
+                    padding: '0 16px',
+                    fontSize: '12.5px',
+                    background: '#059669',
+                    borderColor: '#059669',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span>تطبيق الملء التلقائي للبنود</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* ── 2. شريط مسح الباركود و الـ DataMatrix الفوري ── */}
@@ -447,6 +792,26 @@ export default function StockReceiptsTab({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                className="stock-menu-trigger-btn"
+                onClick={() => setIsAiScannerOpen(true)}
+                style={{
+                  fontSize: '12px',
+                  padding: '5px 12px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  color: '#0284c7',
+                  borderColor: '#bae6fd',
+                  background: '#f0f9ff',
+                  fontWeight: 700
+                }}
+              >
+                <Sparkles size={15} color="#0284c7" />
+                <span>فحص الفاتورة بالذكاء الاصطناعي ✨</span>
+              </button>
+
               <button
                 type="button"
                 className="stock-menu-trigger-btn"
@@ -503,6 +868,8 @@ export default function StockReceiptsTab({
               </thead>
               <tbody>
                 {items.map((it, idx) => {
+                  const audit = getItemAuditStatus(it);
+
                   return (
                     <tr key={idx}>
                       <td style={{ color: 'var(--stock-text-muted)', textAlign: 'center', fontWeight: 700 }}>
@@ -515,12 +882,24 @@ export default function StockReceiptsTab({
                           <input
                             type="text"
                             className="stock-input"
-                            style={{ width: '100%', height: '32px', fontSize: '12px', fontWeight: 700 }}
-                            placeholder="ابحث باسم الدواء أو الباركود..."
+                            style={{
+                              width: '100%',
+                              height: '32px',
+                              fontSize: '12px',
+                              fontWeight: 700,
+                              ...(audit?.status === 'extra'
+                                ? { borderColor: '#f97316', background: '#fffaf5' }
+                                : audit?.status === 'qty_mismatch'
+                                ? { borderColor: '#ef4444' }
+                                : it.medication_id && audit?.status === 'matched'
+                                ? { borderColor: '#10b981' }
+                                : {})
+                            }}
+                            placeholder="ابحث باسم الدواء (3 حروف) أو الباركود..."
                             value={it.med_name}
                             onFocus={() => {
                               setActiveItemIndexForSearch(idx);
-                              setSearchMedQuery('');
+                              setSearchMedQuery(it.med_name || '');
                             }}
                             onChange={(e) => {
                               handleItemChange(idx, 'med_name', e.target.value);
@@ -529,7 +908,24 @@ export default function StockReceiptsTab({
                             }}
                           />
 
-                          {/* قائمة البحث المنسدلة */}
+                          {/* مؤشر وملاحظات صمام الأمان والمطابقة اللحظية */}
+                          {audit && (
+                            <div style={{ marginTop: '3px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              {audit.status === 'matched' ? (
+                                <span style={{ color: '#059669', fontWeight: 800 }}>✅ مطابق لإذن الاستلام</span>
+                              ) : audit.status === 'extra' ? (
+                                <span style={{ color: '#c2410c', background: '#fff7ed', border: '1px solid #fdba74', padding: '1px 6px', borderRadius: '4px', fontWeight: 800 }}>
+                                  {audit.message}
+                                </span>
+                              ) : (
+                                <span style={{ color: '#dc2626', background: '#fef2f2', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontWeight: 800 }}>
+                                  {audit.message}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {/* قائمة البحث المنسدلة المرتبطة بقاعدة الأدوية المركزية */}
                           {activeItemIndexForSearch === idx && searchMedQuery.trim() && (
                             <div
                               style={{
@@ -542,44 +938,84 @@ export default function StockReceiptsTab({
                                 borderRadius: '8px',
                                 boxShadow: 'var(--stock-shadow-lg)',
                                 zIndex: 100,
-                                maxHeight: '240px',
+                                maxHeight: '280px',
                                 overflowY: 'auto'
                               }}
                             >
-                              {filteredMeds.length === 0 ? (
-                                <div style={{ padding: '10px', fontSize: '12px', color: 'var(--stock-text-muted)' }}>
-                                  لا توجد أدوية مطابقة للبحث
+                              {/* شريط حالة البحث المركزي */}
+                              {isSearchingMed ? (
+                                <div style={{ padding: '10px 14px', fontSize: '12px', color: '#0284c7', display: 'flex', alignItems: 'center', gap: '8px', background: 'rgba(2, 132, 199, 0.05)' }}>
+                                  <RefreshCw size={14} className="animate-spin" />
+                                  <span>جاري البحث الفوري في كتالوج الأدوية المركزي (30,000 دواء)...</span>
+                                </div>
+                              ) : searchMedQuery.trim().length < 3 ? (
+                                <div style={{ padding: '8px 12px', fontSize: '11.5px', color: 'var(--stock-text-muted)' }}>
+                                  اكتب 3 أحرف على الأقل للبحث في الكتالوج المركزي الشامل...
+                                </div>
+                              ) : null}
+
+                              {displayMeds.length === 0 && !isSearchingMed && searchMedQuery.trim().length >= 3 ? (
+                                <div style={{ padding: '12px', fontSize: '12px', color: 'var(--stock-text-muted)', textAlign: 'center' }}>
+                                  <div>لم يتم العثور على أدوية مطابقة لـ "{searchMedQuery}"</div>
+                                  <div style={{ fontSize: '11px', color: '#0284c7', marginTop: '4px' }}>
+                                    ✨ سيتم قيد وتكويد هذا الصنف تلقائياً عند حفظ الفاتورة
+                                  </div>
                                 </div>
                               ) : (
-                                filteredMeds.map((med) => (
-                                  <div
-                                    key={med.id}
-                                    onClick={() => handleSelectMedication(idx, med)}
-                                    style={{
-                                      padding: '8px 12px',
-                                      borderBottom: '1px solid var(--stock-border-subtle)',
-                                      cursor: 'pointer',
-                                      display: 'flex',
-                                      justifyContent: 'space-between',
-                                      alignItems: 'center'
-                                    }}
-                                    className="stock-search-dropdown-row"
-                                  >
-                                    <div>
-                                      <div style={{ fontWeight: 800, color: 'var(--stock-text-main)' }}>
-                                        {med.tradeNameAr || med.name_ar || med.trade_name_ar}
+                                displayMeds.map((med) => {
+                                  const tradeAr = med.trade_name_ar || med.tradeNameAr || med.name_ar || '';
+                                  const tradeEn = med.trade_name_en || med.tradeNameEn || med.name_en || '';
+                                  const bar = med.barcode || med.gtin_barcode || '';
+                                  const isPriorityInOrder = activeOrderBaseline?.items?.some((o) =>
+                                    (bar && (o.barcode === bar)) ||
+                                    (o.medication_name && tradeAr && o.medication_name.includes(tradeAr))
+                                  );
+
+                                  return (
+                                    <div
+                                      key={med.id}
+                                      onClick={() => handleSelectMedication(idx, med)}
+                                      style={{
+                                        padding: '8px 12px',
+                                        borderBottom: '1px solid var(--stock-border-subtle)',
+                                        cursor: 'pointer',
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
+                                        background: isPriorityInOrder ? 'rgba(16, 185, 129, 0.08)' : undefined
+                                      }}
+                                      className="stock-search-dropdown-row"
+                                    >
+                                      <div>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                          <span style={{ fontWeight: 800, color: 'var(--stock-text-main)' }}>
+                                            {tradeAr || tradeEn}
+                                          </span>
+                                          {isPriorityInOrder && (
+                                            <span style={{ background: '#dcfce7', color: '#047857', border: '1px solid #86efac', fontSize: '10px', padding: '1px 6px', borderRadius: '4px', fontWeight: 900 }}>
+                                              📦 ضمن إذن الاستلام
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div style={{ fontSize: '11px', color: 'var(--stock-text-muted)' }}>
+                                          {tradeEn && tradeEn !== tradeAr ? `${tradeEn} ` : ''}
+                                          {bar ? `| باركود: ${bar} ` : ''}
+                                          {med.generic_name ? `| مادة: ${med.generic_name}` : ''}
+                                        </div>
                                       </div>
-                                      <div style={{ fontSize: '11px', color: 'var(--stock-text-muted)' }}>
-                                        {med.tradeNameEn || med.name_en} {med.barcode ? `| ${med.barcode}` : ''}
+                                      <div style={{ textAlign: 'left', fontSize: '11px', whiteSpace: 'nowrap' }}>
+                                        <div style={{ color: '#059669', fontWeight: 800 }}>
+                                          سعر بيع: {med.public_price || med.publicPrice || 0} ج
+                                        </div>
+                                        {Boolean(med.cost_price || med.costPrice) && (
+                                          <div style={{ color: '#0284c7', fontSize: '10px' }}>
+                                            تكلفة: {med.cost_price || med.costPrice} ج
+                                          </div>
+                                        )}
                                       </div>
                                     </div>
-                                    <div style={{ textAlign: 'left', fontSize: '11px' }}>
-                                      <span style={{ color: '#059669', fontWeight: 800 }}>
-                                        سعر بيع: {med.publicPrice || med.public_price || 0} ج
-                                      </span>
-                                    </div>
-                                  </div>
-                                ))
+                                  );
+                                })
                               )}
                             </div>
                           )}
@@ -618,11 +1054,26 @@ export default function StockReceiptsTab({
                           min="1"
                           step="1"
                           className="stock-input"
-                          style={{ width: '100%', height: '32px', textAlign: 'center', fontWeight: 800 }}
+                          style={{
+                            width: '100%',
+                            height: '32px',
+                            textAlign: 'center',
+                            fontWeight: 800,
+                            ...(audit?.status === 'qty_mismatch'
+                              ? { border: '1.5px solid #ef4444', background: '#fef2f2', color: '#b91c1c' }
+                              : audit?.status === 'matched'
+                              ? { border: '1.5px solid #10b981' }
+                              : {})
+                          }}
                           value={it.quantity}
                           onChange={(e) => handleItemChange(idx, 'quantity', e.target.value)}
                           required
                         />
+                        {audit?.status === 'qty_mismatch' && (
+                          <div style={{ fontSize: '10px', color: '#b91c1c', fontWeight: 800, textAlign: 'center', marginTop: '2px' }}>
+                            المستلم: {audit.expectedQty}
+                          </div>
+                        )}
                       </td>
 
                       {/* بونص مجاني */}
@@ -788,6 +1239,13 @@ export default function StockReceiptsTab({
         medications={medications}
         onImportItems={handleImportItemsFromExcel}
         onApplyInvoiceMeta={handleApplyInvoiceMeta}
+      />
+
+      {/* مودال فحص الفواتير بالذكاء الاصطناعي */}
+      <AiInvoiceScannerModal
+        isOpen={isAiScannerOpen}
+        onClose={() => setIsAiScannerOpen(false)}
+        onApplyExtractedItems={handleApplyAiExtractedItems}
       />
     </div>
   );

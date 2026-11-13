@@ -114,24 +114,57 @@ export function commitLocalSale(saleData) {
 }
 
 /**
- * 4. خصم أرصدة المخزون المحلي اللحظي بعد البيع
+ * 4. خصم أرصدة المخزون المحلي اللحظي بعد البيع (يدعم المخزون السالب المؤقت للأوفلاين)
  */
 export function deductLocalStock(items = []) {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.PRODUCTS);
-    if (!raw) return;
-    const products = JSON.parse(raw);
+    const products = raw ? JSON.parse(raw) : [];
 
     items.forEach((item) => {
-      const p = products.find((prod) => prod.id === item.productId || prod.barcode === item.barcode);
-      if (p && Array.isArray(p.batches)) {
-        let remainingQtyToDeduct = item.unitType === 'base'
-          ? item.quantity
-          : item.unitType === 'sub'
-          ? item.quantity / (p.packSize || 1)
-          : item.quantity / ((p.packSize || 1) * (p.piecesPerSubUnit || 1));
+      let p = products.find((prod) => prod.id === item.productId || (item.barcode && prod.barcode === item.barcode));
+      if (!p) {
+        // إنشاء صنف مؤقت محلياً لحين المزامنة
+        p = {
+          id: item.productId || `prod_${Date.now()}`,
+          barcode: item.barcode,
+          tradeNameAr: item.tradeNameAr,
+          tradeNameEn: item.tradeNameEn || item.tradeNameAr,
+          packSize: item.packSize || 1,
+          piecesPerSubUnit: item.piecesPerSubUnit || 10,
+          publicPrice: item.unitPrice || 0,
+          batches: []
+        };
+        products.push(p);
+      }
 
-        // خصم من التشغيلات بنظام FEFO (الأقرب انتهاءً أولاً)
+      if (!Array.isArray(p.batches)) p.batches = [];
+
+      let remainingQtyToDeduct = item.unitType === 'base'
+        ? item.quantity
+        : item.unitType === 'sub'
+        ? item.quantity / (p.packSize || 1)
+        : item.quantity / ((p.packSize || 1) * (p.piecesPerSubUnit || 1));
+
+      // 1. إذا تم تحديد تشغيلة معينة (مثل إدخالها من العلبة)
+      const targetBatchNo = item.selectedBatch?.batchNumber || item.batchNumber;
+      if (targetBatchNo) {
+        let b = p.batches.find((bRow) => (bRow.batchNumber || bRow.batchNo) === targetBatchNo);
+        if (!b) {
+          b = {
+            id: item.selectedBatch?.id || `b_${p.id}_${targetBatchNo}`,
+            batchNo: targetBatchNo,
+            batchNumber: targetBatchNo,
+            expiryDate: item.selectedBatch?.expiryDate || item.expiryDate || '2028-12-31',
+            qtyBase: 0,
+            isProvisional: true
+          };
+          p.batches.push(b);
+        }
+        b.qtyBase = parseFloat((parseFloat(b.qtyBase || 0) - remainingQtyToDeduct).toFixed(4));
+        remainingQtyToDeduct = 0;
+      } else {
+        // 2. خصم FEFO من التشغيلات المتوفرة
         for (const batch of p.batches) {
           if (remainingQtyToDeduct <= 0) break;
           const currentBatchQty = parseFloat(batch.qtyBase || 0);
@@ -144,6 +177,19 @@ export function deductLocalStock(items = []) {
               batch.qtyBase = 0;
             }
           }
+        }
+
+        // 3. إذا تبقى رصيد مطلوب خصمه، ننشئ تشغيلة سالبة مؤقتة
+        if (remainingQtyToDeduct > 0) {
+          const provBatch = {
+            id: `b_prov_${p.id}_${Date.now()}`,
+            batchNo: 'PROV-OFFLINE',
+            batchNumber: 'PROV-OFFLINE',
+            expiryDate: '2028-12-31',
+            qtyBase: -parseFloat(remainingQtyToDeduct.toFixed(4)),
+            isProvisional: true
+          };
+          p.batches.push(provBatch);
         }
       }
     });
@@ -185,13 +231,23 @@ export async function triggerBackgroundSync() {
             body: JSON.stringify(evt.payload || {})
           }).catch(() => null);
         } else {
-          // مبيعات نقاط البيع القياسية
-          const syncUrl = API_BASE_URL ? `${API_BASE_URL}/pos/sync-event` : '/api/pos/sync-event';
-          res = await fetch(syncUrl, {
+          // محاولة الإرسال لنقطة النهاية الذرية المباشرة أولاً
+          const primarySyncUrl = API_BASE_URL ? `${API_BASE_URL}/stock/pos/sale-checkout` : '/api/stock/pos/sale-checkout';
+          res = await fetch(primarySyncUrl, {
             method: 'POST',
             headers,
-            body: JSON.stringify(evt)
+            body: JSON.stringify(evt.payload || evt)
           }).catch(() => null);
+
+          if (!res || !res.ok) {
+            // الرجوع إلى نقطة النهاية الاحتياطية pos/sync-event
+            const fallbackUrl = API_BASE_URL ? `${API_BASE_URL}/pos/sync-event` : '/api/pos/sync-event';
+            res = await fetch(fallbackUrl, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(evt)
+            }).catch(() => null);
+          }
         }
 
         if (res && res.ok) {

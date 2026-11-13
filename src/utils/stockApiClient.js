@@ -4,7 +4,7 @@
  * يربط واجهة المستخدم لسطح المكتب بجميع نقاط النهاية API والعمليات الذرية
  */
 
-import { API_BASE_URL } from './apiClient';
+import { API_BASE_URL } from './apiClient.js';
 
 /**
  * الحصول على توكن المصادقة وترويسات الطلب الرسمية
@@ -77,6 +77,32 @@ export async function stockSaveLocation(locationData) {
   });
 }
 
+export async function stockCreateSubWarehouse(subWarehouseData) {
+  return await stockFetch('sub-warehouses', {
+    method: 'POST',
+    body: subWarehouseData
+  });
+}
+
+export async function stockGetBranchSubWarehouses(branchId) {
+  return await stockFetch(`branches/${encodeURIComponent(branchId)}/sub-warehouses`);
+}
+
+export async function stockUpdateLocation(id, locationData) {
+  return await stockFetch(`locations/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: locationData
+  });
+}
+
+// ── فحص وتحليل صورة الفاتورة بالذكاء الاصطناعي (Gemini Vision OCR) ──
+export async function stockScanInvoiceAi(imageBase64, mimeType = 'image/jpeg') {
+  return await stockFetch('ai-scan-invoice', {
+    method: 'POST',
+    body: { imageBase64, mimeType }
+  });
+}
+
 // ── 3. كشاف الأرصدة والكميات متعدد المستودعات ──────────────────────
 export async function stockGetBalances(params = {}) {
   const q = new URLSearchParams();
@@ -103,13 +129,50 @@ export async function stockReconcileBalance(medication_id, location_id) {
 // ── 4. مفتش التشغيلات وتواريخ الصلاحية (FEFO & Batches) ────────────
 export async function stockGetBatches(params = {}) {
   const q = new URLSearchParams();
-  if (params.medication_id) q.append('medication_id', params.medication_id);
-  if (params.location_id) q.append('location_id', params.location_id);
+  const medId = params.medicationId || params.medication_id;
+  const locId = params.locationId || params.location_id || params.branchId;
+  if (medId) q.append('medicationId', medId);
+  if (locId) q.append('locationId', locId);
   if (params.days_to_expire) q.append('days_to_expire', String(params.days_to_expire));
   if (params.status) q.append('status', params.status);
 
   const queryStr = q.toString() ? `?${q.toString()}` : '';
   return await stockFetch(`batches${queryStr}`);
+}
+
+/**
+ * الخصم المخزني الذري المباشر لفواتير نقاط البيع (Atomic POS Sale Checkout)
+ */
+export async function stockPosSaleCheckout(salePayload) {
+  return await stockFetch('pos/sale-checkout', {
+    method: 'POST',
+    body: salePayload
+  });
+}
+
+/**
+ * جلب سياسات وجهات التأمين الصحي
+ */
+export async function stockGetInsurancePolicies() {
+  return await stockFetch('../pos/insurance/policies');
+}
+
+/**
+ * حفظ أو تعديل سياسة تأمين صحي
+ */
+export async function stockSaveInsurancePolicy(policy) {
+  return await stockFetch('../pos/insurance/policies', {
+    method: 'POST',
+    body: policy
+  });
+}
+
+/**
+ * جلب ملخص وإحصائيات مطالبات التأمين الصحي
+ */
+export async function stockGetInsuranceClaimsSummary(params = {}) {
+  const q = new URLSearchParams(params).toString();
+  return await stockFetch(`../pos/insurance/claims/summary${q ? `?${q}` : ''}`);
 }
 
 export async function stockToggleBatchQuarantine(batch_id, is_quarantined) {

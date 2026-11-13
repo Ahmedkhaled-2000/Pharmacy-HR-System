@@ -302,7 +302,7 @@ export default function RosterModule({
 
   // Helper to determine exact roster status for an employee
   const getEmployeeRosterStatusInfo = (emp, targetBranch) => {
-    const sec = getActiveSecondment(emp.id, selectedMonth ? `${selectedMonth}-15` : null, state);
+    const sec = getActiveSecondment(emp.id, selectedMonth, state);
     if (sec) {
       if (targetBranch && String(sec.targetBranchId) !== String(targetBranch)) {
         return {
@@ -327,6 +327,21 @@ export default function RosterModule({
             </div>
           ),
           empRoster: null,
+          pendingReq: null
+        };
+      }
+      if (sec.scheduleType === 'fixed' && sec.schedule) {
+        const empRoster = getResolvedEmployeeRoster(emp, sec.targetBranchId, state, selectedMonth);
+        return {
+          key: 'approved',
+          badge: (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+              <span className="badge" style={{ background: '#dbeafe', color: '#1e40af', border: '1px solid #93c5fd', fontWeight: 'bold' }}>
+                🔄 منتدب: جدول معتمد ({sec.targetBranchName || 'الفرع المستضيف'})
+              </span>
+            </div>
+          ),
+          empRoster,
           pendingReq: null
         };
       }
@@ -442,7 +457,7 @@ export default function RosterModule({
     if (selectedBranch) {
       const matchPrimary = emp.branchId === selectedBranch;
       const matchDetails = emp.branchesDetails && emp.branchesDetails.some(bd => String(bd.branchId) === String(selectedBranch));
-      const matchSecondment = isEmployeeInBranchWithSecondment(emp, selectedBranch, selectedMonth ? `${selectedMonth}-15` : null, state);
+      const matchSecondment = isEmployeeInBranchWithSecondment(emp, selectedBranch, selectedMonth, state);
       if (!matchPrimary && !matchDetails && !matchSecondment) return false;
     }
     if (searchQuery) {

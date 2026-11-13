@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 import '../../core/network/api_client.dart';
+import '../../core/services/network_connectivity_service.dart';
+import '../../core/services/security_service.dart';
+import '../../core/services/shift_persistence_service.dart';
 import '../models/user_model.dart';
 import 'employee_repository.dart';
 
@@ -18,7 +22,7 @@ class AuthRepository {
     LocalAuthentication? localAuth,
     EmployeeRepository? employeeRepo,
     ApiClient? apiClient,
-  })  : _storage = storage ?? const FlutterSecureStorage(),
+  })  : _storage = storage ?? SecurityService.instance.secureStorage,
         _localAuth = localAuth ?? LocalAuthentication(),
         _employeeRepo = employeeRepo ?? EmployeeRepository(),
         _apiClient = apiClient ?? ApiClient();
@@ -52,6 +56,27 @@ class AuthRepository {
         return user;
       }
     } catch (_) {}
+
+    // 🛡️ استرجاع بديل فائق الأمان من كاش الموظف في Hive
+    try {
+      final storedCode = await _storage.read(key: _keyUserCode) ?? '';
+      final cachedSnapMap = ShiftPersistenceService.instance.getCachedEmployeeSnapshotSync(storedCode);
+      if (cachedSnapMap != null) {
+        final snap = EmployeeRepository.parseSnapshotForTest(
+          val: cachedSnapMap,
+          employeeCode: storedCode,
+        );
+        if (snap.user.id.isNotEmpty) {
+          // حفظ الملف الشخصي لسرعة الاسترجاع القادم
+          await _storage.write(
+            key: _keyCachedUserProfile,
+            value: jsonEncode(snap.user.toMap()),
+          );
+          return snap.user;
+        }
+      }
+    } catch (_) {}
+
     return null;
   }
 
@@ -94,6 +119,22 @@ class AuthRepository {
       throw Exception('يرجى إدخال كلمة المرور');
     }
 
+    // 🛡️ دعم الدخول الأوفلاين الموثوق: إذا كان الهاتف غير متصل بالإنترنت، نسمح بالدخول من الكاش للمستخدم المسجل سابقاً
+    if (!NetworkConnectivityService.instance.isOnline) {
+      final savedCode = await _storage.read(key: _keyUserCode);
+      final savedPass = await _storage.read(key: _keyUserPass);
+      if (savedCode != null &&
+          savedCode.toLowerCase() == userCode.toLowerCase() &&
+          (savedPass == null || savedPass.isEmpty || savedPass == userPass)) {
+        debugPrint('📴 [AuthRepo] تسجيل دخول محلي أوفلاين موثق للموظف $userCode');
+        final cached = await tryRestoreSessionFast();
+        if (cached != null) return cached;
+
+        final snap = await _employeeRepo.fetchEmployeeData(employeeCode: userCode);
+        return snap.user;
+      }
+    }
+
     // 1. التحقق الصارم من صحة الحساب وكلمة المرور عبر نقطة الدخول الرسمية
     try {
       final res = await _apiClient.post('/auth/login', data: {
@@ -113,6 +154,23 @@ class AuthRepository {
         await _storage.write(key: 'jwt_token', value: token);
       }
     } on DioException catch (dioErr) {
+      // إذا كان الخطأ متعلقاً بانقطاع الشبكة، نفحص إمكانية الدخول الأوفلاين
+      if (dioErr.type == DioExceptionType.connectionTimeout ||
+          dioErr.type == DioExceptionType.receiveTimeout ||
+          dioErr.type == DioExceptionType.connectionError) {
+        final savedCode = await _storage.read(key: _keyUserCode);
+        final savedPass = await _storage.read(key: _keyUserPass);
+        if (savedCode != null &&
+            savedCode.toLowerCase() == userCode.toLowerCase() &&
+            (savedPass == null || savedPass.isEmpty || savedPass == userPass)) {
+          debugPrint('📴 [AuthRepo] تم التحويل للدخول الأوفلاين بسبب تعذر الوصول للسيرفر للموظف $userCode');
+          final cached = await tryRestoreSessionFast();
+          if (cached != null) return cached;
+          final snap = await _employeeRepo.fetchEmployeeData(employeeCode: userCode);
+          return snap.user;
+        }
+      }
+
       String msg = 'بيانات الدخول غير صحيحة: تأكد من كود الموظف وكلمة المرور';
       if (dioErr.response?.data is Map && dioErr.response?.data['error'] != null) {
         msg = dioErr.response!.data['error'].toString();
@@ -139,7 +197,7 @@ class AuthRepository {
     final cached = await tryRestoreSessionFast();
     if (cached != null) return cached;
 
-    // 2. محاولة الاستعادة من السيرفر إذا لم يتوفر الكاش
+    // 2. محاولة الاستعادة من السيرفر أو الكاش المحلي الموسع
     try {
       final code = await _storage.read(key: _keyUserCode);
       if (code == null || code.trim().isEmpty) return null;
@@ -156,12 +214,16 @@ class AuthRepository {
         );
         return snapshot.user;
       }
-    } catch (_) {}
+    } catch (_) {
+      // في حالة الفشل نكرر الاستعادة السريعة
+      return await tryRestoreSessionFast();
+    }
     return null;
   }
 
   Future<void> logout() async {
     await _storage.delete(key: _keyToken);
+    await _storage.delete(key: 'jwt_token');
     await _storage.delete(key: _keyUserCode);
     await _storage.delete(key: _keyUserPass);
     await _storage.delete(key: _keyCachedUserProfile);

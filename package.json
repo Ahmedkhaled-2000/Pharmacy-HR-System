@@ -28,6 +28,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "compression": "^1.8.2",
     "cors": "^2.8.6",
     "electron-updater": "^6.8.9",
     "express": "^5.2.1",

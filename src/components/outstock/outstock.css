@@ -54,7 +54,7 @@
   box-sizing: border-box;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
+  text-rendering: auto;
 }
 
 /* محاذاة متساوية للأرقام والأسعار والتواريخ والباركود */
@@ -74,7 +74,7 @@
   position: sticky;
   top: 0;
   z-index: 900;
-  background: rgba(255, 255, 255, 0.95);
+  background: #ffffff;
   border-bottom: 1px solid var(--outstock-border-subtle);
   box-shadow: 0 1px 3px 0 rgba(15, 23, 42, 0.04);
   padding: 8px 24px;
@@ -82,11 +82,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   box-sizing: border-box;
   width: 100%;
   height: 60px;
+  contain: layout style;
 }
 
 .outstock-brand-badge {
@@ -161,8 +160,15 @@
 }
 
 @keyframes outstockPulse {
-  0% { transform: scale(0.8); opacity: 0.9; }
-  100% { transform: scale(2.2); opacity: 0; }
+  0% {
+    transform: scale(0.8);
+    opacity: 0.9;
+  }
+
+  100% {
+    transform: scale(2.2);
+    opacity: 0;
+  }
 }
 
 /* ── 2.5 شريط التبويبات الفرعي المخصص (Sub Navigation Bar) ── */
@@ -178,10 +184,9 @@
   align-items: center;
   overflow-x: auto;
   scrollbar-width: thin;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   box-sizing: border-box;
   width: 100%;
+  contain: layout style;
 }
 
 .outstock-sub-navbar-container {
@@ -207,11 +212,12 @@
   font-weight: 700;
   font-family: inherit;
   cursor: pointer;
-  transition: all 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
   position: relative;
   white-space: nowrap;
   touch-action: manipulation;
   user-select: none;
+  transform: translateZ(0);
 }
 
 .outstock-subnav-btn:hover {
@@ -242,32 +248,38 @@
   border-radius: 999px;
   background: linear-gradient(135deg, #ef4444, #dc2626);
   color: #ffffff;
-  box-shadow: 0 2px 5px rgba(220, 38, 38, 0.4);
-  animation: outstockBadgePulse 2.2s infinite ease-in-out;
+  box-shadow: 0 2px 5px rgba(220, 38, 38, 0.35);
   margin-inline-start: 4px;
+  transform: translateZ(0);
+  animation: outstockBadgePulse 2.8s infinite ease-in-out;
 }
 
 .outstock-nav-badge.warning {
   background: linear-gradient(135deg, #f59e0b, #d97706);
-  box-shadow: 0 2px 5px rgba(217, 119, 6, 0.4);
+  box-shadow: 0 2px 5px rgba(217, 119, 6, 0.35);
 }
 
 .outstock-nav-badge.success {
   background: linear-gradient(135deg, #10b981, #059669);
-  box-shadow: 0 2px 5px rgba(5, 150, 105, 0.4);
+  box-shadow: 0 2px 5px rgba(5, 150, 105, 0.35);
 }
 
 .outstock-nav-badge.info {
   background: linear-gradient(135deg, #0284c7, #0369a1);
-  box-shadow: 0 2px 5px rgba(2, 132, 199, 0.4);
+  box-shadow: 0 2px 5px rgba(2, 132, 199, 0.35);
 }
 
 @keyframes outstockBadgePulse {
-  0%, 100% {
-    transform: scale(1);
+
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 2px 5px rgba(220, 38, 38, 0.3);
   }
+
   50% {
-    transform: scale(1.08);
+    opacity: 0.9;
+    box-shadow: 0 0 8px rgba(220, 38, 38, 0.55);
   }
 }
 
@@ -296,11 +308,12 @@
   font-weight: 700;
   font-family: inherit;
   cursor: pointer;
-  transition: all 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
   position: relative;
   white-space: nowrap;
   touch-action: manipulation;
   user-select: none;
+  transform: translateZ(0);
 }
 
 .outstock-nav-btn:hover {
@@ -384,13 +397,13 @@
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
 }
 
-/* ── 3. جسم الصفحة ومحتوى التبويبات ── */
+/* ── 3. جسم الصفحة ومحتوى التبويبات (عرض كامل متجاوب 100% بدون هوامش ميتة) ── */
 .outstock-content-body {
   flex: 1;
-  padding: 20px 24px;
-  max-width: 1480px;
-  width: 100%;
-  margin: 0 auto;
+  padding: 16px 20px;
+  max-width: 100% !important;
+  width: 100% !important;
+  margin: 0 !important;
   box-sizing: border-box;
 }
 
@@ -762,10 +775,21 @@
   overscroll-behavior: contain;
 }
 
-.outstock-modal-panel.modal-sm { max-width: 480px; }
-.outstock-modal-panel.modal-md { max-width: 580px; }
-.outstock-modal-panel.modal-lg { max-width: 760px; }
-.outstock-modal-panel.modal-xl { max-width: 860px; }
+.outstock-modal-panel.modal-sm {
+  max-width: 480px;
+}
+
+.outstock-modal-panel.modal-md {
+  max-width: 580px;
+}
+
+.outstock-modal-panel.modal-lg {
+  max-width: 760px;
+}
+
+.outstock-modal-panel.modal-xl {
+  max-width: 860px;
+}
 
 /* ── توحيد وتنسيق نوافذ الموردين والعمليات (.outstock-modal-overlay & .outstock-modal-card) ── */
 .outstock-modal-overlay {
@@ -970,9 +994,11 @@
     padding: 12px 14px;
     gap: 12px;
   }
+
   .outstock-med-top-line {
     flex: 4;
   }
+
   .outstock-med-sub-grid {
     flex: 3;
     grid-template-columns: 130px 90px 110px;
@@ -1015,8 +1041,15 @@
   color: var(--text, #0f172a);
 }
 
-.outstock-summary-kpi.green .kpi-val { color: #059669; }
-.outstock-summary-kpi.red .kpi-val { color: #dc2626; font-size: 14.5px; }
+.outstock-summary-kpi.green .kpi-val {
+  color: #059669;
+}
+
+.outstock-summary-kpi.red .kpi-val {
+  color: #dc2626;
+  font-size: 14.5px;
+}
+
 .outstock-summary-kpi.highlight-red {
   background: #fef2f2;
   border-color: #fecaca;
@@ -1410,10 +1443,12 @@
     font-size: 13.5px !important;
     max-width: 155px;
   }
+
   .outstock-brand-info p {
     font-size: 10px !important;
     max-width: 155px;
   }
+
   .outstock-brand-icon {
     width: 36px !important;
     height: 36px !important;
@@ -1519,9 +1554,11 @@
   .outstock-stat-card {
     padding: 12px 14px !important;
   }
+
   .outstock-stat-info h3 {
     font-size: 18px !important;
   }
+
   .outstock-stat-icon {
     width: 40px !important;
     height: 40px !important;
@@ -1535,7 +1572,7 @@
     gap: 8px;
   }
 
-  .outstock-order-actions-bar > button {
+  .outstock-order-actions-bar>button {
     width: 100%;
     min-height: 42px;
   }
@@ -1546,7 +1583,7 @@
     gap: 8px;
   }
 
-  .outstock-order-sub-actions > button {
+  .outstock-order-sub-actions>button {
     flex: 1;
     min-height: 40px;
     justify-content: center;
@@ -1606,7 +1643,8 @@
   margin-bottom: 8px;
 }
 
-.receipt-table th, .receipt-table td {
+.receipt-table th,
+.receipt-table td {
   padding: 3px 2px;
   vertical-align: middle;
   word-break: break-word;
@@ -1651,19 +1689,23 @@
     size: 80mm auto;
     margin: 0mm !important;
   }
-  html, body {
+
+  html,
+  body {
     background: #ffffff !important;
     color: #000000 !important;
     margin: 0 !important;
     padding: 0 !important;
     font-family: 'Courier New', Courier, 'Cairo', monospace !important;
   }
+
   body {
     width: 72mm !important;
     max-width: 72mm !important;
     margin: 0 auto !important;
     padding: 1mm 2mm 18mm 2mm !important;
   }
+
   .outstock-root-shell,
   .outstock-top-header,
   .outstock-content-body,
@@ -1671,12 +1713,14 @@
     background: transparent !important;
     backdrop-filter: none !important;
   }
+
   .outstock-modal-header,
   .outstock-modal-footer,
   .outstock-modal-close,
   .outstock-modal-drag-handle {
     display: none !important;
   }
+
   .outstock-modal-panel {
     border: none !important;
     box-shadow: none !important;
@@ -1686,10 +1730,12 @@
     width: 100% !important;
     max-width: 100% !important;
   }
+
   .outstock-modal-body {
     background: #ffffff !important;
     padding: 0 !important;
   }
+
   .thermal-receipt-container {
     width: 72mm !important;
     max-width: 72mm !important;
@@ -1698,16 +1744,19 @@
     padding: 2px !important;
     margin: 0 auto !important;
   }
+
   .receipt-logo-img {
     filter: grayscale(100%) contrast(300%) brightness(90%) !important;
     -webkit-filter: grayscale(100%) contrast(300%) brightness(90%) !important;
     image-rendering: crisp-edges !important;
   }
+
   .receipt-table {
     width: 100% !important;
     table-layout: fixed !important;
     border-collapse: collapse !important;
   }
+
   .receipt-page-cut-line {
     page-break-after: always !important;
     break-after: page !important;
@@ -1788,23 +1837,45 @@
 
 /* ── 16. تأثيرات الحركة السلسة (Animations) ── */
 @keyframes outstockFadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 @keyframes outstockSlideUp {
-  from { opacity: 0; transform: translateY(16px) scale(0.985); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 @keyframes outstockMobileSheet {
-  from { transform: translateY(100%); }
-  to { transform: translateY(0); }
+  from {
+    transform: translateY(100%);
+  }
+
+  to {
+    transform: translateY(0);
+  }
 }
 
 @keyframes outstockSpin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .outstock-spin {
@@ -1868,6 +1939,7 @@
     opacity: 0;
     transform: translateY(-8px) scale(0.97);
   }
+
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
@@ -2164,8 +2236,13 @@
 }
 
 @keyframes outstockSlideFromRight {
-  from { transform: translateX(100%); }
-  to { transform: translateX(0); }
+  from {
+    transform: translateX(100%);
+  }
+
+  to {
+    transform: translateX(0);
+  }
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
@@ -2436,4 +2513,3 @@
     flex-shrink: 0 !important;
   }
 }
-

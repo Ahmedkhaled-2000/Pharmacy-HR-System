@@ -5,6 +5,7 @@ import { DAYS_OF_WEEK, formatTime12H, formatShiftRange12H } from './BranchMonthl
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { getEmployeeDaySchedule, getResolvedEmployeeRoster, projectRosterToMonth, splitUnifiedRosterForBranches, checkShiftsOverlap, getDayShiftsList, checkAnyShiftsOverlap } from '../../utils/rosterEngine';
+import { getActiveSecondment, isEmployeeInBranchWithSecondment } from '../../utils/secondmentEngine';
 import { reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
 import { apiSaveSettingsSlice, apiSaveRosterAtomic, apiSubmitRequestAtomic } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
@@ -76,14 +77,12 @@ export default function EmployeeRosterEditModal({
       ? employees.filter(isEmployeeActive)
       : allEmployees;
 
-    // تصفية حسب الفرع (إذا كان محدد للإدارة العليا)
+    // تصفية حسب الفرع (إذا كان محدد للإدارة العليا - يشمل الموظفين الأساسيين والإضافيين والمنتدبين النشطين)
     if (!isBranchManager && branchFilter) {
+      const todayMonth = typeof getRealTodayStr === 'function' ? getRealTodayStr().slice(0, 7) : new Date().toISOString().slice(0, 7);
+      const isCurOrFuture = effectiveMonth >= todayMonth;
       list = list.filter(e =>
-        String(e.branchId || '') === String(branchFilter) ||
-        (e.branchesDetails && e.branchesDetails.some(bd => 
-          String(bd.branchId) === String(branchFilter) &&
-          !bd.isResigned && !bd.resigned && bd.status !== 'resigned' && bd.status !== 'cycle_terminated' && bd.status !== 'terminated' && !bd.isTerminatedInCycle
-        ))
+        isEmployeeInBranchWithSecondment(e, branchFilter, effectiveMonth, state, { currentActiveOnly: isCurOrFuture })
       );
     }
 
@@ -112,7 +111,7 @@ export default function EmployeeRosterEditModal({
     if (!isBranchManager && branchFilter) {
       pool = pool.filter(e =>
         String(e.branchId || '') === String(branchFilter) ||
-        (e.branchesDetails && e.branchesDetails.some(bd => 
+        (e.branchesDetails && e.branchesDetails.some(bd =>
           String(bd.branchId) === String(branchFilter) &&
           !bd.isResigned && !bd.resigned && bd.status !== 'resigned' && bd.status !== 'cycle_terminated' && bd.status !== 'terminated' && !bd.isTerminatedInCycle
         ))
@@ -1063,25 +1062,25 @@ export default function EmployeeRosterEditModal({
         updated[day.dateStr] = isFri
           ? { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] }
           : {
+            type: 'shift',
+            isOff: false,
+            branchId: b1.id,
+            branchName: b1.name,
+            start: '08:00',
+            end: '14:00',
+            hours: 12,
+            hasSecondShift: true,
+            secondShift: {
               type: 'shift',
               isOff: false,
-              branchId: b1.id,
-              branchName: b1.name,
-              start: '08:00',
-              end: '14:00',
-              hours: 12,
-              hasSecondShift: true,
-              secondShift: {
-                type: 'shift',
-                isOff: false,
-                branchId: b2.id,
-                branchName: b2.name,
-                start: '16:00',
-                end: '22:00',
-                hours: 6
-              },
-              shifts: [s1, s2]
-            };
+              branchId: b2.id,
+              branchName: b2.name,
+              start: '16:00',
+              end: '22:00',
+              hours: 6
+            },
+            shifts: [s1, s2]
+          };
       } else if (presetType === 'tri_branch') {
         const s1 = { id: `shift_${day.dateStr}_1`, shiftIndex: 1, branchId: b1.id, branchName: b1.name, start: '08:00', end: '12:00', hours: 4 };
         const s2 = { id: `shift_${day.dateStr}_2`, shiftIndex: 2, branchId: b2.id, branchName: b2.name, start: '13:00', end: '17:00', hours: 4 };
@@ -1089,25 +1088,25 @@ export default function EmployeeRosterEditModal({
         updated[day.dateStr] = isFri
           ? { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] }
           : {
+            type: 'shift',
+            isOff: false,
+            branchId: b1.id,
+            branchName: b1.name,
+            start: '08:00',
+            end: '12:00',
+            hours: 12,
+            hasSecondShift: true,
+            secondShift: {
               type: 'shift',
               isOff: false,
-              branchId: b1.id,
-              branchName: b1.name,
-              start: '08:00',
-              end: '12:00',
-              hours: 12,
-              hasSecondShift: true,
-              secondShift: {
-                type: 'shift',
-                isOff: false,
-                branchId: b2.id,
-                branchName: b2.name,
-                start: '13:00',
-                end: '17:00',
-                hours: 4
-              },
-              shifts: [s1, s2, s3]
-            };
+              branchId: b2.id,
+              branchName: b2.name,
+              start: '13:00',
+              end: '17:00',
+              hours: 4
+            },
+            shifts: [s1, s2, s3]
+          };
       } else if (presetType === 'alternate_branches') {
         const targetB = idx % 2 === 0 ? b1 : b2;
         const s1 = { id: `shift_${day.dateStr}_1`, shiftIndex: 1, branchId: targetB.id, branchName: targetB.name, start: '08:00', end: '16:00', hours: 8 };
@@ -1151,25 +1150,25 @@ export default function EmployeeRosterEditModal({
         newInputs[d.label] = isFri
           ? { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] }
           : {
+            type: 'shift',
+            isOff: false,
+            branchId: b1.id,
+            branchName: b1.name,
+            start: '08:00',
+            end: '14:00',
+            hours: 12,
+            hasSecondShift: true,
+            secondShift: {
               type: 'shift',
               isOff: false,
-              branchId: b1.id,
-              branchName: b1.name,
-              start: '08:00',
-              end: '14:00',
-              hours: 12,
-              hasSecondShift: true,
-              secondShift: {
-                type: 'shift',
-                isOff: false,
-                branchId: b2.id,
-                branchName: b2.name,
-                start: '16:00',
-                end: '22:00',
-                hours: 6
-              },
-              shifts: [s1, s2]
-            };
+              branchId: b2.id,
+              branchName: b2.name,
+              start: '16:00',
+              end: '22:00',
+              hours: 6
+            },
+            shifts: [s1, s2]
+          };
       } else if (presetType === 'tri_branch') {
         const s1 = { id: `weekly_${d.key}_1`, shiftIndex: 1, branchId: b1.id, branchName: b1.name, start: '08:00', end: '12:00', hours: 4 };
         const s2 = { id: `weekly_${d.key}_2`, shiftIndex: 2, branchId: b2.id, branchName: b2.name, start: '13:00', end: '17:00', hours: 4 };
@@ -1177,25 +1176,25 @@ export default function EmployeeRosterEditModal({
         newInputs[d.label] = isFri
           ? { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] }
           : {
+            type: 'shift',
+            isOff: false,
+            branchId: b1.id,
+            branchName: b1.name,
+            start: '08:00',
+            end: '12:00',
+            hours: 12,
+            hasSecondShift: true,
+            secondShift: {
               type: 'shift',
               isOff: false,
-              branchId: b1.id,
-              branchName: b1.name,
-              start: '08:00',
-              end: '12:00',
-              hours: 12,
-              hasSecondShift: true,
-              secondShift: {
-                type: 'shift',
-                isOff: false,
-                branchId: b2.id,
-                branchName: b2.name,
-                start: '13:00',
-                end: '17:00',
-                hours: 4
-              },
-              shifts: [s1, s2, s3]
-            };
+              branchId: b2.id,
+              branchName: b2.name,
+              start: '13:00',
+              end: '17:00',
+              hours: 4
+            },
+            shifts: [s1, s2, s3]
+          };
       } else if (presetType === 'alternate_branches') {
         const targetB = idx % 2 === 0 ? b1 : b2;
         const s1 = { id: `weekly_${d.key}_1`, shiftIndex: 1, branchId: targetB.id, branchName: targetB.name, start: '08:00', end: '16:00', hours: 8 };
@@ -1748,6 +1747,13 @@ export default function EmployeeRosterEditModal({
         // 🌟 حصر شامل ودقيق لأي روستر سابق لهذا الموظف لنفس الدورة/الشهر لمنع التضارب نهائياً
         const isTargetEmpRosterForSameCycle = (r) => {
           if (!r) return false;
+          // حماية جداول الانتداب للفروع الأخرى من الحذف العرضي
+          if (r.isSecondment || (typeof r.id === 'string' && (r.id.startsWith('roster_sec_') || r.id.startsWith('sec_roster_')))) {
+            const currentBId = branchFilter || branchId;
+            if (currentBId && r.branchId && String(r.branchId) !== String(currentBId)) {
+              return false;
+            }
+          }
           const isTargetEmp = (
             String(r.employeeId) === String(targetEmp.id) ||
             String(r.employeeId) === String(targetEmp.code) ||
@@ -1957,7 +1963,7 @@ export default function EmployeeRosterEditModal({
         setState?.(reconciledState);
 
         // ⚡ 2. بث التغيير وحفظه في الذاكرة المحلية فوراً
-        saveStateLocally(reconciledState).catch(() => {});
+        saveStateLocally(reconciledState).catch(() => { });
         broadcastStateChange(reconciledState);
 
         // ⚡ 3. إظهار إشعار النجاح فوراً للمستخدم
@@ -2080,7 +2086,7 @@ export default function EmployeeRosterEditModal({
 
         // ⚡ 1. تحديث الحالة فوراً على الشاشة (Optimistic UI)
         setState?.(updatedState);
-        saveStateLocally(updatedState).catch(() => {});
+        saveStateLocally(updatedState).catch(() => { });
         broadcastStateChange(updatedState);
         showToast?.(`✅ تم إعداد الجدول للموظف (${targetEmp.name}) وإرسال طلب الاعتماد للإدارة العليا بنجاح`, 'success');
 
@@ -2093,7 +2099,7 @@ export default function EmployeeRosterEditModal({
             await apiSubmitRequestAtomic(newRosterReq);
           } catch (atomicReqErr) {
             console.warn('[BranchManager RosterReq] Fallback to saveState:', atomicReqErr);
-            if (saveState) saveState(updatedState, { entityType: 'requests' }).catch(() => {});
+            if (saveState) saveState(updatedState, { entityType: 'requests' }).catch(() => { });
           }
 
           // إشعار الإدارة العليا عبر Gmail
@@ -2226,13 +2232,13 @@ export default function EmployeeRosterEditModal({
 
         {/* ── 2. النموذج بكامل مكوناته مع شريط سفلي مثبت ── */}
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden', margin: 0 }}>
-          
+
           {/* جسم المودال القابل للتمرير الرأسي السلس (Scrollable Body) */}
           <div
             className="modal-card-body"
             style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', overflowX: 'hidden', padding: '18px 22px', WebkitOverflowScrolling: 'touch' }}
           >
-            
+
             {/* ── شريط الفلاتر: فلتر الفرع + فلتر الموظفين بدون جدول + اختيار الموظف ── */}
             <div
               style={{
@@ -2248,7 +2254,7 @@ export default function EmployeeRosterEditModal({
             >
               {/* السطر الأول من الفلاتر */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
-                
+
                 {/* 1. فلتر الفرع */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: '220px', flex: '1 1 220px' }}>
                   <label style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--text)', whiteSpace: 'nowrap' }}>🏢 الفرع:</label>
@@ -2320,13 +2326,15 @@ export default function EmployeeRosterEditModal({
                       {filteredEmployees.map((e) => {
                         const hasAppr = (state?.rosters || []).some(
                           r => (String(r.employeeId) === String(e.id) || (e.code && String(r.employeeCode) === String(e.code))) &&
-                               (r.month === selectedMonth || !r.month) &&
-                               (r.status === 'approved' || r.adminApproved) &&
-                               r.schedule && Object.keys(r.schedule).length > 0
+                            (r.month === selectedMonth || !r.month) &&
+                            (r.status === 'approved' || r.adminApproved) &&
+                            r.schedule && Object.keys(r.schedule).length > 0
                         );
+                        const sec = getActiveSecondment(e.id, effectiveMonth, state);
+                        const isSec = sec && String(sec.targetBranchId) === String(branchFilter || branchId);
                         return (
                           <option key={e.id} value={e.id}>
-                            {hasAppr ? '🟢' : '⚪'} {e.name} ({e.code || 'بدون كود'}) — {e.jobTitle || 'موظف'} {hasAppr ? '[معتمد]' : '[بدون جدول]'}
+                            {hasAppr ? '🟢' : '⚪'} {isSec ? '🔄 [منتدب] ' : ''}{e.name} ({e.code || 'بدون كود'}) — {e.jobTitle || 'موظف'} {hasAppr ? '[معتمد]' : '[بدون جدول]'}
                           </option>
                         );
                       })}
@@ -3096,9 +3104,9 @@ export default function EmployeeRosterEditModal({
                                   const displayRowHours = !isMultiBranchEmp
                                     ? calculateShiftHours(conf.start || '08:00', conf.end || '16:00')
                                     : (activeBranchTab === 'all'
-                                        ? Math.round(dayShifts.reduce((acc, s) => acc + (calculateShiftHours(s.start, s.end) || Number(s.hours) || 0), 0) * 10) / 10
-                                        : Math.round(dayShifts.filter(s => String(s.branchId) === String(activeBranchTab)).reduce((acc, s) => acc + (calculateShiftHours(s.start, s.end) || Number(s.hours) || 0), 0) * 10) / 10
-                                      );
+                                      ? Math.round(dayShifts.reduce((acc, s) => acc + (calculateShiftHours(s.start, s.end) || Number(s.hours) || 0), 0) * 10) / 10
+                                      : Math.round(dayShifts.filter(s => String(s.branchId) === String(activeBranchTab)).reduce((acc, s) => acc + (calculateShiftHours(s.start, s.end) || Number(s.hours) || 0), 0) * 10) / 10
+                                    );
                                   const shiftCount = !isMultiBranchEmp ? 1 : (activeBranchTab === 'all' ? dayShifts.length : dayShifts.filter(s => String(s.branchId) === String(activeBranchTab)).length);
 
                                   return (
@@ -3574,8 +3582,8 @@ export default function EmployeeRosterEditModal({
               {submitting
                 ? 'جاري المعالجة...'
                 : isBranchManager
-                ? '📤 حفظ وإرسال طلب اعتماد الجدول للإدارة العليا'
-                : '⚡ اعتماد وحفظ الجدول الشهري فورياً'}
+                  ? '📤 حفظ وإرسال طلب اعتماد الجدول للإدارة العليا'
+                  : '⚡ اعتماد وحفظ الجدول الشهري فورياً'}
             </button>
           </div>
         </form>

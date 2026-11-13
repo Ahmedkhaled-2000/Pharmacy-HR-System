@@ -5,6 +5,36 @@
  */
 
 export const STORAGE_KEY = 'pharmacy-tracker-data';
+
+/**
+ * ⚡ مستكشف المفتاح السيادي للشركة النشطة (Multi-Tenant Sovereign Key Resolver)
+ * يعزل تخزين كل مؤسسة تماماً لمنع تداخل أو ارتداد البيانات
+ */
+export function getActiveStorageKey() {
+  if (typeof window === 'undefined') return STORAGE_KEY;
+  try {
+    // 1. إذا كان المطور في وضع الدخول الشبح (Ghost Impersonation)
+    if (localStorage.getItem('app_is_impersonating') === 'true') {
+      const impComp = JSON.parse(localStorage.getItem('app_impersonated_company') || '{}');
+      if (impComp?.storage_key) return impComp.storage_key;
+    }
+    // 2. إذا كانت هناك مؤسسة محددة صراحة
+    const explicitTenant = localStorage.getItem('app_tenant_storage_key');
+    if (explicitTenant) return explicitTenant;
+
+    // 3. استخراج المفتاح من توكن JWT المشفر
+    const token = localStorage.getItem('app_auth_token');
+    if (token && token.includes('.')) {
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        const payload = JSON.parse(atob(parts[1]));
+        if (payload?.storage_key) return payload.storage_key;
+      }
+    }
+  } catch { }
+  return STORAGE_KEY;
+}
+
 export const WORK_DAYS_PER_MONTH = 26;
 export const WORK_HOURS_PER_DAY = 8;
 
@@ -21,7 +51,7 @@ const getApiBaseUrl = () => {
         }
         return clean;
       }
-    } catch {}
+    } catch { }
   }
 
   // 2. في بيئة المتصفح المباشرة: استخدام نفس المنشأ (Same-Origin) دائماً إذا لم نكن على localhost/electron
@@ -48,6 +78,35 @@ const getApiBaseUrl = () => {
 };
 
 export const API_BASE_URL = getApiBaseUrl();
+
+/**
+ * دالة استخراج الدومين الفرعي الحقيقي واستبعاد عناوين الـ IP وخدمات الـ wildcard
+ */
+export function extractValidSubdomain(hostname) {
+  if (!hostname || typeof hostname !== 'string') return '';
+  const cleanHost = hostname.trim().toLowerCase().split(':')[0];
+  if (!cleanHost || ['localhost', '127.0.0.1'].includes(cleanHost)) return '';
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(cleanHost)) return '';
+
+  const parts = cleanHost.split('.');
+
+  // معالجة خدمات الدومينات البديلة للـ IP مثل sslip.io و nip.io
+  if (cleanHost.endsWith('.sslip.io') || cleanHost.endsWith('.nip.io') || cleanHost.endsWith('.traefik.me')) {
+    if (parts.length <= 3) return '';
+    const sub = parts[0];
+    if (['www', 'api', 'admin', 'portal', 'mail'].includes(sub) || /^\d+-\d+-\d+-\d+$/.test(sub)) return '';
+    return sub;
+  }
+
+  // الدومينات المخصصة القياسية (مثل alamal.pharmacore.site)
+  if (parts.length >= 3) {
+    const sub = parts[0];
+    if (['www', 'api', 'admin', 'portal', 'mail'].includes(sub) || /^\d+-\d+-\d+-\d+$/.test(sub)) return '';
+    return sub;
+  }
+
+  return '';
+}
 
 /**
  * دالة مساعدة متقدمة لتنفيذ طلبات الـ HTTP مع مهلة زمنية ذكية وحاجز حماية (Circuit Breaker)
@@ -84,7 +143,7 @@ export async function getValidAuthToken() {
             return token;
           }
         }
-      } catch {}
+      } catch { }
     }
 
     // محاولة تجديد أو إنشاء توكن صامت بناءً على بيانات جلسة المالك أو الأدمن أو الموظف أو الفرع
@@ -153,134 +212,151 @@ async function request(endpoint, options = {}) {
   const executeRequest = async () => {
     const maxRetries = options.retries !== undefined ? options.retries : (isMutation ? 2 : 1);
     const baseTimeoutMs = options.timeout || (isMutation ? 45000 : 25000);
-    
+
     let lastError = null;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const cleanUrl = `${API_BASE_URL}/${endpoint.replace(/^\/+/, '')}`;
-    const separator = endpoint.includes('?') ? '&' : '?';
-    const antiCacheQuery = options.useETag ? '' : (options.noCache !== false ? `${separator}_cb=${Date.now()}_${Math.random().toString(36).slice(2, 7)}` : '');
-    const url = options.useETag ? cleanUrl : `${cleanUrl}${antiCacheQuery}`;
-    const timeoutMs = baseTimeoutMs;
-    
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      try { controller.abort(); } catch {}
-    }, timeoutMs);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const cleanUrl = `${API_BASE_URL}/${endpoint.replace(/^\/+/, '')}`;
+      const separator = endpoint.includes('?') ? '&' : '?';
+      const antiCacheQuery = options.useETag ? '' : (options.noCache !== false ? `${separator}_cb=${Date.now()}_${Math.random().toString(36).slice(2, 7)}` : '');
+      const url = options.useETag ? cleanUrl : `${cleanUrl}${antiCacheQuery}`;
+      const timeoutMs = baseTimeoutMs;
 
-    let authToken = '';
-    try {
-      authToken = localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token') || '';
-      if (!authToken && isMutation && endpoint !== 'auth/login') {
-        authToken = await getValidAuthToken();
-      }
-    } catch {}
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => {
+        try { controller.abort(); } catch { }
+      }, timeoutMs);
 
-    const appRole = (typeof localStorage !== 'undefined' && localStorage.getItem('app_auth_role')) || 'owner';
-    let appPass = '123';
-    let appEmpCode = '';
-    let appBranchId = '';
+      let authToken = '';
+      try {
+        authToken = localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token') || '';
+        if (!authToken && isMutation && endpoint !== 'auth/login') {
+          authToken = await getValidAuthToken();
+        }
+      } catch { }
 
-    if (typeof localStorage !== 'undefined') {
-      if (appRole === 'owner') {
-        const ownerObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_owner') || localStorage.getItem('app_owner_user') || '{}'); } catch { return {}; } })();
-        appPass = localStorage.getItem('app_owner_password_snapshot') || ownerObj.password || '181013';
-      } else if (appRole === 'admin') {
-        appPass = localStorage.getItem('app_admin_password_snapshot') || '123';
-      } else if (appRole === 'branch') {
-        const bObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_branch') || '{}'); } catch { return {}; } })();
-        appBranchId = localStorage.getItem('app_branch_id_snapshot') || bObj.id || '';
-        appPass = localStorage.getItem('app_branch_password_snapshot') || bObj.password || bObj.managerPin || '1234';
-      } else if (appRole === 'employee' || appRole === 'kiosk') {
-        const eObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_emp_user') || '{}'); } catch { return {}; } })();
-        appEmpCode = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
-        appPass = localStorage.getItem('app_emp_password_snapshot') || eObj.password || '123';
-      }
-    }
+      const appRole = (typeof localStorage !== 'undefined' && localStorage.getItem('app_auth_role')) || 'owner';
+      let appPass = '123';
+      let appEmpCode = '';
+      let appBranchId = '';
 
-    const headers = {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
-      'Pragma': 'no-cache',
-      'Expires': '0',
-      ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
-      'X-App-Role': appRole,
-      'X-App-Password': appPass,
-      ...(appEmpCode ? { 'X-App-Emp-Code': appEmpCode } : {}),
-      ...(appBranchId ? { 'X-App-Branch-Id': appBranchId } : {}),
-      ...options.headers,
-    };
-
-    if (options.useETag && activeETags.has(cleanUrl)) {
-      headers['If-None-Match'] = activeETags.get(cleanUrl);
-    }
-
-    const config = {
-      ...options,
-      headers,
-      cache: 'no-store',
-      signal: controller.signal,
-    };
-
-    try {
-      const response = await fetch(url, config);
-      clearTimeout(timeoutId);
-
-      // استجابة صحيحة -> تصفير عداد الأخطاء
-      consecutiveServerErrors = 0;
-      circuitBreakerCoolingUntil = 0;
-
-      if (response.status === 304) {
-        return { notModified: true, status: 304 };
+      if (typeof localStorage !== 'undefined') {
+        if (appRole === 'owner') {
+          const ownerObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_owner') || localStorage.getItem('app_owner_user') || '{}'); } catch { return {}; } })();
+          appPass = localStorage.getItem('app_owner_password_snapshot') || ownerObj.password || '181013';
+        } else if (appRole === 'admin') {
+          appPass = localStorage.getItem('app_admin_password_snapshot') || '123';
+        } else if (appRole === 'branch') {
+          const bObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_branch') || '{}'); } catch { return {}; } })();
+          appBranchId = localStorage.getItem('app_branch_id_snapshot') || bObj.id || '';
+          appPass = localStorage.getItem('app_branch_password_snapshot') || bObj.password || bObj.managerPin || '1234';
+        } else if (appRole === 'employee' || appRole === 'kiosk') {
+          const eObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_emp_user') || '{}'); } catch { return {}; } })();
+          appEmpCode = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
+          appPass = localStorage.getItem('app_emp_password_snapshot') || eObj.password || '123';
+        }
       }
 
-      const etag = response.headers.get('ETag') || response.headers.get('etag');
-      if (etag) {
-        activeETags.set(cleanUrl, etag);
+      const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
+        'Pragma': 'no-cache',
+        'Expires': '0',
+        ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
+        'X-Tenant-Key': getActiveStorageKey(),
+        'X-App-Role': appRole,
+        'X-App-Password': appPass,
+        ...(appEmpCode ? { 'X-App-Emp-Code': appEmpCode } : {}),
+        ...(appBranchId ? { 'X-App-Branch-Id': appBranchId } : {}),
+        ...options.headers,
+      };
+
+      if (options.useETag && activeETags.has(cleanUrl)) {
+        headers['If-None-Match'] = activeETags.get(cleanUrl);
       }
 
-      // إذا كان الخطأ 401 في عملية كتابة، نحاول تجديد التوكن وإعادة المحاولة لمرة واحدة
-      if (response.status === 401 && isMutation && attempt === 0 && endpoint !== 'auth/login') {
-        try {
-          localStorage.removeItem('app_auth_token');
-          await getValidAuthToken();
-        } catch {}
-        continue;
+      // ⚡ حماية صارمة ضد انهيار Fetch مع keepalive: true
+      // تنص مواصفة المتصفحات (W3C Fetch) على كوتة قصوى 64 KiB لكافة طلبات keepalive مجتمعة.
+      // إذا كانت هناك حمولة تزيد عن 48KB أو طلبات متزامنة، يرمي المتصفح TypeError: Failed to fetch.
+      let safeKeepalive = false;
+      if (options.keepalive) {
+        const bodyLen = typeof options.body === 'string'
+          ? options.body.length
+          : (options.body?.size || 0);
+        if (bodyLen > 0 && bodyLen < 48000) {
+          safeKeepalive = true;
+        }
       }
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        let errorJson;
-        try { errorJson = JSON.parse(errorText); } catch { /* ignore */ }
-        
-        // عند حدوط خطأ 500 متكرر من الخادم
-        if (response.status >= 500) {
-          consecutiveServerErrors++;
-          if (consecutiveServerErrors >= 4) {
-            circuitBreakerCoolingUntil = Date.now() + 15000;
-            console.warn(`[ApiClient] خادم السحابة يواجه مشكلة (${response.status}) - تم تفعيل الحفظ المحلي الذكي.`);
-          }
+      const { keepalive: _discardKeepalive, ...sanitizedOptions } = options;
+
+      const config = {
+        ...sanitizedOptions,
+        ...(safeKeepalive ? { keepalive: true } : {}),
+        headers,
+        cache: 'no-store',
+        signal: controller.signal,
+      };
+
+      try {
+        const response = await fetch(url, config);
+        clearTimeout(timeoutId);
+
+        // استجابة صحيحة -> تصفير عداد الأخطاء
+        consecutiveServerErrors = 0;
+        circuitBreakerCoolingUntil = 0;
+
+        if (response.status === 304) {
+          return { notModified: true, status: 304 };
         }
 
-        throw new Error(errorJson?.error || `HTTP ${response.status}: ${response.statusText}`);
-      }
+        const etag = response.headers.get('ETag') || response.headers.get('etag');
+        if (etag) {
+          activeETags.set(cleanUrl, etag);
+        }
 
-      return await response.json();
-    } catch (error) {
-      clearTimeout(timeoutId);
-      lastError = error;
+        // إذا كان الخطأ 401 في عملية كتابة، نحاول تجديد التوكن وإعادة المحاولة لمرة واحدة
+        if (response.status === 401 && isMutation && attempt === 0 && endpoint !== 'auth/login') {
+          try {
+            localStorage.removeItem('app_auth_token');
+            await getValidAuthToken();
+          } catch { }
+          continue;
+        }
 
-      if (error.name !== 'AbortError' && !error.message?.includes('CircuitBreaker')) {
-        console.warn(`[ApiClient] ${endpoint} (محاولة ${attempt + 1}/${maxRetries + 1}): ${error.message}`);
-      }
+        if (!response.ok) {
+          const errorText = await response.text();
+          let errorJson;
+          try { errorJson = JSON.parse(errorText); } catch { /* ignore */ }
 
-      if (attempt < maxRetries) {
-        const backoffDelay = (attempt + 1) * 350;
-        await new Promise((res) => setTimeout(res, backoffDelay));
+          // عند حدوط خطأ 500 متكرر من الخادم
+          if (response.status >= 500) {
+            consecutiveServerErrors++;
+            if (consecutiveServerErrors >= 4) {
+              circuitBreakerCoolingUntil = Date.now() + 15000;
+              console.warn(`[ApiClient] خادم السحابة يواجه مشكلة (${response.status}) - تم تفعيل الحفظ المحلي الذكي.`);
+            }
+          }
+
+          throw new Error(errorJson?.error || `HTTP ${response.status}: ${response.statusText}`);
+        }
+
+        return await response.json();
+      } catch (error) {
+        clearTimeout(timeoutId);
+        lastError = error;
+
+        if (error.name !== 'AbortError' && !error.message?.includes('CircuitBreaker')) {
+          console.warn(`[ApiClient] ${endpoint} (محاولة ${attempt + 1}/${maxRetries + 1}): ${error.message}`);
+        }
+
+        if (attempt < maxRetries) {
+          const backoffDelay = (attempt + 1) * 350;
+          await new Promise((res) => setTimeout(res, backoffDelay));
+        }
       }
     }
-  }
 
     if (lastError?.name === 'AbortError') {
       throw new Error(`انتهت مهلة الاتصال بالخادم. سيتم الاعتماد على الحفظ المحلي.`);
@@ -304,31 +380,53 @@ export async function apiLogin(usernameOrCreds, password = '', role = 'auto') {
   let targetUser = '';
   let targetPass = '';
   let targetRole = role || 'auto';
+  let targetCompanyCode = '';
 
   if (typeof usernameOrCreds === 'object' && usernameOrCreds !== null) {
     targetUser = String(usernameOrCreds.username || '').trim();
     targetPass = String(usernameOrCreds.password || '').trim();
     targetRole = usernameOrCreds.role || role || 'auto';
+    // إذا تم تمرير كود الشركة صراحة (حتى لو فارغ '')، يتم اعتماده بدون حقن كود قديم من الكاش
+    if (usernameOrCreds.company_code !== undefined || usernameOrCreds.companyCode !== undefined) {
+      targetCompanyCode = String(usernameOrCreds.company_code ?? usernameOrCreds.companyCode ?? '').trim();
+    } else if (typeof localStorage !== 'undefined') {
+      targetCompanyCode = localStorage.getItem('app_company_code') || '';
+    }
   } else {
     targetUser = String(usernameOrCreds || '').trim();
     targetPass = String(password || '').trim();
     targetRole = role || 'auto';
+    if (companyCode !== undefined) {
+      targetCompanyCode = String(companyCode || '').trim();
+    } else if (typeof localStorage !== 'undefined') {
+      targetCompanyCode = localStorage.getItem('app_company_code') || '';
+    }
   }
 
-  let rolesToTry = targetRole === 'auto' ? ['auto'] : [targetRole, 'auto'];
+  // كشف الدومين الفرعي تلقائياً من رابط المتصفح
+  const detectedSubdomain = typeof window !== 'undefined' ? extractValidSubdomain(window.location?.hostname) : null;
 
+  let rolesToTry = targetRole === 'auto' ? ['auto'] : [targetRole, 'auto'];
   const cleanUrl = `${API_BASE_URL}/auth/login`;
   let lastResponse = null;
 
   for (const currentRole of rolesToTry) {
     try {
+      const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        ...(targetCompanyCode ? { 'X-Company-Code': targetCompanyCode } : {}),
+        ...(detectedSubdomain ? { 'X-Subdomain': detectedSubdomain } : {})
+      };
+
       const res = await fetch(cleanUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        headers,
         body: JSON.stringify({
           username: targetUser,
           password: targetPass,
-          role: currentRole
+          role: currentRole,
+          company_code: targetCompanyCode || undefined
         }),
         cache: 'no-store'
       });
@@ -339,10 +437,25 @@ export async function apiLogin(usernameOrCreds, password = '', role = 'auto') {
         if (data.token) {
           try {
             localStorage.setItem('app_auth_token', data.token);
-          } catch {}
+            if (data.company?.company_code) {
+              localStorage.setItem('app_company_code', data.company.company_code);
+            }
+            if (data.company?.id) {
+              localStorage.setItem('company_id', data.company.id);
+            }
+            if (data.company?.storage_key) {
+              localStorage.setItem('company_storage_key', data.company.storage_key);
+            }
+          } catch { }
         }
         return data;
       }
+
+      // إذا تطلب السيرفر اختيار مساحة عمل (Workspace Selection) أو إدخال كود الشركة
+      if (data?.require_workspace_selection || data?.require_company_code) {
+        return data;
+      }
+
       if (res.status === 403 && data?.is_suspended) {
         return data;
       }
@@ -389,7 +502,7 @@ export async function apiUpdateOwnerCredentials({
   if (res?.token) {
     try {
       localStorage.setItem('app_auth_token', res.token);
-    } catch {}
+    } catch { }
   }
   return res;
 }
@@ -418,7 +531,7 @@ export async function apiTerminateOwnerSessions({
   if (res?.token) {
     try {
       localStorage.setItem('app_auth_token', res.token);
-    } catch {}
+    } catch { }
   }
   return res;
 }
@@ -460,8 +573,9 @@ export async function apiSaveBrandIdentity(brandData) {
 }
 
 // ── 1. دوال إعدادات وبيانات التطبيق الرئيسية (Settings / State) ────────────────
-export async function apiFetchSettings(key = STORAGE_KEY, options = {}) {
-  const res = await request(`settings?key=${encodeURIComponent(key)}`, {
+export async function apiFetchSettings(key = null, options = {}) {
+  const activeKey = key || getActiveStorageKey();
+  const res = await request(`settings?key=${encodeURIComponent(activeKey)}`, {
     method: 'GET',
     timeout: options.timeout || 35000,
     retries: options.retries !== undefined ? options.retries : 1,
@@ -477,16 +591,18 @@ export async function apiFetchSettings(key = STORAGE_KEY, options = {}) {
       if (sStr.includes('http://63.183.147.199/api/attachments') || sStr.includes('http://63-183-147-199.sslip.io/api/attachments')) {
         val = JSON.parse(sStr.replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io)\/api\/attachments/g, '/api/attachments'));
       }
-    } catch {}
+    } catch { }
   }
   return val;
 }
 
-export async function apiSaveSettings(key = STORAGE_KEY, value, options = {}) {
+export async function apiSaveSettings(key = null, value = undefined, options = {}) {
   resetBackendCircuitBreaker();
+  const activeKey = (typeof key === 'string' && key) ? key : getActiveStorageKey();
+  const payloadValue = value !== undefined ? value : key;
   return await request('settings', {
     method: 'POST',
-    body: JSON.stringify({ key, value }),
+    body: JSON.stringify({ key: activeKey, value: payloadValue }),
     timeout: options.timeout || 60000,
     retries: options.retries !== undefined ? options.retries : 2,
     noCache: true,
@@ -497,25 +613,29 @@ export async function apiSaveSettings(key = STORAGE_KEY, value, options = {}) {
 // ── حفظ جزء محدد فقط أو مجموعة شرائح (Slice / Batch Slices Saving) بحجم خفيف جداً (< 20KB) وسرعة فائقة ──
 export async function apiSaveSettingsSlice(sliceKeyOrSlices, sliceValueOrOptions = null, options = {}) {
   resetBackendCircuitBreaker();
-  let bodyPayload = { key: STORAGE_KEY };
-  let opts = options;
+  const activeKey = getActiveStorageKey();
+  let bodyPayload = { key: activeKey };
+  let opts = {};
 
   if (typeof sliceKeyOrSlices === 'object' && sliceKeyOrSlices !== null) {
     bodyPayload.slices = sliceKeyOrSlices;
-    opts = sliceValueOrOptions || {};
+    opts = (sliceValueOrOptions && typeof sliceValueOrOptions === 'object')
+      ? sliceValueOrOptions
+      : (options && typeof options === 'object' ? options : {});
   } else {
     bodyPayload.sliceKey = sliceKeyOrSlices;
     bodyPayload.sliceValue = sliceValueOrOptions;
+    opts = options || {};
   }
 
   return await request('settings/slice', {
     method: 'POST',
     body: JSON.stringify(bodyPayload),
-    timeout: opts.timeout || 20000,
+    timeout: opts.timeout || 25000,
     retries: opts.retries !== undefined ? opts.retries : 2,
     noCache: true,
     isBackground: opts.isBackground || false,
-    keepalive: opts.keepalive !== undefined ? opts.keepalive : true
+    keepalive: Boolean(opts.keepalive)
   });
 }
 
@@ -529,7 +649,7 @@ export async function apiSubmitRequestDecision(payload, options = {}) {
     retries: options.retries !== undefined ? options.retries : 3,
     noCache: true,
     isBackground: options.isBackground || false,
-    keepalive: options.keepalive !== undefined ? options.keepalive : true
+    keepalive: Boolean(options.keepalive)
   });
 }
 

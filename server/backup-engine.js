@@ -497,7 +497,8 @@ export class EnterpriseBackupEngine {
           let rows = [];
           if (count > 0) {
             try {
-              const q = `SELECT * FROM "${table}" LIMIT ${batchSize} OFFSET ${offset}`;
+              const orderClause = (table === 'app_attachments' || table === 'sync_logs' || table === 'outstock_medications') ? ' ORDER BY id' : '';
+              const q = `SELECT * FROM "${table}"${orderClause} LIMIT ${batchSize} OFFSET ${offset}`;
               const res = await client.query(q);
               rows = res.rows || [];
             } catch (err) {

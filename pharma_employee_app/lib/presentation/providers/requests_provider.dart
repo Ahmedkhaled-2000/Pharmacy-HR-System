@@ -1,4 +1,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/services/network_connectivity_service.dart';
+import '../../core/services/offline_sync_engine.dart';
+import '../../core/services/shift_persistence_service.dart';
 import '../../data/models/request_models.dart';
 import '../../data/models/user_model.dart';
 import '../../data/repositories/employee_repository.dart';
@@ -49,12 +53,65 @@ class RequestsState {
 }
 
 class RequestsNotifier extends Notifier<RequestsState> {
-  late final EmployeeRepository _employeeRepo;
+  EmployeeRepository get _employeeRepo => ref.read(employeeRepositoryProvider);
 
   @override
   RequestsState build() {
-    _employeeRepo = ref.watch(employeeRepositoryProvider);
-    return const RequestsState();
+    ref.watch(employeeRepositoryProvider);
+    final authState = ref.watch(authProvider);
+    if (!authState.isAuthenticated || authState.user == null) {
+      return const RequestsState();
+    }
+
+    final user = authState.user!;
+    RequestsState initialState = const RequestsState();
+
+    // 🚀 استرجاع فوري متزامن لكافة طلبات الموظف من الكاش المحلي (0ms Synchronous Hydration)
+    final cachedMap = ShiftPersistenceService.instance
+        .getCachedEmployeeSnapshotSync(user.code);
+    if (cachedMap != null) {
+      try {
+        final cachedSnap = EmployeeRepository.parseSnapshotForTest(
+          val: cachedMap,
+          employeeCode: user.code,
+        );
+        initialState = RequestsState(
+          leaves: cachedSnap.leaves,
+          permissions: cachedSnap.permissions,
+          loans: cachedSnap.loans,
+          swaps: cachedSnap.swaps,
+          missedPunches: cachedSnap.missedPunches,
+          resignations: cachedSnap.resignations,
+        );
+      } catch (_) {}
+    }
+
+    // 🔄 الاستماع لمزامنة الطلبات غير المتصلة لتحديث القائمة فوراً
+    final sub = OfflineSyncEngine.instance.onSyncedItem.listen((item) {
+      if (item.type == 'request') {
+        loadServerRequests(user.code);
+      }
+    });
+
+    final subNet = NetworkConnectivityService.instance.onConnectivityChanged
+        .listen((isOnline) {
+          if (isOnline) {
+            loadServerRequests(user.code);
+          }
+        });
+
+    ref.onDispose(() {
+      sub.cancel();
+      subNet.cancel();
+    });
+
+    Future.microtask(() => loadServerRequests(user.code));
+
+    return initialState;
+  }
+
+  void clearState() {
+    state = const RequestsState();
   }
 
   Future<void> loadServerRequests([String? employeeCode]) async {
@@ -62,9 +119,17 @@ class RequestsNotifier extends Notifier<RequestsState> {
         ? employeeCode.trim()
         : (ref.read(authProvider).user?.code ?? '');
     if (code.isEmpty) return;
-    state = state.copyWith(isLoading: true);
+
+    if (state.leaves.isEmpty &&
+        state.permissions.isEmpty &&
+        state.loans.isEmpty) {
+      state = state.copyWith(isLoading: true);
+    }
+
     try {
-      final snapshot = await _employeeRepo.fetchEmployeeData(employeeCode: code);
+      final snapshot = await _employeeRepo.fetchEmployeeData(
+        employeeCode: code,
+      );
       state = state.copyWith(
         leaves: snapshot.leaves,
         loans: snapshot.loans,
@@ -91,9 +156,10 @@ class RequestsNotifier extends Notifier<RequestsState> {
         requestType: 'leave',
         reqId: req.id,
         reason: req.reason,
-        details: 'طلب إجازة ${req.type.labelAr} لمدة ${req.daysCount} يوم من ${req.startDate.toString().split(' ')[0]} إلى ${req.endDate.toString().split(' ')[0]}',
-        targetBranchId: user.branchId,
-        targetBranchName: user.branchName,
+        details:
+            'طلب إجازة ${req.type.labelAr} لمدة ${req.daysCount} يوم من ${req.startDate.toString().split(' ')[0]} إلى ${req.endDate.toString().split(' ')[0]}',
+        targetBranchId: req.branchId ?? user.branchId,
+        targetBranchName: req.branchName ?? user.branchName,
         extraPayload: req.toJson(),
       );
     }
@@ -107,7 +173,8 @@ class RequestsNotifier extends Notifier<RequestsState> {
         requestType: 'permission',
         reqId: req.id,
         reason: req.reason,
-        details: 'إذن خروج مؤقت لمدة ${req.hours} ساعة من ${req.exitTime} إلى ${req.returnTime}',
+        details:
+            'إذن خروج مؤقت لمدة ${req.hours} ساعة من ${req.exitTime} إلى ${req.returnTime}',
         targetBranchId: user.branchId,
         targetBranchName: user.branchName,
         extraPayload: req.toJson(),
@@ -123,7 +190,8 @@ class RequestsNotifier extends Notifier<RequestsState> {
         requestType: 'loan',
         reqId: req.id,
         reason: req.reason,
-        details: 'طلب ${req.loanType.labelAr} بمبلغ ${req.amount} ج.م على ${req.installmentsCount} أقساط',
+        details:
+            'طلب ${req.loanType.labelAr} بمبلغ ${req.amount} ج.م على ${req.installmentsCount} أقساط',
         targetBranchId: user.branchId,
         targetBranchName: user.branchName,
         extraPayload: req.toJson(),
@@ -139,7 +207,8 @@ class RequestsNotifier extends Notifier<RequestsState> {
         requestType: 'shift_swap',
         reqId: req.id,
         reason: req.reason,
-        details: 'طلب تبديل وردية مع ${req.targetEmployeeName} بتاريخ ${req.shiftDate.toString().split(' ')[0]}',
+        details:
+            'طلب تبديل وردية مع ${req.targetEmployeeName} بتاريخ ${req.shiftDate.toString().split(' ')[0]}',
         targetBranchId: req.branchId,
         targetBranchName: req.branchName,
         extraPayload: req.toJson(),
@@ -155,7 +224,8 @@ class RequestsNotifier extends Notifier<RequestsState> {
         requestType: 'missed_punch',
         reqId: req.id,
         reason: req.reason,
-        details: 'توثيق وردية يدوية بتاريخ ${req.punchDate.toString().split(' ')[0]} (${req.checkIn} - ${req.checkOut})',
+        details:
+            'توثيق وردية يدوية بتاريخ ${req.punchDate.toString().split(' ')[0]} (${req.checkIn} - ${req.checkOut})',
         targetBranchId: req.branchId,
         targetBranchName: req.branchName,
         extraPayload: req.toJson(),
@@ -171,7 +241,8 @@ class RequestsNotifier extends Notifier<RequestsState> {
         requestType: 'resignation',
         reqId: req.id,
         reason: req.reason,
-        details: 'طلب استقالة وإخلاء طرف - آخر يوم عمل: ${req.lastWorkingDay.toString().split(' ')[0]}',
+        details:
+            'طلب استقالة وإخلاء طرف - آخر يوم عمل: ${req.lastWorkingDay.toString().split(' ')[0]}',
         targetBranchId: user.branchId,
         targetBranchName: user.branchName,
         extraPayload: req.toJson(),
@@ -180,4 +251,6 @@ class RequestsNotifier extends Notifier<RequestsState> {
   }
 }
 
-final requestsProvider = NotifierProvider<RequestsNotifier, RequestsState>(RequestsNotifier.new);
+final requestsProvider = NotifierProvider<RequestsNotifier, RequestsState>(
+  RequestsNotifier.new,
+);

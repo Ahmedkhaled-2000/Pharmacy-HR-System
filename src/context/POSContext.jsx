@@ -11,6 +11,7 @@ import { commitLocalSale, getLocalOutbox } from '../utils/posOfflineSync';
 import { printPosSaleReceipt } from '../utils/posPrintService';
 import { playBarcodeSuccessBeep, playCashRegisterChime, playWarningAlertSound } from '../utils/posAudioService';
 import { deductCustomerWallet } from '../services/posCustomerService';
+import { calculateInsuranceSplit } from '../services/posInsuranceService';
 import { stockSearchMedications } from '../utils/stockApiClient';
 import { useAuth } from './AuthContext';
 import { useData } from './DataContext';
@@ -35,11 +36,20 @@ export function POSProvider({ children }) {
       const saved = localStorage.getItem('pharma_pos_products');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.id !== 'med-001') {
-          return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // تنقية الكاش المحلي واستبعاد أي أصناف وهمية سابقة (مثل fast-* أو med-001)
+          const clean = parsed.filter(
+            (p) =>
+              p &&
+              p.id !== 'med-001' &&
+              !String(p.id).startsWith('fast-') &&
+              !String(p.id).startsWith('fast_') &&
+              !p.batches?.some((b) => b?.batchNo === 'GSK-FAST' || b?.id === 'b_pan_ext')
+          );
+          return clean;
         }
       }
-    } catch {}
+    } catch { }
     return [];
   });
 
@@ -69,7 +79,7 @@ export function POSProvider({ children }) {
   useEffect(() => {
     try {
       localStorage.setItem('pharma_pos_products', JSON.stringify(productsCatalog));
-    } catch {}
+    } catch { }
   }, [productsCatalog]);
 
   // ── 2. وردية الكاشير النشطة (Active Cashier Shift) ──
@@ -77,7 +87,7 @@ export function POSProvider({ children }) {
     try {
       const saved = localStorage.getItem('pharma_pos_active_shift');
       if (saved) return JSON.parse(saved);
-    } catch {}
+    } catch { }
     return {
       id: `shift_${Date.now()}`,
       branchId: currentBranch?.id || 'main',
@@ -100,7 +110,7 @@ export function POSProvider({ children }) {
   useEffect(() => {
     try {
       localStorage.setItem('pharma_pos_active_shift', JSON.stringify(currentShift));
-    } catch {}
+    } catch { }
   }, [currentShift]);
 
   // ── 3. محرك النوافذ المنبثقة العائمة المتعددة (Floating Multi-Window Canvas) ──
@@ -111,7 +121,7 @@ export function POSProvider({ children }) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) return parsed;
       }
-    } catch {}
+    } catch { }
     // بدء النظام بدون فتح أي نافذة بيع إجبارياً
     return [];
   });
@@ -122,7 +132,7 @@ export function POSProvider({ children }) {
   useEffect(() => {
     try {
       localStorage.setItem('pharma_pos_open_windows', JSON.stringify(salesWindows));
-    } catch {}
+    } catch { }
   }, [salesWindows]);
 
   // زيادة zIndex لجلب النافذة للأمام عند النقر عليها
@@ -442,7 +452,22 @@ export function POSProvider({ children }) {
   // تفريغ سلة النافذة
   const clearCart = useCallback((windowId) => {
     setSalesWindows((prev) =>
-      prev.map((win) => (win.id === windowId ? { ...win, cart: [] } : win))
+      prev.map((win) => (win.id === windowId ? { ...win, cart: [], insuranceDetails: null } : win))
+    );
+  }, []);
+
+  // ربط أو تعديل جهة التأمين الصحي لنافذة البيع
+  const updateWindowInsurancePolicy = useCallback((windowId, policy) => {
+    setSalesWindows((prev) =>
+      prev.map((win) => {
+        if (win.id !== windowId) return win;
+        const split = calculateInsuranceSplit(win.cart, policy);
+        return {
+          ...win,
+          insurancePolicy: policy,
+          insuranceDetails: split
+        };
+      })
     );
   }, []);
 
@@ -505,7 +530,7 @@ export function POSProvider({ children }) {
       isChronic: false,
       isUncoded: true,
       commissionPct: 0,
-      batches: [{ id: `b_${uncodedId}`, batchNo: 'MANUAL', expiryDate: '2029-12-31', qtyBase: 999 }]
+      batches: [{ id: `b_${uncodedId}`, batchNo: 'UNCODED', expiryDate: null, qtyBase: 0, isProvisional: true }]
     };
 
     setSalesWindows((prev) =>
@@ -533,6 +558,7 @@ export function POSProvider({ children }) {
           chronicDailyDose: 1,
           itemType: itemType || win.invoiceType || 'otc',
           isUncoded: true,
+          isProvisionalStock: true,
           selectedBatch: uncodedProduct.batches[0]
         };
         currentCart.push(newLine);
@@ -630,7 +656,8 @@ export function POSProvider({ children }) {
       customerPhone: targetWindow.customer?.phone || '',
       customerId: targetWindow.customer?.id || null,
       isChronic: Boolean(targetWindow.customer?.isChronic),
-      totalCommissions
+      totalCommissions,
+      insuranceDetails: targetWindow.insuranceDetails || null
     };
 
     // 1. اعتماد الفاتورة محلياً وحفظها في الـ Outbox
@@ -638,6 +665,8 @@ export function POSProvider({ children }) {
 
     // تشغيل نغمة فتح الدرج ونجاح إتمام الفاتورة
     playCashRegisterChime();
+
+    const claimAmount = parseFloat(targetWindow.insuranceDetails?.insuranceTotal || 0);
 
     // 2. تحديث إحصائيات الوردية الحالية مع فصل الكاش الفعلي عن الفيزا والمحافظ
     setCurrentShift((prev) => ({
@@ -647,6 +676,8 @@ export function POSProvider({ children }) {
       visaSalesAmount: parseFloat(((prev?.visaSalesAmount || 0) + tenderVisa).toFixed(2)),
       walletSalesAmount: parseFloat(((prev?.walletSalesAmount || 0) + tenderWallet).toFixed(2)),
       otherSalesAmount: parseFloat(((prev?.otherSalesAmount || 0) + tenderOther).toFixed(2)),
+      insuranceClaimsTotal: parseFloat(((prev?.insuranceClaimsTotal || 0) + claimAmount).toFixed(2)),
+      insuranceClaimsCount: (prev?.insuranceClaimsCount || 0) + (claimAmount > 0 ? 1 : 0),
       salesCount: (prev?.salesCount || 0) + 1
     }));
 
@@ -782,6 +813,7 @@ export function POSProvider({ children }) {
     updateWindowRxImage,
     updateWindowDeliveryDetails,
     updateWindowCustomer,
+    updateWindowInsurancePolicy,
     addItemToActiveWindowCart,
     addUncodedItemToActiveCart,
     updateCartItemType,

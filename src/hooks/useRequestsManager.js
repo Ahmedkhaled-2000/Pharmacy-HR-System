@@ -1632,7 +1632,7 @@ export function useRequestsManager() {
           adminNotes: customData?.adminNotes || target.adminNotes,
           adjustedBreakHours: customData?.breakHours !== undefined ? finalBreakHours : undefined,
           request: finalApprovedReq
-        }, { keepalive: true });
+        });
       } catch (err) {
         console.warn('apiSubmitRequestDecision error:', err);
       }
@@ -1661,7 +1661,7 @@ export function useRequestsManager() {
         slicesToSave.adjustments = updatedAdjs;
       }
       try {
-        await apiSaveSettingsSlice(slicesToSave, null, { keepalive: true });
+        await apiSaveSettingsSlice(slicesToSave);
       } catch (err) {
         console.warn('apiSaveSettingsSlice batch error:', err);
       }
@@ -2231,7 +2231,7 @@ export function useRequestsManager() {
           role,
           rejectedAt: nowIso,
           request: targetReq
-        }, { keepalive: true });
+        });
       } catch (err) {
         console.warn('apiSubmitRequestDecision reject error:', err);
       }
@@ -2254,7 +2254,7 @@ export function useRequestsManager() {
         slicesToSave.shifts = updatedShifts;
       }
       try {
-        await apiSaveSettingsSlice(slicesToSave, null, { keepalive: true });
+        await apiSaveSettingsSlice(slicesToSave);
       } catch (err) {
         console.warn('apiSaveSettingsSlice reject batch error:', err);
       }

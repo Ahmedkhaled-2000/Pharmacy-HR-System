@@ -53,6 +53,8 @@ enum LeaveType {
 class LeaveRequest {
   final String id;
   final String employeeId;
+  final String? branchId;
+  final String? branchName;
   final LeaveType type;
   final DateTime startDate;
   final DateTime endDate;
@@ -65,6 +67,8 @@ class LeaveRequest {
   const LeaveRequest({
     required this.id,
     required this.employeeId,
+    this.branchId,
+    this.branchName,
     required this.type,
     required this.startDate,
     required this.endDate,
@@ -78,6 +82,8 @@ class LeaveRequest {
   Map<String, dynamic> toJson() => {
     'id': id,
     'employeeId': employeeId,
+    'branchId': branchId,
+    'branchName': branchName,
     'type': type.name,
     'startDate': startDate.toIso8601String(),
     'endDate': endDate.toIso8601String(),
@@ -91,6 +97,8 @@ class LeaveRequest {
   factory LeaveRequest.fromJson(Map<String, dynamic> json) => LeaveRequest(
     id: json['id'] as String,
     employeeId: json['employeeId'] as String? ?? '',
+    branchId: json['branchId'] as String?,
+    branchName: json['branchName'] as String?,
     type: LeaveType.values.firstWhere(
       (e) => e.name == json['type'],
       orElse: () => LeaveType.annual,
@@ -181,6 +189,9 @@ class LoanRequest {
   final LoanType loanType;
   final int installmentsCount;
   final double monthlyDeduction;
+  final double paidAmount;
+  final double remainingAmount;
+  final String? startMonth;
   final String reason;
   final RequestStatus status;
   final String? adminNote;
@@ -193,11 +204,14 @@ class LoanRequest {
     required this.loanType,
     required this.installmentsCount,
     required this.monthlyDeduction,
+    this.paidAmount = 0.0,
+    double? remainingAmount,
+    this.startMonth,
     required this.reason,
     this.status = RequestStatus.pending,
     this.adminNote,
     required this.createdAt,
-  });
+  }) : remainingAmount = remainingAmount ?? (amount - paidAmount);
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -206,30 +220,44 @@ class LoanRequest {
     'loanType': loanType.name,
     'installmentsCount': installmentsCount,
     'monthlyDeduction': monthlyDeduction,
+    'paidAmount': paidAmount,
+    'remainingAmount': remainingAmount,
+    'startMonth': startMonth,
     'reason': reason,
     'status': status.name,
     'adminNote': adminNote,
     'createdAt': createdAt.toIso8601String(),
   };
 
-  factory LoanRequest.fromJson(Map<String, dynamic> json) => LoanRequest(
-    id: json['id'] as String,
-    employeeId: json['employeeId'] as String? ?? '',
-    amount: (json['amount'] as num).toDouble(),
-    loanType: LoanType.values.firstWhere(
-      (e) => e.name == json['loanType'],
-      orElse: () => LoanType.cash,
-    ),
-    installmentsCount: (json['installmentsCount'] as num).toInt(),
-    monthlyDeduction: (json['monthlyDeduction'] as num).toDouble(),
-    reason: json['reason'] as String? ?? '',
-    status: RequestStatus.values.firstWhere(
-      (e) => e.name == json['status'],
-      orElse: () => RequestStatus.pending,
-    ),
-    adminNote: json['adminNote'] as String?,
-    createdAt: DateTime.parse(json['createdAt'] as String),
-  );
+  factory LoanRequest.fromJson(Map<String, dynamic> json) {
+    final amt = (json['amount'] as num?)?.toDouble() ?? 0.0;
+    final paid = (json['paidAmount'] as num?)?.toDouble() ?? 0.0;
+    final rem = (json['remainingAmount'] as num?)?.toDouble() ?? (amt - paid);
+
+    return LoanRequest(
+      id: json['id'] as String? ?? '',
+      employeeId: json['employeeId'] as String? ?? '',
+      amount: amt,
+      loanType: LoanType.values.firstWhere(
+        (e) => e.name == json['loanType'],
+        orElse: () => LoanType.cash,
+      ),
+      installmentsCount: (json['installmentsCount'] as num?)?.toInt() ?? 1,
+      monthlyDeduction: (json['monthlyDeduction'] as num?)?.toDouble() ?? amt,
+      paidAmount: paid,
+      remainingAmount: rem,
+      startMonth: json['startMonth'] as String?,
+      reason: json['reason'] as String? ?? '',
+      status: RequestStatus.values.firstWhere(
+        (e) => e.name == json['status'],
+        orElse: () => RequestStatus.pending,
+      ),
+      adminNote: json['adminNote'] as String?,
+      createdAt: json['createdAt'] != null
+          ? DateTime.tryParse(json['createdAt'].toString()) ?? DateTime.now()
+          : DateTime.now(),
+    );
+  }
 }
 
 class ShiftSwapRequest {

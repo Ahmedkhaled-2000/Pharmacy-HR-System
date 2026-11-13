@@ -6,6 +6,7 @@ import {
   apiCreateEventSource
 } from '../utils/apiClient';
 import {
+  getSocket,
   subscribeToLiveState,
   subscribeToLiveRequests,
   subscribeToLiveRequestUpdates,
@@ -48,19 +49,19 @@ export function useRealtimeSync(props = {}) {
     state,
     setState,
     authRole = 'none',
-    setAuthRole = () => {},
+    setAuthRole = () => { },
     currentBranch = null,
-    setCurrentBranch = () => {},
+    setCurrentBranch = () => { },
     currentEmpUser = null,
-    setCurrentEmpUser = () => {},
-    setIsAdminLoggedIn = () => {},
+    setCurrentEmpUser = () => { },
+    setIsAdminLoggedIn = () => { },
     handleLogout = null,
     validateSessionAgainstData = null,
-    setIsLoading = () => {},
-    setIsOffline = () => {},
-    setPendingSyncCount = () => {},
-    setLastSyncTime = () => {},
-    showToast = () => {}
+    setIsLoading = () => { },
+    setIsOffline = () => { },
+    setPendingSyncCount = () => { },
+    setLastSyncTime = () => { },
+    showToast = () => { }
   } = props || {};
   const isInitialLoadDoneRef = useRef(false);
   const knownRequestIdsRef = useRef(new Set());
@@ -68,9 +69,15 @@ export function useRealtimeSync(props = {}) {
 
   // 1. معالجة البيانات القادمة من السحابة أو التبويبات الأخرى
   const applyRemoteData = (remoteData) => {
-    if (!isMountedRef.current) return;
-    const parsed = typeof remoteData === 'string' ? JSON.parse(remoteData) : remoteData;
-    if (!parsed) return;
+    if (!isMountedRef.current || !remoteData) return;
+    let parsed = null;
+    try {
+      parsed = typeof remoteData === 'string' ? JSON.parse(remoteData) : remoteData;
+    } catch {
+      // تجاهل الرسائل النصية غير المهيكلة القادمة من قنوات البث أو الاتصالات الخارجية
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
     const normalized = normalizeState(parsed);
 
     // التحقق من حدوث تصفير شامل لقاعدة البيانات (Factory Reset) أو إبطال فوري للجلسات
@@ -81,17 +88,17 @@ export function useRealtimeSync(props = {}) {
 
     // إذا كانت القيمة غير مسجلة محلياً بعد (جلسة جديدة أو أول مزامنة)، يتم اعتمادها فورياً دون طرد المستخدم
     if (serverEpoch !== '0' && (!currentKnownEpoch || currentKnownEpoch === '0')) {
-      try { localStorage.setItem('last_known_session_epoch', serverEpoch); } catch {}
+      try { localStorage.setItem('last_known_session_epoch', serverEpoch); } catch { }
     }
     if (normalized._systemResetToken && !currentKnownResetToken) {
-      try { localStorage.setItem('last_known_reset_token', normalized._systemResetToken); } catch {}
+      try { localStorage.setItem('last_known_reset_token', normalized._systemResetToken); } catch { }
     }
 
     const effectiveKnownResetToken = localStorage.getItem('last_known_reset_token') || '';
     const effectiveKnownEpoch = localStorage.getItem('last_known_session_epoch') || '0';
 
     const isResetTriggered = (normalized._systemResetToken && effectiveKnownResetToken && normalized._systemResetToken !== effectiveKnownResetToken) ||
-                             (serverEpoch !== '0' && effectiveKnownEpoch !== '0' && serverEpoch !== effectiveKnownEpoch);
+      (serverEpoch !== '0' && effectiveKnownEpoch !== '0' && serverEpoch !== effectiveKnownEpoch);
 
     if (isResetTriggered) {
       if (normalized._systemResetToken) localStorage.setItem('last_known_reset_token', normalized._systemResetToken);
@@ -104,7 +111,7 @@ export function useRealtimeSync(props = {}) {
       localStorage.removeItem('app_active_sub_tab');
       localStorage.removeItem('app_owner_authenticated');
       sessionStorage.clear();
-      clearLocalDatabase().catch(() => {});
+      clearLocalDatabase().catch(() => { });
 
       if (handleLogout) handleLogout();
       else {
@@ -176,7 +183,7 @@ export function useRealtimeSync(props = {}) {
       );
 
       if (myOwnerVer === 0 && srvOwnerVer > 0) {
-        try { localStorage.setItem('app_owner_session_version', String(srvOwnerVer)); } catch {}
+        try { localStorage.setItem('app_owner_session_version', String(srvOwnerVer)); } catch { }
       } else {
         const passwordMismatch = myOwnerPass && srvOwnerPass && myOwnerPass !== srvOwnerPass;
         const versionMismatch = myOwnerVer > 0 && srvOwnerVer > 0 && srvOwnerVer > myOwnerVer;
@@ -212,10 +219,10 @@ export function useRealtimeSync(props = {}) {
       const srvAdminVer = Number(normalized?.orgSettings?.adminSessionVersion || 0);
 
       if (myAdminVer === 0 && srvAdminVer > 0) {
-        try { localStorage.setItem('app_admin_session_version', String(srvAdminVer)); } catch {}
+        try { localStorage.setItem('app_admin_session_version', String(srvAdminVer)); } catch { }
       } else {
         const isRevoked = (myAdminPass && srvAdminPass && myAdminPass !== srvAdminPass) ||
-                          (myAdminVer > 0 && srvAdminVer > 0 && srvAdminVer > myAdminVer);
+          (myAdminVer > 0 && srvAdminVer > 0 && srvAdminVer > myAdminVer);
 
         if (isRevoked) {
           if (handleLogout) {
@@ -241,9 +248,9 @@ export function useRealtimeSync(props = {}) {
       if (liveBranch) {
         const srvBranchVer = Number(liveBranch.sessionVersion || 0);
         if (myBranchVer === 0 && srvBranchVer > 0) {
-          try { localStorage.setItem('app_branch_session_version', String(srvBranchVer)); } catch {}
+          try { localStorage.setItem('app_branch_session_version', String(srvBranchVer)); } catch { }
         } else if ((myBranchPass && liveBranch.password && myBranchPass !== liveBranch.password) ||
-                   (myBranchVer > 0 && srvBranchVer > 0 && srvBranchVer > myBranchVer)) {
+          (myBranchVer > 0 && srvBranchVer > 0 && srvBranchVer > myBranchVer)) {
           localStorage.removeItem('app_auth_role');
           localStorage.removeItem('app_current_branch');
           localStorage.removeItem('app_branch_password_snapshot');
@@ -262,9 +269,9 @@ export function useRealtimeSync(props = {}) {
       if (liveEmp) {
         const srvEmpVer = Number(liveEmp.sessionVersion || 0);
         if (myEmpVer === 0 && srvEmpVer > 0) {
-          try { localStorage.setItem('app_emp_session_version', String(srvEmpVer)); } catch {}
+          try { localStorage.setItem('app_emp_session_version', String(srvEmpVer)); } catch { }
         } else if ((myEmpPass && liveEmp.password && myEmpPass !== liveEmp.password) ||
-                   (myEmpVer > 0 && srvEmpVer > 0 && srvEmpVer > myEmpVer)) {
+          (myEmpVer > 0 && srvEmpVer > 0 && srvEmpVer > myEmpVer)) {
           localStorage.removeItem('app_auth_role');
           localStorage.removeItem('app_current_emp_user');
           localStorage.removeItem('app_emp_password_snapshot');
@@ -293,7 +300,7 @@ export function useRealtimeSync(props = {}) {
         if (rawSnap) {
           JSON.parse(rawSnap).forEach(id => allDeletedIds.add(String(id)));
         }
-      } catch {}
+      } catch { }
 
       // 🛡️ حماية الورديات المستعادة صراحة من شواهد القبور المتراكمة محلياً
       for (const del of Array.from(allDeletedIds)) {
@@ -344,7 +351,7 @@ export function useRealtimeSync(props = {}) {
           if (!itemId || allDeletedIds.has(itemId) || item._isDeleted || item.isDeleted || item.status === 'deleted') {
             return false;
           }
-          const t = new Date(item.updatedAt || item.approvedAt || item.rejectedAt || item.decided_at || item.createdAt || item.editedAt || 0).getTime();
+          const t = new Date(item.updatedAt || item.approvedAt || item.rejectedAt || item.branchApprovedAt || item.branchRejectedAt || item.decided_at || item.createdAt || item.editedAt || 0).getTime();
           return (now - t) < 180000; // نافذة أمان 3 دقائق للتحديثات المحلية
         });
         if (recents.length === 0) return remoteList || [];
@@ -361,15 +368,20 @@ export function useRealtimeSync(props = {}) {
             res.unshift(loc);
           } else {
             const rem = remoteMap.get(locId);
-            const remTime = new Date(rem?.updatedAt || rem?.approvedAt || rem?.rejectedAt || rem?.decided_at || rem?.createdAt || rem?.editedAt || 0).getTime();
-            const locTime = new Date(loc?.updatedAt || loc?.approvedAt || loc?.rejectedAt || loc?.decided_at || loc?.createdAt || loc?.editedAt || 0).getTime();
+            const remTime = new Date(rem?.updatedAt || rem?.approvedAt || rem?.rejectedAt || rem?.branchApprovedAt || rem?.branchRejectedAt || rem?.decided_at || rem?.createdAt || rem?.editedAt || 0).getTime();
+            const locTime = new Date(loc?.updatedAt || loc?.approvedAt || loc?.rejectedAt || loc?.branchApprovedAt || loc?.branchRejectedAt || loc?.decided_at || loc?.createdAt || loc?.editedAt || 0).getTime();
 
             // 🛡️ حصانة القرارات الباتة (Terminal Status Immunity):
             // القرار المحلي المعتمد أو المرفوض يحظى بحصانة قطعية من الارتداد لحالة معلقة بسبب كاش سحابي متأخر
             const isLocTerminal = TERMINAL_STATUSES.has(String(loc.status || '').toLowerCase()) || loc.adminApproved === true;
             const isRemTerminal = TERMINAL_STATUSES.has(String(rem.status || '').toLowerCase()) || rem.adminApproved === true;
 
-            const shouldLocalWin = (isLocTerminal && !isRemTerminal) || (locTime > remTime);
+            const hasLocBranch = Boolean(loc.branchApproved || loc.branchRejected || loc.branchDecision === 'approved' || loc.branchDecision === 'rejected');
+            const hasRemBranch = Boolean(rem.branchApproved || rem.branchRejected || rem.branchDecision === 'approved' || rem.branchDecision === 'rejected');
+
+            const shouldLocalWin = (isLocTerminal && !isRemTerminal) ||
+              (hasLocBranch && !hasRemBranch && !isRemTerminal) ||
+              (locTime > remTime);
             if (shouldLocalWin) {
               const idx = res.findIndex(r => String(r?.[idField] || '') === locId);
               if (idx >= 0) res[idx] = loc;
@@ -395,7 +407,7 @@ export function useRealtimeSync(props = {}) {
       merged._deletedIds = Array.from(allDeletedIds).slice(-25000);
 
       // حفظ الحالة المدمجة النظيفة في IndexedDB فوراً
-      saveStateLocally(merged).catch(() => {});
+      saveStateLocally(merged).catch(() => { });
 
       // تحديث بيانات الموظف المسجل حالياً إذا طرأت تغييرات
       setCurrentEmpUser((prevEmp) => {
@@ -474,7 +486,7 @@ export function useRealtimeSync(props = {}) {
 
         if (hasChanged) {
           // جلب التغييرات التزايدية الخفيفة أولاً
-          pullDeltaSync(currentBranch?.id).catch(() => {});
+          pullDeltaSync(currentBranch?.id).catch(() => { });
 
           const remoteData = await apiFetchSettings(STORAGE_KEY, { timeout: 30000, useETag: true, isBackground: true });
           if (remoteData && !remoteData.notModified) {
@@ -495,8 +507,9 @@ export function useRealtimeSync(props = {}) {
       if (timerId) clearTimeout(timerId);
 
       const isVisible = typeof document !== 'undefined' ? document.visibilityState === 'visible' : true;
-      // استطلاع متكيف فائق السرعة (3.5 ثوانٍ عند فتح الصفحة لضمان المزامنة في أقل من 5 ثوانٍ دائماً، و 25 ثانية في الخلفية)
-      let delay = customDelay !== null ? customDelay : (isVisible ? 3500 : 25000);
+      const isSocketLive = Boolean(getSocket?.()?.connected);
+      // ⚡ تجميد الاستقصاء المتكرر (Dormant Polling) أثناء استقرار اتصال الـ WebSocket لخفض استهلاك السيرفر بنسبة 90%
+      let delay = customDelay !== null ? customDelay : (isSocketLive ? 45000 : (isVisible ? 3500 : 25000));
 
       if (customDelay === null && pollFailures > 0) {
         delay = Math.min(30000, 4000 * Math.pow(1.3, Math.min(pollFailures, 4)));
@@ -534,7 +547,7 @@ export function useRealtimeSync(props = {}) {
     // هـ) إشارات المزامنة التزايدية الذرية السريعة (< 50 bytes)
     const unsubSyncHint = subscribeToSyncHints((hint) => {
       if (!hint || !hint.branch_id || !currentBranch?.id || String(hint.branch_id) === String(currentBranch.id)) {
-        pullDeltaSync(currentBranch?.id).catch(() => {});
+        pullDeltaSync(currentBranch?.id).catch(() => { });
       }
     });
 
@@ -552,7 +565,7 @@ export function useRealtimeSync(props = {}) {
         if (!prev) return prev;
         const existingReqs = Array.isArray(prev.requests) ? prev.requests : [];
         const exists = existingReqs.some((r) => r && String(r.id) === reqIdStr);
-        
+
         // تحديث الطلب القائم بحالته الجديدة فورياً أو إدراجه كطلب جديد
         const updatedReqs = exists
           ? existingReqs.map((r) => String(r.id) === reqIdStr ? { ...r, ...incomingReq } : r)
@@ -597,9 +610,9 @@ export function useRealtimeSync(props = {}) {
       },
       (purgePayload) => {
         console.log('🗑️ [RealtimeSync] استلام إشعار مسح وتطهير سجل الطلبات بالكامل من السيرفر');
-        clearAllRequestsLocal().catch(() => {});
+        clearAllRequestsLocal().catch(() => { });
         const nowIso = purgePayload?.clearedAt || new Date().toISOString();
-        try { localStorage.setItem('app_requests_cleared_at', nowIso); } catch {}
+        try { localStorage.setItem('app_requests_cleared_at', nowIso); } catch { }
         setState((prev) => ({
           ...prev,
           requests: [],
@@ -816,6 +829,32 @@ export function useRealtimeSync(props = {}) {
 
           case 'officialLeaves': {
             return { ...prev, officialLeaves: data, _lastDeltaSyncAt: nowIso };
+          }
+
+          case 'secondment':
+          case 'secondments': {
+            const secData = data || payload.secondment;
+            if (entityId === 'all' || Array.isArray(secData)) {
+              return { ...prev, secondments: Array.isArray(secData) ? [...secData] : prev.secondments, _lastDeltaSyncAt: nowIso };
+            }
+            const list = Array.isArray(prev.secondments) ? [...prev.secondments] : [];
+            const targetId = entityId ? String(entityId) : (secData?.id ? String(secData.id) : null);
+            if (action === 'delete' || action === 'deleted') {
+              return {
+                ...prev,
+                secondments: list.filter((s) => s && String(s.id) !== targetId),
+                _lastDeltaSyncAt: nowIso
+              };
+            }
+            if (targetId && secData) {
+              const idx = list.findIndex((s) => s && String(s.id) === targetId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...secData, updatedAt: nowIso };
+              } else {
+                list.unshift({ ...secData, updatedAt: nowIso });
+              }
+            }
+            return { ...prev, secondments: list, _lastDeltaSyncAt: nowIso };
           }
 
           default:

@@ -22,13 +22,18 @@ console.log('📦 [2/6] Packaging frontend update tar.gz...');
 if (fs.existsSync('frontend_update.tar.gz')) {
   fs.unlinkSync('frontend_update.tar.gz');
 }
-execSync('tar --exclude="*.wasm" -czf frontend_update.tar.gz -C dist index.html assets sw.js registerSW.js manifest.webmanifest', { stdio: 'inherit' });
+execSync('tar --exclude="*.wasm" -czf frontend_update.tar.gz -C dist index.html assets sw.js registerSW.js manifest.webmanifest .htaccess', { stdio: 'inherit' });
 
 console.log('🚀 [3/6] Uploading backend files to VPS...');
-execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/hr-backend.js ${host}:${userHome}/hr-backend.js`, { stdio: 'inherit' });
-execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/biometric-manager.js ${host}:${userHome}/biometric-manager.js`, { stdio: 'inherit' });
-execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/outstock-manager.js ${host}:${userHome}/outstock-manager.js`, { stdio: 'inherit' });
-execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/stock-manager.js ${host}:${userHome}/stock-manager.js`, { stdio: 'inherit' });
+const backendFiles = [
+  'server/hr-backend.js',
+  'server/biometric-manager.js',
+  'server/outstock-manager.js',
+  'server/stock-manager.js',
+  'server/saas-manager.js',
+  'server/egypt-time.js'
+].join(' ');
+execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no ${backendFiles} ${host}:${userHome}/`, { stdio: 'inherit' });
 
 console.log('🚀 [4/6] Updating backend files on VPS and restarting hr-backend-server container...');
 const vpsBackendCmds = [
@@ -36,14 +41,20 @@ const vpsBackendCmds = [
   `cp ${userHome}/biometric-manager.js ${appDir}/server/biometric-manager.js 2>/dev/null || true`,
   `cp ${userHome}/outstock-manager.js ${appDir}/server/outstock-manager.js 2>/dev/null || true`,
   `cp ${userHome}/stock-manager.js ${appDir}/server/stock-manager.js 2>/dev/null || true`,
+  `cp ${userHome}/saas-manager.js ${appDir}/server/saas-manager.js 2>/dev/null || true`,
+  `cp ${userHome}/egypt-time.js ${appDir}/server/egypt-time.js 2>/dev/null || true`,
   `sudo docker cp ${userHome}/hr-backend.js hr-backend-server:/app/server/hr-backend.js`,
   `sudo docker cp ${userHome}/biometric-manager.js hr-backend-server:/app/server/biometric-manager.js`,
   `sudo docker cp ${userHome}/outstock-manager.js hr-backend-server:/app/server/outstock-manager.js`,
   `sudo docker cp ${userHome}/stock-manager.js hr-backend-server:/app/server/stock-manager.js`,
+  `sudo docker cp ${userHome}/saas-manager.js hr-backend-server:/app/server/saas-manager.js`,
+  `sudo docker cp ${userHome}/egypt-time.js hr-backend-server:/app/server/egypt-time.js`,
   `sudo docker cp ${userHome}/hr-backend.js hr-backend-server:/app/hr-backend.js`,
   `sudo docker cp ${userHome}/biometric-manager.js hr-backend-server:/app/biometric-manager.js`,
   `sudo docker cp ${userHome}/outstock-manager.js hr-backend-server:/app/outstock-manager.js`,
   `sudo docker cp ${userHome}/stock-manager.js hr-backend-server:/app/stock-manager.js`,
+  `sudo docker cp ${userHome}/saas-manager.js hr-backend-server:/app/saas-manager.js`,
+  `sudo docker cp ${userHome}/egypt-time.js hr-backend-server:/app/egypt-time.js`,
   'sudo docker restart hr-backend-server'
 ].join(' && ');
 execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${vpsBackendCmds}"`, { stdio: 'inherit' });
@@ -60,9 +71,9 @@ const vpsFrontendCmds = [
 execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${vpsFrontendCmds}"`, { stdio: 'inherit' });
 
 console.log('🔍 [6/6] Verifying live services...');
-const verifyCmd = 'sudo docker ps --filter name=hr-backend-server && curl -s http://127.0.0.1:5000/api/health && grep -o "assets/index-[^\\\"]*" /var/www/pharmacy_frontend/index.html';
+const verifyCmd = 'sudo docker ps --filter name=hr-backend-server --format "table {{.Names}}\\t{{.Status}}" && echo "" && curl -s http://127.0.0.1:5000/api/health && echo ""';
 try {
-  const verifyOut = execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} '${verifyCmd}'`).toString();
+  const verifyOut = execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${verifyCmd}"`).toString();
   console.log(verifyOut);
 } catch (e) {
   console.log('Verification check notice:', e.message);

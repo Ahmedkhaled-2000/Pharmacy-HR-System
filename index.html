@@ -21,6 +21,41 @@
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
 
+    <!-- Canonical Host Redirect: Auto-route raw VPS IP to valid SSL domain -->
+    <script>
+      (function() {
+        try {
+          if (typeof window !== 'undefined' && window.location) {
+            var h = window.location.hostname;
+            if (h === '169.58.214.20') {
+              window.location.replace('https://169-58-214-20.sslip.io' + window.location.pathname + window.location.search + window.location.hash);
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+
+    <!-- Browser Extension & External Script Error Shield -->
+    <script>
+      (function() {
+        window.addEventListener('error', function(e) {
+          var f = String(e && (e.filename || (e.target && e.target.src)) || '');
+          var m = String(e && e.message || '');
+          if (
+            f.indexOf('Shortcut-') !== -1 ||
+            f.indexOf('chrome-extension://') !== -1 ||
+            f.indexOf('moz-extension://') !== -1 ||
+            f.indexOf('safari-extension://') !== -1 ||
+            (m.indexOf("Cannot read properties of undefined (reading 'length')") !== -1 && (f.indexOf('Shortcut') !== -1 || !f || f.indexOf('extension') !== -1))
+          ) {
+            if (e.preventDefault) e.preventDefault();
+            if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+            return true;
+          }
+        }, true);
+      })();
+    </script>
+
     <!-- Permissions Policy: Enable GPS -->
     <meta http-equiv="Permissions-Policy" content="geolocation=(*)" />
 
@@ -42,10 +77,12 @@
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 
-    <!-- Fonts: High-Legibility Modern Enterprise Typography -->
+    <!-- Fonts: High-Legibility Modern Enterprise Typography (Optimized & Accelerated) -->
+    <link rel="dns-prefetch" href="https://fonts.googleapis.com" />
+    <link rel="dns-prefetch" href="https://fonts.gstatic.com" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Alexandria:wght@400;500;600;700;800;900&family=Cairo:wght@400;500;600;700;800;900&family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&family=Readex+Pro:wght@300;400;500;600;700&family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Alexandria:wght@500;700;800&family=Cairo:wght@500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
 
     <title>نظام إدارة الصيدليات — Pharma System</title>
 
@@ -110,7 +147,7 @@
         if ('caches' in window) {
           caches.keys().then(function(keys) {
             keys.forEach(function(key) {
-              if (key.indexOf('v1') !== -1 || key.indexOf('workbox') !== -1 || key.indexOf('employee-v1') !== -1) {
+              if (key.indexOf('pharmacy-portal-') !== -1 || key.indexOf('v1') !== -1 || key.indexOf('v2') !== -1 || key.indexOf('v3') !== -1 || key.indexOf('workbox') !== -1 || key.indexOf('employee-v1') !== -1) {
                 console.log('[CachePurger] Purging obsolete cache:', key);
                 caches.delete(key);
               }
@@ -143,22 +180,34 @@
             }).catch(function() {});
           }
         } else if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
-          // ── بيئة متصفح الويب وتطبيق الهاتف الذكي PWA فقط ──
-          let refreshing = false;
-          navigator.serviceWorker.addEventListener('controllerchange', () => {
-            if (refreshing) return;
-            refreshing = true;
-            window.location.reload();
-          });
+          // ── بيئة متصفح الويب وتطبيق الهاتف الذكي PWA الموثوق فقط ──
+          var isBot = /bot|google|crawl|spider|slurp|read-aloud/i.test(navigator.userAgent || '');
+          var isRawIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(window.location.hostname);
+          if (!isBot && !isRawIp && (window.isSecureContext || window.location.hostname === 'localhost')) {
+            let refreshing = false;
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+              if (refreshing) return;
+              refreshing = true;
+              window.location.reload();
+            });
 
-          window.addEventListener('load', () => {
-            navigator.serviceWorker.register('/sw.js', { scope: '/' })
-              .then(reg => {
-                console.log('[PWA] SW registered:', reg.scope);
-                reg.update();
-              })
-              .catch(err => console.warn('[PWA] SW registration note:', err));
-          });
+            window.addEventListener('load', () => {
+              try {
+                navigator.serviceWorker.register('/sw.js', { scope: '/' })
+                  .then(reg => {
+                    console.log('[PWA] SW registered:', reg.scope);
+                    if (reg && typeof reg.update === 'function') {
+                      reg.update().catch(function(err) {
+                        console.warn('[PWA] SW update check note:', err && err.message ? err.message : err);
+                      });
+                    }
+                  })
+                  .catch(err => console.warn('[PWA] SW registration note:', err?.message || err));
+              } catch (swErr) {
+                console.warn('[PWA] SW registration guarded:', swErr?.message || swErr);
+              }
+            });
+          }
         }
       })();
     </script>

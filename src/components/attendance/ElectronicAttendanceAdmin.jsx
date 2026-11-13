@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react';
-import FaceRegistrationModal from './FaceRegistrationModal';
-import FaceTestModal from './FaceTestModal';
+import React, { useState, useMemo, lazy, Suspense } from 'react';
+const FaceRegistrationModal = lazy(() => import('./FaceRegistrationModal'));
+const FaceTestModal = lazy(() => import('./FaceTestModal'));
 import { saveFaceDescriptor, deleteFaceDescriptor, saveHandDescriptor, deleteHandDescriptor } from '../../utils/faceStorage';
 import { getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import { useUI } from '../../context/UIContext';
@@ -1495,23 +1495,37 @@ export default function ElectronicAttendanceAdmin({ state, setState, saveState, 
         </div>
       )}
 
-      {/* Face Registration Modal */}
+      {/* Face Registration Modal (Lazy Loaded on Demand) */}
       {modalMode === 'register' && selectedEmp && (
-        <FaceRegistrationModal 
-          employee={selectedEmp}
-          onClose={() => setModalMode(null)}
-          onSuccess={(descriptor, type) => handleRegisterSuccess(selectedEmp.id, descriptor, type)}
-          biometricType={selectedEmp.preferred_biometric || globalBiometricType}
-        />
+        <Suspense fallback={
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(5px)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff' }}>
+            <div style={{ width: '32px', height: '32px', border: '3px solid rgba(255,255,255,0.2)', borderTopColor: '#38bdf8', borderRadius: '50%', animation: 'spin 0.75s linear infinite' }} />
+            <span style={{ marginRight: '12px', fontWeight: 'bold' }}>جاري تحميل محرك البصمات الذكية...</span>
+          </div>
+        }>
+          <FaceRegistrationModal 
+            employee={selectedEmp}
+            onClose={() => setModalMode(null)}
+            onSuccess={(descriptor, type) => handleRegisterSuccess(selectedEmp.id, descriptor, type)}
+            biometricType={selectedEmp.preferred_biometric || globalBiometricType}
+          />
+        </Suspense>
       )}
 
-      {/* Face Test Modal */}
+      {/* Face Test Modal (Lazy Loaded on Demand) */}
       {modalMode === 'test' && selectedEmp && (
-        <FaceTestModal 
-          employee={selectedEmp}
-          onClose={() => setModalMode(null)}
-          biometricType={selectedEmp.preferred_biometric || globalBiometricType}
-        />
+        <Suspense fallback={
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(5px)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff' }}>
+            <div style={{ width: '32px', height: '32px', border: '3px solid rgba(255,255,255,0.2)', borderTopColor: '#38bdf8', borderRadius: '50%', animation: 'spin 0.75s linear infinite' }} />
+            <span style={{ marginRight: '12px', fontWeight: 'bold' }}>جاري تحميل محرك الاختبار...</span>
+          </div>
+        }>
+          <FaceTestModal 
+            employee={selectedEmp}
+            onClose={() => setModalMode(null)}
+            biometricType={selectedEmp.preferred_biometric || globalBiometricType}
+          />
+        </Suspense>
       )}
 
       {/* ── Add Administrative Employee Modal ── */}

@@ -1,3 +1,4 @@
+import { getCycleDateRange } from '../../utils/periodEngine';
 import React, { useState, useMemo, useEffect } from 'react';
 import LatePenaltyPolicyModule from './LatePenaltyPolicyModule';
 import DisciplinaryPenaltiesTab from './DisciplinaryPenaltiesTab';
@@ -853,6 +854,7 @@ export default function BylawsModule({
   const [recordsBranch, setRecordsBranch] = useState(currentBranchId ? String(currentBranchId) : '');
   const [recordsStatus, setRecordsStatus] = useState('all');
   const [recordsPeriodMode, setRecordsPeriodMode] = useState('all');
+  const [recordsCycleMonth, setRecordsCycleMonth] = useState(monthPicker || new Date().toISOString().slice(0, 7));
   const [recordsCustomFrom, setRecordsCustomFrom] = useState(customFrom || '');
   const [recordsCustomTo, setRecordsCustomTo] = useState(customTo || '');
 
@@ -1168,15 +1170,23 @@ export default function BylawsModule({
         if (filterFn) {
           if (!filterFn(p.date)) return false;
         } else if (monthPicker) {
-          if (!p.date.startsWith(monthPicker)) return false;
+          const cRange = getCycleDateRange(monthPicker, state.orgSettings);
+          if (cRange && cRange.startDate && cRange.endDate) {
+            if (p.date < cRange.startDate || p.date > cRange.endDate) return false;
+          } else if (!p.date.startsWith(monthPicker)) return false;
         }
+      } else if (recordsPeriodMode === 'cycle') {
+        const cRange = getCycleDateRange(recordsCycleMonth, state.orgSettings);
+        if (cRange && cRange.startDate && cRange.endDate) {
+          if (p.date < cRange.startDate || p.date > cRange.endDate) return false;
+        } else if (!p.date.startsWith(recordsCycleMonth)) return false;
       } else if (recordsPeriodMode === 'custom') {
         if (recordsCustomFrom && p.date < recordsCustomFrom) return false;
         if (recordsCustomTo && p.date > recordsCustomTo) return false;
       }
       return true;
     });
-  }, [allPenalties, currentEmpId, recordsBranch, recordsStatus, recordsSearch, recordsPeriodMode, recordsCustomFrom, recordsCustomTo, filterFn, monthPicker]);
+  }, [allPenalties, currentEmpId, recordsBranch, recordsStatus, recordsSearch, recordsPeriodMode, recordsCycleMonth, recordsCustomFrom, recordsCustomTo, filterFn, monthPicker]);
 
   const totalFilteredDeduction = filteredPenalties
     .filter((p) => p.status === 'approved' || p.adminApproved)
@@ -1825,10 +1835,22 @@ export default function BylawsModule({
             <div>
               <select value={recordsPeriodMode} onChange={(e) => setRecordsPeriodMode(e.target.value)} style={{ padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px', fontWeight: 'bold' }}>
                 <option value="all">📅 كل الفترات (شامل)</option>
-                <option value="current">📅 حسب فترة النظام الحالية</option>
+                <option value="current">📅 حسب دورة النظام الحالية</option>
+                <option value="cycle">🗓️ دورة شهر محددة</option>
                 <option value="custom">📆 فترة مخصصة (من - إلى)</option>
               </select>
             </div>
+
+            {recordsPeriodMode === 'cycle' && (
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <input
+                  type="month"
+                  value={recordsCycleMonth}
+                  onChange={(e) => setRecordsCycleMonth(e.target.value)}
+                  style={{ padding: '6px 10px', borderRadius: '8px', border: '1.5px solid #0f766e', fontSize: '13px', fontWeight: 'bold' }}
+                />
+              </div>
+            )}
 
             {recordsPeriodMode === 'custom' && (
               <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>

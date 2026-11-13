@@ -218,7 +218,7 @@ export default function StockExplorerTab({
               <option value="">🏢 كافة المستودعات والفروع</option>
               {locations.map((loc) => (
                 <option key={loc.id} value={loc.id}>
-                  {loc.name || loc.name_ar} {loc.is_central ? '⭐ (مركزي)' : ''}
+                  {loc.is_sub_warehouse ? `↳ ${loc.name_ar || loc.name} (فرعي)` : (loc.name_ar || loc.name)} {loc.is_central ? '⭐ (مركزي)' : ''}
                 </option>
               ))}
             </select>

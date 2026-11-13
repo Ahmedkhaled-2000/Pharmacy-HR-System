@@ -91,16 +91,24 @@
 .stock-desktop-menubar {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   background: var(--stock-menubar-bg);
   border-bottom: 1px solid var(--stock-border-subtle);
   padding: 0 10px;
-  height: 38px;
-  min-height: 38px;
+  height: 42px;
+  min-height: 42px;
   font-size: 13px;
   position: relative;
   z-index: 1000;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.stock-desktop-menubar::-webkit-scrollbar {
+  display: none;
 }
 
 .stock-window-brand {
@@ -113,10 +121,14 @@
   color: var(--stock-primary);
   border-left: 1px solid var(--stock-border-subtle);
   margin-left: 8px;
+  flex-shrink: 0;
 }
 
 .stock-menu-root-item {
   position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .stock-menu-trigger-btn {
@@ -248,6 +260,125 @@
 }
 
 /* ─────────────────────────────────────────────────────────────
+   القوائم المنسدلة الغنية بالبطاقات والوصف (Rich Card Dropdown Menus - OutStock Enterprise Style)
+   ───────────────────────────────────────────────────────────── */
+.stock-menu-dropdown-rich {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  background: var(--stock-surface);
+  border: 1px solid var(--stock-border);
+  box-shadow: 0 14px 34px -4px rgba(0, 0, 0, 0.18), 0 4px 12px rgba(0, 0, 0, 0.08);
+  border-radius: 12px;
+  min-width: 330px;
+  max-width: 410px;
+  padding: 8px;
+  z-index: 1050;
+  animation: stockMenuFade 0.14s ease-out;
+}
+
+.stock-menu-rich-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--stock-border-subtle);
+  margin-bottom: 6px;
+}
+
+.stock-menu-rich-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--stock-text);
+}
+
+.stock-menu-rich-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 20px;
+  background: rgba(var(--stock-primary-rgb), 0.12);
+  color: var(--stock-primary);
+  border: 1px solid rgba(var(--stock-primary-rgb), 0.25);
+}
+
+.stock-menu-rich-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  margin-bottom: 3px;
+  position: relative;
+  text-decoration: none;
+}
+
+.stock-menu-rich-item:hover {
+  background: var(--stock-surface-2);
+  transform: translateX(-2px);
+}
+
+.stock-menu-rich-item.active {
+  background: rgba(var(--stock-primary-rgb), 0.08);
+  border-right: 3px solid var(--stock-primary);
+}
+
+.stock-menu-rich-icon-box {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--stock-surface-2);
+  border: 1px solid var(--stock-border-subtle);
+  transition: all 0.14s ease;
+}
+
+.stock-menu-rich-item:hover .stock-menu-rich-icon-box {
+  transform: scale(1.06);
+}
+
+.stock-menu-rich-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stock-menu-rich-item-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--stock-text);
+  line-height: 1.3;
+}
+
+.stock-menu-rich-item-desc {
+  font-size: 11px;
+  color: var(--stock-text-dim);
+  line-height: 1.3;
+  white-space: normal;
+}
+
+.stock-menu-rich-shortcut {
+  font-size: 10px;
+  font-family: var(--stock-font-mono);
+  color: var(--stock-text-dim);
+  background: var(--stock-surface-2);
+  border: 1px solid var(--stock-border-subtle);
+  padding: 2px 6px;
+  border-radius: 4px;
+  align-self: center;
+}
+
+/* ─────────────────────────────────────────────────────────────
    5. شريط الأدوات السريع (Desktop Quick Ribbon Toolbar)
    ───────────────────────────────────────────────────────────── */
 .stock-ribbon-bar {
@@ -283,6 +414,7 @@
   cursor: pointer;
   transition: all 0.15s ease;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .stock-ribbon-tab-btn:hover {
@@ -332,6 +464,7 @@
   transition: all 0.15s ease;
   border: none;
   white-space: nowrap;
+  flex-shrink: 0;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
 }
 
@@ -1080,5 +1213,562 @@
   color: var(--stock-text-dim);
   font-weight: 500;
 }
+
+/* ══════════════════════════════════════════════════════════════════════════
+   13. حاوية التبويبات المدمجة (OutStock & Procurement Integrated Tabs)
+   ══════════════════════════════════════════════════════════════════════════ */
+.stock-integrated-tab-wrapper {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 16px;
+  background-color: var(--stock-bg);
+  box-sizing: border-box;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   14. زر وقائمة الجوال الذكية (Mobile Responsive Navigation & Drawer)
+   ══════════════════════════════════════════════════════════════════════════ */
+.stock-mobile-menu-trigger {
+  display: none;
+  background: transparent;
+  border: 1px solid var(--stock-border-subtle);
+  color: var(--stock-text);
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s ease;
+}
+
+.stock-mobile-menu-trigger:hover {
+  background: var(--stock-surface-2);
+  color: var(--stock-primary);
+}
+
+.stock-mobile-drawer-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.6);
+  backdrop-filter: blur(4px);
+  z-index: 2000;
+  display: flex;
+  justify-content: flex-start;
+  animation: stockDrawerFade 0.2s ease-out;
+}
+
+.stock-mobile-drawer-content {
+  width: 85%;
+  max-width: 360px;
+  height: 100%;
+  background: var(--stock-surface);
+  box-shadow: -4px 0 24px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  animation: stockDrawerSlide 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  direction: rtl;
+}
+
+@keyframes stockDrawerFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes stockDrawerSlide {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+.stock-mobile-drawer-header {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--stock-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--stock-surface-2);
+}
+
+.stock-mobile-drawer-close {
+  background: transparent;
+  border: none;
+  color: var(--stock-text-muted);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.stock-mobile-drawer-close:hover {
+  background: rgba(239, 68, 68, 0.1);
+  color: #ef4444;
+}
+
+.stock-mobile-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.stock-mobile-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stock-mobile-section-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--stock-text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 2px;
+}
+
+.stock-mobile-quick-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.stock-mobile-quick-actions button {
+  background: var(--stock-surface-2);
+  border: 1px solid var(--stock-border-subtle);
+  color: var(--stock-text);
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: right;
+  transition: all 0.15s ease;
+}
+
+.stock-mobile-quick-actions button:hover {
+  background: var(--stock-primary);
+  color: #ffffff;
+  border-color: var(--stock-primary);
+}
+
+.stock-mobile-menu-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--stock-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: right;
+  transition: all 0.15s ease;
+  width: 100%;
+}
+
+.stock-mobile-menu-link:hover,
+.stock-mobile-menu-link.active {
+  background: rgba(var(--stock-primary-rgb), 0.08);
+  color: var(--stock-primary);
+  border-color: rgba(var(--stock-primary-rgb), 0.2);
+  font-weight: 700;
+}
+
+.stock-mobile-menu-link.highlight {
+  background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+  color: #fbbf24;
+  border: 1px solid #475569;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   15. استعلامات الشاشات التكيفية (Responsive Media Queries)
+   ══════════════════════════════════════════════════════════════════════════ */
+@media (max-width: 1024px) {
+  .stock-mobile-menu-trigger {
+    display: flex;
+  }
+
+  .stock-menu-root-item {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .stock-brand-title {
+    font-size: 12.5px;
+  }
+
+  .stock-ribbon-bar {
+    flex-direction: column;
+    align-items: stretch;
+    height: auto;
+    min-height: auto;
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .stock-ribbon-left {
+    overflow-x: auto;
+    width: 100%;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
+
+  .stock-ribbon-left::-webkit-scrollbar {
+    display: none;
+  }
+
+  .stock-ribbon-right {
+    overflow-x: auto;
+    width: 100%;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .stock-ribbon-right::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .stock-window-brand {
+    padding: 0 4px;
+    margin-left: 4px;
+    border-left: none;
+  }
+
+  .stock-desktop-menubar {
+    height: 42px;
+    padding: 0 6px;
+  }
+
+  .stock-grid-toolbar {
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 8px;
+  }
+
+  .stock-grid-toolbar > div {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  .stock-grid-toolbar select,
+  .stock-grid-toolbar input {
+    width: 100% !important;
+  }
+
+  .stock-table-container {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .stock-data-table {
+    min-width: 650px;
+  }
+
+  .stock-modal-card {
+    width: 96% !important;
+    margin: 8px auto !important;
+    max-height: 94vh !important;
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   16. تحسينات بطاقات وأوامر التحويل وحالات الفراغ الاحترافية
+   ══════════════════════════════════════════════════════════════════════════ */
+.stock-brand-mobile {
+  display: none;
+}
+.stock-brand-full {
+  display: inline;
+}
+
+.stock-transfer-kpi-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.stock-transfer-kpi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--stock-surface);
+  border: 1px solid var(--stock-border-subtle);
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--stock-text-muted);
+  transition: all 0.15s ease;
+}
+
+.stock-transfer-kpi-chip:hover {
+  border-color: var(--stock-primary);
+  background: var(--stock-surface-2);
+}
+
+.stock-transfer-kpi-chip.info {
+  background: rgba(2, 132, 199, 0.06);
+  border-color: rgba(2, 132, 199, 0.2);
+}
+
+.stock-transfer-kpi-chip.warning {
+  background: rgba(217, 119, 6, 0.06);
+  border-color: rgba(217, 119, 6, 0.2);
+}
+
+.stock-transfer-kpi-chip.success {
+  background: rgba(5, 150, 105, 0.06);
+  border-color: rgba(5, 150, 105, 0.2);
+}
+
+.stock-transfer-kpi-val {
+  font-weight: 800;
+  font-size: 13px;
+  color: var(--stock-text);
+}
+
+.stock-transfer-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(2, 132, 199, 0.08);
+  color: #0284c7;
+  border: 1px solid rgba(2, 132, 199, 0.25);
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-family: monospace;
+  font-weight: 800;
+  font-size: 11.5px;
+}
+
+.stock-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 44px 20px;
+  background: var(--stock-surface);
+  border: 1.5px dashed var(--stock-border);
+  border-radius: 14px;
+  margin: 16px 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.02);
+}
+
+.stock-empty-icon-wrap {
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.stock-empty-title {
+  font-size: 15.5px;
+  font-weight: 800;
+  color: var(--stock-text);
+  margin: 0 0 6px 0;
+}
+
+.stock-empty-desc {
+  font-size: 12.5px;
+  color: var(--stock-text-muted);
+  max-width: 480px;
+  line-height: 1.6;
+  margin: 0 0 14px 0;
+}
+
+.stock-transfers-mobile-cards {
+  display: none;
+}
+
+.stock-transfers-desktop-table {
+  display: block;
+}
+
+.stock-transfers-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 768px) {
+  .stock-brand-full {
+    display: none !important;
+  }
+
+  .stock-brand-mobile {
+    display: inline !important;
+    font-size: 12.5px;
+    font-weight: 800;
+  }
+
+  .stock-transfers-desktop-table {
+    display: none !important;
+  }
+
+  .stock-transfers-mobile-cards {
+    display: flex !important;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 8px;
+  }
+
+  .stock-transfers-toolbar {
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 10px;
+  }
+
+  .stock-transfers-filter-group {
+    flex-direction: column;
+    width: 100%;
+    gap: 8px;
+  }
+
+  .stock-transfers-filter-group > div,
+  .stock-transfers-filter-group > select {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  .stock-transfers-new-btn {
+    width: 100%;
+    justify-content: center;
+    padding: 10px 14px;
+    font-size: 13px;
+  }
+
+  .stock-transfer-card {
+    background: var(--stock-surface);
+    border: 1px solid var(--stock-border-subtle);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+  }
+
+  .stock-transfer-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px dashed var(--stock-border-subtle);
+  }
+
+  .stock-transfer-card-num {
+    font-family: monospace;
+    font-weight: 800;
+    font-size: 13px;
+    color: var(--stock-primary);
+  }
+
+  .stock-transfer-card-route {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--stock-surface-2);
+    padding: 8px 12px;
+    border-radius: 8px;
+  }
+
+  .stock-route-point {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .stock-route-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stock-route-point.destination {
+    color: var(--stock-primary);
+  }
+
+  .stock-route-arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    background: var(--stock-surface);
+    border-radius: 50%;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    flex-shrink: 0;
+  }
+
+  .stock-transfer-card-meta {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--stock-text-muted);
+  }
+
+  .stock-card-meta-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .stock-transfer-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid var(--stock-border-subtle);
+  }
+
+  .stock-card-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--stock-surface-2);
+    border: 1px solid var(--stock-border-subtle);
+    color: var(--stock-text);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    flex: 1;
+    justify-content: center;
+  }
+
+  .stock-card-action-btn.primary {
+    background: var(--stock-primary);
+    border-color: var(--stock-primary);
+    color: #ffffff;
+  }
+
+  .stock-card-action-btn.warning {
+    background: var(--stock-warning);
+    border-color: var(--stock-warning);
+    color: #ffffff;
+  }
+}
+
 
 

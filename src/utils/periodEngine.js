@@ -927,7 +927,15 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
       }
     }
 
-    const approvedLeave = typeof leaveResolver === 'function' ? leaveResolver(employee, dateStr, state) : null;
+    let approvedLeave = typeof leaveResolver === 'function' ? leaveResolver(employee, dateStr, state) : null;
+    if (approvedLeave && options.selectedBranchId && options.selectedBranchId !== 'all') {
+      const lBranch = approvedLeave.branchId || employee.branchId;
+      if (approvedLeave.cancelledBranchIds && approvedLeave.cancelledBranchIds.includes(String(options.selectedBranchId))) {
+        approvedLeave = null;
+      } else if (lBranch && lBranch !== 'all' && String(lBranch) !== String(options.selectedBranchId)) {
+        approvedLeave = null;
+      }
+    }
 
     if (dayShifts && dayShifts.length > 0) {
       // ── الحالة الأولى: يوجد وردية فعلية أو أكثر في هذا اليوم ──
@@ -1034,6 +1042,26 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
         const bObj = (state?.branches || []).find((b) => String(b.id) === String(bId));
         const bName = bObj ? bObj.name : (daySchedule?.branchName || employee.branchName || '');
 
+        // فحص ما إذا كان هذا اليوم مغطى صباحاً بوردية ليلية ممتدة بدأت في اليوم السابق
+        const prevDateObj = new Date(dateStr + 'T00:00:00Z');
+        prevDateObj.setUTCDate(prevDateObj.getUTCDate() - 1);
+        const prevDateStr = prevDateObj.toISOString().slice(0, 10);
+        const prevShifts = shiftsByDate.get(prevDateStr) || [];
+        const prevOvernightShift = prevShifts.find((ps) => {
+          if (!ps.timeIn || !ps.timeOut || ps.timeOut === '—' || ps.timeOut === 'قيد العمل الآن') return false;
+          const [inH, inM] = String(ps.timeIn).split(':').map(Number);
+          const [outH, outM] = String(ps.timeOut).split(':').map(Number);
+          const inMins = inH * 60 + (inM || 0);
+          const outMins = outH * 60 + (outM || 0);
+          return outMins <= inMins && outMins > 0;
+        });
+
+        let defaultOffNote = daySchedule?.label || daySchedule?.note || (daySchedule?.isOtherBranchShift ? `مجدول بفرع ${daySchedule.otherBranchName}` : 'راحة أسبوعية حسب جدول الروستر');
+        if (prevOvernightShift) {
+          const shiftBrName = prevOvernightShift.branchName || bName || 'الفرع';
+          defaultOffNote = `مغطى صباحاً بوردية ليلية بدأت الأمس (${prevOvernightShift.timeIn}) حتى (${prevOvernightShift.timeOut}) بفرع ${shiftBrName} (ساعاتها ${prevOvernightShift.hours || 9} س محسوبة بالأمس)`;
+        }
+
         const offRecord = {
           id: `off_${employee.id}_${dateStr}`,
           date: dateStr,
@@ -1041,13 +1069,14 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
           isScheduledOffDay: true,
           isOtherBranchShift: Boolean(daySchedule?.isOtherBranchShift),
           otherBranchName: daySchedule?.otherBranchName || '',
+          prevOvernightShift: prevOvernightShift || null,
           employeeId: employee.id,
           employeeCode: employee.code || '',
           employeeName: employee.name || '',
           branchId: bId,
           branchName: bName,
-          timeIn: '—',
-          timeOut: '—',
+          timeIn: prevOvernightShift ? `🌙 (من ${prevOvernightShift.timeIn})` : '—',
+          timeOut: prevOvernightShift ? `${prevOvernightShift.timeOut} ص` : '—',
           hours: 0,
           regularHours: 0,
           payableHours: 0,
@@ -1057,9 +1086,9 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
           status: 'scheduled_off',
           statusLabel: daySchedule?.isOtherBranchShift
             ? `🏢 مجدول بفرع ${daySchedule.otherBranchName}`
-            : '☕ راحة أسبوعية (Off)',
-          note: daySchedule?.label || daySchedule?.note || (daySchedule?.isOtherBranchShift ? `مجدول بفرع ${daySchedule.otherBranchName}` : 'راحة أسبوعية حسب جدول الروستر'),
-          notes: daySchedule?.label || daySchedule?.note || (daySchedule?.isOtherBranchShift ? `مجدول بفرع ${daySchedule.otherBranchName}` : 'راحة أسبوعية حسب جدول الروستر'),
+            : (prevOvernightShift ? '🌙 راحة أسبوعية (مغطى صباحاً بوردية ليلية)' : '☕ راحة أسبوعية (Off)'),
+          note: defaultOffNote,
+          notes: defaultOffNote,
           source: 'roster_schedule',
           daySchedule,
           isFuture

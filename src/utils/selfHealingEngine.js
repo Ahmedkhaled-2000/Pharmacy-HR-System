@@ -13,6 +13,7 @@
 
 import { calibrateServerTimeOffset, flushKioskOutbox, getPendingKioskCount, getCalibratedNow } from './kioskOutbox';
 import { forceClearCacheAndReload } from './cacheManager';
+import { safeStorage } from './safeStorage';
 
 class SelfHealingEngine {
   constructor() {
@@ -48,7 +49,23 @@ class SelfHealingEngine {
       e.preventDefault();
     }, false);
 
-    // 4. كبح وتفادي أخطاء ملحقات المتصفح والترجمة (مثل RegisterClientLocalizationsError)
+    // 4. كبح وتفادي أخطاء ملحقات المتصفح وزواحف البحث والـ ServiceWorker البيئية
+    window.addEventListener('error', (event) => {
+      const filename = String(event?.filename || (event?.target && event?.target?.src) || '');
+      const message = String(event?.message || '');
+      if (
+        filename.includes('Shortcut-') ||
+        filename.includes('chrome-extension://') ||
+        filename.includes('moz-extension://') ||
+        filename.includes('safari-extension://') ||
+        (message.includes("Cannot read properties of undefined (reading 'length')") && (filename.includes('Shortcut') || filename.includes('extension') || !filename))
+      ) {
+        event.preventDefault?.();
+        event.stopImmediatePropagation?.();
+        return true;
+      }
+    }, true);
+
     window.addEventListener('unhandledrejection', (event) => {
       const reason = event?.reason;
       const message = String(reason?.message || reason || '');
@@ -56,7 +73,12 @@ class SelfHealingEngine {
         message.includes('RegisterClientLocalizations') ||
         message.includes('message channel closed') ||
         message.includes('Extension context invalidated') ||
-        message.includes('Receiving end does not exist')
+        message.includes('Receiving end does not exist') ||
+        message === 'Rejected' ||
+        message.includes('Failed to register a ServiceWorker') ||
+        message.includes('Failed to update a ServiceWorker') ||
+        message.includes('An SSL certificate error occurred') ||
+        message.includes('An unknown error occurred when fetching the script')
       ) {
         event.preventDefault();
         event.stopImmediatePropagation?.();
@@ -73,6 +95,9 @@ class SelfHealingEngine {
   auditAndRepairLocalStorage() {
     if (typeof localStorage === 'undefined') return;
     try {
+      // 1. تنظيف وإخلاء المفاتيح المؤقتة والقديمة فوراً
+      safeStorage.pruneExpiredStorage();
+
       const keysToAudit = [
         'pharmacy_kiosk_outbox_mirror',
         'pharmacy_kiosk_device_id',
@@ -149,7 +174,7 @@ class SelfHealingEngine {
             calibrateServerTimeOffset(data.serverTime);
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     } catch (e) {
       console.warn('[SelfHealingEngine] Reconnection healing note:', e);
     }
@@ -196,20 +221,36 @@ class SelfHealingEngine {
       this.recordHealingAction('CROSS_ORIGIN_MASK_INTERCEPTED', { context });
     }
 
-    // ── 3. تشخيص وعلاج أخطاء الذاكرة التالفة (JSON Parse / Storage Errors) ──
-    if (/Unexpected token|JSON.parse|QuotaExceededError/i.test(errorMsg)) {
-      console.warn('🛠️ [SelfHealingEngine] Storage error detected. Running storage sanitization...');
+    // ── 3. تشخيص وعلاج أخطاء الذاكرة وامتلاء كوتة التخزين (Storage & Quota Healing) ──
+    if (/QuotaExceededError|NS_ERROR_DOM_QUOTA_REACHED|quota exceeded/i.test(errorMsg)) {
+      console.warn('🛠️ [SelfHealingEngine] Storage Quota Exceeded! Running deep storage pruning...');
+      safeStorage.pruneExpiredStorage();
+      this.recordHealingAction('STORAGE_QUOTA_PURGED', { errorMsg });
+      // معالجة ذاتية صامتة دون تلويث مصيدة الأخطاء بسجلات متكررة
+      return { handled: true, isStorageQuotaHealed: true };
+    }
+
+    if (/Unexpected token|JSON.parse/i.test(errorMsg)) {
+      console.warn('🛠️ [SelfHealingEngine] Broken JSON storage detected. Running storage sanitization...');
       this.auditAndRepairLocalStorage();
       this.recordHealingAction('STORAGE_SANITIZED', { errorMsg });
     }
 
     // ── 3.1 إدارة حالات انقطاع أو ضعف الشبكة ومهلة الاتصال الطبيعية كوضع أوفلاين آمن ──
-    const isNetworkOffline = /Failed to fetch|NetworkError|AbortError|انتهت مهلة الاتصال بالخادم|تعذر الاتصال بالخادم|Load failed|The user aborted|net::ERR_|Network request failed/i.test(errorMsg);
+    const isNetworkOffline = /Failed to fetch|NetworkError|AbortError|انتهت مهلة الاتصال بالخادم|تعذر الاتصال بالخادم|Load failed|The user aborted|net::ERR_|Network request failed|HTTP 50[234]|Bad Gateway|Gateway Timeout|Service Unavailable/i.test(errorMsg);
     if (isNetworkOffline) {
       this.healNetworkReconnection();
       this.recordHealingAction('NETWORK_OFFLINE_HANDLED', { errorMsg });
-      // عدم تصعيد انقطاع الإنترنت أو التراجع إلى التخزين المحلي كعطل برمجي في Sentry Bug Hub لأن المنظومة تدعم العمل دون اتصال PWA
       return { handled: true, isNetworkOffline: true };
+    }
+
+    // ── 3.2 كبح أخطاء الـ ServiceWorker الناتجة عن تصفح IP مجرد أو زواحف البحث والروبوتات ──
+    const isServiceWorkerNoise = /Failed to (register|update) a ServiceWorker|An SSL certificate error occurred|An unknown error occurred when fetching the script|^Rejected$|navigator\.serviceWorker/i.test(errorMsg) ||
+      /bot|google|crawl|spider|slurp|read-aloud/i.test(navigator.userAgent || '');
+    if (isServiceWorkerNoise) {
+      console.warn('⚡ [SelfHealingEngine] Intercepted environmental ServiceWorker/Crawler note:', errorMsg);
+      this.recordHealingAction('SW_NOISE_SUPPRESSED', { errorMsg });
+      return { handled: true, isServiceWorkerNoise: true };
     }
 
     // ── 4. إرسال تقرير تشخيصي متكامل للخادم لمركز الرصد للأخطاء البرمجية الحقيقية فقط ──
@@ -247,8 +288,8 @@ class SelfHealingEngine {
           company_code: context.companyCode || '',
           user_role: context.userRole || 'self_healing_agent'
         })
-      }).catch(() => {});
-    } catch {}
+      }).catch(() => { });
+    } catch { }
   }
 
   /**

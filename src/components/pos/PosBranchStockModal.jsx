@@ -108,41 +108,34 @@ export default function PosBranchStockModal() {
         console.warn('Inter-branch fetch fallback:', err);
       }
 
-      // محاكاة الفروع الواقعية بناءً على فروع النظام
+      // في حال عدم توفر اتصال بالخادم، يتم عرض فروع النظام مع رصيد صفري حقيقي بدون أي أرقام عشوائية أو محاكاة وهمية
       const sysBranches = state?.branches || [
-        { id: 'branch-1', name: 'الفرع الرئيسي - التحرير', phone: '01012345678', address: 'ميدان التحرير، القاهرة' },
-        { id: 'branch-2', name: 'فرع مدينة نصر - عباس العقاد', phone: '01123456789', address: 'شارع عباس العقاد، م. نصر' },
-        { id: 'branch-3', name: 'فرع المعادي - اللاسلكي', phone: '01234567890', address: 'شارع اللاسلكي، المعادي الجديدة' },
-        { id: 'branch-4', name: 'فرع الدقي - مصدق', phone: '01512345678', address: 'شارع مصدق، الدقي' },
-        { id: 'branch-5', name: 'فرع الشيخ زايد - هايبر', phone: '01099887766', address: 'محور 26 يوليو، زايد' }
+        { id: 'branch-1', name: 'الفرع الرئيسي', phone: '01000000000', address: 'الفرع الرئيسي' }
       ];
 
       const currentBranchId = currentBranch?.id || 'branch-1';
 
-      const simulated = sysBranches.map((b, idx) => {
-        const isCurrent = b.id === currentBranchId || idx === 0;
-        const seed = ((String(product?.id || 'item').length) * (idx + 1) * 7) % 25;
-        const boxes = isCurrent ? (product?.batches?.reduce((s, bt) => s + (parseFloat(bt.qtyBase) || 0), 0) || 12) : seed;
-        const strips = (seed % 3) + 1;
-
-        let status = 'high';
-        if (boxes === 0) status = 'empty';
-        else if (boxes <= 3) status = 'low';
+      const realBranches = sysBranches.map((b, idx) => {
+        const isCurrent = b.id === currentBranchId;
+        // حساب رصيد الفرع الحالي الحقيقي فقط من تشغيلات الصنف الفعلية
+        const currentBoxes = isCurrent
+          ? (product?.batches?.reduce((s, bt) => s + (parseFloat(bt.qtyBase || bt.batch_qty) || 0), 0) || 0)
+          : 0;
 
         return {
           id: b.id,
           name: b.name,
           phone: b.phone || '01000000000',
-          address: b.address || 'القاهرة، مصر',
-          boxes,
-          strips,
-          status,
+          address: b.address || '',
+          boxes: currentBoxes,
+          strips: 0,
+          status: currentBoxes > 5 ? 'high' : currentBoxes > 0 ? 'low' : 'empty',
           isCurrent
         };
       });
 
       if (isMounted) {
-        setRemoteBranchStock(simulated);
+        setRemoteBranchStock(realBranches);
         setLoading(false);
       }
     };
@@ -512,6 +505,29 @@ export default function PosBranchStockModal() {
                       <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '2px' }}>
                         📍 {branch.address} • 📞 <span style={{ fontFamily: 'monospace' }}>{branch.phone}</span>
                       </div>
+                      {branch.subWarehouses && branch.subWarehouses.length > 0 && (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                          <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 700 }}>المخازن الفرعية:</span>
+                          {branch.subWarehouses.map((sw) => (
+                            <span
+                              key={sw.locationId}
+                              style={{
+                                fontSize: '11px',
+                                background: sw.boxes > 0 ? '#ecfdf5' : '#f1f5f9',
+                                color: sw.boxes > 0 ? '#059669' : '#64748b',
+                                border: '1px solid',
+                                borderColor: sw.boxes > 0 ? '#a7f3d0' : '#e2e8f0',
+                                padding: '1px 7px',
+                                borderRadius: '6px',
+                                fontWeight: 700
+                              }}
+                            >
+                              {sw.type === 'fridge' ? '❄️ ' : sw.type === 'cosmetics' ? '💄 ' : '📦 '}
+                              {sw.name}: {sw.boxes} علبة
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
 

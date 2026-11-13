@@ -9,6 +9,117 @@ import AndroidSettingsModal from '../modals/AndroidSettingsModal';
 import OwnerOverrideModal from '../common/OwnerOverrideModal';
 import { useData } from '../../context/DataContext';
 
+// ── تحميل استباقي ذكي وخامل لأقسام النظام مع منع التكرار وإلغاء الاستدعاءات العشوائية ──
+let prefetchDebounceTimer = null;
+const preloadedTabsSet = new Set();
+
+const preloadTabModule = (targetTab) => {
+  if (!targetTab || preloadedTabsSet.has(targetTab)) return;
+  preloadedTabsSet.add(targetTab);
+  try {
+    switch (targetTab) {
+      case 'payroll':
+      case 'payroll-group':
+        import('../payroll/PayrollModule');
+        break;
+      case 'employees':
+      case 'attendance':
+      case 'electronic-attendance':
+      case 'roster':
+        import('../employees/EmployeesHubModule');
+        break;
+      case 'branches':
+        import('../branches/BranchManagementModule');
+        break;
+      case 'requests':
+        import('../requests/RequestsModule');
+        break;
+      case 'leaves-tracking':
+        import('../leaves/LeavesTrackingModule');
+        break;
+      case 'adjustments-module':
+        import('../adjustments/AdjustmentsModule');
+        break;
+      case 'settings':
+        import('../settings/SettingsModule');
+        break;
+      default:
+        break;
+    }
+  } catch { }
+};
+
+const scheduleTabPreload = (targetTab) => {
+  if (!targetTab || preloadedTabsSet.has(targetTab)) return;
+  if (prefetchDebounceTimer) clearTimeout(prefetchDebounceTimer);
+  prefetchDebounceTimer = setTimeout(() => {
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      window.requestIdleCallback(() => preloadTabModule(targetTab), { timeout: 3000 });
+    } else {
+      preloadTabModule(targetTab);
+    }
+  }, 600);
+};
+
+const cancelTabPreload = () => {
+  if (prefetchDebounceTimer) {
+    clearTimeout(prefetchDebounceTimer);
+    prefetchDebounceTimer = null;
+  }
+};
+
+// ── مكون ذري فائق الأداء لعرض التوقيت اللحظي دون إعادة رسم شريط القوائم والغلاف الرئيسي ──
+const DesktopLiveClockBadge = React.memo(function DesktopLiveClockBadge({ variant = 'full' }) {
+  const liveTime = useLiveRealTime(1000);
+
+  if (variant === 'compact') {
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }} title={liveTime.isServerSynced ? '🌐 التوقيت الفعلي الموثق من الخادم' : '⏱️ التوقيت المباشر'}>
+        <span style={{
+          width: '6px',
+          height: '6px',
+          borderRadius: '50%',
+          background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b'
+        }} />
+        <span style={{ fontWeight: 800, fontFamily: 'monospace', color: 'var(--primary)' }}>
+          ⏰ {liveTime.formatted12Time}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{
+      display: 'flex',
+      alignItems: 'center',
+      gap: '8px',
+      padding: '4px 10px',
+      background: 'var(--surface-muted)',
+      borderRadius: '8px',
+      border: '1px solid var(--border)',
+      fontSize: '11.5px',
+      boxShadow: '0 2px 5px rgba(0,0,0,0.03)'
+    }} title={liveTime.isServerSynced ? '🌐 التوقيت الفعلي الموثق من الخادم' : '⏱️ التوقيت المباشر'}>
+      <span style={{
+        width: '7px',
+        height: '7px',
+        borderRadius: '50%',
+        background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b',
+        boxShadow: liveTime.isServerSynced ? '0 0 6px #22c55e' : 'none',
+        flexShrink: 0
+      }} />
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: '1.2' }}>
+        <span style={{ fontWeight: 'bold', color: 'var(--primary)', fontFamily: 'monospace', fontSize: '11.5px' }}>
+          ⏰ {liveTime.formatted12Time}
+        </span>
+        <span style={{ color: 'var(--text-muted)', fontSize: '10px' }}>
+          {liveTime.fullArabicDate}
+        </span>
+      </div>
+    </div>
+  );
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 🌟 ADAPTIVE DROPDOWN ITEM WITH SMART BIDIRECTIONAL FLYOUT (Anti-Clipping Engine)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -117,27 +228,26 @@ function DesktopNavDropdownItem({
           background: isFocused
             ? 'rgba(16, 185, 129, 0.1)'
             : isChildActive
-            ? 'var(--primary-light)'
-            : isFlyoutOpen
-            ? 'var(--hover)'
-            : 'transparent',
+              ? 'var(--primary-light)'
+              : isFlyoutOpen
+                ? 'var(--hover)'
+                : 'transparent',
           boxShadow: isFocused ? '0 0 0 2.5px rgba(16, 185, 129, 0.25), 0 2px 8px rgba(0, 0, 0, 0.08)' : 'none',
           color: 'var(--text, #1e293b)',
           cursor: 'pointer',
           textAlign: 'right',
           width: '100%',
-          transition: 'all 0.15s ease',
+          transition: 'background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease',
           outline: 'none'
         }}
-        onMouseEnter={(e) => {
-          if (!isChildActive && !isFlyoutOpen && !isFocused) {
-            e.currentTarget.style.background = 'var(--hover)';
-          }
+        onMouseEnter={() => {
+          scheduleTabPreload(child.targetTab || child.id);
         }}
-        onMouseLeave={(e) => {
-          if (!isChildActive && !isFlyoutOpen && !isFocused) {
-            e.currentTarget.style.background = 'transparent';
-          }
+        onTouchStart={() => {
+          preloadTabModule(child.targetTab || child.id);
+        }}
+        onMouseLeave={() => {
+          cancelTabPreload();
         }}
       >
         <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
@@ -281,23 +391,20 @@ function DesktopNavDropdownItem({
                   background: isSubFocused
                     ? 'rgba(16, 185, 129, 0.1)'
                     : isSubChildActive
-                    ? 'var(--primary-light)'
-                    : 'transparent',
+                      ? 'var(--primary-light)'
+                      : 'transparent',
                   boxShadow: isSubFocused ? '0 0 0 2.5px rgba(16, 185, 129, 0.25), 0 2px 8px rgba(0, 0, 0, 0.08)' : 'none',
                   color: 'var(--text, #1e293b)',
                   cursor: 'pointer',
                   textAlign: 'right',
                   width: '100%',
-                  transition: 'all 0.15s ease',
+                  transition: 'background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease',
                   outline: 'none'
                 }}
-                onMouseEnter={(e) => {
+                onMouseEnter={() => {
                   onFlyoutSubHover?.(subIdx);
-                  if (!isSubChildActive && !isSubFocused) e.currentTarget.style.background = 'var(--hover)';
                 }}
-                onMouseLeave={(e) => {
-                  if (!isSubChildActive && !isSubFocused) e.currentTarget.style.background = 'transparent';
-                }}
+                onMouseLeave={() => {}}
               >
                 <span style={{ fontSize: '17px', marginTop: '1px', flexShrink: 0 }}>
                   {subChild.icon}
@@ -382,10 +489,12 @@ function DesktopNavDropdown({
 
   const itemButtonRefs = useRef([]);
   const flyoutButtonRefs = useRef([]);
+  const isKeyboardNavRef = useRef(false);
 
   // Reset keyboard focus index on dropdown open
   useEffect(() => {
     if (isOpen) {
+      isKeyboardNavRef.current = false;
       setFocusedChildIndex(0);
       setIsFlyoutFocused(false);
       setFocusedFlyoutIndex(0);
@@ -422,9 +531,10 @@ function DesktopNavDropdown({
     return () => window.removeEventListener('resize', adjustDropdown);
   }, [isOpen]);
 
-  // Scroll active item into view and set focus
+  // Scroll active item into view and set focus ONLY if keyboard navigating
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !isKeyboardNavRef.current) return;
+    isKeyboardNavRef.current = false;
     if (isFlyoutFocused) {
       flyoutButtonRefs.current[focusedFlyoutIndex]?.scrollIntoView({ block: 'nearest' });
       flyoutButtonRefs.current[focusedFlyoutIndex]?.focus();
@@ -457,6 +567,10 @@ function DesktopNavDropdown({
 
       const children = menu.children || [];
       if (!children.length) return;
+
+      if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+        isKeyboardNavRef.current = true;
+      }
 
       if (isFlyoutFocused) {
         const activeChild = children[focusedChildIndex];
@@ -597,6 +711,7 @@ function DesktopNavDropdown({
             buttonRef={(el) => (itemButtonRefs.current[index] = el)}
             flyoutButtonRefs={flyoutButtonRefs}
             onHover={() => {
+              isKeyboardNavRef.current = false;
               setFocusedChildIndex(index);
               setIsFlyoutFocused(false);
               if (hasSubChildren) setHoveredFlyoutId(child.id);
@@ -658,7 +773,6 @@ export default function DesktopLayout({
   setAdminCustomTo,
   children
 }) {
-  const liveTime = useLiveRealTime(1000);
   const { state } = useData();
 
   const pendingFinancesCount = useMemo(() => {
@@ -1135,7 +1249,7 @@ export default function DesktopLayout({
 
   useEffect(() => {
     if (isDesktop && window.desktopAPI?.isMaximized) {
-      window.desktopAPI.isMaximized().then(setIsWindowMaximized).catch(() => {});
+      window.desktopAPI.isMaximized().then(setIsWindowMaximized).catch(() => { });
     }
   }, [isDesktop]);
 
@@ -1144,7 +1258,7 @@ export default function DesktopLayout({
       window.desktopAPI.maximizeWindow();
       setTimeout(() => {
         if (window.desktopAPI?.isMaximized) {
-          window.desktopAPI.isMaximized().then(setIsWindowMaximized).catch(() => {});
+          window.desktopAPI.isMaximized().then(setIsWindowMaximized).catch(() => { });
         }
       }, 120);
     }
@@ -1321,6 +1435,14 @@ export default function DesktopLayout({
           label: 'مبيعات الفروع والتارجت',
           icon: '📈',
           desc: 'تسجيل ومتابعة مبيعات الصيدليات اليومية، التارجت، والفرع المتصدر'
+        },
+        {
+          id: 'branches:punches_timeline',
+          targetTab: 'branches',
+          targetSubTab: 'punches_timeline',
+          label: 'متابعة بصمات الفرع',
+          icon: '⏱️',
+          desc: 'المخطط الزمني للبصمات اليومية، تداخل الورديات (Overlap)، وساعات العمل'
         }
       ]
     },
@@ -2002,8 +2124,8 @@ export default function DesktopLayout({
 
       const activeEl = document.activeElement;
       const isInput = activeEl && (
-        activeEl.tagName === 'INPUT' || 
-        activeEl.tagName === 'TEXTAREA' || 
+        activeEl.tagName === 'INPUT' ||
+        activeEl.tagName === 'TEXTAREA' ||
         activeEl.isContentEditable ||
         activeEl.tagName === 'SELECT'
       );
@@ -2031,7 +2153,7 @@ export default function DesktopLayout({
     let win = null;
     try {
       win = window.open(kioskUrl, '_blank');
-    } catch {}
+    } catch { }
 
     if (!win || win.closed || typeof win.closed === 'undefined') {
       try {
@@ -2141,205 +2263,205 @@ export default function DesktopLayout({
     window.location.href = '/downloads/pharmacy-setup.exe';
   }, []);
 
-function handleMenuClick(menu) {
-  if (menu.downloadAction === 'android-app' || menu.id === 'download-android-app-branch') {
-    triggerAndroidApkDownload();
-    setOpenDropdown(null);
-    setHoveredFlyoutId(null);
-    return;
-  }
-  if (menu.downloadAction === 'windows-app' || menu.id === 'download-windows-app-branch') {
-    handleDownloadWindowsApp();
-    setOpenDropdown(null);
-    setHoveredFlyoutId(null);
-    return;
-  }
-if (menu.isSingle) {
-  if (menu.targetTab === 'outstock' || menu.id === 'outstock') {
-    const isOwnerSession = (currentRole === 'owner' || userProfile?.isOwner) || (() => {
-      try {
-        return localStorage.getItem('app_auth_role') === 'owner' ||
-               localStorage.getItem('app_owner_authenticated') === 'true' ||
-               sessionStorage.getItem('app_owner_authenticated') === 'true' ||
-               sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
-      } catch {
-        return false;
-      }
-    })();
-
-    if (currentRole === 'admin' && !isOwnerSession) {
+  function handleMenuClick(menu) {
+    if (menu.downloadAction === 'android-app' || menu.id === 'download-android-app-branch') {
+      triggerAndroidApkDownload();
       setOpenDropdown(null);
       setHoveredFlyoutId(null);
-      setOwnerAuthModalForOutstock(true);
       return;
     }
-  }
-  if (menu.targetTab === 'accounts' || menu.navigateToAccounts || menu.id === 'accounts') {
-    window.open(getPublicSystemUrl('/accounts'), '_blank');
-  } else if (menu.openInNewTab || menu.targetTab === 'pharmacy-archive') {
-    window.open(getPublicSystemUrl('/archive'), '_blank');
-  } else if (menu.targetTab === 'kiosk' || menu.id === 'kiosk') {
-    openKioskInNewTab();
-  } else {
-    if (menu.targetSubTab && setActiveSubTab) {
-      setActiveSubTab(menu.targetSubTab);
-    }
-    setActiveTab(menu.targetTab);
-  }
-  setOpenDropdown(null);
-  setHoveredFlyoutId(null);
-} else {
-  setOpenDropdown(prev => (prev === menu.id ? null : menu.id));
-  setHoveredFlyoutId(null);
-}
-};
-
-const handleSubItemClick = (subItem) => {
-  if (subItem.downloadAction === 'android-app' || subItem.id === 'download-android-app') {
-    triggerAndroidApkDownload();
-    setOpenDropdown(null);
-    setHoveredFlyoutId(null);
-    return;
-  }
-  if (subItem.downloadAction === 'windows-app' || subItem.id === 'download-windows-app') {
-    handleDownloadWindowsApp();
-    setOpenDropdown(null);
-    setHoveredFlyoutId(null);
-    return;
-  }
-  if (subItem.targetTab === 'outstock' || subItem.id === 'outstock') {
-    const isOwnerSession = (currentRole === 'owner' || userProfile?.isOwner) || (() => {
-      try {
-        return localStorage.getItem('app_auth_role') === 'owner' ||
-               localStorage.getItem('app_owner_authenticated') === 'true' ||
-               sessionStorage.getItem('app_owner_authenticated') === 'true' ||
-               sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
-      } catch {
-        return false;
-      }
-    })();
-
-    if (currentRole === 'admin' && !isOwnerSession) {
+    if (menu.downloadAction === 'windows-app' || menu.id === 'download-windows-app-branch') {
+      handleDownloadWindowsApp();
       setOpenDropdown(null);
       setHoveredFlyoutId(null);
-      setOwnerAuthModalForOutstock(true);
       return;
     }
-  }
-if (subItem.targetTab === 'accounts' || subItem.navigateToAccounts || subItem.id === 'accounts') {
-  window.open(getPublicSystemUrl('/accounts'), '_blank');
-  setOpenDropdown(null);
-  setHoveredFlyoutId(null);
-  return;
-}
-if (subItem.targetTab === 'kiosk' || subItem.id === 'kiosk') {
-  openKioskInNewTab();
-  setOpenDropdown(null);
-  setHoveredFlyoutId(null);
-  return;
-}
-if (subItem.openInNewTab || subItem.targetTab === 'pharmacy-archive') {
-  window.open(getPublicSystemUrl('/archive'), '_blank');
-  setOpenDropdown(null);
-  setHoveredFlyoutId(null);
-  return;
-}
-
-setActiveTab(subItem.targetTab);
-if (subItem.targetSubTab && setActiveSubTab) {
-  setActiveSubTab(subItem.targetSubTab);
-}
-if (subItem.posAction) {
-  setTimeout(() => {
-    window.dispatchEvent(new CustomEvent('pos:trigger-action', {
-      detail: { action: subItem.posAction }
-    }));
-  }, 60);
-}
-if (subItem.targetTab === 'requests' && subItem.filterType) {
-  try {
-    window.__lastRequestsFilterType = subItem.filterType;
-  } catch {}
-  setTimeout(() => {
-    window.dispatchEvent(new CustomEvent('requests:set-filter-type', {
-      detail: {
-        filterType: subItem.filterType,
-        inboxTab: 'pending'
-      }
-    }));
-  }, 40);
-}
-setOpenDropdown(null);
-setHoveredFlyoutId(null);
-};
-
-const navigateNextMenu = (currentIndex, keepDropdownOpen = false) => {
-  const cur = typeof currentIndex === 'number' ? currentIndex : focusedTopMenuIndex;
-  const nextIdx = (cur + 1) % currentMenuItems.length;
-  setFocusedTopMenuIndex(nextIdx);
-  setTimeout(() => {
-    topMenuRefs.current[nextIdx]?.focus();
-  }, 0);
-  const nextMenu = currentMenuItems[nextIdx];
-  if (keepDropdownOpen && nextMenu && !nextMenu.isSingle) {
-    setOpenDropdown(nextMenu.id);
-  } else {
-    setOpenDropdown(null);
-  }
-  setHoveredFlyoutId(null);
-};
-
-const navigatePrevMenu = (currentIndex, keepDropdownOpen = false) => {
-  const cur = typeof currentIndex === 'number' ? currentIndex : focusedTopMenuIndex;
-  const prevIdx = (cur - 1 + currentMenuItems.length) % currentMenuItems.length;
-  setFocusedTopMenuIndex(prevIdx);
-  setTimeout(() => {
-    topMenuRefs.current[prevIdx]?.focus();
-  }, 0);
-  const prevMenu = currentMenuItems[prevIdx];
-  if (keepDropdownOpen && prevMenu && !prevMenu.isSingle) {
-    setOpenDropdown(prevMenu.id);
-  } else {
-    setOpenDropdown(null);
-  }
-  setHoveredFlyoutId(null);
-};
-
-const handleTopMenuKeyDown = (e, menu, menuIndex) => {
-  if (e.key === 'ArrowDown') {
-    e.preventDefault();
-    if (!menu.isSingle) {
-      setOpenDropdown(menu.id);
-      setHoveredFlyoutId(null);
-      setTimeout(() => {
-        const firstChildBtn = document.querySelector('.desktop-dropdown-animate .desktop-menu-item-btn');
-        firstChildBtn?.focus();
-      }, 50);
-    } else {
-      handleMenuClick(menu);
-    }
-  } else if (e.key === 'ArrowLeft') {
-    // In RTL, ArrowLeft moves to next item (towards left)
-    e.preventDefault();
-    navigateNextMenu(menuIndex, Boolean(openDropdown));
-  } else if (e.key === 'ArrowRight') {
-    // In RTL, ArrowRight moves to previous item (towards right)
-    e.preventDefault();
-    navigatePrevMenu(menuIndex, Boolean(openDropdown));
-  } else if (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === ' ') {
-    e.preventDefault();
     if (menu.isSingle) {
-      handleMenuClick(menu);
+      if (menu.targetTab === 'outstock' || menu.id === 'outstock') {
+        const isOwnerSession = (currentRole === 'owner' || userProfile?.isOwner) || (() => {
+          try {
+            return localStorage.getItem('app_auth_role') === 'owner' ||
+              localStorage.getItem('app_owner_authenticated') === 'true' ||
+              sessionStorage.getItem('app_owner_authenticated') === 'true' ||
+              sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
+          } catch {
+            return false;
+          }
+        })();
+
+        if (currentRole === 'admin' && !isOwnerSession) {
+          setOpenDropdown(null);
+          setHoveredFlyoutId(null);
+          setOwnerAuthModalForOutstock(true);
+          return;
+        }
+      }
+      if (menu.targetTab === 'accounts' || menu.navigateToAccounts || menu.id === 'accounts') {
+        window.open(getPublicSystemUrl('/accounts'), '_blank');
+      } else if (menu.openInNewTab || menu.targetTab === 'pharmacy-archive') {
+        window.open(getPublicSystemUrl('/archive'), '_blank');
+      } else if (menu.targetTab === 'kiosk' || menu.id === 'kiosk') {
+        openKioskInNewTab();
+      } else {
+        if (menu.targetSubTab && setActiveSubTab) {
+          setActiveSubTab(menu.targetSubTab);
+        }
+        setActiveTab(menu.targetTab);
+      }
+      setOpenDropdown(null);
+      setHoveredFlyoutId(null);
     } else {
-      // If it has children, navigate directly to primary child page immediately
-      if (menu.children && menu.children.length > 0) {
-        handleSubItemClick(menu.children[0]);
+      setOpenDropdown(prev => (prev === menu.id ? null : menu.id));
+      setHoveredFlyoutId(null);
+    }
+  };
+
+  const handleSubItemClick = (subItem) => {
+    if (subItem.downloadAction === 'android-app' || subItem.id === 'download-android-app') {
+      triggerAndroidApkDownload();
+      setOpenDropdown(null);
+      setHoveredFlyoutId(null);
+      return;
+    }
+    if (subItem.downloadAction === 'windows-app' || subItem.id === 'download-windows-app') {
+      handleDownloadWindowsApp();
+      setOpenDropdown(null);
+      setHoveredFlyoutId(null);
+      return;
+    }
+    if (subItem.targetTab === 'outstock' || subItem.id === 'outstock') {
+      const isOwnerSession = (currentRole === 'owner' || userProfile?.isOwner) || (() => {
+        try {
+          return localStorage.getItem('app_auth_role') === 'owner' ||
+            localStorage.getItem('app_owner_authenticated') === 'true' ||
+            sessionStorage.getItem('app_owner_authenticated') === 'true' ||
+            sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
+        } catch {
+          return false;
+        }
+      })();
+
+      if (currentRole === 'admin' && !isOwnerSession) {
+        setOpenDropdown(null);
+        setHoveredFlyoutId(null);
+        setOwnerAuthModalForOutstock(true);
+        return;
+      }
+    }
+    if (subItem.targetTab === 'accounts' || subItem.navigateToAccounts || subItem.id === 'accounts') {
+      window.open(getPublicSystemUrl('/accounts'), '_blank');
+      setOpenDropdown(null);
+      setHoveredFlyoutId(null);
+      return;
+    }
+    if (subItem.targetTab === 'kiosk' || subItem.id === 'kiosk') {
+      openKioskInNewTab();
+      setOpenDropdown(null);
+      setHoveredFlyoutId(null);
+      return;
+    }
+    if (subItem.openInNewTab || subItem.targetTab === 'pharmacy-archive') {
+      window.open(getPublicSystemUrl('/archive'), '_blank');
+      setOpenDropdown(null);
+      setHoveredFlyoutId(null);
+      return;
+    }
+
+    setActiveTab(subItem.targetTab);
+    if (subItem.targetSubTab && setActiveSubTab) {
+      setActiveSubTab(subItem.targetSubTab);
+    }
+    if (subItem.posAction) {
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('pos:trigger-action', {
+          detail: { action: subItem.posAction }
+        }));
+      }, 60);
+    }
+    if (subItem.targetTab === 'requests' && subItem.filterType) {
+      try {
+        window.__lastRequestsFilterType = subItem.filterType;
+      } catch { }
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('requests:set-filter-type', {
+          detail: {
+            filterType: subItem.filterType,
+            inboxTab: 'pending'
+          }
+        }));
+      }, 40);
+    }
+    setOpenDropdown(null);
+    setHoveredFlyoutId(null);
+  };
+
+  const navigateNextMenu = (currentIndex, keepDropdownOpen = false) => {
+    const cur = typeof currentIndex === 'number' ? currentIndex : focusedTopMenuIndex;
+    const nextIdx = (cur + 1) % currentMenuItems.length;
+    setFocusedTopMenuIndex(nextIdx);
+    setTimeout(() => {
+      topMenuRefs.current[nextIdx]?.focus();
+    }, 0);
+    const nextMenu = currentMenuItems[nextIdx];
+    if (keepDropdownOpen && nextMenu && !nextMenu.isSingle) {
+      setOpenDropdown(nextMenu.id);
+    } else {
+      setOpenDropdown(null);
+    }
+    setHoveredFlyoutId(null);
+  };
+
+  const navigatePrevMenu = (currentIndex, keepDropdownOpen = false) => {
+    const cur = typeof currentIndex === 'number' ? currentIndex : focusedTopMenuIndex;
+    const prevIdx = (cur - 1 + currentMenuItems.length) % currentMenuItems.length;
+    setFocusedTopMenuIndex(prevIdx);
+    setTimeout(() => {
+      topMenuRefs.current[prevIdx]?.focus();
+    }, 0);
+    const prevMenu = currentMenuItems[prevIdx];
+    if (keepDropdownOpen && prevMenu && !prevMenu.isSingle) {
+      setOpenDropdown(prevMenu.id);
+    } else {
+      setOpenDropdown(null);
+    }
+    setHoveredFlyoutId(null);
+  };
+
+  const handleTopMenuKeyDown = (e, menu, menuIndex) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!menu.isSingle) {
+        setOpenDropdown(menu.id);
+        setHoveredFlyoutId(null);
+        setTimeout(() => {
+          const firstChildBtn = document.querySelector('.desktop-dropdown-animate .desktop-menu-item-btn');
+          firstChildBtn?.focus();
+        }, 50);
       } else {
         handleMenuClick(menu);
       }
+    } else if (e.key === 'ArrowLeft') {
+      // In RTL, ArrowLeft moves to next item (towards left)
+      e.preventDefault();
+      navigateNextMenu(menuIndex, Boolean(openDropdown));
+    } else if (e.key === 'ArrowRight') {
+      // In RTL, ArrowRight moves to previous item (towards right)
+      e.preventDefault();
+      navigatePrevMenu(menuIndex, Boolean(openDropdown));
+    } else if (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === ' ') {
+      e.preventDefault();
+      if (menu.isSingle) {
+        handleMenuClick(menu);
+      } else {
+        // If it has children, navigate directly to primary child page immediately
+        if (menu.children && menu.children.length > 0) {
+          handleSubItemClick(menu.children[0]);
+        } else {
+          handleMenuClick(menu);
+        }
+      }
     }
-  }
-};
+  };
 
   const getActiveBreadcrumb = () => {
     if (activeTab === 'owner-permissions') {
@@ -2381,2059 +2503,2029 @@ const handleTopMenuKeyDown = (e, menu, menuIndex) => {
     return { group: 'النظام', item: 'لوحة التحكم', icon: '📊' };
   };
 
-const breadcrumb = getActiveBreadcrumb();
-const profileName = userProfile?.name || ((currentRole === 'owner' || userProfile?.isOwner) ? '👑 المالك' : (currentRole === 'admin' ? 'الإدارة العليا' : (currentBranch?.name ? `مدير فرع - ${currentBranch.name}` : 'مدير الفرع')));
-const profileTitle = userProfile?.jobTitle || ((currentRole === 'owner' || userProfile?.isOwner) ? 'Super Root / Owner' : (currentRole === 'admin' ? 'المدير العام' : 'مدير الفرع'));
-const firstLetter = profileName.trim().charAt(0) || 'م';
+  const breadcrumb = getActiveBreadcrumb();
+  const profileName = userProfile?.name || ((currentRole === 'owner' || userProfile?.isOwner) ? '👑 المالك' : (currentRole === 'admin' ? 'الإدارة العليا' : (currentBranch?.name ? `مدير فرع - ${currentBranch.name}` : 'مدير الفرع')));
+  const profileTitle = userProfile?.jobTitle || ((currentRole === 'owner' || userProfile?.isOwner) ? 'Super Root / Owner' : (currentRole === 'admin' ? 'المدير العام' : 'مدير الفرع'));
+  const firstLetter = profileName.trim().charAt(0) || 'م';
 
-return (
-<div className="desktop-app-layout" style={{
-  display: 'flex',
-  flexDirection: 'column',
-  minHeight: '100vh',
-  background: 'var(--background)',
-  color: 'var(--text)',
-  fontFamily: "'Cairo', 'Tajawal', sans-serif"
-}}>
-
-  {isMobileScreen ? (
-    <header className="mobile-topbar" style={{
-      height: '50px',
-      background: 'var(--surface)',
-      borderBottom: '1px solid var(--border)',
+  return (
+    <div className="desktop-app-layout" style={{
       display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      padding: '0 12px',
-      position: 'sticky',
-      top: 0,
-      zIndex: 100,
-      boxShadow: '0 1px 4px rgba(0,0,0,0.04)'
+      flexDirection: 'column',
+      minHeight: '100vh',
+      background: 'var(--background)',
+      color: 'var(--text)',
+      fontFamily: "'Cairo', 'Tajawal', sans-serif"
     }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-        <button
-          type="button"
-          onClick={() => setIsMobileDrawerOpen(true)}
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--text)',
-            fontSize: '20px',
-            cursor: 'pointer',
-            padding: '4px 6px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center'
-          }}
-          title="فتح القائمة الرئيسية"
-        >
-          ☰
-        </button>
 
-        {orgSettings?.logoUrl ? (
-          <img
-            src={orgSettings.logoUrl}
-            alt="شعار المؤسسة"
-            style={{ width: '28px', height: '28px', borderRadius: '7px', objectFit: 'contain', background: '#fff', padding: '2px', border: '1px solid var(--border)', flexShrink: 0 }}
-          />
-        ) : (
-          <div style={{
-            width: '28px',
-            height: '28px',
-            borderRadius: '7px',
-            background: 'linear-gradient(135deg, #0d9488, #0f766e)',
-            color: '#fff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: '14px',
-            fontWeight: 900,
-            flexShrink: 0
-          }}>
-            🏥
-          </div>
-        )}
-
-        <span style={{ fontWeight: 800, fontSize: '13.5px', color: 'var(--text)', whiteSpace: 'nowrap' }}>
-          {currentRole === 'branch' ? `إدارة ${currentBranch?.name || 'الفرع'}` : ((orgSettings?.orgName && !orgSettings.orgName.includes('الموارد البشرية') && !orgSettings.orgName.includes('?')) ? orgSettings.orgName : 'نظام إدارة الصيدليات')}
-        </span>
-      </div>
-
-      <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-        {/* زر التبديل الموحد لمسارات العمل للموظف متعدد الصلاحيات على الهاتف */}
-        {canSwitchWorkspaces && (
-          <button
-            type="button"
-            onClick={() => window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: userProfile } }))}
-            style={{
-              border: '1px solid var(--primary, #0d9488)',
-              background: 'rgba(13, 148, 136, 0.12)',
-              color: 'var(--primary, #0d9488)',
-              padding: '4px 8px',
-              borderRadius: '7px',
-              cursor: 'pointer',
-              fontSize: '11px',
-              fontWeight: 800,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px'
-            }}
-            title="التبديل بين صفحاتك المعتمدة"
-          >
-            <span>🔄</span>
-            <span style={{ fontSize: '10.5px' }}>تبديل</span>
-          </button>
-        )}
-
-        <div style={{ position: 'relative' }} ref={notifDropdownRef}>
-          <button
-            type="button"
-            onClick={() => setIsNotifDropdownOpen(prev => !prev)}
-            style={{
-              position: 'relative',
-              border: isNotifDropdownOpen ? '1.5px solid var(--primary)' : '1px solid var(--border)',
-              background: isNotifDropdownOpen ? 'var(--primary-light)' : 'var(--surface)',
-              padding: '4px 7px',
-              borderRadius: '7px',
-              cursor: 'pointer',
-              fontSize: '13px',
-              color: 'var(--text)',
-              display: 'flex',
-              alignItems: 'center'
-            }}
-          >
-            <span>🔔</span>
-            {unreadNotificationsCount > 0 && (
-              <span style={{
-                background: 'var(--danger, #dc2626)',
-                color: '#fff',
-                padding: '1px 5px',
-                borderRadius: '99px',
-                fontSize: '9.5px',
-                fontWeight: 800,
-                marginRight: '2px'
-              }}>
-                {unreadNotificationsCount}
-              </span>
-            )}
-          </button>
-
-          {isNotifDropdownOpen && (
-            <div style={{
-              position: 'absolute',
-              top: 'calc(100% + 6px)',
-              left: 0,
-              width: '320px',
-              maxWidth: '92vw',
-              background: 'var(--surface)',
-              border: '1px solid var(--border)',
-              borderRadius: '12px',
-              boxShadow: '0 12px 35px rgba(0,0,0,0.18)',
-              zIndex: 1100,
-              overflow: 'hidden'
-            }}>
-              <div style={{
-                padding: '8px 12px',
-                background: 'var(--surface-muted)',
-                borderBottom: '1px solid var(--border)',
+      {isMobileScreen ? (
+        <header className="mobile-topbar" style={{
+          height: '50px',
+          background: 'var(--surface)',
+          borderBottom: '1px solid var(--border)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '0 12px',
+          position: 'sticky',
+          top: 0,
+          zIndex: 100,
+          boxShadow: '0 1px 4px rgba(0,0,0,0.04)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              type="button"
+              onClick={() => setIsMobileDrawerOpen(true)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--text)',
+                fontSize: '20px',
+                cursor: 'pointer',
+                padding: '4px 6px',
                 display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center'
-              }}>
-                <span style={{ fontWeight: 800, fontSize: '12.5px' }}>🔔 التنبيهات ({unreadNotificationsCount})</span>
-                {onMarkAllNotificationsRead && unreadNotificationsCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={onMarkAllNotificationsRead}
-                    style={{ background: 'none', border: 'none', color: 'var(--primary)', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}
-                  >
-                    ✓ تحديد الكل
-                  </button>
-                )}
-              </div>
-              <div style={{ maxHeight: '280px', overflowY: 'auto', padding: '4px' }}>
-                {(notifications || []).length === 0 ? (
-                  <div style={{ padding: '20px', textAlign: 'center', color: 'var(--muted)', fontSize: '12px' }}>
-                    🎉 لا توجد إشعارات حالياً
-                  </div>
-                ) : (
-                  (notifications || []).slice(0, 15).map(n => {
-                    const isUnread = !n.read;
-                    const handleItemClick = () => {
-                      if (isUnread && onMarkNotificationRead) onMarkNotificationRead(n.id);
-                      setIsNotifDropdownOpen(false);
-                      const target = getNotificationTarget(n, currentRole);
-                      if (setActiveTab) setActiveTab(target.tab);
-                      if (setActiveSubTab && target.subTab) {
-                        setActiveSubTab(target.subTab);
-                      }
-                      if (target.subTab === 'recruitment') {
-                        setTimeout(() => {
-                          window.dispatchEvent(new CustomEvent('recruitment:open-applicant', {
-                            detail: {
-                              applicationId: n.applicationId,
-                              applicantCode: n.applicantCode,
-                              applicantName: n.employeeName
-                            }
-                          }));
-                        }, 50);
-                      }
-                      if (target.tab === 'requests' || target.filterType) {
-                        const targetReqId = target.requestId || n.requestId || n.transactionId || n.id;
-                        setTimeout(() => {
-                          window.dispatchEvent(new CustomEvent('requests:set-filter-type', {
-                            detail: {
-                              filterType: target.filterType || 'all',
-                              inboxTab: 'pending',
-                              requestId: targetReqId,
-                              branchId: n.branchId,
-                              branchName: n.branchName
-                            }
-                          }));
-                        }, 70);
-                      }
-                    };
+                alignItems: 'center',
+                justifyContent: 'center'
+              }}
+              title="فتح القائمة الرئيسية"
+            >
+              ☰
+            </button>
 
-                    return (
-                      <div
-                        key={n.id}
-                        onClick={handleItemClick}
-                        style={{
-                          padding: '8px 10px',
-                          borderBottom: '1px solid var(--border-light, rgba(0,0,0,0.05))',
-                          display: 'flex',
-                          gap: '8px',
-                          alignItems: 'flex-start',
-                          background: isUnread ? 'rgba(13,148,136,0.05)' : 'transparent',
-                          cursor: 'pointer',
-                          transition: 'background 0.15s ease'
-                        }}
+            {orgSettings?.logoUrl ? (
+              <img
+                src={orgSettings.logoUrl}
+                alt="شعار المؤسسة"
+                style={{ width: '28px', height: '28px', borderRadius: '7px', objectFit: 'contain', background: '#fff', padding: '2px', border: '1px solid var(--border)', flexShrink: 0 }}
+              />
+            ) : (
+              <div style={{
+                width: '28px',
+                height: '28px',
+                borderRadius: '7px',
+                background: 'linear-gradient(135deg, #0d9488, #0f766e)',
+                color: '#fff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '14px',
+                fontWeight: 900,
+                flexShrink: 0
+              }}>
+                🏥
+              </div>
+            )}
+
+            <span style={{ fontWeight: 800, fontSize: '13.5px', color: 'var(--text)', whiteSpace: 'nowrap' }}>
+              {currentRole === 'branch' ? `إدارة ${currentBranch?.name || 'الفرع'}` : ((orgSettings?.orgName && !orgSettings.orgName.includes('الموارد البشرية') && !orgSettings.orgName.includes('?')) ? orgSettings.orgName : 'نظام إدارة الصيدليات')}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+            {/* زر التبديل الموحد لمسارات العمل للموظف متعدد الصلاحيات على الهاتف */}
+            {canSwitchWorkspaces && (
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: userProfile } }))}
+                style={{
+                  border: '1px solid var(--primary, #0d9488)',
+                  background: 'rgba(13, 148, 136, 0.12)',
+                  color: 'var(--primary, #0d9488)',
+                  padding: '4px 8px',
+                  borderRadius: '7px',
+                  cursor: 'pointer',
+                  fontSize: '11px',
+                  fontWeight: 800,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+                title="التبديل بين صفحاتك المعتمدة"
+              >
+                <span>🔄</span>
+                <span style={{ fontSize: '10.5px' }}>تبديل</span>
+              </button>
+            )}
+
+            <div style={{ position: 'relative' }} ref={notifDropdownRef}>
+              <button
+                type="button"
+                onClick={() => setIsNotifDropdownOpen(prev => !prev)}
+                style={{
+                  position: 'relative',
+                  border: isNotifDropdownOpen ? '1.5px solid var(--primary)' : '1px solid var(--border)',
+                  background: isNotifDropdownOpen ? 'var(--primary-light)' : 'var(--surface)',
+                  padding: '4px 7px',
+                  borderRadius: '7px',
+                  cursor: 'pointer',
+                  fontSize: '13px',
+                  color: 'var(--text)',
+                  display: 'flex',
+                  alignItems: 'center'
+                }}
+              >
+                <span>🔔</span>
+                {unreadNotificationsCount > 0 && (
+                  <span style={{
+                    background: 'var(--danger, #dc2626)',
+                    color: '#fff',
+                    padding: '1px 5px',
+                    borderRadius: '99px',
+                    fontSize: '9.5px',
+                    fontWeight: 800,
+                    marginRight: '2px'
+                  }}>
+                    {unreadNotificationsCount}
+                  </span>
+                )}
+              </button>
+
+              {isNotifDropdownOpen && (
+                <div style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 6px)',
+                  left: 0,
+                  width: '320px',
+                  maxWidth: '92vw',
+                  background: 'var(--surface)',
+                  border: '1px solid var(--border)',
+                  borderRadius: '12px',
+                  boxShadow: '0 12px 35px rgba(0,0,0,0.18)',
+                  zIndex: 1100,
+                  overflow: 'hidden'
+                }}>
+                  <div style={{
+                    padding: '8px 12px',
+                    background: 'var(--surface-muted)',
+                    borderBottom: '1px solid var(--border)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center'
+                  }}>
+                    <span style={{ fontWeight: 800, fontSize: '12.5px' }}>🔔 التنبيهات ({unreadNotificationsCount})</span>
+                    {onMarkAllNotificationsRead && unreadNotificationsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={onMarkAllNotificationsRead}
+                        style={{ background: 'none', border: 'none', color: 'var(--primary)', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}
                       >
-                        <span style={{ fontSize: '16px' }}>{n.icon || '🔔'}</span>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <h5 style={{ margin: 0, fontSize: '12px', fontWeight: isUnread ? 800 : 600 }}>{n.title || n.typeLabel || 'إشعار'}</h5>
-                            <div style={{ display: 'flex', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
-                              {isUnread && onMarkNotificationRead && (
-                                <button type="button" onClick={() => onMarkNotificationRead(n.id)} style={{ background: 'none', border: 'none', color: 'var(--primary)', fontSize: '10.5px', fontWeight: 'bold', cursor: 'pointer' }}>✓</button>
-                              )}
-                              {onDeleteNotification && (
-                                <button type="button" onClick={() => onDeleteNotification(n.id)} style={{ background: 'none', border: 'none', color: 'var(--muted)', fontSize: '11px', cursor: 'pointer' }}>🗑️</button>
-                              )}
+                        ✓ تحديد الكل
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ maxHeight: '280px', overflowY: 'auto', padding: '4px' }}>
+                    {(notifications || []).length === 0 ? (
+                      <div style={{ padding: '20px', textAlign: 'center', color: 'var(--muted)', fontSize: '12px' }}>
+                        🎉 لا توجد إشعارات حالياً
+                      </div>
+                    ) : (
+                      (notifications || []).slice(0, 15).map(n => {
+                        const isUnread = !n.read;
+                        const handleItemClick = () => {
+                          if (isUnread && onMarkNotificationRead) onMarkNotificationRead(n.id);
+                          setIsNotifDropdownOpen(false);
+                          const target = getNotificationTarget(n, currentRole);
+                          if (setActiveTab) setActiveTab(target.tab);
+                          if (setActiveSubTab && target.subTab) {
+                            setActiveSubTab(target.subTab);
+                          }
+                          if (target.subTab === 'recruitment') {
+                            setTimeout(() => {
+                              window.dispatchEvent(new CustomEvent('recruitment:open-applicant', {
+                                detail: {
+                                  applicationId: n.applicationId,
+                                  applicantCode: n.applicantCode,
+                                  applicantName: n.employeeName
+                                }
+                              }));
+                            }, 50);
+                          }
+                          if (target.tab === 'requests' || target.filterType) {
+                            const targetReqId = target.requestId || n.requestId || n.transactionId || n.id;
+                            setTimeout(() => {
+                              window.dispatchEvent(new CustomEvent('requests:set-filter-type', {
+                                detail: {
+                                  filterType: target.filterType || 'all',
+                                  inboxTab: 'pending',
+                                  requestId: targetReqId,
+                                  branchId: n.branchId,
+                                  branchName: n.branchName
+                                }
+                              }));
+                            }, 70);
+                          }
+                        };
+
+                        return (
+                          <div
+                            key={n.id}
+                            onClick={handleItemClick}
+                            style={{
+                              padding: '8px 10px',
+                              borderBottom: '1px solid var(--border-light, rgba(0,0,0,0.05))',
+                              display: 'flex',
+                              gap: '8px',
+                              alignItems: 'flex-start',
+                              background: isUnread ? 'rgba(13,148,136,0.05)' : 'transparent',
+                              cursor: 'pointer',
+                              transition: 'background 0.15s ease'
+                            }}
+                          >
+                            <span style={{ fontSize: '16px' }}>{n.icon || '🔔'}</span>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <h5 style={{ margin: 0, fontSize: '12px', fontWeight: isUnread ? 800 : 600 }}>{n.title || n.typeLabel || 'إشعار'}</h5>
+                                <div style={{ display: 'flex', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
+                                  {isUnread && onMarkNotificationRead && (
+                                    <button type="button" onClick={() => onMarkNotificationRead(n.id)} style={{ background: 'none', border: 'none', color: 'var(--primary)', fontSize: '10.5px', fontWeight: 'bold', cursor: 'pointer' }}>✓</button>
+                                  )}
+                                  {onDeleteNotification && (
+                                    <button type="button" onClick={() => onDeleteNotification(n.id)} style={{ background: 'none', border: 'none', color: 'var(--muted)', fontSize: '11px', cursor: 'pointer' }}>🗑️</button>
+                                  )}
+                                </div>
+                              </div>
+                              <p style={{ margin: '2px 0', fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.3 }}>{n.message || n.body || ''}</p>
                             </div>
                           </div>
-                          <p style={{ margin: '2px 0', fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.3 }}>{n.message || n.body || ''}</p>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-              {onClearReadNotifications && (notifications || []).some(n => n.read) && (
-                <div style={{ padding: '6px 10px', background: 'var(--surface-muted)', borderTop: '1px solid var(--border)', textAlign: 'center' }}>
-                  <button type="button" onClick={onClearReadNotifications} style={{ background: 'none', border: 'none', color: 'var(--danger)', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}>
-                    🗑️ مسح الإشعارات المقروءة
-                  </button>
+                        );
+                      })
+                    )}
+                  </div>
+                  {onClearReadNotifications && (notifications || []).some(n => n.read) && (
+                    <div style={{ padding: '6px 10px', background: 'var(--surface-muted)', borderTop: '1px solid var(--border)', textAlign: 'center' }}>
+                      <button type="button" onClick={onClearReadNotifications} style={{ background: 'none', border: 'none', color: 'var(--danger)', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}>
+                        🗑️ مسح الإشعارات المقروءة
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
-        </div>
 
-        <button
-          type="button"
-          onClick={toggleTheme}
-          style={{
-            border: '1px solid var(--border)',
-            background: 'var(--surface)',
-            padding: '4px 7px',
-            borderRadius: '7px',
-            cursor: 'pointer',
-            fontSize: '12px',
-            color: 'var(--text)'
-          }}
-        >
-          <span>{themeMode === 'dark' ? '☀️' : '🌙'}</span>
-        </button>
-
-        {/* زر ترس إعدادات وتخصيص تطبيق الأندرويد والهاتف */}
-        <button
-          type="button"
-          onClick={() => setIsAndroidSettingsOpen(true)}
-          style={{
-            border: '1px solid var(--border)',
-            background: 'var(--surface)',
-            padding: '4px 7px',
-            borderRadius: '7px',
-            cursor: 'pointer',
-            fontSize: '13px',
-            color: 'var(--text)',
-            display: 'flex',
-            alignItems: 'center',
-            lineHeight: 1
-          }}
-          title="إعدادات وتخصيص التطبيق وتكبير الخطوط"
-        >
-          ⚙️
-        </button>
-
-
-        <button
-          type="button"
-          onClick={() => {
-            window.dispatchEvent(new CustomEvent('app:lock-system'));
-          }}
-          title="قفل وإيقاف النظام مؤقتاً"
-          style={{
-            border: '1px solid var(--border)',
-            background: 'var(--surface)',
-            padding: '4px 7px',
-            borderRadius: '7px',
-            cursor: 'pointer',
-            fontSize: '12px',
-            color: 'var(--text)'
-          }}
-        >
-          <span>🔒</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onLogout}
-          style={{
-            border: '1px solid var(--danger-border, #fca5a5)',
-            background: 'var(--danger-light, #fee2e2)',
-            color: 'var(--danger, #dc2626)',
-            padding: '4px 7px',
-            borderRadius: '7px',
-            cursor: 'pointer',
-            fontSize: '12px',
-            fontWeight: 700,
-            display: 'flex',
-            alignItems: 'center'
-          }}
-        >
-          <span>🚪</span>
-        </button>
-      </div>
-    </header>
-  ) : (
-    <header className="desktop-titlebar fluent-acrylic-header app-draggable-region" style={{
-      height: '50px',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      padding: '0 18px',
-      userSelect: 'none',
-      zIndex: 100,
-      boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
-    }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }} className="app-no-drag">
-        {orgSettings?.logoUrl ? (
-          <img
-            src={orgSettings.logoUrl}
-            alt="شعار المؤسسة"
-            style={{ width: '32px', height: '32px', borderRadius: '8px', objectFit: 'contain', background: '#fff', padding: '2px', border: '1px solid var(--border)', flexShrink: 0 }}
-          />
-        ) : (
-          <div style={{
-            width: '32px',
-            height: '32px',
-            borderRadius: '8px',
-            background: 'linear-gradient(135deg, #0d9488, #0f766e)',
-            color: '#fff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: '16px',
-            fontWeight: 900,
-            boxShadow: '0 2px 6px rgba(13,148,136,0.3)',
-            flexShrink: 0
-          }}>
-            🏥
-          </div>
-        )}
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ fontWeight: 800, fontSize: '14px', color: 'var(--text)' }}>
-            {currentRole === 'branch' ? `إدارة ${currentBranch?.name || 'الفرع'}` : ((orgSettings?.orgName && !orgSettings.orgName.includes('الموارد البشرية') && !orgSettings.orgName.includes('?')) ? orgSettings.orgName : 'نظام إدارة الصيدليات')}
-          </span>
-
-          <span style={{ color: 'var(--border)', fontSize: '16px' }}>/</span>
-
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '7px',
-            padding: '2px 8px 2px 4px',
-            background: (currentRole === 'owner' || userProfile?.isOwner)
-              ? 'rgba(245, 158, 11, 0.1)'
-              : 'var(--surface-muted)',
-            borderRadius: '20px',
-            border: (currentRole === 'owner' || userProfile?.isOwner)
-              ? '1px solid rgba(245, 158, 11, 0.3)'
-              : '1px solid var(--border)'
-          }}>
-            <div style={{
-              width: '26px',
-              height: '26px',
-              borderRadius: '50%',
-              background: (currentRole === 'owner' || userProfile?.isOwner)
-                ? 'linear-gradient(135deg, #fbbf24 0%, #d97706 100%)'
-                : 'var(--primary-light)',
-              color: (currentRole === 'owner' || userProfile?.isOwner) ? '#ffffff' : 'var(--primary)',
-              border: (currentRole === 'owner' || userProfile?.isOwner)
-                ? '1.5px solid #fef3c7'
-                : '1.5px solid var(--primary)',
-              boxShadow: (currentRole === 'owner' || userProfile?.isOwner)
-                ? '0 0 8px rgba(245, 158, 11, 0.4)'
-                : 'none',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 800,
-              fontSize: (currentRole === 'owner' || userProfile?.isOwner) ? '13px' : '11px',
-              overflow: 'hidden'
-            }}>
-              {userProfile?.photoUrl ? (
-                <img src={userProfile.photoUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-              ) : (
-                (currentRole === 'owner' || userProfile?.isOwner) ? '👑' : firstLetter
-              )}
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.15 }}>
-              <span style={{
-                fontSize: '11.5px',
-                fontWeight: 800,
-                color: (currentRole === 'owner' || userProfile?.isOwner) ? '#b45309' : 'var(--text)'
-              }}>
-                {(currentRole === 'owner' || userProfile?.isOwner) ? '👑 المالك (Owner)' : (currentRole === 'admin' ? '🛡️ الإدارة العليا (Admin)' : profileName)}
-              </span>
-              <span style={{
-                fontSize: '9.5px',
-                color: (currentRole === 'owner' || userProfile?.isOwner) ? '#d97706' : 'var(--muted)',
-                fontWeight: (currentRole === 'owner' || userProfile?.isOwner) ? 700 : 500
-              }}>
-                {(currentRole === 'owner' || userProfile?.isOwner) ? 'كامل الصلاحيات (دون قيود)' : (currentRole === 'admin' ? 'خاضع لتصريح المالك للأقفال' : profileTitle)}
-              </span>
-            </div>
-          </div>
-
-          {/* زر التبديل السريع للمالك بين الأنظمة الأربعة */}
-          {(currentRole === 'owner' || userProfile?.isOwner) && (
             <button
               type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('app:open-owner-launchpad'))}
+              onClick={toggleTheme}
               style={{
-                background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-                color: '#ffffff',
-                border: 'none',
-                padding: '4px 10px',
-                borderRadius: '8px',
-                fontSize: '11px',
-                fontWeight: 800,
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+                padding: '4px 7px',
+                borderRadius: '7px',
                 cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                boxShadow: '0 2px 6px rgba(245, 158, 11, 0.35)',
-                transition: 'transform 0.15s'
-              }}
-              title="فتح بوابة قيادة المالك للتبديل بين الأنظمة الأربعة"
-            >
-              <span>🔀</span>
-              <span>تبديل المنظومة</span>
-            </button>
-          )}
-
-          {/* زر تبديل مسار العمل للموظف متعدد الصلاحيات */}
-          {canSwitchWorkspaces && (
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: userProfile } }))}
-              style={{
-                background: 'rgba(13, 148, 136, 0.12)',
-                color: 'var(--primary, #0d9488)',
-                border: '1px solid var(--primary, #0d9488)',
-                padding: '4px 10px',
-                borderRadius: '8px',
-                fontSize: '11px',
-                fontWeight: 800,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-              title="التبديل بين صفحاتك المعتمدة"
-            >
-              <span>🔄</span>
-              <span>تبديل صفحتي</span>
-            </button>
-          )}
-
-          <span style={{ color: 'var(--border)', fontSize: '16px' }}>/</span>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: 'var(--muted)' }}>
-            <span>{breadcrumb.icon}</span>
-            <span style={{ fontWeight: 700, color: 'var(--primary)' }}>{breadcrumb.group}</span>
-            {breadcrumb.item && (
-              <>
-                <span style={{ fontSize: '11px' }}>›</span>
-                <span style={{ fontWeight: 600, color: 'var(--text)' }}>{breadcrumb.item}</span>
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }} className="app-no-drag">
-        {/* Live Sync Status & Manual Sync Button */}
-        <div
-          className={`desktop-sync-pill ${isOffline ? 'offline' : isSyncing ? 'syncing' : 'synced'}`}
-          title={isOffline ? 'وضع عدم الاتصال: المنظومة تعمل محلياً وتتأهب لعودة الإنترنت' : `حالة المزامنة السحابية ${lastSyncTime ? `(آخر مزامنة: ${lastSyncTime})` : ''}`}
-          style={{ padding: '3px 8px', gap: '6px' }}
-        >
-          <span className={`status-pulse-dot ${isOffline ? 'offline' : isSyncing ? 'syncing' : 'online'}`} />
-
-          {isOffline ? (
-            <span style={{ fontWeight: 800, fontSize: '11px' }}>
-              📴 {pendingSyncCount > 0 && `(${pendingSyncCount})`}
-            </span>
-          ) : isSyncing ? (
-            <span style={{ fontWeight: 800, fontSize: '11px' }}>
-              ☁️
-            </span>
-          ) : null}
-
-          {onTriggerSync && (
-            <button
-              type="button"
-              onClick={onTriggerSync}
-              disabled={isSyncing}
-              title={`مزامنة لحظية فورية ${lastSyncTime ? `(آخر مزامنة: ${lastSyncTime})` : ''}`}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                padding: '2px 4px',
-                borderRadius: '6px',
-                border: 'none',
-                background: 'transparent',
-                color: 'inherit',
                 fontSize: '12px',
-                cursor: isSyncing ? 'wait' : 'pointer',
-                transition: 'all 0.15s ease'
+                color: 'var(--text)'
               }}
             >
-              <span style={{ fontSize: '12px', display: 'inline-block', animation: isSyncing ? 'spin 1s linear infinite' : 'none' }}>🔄</span>
+              <span>{themeMode === 'dark' ? '☀️' : '🌙'}</span>
             </button>
-          )}
-        </div>
 
-        <div style={{
+            {/* زر ترس إعدادات وتخصيص تطبيق الأندرويد والهاتف */}
+            <button
+              type="button"
+              onClick={() => setIsAndroidSettingsOpen(true)}
+              style={{
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+                padding: '4px 7px',
+                borderRadius: '7px',
+                cursor: 'pointer',
+                fontSize: '13px',
+                color: 'var(--text)',
+                display: 'flex',
+                alignItems: 'center',
+                lineHeight: 1
+              }}
+              title="إعدادات وتخصيص التطبيق وتكبير الخطوط"
+            >
+              ⚙️
+            </button>
+
+
+            <button
+              type="button"
+              onClick={() => {
+                window.dispatchEvent(new CustomEvent('app:lock-system'));
+              }}
+              title="قفل وإيقاف النظام مؤقتاً"
+              style={{
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+                padding: '4px 7px',
+                borderRadius: '7px',
+                cursor: 'pointer',
+                fontSize: '12px',
+                color: 'var(--text)'
+              }}
+            >
+              <span>🔒</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onLogout}
+              style={{
+                border: '1px solid var(--danger-border, #fca5a5)',
+                background: 'var(--danger-light, #fee2e2)',
+                color: 'var(--danger, #dc2626)',
+                padding: '4px 7px',
+                borderRadius: '7px',
+                cursor: 'pointer',
+                fontSize: '12px',
+                fontWeight: 700,
+                display: 'flex',
+                alignItems: 'center'
+              }}
+            >
+              <span>🚪</span>
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="desktop-titlebar fluent-acrylic-header app-draggable-region" style={{
+          height: '50px',
           display: 'flex',
           alignItems: 'center',
-          gap: '8px',
-          background: 'var(--surface)',
-          padding: '3px 10px',
-          borderRadius: '8px',
-          border: '1px solid var(--border)',
-          fontSize: '11.5px',
-          boxShadow: '0 2px 5px rgba(0,0,0,0.03)'
-        }} title={liveTime.isServerSynced ? '🌐 التوقيت الفعلي الموثق من الخادم' : '⏱️ التوقيت المباشر'}>
-          <span style={{
-            width: '7px',
-            height: '7px',
-            borderRadius: '50%',
-            background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b',
-            boxShadow: liveTime.isServerSynced ? '0 0 6px #22c55e' : 'none',
-            flexShrink: 0
-          }} />
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: '1.2' }}>
-            <span style={{ fontWeight: 'bold', color: 'var(--primary)', fontFamily: 'monospace', fontSize: '11.5px' }}>
-              ⏰ {liveTime.formatted12Time}
-            </span>
-            <span style={{ color: 'var(--text-muted)', fontSize: '10px' }}>
-              {liveTime.fullArabicDate}
-            </span>
-          </div>
-        </div>
-
-        {setAdminFilterMode && (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            background: 'var(--surface-muted)',
-            padding: '3px 8px',
-            borderRadius: '8px',
-            border: '1px solid var(--border)'
-          }}>
-            <select
-              value={adminFilterMode}
-              onChange={(e) => setAdminFilterMode(e.target.value)}
-              style={{
-                padding: '3px 6px',
-                borderRadius: '6px',
-                border: '1px solid var(--border)',
-                fontSize: '11.5px',
-                fontWeight: 'bold',
-                background: 'var(--surface)',
-                color: 'var(--text)',
-                cursor: 'pointer'
-              }}
-            >
-              <option value="month">📅 دورة الرواتب</option>
-              <option value="custom">📆 فترة مخصصة</option>
-            </select>
-
-            {adminFilterMode === 'month' ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                {setMonthPicker && (
-                  <input
-                    type="month"
-                    value={monthPicker}
-                    onChange={(e) => setMonthPicker(e.target.value)}
-                    style={{
-                      padding: '2px 6px',
-                      borderRadius: '6px',
-                      border: '1px solid var(--border)',
-                      fontSize: '11.5px',
-                      fontWeight: 'bold',
-                      background: 'var(--surface)',
-                      color: 'var(--text)'
-                    }}
-                  />
-                )}
-              </div>
+          justifyContent: 'space-between',
+          padding: '0 18px',
+          userSelect: 'none',
+          zIndex: 100,
+          boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }} className="app-no-drag">
+            {orgSettings?.logoUrl ? (
+              <img
+                src={orgSettings.logoUrl}
+                alt="شعار المؤسسة"
+                style={{ width: '32px', height: '32px', borderRadius: '8px', objectFit: 'contain', background: '#fff', padding: '2px', border: '1px solid var(--border)', flexShrink: 0 }}
+              />
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}>
-                <input
-                  type="date"
-                  value={adminCustomFrom}
-                  onChange={(e) => setAdminCustomFrom?.(e.target.value)}
-                  style={{
-                    padding: '2px 4px',
-                    borderRadius: '6px',
-                    border: '1px solid var(--border)',
-                    fontSize: '10.5px',
-                    background: 'var(--surface)',
-                    color: 'var(--text)'
-                  }}
-                />
-                <span>إلى</span>
-                <input
-                  type="date"
-                  value={adminCustomTo}
-                  onChange={(e) => setAdminCustomTo?.(e.target.value)}
-                  style={{
-                    padding: '2px 4px',
-                    borderRadius: '6px',
-                    border: '1px solid var(--border)',
-                    fontSize: '10.5px',
-                    background: 'var(--surface)',
-                    color: 'var(--text)'
-                  }}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {onExportExcel && (
-          <button
-            type="button"
-            onClick={onExportExcel}
-            title="تصدير كشف الرواتب Excel"
-            style={{
-              background: 'var(--success-light)',
-              color: 'var(--success-dark)',
-              border: '1px solid var(--success-border)',
-              padding: '5px 10px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              fontWeight: 700,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '5px',
-              cursor: 'pointer',
-              transition: 'all 0.15s'
-            }}
-          >
-            <span>📥</span>
-            <span>تصدير Excel</span>
-          </button>
-        )}
-
-        <div style={{ position: 'relative' }} ref={notifDropdownRef}>
-          <button
-            type="button"
-            onClick={() => setIsNotifDropdownOpen(prev => !prev)}
-            title="الإشعارات والتنبيهات"
-            style={{
-              position: 'relative',
-              border: isNotifDropdownOpen ? '1.5px solid var(--primary)' : '1px solid var(--border)',
-              background: isNotifDropdownOpen || activeTab === 'notifications' ? 'var(--primary-light)' : 'var(--surface)',
-              padding: '5px 9px',
-              borderRadius: '8px',
-              cursor: 'pointer',
-              fontSize: '13px',
-              color: 'var(--text)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px',
-              transition: 'all 0.15s ease'
-            }}
-          >
-            <span>🔔</span>
-            {unreadNotificationsCount > 0 && (
-              <span style={{
-                background: 'var(--danger)',
+              <div style={{
+                width: '32px',
+                height: '32px',
+                borderRadius: '8px',
+                background: 'linear-gradient(135deg, #0d9488, #0f766e)',
                 color: '#fff',
-                padding: '1px 5px',
-                borderRadius: '99px',
-                fontSize: '10px',
-                fontWeight: 800,
-                boxShadow: '0 1px 3px rgba(220,38,38,0.4)'
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '16px',
+                fontWeight: 900,
+                boxShadow: '0 2px 6px rgba(13,148,136,0.3)',
+                flexShrink: 0
               }}>
-                {unreadNotificationsCount}
-              </span>
+                🏥
+              </div>
             )}
-          </button>
 
-          {isNotifDropdownOpen && (
-            <div
-              style={{
-                position: 'absolute',
-                top: 'calc(100% + 8px)',
-                left: 0,
-                width: '390px',
-                maxWidth: '94vw',
-                background: 'var(--surface, #ffffff)',
-                border: '1px solid var(--border, #e2e8f0)',
-                borderRadius: '12px',
-                boxShadow: '0 15px 35px rgba(0,0,0,0.18)',
-                zIndex: 1000,
-                overflow: 'hidden',
-                direction: 'rtl',
-                fontFamily: "'Cairo', 'Tajawal', sans-serif"
-              }}
-            >
-              {/* ⚡ تبويبات فصل إشعارات النظام عن إشعارات الطلبات */}
-              <div
-                style={{
-                  display: 'flex',
-                  borderBottom: '1px solid var(--border, #e2e8f0)',
-                  background: 'var(--surface-muted, #f8fafc)'
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setNotifDropdownTab('system')}
-                  style={{
-                    flex: 1,
-                    padding: '10px 8px',
-                    border: 'none',
-                    borderBottom: notifDropdownTab === 'system' ? '3px solid var(--primary, #0f766e)' : '3px solid transparent',
-                    background: notifDropdownTab === 'system' ? 'var(--surface, #ffffff)' : 'transparent',
-                    color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : 'var(--muted, #64748b)',
-                    fontWeight: notifDropdownTab === 'system' ? 800 : 600,
-                    fontSize: '12.5px',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '6px',
-                    transition: 'all 0.15s ease'
-                  }}
-                >
-                  <span>📢 إشعارات النظام</span>
-                  {effectiveUnreadSystemCount > 0 && (
-                    <span style={{
-                      background: '#fee2e2',
-                      color: '#dc2626',
-                      fontSize: '10px',
-                      fontWeight: 800,
-                      padding: '1px 6px',
-                      borderRadius: '10px'
-                    }}>
-                      {effectiveUnreadSystemCount}
-                    </span>
-                  )}
-                </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ fontWeight: 800, fontSize: '14px', color: 'var(--text)' }}>
+                {currentRole === 'branch' ? `إدارة ${currentBranch?.name || 'الفرع'}` : ((orgSettings?.orgName && !orgSettings.orgName.includes('الموارد البشرية') && !orgSettings.orgName.includes('?')) ? orgSettings.orgName : 'نظام إدارة الصيدليات')}
+              </span>
 
-                <button
-                  type="button"
-                  onClick={() => setNotifDropdownTab('requests')}
-                  style={{
-                    flex: 1,
-                    padding: '10px 8px',
-                    border: 'none',
-                    borderBottom: notifDropdownTab === 'requests' ? '3px solid #f59e0b' : '3px solid transparent',
-                    background: notifDropdownTab === 'requests' ? 'var(--surface, #ffffff)' : 'transparent',
-                    color: notifDropdownTab === 'requests' ? '#b45309' : 'var(--muted, #64748b)',
-                    fontWeight: notifDropdownTab === 'requests' ? 800 : 600,
-                    fontSize: '12.5px',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '6px',
-                    transition: 'all 0.15s ease'
-                  }}
-                >
-                  <span>📋 إشعارات ومتابعة الطلبات</span>
-                  {effectiveUnreadRequestCount > 0 && (
-                    <span style={{
-                      background: '#fef3c7',
-                      color: '#d97706',
-                      fontSize: '10px',
-                      fontWeight: 800,
-                      padding: '1px 6px',
-                      borderRadius: '10px'
-                    }}>
-                      {effectiveUnreadRequestCount}
-                    </span>
-                  )}
-                </button>
-              </div>
+              <span style={{ color: 'var(--border)', fontSize: '16px' }}>/</span>
 
-              {/* شريط الإجراءات الفرعي الخاص بالتبويب المختار */}
-              {(() => {
-                const activeNotifs = notifDropdownTab === 'system' ? effectiveSystemNotifs : effectiveRequestNotifs;
-                const activeUnreadCount = notifDropdownTab === 'system' ? effectiveUnreadSystemCount : effectiveUnreadRequestCount;
-                const hasReadItems = activeNotifs.some(n => n.read);
-
-                return (
-                  <div
-                    style={{
-                      padding: '8px 14px',
-                      background: 'var(--surface-muted, #f8fafc)',
-                      borderBottom: '1px solid var(--border, #e2e8f0)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center'
-                    }}
-                  >
-                    <div style={{ fontSize: '11.5px', color: 'var(--text-muted, #64748b)', fontWeight: 600 }}>
-                      {notifDropdownTab === 'system' ? (
-                        <span>تنبيهات وتوجيهات النظام {activeUnreadCount > 0 ? `(${activeUnreadCount} غير مقروء)` : ''}</span>
-                      ) : (
-                        <span>إشعارات ومستجدات طلبات الموظفين {activeUnreadCount > 0 ? `(${activeUnreadCount} غير مقروء)` : ''}</span>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      {activeUnreadCount > 0 && onMarkAllNotificationsRead && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onMarkAllNotificationsRead(notifDropdownTab);
-                          }}
-                          style={{
-                            background: 'transparent',
-                            border: 'none',
-                            color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : '#b45309',
-                            fontSize: '11px',
-                            fontWeight: 'bold',
-                            cursor: 'pointer',
-                            padding: '2px 5px'
-                          }}
-                        >
-                          ✓ تحديد كمقروء
-                        </button>
-                      )}
-                      {onClearReadNotifications && hasReadItems && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onClearReadNotifications(notifDropdownTab);
-                          }}
-                          style={{
-                            background: 'transparent',
-                            border: 'none',
-                            color: 'var(--danger, #dc2626)',
-                            fontSize: '11px',
-                            fontWeight: 'bold',
-                            cursor: 'pointer',
-                            padding: '2px 5px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '2px'
-                          }}
-                          title={`حذف الإشعارات المقروءة في ${notifDropdownTab === 'system' ? 'إشعارات النظام' : 'إشعارات الطلبات'}`}
-                        >
-                          <span>🗑️</span>
-                          <span>مسح المقروء</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <div style={{ maxHeight: '340px', overflowY: 'auto' }}>
-                {(() => {
-                  const activeNotifs = notifDropdownTab === 'system' ? effectiveSystemNotifs : effectiveRequestNotifs;
-
-                  if (activeNotifs.length === 0) {
-                    return (
-                      <div style={{ padding: '28px 16px', textAlign: 'center', color: 'var(--muted)', fontSize: '12.5px' }}>
-                        {notifDropdownTab === 'system'
-                          ? '🎉 لا توجد تنبيهات أو إشعارات نظام حالياً'
-                          : '🎉 لا توجد إشعارات لطلبات الموظفين حالياً'}
-                      </div>
-                    );
-                  }
-
-                  return activeNotifs.slice(0, 25).map((n) => {
-                    const isUnread = !n.read;
-                    const handleDesktopItemClick = () => {
-                      if (isUnread && onMarkNotificationRead) onMarkNotificationRead(n.id);
-                      setIsNotifDropdownOpen(false);
-                      const target = getNotificationTarget(n, currentRole);
-                      if (setActiveTab) setActiveTab(target.tab);
-                      if (setActiveSubTab && target.subTab) {
-                        setActiveSubTab(target.subTab);
-                      }
-                      if (target.subTab === 'recruitment') {
-                        setTimeout(() => {
-                          window.dispatchEvent(new CustomEvent('recruitment:open-applicant', {
-                            detail: {
-                              applicationId: n.applicationId,
-                              applicantCode: n.applicantCode,
-                              applicantName: n.employeeName
-                            }
-                          }));
-                        }, 50);
-                      }
-                      if (target.tab === 'requests' || target.filterType) {
-                        const targetReqId = target.requestId || n.requestId || n.transactionId || n.id;
-                        setTimeout(() => {
-                          window.dispatchEvent(new CustomEvent('requests:set-filter-type', {
-                            detail: {
-                              filterType: target.filterType || 'all',
-                              inboxTab: 'pending',
-                              requestId: targetReqId,
-                              branchId: n.branchId,
-                              branchName: n.branchName
-                            }
-                          }));
-                        }, 70);
-                      }
-                    };
-
-                    return (
-                      <div
-                        key={n.id}
-                        onClick={handleDesktopItemClick}
-                        style={{
-                          padding: '10px 14px',
-                          borderBottom: '1px solid var(--border, #f1f5f9)',
-                          background: isUnread
-                            ? (notifDropdownTab === 'system' ? 'rgba(13, 148, 136, 0.06)' : 'rgba(245, 158, 11, 0.07)')
-                            : 'transparent',
-                          display: 'flex',
-                          gap: '10px',
-                          alignItems: 'flex-start',
-                          cursor: 'pointer',
-                          transition: 'background 0.15s ease'
-                        }}
-                        className="notif-dropdown-item-hover"
-                      >
-                        <span style={{ fontSize: '16px', marginTop: '2px' }}>
-                          {n.icon || (n.type === 'recruitment' ? '📥' : n.type === 'loan' ? '💳' : n.type === 'leave' ? '🏖️' : n.type === 'permission' ? '⏰' : n.type === 'swap' ? '🔄' : '🔔')}
-                        </span>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '4px' }}>
-                            <h5 style={{ margin: 0, fontSize: '12.5px', fontWeight: isUnread ? 800 : 600, color: 'var(--text)' }}>
-                              {n.title || n.typeLabel || (n.type === 'recruitment' ? 'طلب توظيف جديد' : 'إشعار إداري')}
-                            </h5>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
-                              {isUnread && onMarkNotificationRead && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onMarkNotificationRead(n.id);
-                                  }}
-                                  title="تحديد كمقروء"
-                                  style={{
-                                    background: 'none',
-                                    border: 'none',
-                                    color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : '#b45309',
-                                    fontSize: '11px',
-                                    cursor: 'pointer',
-                                    padding: '0 4px',
-                                    fontWeight: 'bold'
-                                  }}
-                                >
-                                  ✓ تم
-                                </button>
-                              )}
-                              {onDeleteNotification && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onDeleteNotification(n.id);
-                                  }}
-                                  title="حذف الإشعار"
-                                  style={{
-                                    background: 'none',
-                                    border: 'none',
-                                    color: 'var(--muted, #94a3b8)',
-                                    fontSize: '12px',
-                                    cursor: 'pointer',
-                                    padding: '0 3px',
-                                    transition: 'color 0.15s'
-                                  }}
-                                  onMouseEnter={(e) => { e.currentTarget.style.color = '#dc2626'; }}
-                                  onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--muted, #94a3b8)'; }}
-                                >
-                                  🗑️
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <p style={{ margin: '3px 0', fontSize: '11.5px', color: 'var(--text-muted, #475569)', lineHeight: 1.35 }}>
-                            {n.message || n.body || n.details || ''}
-                          </p>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px', fontSize: '10px', color: 'var(--muted, #94a3b8)' }}>
-                            <span>🕒 {n.date || (n.timestamp ? n.timestamp.slice(0, 10) : '')}</span>
-                            {n.employeeName && <span>👤 {n.employeeName}</span>}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  });
-                })()}
-              </div>
-
-              <div
-                style={{
-                  padding: '8px 12px',
-                  background: 'var(--surface-muted, #f8fafc)',
-                  borderTop: '1px solid var(--border, #e2e8f0)',
-                  textAlign: 'center'
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (notifDropdownTab === 'requests') {
-                      setActiveTab('requests');
-                    } else {
-                      setActiveTab('notifications');
-                    }
-                    setIsNotifDropdownOpen(false);
-                  }}
-                  style={{
-                    background: 'none',
-                    border: 'none',
-                    color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : '#b45309',
-                    fontSize: '12px',
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px'
-                  }}
-                >
-                  {notifDropdownTab === 'requests' ? (
-                    <>
-                      <span>📋 الانتقال لمركز الطلبات والاعتمادات</span>
-                      <span>←</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>📂 الانتقال لمركز الإشعارات والرقابة الحية الكامل</span>
-                      <span>←</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={toggleTheme}
-          title={themeMode === 'dark' ? 'التحويل للوضع الفاتح' : 'التحويل للوضع الداكن'}
-          style={{
-            border: '1px solid var(--border)',
-            background: 'var(--surface)',
-            padding: '5px 9px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            fontSize: '13px',
-            color: 'var(--text)',
-            display: 'flex',
-            alignItems: 'center'
-          }}
-        >
-          <span>{themeMode === 'dark' ? '☀️' : '🌙'}</span>
-        </button>
-
-
-        <button
-          type="button"
-          onClick={() => {
-            window.dispatchEvent(new CustomEvent('app:lock-system'));
-          }}
-          title="قفل وإيقاف النظام مؤقتاً (Scroll Lock)"
-          style={{
-            border: '1px solid var(--border)',
-            background: 'var(--surface)',
-            padding: '5px 9px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            fontSize: '13px',
-            color: 'var(--text)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '4px',
-            transition: 'all 0.15s'
-          }}
-        >
-          <span>🔒</span>
-          <span style={{ fontSize: '11.5px', fontWeight: 700 }}>قفل</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onLogout}
-          title="تسجيل الخروج"
-          style={{
-            border: '1px solid var(--danger-border, #fca5a5)',
-            background: 'var(--danger-light, #fee2e2)',
-            color: 'var(--danger, #dc2626)',
-            padding: '5px 10px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            fontSize: '12px',
-            fontWeight: 700,
-            display: 'flex',
-            alignItems: 'center',
-            gap: '4px',
-            transition: 'all 0.15s'
-          }}
-          onMouseEnter={(e) => { e.currentTarget.style.background = '#fecaca'; }}
-          onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--danger-light, #fee2e2)'; }}
-        >
-          <span>🚪</span>
-          <span>خروج</span>
-        </button>
-      </div>
-    </header>
-  )}
-
-  {isMobileScreen && activeTab !== 'owner-permissions' && activeTab !== 'outstock' && (
-    <div className="mobile-subbar" style={{
-      background: 'var(--surface-muted, #f8fafc)',
-      borderBottom: '1px solid var(--border)',
-      padding: '6px 12px',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      fontSize: '11.5px',
-      gap: '8px'
-    }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-        <span style={{
-          width: '6px',
-          height: '6px',
-          borderRadius: '50%',
-          background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b'
-        }} />
-        <span style={{ fontWeight: 800, fontFamily: 'monospace', color: 'var(--primary)' }}>
-          ⏰ {liveTime.formatted12Time}
-        </span>
-      </div>
-
-      {setMonthPicker && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-          <input
-            type="month"
-            value={monthPicker}
-            onChange={(e) => setMonthPicker(e.target.value)}
-            style={{
-              padding: '2px 6px',
-              borderRadius: '6px',
-              border: '1px solid var(--border)',
-              fontSize: '11px',
-              fontWeight: 'bold',
-              background: 'var(--surface)',
-              color: 'var(--text)'
-            }}
-          />
-        </div>
-      )}
-    </div>
-  )}
-
-  {!isMobileScreen && activeTab !== 'owner-permissions' && activeTab !== 'outstock' && (
-    <nav
-      ref={menuContainerRef}
-      className="desktop-menubar"
-      style={{
-        background: 'var(--surface)',
-        borderBottom: '1px solid var(--border)',
-        padding: '4px 18px',
-        display: 'flex',
-        alignItems: 'center',
-        gap: '6px',
-        position: 'sticky',
-        top: 0,
-        zIndex: 90,
-        boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
-      }}
-    >
-      {currentMenuItems.map((menu, menuIndex) => {
-        const isActive = isMenuGroupActive(menu);
-        const isOpen = openDropdown === menu.id;
-        const isTopFocused = focusedTopMenuIndex === menuIndex;
-
-        return (
-          <div key={menu.id} style={{ position: 'relative' }}>
-            <button
-              ref={(el) => (topMenuRefs.current[menuIndex] = el)}
-              type="button"
-              tabIndex={0}
-              onClick={() => {
-                setFocusedTopMenuIndex(menuIndex);
-                handleMenuClick(menu);
-              }}
-              onFocus={() => setFocusedTopMenuIndex(menuIndex)}
-              onKeyDown={(e) => handleTopMenuKeyDown(e, menu, menuIndex)}
-              className={`desktop-menubar-btn ${isActive ? 'active' : ''} ${isTopFocused ? 'is-keyboard-focused' : ''}`}
-              style={{
+              <div style={{
                 display: 'flex',
                 alignItems: 'center',
                 gap: '7px',
-                padding: '8px 15px',
-                borderRadius: '10px',
-                border: isTopFocused
-                  ? isActive
-                    ? '2px solid #10b981'
-                    : '2px solid #059669'
-                  : '2px solid transparent',
-                background: isActive
-                  ? 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)'
-                  : (isOpen || isTopFocused)
-                  ? 'rgba(16, 185, 129, 0.08)'
-                  : 'transparent',
-                color: isActive
-                  ? '#ffffff'
-                  : 'var(--text, #1e293b)',
-                fontSize: '13.5px',
-                fontWeight: isActive ? 800 : (isTopFocused ? 750 : 650),
-                cursor: 'pointer',
-                transition: 'all 0.15s cubic-bezier(0.4, 0, 0.2, 1)',
-                boxShadow: isTopFocused
-                  ? isActive
-                    ? '0 0 0 3px rgba(16, 185, 129, 0.45), 0 4px 14px rgba(13, 148, 136, 0.45)'
-                    : '0 0 0 3px rgba(16, 185, 129, 0.25), 0 2px 8px rgba(0, 0, 0, 0.06)'
-                  : isActive
-                  ? '0 4px 12px rgba(13, 148, 136, 0.28)'
-                  : 'none',
-                position: 'relative',
-                outline: 'none'
-              }}
-              onMouseEnter={(e) => {
-                if (!isActive && !isOpen && !isTopFocused) {
-                  e.currentTarget.style.background = 'var(--hover)';
-                }
-              }}
-              onMouseLeave={(e) => {
-                if (!isActive && !isOpen && !isTopFocused) {
-                  e.currentTarget.style.background = 'transparent';
-                }
-              }}
-            >
-              <span style={{ fontSize: '15px' }}>{menu.icon}</span>
-              <span>{menu.label}</span>
-
-              {!menu.isSingle && (
-                <span style={{
-                  fontSize: '10px',
-                  opacity: isActive ? 0.9 : 0.6,
-                  transform: isOpen ? 'rotate(180deg)' : 'none',
-                  transition: 'transform 0.2s ease'
-                }}>
-                  ▼
-                </span>
-              )}
-
-              {menu.badge > 0 && (
-                <span style={{
-                  background: isActive ? 'rgba(255,255,255,0.25)' : 'var(--danger)',
-                  color: '#ffffff',
-                  fontSize: '10.5px',
+                padding: '2px 8px 2px 4px',
+                background: (currentRole === 'owner' || userProfile?.isOwner)
+                  ? 'rgba(245, 158, 11, 0.1)'
+                  : 'var(--surface-muted)',
+                borderRadius: '20px',
+                border: (currentRole === 'owner' || userProfile?.isOwner)
+                  ? '1px solid rgba(245, 158, 11, 0.3)'
+                  : '1px solid var(--border)'
+              }}>
+                <div style={{
+                  width: '26px',
+                  height: '26px',
+                  borderRadius: '50%',
+                  background: (currentRole === 'owner' || userProfile?.isOwner)
+                    ? 'linear-gradient(135deg, #fbbf24 0%, #d97706 100%)'
+                    : 'var(--primary-light)',
+                  color: (currentRole === 'owner' || userProfile?.isOwner) ? '#ffffff' : 'var(--primary)',
+                  border: (currentRole === 'owner' || userProfile?.isOwner)
+                    ? '1.5px solid #fef3c7'
+                    : '1.5px solid var(--primary)',
+                  boxShadow: (currentRole === 'owner' || userProfile?.isOwner)
+                    ? '0 0 8px rgba(245, 158, 11, 0.4)'
+                    : 'none',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
                   fontWeight: 800,
-                  padding: '1px 6px',
-                  borderRadius: '99px',
-                  marginRight: '2px'
+                  fontSize: (currentRole === 'owner' || userProfile?.isOwner) ? '13px' : '11px',
+                  overflow: 'hidden'
                 }}>
-                  {menu.badge}
-                </span>
+                  {userProfile?.photoUrl ? (
+                    <img src={userProfile.photoUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  ) : (
+                    (currentRole === 'owner' || userProfile?.isOwner) ? '👑' : firstLetter
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.15 }}>
+                  <span style={{
+                    fontSize: '11.5px',
+                    fontWeight: 800,
+                    color: (currentRole === 'owner' || userProfile?.isOwner) ? '#b45309' : 'var(--text)'
+                  }}>
+                    {(currentRole === 'owner' || userProfile?.isOwner) ? '👑 المالك (Owner)' : (currentRole === 'admin' ? '🛡️ الإدارة العليا (Admin)' : profileName)}
+                  </span>
+                  <span style={{
+                    fontSize: '9.5px',
+                    color: (currentRole === 'owner' || userProfile?.isOwner) ? '#d97706' : 'var(--muted)',
+                    fontWeight: (currentRole === 'owner' || userProfile?.isOwner) ? 700 : 500
+                  }}>
+                    {(currentRole === 'owner' || userProfile?.isOwner) ? 'كامل الصلاحيات (دون قيود)' : (currentRole === 'admin' ? 'خاضع لتصريح المالك للأقفال' : profileTitle)}
+                  </span>
+                </div>
+              </div>
+
+              {/* زر التبديل السريع للمالك بين الأنظمة الأربعة */}
+              {(currentRole === 'owner' || userProfile?.isOwner) && (
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('app:open-owner-launchpad'))}
+                  style={{
+                    background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
+                    color: '#ffffff',
+                    border: 'none',
+                    padding: '4px 10px',
+                    borderRadius: '8px',
+                    fontSize: '11px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    boxShadow: '0 2px 6px rgba(245, 158, 11, 0.35)',
+                    transition: 'transform 0.15s'
+                  }}
+                  title="فتح بوابة قيادة المالك للتبديل بين الأنظمة الأربعة"
+                >
+                  <span>🔀</span>
+                  <span>تبديل المنظومة</span>
+                </button>
               )}
-            </button>
 
-            {!menu.isSingle && (
-              <DesktopNavDropdown
-                menu={menu}
-                isOpen={isOpen}
-                hoveredFlyoutId={hoveredFlyoutId}
-                setHoveredFlyoutId={setHoveredFlyoutId}
-                handleSubItemClick={handleSubItemClick}
-                activeTab={activeTab}
-                activeSubTab={activeSubTab}
-                onClose={() => {
-                  setOpenDropdown(null);
-                  setHoveredFlyoutId(null);
-                  setFocusedTopMenuIndex(menuIndex);
-                  topMenuRefs.current[menuIndex]?.focus();
-                }}
-                onNavigateNextMenu={() => navigateNextMenu(menuIndex, true)}
-                onNavigatePrevMenu={() => navigatePrevMenu(menuIndex, true)}
-              />
-            )}
-          </div>
-        );
-      })}
-
-      {/* ── زر تنزيل تطبيق الأندرويد في القائمة العليا بعد أزرار الصفحات مباشرة (مخفي في صفحة مدير الفرع بناءً على الطلب) ── */}
-      {currentRole !== 'branch' && (
-        <div style={{ display: 'flex', alignItems: 'center', marginInlineStart: 'auto', paddingInlineStart: '8px' }}>
-          <button
-            type="button"
-            onClick={triggerAndroidApkDownload}
-            title="تحميل وتحديث تطبيق الأندرويد لهواتف الموظفين ومديري الفروع (بصيغة APK)"
-            className="desktop-menubar-btn topbar-apk-btn"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '7px',
-              padding: '7px 15px',
-              borderRadius: '10px',
-              border: '1px solid #10b981',
-              background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(5, 150, 105, 0.22) 100%)',
-              color: '#059669',
-              fontSize: '13px',
-              fontWeight: 800,
-              cursor: 'pointer',
-              transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-              boxShadow: '0 2px 6px rgba(16, 185, 129, 0.15)',
-              outline: 'none',
-              whiteSpace: 'nowrap'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = 'linear-gradient(135deg, #059669 0%, #10b981 100%)';
-              e.currentTarget.style.color = '#ffffff';
-              e.currentTarget.style.boxShadow = '0 4px 14px rgba(16, 185, 129, 0.35)';
-              e.currentTarget.style.transform = 'translateY(-1px)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = 'linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(5, 150, 105, 0.22) 100%)';
-              e.currentTarget.style.color = '#059669';
-              e.currentTarget.style.boxShadow = '0 2px 6px rgba(16, 185, 129, 0.15)';
-              e.currentTarget.style.transform = 'translateY(0)';
-            }}
-          >
-            <span style={{ fontSize: '15px' }}>🤖</span>
-            <span>تنزيل تطبيق الأندرويد</span>
-            <span style={{
-              background: '#10b981',
-              color: '#ffffff',
-              fontSize: '10px',
-              fontWeight: 900,
-              padding: '1px 6px',
-              borderRadius: '5px'
-            }}>
-              APK
-            </span>
-          </button>
-        </div>
-      )}
-    </nav>
-  )}
-
-  {isMobileScreen && isMobileDrawerOpen && (
-    <div
-      className="mobile-drawer-overlay"
-      onClick={() => setIsMobileDrawerOpen(false)}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(0, 0, 0, 0.65)',
-        backdropFilter: 'blur(5px)',
-        WebkitBackdropFilter: 'blur(5px)',
-        zIndex: 99999,
-        display: 'flex',
-        justifyContent: 'flex-start',
-        animation: 'epFadeIn 0.2s ease'
-      }}
-    >
-      <div
-        className="mobile-drawer"
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: '310px',
-          maxWidth: '85vw',
-          height: '100%',
-          background: 'var(--surface, #ffffff)',
-          display: 'flex',
-          flexDirection: 'column',
-          boxShadow: '0 0 40px rgba(0, 0, 0, 0.4)',
-          overflowY: 'auto',
-          borderLeft: '1px solid var(--border)',
-          boxSizing: 'border-box'
-        }}
-      >
-        <div style={{
-          padding: '22px 18px 18px',
-          background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
-          color: '#ffffff',
-          position: 'relative',
-          boxShadow: '0 2px 10px rgba(0,0,0,0.1)'
-        }}>
-          <button
-            type="button"
-            onClick={() => setIsMobileDrawerOpen(false)}
-            style={{
-              position: 'absolute',
-              top: '14px',
-              left: '14px',
-              background: 'rgba(255, 255, 255, 0.25)',
-              border: 'none',
-              color: '#ffffff',
-              width: '32px',
-              height: '32px',
-              borderRadius: '50%',
-              cursor: 'pointer',
-              fontSize: '15px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 'bold'
-            }}
-            title="إغلاق القائمة"
-          >
-            ✕
-          </button>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{
-              width: '46px',
-              height: '46px',
-              borderRadius: '50%',
-              background: '#ffffff',
-              color: '#0d9488',
-              border: '2px solid rgba(255,255,255,0.8)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 900,
-              fontSize: '18px',
-              overflow: 'hidden',
-              flexShrink: 0
-            }}>
-              {userProfile?.photoUrl ? (
-                <img src={userProfile.photoUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-              ) : (
-                firstLetter
+              {/* زر تبديل مسار العمل للموظف متعدد الصلاحيات */}
+              {canSwitchWorkspaces && (
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: userProfile } }))}
+                  style={{
+                    background: 'linear-gradient(135deg, rgba(13, 148, 136, 0.12) 0%, rgba(15, 118, 110, 0.2) 100%)',
+                    color: '#0d9488',
+                    border: '1.5px solid #0d9488',
+                    padding: '4px 12px',
+                    borderRadius: '8px',
+                    fontSize: '11.5px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    boxShadow: '0 1px 3px rgba(13, 148, 136, 0.15)',
+                    transition: 'all 0.2s ease'
+                  }}
+                  title="التبديل بين الأنظمة والصفحات المعتمدة للموظف الموحد"
+                >
+                  <span style={{ fontSize: '13px' }}>🔄</span>
+                  <span>تبديل المنظومة</span>
+                </button>
               )}
-            </div>
 
-            <div style={{ flex: 1, overflow: 'hidden' }}>
-              <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#ffffff', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {profileName}
-              </h3>
-              <div style={{ margin: '3px 0 0', fontSize: '11.5px', color: 'rgba(255, 255, 255, 0.9)' }}>
-                <span>{currentRole === 'branch' ? `📍 فرع: ${currentBranch?.name || 'الفرع'}` : profileTitle}</span>
+              <span style={{ color: 'var(--border)', fontSize: '16px' }}>/</span>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: 'var(--muted)' }}>
+                <span>{breadcrumb.icon}</span>
+                <span style={{ fontWeight: 700, color: 'var(--primary)' }}>{breadcrumb.group}</span>
+                {breadcrumb.item && (
+                  <>
+                    <span style={{ fontSize: '11px' }}>›</span>
+                    <span style={{ fontWeight: 600, color: 'var(--text)' }}>{breadcrumb.item}</span>
+                  </>
+                )}
               </div>
             </div>
           </div>
-        </div>
 
-        <div style={{ flex: 1, padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          {currentMenuItems.map((menu) => {
-            if (menu.isSingle) {
-              const isActive = activeTab === menu.targetTab;
-              return (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }} className="app-no-drag">
+            {/* Live Sync Status & Manual Sync Button */}
+            <div
+              className={`desktop-sync-pill ${isOffline ? 'offline' : isSyncing ? 'syncing' : 'synced'}`}
+              title={isOffline ? 'وضع عدم الاتصال: المنظومة تعمل محلياً وتتأهب لعودة الإنترنت' : `حالة المزامنة السحابية ${lastSyncTime ? `(آخر مزامنة: ${lastSyncTime})` : ''}`}
+              style={{ padding: '3px 8px', gap: '6px' }}
+            >
+              <span className={`status-pulse-dot ${isOffline ? 'offline' : isSyncing ? 'syncing' : 'online'}`} />
+
+              {isOffline ? (
+                <span style={{ fontWeight: 800, fontSize: '11px' }}>
+                  📴 {pendingSyncCount > 0 && `(${pendingSyncCount})`}
+                </span>
+              ) : isSyncing ? (
+                <span style={{ fontWeight: 800, fontSize: '11px' }}>
+                  ☁️
+                </span>
+              ) : null}
+
+              {onTriggerSync && (
                 <button
-                  key={menu.id}
                   type="button"
-                  onClick={() => {
-                    handleMenuClick(menu);
-                    setIsMobileDrawerOpen(false);
-                  }}
+                  onClick={onTriggerSync}
+                  disabled={isSyncing}
+                  title={`مزامنة لحظية فورية ${lastSyncTime ? `(آخر مزامنة: ${lastSyncTime})` : ''}`}
                   style={{
-                    display: 'flex',
+                    display: 'inline-flex',
                     alignItems: 'center',
-                    gap: '10px',
-                    padding: '11px 14px',
-                    borderRadius: '10px',
+                    justifyContent: 'center',
+                    padding: '2px 4px',
+                    borderRadius: '6px',
                     border: 'none',
-                    background: isActive ? 'var(--primary-light, #ccfbf1)' : 'transparent',
-                    color: isActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
-                    fontSize: '14px',
-                    fontWeight: isActive ? 800 : 600,
-                    cursor: 'pointer',
-                    textAlign: 'right',
-                    width: '100%',
-                    transition: 'all 0.15s ease',
-                    fontFamily: 'inherit'
+                    background: 'transparent',
+                    color: 'inherit',
+                    fontSize: '12px',
+                    cursor: isSyncing ? 'wait' : 'pointer',
+                    transition: 'all 0.15s ease'
                   }}
                 >
-                  <span style={{ fontSize: '18px' }}>{menu.icon}</span>
-                  <span style={{ flex: 1 }}>{menu.label}</span>
+                  <span style={{ fontSize: '12px', display: 'inline-block', animation: isSyncing ? 'spin 1s linear infinite' : 'none' }}>🔄</span>
                 </button>
-              );
-            }
+              )}
+            </div>
 
-            const isExpanded = drawerExpandedGroup === menu.id;
-            const isGroupActive = isMenuGroupActive(menu);
+            <DesktopLiveClockBadge variant="full" />
 
-            return (
-              <div key={menu.id} style={{ borderBottom: '1px solid var(--border-light, rgba(0,0,0,0.05))', paddingBottom: '4px' }}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDrawerExpandedGroup(prev => prev === menu.id ? null : menu.id);
-                    setDrawerExpandedSubGroup(null);
-                  }}
+            {setAdminFilterMode && (
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: 'var(--surface-muted)',
+                padding: '3px 8px',
+                borderRadius: '8px',
+                border: '1px solid var(--border)'
+              }}>
+                <select
+                  value={adminFilterMode}
+                  onChange={(e) => setAdminFilterMode(e.target.value)}
                   style={{
-                    width: '100%',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '11px 14px',
-                    borderRadius: '10px',
-                    border: 'none',
-                    background: isGroupActive ? 'rgba(13, 148, 136, 0.08)' : (isExpanded ? 'var(--hover, rgba(0,0,0,0.03))' : 'transparent'),
-                    color: isGroupActive ? 'var(--primary, #0d9488)' : 'var(--text)',
-                    fontSize: '14px',
-                    fontWeight: isGroupActive ? 800 : 700,
-                    cursor: 'pointer',
-                    transition: 'background 0.15s ease',
-                    fontFamily: 'inherit'
+                    padding: '3px 6px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--border)',
+                    fontSize: '11.5px',
+                    fontWeight: 'bold',
+                    background: 'var(--surface)',
+                    color: 'var(--text)',
+                    cursor: 'pointer'
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                    <span style={{ fontSize: '18px' }}>{menu.icon}</span>
-                    <span>{menu.label}</span>
+                  <option value="month">📅 دورة الرواتب</option>
+                  <option value="custom">📆 فترة مخصصة</option>
+                </select>
+
+                {adminFilterMode === 'month' ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    {setMonthPicker && (
+                      <input
+                        type="month"
+                        value={monthPicker}
+                        onChange={(e) => setMonthPicker(e.target.value)}
+                        style={{
+                          padding: '2px 6px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--border)',
+                          fontSize: '11.5px',
+                          fontWeight: 'bold',
+                          background: 'var(--surface)',
+                          color: 'var(--text)'
+                        }}
+                      />
+                    )}
                   </div>
-                  <span style={{ fontSize: '11px', color: 'var(--muted)', transform: isExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s ease' }}>
-                    ▼
+                ) : (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' }}>
+                    <input
+                      type="date"
+                      value={adminCustomFrom}
+                      onChange={(e) => setAdminCustomFrom?.(e.target.value)}
+                      style={{
+                        padding: '2px 4px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--border)',
+                        fontSize: '10.5px',
+                        background: 'var(--surface)',
+                        color: 'var(--text)'
+                      }}
+                    />
+                    <span>إلى</span>
+                    <input
+                      type="date"
+                      value={adminCustomTo}
+                      onChange={(e) => setAdminCustomTo?.(e.target.value)}
+                      style={{
+                        padding: '2px 4px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--border)',
+                        fontSize: '10.5px',
+                        background: 'var(--surface)',
+                        color: 'var(--text)'
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {onExportExcel && (
+              <button
+                type="button"
+                onClick={onExportExcel}
+                title="تصدير كشف الرواتب Excel"
+                style={{
+                  background: 'var(--success-light)',
+                  color: 'var(--success-dark)',
+                  border: '1px solid var(--success-border)',
+                  padding: '5px 10px',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s'
+                }}
+              >
+                <span>📥</span>
+                <span>تصدير Excel</span>
+              </button>
+            )}
+
+            <div style={{ position: 'relative' }} ref={notifDropdownRef}>
+              <button
+                type="button"
+                onClick={() => setIsNotifDropdownOpen(prev => !prev)}
+                title="الإشعارات والتنبيهات"
+                style={{
+                  position: 'relative',
+                  border: isNotifDropdownOpen ? '1.5px solid var(--primary)' : '1px solid var(--border)',
+                  background: isNotifDropdownOpen || activeTab === 'notifications' ? 'var(--primary-light)' : 'var(--surface)',
+                  padding: '5px 9px',
+                  borderRadius: '8px',
+                  cursor: 'pointer',
+                  fontSize: '13px',
+                  color: 'var(--text)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  transition: 'all 0.15s ease'
+                }}
+              >
+                <span>🔔</span>
+                {unreadNotificationsCount > 0 && (
+                  <span style={{
+                    background: 'var(--danger)',
+                    color: '#fff',
+                    padding: '1px 5px',
+                    borderRadius: '99px',
+                    fontSize: '10px',
+                    fontWeight: 800,
+                    boxShadow: '0 1px 3px rgba(220,38,38,0.4)'
+                  }}>
+                    {unreadNotificationsCount}
                   </span>
-                </button>
+                )}
+              </button>
 
-                {isExpanded && menu.children && (
-                  <div style={{ padding: '4px 10px 8px 14px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                    {menu.children.map((child) => {
-                      const isChildActive = child.targetTab === activeTab && (!child.targetSubTab || activeSubTab === child.targetSubTab || (child.targetTab === 'branches' && child.targetSubTab === 'list' && (!activeSubTab || activeSubTab === 'branches' || activeSubTab === 'list')));
-                      const hasSubChildren = Array.isArray(child.subChildren) && child.subChildren.length > 0;
-                      const isSubExpanded = drawerExpandedSubGroup === child.id;
+              {isNotifDropdownOpen && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 8px)',
+                    left: 0,
+                    width: '390px',
+                    maxWidth: '94vw',
+                    background: 'var(--surface, #ffffff)',
+                    border: '1px solid var(--border, #e2e8f0)',
+                    borderRadius: '12px',
+                    boxShadow: '0 15px 35px rgba(0,0,0,0.18)',
+                    zIndex: 1000,
+                    overflow: 'hidden',
+                    direction: 'rtl',
+                    fontFamily: "'Cairo', 'Tajawal', sans-serif"
+                  }}
+                >
+                  {/* ⚡ تبويبات فصل إشعارات النظام عن إشعارات الطلبات */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      borderBottom: '1px solid var(--border, #e2e8f0)',
+                      background: 'var(--surface-muted, #f8fafc)'
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setNotifDropdownTab('system')}
+                      style={{
+                        flex: 1,
+                        padding: '10px 8px',
+                        border: 'none',
+                        borderBottom: notifDropdownTab === 'system' ? '3px solid var(--primary, #0f766e)' : '3px solid transparent',
+                        background: notifDropdownTab === 'system' ? 'var(--surface, #ffffff)' : 'transparent',
+                        color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : 'var(--muted, #64748b)',
+                        fontWeight: notifDropdownTab === 'system' ? 800 : 600,
+                        fontSize: '12.5px',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px',
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      <span>📢 إشعارات النظام</span>
+                      {effectiveUnreadSystemCount > 0 && (
+                        <span style={{
+                          background: '#fee2e2',
+                          color: '#dc2626',
+                          fontSize: '10px',
+                          fontWeight: 800,
+                          padding: '1px 6px',
+                          borderRadius: '10px'
+                        }}>
+                          {effectiveUnreadSystemCount}
+                        </span>
+                      )}
+                    </button>
 
-                      if (hasSubChildren) {
+                    <button
+                      type="button"
+                      onClick={() => setNotifDropdownTab('requests')}
+                      style={{
+                        flex: 1,
+                        padding: '10px 8px',
+                        border: 'none',
+                        borderBottom: notifDropdownTab === 'requests' ? '3px solid #f59e0b' : '3px solid transparent',
+                        background: notifDropdownTab === 'requests' ? 'var(--surface, #ffffff)' : 'transparent',
+                        color: notifDropdownTab === 'requests' ? '#b45309' : 'var(--muted, #64748b)',
+                        fontWeight: notifDropdownTab === 'requests' ? 800 : 600,
+                        fontSize: '12.5px',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px',
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      <span>📋 إشعارات ومتابعة الطلبات</span>
+                      {effectiveUnreadRequestCount > 0 && (
+                        <span style={{
+                          background: '#fef3c7',
+                          color: '#d97706',
+                          fontSize: '10px',
+                          fontWeight: 800,
+                          padding: '1px 6px',
+                          borderRadius: '10px'
+                        }}>
+                          {effectiveUnreadRequestCount}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* شريط الإجراءات الفرعي الخاص بالتبويب المختار */}
+                  {(() => {
+                    const activeNotifs = notifDropdownTab === 'system' ? effectiveSystemNotifs : effectiveRequestNotifs;
+                    const activeUnreadCount = notifDropdownTab === 'system' ? effectiveUnreadSystemCount : effectiveUnreadRequestCount;
+                    const hasReadItems = activeNotifs.some(n => n.read);
+
+                    return (
+                      <div
+                        style={{
+                          padding: '8px 14px',
+                          background: 'var(--surface-muted, #f8fafc)',
+                          borderBottom: '1px solid var(--border, #e2e8f0)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center'
+                        }}
+                      >
+                        <div style={{ fontSize: '11.5px', color: 'var(--text-muted, #64748b)', fontWeight: 600 }}>
+                          {notifDropdownTab === 'system' ? (
+                            <span>تنبيهات وتوجيهات النظام {activeUnreadCount > 0 ? `(${activeUnreadCount} غير مقروء)` : ''}</span>
+                          ) : (
+                            <span>إشعارات ومستجدات طلبات الموظفين {activeUnreadCount > 0 ? `(${activeUnreadCount} غير مقروء)` : ''}</span>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          {activeUnreadCount > 0 && onMarkAllNotificationsRead && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onMarkAllNotificationsRead(notifDropdownTab);
+                              }}
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : '#b45309',
+                                fontSize: '11px',
+                                fontWeight: 'bold',
+                                cursor: 'pointer',
+                                padding: '2px 5px'
+                              }}
+                            >
+                              ✓ تحديد كمقروء
+                            </button>
+                          )}
+                          {onClearReadNotifications && hasReadItems && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onClearReadNotifications(notifDropdownTab);
+                              }}
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                color: 'var(--danger, #dc2626)',
+                                fontSize: '11px',
+                                fontWeight: 'bold',
+                                cursor: 'pointer',
+                                padding: '2px 5px',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '2px'
+                              }}
+                              title={`حذف الإشعارات المقروءة في ${notifDropdownTab === 'system' ? 'إشعارات النظام' : 'إشعارات الطلبات'}`}
+                            >
+                              <span>🗑️</span>
+                              <span>مسح المقروء</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <div style={{ maxHeight: '340px', overflowY: 'auto' }}>
+                    {(() => {
+                      const activeNotifs = notifDropdownTab === 'system' ? effectiveSystemNotifs : effectiveRequestNotifs;
+
+                      if (activeNotifs.length === 0) {
                         return (
-                          <div key={child.id} style={{ borderRadius: '8px', background: isSubExpanded ? 'rgba(0,0,0,0.02)' : 'transparent', border: isSubExpanded ? '1px solid var(--border-light, rgba(0,0,0,0.06))' : 'none' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  handleSubItemClick(child);
-                                  setIsMobileDrawerOpen(false);
-                                }}
-                                style={{
-                                  flex: 1,
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '10px',
-                                  padding: '9px 12px',
-                                  borderRadius: '8px 0 0 8px',
-                                  border: 'none',
-                                  background: isChildActive ? 'var(--primary-light, #ccfbf1)' : 'transparent',
-                                  color: isChildActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
-                                  fontSize: '13px',
-                                  fontWeight: isChildActive ? 800 : 600,
-                                  cursor: 'pointer',
-                                  textAlign: 'right',
-                                  fontFamily: 'inherit'
-                                }}
-                              >
-                                <span style={{ fontSize: '16px' }}>{child.icon}</span>
-                                <span style={{ flex: 1 }}>{child.label}</span>
-                                {child.badge > 0 && (
-                                  <span style={{ background: 'var(--danger)', color: '#fff', fontSize: '10px', fontWeight: 800, padding: '1px 5px', borderRadius: '99px' }}>
-                                    {child.badge}
-                                  </span>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setDrawerExpandedSubGroup(prev => prev === child.id ? null : child.id);
-                                }}
-                                title="عرض القائمة الفرعية"
-                                style={{
-                                  padding: '9px 12px',
-                                  border: 'none',
-                                  background: 'transparent',
-                                  color: 'var(--muted)',
-                                  cursor: 'pointer',
-                                  fontSize: '11px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center'
-                                }}
-                              >
-                                <span style={{ display: 'inline-block', transform: isSubExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s ease' }}>
-                                  ▼
-                                </span>
-                              </button>
-                            </div>
-
-                            {/* Nested Sub-Children Accordion for Mobile */}
-                            {isSubExpanded && (
-                              <div style={{ padding: '4px 10px 8px 18px', display: 'flex', flexDirection: 'column', gap: '3px', borderTop: '1px dashed var(--border-light, rgba(0,0,0,0.06))' }}>
-                                {child.subChildren.map((subChild) => {
-                                  const isSubActive = isChildActive && (subChild.filterType === window.__lastRequestsFilterType || subChild.targetSubTab === activeSubTab);
-                                  return (
-                                    <button
-                                      key={subChild.id}
-                                      type="button"
-                                      onClick={() => {
-                                        handleSubItemClick(subChild);
-                                        setIsMobileDrawerOpen(false);
-                                      }}
-                                      style={{
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        gap: '8px',
-                                        padding: '7px 10px',
-                                        borderRadius: '6px',
-                                        border: 'none',
-                                        background: isSubActive ? 'rgba(13, 148, 136, 0.15)' : 'transparent',
-                                        color: isSubActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
-                                        fontSize: '12px',
-                                        fontWeight: isSubActive ? 800 : 500,
-                                        cursor: 'pointer',
-                                        textAlign: 'right',
-                                        width: '100%',
-                                        fontFamily: 'inherit'
-                                      }}
-                                    >
-                                      <span style={{ fontSize: '14px' }}>{subChild.icon}</span>
-                                      <span style={{ flex: 1 }}>{subChild.label}</span>
-                                      {subChild.badge > 0 && (
-                                        <span style={{ background: '#f59e0b', color: '#fff', fontSize: '9px', fontWeight: 800, padding: '1px 5px', borderRadius: '99px' }}>
-                                          {subChild.badge}
-                                        </span>
-                                      )}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
+                          <div style={{ padding: '28px 16px', textAlign: 'center', color: 'var(--muted)', fontSize: '12.5px' }}>
+                            {notifDropdownTab === 'system'
+                              ? '🎉 لا توجد تنبيهات أو إشعارات نظام حالياً'
+                              : '🎉 لا توجد إشعارات لطلبات الموظفين حالياً'}
                           </div>
                         );
                       }
 
-                      return (
-                        <button
-                          key={child.id}
-                          type="button"
-                          onClick={() => {
-                            handleSubItemClick(child);
-                            setIsMobileDrawerOpen(false);
-                          }}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '10px',
-                            padding: '9px 12px',
-                            borderRadius: '8px',
-                            border: 'none',
-                            background: isChildActive ? 'var(--primary-light, #ccfbf1)' : 'transparent',
-                            color: isChildActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
-                            fontSize: '13px',
-                            fontWeight: isChildActive ? 800 : 600,
-                            cursor: 'pointer',
-                            textAlign: 'right',
-                            width: '100%',
-                            transition: 'all 0.15s ease',
-                            fontFamily: 'inherit'
-                          }}
-                        >
-                          <span style={{ fontSize: '16px' }}>{child.icon}</span>
-                          <span style={{ flex: 1 }}>{child.label}</span>
-                          {child.badge > 0 && (
-                            <span style={{ background: 'var(--danger)', color: '#fff', fontSize: '10px', fontWeight: 800, padding: '1px 5px', borderRadius: '99px' }}>
-                              {child.badge}
+                      return activeNotifs.slice(0, 25).map((n) => {
+                        const isUnread = !n.read;
+                        const handleDesktopItemClick = () => {
+                          if (isUnread && onMarkNotificationRead) onMarkNotificationRead(n.id);
+                          setIsNotifDropdownOpen(false);
+                          const target = getNotificationTarget(n, currentRole);
+                          if (setActiveTab) setActiveTab(target.tab);
+                          if (setActiveSubTab && target.subTab) {
+                            setActiveSubTab(target.subTab);
+                          }
+                          if (target.subTab === 'recruitment') {
+                            setTimeout(() => {
+                              window.dispatchEvent(new CustomEvent('recruitment:open-applicant', {
+                                detail: {
+                                  applicationId: n.applicationId,
+                                  applicantCode: n.applicantCode,
+                                  applicantName: n.employeeName
+                                }
+                              }));
+                            }, 50);
+                          }
+                          if (target.tab === 'requests' || target.filterType) {
+                            const targetReqId = target.requestId || n.requestId || n.transactionId || n.id;
+                            setTimeout(() => {
+                              window.dispatchEvent(new CustomEvent('requests:set-filter-type', {
+                                detail: {
+                                  filterType: target.filterType || 'all',
+                                  inboxTab: 'pending',
+                                  requestId: targetReqId,
+                                  branchId: n.branchId,
+                                  branchName: n.branchName
+                                }
+                              }));
+                            }, 70);
+                          }
+                        };
+
+                        return (
+                          <div
+                            key={n.id}
+                            onClick={handleDesktopItemClick}
+                            style={{
+                              padding: '10px 14px',
+                              borderBottom: '1px solid var(--border, #f1f5f9)',
+                              background: isUnread
+                                ? (notifDropdownTab === 'system' ? 'rgba(13, 148, 136, 0.06)' : 'rgba(245, 158, 11, 0.07)')
+                                : 'transparent',
+                              display: 'flex',
+                              gap: '10px',
+                              alignItems: 'flex-start',
+                              cursor: 'pointer',
+                              transition: 'background 0.15s ease'
+                            }}
+                            className="notif-dropdown-item-hover"
+                          >
+                            <span style={{ fontSize: '16px', marginTop: '2px' }}>
+                              {n.icon || (n.type === 'recruitment' ? '📥' : n.type === 'loan' ? '💳' : n.type === 'leave' ? '🏖️' : n.type === 'permission' ? '⏰' : n.type === 'swap' ? '🔄' : '🔔')}
                             </span>
-                          )}
-                        </button>
-                      );
-                    })}
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '4px' }}>
+                                <h5 style={{ margin: 0, fontSize: '12.5px', fontWeight: isUnread ? 800 : 600, color: 'var(--text)' }}>
+                                  {n.title || n.typeLabel || (n.type === 'recruitment' ? 'طلب توظيف جديد' : 'إشعار إداري')}
+                                </h5>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
+                                  {isUnread && onMarkNotificationRead && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onMarkNotificationRead(n.id);
+                                      }}
+                                      title="تحديد كمقروء"
+                                      style={{
+                                        background: 'none',
+                                        border: 'none',
+                                        color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : '#b45309',
+                                        fontSize: '11px',
+                                        cursor: 'pointer',
+                                        padding: '0 4px',
+                                        fontWeight: 'bold'
+                                      }}
+                                    >
+                                      ✓ تم
+                                    </button>
+                                  )}
+                                  {onDeleteNotification && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onDeleteNotification(n.id);
+                                      }}
+                                      title="حذف الإشعار"
+                                      style={{
+                                        background: 'none',
+                                        border: 'none',
+                                        color: 'var(--muted, #94a3b8)',
+                                        fontSize: '12px',
+                                        cursor: 'pointer',
+                                        padding: '0 3px',
+                                        transition: 'color 0.15s'
+                                      }}
+                                      onMouseEnter={(e) => { e.currentTarget.style.color = '#dc2626'; }}
+                                      onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--muted, #94a3b8)'; }}
+                                    >
+                                      🗑️
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              <p style={{ margin: '3px 0', fontSize: '11.5px', color: 'var(--text-muted, #475569)', lineHeight: 1.35 }}>
+                                {n.message || n.body || n.details || ''}
+                              </p>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px', fontSize: '10px', color: 'var(--muted, #94a3b8)' }}>
+                                <span>🕒 {n.date || (n.timestamp ? n.timestamp.slice(0, 10) : '')}</span>
+                                {n.employeeName && <span>👤 {n.employeeName}</span>}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
+
+                  <div
+                    style={{
+                      padding: '8px 12px',
+                      background: 'var(--surface-muted, #f8fafc)',
+                      borderTop: '1px solid var(--border, #e2e8f0)',
+                      textAlign: 'center'
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (notifDropdownTab === 'requests') {
+                          setActiveTab('requests');
+                        } else {
+                          setActiveTab('notifications');
+                        }
+                        setIsNotifDropdownOpen(false);
+                      }}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: notifDropdownTab === 'system' ? 'var(--primary, #0f766e)' : '#b45309',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px'
+                      }}
+                    >
+                      {notifDropdownTab === 'requests' ? (
+                        <>
+                          <span>📋 الانتقال لمركز الطلبات والاعتمادات</span>
+                          <span>←</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>📂 الانتقال لمركز الإشعارات والرقابة الحية الكامل</span>
+                          <span>←</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title={themeMode === 'dark' ? 'التحويل للوضع الفاتح' : 'التحويل للوضع الداكن'}
+              style={{
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+                padding: '5px 9px',
+                borderRadius: '8px',
+                cursor: 'pointer',
+                fontSize: '13px',
+                color: 'var(--text)',
+                display: 'flex',
+                alignItems: 'center'
+              }}
+            >
+              <span>{themeMode === 'dark' ? '☀️' : '🌙'}</span>
+            </button>
+
+
+            <button
+              type="button"
+              onClick={() => {
+                window.dispatchEvent(new CustomEvent('app:lock-system'));
+              }}
+              title="قفل وإيقاف النظام مؤقتاً (Scroll Lock)"
+              style={{
+                border: '1px solid var(--border)',
+                background: 'var(--surface)',
+                padding: '5px 9px',
+                borderRadius: '8px',
+                cursor: 'pointer',
+                fontSize: '13px',
+                color: 'var(--text)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                transition: 'all 0.15s'
+              }}
+            >
+              <span>🔒</span>
+              <span style={{ fontSize: '11.5px', fontWeight: 700 }}>قفل</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onLogout}
+              title="تسجيل الخروج"
+              style={{
+                border: '1px solid var(--danger-border, #fca5a5)',
+                background: 'var(--danger-light, #fee2e2)',
+                color: 'var(--danger, #dc2626)',
+                padding: '5px 10px',
+                borderRadius: '8px',
+                cursor: 'pointer',
+                fontSize: '12px',
+                fontWeight: 700,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                transition: 'all 0.15s'
+              }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = '#fecaca'; }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--danger-light, #fee2e2)'; }}
+            >
+              <span>🚪</span>
+              <span>خروج</span>
+            </button>
+          </div>
+        </header>
+      )}
+
+      {isMobileScreen && activeTab !== 'owner-permissions' && activeTab !== 'outstock' && (
+        <div className="mobile-subbar" style={{
+          background: 'var(--surface-muted, #f8fafc)',
+          borderBottom: '1px solid var(--border)',
+          padding: '6px 12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          fontSize: '11.5px',
+          gap: '8px'
+        }}>
+          <DesktopLiveClockBadge variant="compact" />
+
+          {setMonthPicker && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <input
+                type="month"
+                value={monthPicker}
+                onChange={(e) => setMonthPicker(e.target.value)}
+                style={{
+                  padding: '2px 6px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border)',
+                  fontSize: '11px',
+                  fontWeight: 'bold',
+                  background: 'var(--surface)',
+                  color: 'var(--text)'
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {!isMobileScreen && activeTab !== 'owner-permissions' && activeTab !== 'outstock' && (
+        <nav
+          ref={menuContainerRef}
+          className="desktop-menubar"
+          style={{
+            background: 'var(--surface)',
+            borderBottom: '1px solid var(--border)',
+            padding: '4px 18px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            position: 'sticky',
+            top: 0,
+            zIndex: 90,
+            boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
+          }}
+        >
+          {currentMenuItems.map((menu, menuIndex) => {
+            const isActive = isMenuGroupActive(menu);
+            const isOpen = openDropdown === menu.id;
+            const isTopFocused = focusedTopMenuIndex === menuIndex;
+
+            return (
+              <div key={menu.id} style={{ position: 'relative' }}>
+                <button
+                  ref={(el) => (topMenuRefs.current[menuIndex] = el)}
+                  type="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setFocusedTopMenuIndex(menuIndex);
+                    handleMenuClick(menu);
+                  }}
+                  onFocus={() => setFocusedTopMenuIndex(menuIndex)}
+                  onKeyDown={(e) => handleTopMenuKeyDown(e, menu, menuIndex)}
+                  className={`desktop-menubar-btn ${isActive ? 'active' : ''} ${isTopFocused ? 'is-keyboard-focused' : ''}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    padding: '8px 15px',
+                    borderRadius: '10px',
+                    border: isTopFocused
+                      ? isActive
+                        ? '2px solid #10b981'
+                        : '2px solid #059669'
+                      : '2px solid transparent',
+                    background: isActive
+                      ? 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)'
+                      : (isOpen || isTopFocused)
+                        ? 'rgba(16, 185, 129, 0.08)'
+                        : 'transparent',
+                    color: isActive
+                      ? '#ffffff'
+                      : 'var(--text, #1e293b)',
+                    fontSize: '13.5px',
+                    fontWeight: isActive ? 800 : (isTopFocused ? 750 : 650),
+                    cursor: 'pointer',
+                    transition: 'background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease',
+                    boxShadow: isTopFocused
+                      ? isActive
+                        ? '0 0 0 3px rgba(16, 185, 129, 0.45), 0 4px 14px rgba(13, 148, 136, 0.45)'
+                        : '0 0 0 3px rgba(16, 185, 129, 0.25), 0 2px 8px rgba(0, 0, 0, 0.06)'
+                      : isActive
+                        ? '0 4px 12px rgba(13, 148, 136, 0.28)'
+                        : 'none',
+                    position: 'relative',
+                    outline: 'none'
+                  }}
+                  onMouseEnter={() => {
+                    scheduleTabPreload(menu.targetTab || menu.id);
+                  }}
+                  onTouchStart={() => {
+                    preloadTabModule(menu.targetTab || menu.id);
+                  }}
+                  onMouseLeave={() => {
+                    cancelTabPreload();
+                  }}
+                >
+                  <span style={{ fontSize: '15px' }}>{menu.icon}</span>
+                  <span>{menu.label}</span>
+
+                  {!menu.isSingle && (
+                    <span style={{
+                      fontSize: '10px',
+                      opacity: isActive ? 0.9 : 0.6,
+                      transform: isOpen ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.2s ease'
+                    }}>
+                      ▼
+                    </span>
+                  )}
+
+                  {menu.badge > 0 && (
+                    <span style={{
+                      background: isActive ? 'rgba(255,255,255,0.25)' : 'var(--danger)',
+                      color: '#ffffff',
+                      fontSize: '10.5px',
+                      fontWeight: 800,
+                      padding: '1px 6px',
+                      borderRadius: '99px',
+                      marginRight: '2px'
+                    }}>
+                      {menu.badge}
+                    </span>
+                  )}
+                </button>
+
+                {!menu.isSingle && (
+                  <DesktopNavDropdown
+                    menu={menu}
+                    isOpen={isOpen}
+                    hoveredFlyoutId={hoveredFlyoutId}
+                    setHoveredFlyoutId={setHoveredFlyoutId}
+                    handleSubItemClick={handleSubItemClick}
+                    activeTab={activeTab}
+                    activeSubTab={activeSubTab}
+                    onClose={() => {
+                      setOpenDropdown(null);
+                      setHoveredFlyoutId(null);
+                      setFocusedTopMenuIndex(menuIndex);
+                      topMenuRefs.current[menuIndex]?.focus();
+                    }}
+                    onNavigateNextMenu={() => navigateNextMenu(menuIndex, true)}
+                    onNavigatePrevMenu={() => navigatePrevMenu(menuIndex, true)}
+                  />
                 )}
               </div>
             );
           })}
-        </div>
 
-        {/* Drawer Footer (Logout) */}
-        <div style={{ padding: '14px', borderTop: '1px solid var(--border)' }}>
+          {/* ── زر تنزيل تطبيق الأندرويد في القائمة العليا بعد أزرار الصفحات مباشرة (مخفي في صفحة مدير الفرع بناءً على الطلب) ── */}
+          {currentRole !== 'branch' && (
+            <div style={{ display: 'flex', alignItems: 'center', marginInlineStart: 'auto', paddingInlineStart: '8px' }}>
+              <button
+                type="button"
+                onClick={triggerAndroidApkDownload}
+                title="تحميل وتحديث تطبيق الأندرويد لهواتف الموظفين ومديري الفروع (بصيغة APK)"
+                className="desktop-menubar-btn topbar-apk-btn"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '7px',
+                  padding: '7px 15px',
+                  borderRadius: '10px',
+                  border: '1px solid #10b981',
+                  background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(5, 150, 105, 0.22) 100%)',
+                  color: '#059669',
+                  fontSize: '13px',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
+                  boxShadow: '0 2px 6px rgba(16, 185, 129, 0.15)',
+                  outline: 'none',
+                  whiteSpace: 'nowrap'
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.background = 'linear-gradient(135deg, #059669 0%, #10b981 100%)';
+                  e.currentTarget.style.color = '#ffffff';
+                  e.currentTarget.style.boxShadow = '0 4px 14px rgba(16, 185, 129, 0.35)';
+                  e.currentTarget.style.transform = 'translateY(-1px)';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.background = 'linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(5, 150, 105, 0.22) 100%)';
+                  e.currentTarget.style.color = '#059669';
+                  e.currentTarget.style.boxShadow = '0 2px 6px rgba(16, 185, 129, 0.15)';
+                  e.currentTarget.style.transform = 'translateY(0)';
+                }}
+              >
+                <span style={{ fontSize: '15px' }}>🤖</span>
+                <span>تنزيل تطبيق الأندرويد</span>
+                <span style={{
+                  background: '#10b981',
+                  color: '#ffffff',
+                  fontSize: '10px',
+                  fontWeight: 900,
+                  padding: '1px 6px',
+                  borderRadius: '5px'
+                }}>
+                  APK
+                </span>
+              </button>
+            </div>
+          )}
+        </nav>
+      )}
+
+      {isMobileScreen && isMobileDrawerOpen && (
+        <div
+          className="mobile-drawer-overlay"
+          onClick={() => setIsMobileDrawerOpen(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.65)',
+            backdropFilter: 'blur(5px)',
+            WebkitBackdropFilter: 'blur(5px)',
+            zIndex: 99999,
+            display: 'flex',
+            justifyContent: 'flex-start',
+            animation: 'epFadeIn 0.2s ease'
+          }}
+        >
+          <div
+            className="mobile-drawer"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '310px',
+              maxWidth: '85vw',
+              height: '100%',
+              background: 'var(--surface, #ffffff)',
+              display: 'flex',
+              flexDirection: 'column',
+              boxShadow: '0 0 40px rgba(0, 0, 0, 0.4)',
+              overflowY: 'auto',
+              borderLeft: '1px solid var(--border)',
+              boxSizing: 'border-box'
+            }}
+          >
+            <div style={{
+              padding: '22px 18px 18px',
+              background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
+              color: '#ffffff',
+              position: 'relative',
+              boxShadow: '0 2px 10px rgba(0,0,0,0.1)'
+            }}>
+              <button
+                type="button"
+                onClick={() => setIsMobileDrawerOpen(false)}
+                style={{
+                  position: 'absolute',
+                  top: '14px',
+                  left: '14px',
+                  background: 'rgba(255, 255, 255, 0.25)',
+                  border: 'none',
+                  color: '#ffffff',
+                  width: '32px',
+                  height: '32px',
+                  borderRadius: '50%',
+                  cursor: 'pointer',
+                  fontSize: '15px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontWeight: 'bold'
+                }}
+                title="إغلاق القائمة"
+              >
+                ✕
+              </button>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div style={{
+                  width: '46px',
+                  height: '46px',
+                  borderRadius: '50%',
+                  background: '#ffffff',
+                  color: '#0d9488',
+                  border: '2px solid rgba(255,255,255,0.8)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontWeight: 900,
+                  fontSize: '18px',
+                  overflow: 'hidden',
+                  flexShrink: 0
+                }}>
+                  {userProfile?.photoUrl ? (
+                    <img src={userProfile.photoUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  ) : (
+                    firstLetter
+                  )}
+                </div>
+
+                <div style={{ flex: 1, overflow: 'hidden' }}>
+                  <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#ffffff', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {profileName}
+                  </h3>
+                  <div style={{ margin: '3px 0 0', fontSize: '11.5px', color: 'rgba(255, 255, 255, 0.9)' }}>
+                    <span>{currentRole === 'branch' ? `📍 فرع: ${currentBranch?.name || 'الفرع'}` : profileTitle}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ flex: 1, padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {currentMenuItems.map((menu) => {
+                if (menu.isSingle) {
+                  const isActive = activeTab === menu.targetTab;
+                  return (
+                    <button
+                      key={menu.id}
+                      type="button"
+                      onClick={() => {
+                        handleMenuClick(menu);
+                        setIsMobileDrawerOpen(false);
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        padding: '11px 14px',
+                        borderRadius: '10px',
+                        border: 'none',
+                        background: isActive ? 'var(--primary-light, #ccfbf1)' : 'transparent',
+                        color: isActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
+                        fontSize: '14px',
+                        fontWeight: isActive ? 800 : 600,
+                        cursor: 'pointer',
+                        textAlign: 'right',
+                        width: '100%',
+                        transition: 'all 0.15s ease',
+                        fontFamily: 'inherit'
+                      }}
+                    >
+                      <span style={{ fontSize: '18px' }}>{menu.icon}</span>
+                      <span style={{ flex: 1 }}>{menu.label}</span>
+                    </button>
+                  );
+                }
+
+                const isExpanded = drawerExpandedGroup === menu.id;
+                const isGroupActive = isMenuGroupActive(menu);
+
+                return (
+                  <div key={menu.id} style={{ borderBottom: '1px solid var(--border-light, rgba(0,0,0,0.05))', paddingBottom: '4px' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawerExpandedGroup(prev => prev === menu.id ? null : menu.id);
+                        setDrawerExpandedSubGroup(null);
+                      }}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '11px 14px',
+                        borderRadius: '10px',
+                        border: 'none',
+                        background: isGroupActive ? 'rgba(13, 148, 136, 0.08)' : (isExpanded ? 'var(--hover, rgba(0,0,0,0.03))' : 'transparent'),
+                        color: isGroupActive ? 'var(--primary, #0d9488)' : 'var(--text)',
+                        fontSize: '14px',
+                        fontWeight: isGroupActive ? 800 : 700,
+                        cursor: 'pointer',
+                        transition: 'background 0.15s ease',
+                        fontFamily: 'inherit'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <span style={{ fontSize: '18px' }}>{menu.icon}</span>
+                        <span>{menu.label}</span>
+                      </div>
+                      <span style={{ fontSize: '11px', color: 'var(--muted)', transform: isExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s ease' }}>
+                        ▼
+                      </span>
+                    </button>
+
+                    {isExpanded && menu.children && (
+                      <div style={{ padding: '4px 10px 8px 14px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {menu.children.map((child) => {
+                          const isChildActive = child.targetTab === activeTab && (!child.targetSubTab || activeSubTab === child.targetSubTab || (child.targetTab === 'branches' && child.targetSubTab === 'list' && (!activeSubTab || activeSubTab === 'branches' || activeSubTab === 'list')));
+                          const hasSubChildren = Array.isArray(child.subChildren) && child.subChildren.length > 0;
+                          const isSubExpanded = drawerExpandedSubGroup === child.id;
+
+                          if (hasSubChildren) {
+                            return (
+                              <div key={child.id} style={{ borderRadius: '8px', background: isSubExpanded ? 'rgba(0,0,0,0.02)' : 'transparent', border: isSubExpanded ? '1px solid var(--border-light, rgba(0,0,0,0.06))' : 'none' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      handleSubItemClick(child);
+                                      setIsMobileDrawerOpen(false);
+                                    }}
+                                    style={{
+                                      flex: 1,
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '10px',
+                                      padding: '9px 12px',
+                                      borderRadius: '8px 0 0 8px',
+                                      border: 'none',
+                                      background: isChildActive ? 'var(--primary-light, #ccfbf1)' : 'transparent',
+                                      color: isChildActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
+                                      fontSize: '13px',
+                                      fontWeight: isChildActive ? 800 : 600,
+                                      cursor: 'pointer',
+                                      textAlign: 'right',
+                                      fontFamily: 'inherit'
+                                    }}
+                                  >
+                                    <span style={{ fontSize: '16px' }}>{child.icon}</span>
+                                    <span style={{ flex: 1 }}>{child.label}</span>
+                                    {child.badge > 0 && (
+                                      <span style={{ background: 'var(--danger)', color: '#fff', fontSize: '10px', fontWeight: 800, padding: '1px 5px', borderRadius: '99px' }}>
+                                        {child.badge}
+                                      </span>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setDrawerExpandedSubGroup(prev => prev === child.id ? null : child.id);
+                                    }}
+                                    title="عرض القائمة الفرعية"
+                                    style={{
+                                      padding: '9px 12px',
+                                      border: 'none',
+                                      background: 'transparent',
+                                      color: 'var(--muted)',
+                                      cursor: 'pointer',
+                                      fontSize: '11px',
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center'
+                                    }}
+                                  >
+                                    <span style={{ display: 'inline-block', transform: isSubExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s ease' }}>
+                                      ▼
+                                    </span>
+                                  </button>
+                                </div>
+
+                                {/* Nested Sub-Children Accordion for Mobile */}
+                                {isSubExpanded && (
+                                  <div style={{ padding: '4px 10px 8px 18px', display: 'flex', flexDirection: 'column', gap: '3px', borderTop: '1px dashed var(--border-light, rgba(0,0,0,0.06))' }}>
+                                    {child.subChildren.map((subChild) => {
+                                      const isSubActive = isChildActive && (subChild.filterType === window.__lastRequestsFilterType || subChild.targetSubTab === activeSubTab);
+                                      return (
+                                        <button
+                                          key={subChild.id}
+                                          type="button"
+                                          onClick={() => {
+                                            handleSubItemClick(subChild);
+                                            setIsMobileDrawerOpen(false);
+                                          }}
+                                          style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            gap: '8px',
+                                            padding: '7px 10px',
+                                            borderRadius: '6px',
+                                            border: 'none',
+                                            background: isSubActive ? 'rgba(13, 148, 136, 0.15)' : 'transparent',
+                                            color: isSubActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
+                                            fontSize: '12px',
+                                            fontWeight: isSubActive ? 800 : 500,
+                                            cursor: 'pointer',
+                                            textAlign: 'right',
+                                            width: '100%',
+                                            fontFamily: 'inherit'
+                                          }}
+                                        >
+                                          <span style={{ fontSize: '14px' }}>{subChild.icon}</span>
+                                          <span style={{ flex: 1 }}>{subChild.label}</span>
+                                          {subChild.badge > 0 && (
+                                            <span style={{ background: '#f59e0b', color: '#fff', fontSize: '9px', fontWeight: 800, padding: '1px 5px', borderRadius: '99px' }}>
+                                              {subChild.badge}
+                                            </span>
+                                          )}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <button
+                              key={child.id}
+                              type="button"
+                              onClick={() => {
+                                handleSubItemClick(child);
+                                setIsMobileDrawerOpen(false);
+                              }}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '10px',
+                                padding: '9px 12px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: isChildActive ? 'var(--primary-light, #ccfbf1)' : 'transparent',
+                                color: isChildActive ? 'var(--primary-dark, #0f766e)' : 'var(--text)',
+                                fontSize: '13px',
+                                fontWeight: isChildActive ? 800 : 600,
+                                cursor: 'pointer',
+                                textAlign: 'right',
+                                width: '100%',
+                                transition: 'all 0.15s ease',
+                                fontFamily: 'inherit'
+                              }}
+                            >
+                              <span style={{ fontSize: '16px' }}>{child.icon}</span>
+                              <span style={{ flex: 1 }}>{child.label}</span>
+                              {child.badge > 0 && (
+                                <span style={{ background: 'var(--danger)', color: '#fff', fontSize: '10px', fontWeight: 800, padding: '1px 5px', borderRadius: '99px' }}>
+                                  {child.badge}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Drawer Footer (Logout) */}
+            <div style={{ padding: '14px', borderTop: '1px solid var(--border)' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMobileDrawerOpen(false);
+                  if (typeof onLogout === 'function') onLogout();
+                }}
+                style={{
+                  width: '100%',
+                  padding: '9px 14px',
+                  borderRadius: '8px',
+                  background: '#fee2e2',
+                  color: '#dc2626',
+                  border: '1px solid #fca5a5',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '6px'
+                }}
+              >
+                <span>🚪</span>
+                <span>تسجيل الخروج</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════════════════════ */}
+      {/* ── 5. MOBILE BOTTOM NAVIGATION BAR (Fixed at bottom on Mobile Screens) ── */}
+      {/* ══════════════════════════════════════════════════════════════════════════════ */}
+      {isMobileScreen && (
+        <nav className="desktop-bottom-nav" style={{
+          display: 'flex',
+          position: 'fixed',
+          bottom: 0,
+          left: 0,
+          right: 0,
+          height: '60px',
+          background: 'var(--surface)',
+          borderTop: '1px solid var(--border)',
+          boxShadow: '0 -4px 20px rgba(0, 0, 0, 0.08)',
+          zIndex: 1000,
+          alignItems: 'center',
+          justifyContent: 'space-around',
+          padding: '0 4px calc(env(safe-area-inset-bottom, 0px))',
+          backdropFilter: 'blur(10px)',
+          WebkitBackdropFilter: 'blur(10px)'
+        }}>
+          {/* Button 1: Dashboard */}
           <button
             type="button"
-            onClick={() => {
-              setIsMobileDrawerOpen(false);
-              if (typeof onLogout === 'function') onLogout();
-            }}
+            className={`desktop-bottom-nav-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
+            onClick={() => setActiveTab('dashboard')}
             style={{
-              width: '100%',
-              padding: '9px 14px',
-              borderRadius: '8px',
-              background: '#fee2e2',
-              color: '#dc2626',
-              border: '1px solid #fca5a5',
-              fontSize: '13px',
-              fontWeight: 700,
-              cursor: 'pointer',
+              flex: 1,
               display: 'flex',
+              flexDirection: 'column',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: '6px'
-            }}
-          >
-            <span>🚪</span>
-            <span>تسجيل الخروج</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  )}
-
-  {/* ══════════════════════════════════════════════════════════════════════════════ */}
-  {/* ── 5. MOBILE BOTTOM NAVIGATION BAR (Fixed at bottom on Mobile Screens) ── */}
-  {/* ══════════════════════════════════════════════════════════════════════════════ */}
-  {isMobileScreen && (
-    <nav className="desktop-bottom-nav" style={{
-      display: 'flex',
-      position: 'fixed',
-      bottom: 0,
-      left: 0,
-      right: 0,
-      height: '60px',
-      background: 'var(--surface)',
-      borderTop: '1px solid var(--border)',
-      boxShadow: '0 -4px 20px rgba(0, 0, 0, 0.08)',
-      zIndex: 1000,
-      alignItems: 'center',
-      justifyContent: 'space-around',
-      padding: '0 4px calc(env(safe-area-inset-bottom, 0px))',
-      backdropFilter: 'blur(10px)',
-      WebkitBackdropFilter: 'blur(10px)'
-    }}>
-      {/* Button 1: Dashboard */}
-      <button
-        type="button"
-        className={`desktop-bottom-nav-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
-        onClick={() => setActiveTab('dashboard')}
-        style={{
-          flex: 1,
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: '2px',
-          height: '100%',
-          background: 'none',
-          border: 'none',
-          color: activeTab === 'dashboard' ? 'var(--primary, #0d9488)' : 'var(--muted)',
-          fontSize: '11px',
-          fontWeight: activeTab === 'dashboard' ? 800 : 600,
-          cursor: 'pointer',
-          padding: '4px 0',
-          fontFamily: 'inherit'
-        }}
-      >
-        <span style={{ fontSize: '18px' }}>📊</span>
-        <span>الرئيسية</span>
-      </button>
-
-      {/* Button 2: Operations / Employees */}
-      <button
-        type="button"
-        className={`desktop-bottom-nav-btn ${(activeTab === 'emp-punches' || activeTab === 'employees') ? 'active' : ''}`}
-        onClick={() => setActiveTab(currentRole === 'branch' ? 'emp-punches' : 'employees')}
-        style={{
-          flex: 1,
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: '2px',
-          height: '100%',
-          background: 'none',
-          border: 'none',
-          color: (activeTab === 'emp-punches' || activeTab === 'employees') ? 'var(--primary, #0d9488)' : 'var(--muted)',
-          fontSize: '11px',
-          fontWeight: (activeTab === 'emp-punches' || activeTab === 'employees') ? 800 : 600,
-          cursor: 'pointer',
-          padding: '4px 0',
-          fontFamily: 'inherit'
-        }}
-      >
-        <span style={{ fontSize: '18px' }}>👥</span>
-        <span>{currentRole === 'branch' ? 'الحضور' : 'الموظفون'}</span>
-      </button>
-
-      {/* Button 3: Requests */}
-      <button
-        type="button"
-        className={`desktop-bottom-nav-btn ${activeTab === 'requests' ? 'active' : ''}`}
-        onClick={() => setActiveTab('requests')}
-        style={{
-          flex: 1,
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: '2px',
-          height: '100%',
-          background: 'none',
-          border: 'none',
-          color: activeTab === 'requests' ? 'var(--primary, #0d9488)' : 'var(--muted)',
-          fontSize: '11px',
-          fontWeight: activeTab === 'requests' ? 800 : 600,
-          cursor: 'pointer',
-          padding: '4px 0',
-          fontFamily: 'inherit',
-          position: 'relative'
-        }}
-      >
-        <span style={{ fontSize: '18px' }}>📋</span>
-        <span>الطلبات</span>
-        {(pendingCount + resignationCount) > 0 && (
-          <span style={{
-            position: 'absolute',
-            top: '4px',
-            right: 'calc(50% - 18px)',
-            background: 'var(--danger)',
-            color: '#fff',
-            borderRadius: '50%',
-            minWidth: '15px',
-            height: '15px',
-            fontSize: '9px',
-            fontWeight: 900,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center'
-          }}>
-            {(pendingCount + resignationCount) > 99 ? '99+' : (pendingCount + resignationCount)}
-          </span>
-        )}
-      </button>
-
-      {/* Button 4: More / Drawer */}
-      <button
-        type="button"
-        className="desktop-bottom-nav-btn"
-        onClick={() => setIsMobileDrawerOpen(true)}
-        style={{
-          flex: 1,
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: '2px',
-          height: '100%',
-          background: 'none',
-          border: 'none',
-          color: 'var(--muted)',
-          fontSize: '11px',
-          fontWeight: 600,
-          cursor: 'pointer',
-          padding: '4px 0',
-          fontFamily: 'inherit'
-        }}
-      >
-        <span style={{ fontSize: '18px' }}>☰</span>
-        <span>المزيد</span>
-      </button>
-    </nav>
-  )}
-
-  {/* ══════════════════════════════════════════════════════════════════════════════ */}
-  {/* ── 6. MAIN WORKSPACE (Full-Width Responsive Canvas) ── */}
-  {/* ══════════════════════════════════════════════════════════════════════════════ */}
-  <main className="desktop-workspace" style={{
-    flex: 1,
-    padding: isMobileScreen ? '12px 10px 85px 10px' : '20px 24px',
-    overflowY: 'auto',
-    background: 'var(--background)'
-  }}>
-    {/* ── لافتة تحذير وتنبيه اشتراك المنظومة (خاصة بالإدارة العليا والمالك فقط) ── */}
-    {subscriptionAlert && !isSubBannerDismissed && (
-      <div style={{
-        marginBottom: '18px',
-        borderRadius: '14px',
-        padding: '14px 20px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '16px',
-        flexWrap: isMobileScreen ? 'wrap' : 'nowrap',
-        background: subscriptionAlert.isInGrace
-          ? 'linear-gradient(135deg, rgba(220, 38, 38, 0.18), rgba(153, 27, 27, 0.28))'
-          : 'linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(217, 119, 6, 0.24))',
-        border: subscriptionAlert.isInGrace
-          ? '1px solid rgba(239, 68, 68, 0.45)'
-          : '1px solid rgba(245, 158, 11, 0.4)',
-        backdropFilter: 'blur(12px)',
-        boxShadow: subscriptionAlert.isInGrace
-          ? '0 8px 24px rgba(220, 38, 38, 0.18)'
-          : '0 8px 24px rgba(245, 158, 11, 0.14)',
-        direction: 'rtl'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1 }}>
-          <div style={{
-            width: '42px',
-            height: '42px',
-            borderRadius: '10px',
-            background: subscriptionAlert.isInGrace ? 'rgba(239, 68, 68, 0.25)' : 'rgba(245, 158, 11, 0.25)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: '22px',
-            flexShrink: 0
-          }}>
-            {subscriptionAlert.isInGrace ? '🚨' : '⏳'}
-          </div>
-          <div>
-            <div style={{
-              fontSize: '14px',
-              fontWeight: 800,
-              color: subscriptionAlert.isInGrace ? '#fca5a5' : '#fde68a',
-              marginBottom: '3px'
-            }}>
-              {subscriptionAlert.isInGrace
-                ? 'تنبيه عاجل للإدارة: الاشتراك في فترة السماح النهائية'
-                : 'تنبيه للإدارة العليا: اقتراب موعد تجديد اشتراك المنظومة'}
-            </div>
-            <div style={{ fontSize: '12px', color: 'var(--text-muted, #cbd5e1)', lineHeight: 1.5 }}>
-              {subscriptionAlert.isInGrace ? (
-                <>انتهى الاشتراك الرسمي لشركتكم، والمنظومة تعمل حالياً ضمن مهلة السماح (متبقي <b>{subscriptionAlert.graceDaysLeft} يوم</b>). لتفادي إيقاف الخدمة عن الفروع والكادر الطبي يرجى سداد فاتورة التجديد.</>
-              ) : (
-                <>ينتهي اشتراك المنظومة خلال <b>{subscriptionAlert.diffDays} أيام</b> (بتاريخ {subscriptionAlert.endDateStr}). يرجى التنسيق مع إدارة النظام لتجديد الاشتراك.</>
-              )}
-              {subscriptionAlert.discountRemaining > 0 && (
-                <span style={{ display: 'inline-block', marginRight: '8px', padding: '2px 8px', borderRadius: '6px', background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', fontWeight: 700, fontSize: '11px' }}>
-                  🎉 تتمتع شركتكم بخصم سارٍ لـ {subscriptionAlert.discountRemaining} أشهر قادمة!
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('settings');
-              if (setActiveSubTab) setActiveSubTab('subscription');
-            }}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              background: 'rgba(255, 255, 255, 0.18)',
-              border: '1px solid rgba(255, 255, 255, 0.35)',
-              color: '#fff',
-              fontSize: '12px',
-              fontWeight: 800,
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            <span>💳</span>
-            <span>تفاصيل الاشتراك والمدفوعات</span>
-          </button>
-          <a
-            href={`https://wa.me/201000000000?text=${encodeURIComponent(`السلام عليكم، أرغب في تجديد اشتراك منظومة: ${subscriptionAlert.companyName}`)}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              background: subscriptionAlert.isInGrace ? '#ef4444' : '#f59e0b',
-              color: '#fff',
-              textDecoration: 'none',
-              fontSize: '12px',
-              fontWeight: 800,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              boxShadow: '0 4px 12px rgba(0,0,0,0.15)'
-            }}
-          >
-            <span>💬</span>
-            <span>تجديد سريع</span>
-          </a>
-          <button
-            type="button"
-            onClick={() => setIsSubBannerDismissed(true)}
-            style={{
-              background: 'transparent',
+              gap: '2px',
+              height: '100%',
+              background: 'none',
               border: 'none',
-              color: 'var(--text-muted, #94a3b8)',
-              fontSize: '18px',
+              color: activeTab === 'dashboard' ? 'var(--primary, #0d9488)' : 'var(--muted)',
+              fontSize: '11px',
+              fontWeight: activeTab === 'dashboard' ? 800 : 600,
               cursor: 'pointer',
-              padding: '4px',
-              lineHeight: 1
+              padding: '4px 0',
+              fontFamily: 'inherit'
             }}
-            title="إغلاق التنبيه مؤقتاً"
           >
-            ✕
+            <span style={{ fontSize: '18px' }}>📊</span>
+            <span>الرئيسية</span>
           </button>
-        </div>
-      </div>
-    )}
 
-    {children}
-  </main>
+          {/* Button 2: Operations / Employees */}
+          <button
+            type="button"
+            className={`desktop-bottom-nav-btn ${(activeTab === 'emp-punches' || activeTab === 'employees') ? 'active' : ''}`}
+            onClick={() => setActiveTab(currentRole === 'branch' ? 'emp-punches' : 'employees')}
+            onTouchStart={() => preloadTabModule(currentRole === 'branch' ? 'emp-punches' : 'employees')}
+            onMouseEnter={() => scheduleTabPreload(currentRole === 'branch' ? 'emp-punches' : 'employees')}
+            onMouseLeave={cancelTabPreload}
+            style={{
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '2px',
+              height: '100%',
+              background: 'none',
+              border: 'none',
+              color: (activeTab === 'emp-punches' || activeTab === 'employees') ? 'var(--primary, #0d9488)' : 'var(--muted)',
+              fontSize: '11px',
+              fontWeight: (activeTab === 'emp-punches' || activeTab === 'employees') ? 800 : 600,
+              cursor: 'pointer',
+              padding: '4px 0',
+              fontFamily: 'inherit'
+            }}
+          >
+            <span style={{ fontSize: '18px' }}>👥</span>
+            <span>{currentRole === 'branch' ? 'الحضور' : 'الموظفون'}</span>
+          </button>
 
-  {/* نافذة إعدادات وتخصيص تطبيق الأندرويد والهاتف */}
-  <AndroidSettingsModal
-    isOpen={isAndroidSettingsOpen}
-    onClose={() => setIsAndroidSettingsOpen(false)}
-  />
+          {/* Button 3: Requests */}
+          <button
+            type="button"
+            className={`desktop-bottom-nav-btn ${activeTab === 'requests' ? 'active' : ''}`}
+            onClick={() => setActiveTab('requests')}
+            onTouchStart={() => preloadTabModule('requests')}
+            onMouseEnter={() => scheduleTabPreload('requests')}
+            onMouseLeave={cancelTabPreload}
+            style={{
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '2px',
+              height: '100%',
+              background: 'none',
+              border: 'none',
+              color: activeTab === 'requests' ? 'var(--primary, #0d9488)' : 'var(--muted)',
+              fontSize: '11px',
+              fontWeight: activeTab === 'requests' ? 800 : 600,
+              cursor: 'pointer',
+              padding: '4px 0',
+              fontFamily: 'inherit',
+              position: 'relative'
+            }}
+          >
+            <span style={{ fontSize: '18px' }}>📋</span>
+            <span>الطلبات</span>
+            {(pendingCount + resignationCount) > 0 && (
+              <span style={{
+                position: 'absolute',
+                top: '4px',
+                right: 'calc(50% - 18px)',
+                background: 'var(--danger)',
+                color: '#fff',
+                borderRadius: '50%',
+                minWidth: '15px',
+                height: '15px',
+                fontSize: '9px',
+                fontWeight: 900,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center'
+              }}>
+                {(pendingCount + resignationCount) > 99 ? '99+' : (pendingCount + resignationCount)}
+              </span>
+            )}
+          </button>
 
-  {/* نافذة التحقق من هوية المالك لفتح نظام النواقص والطلبات */}
-  {ownerAuthModalForOutstock && (
-    <OwnerOverrideModal
-      isOpen={ownerAuthModalForOutstock}
-      onClose={() => setOwnerAuthModalForOutstock(false)}
-      actionTitle="🔒 تصريح المالك لفتح نظام النواقص والطلبات"
-      actionDetails="الدخول إلى منظومة نواقص الأدوية والطلبات محمي ويتطلب حصرًا اعتماد هوية المالك (اسم مستخدم وكلمة مرور المالك)."
-      onSuccess={() => {
-        try {
-          sessionStorage.setItem('app_outstock_owner_unlocked', 'true');
-        } catch {}
-        setActiveTab('outstock');
-        setOwnerAuthModalForOutstock(false);
-      }}
-      state={{ orgSettings }}
-    />
-  )}
-</div>
-);
+          {/* Button 4: More / Drawer */}
+          <button
+            type="button"
+            className="desktop-bottom-nav-btn"
+            onClick={() => setIsMobileDrawerOpen(true)}
+            style={{
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '2px',
+              height: '100%',
+              background: 'none',
+              border: 'none',
+              color: 'var(--muted)',
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              padding: '4px 0',
+              fontFamily: 'inherit'
+            }}
+          >
+            <span style={{ fontSize: '18px' }}>☰</span>
+            <span>المزيد</span>
+          </button>
+        </nav>
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════════════════════ */}
+      {/* ── 6. MAIN WORKSPACE (Full-Width Responsive Canvas) ── */}
+      {/* ══════════════════════════════════════════════════════════════════════════════ */}
+      <main className="desktop-workspace" style={{
+        flex: 1,
+        padding: isMobileScreen ? '12px 10px 85px 10px' : '20px 24px',
+        overflowY: 'auto',
+        background: 'var(--background)'
+      }}>
+        {/* ── لافتة تحذير وتنبيه اشتراك المنظومة (خاصة بالإدارة العليا والمالك فقط) ── */}
+        {subscriptionAlert && !isSubBannerDismissed && (
+          <div style={{
+            marginBottom: '18px',
+            borderRadius: '14px',
+            padding: '14px 20px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '16px',
+            flexWrap: isMobileScreen ? 'wrap' : 'nowrap',
+            background: subscriptionAlert.isInGrace
+              ? 'linear-gradient(135deg, rgba(220, 38, 38, 0.18), rgba(153, 27, 27, 0.28))'
+              : 'linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(217, 119, 6, 0.24))',
+            border: subscriptionAlert.isInGrace
+              ? '1px solid rgba(239, 68, 68, 0.45)'
+              : '1px solid rgba(245, 158, 11, 0.4)',
+            backdropFilter: 'blur(12px)',
+            boxShadow: subscriptionAlert.isInGrace
+              ? '0 8px 24px rgba(220, 38, 38, 0.18)'
+              : '0 8px 24px rgba(245, 158, 11, 0.14)',
+            direction: 'rtl'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1 }}>
+              <div style={{
+                width: '42px',
+                height: '42px',
+                borderRadius: '10px',
+                background: subscriptionAlert.isInGrace ? 'rgba(239, 68, 68, 0.25)' : 'rgba(245, 158, 11, 0.25)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '22px',
+                flexShrink: 0
+              }}>
+                {subscriptionAlert.isInGrace ? '🚨' : '⏳'}
+              </div>
+              <div>
+                <div style={{
+                  fontSize: '14px',
+                  fontWeight: 800,
+                  color: subscriptionAlert.isInGrace ? '#fca5a5' : '#fde68a',
+                  marginBottom: '3px'
+                }}>
+                  {subscriptionAlert.isInGrace
+                    ? 'تنبيه عاجل للإدارة: الاشتراك في فترة السماح النهائية'
+                    : 'تنبيه للإدارة العليا: اقتراب موعد تجديد اشتراك المنظومة'}
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--text-muted, #cbd5e1)', lineHeight: 1.5 }}>
+                  {subscriptionAlert.isInGrace ? (
+                    <>انتهى الاشتراك الرسمي لشركتكم، والمنظومة تعمل حالياً ضمن مهلة السماح (متبقي <b>{subscriptionAlert.graceDaysLeft} يوم</b>). لتفادي إيقاف الخدمة عن الفروع والكادر الطبي يرجى سداد فاتورة التجديد.</>
+                  ) : (
+                    <>ينتهي اشتراك المنظومة خلال <b>{subscriptionAlert.diffDays} أيام</b> (بتاريخ {subscriptionAlert.endDateStr}). يرجى التنسيق مع إدارة النظام لتجديد الاشتراك.</>
+                  )}
+                  {subscriptionAlert.discountRemaining > 0 && (
+                    <span style={{ display: 'inline-block', marginRight: '8px', padding: '2px 8px', borderRadius: '6px', background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', fontWeight: 700, fontSize: '11px' }}>
+                      🎉 تتمتع شركتكم بخصم سارٍ لـ {subscriptionAlert.discountRemaining} أشهر قادمة!
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('settings');
+                  if (setActiveSubTab) setActiveSubTab('subscription');
+                }}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: '8px',
+                  background: 'rgba(255, 255, 255, 0.18)',
+                  border: '1px solid rgba(255, 255, 255, 0.35)',
+                  color: '#fff',
+                  fontSize: '12px',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                <span>💳</span>
+                <span>تفاصيل الاشتراك والمدفوعات</span>
+              </button>
+              <a
+                href={`https://wa.me/201000000000?text=${encodeURIComponent(`السلام عليكم، أرغب في تجديد اشتراك منظومة: ${subscriptionAlert.companyName}`)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: '8px',
+                  background: subscriptionAlert.isInGrace ? '#ef4444' : '#f59e0b',
+                  color: '#fff',
+                  textDecoration: 'none',
+                  fontSize: '12px',
+                  fontWeight: 800,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.15)'
+                }}
+              >
+                <span>💬</span>
+                <span>تجديد سريع</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setIsSubBannerDismissed(true)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--text-muted, #94a3b8)',
+                  fontSize: '18px',
+                  cursor: 'pointer',
+                  padding: '4px',
+                  lineHeight: 1
+                }}
+                title="إغلاق التنبيه مؤقتاً"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
+        {children}
+      </main>
+
+      {/* نافذة إعدادات وتخصيص تطبيق الأندرويد والهاتف */}
+      <AndroidSettingsModal
+        isOpen={isAndroidSettingsOpen}
+        onClose={() => setIsAndroidSettingsOpen(false)}
+      />
+
+      {/* نافذة التحقق من هوية المالك لفتح نظام النواقص والطلبات */}
+      {ownerAuthModalForOutstock && (
+        <OwnerOverrideModal
+          isOpen={ownerAuthModalForOutstock}
+          onClose={() => setOwnerAuthModalForOutstock(false)}
+          actionTitle="🔒 تصريح المالك لفتح نظام النواقص والطلبات"
+          actionDetails="الدخول إلى منظومة نواقص الأدوية والطلبات محمي ويتطلب حصرًا اعتماد هوية المالك (اسم مستخدم وكلمة مرور المالك)."
+          onSuccess={() => {
+            try {
+              sessionStorage.setItem('app_outstock_owner_unlocked', 'true');
+            } catch { }
+            setActiveTab('outstock');
+            setOwnerAuthModalForOutstock(false);
+          }}
+          state={{ orgSettings }}
+        />
+      )}
+    </div>
+  );
 }

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="primaryGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="16" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <!-- Background Card -->
+  <rect width="512" height="512" rx="128" fill="url(#bgGrad)"/>
+  <rect x="12" y="12" width="488" height="488" rx="116" fill="none" stroke="url(#primaryGrad)" stroke-width="4" stroke-opacity="0.3"/>
+
+  <!-- Outer Pulsing Glow -->
+  <circle cx="256" cy="256" r="140" fill="url(#primaryGrad)" opacity="0.12" filter="url(#glow)"/>
+
+  <!-- Medical Cross / Shield Base -->
+  <g transform="translate(256, 256) scale(0.9) translate(-256, -256)">
+    <!-- Caduceus / Pharma Shield Emblem -->
+    <path d="M256 90 L390 150 C390 270 330 370 256 422 C182 370 122 270 122 150 Z" 
+          fill="#1E293B" stroke="url(#primaryGrad)" stroke-width="12" filter="url(#glow)"/>
+
+    <!-- Inner Medical Cross -->
+    <path d="M226 180 H286 V226 H332 V286 H286 V332 H226 V286 H180 V226 H226 Z" 
+          fill="url(#primaryGrad)" rx="10"/>
+
+    <!-- Heartbeat / EKG Pulse Line Across Center -->
+    <path d="M160 256 H210 L230 200 L260 310 L285 240 L300 256 H352" 
+          fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
+

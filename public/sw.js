@@ -22,7 +22,12 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          // حماية كاش نماذج الذكاء الاصطناعي والبصمات والورديات المعلقة من الحذف
+          if (
+            key !== CACHE_NAME &&
+            !key.includes('biometric') &&
+            key !== 'offline-shifts'
+          ) {
             console.log('[SW] Purging outdated cache:', key);
             return caches.delete(key);
           }
@@ -47,7 +52,8 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Skip non-GET, localhost, 127.0.0.1, chrome extensions, API endpoints, SSE streams, and external domains
+  // Skip non-GET, localhost, 127.0.0.1, chrome extensions, API endpoints, SSE streams, external domains
+  // وتجاوز نماذج الذكاء الاصطناعي و WebAssembly للسماح بالتحميل المباشر والكاش المستقل للمتصفح
   if (
     request.method !== 'GET' ||
     url.hostname === 'localhost' ||
@@ -57,7 +63,13 @@ self.addEventListener('fetch', (event) => {
     url.pathname.includes('/api/') ||
     url.pathname.includes('/stream') ||
     url.hostname.includes('googleapis.com') ||
-    url.hostname.includes('fonts.gstatic.com')
+    url.hostname.includes('fonts.gstatic.com') ||
+    url.pathname.includes('/models/') ||
+    url.pathname.includes('/mediapipe-wasm/') ||
+    url.pathname.includes('/onnx-wasm/') ||
+    url.pathname.endsWith('.onnx') ||
+    url.pathname.endsWith('.task') ||
+    url.pathname.endsWith('.wasm')
   ) {
     return;
   }

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/services/period_cycle_service.dart';
 import '../../../core/services/attendance_pdf_service.dart';
+import '../../../core/services/payroll_calculation_service.dart';
 import '../../../data/models/attendance_model.dart';
 import '../../../data/models/salary_slip_model.dart';
 import '../../../data/models/request_models.dart';
@@ -28,11 +29,15 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
     _selectedMonth = '${now.year}-${now.month.toString().padLeft(2, '0')}';
   }
 
-  void _showOfficialPayslipSheet(
-    SalarySlipModel slip,
-    UserModel? user,
-    List<AttendanceRecord> records,
-  ) {
+  void _showOfficialPayslipSheet({
+    required SalarySlipModel slip,
+    required UserModel? user,
+    required List<AttendanceRecord> records,
+    List<Map<String, dynamic>>? loans,
+    List<Map<String, dynamic>>? penalties,
+    List<Map<String, dynamic>>? adjustments,
+    Map<String, dynamic>? orgSettings,
+  }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final employeeName = user?.name ?? 'الموظف';
     final employeeCode = user?.code ?? '';
@@ -61,15 +66,20 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                   Row(
                     children: [
                       Container(
-                        padding: const EdgeInsets.all(8),
+                        width: 40,
+                        height: 40,
+                        padding: const EdgeInsets.all(4),
                         decoration: BoxDecoration(
-                          color: AppColors.primary.withValues(alpha: 0.15),
+                          color: Colors.white,
                           borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
                         ),
-                        child: const Icon(
-                          Icons.local_pharmacy_rounded,
-                          color: AppColors.primary,
-                          size: 24,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.asset(
+                            'assets/images/app_logo.png',
+                            fit: BoxFit.contain,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -223,7 +233,7 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       Padding(
                         padding: const EdgeInsets.all(8),
                         child: Text(
-                          '+${(slip.workedHours * slip.hourlyRate).toStringAsFixed(2)}',
+                          '+${slip.baseSalary.toStringAsFixed(2)} ج.م',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                             fontWeight: FontWeight.bold,
@@ -239,14 +249,14 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       const Padding(
                         padding: EdgeInsets.all(8),
                         child: Text(
-                          'مكافآت وحوافز التميز',
+                          'البدلات والمكافآت المعتمدة',
                           style: TextStyle(fontSize: 11),
                         ),
                       ),
                       Padding(
                         padding: const EdgeInsets.all(8),
                         child: Text(
-                          '+${slip.bonuses.toStringAsFixed(2)}',
+                          '+${slip.allowances.toStringAsFixed(2)}',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                             fontWeight: FontWeight.bold,
@@ -262,7 +272,7 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       const Padding(
                         padding: EdgeInsets.all(8),
                         child: Text(
-                          'استقطاعات وسلف سارية',
+                          'استقطاعات وأقساط السلف',
                           style: TextStyle(fontSize: 11),
                         ),
                       ),
@@ -285,7 +295,7 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       const Padding(
                         padding: EdgeInsets.all(8),
                         child: Text(
-                          'جزاءات وخصومات تأخير',
+                          'جزاءات وخصومات الدورة',
                           style: TextStyle(fontSize: 11),
                         ),
                       ),
@@ -377,6 +387,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                                 records: records,
                                 salarySlip: slip,
                                 month: slip.month,
+                                loans: loans,
+                                penalties: penalties,
+                                adjustments: adjustments,
+                                orgSettings: orgSettings,
                               );
                           if (mounted && path != null) {
                             ScaffoldMessenger.of(context).showSnackBar(
@@ -420,6 +434,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                                 records: records,
                                 salarySlip: slip,
                                 month: slip.month,
+                                loans: loans,
+                                penalties: penalties,
+                                adjustments: adjustments,
+                                orgSettings: orgSettings,
                               );
                             }
                           },
@@ -450,6 +468,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                                 records: records,
                                 salarySlip: slip,
                                 month: slip.month,
+                                loans: loans,
+                                penalties: penalties,
+                                adjustments: adjustments,
+                                orgSettings: orgSettings,
                               );
                             }
                           },
@@ -494,65 +516,125 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
       return cycleRange.containsDateStr(r.date);
     }).toList();
 
-    final totalWorkedHours = monthAttendanceRecords.fold<double>(
-      0.0,
-      (acc, r) => acc + r.workedHours,
-    );
+    // 2. احتساب البدلات والمكافآت المعتمدة للدورة المحاسبية
+    final fixedAllowances =
+        (user?.managementAllowance ?? 0.0) +
+        (user?.transportAllowance ?? 0.0) +
+        (user?.extraAllowance ?? 0.0) +
+        (user?.fixedAllowances ?? 0.0);
 
-    // 2. سعر الساعة الحقيقي المحسوب
-    final hourlyRate = (user?.hourlyRate ?? 0.0) > 0
-        ? user!.hourlyRate
-        : ((user?.monthlySalary ?? 0.0) > 0
-              ? (user!.monthlySalary / 208.0)
-              : 25.0);
+    final adjustmentsList = snapshot?.adjustments ?? [];
+    final cycleAdjustments = adjustmentsList.where((a) {
+      final dateStr = a['date']?.toString() ?? a['createdAt']?.toString() ?? '';
+      final isCycle =
+          cycleRange.containsDateStr(dateStr) || a['month'] == _selectedMonth;
+      final type = a['type']?.toString().toLowerCase() ?? '';
+      return isCycle &&
+          (type == 'bonus' ||
+              type == 'reward' ||
+              type == 'allowance' ||
+              type == 'incentive');
+    }).toList();
+    final cycleBonuses = cycleAdjustments.fold<double>(0.0, (acc, a) {
+      final amt = double.tryParse(a['amount']?.toString() ?? '0') ?? 0.0;
+      return acc + amt;
+    });
+    final totalAllowances = fixedAllowances + cycleBonuses;
 
-    // 3. المكافآت والبدلات
-    final bonuses = 0.0;
-
-    // 4. إجمالي الجزاءات الموقعة الحقيقية
-    final penaltiesList = snapshot?.penalties ?? [];
-    final totalPenalties = penaltiesList.fold<double>(0.0, (acc, p) {
-      final amt = double.tryParse(p['amount']?.toString() ?? '0') ?? 0.0;
+    // 3. إجمالي الجزاءات الموقعة في نطاق دورة الشهر المختار حصراً
+    final allPenalties = snapshot?.penalties ?? [];
+    final monthPenalties = allPenalties.where((p) {
+      final dateStr = p['date']?.toString() ?? p['createdAt']?.toString() ?? '';
+      return cycleRange.containsDateStr(dateStr);
+    }).toList();
+    final totalPenalties = monthPenalties.fold<double>(0.0, (acc, p) {
+      final amt =
+          double.tryParse(
+            p['amount']?.toString() ??
+                p['penaltyAmount']?.toString() ??
+                p['financialAmount']?.toString() ??
+                '0',
+          ) ??
+          0.0;
       return acc + amt;
     });
 
-    // 5. أقساط السلف النشطة المعتمدة
-    final activeLoans = (snapshot?.loans ?? []).where(
-      (l) => l.status == RequestStatus.approved,
-    );
-    final totalAdvances = activeLoans.fold<double>(
-      0.0,
-      (acc, l) => acc + l.monthlyDeduction,
+    // 4. استقطاعات أقساط السلف النشطة المعتمدة للدورة المحاسبية المختارة
+    final allLoans = snapshot?.loans ?? [];
+    final activeLoans = allLoans.where((l) {
+      if (l.status == RequestStatus.rejected ||
+          l.status == RequestStatus.cancelled) {
+        return false;
+      }
+      if (l.remainingAmount <= 0 && l.amount > 0) return false;
+      final sMonth =
+          l.startMonth ??
+          PeriodCycleService.getPayrollMonthForDate(
+            l.createdAt.toIso8601String(),
+            orgSettings,
+          );
+      final diff = PeriodCycleService.getMonthDiff(sMonth, _selectedMonth);
+      if (l.installmentsCount > 1) {
+        return diff >= 0 && diff < l.installmentsCount;
+      } else {
+        return diff == 0 || sMonth == _selectedMonth;
+      }
+    }).toList();
+
+    final totalAdvances = activeLoans.fold<double>(0.0, (acc, l) {
+      final ded = l.monthlyDeduction > 0
+          ? l.monthlyDeduction
+          : (l.installmentsCount > 0
+                ? l.amount / l.installmentsCount
+                : l.amount);
+      final actualDed = (l.remainingAmount > 0 && l.remainingAmount < ded)
+          ? l.remainingAmount
+          : ded;
+      return acc + actualDed;
+    });
+
+    // 5. 🏛️ استخدام محرك الرواتب الموحد المعتمد لنظام الصيدليات (100% تطابق مع الويب)
+    final payrollCalc = PayrollCalculationService.computePayroll(
+      user: user,
+      records: monthAttendanceRecords,
+      penalties: monthPenalties,
+      loans: activeLoans.map((l) => l.toJson()).toList(),
+      adjustments: cycleAdjustments,
     );
 
-    // 6. صافي الراتب الفعلي المحسوب
-    final grossSalary = totalWorkedHours * hourlyRate;
-    final netSalary = grossSalary + bonuses - totalPenalties - totalAdvances;
+    final totalWorkedHours = payrollCalc.totalPayableHours;
+    final baseEarnings = payrollCalc.totalBaseEarnings;
+    final grossSalary = double.parse(
+      (baseEarnings + totalAllowances).toStringAsFixed(2),
+    );
+    final netSalary = double.parse(
+      (grossSalary - totalPenalties - totalAdvances).toStringAsFixed(2),
+    );
 
-    // 7. توزيع الساعات والمستحقات حسب الفروع المصرح بها للموظف
-    final branches = user?.branches ?? [];
-    final branchShares = branches.map((b) {
-      final branchHours = monthAttendanceRecords
-          .where((r) => r.branchId == b.id || r.branchName == b.name)
-          .fold<double>(0.0, (acc, r) => acc + r.workedHours);
+    // توزيع الساعات والمستحقات حسب الفروع المصرح بها وفق حسابات المحرك المعتمد
+    final branchShares = payrollCalc.branchRates.map((br) {
       return BranchSalaryShare(
-        branchId: b.id,
-        branchName: b.name,
-        workedHours: branchHours,
-        shareAmount: branchHours * hourlyRate,
+        branchId: br.branchId,
+        branchName: br.branchName,
+        workedHours: br.regularHours,
+        shareAmount: br.baseEarnings,
       );
     }).toList();
+
+    final primaryHourlyRate = payrollCalc.branchRates.isNotEmpty
+        ? payrollCalc.branchRates.first.hourlyRate
+        : 25.0;
 
     final realSlip = SalarySlipModel(
       id: 'sal-$_selectedMonth',
       employeeId: user?.id ?? '',
       month: _selectedMonth,
-      baseSalary: user?.monthlySalary ?? 6200.0,
-      hourlyRate: hourlyRate,
+      baseSalary: baseEarnings,
+      hourlyRate: primaryHourlyRate,
       workedHours: totalWorkedHours,
       targetHours: 208.0,
-      allowances: 0.0,
-      bonuses: bonuses,
+      allowances: totalAllowances,
+      bonuses: cycleBonuses,
       penalties: totalPenalties,
       advances: totalAdvances,
       netSalary: netSalary,
@@ -606,6 +688,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                   records: monthAttendanceRecords,
                   salarySlip: realSlip,
                   month: _selectedMonth,
+                  loans: activeLoans.map((l) => l.toJson()).toList(),
+                  penalties: monthPenalties.map((p) => Map<String, dynamic>.from(p)).toList(),
+                  adjustments: cycleAdjustments,
+                  orgSettings: orgSettings,
                 );
               }
             },
@@ -614,7 +700,15 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
             icon: const Icon(Icons.receipt_long_rounded),
             tooltip: 'معاينة المسير المعتمد',
             onPressed: () {
-              _showOfficialPayslipSheet(realSlip, user, monthAttendanceRecords);
+              _showOfficialPayslipSheet(
+                slip: realSlip,
+                user: user,
+                records: monthAttendanceRecords,
+                loans: activeLoans.map((l) => l.toJson()).toList(),
+                penalties: monthPenalties.map((p) => Map<String, dynamic>.from(p)).toList(),
+                adjustments: cycleAdjustments,
+                orgSettings: orgSettings,
+              );
             },
           ),
           IconButton(
@@ -744,7 +838,7 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
             ),
             const SizedBox(height: 16),
 
-            // شبكة ملخص المستحقات والخصومات
+            // شبكة ملخص المستحقات والخصومات المعتمدة
             Row(
               children: [
                 Expanded(
@@ -774,20 +868,46 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                 Expanded(
                   child: _buildMetricTile(
                     context,
-                    'أقساط السلف الجارية',
-                    '-${realSlip.advances.toStringAsFixed(2)} ج.م',
-                    'سلف شهرية وأدوية',
-                    AppColors.warning,
+                    'إجمالي البدلات والمكافآت',
+                    '+${realSlip.allowances.toStringAsFixed(2)} ج.م',
+                    'إدارة وانتقال وحوافز',
+                    AppColors.primaryDark,
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: _buildMetricTile(
                     context,
-                    'إجمالي الخصومات والجزاءات',
+                    'أقساط السلف الجارية',
+                    '-${realSlip.advances.toStringAsFixed(2)} ج.م',
+                    activeLoans.isNotEmpty
+                        ? '${activeLoans.length} سلفة مستحقة'
+                        : 'لا توجد سلف',
+                    AppColors.warning,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildMetricTile(
+                    context,
+                    'جزاءات وخصومات الدورة',
                     '-${realSlip.penalties.toStringAsFixed(2)} ج.م',
-                    'خصومات معتمدة',
+                    '${monthPenalties.length} مخالفات مسجلة',
                     AppColors.danger,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _buildMetricTile(
+                    context,
+                    'إجمالي الاستحقاق الشامل',
+                    '${grossSalary.toStringAsFixed(2)} ج.م',
+                    'ساعات عمل + بدلات',
+                    AppColors.primary,
                   ),
                 ),
               ],
@@ -885,6 +1005,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       records: monthAttendanceRecords,
                       salarySlip: realSlip,
                       month: _selectedMonth,
+                      loans: activeLoans.map((l) => l.toJson()).toList(),
+                      penalties: monthPenalties.map((p) => Map<String, dynamic>.from(p)).toList(),
+                      adjustments: cycleAdjustments,
+                      orgSettings: orgSettings,
                     );
                   }
                 },
@@ -904,6 +1028,38 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
               ),
             ),
             const SizedBox(height: 20),
+
+            // تفاصيل البدلات والمكافآت المعتمدة للدورة
+            _buildAllowancesSection(
+              context,
+              user: user,
+              cycleAdjustments: cycleAdjustments,
+              fixedAllowances: fixedAllowances,
+              cycleBonuses: cycleBonuses,
+              totalAllowances: totalAllowances,
+              isDark: isDark,
+            ),
+            const SizedBox(height: 14),
+
+            // تفاصيل أقساط السلف الجارية
+            _buildLoansSection(
+              context,
+              activeLoans: activeLoans,
+              selectedMonth: _selectedMonth,
+              totalAdvances: totalAdvances,
+              isDark: isDark,
+            ),
+            const SizedBox(height: 14),
+
+            // تفاصيل جزاءات وخصومات الدورة حصراً
+            _buildPenaltiesSection(
+              context,
+              monthPenalties: monthPenalties,
+              totalPenalties: totalPenalties,
+              cycleRange: cycleRange,
+              isDark: isDark,
+            ),
+            const SizedBox(height: 16),
 
             // جدول تفصيل الاستحقاق حسب الفروع
             if (realSlip.branchShares.isNotEmpty) ...[
@@ -970,6 +1126,519 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildAllowancesSection(
+    BuildContext context, {
+    required UserModel? user,
+    required List<Map<String, dynamic>> cycleAdjustments,
+    required double fixedAllowances,
+    required double cycleBonuses,
+    required double totalAllowances,
+    required bool isDark,
+  }) {
+    final items = <Map<String, dynamic>>[];
+    if ((user?.managementAllowance ?? 0) > 0) {
+      items.add({
+        'title': 'بدل إدارة شهري',
+        'sub': 'معتمد من الهيكل الوظيفي',
+        'amount': user!.managementAllowance,
+        'icon': Icons.admin_panel_settings_rounded,
+      });
+    }
+    if ((user?.transportAllowance ?? 0) > 0) {
+      items.add({
+        'title': 'بدل انتقال ومواصلات',
+        'sub': 'معتمد شهرياً',
+        'amount': user!.transportAllowance,
+        'icon': Icons.directions_bus_rounded,
+      });
+    }
+    if ((user?.dailyAttendanceAllowance ?? 0) > 0) {
+      items.add({
+        'title': 'بدل حضور يومي',
+        'sub': 'معدل الحضور اليومي',
+        'amount': user!.dailyAttendanceAllowance,
+        'icon': Icons.today_rounded,
+      });
+    }
+    if ((user?.extraAllowance ?? 0) > 0) {
+      items.add({
+        'title': user?.extraAllowanceTitle?.isNotEmpty == true
+            ? user!.extraAllowanceTitle!
+            : 'بدل إضافي',
+        'sub': 'بدل ثابت',
+        'amount': user!.extraAllowance,
+        'icon': Icons.stars_rounded,
+      });
+    }
+    if ((user?.fixedAllowances ?? 0) > 0) {
+      items.add({
+        'title': 'بدلات ثابتة أخرى',
+        'sub': 'وفقاً لعقد العمل',
+        'amount': user!.fixedAllowances,
+        'icon': Icons.card_giftcard_rounded,
+      });
+    }
+    for (final adj in cycleAdjustments) {
+      final title =
+          adj['title']?.toString() ??
+          adj['reason']?.toString() ??
+          'مكافأة / حافز إداري';
+      final amt = double.tryParse(adj['amount']?.toString() ?? '0') ?? 0.0;
+      final date = adj['date']?.toString().split('T').first ?? '';
+      items.add({
+        'title': title,
+        'sub': date.isNotEmpty ? 'تاريخ المنح: $date' : 'حافز دورة الشهر',
+        'amount': amt,
+        'icon': Icons.workspace_premium_rounded,
+      });
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+          width: 1.1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: AppColors.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(
+                      Icons.add_circle_outline_rounded,
+                      color: AppColors.primary,
+                      size: 18,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'تفاصيل البدلات والمكافآت المعتمدة',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                '+${totalAllowances.toStringAsFixed(2)} ج.م',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.primary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (items.isEmpty)
+            Text(
+              'لا توجد بدلات أو مكافآت إضافية مخصصة لهذا الحساب في هذه الدورة.',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: isDark ? Colors.grey : const Color(0xFF64748B),
+              ),
+            )
+          else
+            ...items.map((item) {
+              final amt = item['amount'] as double;
+              return Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? Colors.black.withValues(alpha: 0.2)
+                      : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: const Color(0xFFE2E8F0).withValues(alpha: 0.6),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      item['icon'] as IconData,
+                      size: 16,
+                      color: AppColors.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item['title'].toString(),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: isDark
+                                  ? Colors.white
+                                  : const Color(0xFF1E293B),
+                            ),
+                          ),
+                          Text(
+                            item['sub'].toString(),
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: isDark
+                                  ? Colors.grey
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      '+${amt.toStringAsFixed(2)} ج.م',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLoansSection(
+    BuildContext context, {
+    required List<LoanRequest> activeLoans,
+    required String selectedMonth,
+    required double totalAdvances,
+    required bool isDark,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+          width: 1.1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: AppColors.warning.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(
+                      Icons.account_balance_wallet_outlined,
+                      color: AppColors.warning,
+                      size: 18,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'أقساط السلف والمديونيات الجارية',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                '-${totalAdvances.toStringAsFixed(2)} ج.م',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.warning,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (activeLoans.isEmpty)
+            Text(
+              'لا توجد أقساط سلف مستحقة الاستقطاع في هذه الدورة الشهرية.',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: isDark ? Colors.grey : const Color(0xFF64748B),
+              ),
+            )
+          else
+            ...activeLoans.map((loan) {
+              final ded = loan.monthlyDeduction > 0
+                  ? loan.monthlyDeduction
+                  : (loan.installmentsCount > 0
+                        ? loan.amount / loan.installmentsCount
+                        : loan.amount);
+              final actualDed =
+                  (loan.remainingAmount > 0 && loan.remainingAmount < ded)
+                  ? loan.remainingAmount
+                  : ded;
+              final startM = loan.startMonth ?? '';
+              final diff = startM.isNotEmpty
+                  ? PeriodCycleService.getMonthDiff(startM, selectedMonth)
+                  : 0;
+              final currentInstallmentNum =
+                  (diff >= 0 && diff < loan.installmentsCount) ? diff + 1 : 1;
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? Colors.black.withValues(alpha: 0.2)
+                      : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: const Color(0xFFE2E8F0).withValues(alpha: 0.6),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.receipt_rounded,
+                      size: 16,
+                      color: AppColors.warning,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'سلفة: ${loan.reason.isNotEmpty ? loan.reason : "سلفة معتمدة"}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: isDark
+                                  ? Colors.white
+                                  : const Color(0xFF1E293B),
+                            ),
+                          ),
+                          Text(
+                            'قسط $currentInstallmentNum من ${loan.installmentsCount} • إجمالي السلفة: ${loan.amount.toStringAsFixed(0)} ج.م • متبقي: ${loan.remainingAmount.toStringAsFixed(0)} ج.م',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: isDark
+                                  ? Colors.grey
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      '-${actualDed.toStringAsFixed(2)} ج.م',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.warning,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPenaltiesSection(
+    BuildContext context, {
+    required List<Map<String, dynamic>> monthPenalties,
+    required double totalPenalties,
+    required PayrollCycleRange cycleRange,
+    required bool isDark,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+          width: 1.1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: AppColors.danger.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(
+                      Icons.remove_circle_outline_rounded,
+                      color: AppColors.danger,
+                      size: 18,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'جزاءات وخصومات دورة الشهر حصراً',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                '-${totalPenalties.toStringAsFixed(2)} ج.م',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.danger,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'نطاق الدورة المعتمدة: ${cycleRange.startDate} إلى ${cycleRange.endDate} (مستبعد أي جزاءات خارج الدورة)',
+            style: TextStyle(
+              fontSize: 10,
+              color: isDark ? Colors.grey : const Color(0xFF64748B),
+            ),
+          ),
+          const SizedBox(height: 10),
+          if (monthPenalties.isEmpty)
+            Text(
+              'سجل منضبط! لا توجد جزاءات أو خصومات مسجلة في هذه الدورة.',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: isDark ? Colors.grey : const Color(0xFF64748B),
+              ),
+            )
+          else
+            ...monthPenalties.map((pen) {
+              final title =
+                  pen['ruleTitle']?.toString() ??
+                  pen['title']?.toString() ??
+                  pen['reason']?.toString() ??
+                  'جزاء تأخير / مخالفة';
+              final amt =
+                  double.tryParse(
+                    pen['amount']?.toString() ??
+                        pen['penaltyAmount']?.toString() ??
+                        pen['financialAmount']?.toString() ??
+                        '0',
+                  ) ??
+                  0.0;
+              final date = pen['date']?.toString().split('T').first ?? '';
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? Colors.black.withValues(alpha: 0.2)
+                      : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: const Color(0xFFE2E8F0).withValues(alpha: 0.6),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.gavel_rounded,
+                      size: 16,
+                      color: AppColors.danger,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: isDark
+                                  ? Colors.white
+                                  : const Color(0xFF1E293B),
+                            ),
+                          ),
+                          Text(
+                            date.isNotEmpty
+                                ? 'تاريخ الواقعة: $date'
+                                : 'ضمن الدورة المعتمدة',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: isDark
+                                  ? Colors.grey
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      '-${amt.toStringAsFixed(2)} ج.م',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.danger,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+        ],
       ),
     );
   }

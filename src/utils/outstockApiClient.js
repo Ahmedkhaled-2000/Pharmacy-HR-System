@@ -30,7 +30,32 @@ export function setOutstockToken(token) {
   } catch {}
 }
 
-async function outstockRequest(endpoint, options = {}) {
+// ── كاش الذاكرة الحية فائق السرعة ودمج الطلبات المتزامنة (SWR In-Memory Cache) ──
+const outstockMemoryCache = new Map();
+const outstockInFlightRequests = new Map();
+
+/**
+ * إبطال كاش الذاكرة الحية لنظام النواقص جزئياً أو كلياً
+ */
+export function invalidateOutstockCache(pattern = null) {
+  if (!pattern) {
+    outstockMemoryCache.clear();
+    outstockInFlightRequests.clear();
+    return;
+  }
+  for (const key of outstockMemoryCache.keys()) {
+    if (key.includes(pattern)) {
+      outstockMemoryCache.delete(key);
+    }
+  }
+  for (const key of outstockInFlightRequests.keys()) {
+    if (key.includes(pattern)) {
+      outstockInFlightRequests.delete(key);
+    }
+  }
+}
+
+async function executeOutstockFetch(endpoint, options = {}) {
   const token = getOutstockToken();
   const url = `${API_BASE_URL}/outstock/${endpoint.replace(/^\/+/, '')}`;
 
@@ -62,6 +87,64 @@ async function outstockRequest(endpoint, options = {}) {
   }
 }
 
+async function outstockRequest(endpoint, options = {}, ttlMs = 0, forceRefresh = false) {
+  const method = (options.method || 'GET').toUpperCase();
+
+  // في عمليات الكتابة، يتم الإرسال وإبطال الكاش المرتبط تلقائياً
+  if (method !== 'GET') {
+    const res = await executeOutstockFetch(endpoint, options);
+    if (res?.success) {
+      if (endpoint.startsWith('orders') || endpoint.startsWith('procurement')) {
+        invalidateOutstockCache('orders');
+        invalidateOutstockCache('procurement');
+        invalidateOutstockCache('notifications');
+      } else if (endpoint.startsWith('medications') || endpoint.startsWith('catalog')) {
+        invalidateOutstockCache('medications');
+        invalidateOutstockCache('catalog');
+      } else {
+        invalidateOutstockCache();
+      }
+    }
+    return res;
+  }
+
+  // كاش SWR للعمليات بدون انتظار
+  if (ttlMs > 0) {
+    const cacheKey = `${endpoint}_${options.body || ''}`;
+    const now = Date.now();
+    const cached = outstockMemoryCache.get(cacheKey);
+
+    if (!forceRefresh && cached && (now - cached.timestamp < ttlMs)) {
+      return cached.data;
+    }
+
+    // دمج الطلبات المتزامنة المتطابقة
+    if (outstockInFlightRequests.has(cacheKey)) {
+      return outstockInFlightRequests.get(cacheKey);
+    }
+
+    const reqPromise = (async () => {
+      try {
+        const data = await executeOutstockFetch(endpoint, options);
+        if (data && data.success) {
+          // إذا لم يتم إبطال أو مسح الطلب أثناء وجوده في الهواء
+          if (outstockInFlightRequests.has(cacheKey)) {
+            outstockMemoryCache.set(cacheKey, { data, timestamp: Date.now() });
+          }
+        }
+        return data;
+      } finally {
+        outstockInFlightRequests.delete(cacheKey);
+      }
+    })();
+
+    outstockInFlightRequests.set(cacheKey, reqPromise);
+    return reqPromise;
+  }
+
+  return executeOutstockFetch(endpoint, options);
+}
+
 // ── 1. المصادقة ─────────────────────────────────────────────────────────────
 export async function outstockLogin(username, password) {
   const res = await outstockRequest('login', {
@@ -86,8 +169,8 @@ export async function outstockChangePassword(oldPassword, newPassword) {
 }
 
 // ── 2. الفروع ────────────────────────────────────────────────────────────────
-export async function outstockGetBranches() {
-  return await outstockRequest('branches', { method: 'GET' });
+export async function outstockGetBranches(options = {}) {
+  return await outstockRequest('branches', { method: 'GET' }, 60000, options.forceRefresh);
 }
 
 export async function outstockSaveBranch(branchData) {
@@ -196,7 +279,7 @@ export async function outstockSaveCustomer(customerData) {
 }
 
 // ── 5. طلبات العملاء ────────────────────────────────────────────────────────
-export async function outstockGetOrders(params = {}) {
+export async function outstockGetOrders(params = {}, options = {}) {
   const qs = new URLSearchParams();
   if (params.branchId) qs.append('branchId', params.branchId);
   if (params.status) qs.append('status', params.status);
@@ -208,7 +291,7 @@ export async function outstockGetOrders(params = {}) {
   if (params.transferredOnly) qs.append('transferredOnly', String(params.transferredOnly));
   if (params.transferDirection) qs.append('transferDirection', params.transferDirection);
 
-  const res = await outstockRequest(`orders?${qs.toString()}`, { method: 'GET' });
+  const res = await outstockRequest(`orders?${qs.toString()}`, { method: 'GET' }, 15000, options.forceRefresh);
   if (res?.success && Array.isArray(res.orders)) {
     if (params.branchId && !params.orderType && !params.dateFrom && !params.transferredOnly) {
       try {
@@ -335,7 +418,7 @@ export async function outstockMarkWhatsappNotified(orderId) {
 }
 
 // ── 6. إدارة المشتريات ──────────────────────────────────────────────────────
-export async function outstockGetProcurementAggregated(params = {}) {
+export async function outstockGetProcurementAggregated(params = {}, options = {}) {
   const qs = new URLSearchParams();
   if (params.category || params.itemType) qs.append('category', params.category || params.itemType);
   if (params.branchId) qs.append('branchId', params.branchId);
@@ -343,7 +426,8 @@ export async function outstockGetProcurementAggregated(params = {}) {
   if (params.cutoffTime) qs.append('cutoffTime', params.cutoffTime);
   if (params.dateFrom) qs.append('dateFrom', params.dateFrom);
   if (params.dateTo) qs.append('dateTo', params.dateTo);
-  return await outstockRequest(`procurement/aggregated?${qs.toString()}`, { method: 'GET' });
+  const shouldForce = Boolean(options.forceRefresh || params.forceRefresh);
+  return await outstockRequest(`procurement/aggregated?${qs.toString()}`, { method: 'GET' }, 12000, shouldForce);
 }
 
 export async function outstockGetCyclesConfig() {
@@ -421,12 +505,12 @@ export async function outstockImportUnavailableItems(payload) {
 }
 
 // ── 7. أدوية النواقص والرصيد ────────────────────────────────────────────────
-export async function outstockGetDeficiencies(params = {}) {
+export async function outstockGetDeficiencies(params = {}, forceRefresh = false) {
   const qs = new URLSearchParams();
   if (params.branchId) qs.append('branchId', params.branchId);
   if (params.search) qs.append('search', params.search);
 
-  const res = await outstockRequest(`deficiencies?${qs.toString()}`, { method: 'GET' });
+  const res = await outstockRequest(`deficiencies?${qs.toString()}`, { method: 'GET' }, 15000, forceRefresh);
   if (res?.success && Array.isArray(res.deficiencies)) {
     if (params.branchId) cacheDeficiencies(params.branchId, res.deficiencies);
     return res;
@@ -457,14 +541,14 @@ export async function outstockReorderDeficiency(deficiencyId, responsiblePharmac
   });
 }
 
-export async function outstockGetBranchStock(branchId = '') {
+export async function outstockGetBranchStock(branchId = '', forceRefresh = false) {
   const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
-  return await outstockRequest(`branch-stock${qs}`, { method: 'GET' });
+  return await outstockRequest(`branch-stock${qs}`, { method: 'GET' }, 15000, forceRefresh);
 }
 
 // ── 8. لوحة المالك ──────────────────────────────────────────────────────────
-export async function outstockGetOwnerOverview() {
-  return await outstockRequest('owner/overview', { method: 'GET' });
+export async function outstockGetOwnerOverview(forceRefresh = false) {
+  return await outstockRequest('owner/overview', { method: 'GET' }, 15000, forceRefresh);
 }
 
 // ── 9. كتالوج أدوية هيئة الدواء المصرية ودراج آي (EDA & Drug Eye Catalog) ───
@@ -535,8 +619,8 @@ export async function outstockGetPriceAuditLogs({ page = 1, limit = 50, search =
 }
 
 // ── 10. إعدادات وهوية الصيدلية والشعار بالفاتورة ─────────────────────────────
-export async function outstockGetSettings() {
-  const res = await outstockRequest('settings', { method: 'GET' });
+export async function outstockGetSettings(options = {}) {
+  const res = await outstockRequest('settings', { method: 'GET' }, 60000, options.forceRefresh);
   if (res?.success && res.settings) {
     try {
       localStorage.setItem('outstock_general_settings', JSON.stringify(res.settings));
@@ -900,7 +984,7 @@ export async function outstockClearISupplySession() {
 }
 
 // ── 22. ملخص الإشعارات والعدادات الحية ─────────────────────────────────────────
-export async function outstockGetNotificationsSummary(branchId = '', categoryScope = '') {
+export async function outstockGetNotificationsSummary(branchId = '', categoryScope = '', options = {}) {
   const qs = new URLSearchParams();
   if (branchId) {
     qs.append('branch_id', branchId);
@@ -910,7 +994,7 @@ export async function outstockGetNotificationsSummary(branchId = '', categorySco
     qs.append('category_scope', categoryScope);
     qs.append('categoryScope', categoryScope);
   }
-  return await outstockRequest(`notifications/summary?${qs.toString()}`, { method: 'GET' });
+  return await outstockRequest(`notifications/summary?${qs.toString()}`, { method: 'GET' }, 15000, options.forceRefresh);
 }
 
 // ── 23. استلام الطلبيات من الموردين (Order Receipts Management) ─────────────────
@@ -1301,6 +1385,44 @@ export async function outstockPurgeOrders(confirmationPhrase) {
     body: JSON.stringify({ confirmationPhrase })
   });
 }
+
+// ── 23. الميزات الذكية والذكاء الاصطناعي (AI & Intelligent Matching) ─────────
+export async function outstockScanPrescriptionAI(imageBase64, mimeType = 'image/jpeg') {
+  return outstockRequest('ai/scan-prescription', {
+    method: 'POST',
+    body: JSON.stringify({ imageBase64, mimeType })
+  });
+}
+
+export async function outstockGetTransferSuggestions(medicationName, excludeBranchId = null) {
+  const query = new URLSearchParams();
+  if (medicationName) query.append('medicationName', medicationName);
+  if (excludeBranchId) query.append('excludeBranchId', excludeBranchId);
+  return outstockRequest(`transfer-suggestions?${query.toString()}`, {}, 15000);
+}
+
+export async function outstockGetPredictiveRestock(branchId = null, limit = 40) {
+  const query = new URLSearchParams();
+  if (branchId) query.append('branchId', branchId);
+  if (limit) query.append('limit', limit);
+  return outstockRequest(`predictive/restock-suggestions?${query.toString()}`, {}, 20000);
+}
+
+export async function outstockConvertPredictiveToOrder(payload) {
+  return outstockRequest('predictive/convert-to-order', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockConvertRequestItemType(requestId, targetItemType = 'cosmetics', updateCatalog = true) {
+  return outstockRequest(`medication-requests/${encodeURIComponent(requestId)}/convert-type`, {
+    method: 'PUT',
+    body: JSON.stringify({ targetItemType, updateCatalog })
+  });
+}
+
+
 
 
 

@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import BranchPhonesDirectoryModal from './BranchPhonesDirectoryModal';
 import BranchAddressesModal from './BranchAddressesModal';
 import BranchEditorModal from './BranchEditorModal';
-import { getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 
 export default function BranchManagementModule({
   state,
@@ -71,6 +70,23 @@ export default function BranchManagementModule({
           </p>
         </div>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => onSwitchSubTab('punches_timeline')}
+            style={{
+              background: '#e0f2fe',
+              color: '#0369a1',
+              border: '1px solid #bae6fd',
+              fontWeight: 800,
+              fontSize: '13px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px'
+            }}
+          >
+            <span>⏱️</span> متابعة بصمات وتداخل الفرع
+          </button>
           <button
             type="button"
             className="btn btn-ghost"

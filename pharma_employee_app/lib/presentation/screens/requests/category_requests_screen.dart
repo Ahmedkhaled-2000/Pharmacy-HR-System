@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+
 import '../../../core/constants/app_colors.dart';
 import '../../../data/models/request_models.dart';
 import '../../../data/models/user_model.dart';
@@ -60,10 +61,10 @@ enum RequestCategory {
 class CategoryRequestsScreen extends ConsumerStatefulWidget {
   final RequestCategory category;
 
-  CategoryRequestsScreen({
-    super.key,
-    required dynamic category,
-  }) : category = category is RequestCategory ? category : _parseCategory(category?.toString());
+  CategoryRequestsScreen({super.key, required dynamic category})
+    : category = category is RequestCategory
+          ? category
+          : _parseCategory(category?.toString());
 
   static RequestCategory _parseCategory(String? str) {
     switch (str) {
@@ -92,10 +93,12 @@ class CategoryRequestsScreen extends ConsumerStatefulWidget {
   }
 
   @override
-  ConsumerState<CategoryRequestsScreen> createState() => _CategoryRequestsScreenState();
+  ConsumerState<CategoryRequestsScreen> createState() =>
+      _CategoryRequestsScreenState();
 }
 
-class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen> {
+class _CategoryRequestsScreenState
+    extends ConsumerState<CategoryRequestsScreen> {
   String _statusFilter = 'all'; // 'all' | 'pending' | 'approved' | 'rejected'
 
   void _openNewRequestModal(UserModel user) {
@@ -150,7 +153,10 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
     final empDataState = ref.watch(employeeDataProvider);
 
     // دمج طلبات الذاكرة مع طلبات السيرفر المحدثة لمنع اختفاء أي طلب
-    List<dynamic> getMerged(List<dynamic> localItems, List<dynamic> serverItems) {
+    List<dynamic> getMerged(
+      List<dynamic> localItems,
+      List<dynamic> serverItems,
+    ) {
       final map = <String, dynamic>{};
       for (final it in localItems) {
         if (it != null) map[it.id] = it;
@@ -159,7 +165,9 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
         if (it != null) map[it.id] = it; // تحديث السيرفر يسبق الحالة المحلية
       }
       final list = map.values.toList();
-      list.sort((a, b) => (b.createdAt as DateTime).compareTo(a.createdAt as DateTime));
+      list.sort(
+        (a, b) => (b.createdAt as DateTime).compareTo(a.createdAt as DateTime),
+      );
       return list;
     }
 
@@ -169,7 +177,10 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
         items = getMerged(reqState.leaves, empDataState.snapshot?.leaves ?? []);
         break;
       case RequestCategory.permissions:
-        items = getMerged(reqState.permissions, empDataState.snapshot?.permissions ?? []);
+        items = getMerged(
+          reqState.permissions,
+          empDataState.snapshot?.permissions ?? [],
+        );
         break;
       case RequestCategory.loans:
         items = getMerged(reqState.loans, empDataState.snapshot?.loans ?? []);
@@ -178,10 +189,16 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
         items = getMerged(reqState.swaps, empDataState.snapshot?.swaps ?? []);
         break;
       case RequestCategory.missedPunches:
-        items = getMerged(reqState.missedPunches, empDataState.snapshot?.missedPunches ?? []);
+        items = getMerged(
+          reqState.missedPunches,
+          empDataState.snapshot?.missedPunches ?? [],
+        );
         break;
       case RequestCategory.resignations:
-        items = getMerged(reqState.resignations, empDataState.snapshot?.resignations ?? []);
+        items = getMerged(
+          reqState.resignations,
+          empDataState.snapshot?.resignations ?? [],
+        );
         break;
     }
 
@@ -191,7 +208,9 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
       RequestStatus st = it.status as RequestStatus;
       if (_statusFilter == 'pending') return st == RequestStatus.pending;
       if (_statusFilter == 'approved') return st == RequestStatus.approved;
-      if (_statusFilter == 'rejected') return st == RequestStatus.rejected || st == RequestStatus.cancelled;
+      if (_statusFilter == 'rejected') {
+        return st == RequestStatus.rejected || st == RequestStatus.cancelled;
+      }
       return true;
     }).toList();
 
@@ -210,7 +229,9 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
             icon: const Icon(Icons.refresh_rounded),
             onPressed: () {
               if (user != null) {
-                ref.read(requestsProvider.notifier).loadServerRequests(user.code);
+                ref
+                    .read(requestsProvider.notifier)
+                    .loadServerRequests(user.code);
                 ref.read(employeeDataProvider.notifier).refresh();
               }
             },
@@ -225,7 +246,10 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
               icon: const Icon(Icons.add_rounded, size: 22),
               label: Text(
                 widget.category.newButtonLabel,
-                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
               ),
               onPressed: () => _openNewRequestModal(user),
             )
@@ -235,7 +259,9 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
           // شريط الفلاتر السريعة
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            color: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
+            color:
+                Theme.of(context).cardTheme.color ??
+                (isDark ? AppColors.darkSurface : Colors.white),
             child: Row(
               children: [
                 _buildFilterChip('الكل', 'all', isDark),
@@ -248,51 +274,66 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
               ],
             ),
           ),
-          Divider(height: 1, color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+          Divider(
+            height: 1,
+            color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+          ),
 
           // قائمة الطلبات السابقة
           Expanded(
             child: reqState.isLoading || empDataState.isLoading
-                ? const Center(child: CircularProgressIndicator(color: AppColors.primary))
+                ? const Center(
+                    child: CircularProgressIndicator(color: AppColors.primary),
+                  )
                 : filteredItems.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.inbox_outlined, size: 64, color: isDark ? Colors.grey.shade700 : const Color(0xFFCBD5E1)),
-                              const SizedBox(height: 16),
-                              Text(
-                                'لا توجد طلبات مسجلة في هذا القسم',
-                                style: TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.bold,
-                                  color: isDark ? Colors.white70 : const Color(0xFF64748B),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                'اضغط على زر "${widget.category.newButtonLabel}" بالأسفل لإنشاء طلبك الأول',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: isDark ? Colors.grey.shade500 : const Color(0xFF94A3B8),
-                                ),
-                              ),
-                            ],
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.inbox_outlined,
+                            size: 64,
+                            color: isDark
+                                ? Colors.grey.shade700
+                                : const Color(0xFFCBD5E1),
                           ),
-                        ),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
-                        itemCount: filteredItems.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 12),
-                        itemBuilder: (context, index) {
-                          final item = filteredItems[index];
-                          return _buildRequestCard(context, item, isDark);
-                        },
+                          const SizedBox(height: 16),
+                          Text(
+                            'لا توجد طلبات مسجلة في هذا القسم',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: isDark
+                                  ? Colors.white70
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'اضغط على زر "${widget.category.newButtonLabel}" بالأسفل لإنشاء طلبك الأول',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: isDark
+                                  ? Colors.grey.shade500
+                                  : const Color(0xFF94A3B8),
+                            ),
+                          ),
+                        ],
                       ),
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
+                    itemCount: filteredItems.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 12),
+                    itemBuilder: (context, index) {
+                      final item = filteredItems[index];
+                      return _buildRequestCard(context, item, isDark);
+                    },
+                  ),
           ),
         ],
       ),
@@ -308,10 +349,14 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
         decoration: BoxDecoration(
           color: isSelected
               ? AppColors.primary
-              : (isDark ? Colors.black.withValues(alpha: 0.3) : const Color(0xFFF1F5F9)),
+              : (isDark
+                    ? Colors.black.withValues(alpha: 0.3)
+                    : const Color(0xFFF1F5F9)),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: isSelected ? AppColors.primary : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+            color: isSelected
+                ? AppColors.primary
+                : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
           ),
         ),
         child: Text(
@@ -319,7 +364,9 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
           style: TextStyle(
             fontSize: 11.5,
             fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-            color: isSelected ? Colors.white : (isDark ? Colors.white70 : const Color(0xFF475569)),
+            color: isSelected
+                ? Colors.white
+                : (isDark ? Colors.white70 : const Color(0xFF475569)),
           ),
         ),
       ),
@@ -335,37 +382,44 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
 
     if (item is LeaveRequest) {
       title = 'طلب إجازة: ${item.type.labelAr}';
-      subTitle = 'الفترة: ${DateFormat('yyyy/MM/dd').format(item.startDate)} إلى ${DateFormat('yyyy/MM/dd').format(item.endDate)} (${item.daysCount} يوم)\nالسبب: ${item.reason}';
+      subTitle =
+          'الفترة: ${DateFormat('yyyy/MM/dd').format(item.startDate)} إلى ${DateFormat('yyyy/MM/dd').format(item.endDate)} (${item.daysCount} يوم)\nالسبب: ${item.reason}';
       dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
       adminNote = item.adminNote;
       status = item.status;
     } else if (item is PermissionRequest) {
       title = 'طلب إذن خروج / استئذان مؤقت';
-      subTitle = 'التاريخ: ${DateFormat('yyyy/MM/dd').format(item.date)} • الساعات: ${item.hours} س (${item.exitTime} - ${item.returnTime})\nالسبب: ${item.reason}';
+      subTitle =
+          'التاريخ: ${DateFormat('yyyy/MM/dd').format(item.date)} • الساعات: ${item.hours} س (${item.exitTime} - ${item.returnTime})\nالسبب: ${item.reason}';
       dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
       adminNote = item.adminNote;
       status = item.status;
     } else if (item is LoanRequest) {
-      title = 'طلب ${item.loanType.labelAr}: ${item.amount.toStringAsFixed(0)} ج.م';
-      subTitle = 'السداد على ${item.installmentsCount} شهر • القسط: ${item.monthlyDeduction.toStringAsFixed(0)} ج.م\nالسبب: ${item.reason}';
+      title =
+          'طلب ${item.loanType.labelAr}: ${item.amount.toStringAsFixed(0)} ج.م';
+      subTitle =
+          'السداد على ${item.installmentsCount} شهر • القسط: ${item.monthlyDeduction.toStringAsFixed(0)} ج.م\nالسبب: ${item.reason}';
       dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
       adminNote = item.adminNote;
       status = item.status;
     } else if (item is ShiftSwapRequest) {
       title = 'تبديل وردية مع: ${item.targetEmployeeName}';
-      subTitle = 'تاريخ الوردية: ${DateFormat('yyyy/MM/dd').format(item.shiftDate)} • الفرع: ${item.branchName}\nالسبب: ${item.reason}';
+      subTitle =
+          'تاريخ الوردية: ${DateFormat('yyyy/MM/dd').format(item.shiftDate)} • الفرع: ${item.branchName}\nالسبب: ${item.reason}';
       dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
       adminNote = item.adminNote;
       status = item.status;
     } else if (item is MissedPunchRequest) {
       title = 'توثيق وردية يدوي / بصمة منسية';
-      subTitle = 'تاريخ الوردية: ${DateFormat('yyyy/MM/dd').format(item.punchDate)} (${item.checkIn} - ${item.checkOut})\nالسبب: ${item.reason}';
+      subTitle =
+          'تاريخ الوردية: ${DateFormat('yyyy/MM/dd').format(item.punchDate)} (${item.checkIn} - ${item.checkOut})\nالسبب: ${item.reason}';
       dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
       adminNote = item.adminNote;
       status = item.status;
     } else if (item is ResignationRequest) {
       title = 'طلب استقالة وإخلاء طرف';
-      subTitle = 'آخر يوم عمل: ${DateFormat('yyyy/MM/dd').format(item.lastWorkingDay)}\nالسبب: ${item.reason}';
+      subTitle =
+          'آخر يوم عمل: ${DateFormat('yyyy/MM/dd').format(item.lastWorkingDay)}\nالسبب: ${item.reason}';
       dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
       adminNote = item.adminNote;
       status = item.status;
@@ -388,7 +442,9 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
           color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
@@ -453,9 +509,15 @@ class _CategoryRequestsScreenState extends ConsumerState<CategoryRequestsScreen>
               width: double.infinity,
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
+                color: isDark
+                    ? Colors.black.withValues(alpha: 0.25)
+                    : const Color(0xFFF8FAFC),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                border: Border.all(
+                  color: isDark
+                      ? AppColors.darkBorder
+                      : const Color(0xFFE2E8F0),
+                ),
               ),
               child: Text(
                 'ملاحظة الإدارة: $adminNote',

@@ -2,7 +2,7 @@ import { arabicWeekday } from './formatters.js';
 export { arabicWeekday };
 import { getRealTodayStr } from './timeEngine.js';
 import { getActivePayrollMonth, getCycleDateRange, extractPayrollSettings } from './periodEngine.js';
-import { getActiveSecondment } from './secondmentEngine.js';
+import { getActiveSecondment, isDateOrPeriodCovered } from './secondmentEngine.js';
 
 export const AR_WEEKDAYS_MAP = {
   0: ['sunday', ' الأحد', 'الأحد', 'الاحد'],
@@ -1663,6 +1663,83 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
       score
     });
   });
+
+  // 2.5. Direct Secondment Schedule Integration (state.secondments)
+  if (Array.isArray(state?.secondments)) {
+    const activeSecs = (state.secondments || []).filter(sec => {
+      if (!sec || sec.status !== 'ACTIVE') return false;
+      const matchEmp = 
+        (empIdStr && String(sec.employeeId).trim() === empIdStr) || 
+        (empCodeStr && String(sec.employeeCode).trim() === empCodeStr) ||
+        (empCodeStr && String(sec.employeeId).trim() === empCodeStr) ||
+        (empIdStr && String(sec.employeeCode).trim() === empIdStr);
+      if (!matchEmp) return false;
+      return isDateOrPeriodCovered(sec, targetDateStr || selectedMonth);
+    });
+
+    activeSecs.forEach(sec => {
+      const isTargetBranchMatch = targetBIdStr && (
+        String(sec.targetBranchId).trim().toLowerCase() === targetBIdStr.toLowerCase() ||
+        (targetBObj && String(sec.targetBranchId).trim() === String(targetBObj.id)) ||
+        (sec.targetBranchName && targetBObj && String(sec.targetBranchName).trim().toLowerCase() === String(targetBObj.name).trim().toLowerCase())
+      );
+
+      // If querying specifically for the seconded branch, or if no branch was specified
+      if (isTargetBranchMatch || !targetBIdStr) {
+        if (sec.scheduleType === 'fixed' && sec.schedule && typeof sec.schedule === 'object' && Object.keys(sec.schedule).length > 0) {
+          candidates.push({
+            id: `roster_sec_${sec.id}`,
+            employeeId: employee.id,
+            employeeCode: employee.code,
+            employeeName: employee.name,
+            branchId: sec.targetBranchId,
+            branchName: sec.targetBranchName,
+            month: normSelectedMonth || (sec.startDate ? String(sec.startDate).slice(0, 7) : null),
+            fromDate: sec.startDate,
+            toDate: sec.endDate,
+            schedule: sec.schedule,
+            status: 'approved',
+            adminApproved: true,
+            isApproved: true,
+            isSecondment: true,
+            isSecondmentRoster: true,
+            secondmentId: sec.id,
+            hourlyRate: sec.hourlyRate,
+            secondmentAllowance: sec.secondmentAllowance,
+            score: isTargetBranchMatch ? 1200 : 950,
+            approvedAt: sec.updatedAt || sec.createdAt || '2000-01-01',
+            source: 'employee_secondments'
+          });
+        } else if (sec.scheduleType === 'variable' && isTargetBranchMatch) {
+          candidates.push({
+            id: `roster_sec_var_${sec.id}`,
+            employeeId: employee.id,
+            employeeCode: employee.code,
+            employeeName: employee.name,
+            branchId: sec.targetBranchId,
+            branchName: sec.targetBranchName,
+            month: normSelectedMonth || (sec.startDate ? String(sec.startDate).slice(0, 7) : null),
+            fromDate: sec.startDate,
+            toDate: sec.endDate,
+            schedule: {},
+            isVariable: true,
+            variable: true,
+            status: 'approved',
+            adminApproved: true,
+            isApproved: true,
+            isSecondment: true,
+            isSecondmentRoster: true,
+            secondmentId: sec.id,
+            hourlyRate: sec.hourlyRate,
+            secondmentAllowance: sec.secondmentAllowance,
+            score: 1100,
+            approvedAt: sec.updatedAt || sec.createdAt || '2000-01-01',
+            source: 'employee_secondments_variable'
+          });
+        }
+      }
+    });
+  }
 
   // 3. Fallback: Employee profile branch assignment schedule (employee.branchesDetails)
   if (Array.isArray(employee.branchesDetails)) {

@@ -283,12 +283,12 @@ export function calculateShiftMetrics(shift, state) {
       shift._baseRawHours !== undefined
         ? shift._baseRawHours
         : shift.actualWorkedHours !== undefined
-        ? shift.actualWorkedHours
-        : shift.netHours !== undefined
-        ? shift.netHours
-        : shift.hours !== undefined
-        ? shift.hours
-        : shift.workHours || 0
+          ? shift.actualWorkedHours
+          : shift.netHours !== undefined
+            ? shift.netHours
+            : shift.hours !== undefined
+              ? shift.hours
+              : shift.workHours || 0
     ) || 0;
 
     effectiveBreak = resolveEffectiveBreakHours(shift, emp, base);
@@ -360,7 +360,7 @@ export function calculateShiftMetrics(shift, state) {
     if (bd && bd.workHoursPerDay) branchProfileHours = parseFloat(bd.workHoursPerDay);
   }
   const profileHours = branchProfileHours || parseFloat(emp?.workHoursPerDay || emp?.workHours || (emp?.branchesDetails && emp.branchesDetails[0]?.workHoursPerDay) || 8);
-  
+
   // فحص ما إذا كان للموظف جدول شهري معتمد رسمي لهذا اليوم
   const hasApprovedRoster = !isFlexibleSchedule && hasEmployeeApprovedRoster(shift.employeeId || emp?.id, shift.date, state);
   let daySchedule = hasApprovedRoster ? getEmployeeDaySchedule(shift.employeeId || emp?.id, shift.date, state, shift.branchId) : null;
@@ -426,12 +426,12 @@ export function calculateShiftMetrics(shift, state) {
       if (actualWorkedHours > targetHours) {
         regularHours = targetHours;
         overtimeHours = Math.round((actualWorkedHours - targetHours) * 100) / 100;
-        if (rawOtHours > 0) {
+        if (rawOtHours > 0 && !hasRealTimeOut) {
           overtimeHours = Math.max(rawOtHours, overtimeHours);
         }
       } else {
         regularHours = actualWorkedHours;
-        overtimeHours = (shift.isManual && rawOtHours > 0) ? rawOtHours : 0;
+        overtimeHours = (!hasRealTimeOut && shift.isManual && rawOtHours > 0) ? rawOtHours : 0;
       }
     }
     // ── الحالة الثانية: موظفون ليس لديهم جدول شهري معتمد / دوام حر (No Monthly Schedule) ──
@@ -440,12 +440,20 @@ export function calculateShiftMetrics(shift, state) {
       if (actualWorkedHours > profileHours) {
         regularHours = profileHours;
         overtimeHours = Math.round((actualWorkedHours - profileHours) * 100) / 100;
-        if (rawOtHours > 0) {
+        if (rawOtHours > 0 && !hasRealTimeOut) {
           overtimeHours = Math.max(rawOtHours, overtimeHours);
         }
       } else {
         regularHours = actualWorkedHours;
-        overtimeHours = rawOtHours > 0 ? rawOtHours : 0;
+        overtimeHours = (!hasRealTimeOut && rawOtHours > 0) ? rawOtHours : 0;
+      }
+    }
+
+    // 🛡️ صمام أمان رياضي صارم: في حالة وجود بصمتي حضور وانصراف حقيقيتين،
+    // لا يمكن إطلاقاً أن يتجاوز مجموع (الأساسي + الإضافي) ساعات العمل الفعلية المجردة للبصمة
+    if (hasRealTimeOut) {
+      if ((regularHours + overtimeHours) > actualWorkedHours) {
+        overtimeHours = Math.max(0, Math.round((actualWorkedHours - regularHours) * 100) / 100);
       }
     }
   }
@@ -586,7 +594,7 @@ export function getAuthoritativeShiftHours(shift, state) {
     emp?.scheduleType === 'flexible'
   );
   if (isFlex && metrics.overtimeHours === 0) {
-    return metrics.actualWorkedHours;
+    return Math.round((metrics.actualWorkedHours + (metrics.permissionHours || 0)) * 100) / 100;
   }
 
   // للموظف العادي: ترجع الساعات الأساسية المستحقة (مع إضافة الإذن المعتمد إن وجد)
@@ -705,12 +713,17 @@ export function checkShiftConflicts({
         ? `في نفس الفرع ("${effectiveBranchName}")`
         : `بين فرع "${effectiveBranchName}" وفرع "${sBranchName}". لا يمكن تواجد الموظف في فرعين في نفس التوقيت`;
 
+      const isOvernightFromPrevDay = sDate < targetDateStr && sEndEpoch > targetDateEpoch;
+      const message = isOvernightFromPrevDay
+        ? `تعذر التسجيل: الموظف لديه بالفعل وردية ليلية بدأت في اليوم السابق (${sDate} الساعة ${sIn}) واستمرت حتى صباح هذا اليوم (${sOut}) ${branchMsg}، وهي تغطي بالفعل ساعات العمل هذه (${tIn} إلى ${tOut}) وساعاتها محسوبة بالفعل برصيد (${s.hours || s.actualWorkedHours || 9} س). لتعديل تاريخ الوردية ليظهر في هذا اليوم بدلاً من الأمس، يرجى الضغط على زر التعديل أدناه ✏️.`
+        : `تعذر التسجيل: يوجد تداخل زمني بين موعد هذه الوردية (${tIn} إلى ${tOut}) ${branchMsg} ووردية مسجلة للموظف في تاريخ (${sDate}) من (${sIn} إلى ${sOut}).`;
+
       return {
         hasConflict: true,
         conflictType: 'time_overlap',
         isSameBranch: isSameBranchOverlap,
         conflictingShift: s,
-        message: `تعذر التسجيل: يوجد تداخل زمني بين موعد هذه الوردية (${tIn} إلى ${tOut}) ${branchMsg} ووردية مسجلة للموظف في تاريخ (${sDate}) من (${sIn} إلى ${sOut}).`
+        message
       };
     }
 

@@ -15,13 +15,8 @@ const STORAGE_KEYS = {
   SETTLEMENTS: 'pharma_pos_delivery_settlements'
 };
 
-// الطيارون الافتراضيون للفرع
-export const DEFAULT_PILOTS = [
-  { id: 'pilot-1', name: 'كابتن أحمد حسن', phone: '01012345678', vehicle: 'موتوسيكل', status: 'available', commissionPerOrder: 10 },
-  { id: 'pilot-2', name: 'كابتن محمود علي', phone: '01123456789', vehicle: 'موتوسيكل', status: 'available', commissionPerOrder: 10 },
-  { id: 'pilot-3', name: 'كابتن إسلام سمير', phone: '01234567890', vehicle: 'سكوتر', status: 'available', commissionPerOrder: 12 },
-  { id: 'pilot-4', name: 'كابتن مصطفى رجب', phone: '01512345678', vehicle: 'عجلة / مشي', status: 'available', commissionPerOrder: 8 }
-];
+// قائمة الطيارين الافتراضية فارغة 100% منعاً لوجود أسماء أو بيانات وهمية
+export const DEFAULT_PILOTS = [];
 
 // مناطق التوصيل القياسية ورسوم الخدمة
 export const DEFAULT_ZONES = [
@@ -32,15 +27,22 @@ export const DEFAULT_ZONES = [
 ];
 
 /**
- * جلب قائمة الطيارين
+ * جلب قائمة الطيارين الحقيقية
  */
 export function getDeliveryPilots() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.PILOTS);
-    if (raw) return JSON.parse(raw);
-  } catch {}
-  saveDeliveryPilots(DEFAULT_PILOTS);
-  return DEFAULT_PILOTS;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        // تنقية الكاش واستبعاد أي بيانات تجريبية وهمية سابقة
+        return parsed.filter(
+          (p) => p && !['pilot-1', 'pilot-2', 'pilot-3', 'pilot-4'].includes(p.id)
+        );
+      }
+    }
+  } catch { }
+  return [];
 }
 
 /**
@@ -61,7 +63,7 @@ export function getDeliveryZones() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.ZONES);
     if (raw) return JSON.parse(raw);
-  } catch {}
+  } catch { }
   return DEFAULT_ZONES;
 }
 
@@ -92,10 +94,10 @@ export function updateDeliveryOrderStatus(orderId, newStatus, extraData = {}) {
 
     const order = sales[idx];
     const prevStatus = order.deliveryStatus || 'pending';
-    
+
     order.deliveryStatus = newStatus;
     order.deliveryStatusUpdatedAt = new Date().toISOString();
-    
+
     if (!order.deliveryDetails) order.deliveryDetails = {};
     Object.assign(order.deliveryDetails, extraData);
 

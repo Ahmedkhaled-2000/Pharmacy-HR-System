@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { getRealTodayStr } from '../utils/formatters';
+import { safeStorage } from '../utils/safeStorage';
 import {
   getAuthoritativeGmailConfig,
   resolveAdminRecipients,
@@ -17,9 +18,10 @@ export function useDailyDigestCron() {
 
   useEffect(() => {
     const runCronChecks = async () => {
-      if (!state) return;
-      const gmailConfig = getAuthoritativeGmailConfig(state);
-      if (!gmailConfig || !gmailConfig.enabled) return;
+      try {
+        if (!state) return;
+        const gmailConfig = getAuthoritativeGmailConfig(state);
+        if (!gmailConfig || !gmailConfig.enabled) return;
 
       const nowDate = new Date();
       const currentH = nowDate.getHours();
@@ -38,8 +40,8 @@ export function useDailyDigestCron() {
         if (!isNaN(targetH) && !isNaN(targetM) && currentH === targetH && Math.abs(currentM - targetM) <= 1) {
           const lastSentKey = 'last_digest_sent_' + todayKey;
 
-          if (!localStorage.getItem(lastSentKey)) {
-            localStorage.setItem(lastSentKey, 'true');
+          if (!safeStorage.getItem(lastSentKey)) {
+            safeStorage.setItem(lastSentKey, 'true');
 
             try {
               const digestData = compileDailyDigestData(state, todayKey);
@@ -91,7 +93,7 @@ export function useDailyDigestCron() {
           if (currentTotalMinutes >= thresholdMinutes && currentTotalMinutes <= thresholdMinutes + 120) {
             const noShowKey = `noshow_alert_${branch.id}_${todayKey}`;
 
-            if (!localStorage.getItem(noShowKey)) {
+            if (!safeStorage.getItem(noShowKey)) {
               // التحقق هل سُجل أي حضور لطاقم هذا الفرع اليوم
               const branchShifts = (state.shifts || []).filter((s) => {
                 if (s.date !== todayKey) return false;
@@ -112,7 +114,7 @@ export function useDailyDigestCron() {
 
               // إذا لم يسجل أي موظف بصمة دخول حتى الآن
               if (branchShifts.length === 0 && branchActiveShifts.length === 0) {
-                localStorage.setItem(noShowKey, 'true');
+                safeStorage.setItem(noShowKey, 'true');
                 try {
                   await notifyAdminOnBranchNoShow({
                     state,
@@ -130,7 +132,10 @@ export function useDailyDigestCron() {
           }
         }
       }
-    };
+    } catch (cronErr) {
+      console.warn('[DailyDigestCron Warning Intercepted]:', cronErr.message);
+    }
+  };
 
     // تشغيل الفحص كل 30 ثانية
     const timer = setInterval(runCronChecks, 30000);

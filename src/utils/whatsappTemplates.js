@@ -651,7 +651,7 @@ export function generatePayslipPrintHtml(emp, summary, orgSettings, monthLabel, 
 </html>`;
 }
 
-function generateSvgBarcode(code) {
+export function generateSvgBarcode(code) {
   const safeStr = String(code || 'INC-2026').replace(/[^a-zA-Z0-9-]/g, '');
   let barsHtml = '';
   let x = 8;

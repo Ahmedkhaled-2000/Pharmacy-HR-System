@@ -6,6 +6,7 @@ import { getEffectiveShiftHours, isApprovedPermissionForDate, getShiftHoursMetri
 import { getCycleDateRange } from './periodEngine';
 import { computeEmployeeLoanDeductionsForPeriod } from './loansEngine';
 import { buildEmployeeMonthTimeline } from './payrollTimelineHelper';
+import { generateSvgBarcode } from './whatsappTemplates';
 
 export const NativePrint = registerPlugin('NativePrint');
 
@@ -204,11 +205,11 @@ export function generateClearanceSlipHTML({
   const branchNames = isBranchScoped
     ? `${targetBranchName} (إنهاء خدمة من هذا الفرع فقط مع استمرار العمل بالفروع الأخرى)`
     : ((emp.branchesDetails && emp.branchesDetails.length > 0)
-        ? emp.branchesDetails.map(bd => {
-            const br = (state.branches || []).find(b => String(b.id) === String(bd.branchId));
-            return br ? br.name : `فرع ${bd.branchId}`;
-          }).join(' + ')
-        : ((state.branches || []).find(b => String(b.id) === String(emp.branchId))?.name || emp.branchName || 'المركز الرئيسي'));
+      ? emp.branchesDetails.map(bd => {
+        const br = (state.branches || []).find(b => String(b.id) === String(bd.branchId));
+        return br ? br.name : `فرع ${bd.branchId}`;
+      }).join(' + ')
+      : ((state.branches || []).find(b => String(b.id) === String(emp.branchId))?.name || emp.branchName || 'المركز الرئيسي'));
 
   // Lifetime Shifts count & hours (filtered if branch-scoped)
   const empShifts = (state.shifts || []).filter(s =>
@@ -443,9 +444,9 @@ export function generateClearanceSlipHTML({
       <!-- Legal Declaration -->
       <div style="font-size: 11px; line-height: 1.5; color: #1e293b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 10px; margin-bottom: 16px;">
         <strong>إقرار المخالصة وإبراء الذمة:</strong> ${isBranchScoped
-          ? `أقر أنا الموظف الموقع أدناه بأنني قد راجعت واستلمت كافة مستحقاتي المالية عن فترة عملي بـ (${targetBranchName}) حتى تاريخ هذا المستند، وتم إخلاء طرفي المالي والإداري من هذا الفرع فقط مع استمرار سريان تعييني بالشركة في باقي الفروع المعتمدة.`
-          : 'أقر أنا الموظف الموقع أدناه بأنني قد راجعت واستلمت كافة مستحقاتي المالية عن فترة عملي بالصيدلية/الشركة حتى تاريخ هذا المستند، وسددت كافة التزاماتي وسلفياتي، وأبرأت ذمة الإدارة إبراءً شاملاً ومانعاً لأي مطالبة حالية أو مستقبلية، وتم إخلاء طرفي بالكامل.'
-        }
+      ? `أقر أنا الموظف الموقع أدناه بأنني قد راجعت واستلمت كافة مستحقاتي المالية عن فترة عملي بـ (${targetBranchName}) حتى تاريخ هذا المستند، وتم إخلاء طرفي المالي والإداري من هذا الفرع فقط مع استمرار سريان تعييني بالشركة في باقي الفروع المعتمدة.`
+      : 'أقر أنا الموظف الموقع أدناه بأنني قد راجعت واستلمت كافة مستحقاتي المالية عن فترة عملي بالصيدلية/الشركة حتى تاريخ هذا المستند، وسددت كافة التزاماتي وسلفياتي، وأبرأت ذمة الإدارة إبراءً شاملاً ومانعاً لأي مطالبة حالية أو مستقبلية، وتم إخلاء طرفي بالكامل.'
+    }
       </div>
 
       <!-- Signatures -->
@@ -643,6 +644,20 @@ export function generateOfficialPayslipHTML({
     });
   }
 
+  // 🔀 بدل الانتداب التشغيلي المعتمد لفرع الانتداب
+  const secAllowanceAmt = summary.totalSecondmentAllowance || summary.secondmentAllowance || 0;
+  if (secAllowanceAmt > 0) {
+    allowanceItems.push({
+      id: 'allowance_secondment',
+      date: `${month} (فترة انتداب)`,
+      typeLabel: '🔄 بدل انتداب تشغيلي',
+      amount: secAllowanceAmt,
+      isPositive: true,
+      details: 'بدل انتداب وتكليف بالعمل بفرع مستضيف',
+      color: '#0284c7'
+    });
+  }
+
   // 2. Adjustments (Bonuses and Penalties)
   const manualItems = (adjustments || [])
     .filter((a) => !String(a.id).startsWith('adj_loan_') && !String(a.description || a.notes || a.reason || '').includes('خصم سلفة'))
@@ -743,20 +758,6 @@ export function generateOfficialPayslipHTML({
       }
     }
   }
-
-  const empIdStr = String(emp?.id || '');
-  const empCodeStr = String(emp?.code || '');
-  const empRoster = (state?.rosters || []).find(
-    r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-         (r.month === month || !r.month) && r.status === 'approved'
-  ) || (state?.rosters || []).find(
-    r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-         (r.month === month || !r.month)
-  ) || (state?.requests || []).find(
-    r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-         (r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request') &&
-         (r.month === month || !r.month) && (r.status === 'approved' || r.adminApproved)
-  );
 
   const normalizeDateStr = (d) => {
     if (!d) return '';
@@ -962,6 +963,10 @@ export function generateOfficialPayslipHTML({
       } else if (row.isSwapped) {
         badge = `<span style="background: #fef3c7; color: #b45309; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8.5px; display: inline-block;">🔄 وردية متبدلة ${row.swappedWithName ? `(بديل عن ${row.swappedWithName})` : ''}</span>`;
       }
+      if (row.isSecondment) {
+        const secBadge = `<span style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8.5px; display: inline-block;">🔄 وردية انتداب (${row.targetBranchName || row.branchName || 'فرع الانتداب'})</span>`;
+        badge = badge ? `${badge}<br/>${secBadge}` : secBadge;
+      }
       if (restWorkBadgeHtml) {
         badge = badge ? `${badge}<br/>${restWorkBadgeHtml}` : restWorkBadgeHtml;
       }
@@ -1091,20 +1096,20 @@ export function generateOfficialPayslipHTML({
           
           <div style="border: 1.5px solid #0f766e; border-top: none; padding: 6px; background: #f8fafc; display: grid; grid-template-columns: repeat(${assignedBranches.length > 2 ? '3' : '2'}, 1fr); gap: 6px;">
             ${assignedBranches.map((bd, idx) => {
-              const bId = bd.branchId;
-              const bName = getBranchName(bId);
-              const bSum = summary.perBranch?.[bId] || {};
-              const bSalary = parseFloat(bd.salary) || (parseFloat(emp?.salary) || 0);
-              const bWorkHours = parseFloat(bd.workHours || bd.workHoursPerDay) || (parseFloat(emp?.workHoursPerDay) || 8);
-              const bWorkDays = parseFloat(bd.workDays || bd.workDaysPerMonth) || (parseFloat(emp?.workDaysPerMonth) || 26);
-              const bDailyRate = bSum.dailyRate || (bWorkDays > 0 ? (bSalary * bWorkHours) / bWorkDays : 0);
-              const bHourlyRate = bSum.rate || bSum.hourlyRate || (bWorkHours > 0 ? bDailyRate / bWorkHours : bSalary);
-              const bHours = bSum.hours || 0;
-              const bBaseEarn = bSum.baseEarnings || (bHours * bHourlyRate);
-              const bOtHours = bSum.approvedOvertimeHours || 0;
-              const bOtEarn = bSum.overtimeEarnings || 0;
+    const bId = bd.branchId;
+    const bName = getBranchName(bId);
+    const bSum = summary.perBranch?.[bId] || {};
+    const bSalary = parseFloat(bd.salary) || (parseFloat(emp?.salary) || 0);
+    const bWorkHours = parseFloat(bd.workHours || bd.workHoursPerDay) || (parseFloat(emp?.workHoursPerDay) || 8);
+    const bWorkDays = parseFloat(bd.workDays || bd.workDaysPerMonth) || (parseFloat(emp?.workDaysPerMonth) || 26);
+    const bDailyRate = bSum.dailyRate || (bWorkDays > 0 ? (bSalary * bWorkHours) / bWorkDays : 0);
+    const bHourlyRate = bSum.rate || bSum.hourlyRate || (bWorkHours > 0 ? bDailyRate / bWorkHours : bSalary);
+    const bHours = bSum.hours || 0;
+    const bBaseEarn = bSum.baseEarnings || (bHours * bHourlyRate);
+    const bOtHours = bSum.approvedOvertimeHours || 0;
+    const bOtEarn = bSum.overtimeEarnings || 0;
 
-              return `
+    return `
                 <div style="border: 1.5px solid #bbf7d0; border-radius: 6px; overflow: hidden; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
                   <div style="background: #f0fdf4; padding: 4px 8px; color: #047857; font-weight: 800; font-size: 10.5px; border-bottom: 1.5px solid #bbf7d0; display: flex; justify-content: space-between; align-items: center;">
                     <span>📍 ${bName}</span>
@@ -1144,7 +1149,7 @@ export function generateOfficialPayslipHTML({
                   </div>
                 </div>
               `;
-            }).join('')}
+  }).join('')}
           </div>
 
           <!-- Overall Multi-branch Summary Strip -->
@@ -1218,47 +1223,136 @@ export function generateOfficialPayslipHTML({
         <!-- Separate Punch Table for Each Branch Individually -->
         <div style="margin-bottom: 8px;">
           <div style="font-weight: 800; color: #0f766e; font-size: 11px; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center;">
-            <span>📋 أولاً: سجلات وبصمات الحضور مفصلة لكل فرع على حدة (${(shifts || []).length} وردية):</span>
+            <span>📋 أولاً: سجلات وبصمات الحضور والإجازات مفصلة لكل فرع على حدة (${(shifts || []).length} وردية${empApprovedLeaves.length > 0 ? ` + ${empApprovedLeaves.length} إجازة` : ''}):</span>
             <span style="font-size: 9.5px; color: #0f766e; font-weight: bold;">إجمالي كافة الفروع: ${fmt(totalHours)} س | ${fmt(baseEarnings)} ج.م</span>
           </div>
 
           ${(() => {
-            const branchMap = {};
-            (assignedBranches || []).forEach(bd => {
-              branchMap[String(bd.branchId)] = [];
-            });
-            (shifts || []).forEach(s => {
-              const bKey = String(s.branchId || emp?.branchId || assignedBranches[0]?.branchId || 'default');
-              if (!branchMap[bKey]) branchMap[bKey] = [];
-              branchMap[bKey].push(s);
-            });
+        const branchMap = {};
+        (assignedBranches || []).forEach(bd => {
+          branchMap[String(bd.branchId)] = [];
+        });
+        (shifts || []).forEach(s => {
+          const bKey = String(s.branchId || emp?.branchId || assignedBranches[0]?.branchId || 'default');
+          if (!branchMap[bKey]) branchMap[bKey] = [];
+          branchMap[bKey].push({ ...s, type: 'shift' });
+        });
 
-            return Object.entries(branchMap).map(([bId, bShifts]) => {
-              if (!bShifts || bShifts.length === 0) return '';
-              const bName = getBranchName(bId);
-              const bSum = summary.perBranch?.[bId] || {};
-              const bRate = bSum.rate || bSum.hourlyRate || hourlyRate || 0;
-              const bTotalHours = bShifts.reduce((acc, s) => {
-                const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
-                if (isRej) return acc;
-                const regH = parseFloat(s.hours || s.regularHours) || 0;
-                const otH = (s.overtimeStatus === 'approved' || (parseFloat(s.overtimeHours) > 0 && (s.adminApproved || s.isAdminCreated))) ? (parseFloat(s.overtimeHours) || 0) : 0;
-                return acc + regH + otH;
-              }, 0);
-              const bTotalBreak = bShifts.reduce((acc, s) => acc + (parseFloat(s.breakHours) || 0), 0);
-              const bTotalEarn = bShifts.reduce((acc, s) => {
-                const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
-                if (isRej) return acc;
-                const regH = parseFloat(s.hours || s.regularHours) || 0;
-                const otH = (s.overtimeStatus === 'approved' || (parseFloat(s.overtimeHours) > 0 && (s.adminApproved || s.isAdminCreated))) ? (parseFloat(s.overtimeHours) || 0) : 0;
-                return acc + ((regH + otH) * bRate);
-              }, 0);
+        // إدراج الإجازات المعتمدة التابعة لكل فرع
+        empApprovedLeaves.forEach(l => {
+          const isWeeklyRest = l.leaveType === 'weekly_rest' || l.type === 'weekly_rest';
+          const isUnpaid = !isWeeklyRest && (l.leaveType === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true);
+          const isSick = !isWeeklyRest && (l.leaveType === 'sick' || l.type === 'sick_leave');
+          const isAnnual = !isWeeklyRest && !isUnpaid && !isSick;
 
-              return `
+          const lBranchId = String(l.branchId || emp.branchId || assignedBranches[0]?.branchId || 'default');
+          const lStart = l.startDate || l.date;
+          const lEnd = l.endDate || l.date || lStart;
+          if (!lStart) return;
+
+          let cur = new Date(lStart + 'T00:00:00');
+          const endD = new Date((lEnd || lStart) + 'T00:00:00');
+          if (isNaN(cur.getTime()) || isNaN(endD.getTime())) {
+            cur = new Date(lStart);
+          }
+
+          while (cur <= endD) {
+            const cy = cur.getFullYear();
+            const cm = String(cur.getMonth() + 1).padStart(2, '0');
+            const cd = String(cur.getDate()).padStart(2, '0');
+            const dateStr = `${cy}-${cm}-${cd}`;
+
+            if (cycleFilterFn(dateStr)) {
+              const targetBranchKeys = (l.branchId === 'all')
+                ? Object.keys(branchMap)
+                : [lBranchId];
+
+              targetBranchKeys.forEach(bKey => {
+                if (l.cancelledBranchIds && l.cancelledBranchIds.includes(bKey)) return;
+                if (!branchMap[bKey]) branchMap[bKey] = [];
+
+                const hasShift = branchMap[bKey].some(item => item.date === dateStr && item.type === 'shift');
+                if (!hasShift && !branchMap[bKey].some(item => item.date === dateStr && item.type === 'leave')) {
+                  const bTargetDetails = emp.branchesDetails?.find(b => String(b.branchId) === String(bKey)) || assignedBranches.find(b => String(b.branchId) === String(bKey));
+                  const bWorkHours = bTargetDetails ? (parseFloat(bTargetDetails.workHoursPerDay) || 8) : workHoursPerDay;
+                  const dayHours = isUnpaid ? 0 : bWorkHours;
+
+                  let categoryBadge = '<span style="background: #dcfce7; color: #15803d; padding: 2px 5px; border-radius: 4px; font-weight: bold; font-size: 8px;">🌴 إجازة سنوية</span>';
+                  let typeLabel = 'إجازة سنوية اعتيادية';
+                  if (isWeeklyRest) {
+                    categoryBadge = '<span style="background: #e0f2fe; color: #0369a1; padding: 2px 5px; border-radius: 4px; font-weight: bold; font-size: 8px;">🛋️ راحة أسبوعية</span>';
+                    typeLabel = 'راحة أسبوعية مدفوعة';
+                  } else if (isUnpaid) {
+                    categoryBadge = '<span style="background: #fee2e2; color: #991b1b; padding: 2px 5px; border-radius: 4px; font-weight: bold; font-size: 8px;">💸 إجازة بدون أجر</span>';
+                    typeLabel = 'إجازة بدون أجر';
+                  } else if (isSick) {
+                    categoryBadge = '<span style="background: #fef3c7; color: #92400e; padding: 2px 5px; border-radius: 4px; font-weight: bold; font-size: 8px;">🤒 إجازة مرضية</span>';
+                    typeLabel = 'إجازة مرضية معتمدة';
+                  }
+
+                  branchMap[bKey].push({
+                    id: `leave_${l.id}_${dateStr}`,
+                    date: dateStr,
+                    dayName: arabicWeekday(dateStr),
+                    type: 'leave',
+                    leaveType: isUnpaid ? 'unpaid' : (isSick ? 'sick' : (isWeeklyRest ? 'weekly_rest' : 'annual')),
+                    isUnpaid,
+                    timeIn: '—',
+                    timeOut: '—',
+                    breakHours: 0,
+                    hours: dayHours,
+                    regularHours: dayHours,
+                    overtimeHours: 0,
+                    badge: categoryBadge,
+                    statusLabel: typeLabel,
+                    reason: l.reason || l.details || l.title || typeLabel,
+                    branchId: bKey
+                  });
+                }
+              });
+            }
+            cur.setDate(cur.getDate() + 1);
+          }
+        });
+
+        return Object.entries(branchMap).map(([bId, rawBShifts]) => {
+          if (!rawBShifts || rawBShifts.length === 0) return '';
+          const bShifts = [...rawBShifts].sort((a, b) => {
+            const dComp = String(a.date || '').localeCompare(String(b.date || ''));
+            if (dComp !== 0) return dComp;
+            return String(a.timeIn || '').localeCompare(String(b.timeIn || ''));
+          });
+          const bName = getBranchName(bId);
+          const bSum = summary.perBranch?.[bId] || {};
+          const bRate = bSum.rate || bSum.hourlyRate || hourlyRate || 0;
+          const bTotalHours = bSum.hours !== undefined ? bSum.hours : bShifts.reduce((acc, s) => {
+            if (s.type === 'leave') return acc + (s.isUnpaid ? 0 : (parseFloat(s.hours || s.regularHours) || 0));
+            const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
+            if (isRej) return acc;
+            const regH = parseFloat(s.hours || s.regularHours) || 0;
+            const otH = (s.overtimeStatus === 'approved' || (parseFloat(s.overtimeHours) > 0 && (s.adminApproved || s.isAdminCreated))) ? (parseFloat(s.overtimeHours) || 0) : 0;
+            return acc + regH + otH;
+          }, 0);
+          const bTotalBreak = bShifts.reduce((acc, s) => acc + (parseFloat(s.breakHours) || 0), 0);
+          const bTotalEarn = (bSum.baseEarnings !== undefined && bSum.otEarnings !== undefined)
+            ? (bSum.baseEarnings + bSum.otEarnings)
+            : bShifts.reduce((acc, s) => {
+              if (s.type === 'leave') return acc + (s.isUnpaid ? 0 : ((parseFloat(s.hours || s.regularHours) || 0) * bRate));
+              const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
+              if (isRej) return acc;
+              const regH = parseFloat(s.hours || s.regularHours) || 0;
+              const otH = (s.overtimeStatus === 'approved' || (parseFloat(s.overtimeHours) > 0 && (s.adminApproved || s.isAdminCreated))) ? (parseFloat(s.overtimeHours) || 0) : 0;
+              return acc + ((regH + otH) * bRate);
+            }, 0);
+
+          const shiftCount = bShifts.filter(x => x.type !== 'leave').length;
+          const leaveCount = bShifts.filter(x => x.type === 'leave').length;
+
+          return `
                 <div style="margin-bottom: 6px; page-break-inside: avoid; break-inside: avoid; border: 1.5px solid #0f766e; border-radius: 6px; overflow: hidden; background: #fff;">
                   <div style="background: #f0fdf4; padding: 4px 8px; border-bottom: 1.5px solid #0f766e; display: flex; justify-content: space-between; align-items: center;">
                     <span style="font-weight: 800; color: #0f766e; font-size: 10.5px;">
-                      🏢 جدول بصمات: <strong>${bName}</strong> (${bShifts.length} وردية)
+                      🏢 جدول بصمات وسجلات: <strong>${bName}</strong> (${shiftCount} وردية${leaveCount > 0 ? ` + ${leaveCount} إجازة` : ''})
                     </span>
                     <span style="font-size: 9.5px; color: #166534; font-weight: bold;">
                       سعر الساعة بالفرع: ${fmt(bRate)} ج.م/س
@@ -1278,26 +1372,48 @@ export function generateOfficialPayslipHTML({
                     </thead>
                     <tbody>
                       ${bShifts.map((s, idx) => {
-                        const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
-                        const hasPerm = s.hasPermission || false;
-                        const shiftMetrics = getShiftHoursMetrics(s, state);
-                        const isOtApproved = shiftMetrics.isOvertimeApproved;
-                        const otHours = shiftMetrics.overtimeHours;
-                        const otStatus = shiftMetrics.overtimeStatus;
-                        const effHours = isRej ? 0 : shiftMetrics.regularHours;
-                        const totalShiftHours = isRej ? 0 : shiftMetrics.payableHours;
-                        const rejOtHours = parseFloat(s.rejectedOvertimeHours || 0) || 0;
+            if (s.type === 'leave') {
+              return `
+                            <tr style="background: ${s.isUnpaid ? '#f8fafc' : '#f0fdf4'};">
+                              <td style="padding: 2px;">${idx + 1}</td>
+                              <td style="padding: 2px; font-weight: bold;">
+                                ${s.dayName || ''} ${s.date}
+                                <div style="margin-top: 1px;">${s.badge}</div>
+                                ${s.reason ? `<div style="font-size: 8px; color: ${s.isUnpaid ? '#64748b' : '#166534'}; font-weight: normal; margin-top: 1px;">السبب: ${s.reason}</div>` : ''}
+                              </td>
+                              <td style="padding: 2px; color: #64748b;">—</td>
+                              <td style="padding: 2px; color: #64748b;">—</td>
+                              <td style="padding: 2px;">0.00 س</td>
+                              <td style="padding: 2px; font-weight: bold; color: ${s.isUnpaid ? '#64748b' : '#15803d'};">
+                                ${s.isUnpaid ? '0 س (غير مدفوعة)' : `${fmt(s.hours)} س`}
+                              </td>
+                              <td style="padding: 2px; font-weight: bold; color: ${s.isUnpaid ? '#64748b' : '#0d9488'};">
+                                ${s.isUnpaid ? '0.00 ج.م' : `${fmt(s.hours * bRate)} ج.م`}
+                              </td>
+                            </tr>
+                          `;
+            }
 
-                        let otBadgeHtml = '';
-                        if (isOtApproved && otHours > 0) {
-                          otBadgeHtml = `<span style="background: #f0fdf4; color: #16a34a; border: 1px solid #86efac; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">✅ إضافي معتمد (+${otHours.toFixed(2)} س)</span>`;
-                        } else if (otStatus === 'rejected') {
-                          otBadgeHtml = `<span style="background: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">❌ إضافي مرفوض ${rejOtHours > 0 ? `(${rejOtHours.toFixed(2)} س)` : ''}</span>`;
-                        } else if (otStatus === 'pending' && otHours > 0) {
-                          otBadgeHtml = `<span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">⏳ إضافي قيد الاعتماد (+${otHours.toFixed(2)} س)</span>`;
-                        }
+            const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
+            const hasPerm = s.hasPermission || false;
+            const shiftMetrics = getShiftHoursMetrics(s, state);
+            const isOtApproved = shiftMetrics.isOvertimeApproved;
+            const otHours = shiftMetrics.overtimeHours;
+            const otStatus = shiftMetrics.overtimeStatus;
+            const effHours = isRej ? 0 : shiftMetrics.regularHours;
+            const totalShiftHours = isRej ? 0 : shiftMetrics.payableHours;
+            const rejOtHours = parseFloat(s.rejectedOvertimeHours || 0) || 0;
 
-                        return `
+            let otBadgeHtml = '';
+            if (isOtApproved && otHours > 0) {
+              otBadgeHtml = `<span style="background: #f0fdf4; color: #16a34a; border: 1px solid #86efac; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">✅ إضافي معتمد (+${otHours.toFixed(2)} س)</span>`;
+            } else if (otStatus === 'rejected') {
+              otBadgeHtml = `<span style="background: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">❌ إضافي مرفوض ${rejOtHours > 0 ? `(${rejOtHours.toFixed(2)} س)` : ''}</span>`;
+            } else if (otStatus === 'pending' && otHours > 0) {
+              otBadgeHtml = `<span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">⏳ إضافي قيد الاعتماد (+${otHours.toFixed(2)} س)</span>`;
+            }
+
+            return `
                           <tr style="background: ${isRej ? '#fef2f2' : (hasPerm ? '#fefce8' : (idx % 2 === 0 ? '#fff' : '#f8fafc'))};">
                             <td style="padding: 2px;">${idx + 1}</td>
                             <td style="padding: 2px; font-weight: bold;">
@@ -1309,12 +1425,12 @@ export function generateOfficialPayslipHTML({
                             <td style="padding: 2px; color: ${isRej ? '#94a3b8; text-decoration: line-through;' : '#dc2626;'}">${s.timeOut || '—'}</td>
                             <td style="padding: 2px;">${fmt(s.breakHours)} س</td>
                             <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : 'inherit;'}">${isRej ? '0 س (غير محتسبة)' : (
-                              (isOtApproved && otHours > 0) ? `${fmt(effHours + otHours)} س<div style="font-size: 7.5px; color: #16a34a;">(أساسي: ${fmt(effHours)} + إضافي: ${fmt(otHours)})</div>` : `${fmt(effHours)} س`
-                            )}</td>
+                (isOtApproved && otHours > 0) ? `${fmt(effHours + otHours)} س<div style="font-size: 7.5px; color: #16a34a;">(أساسي: ${fmt(effHours)} + إضافي: ${fmt(otHours)})</div>` : `${fmt(effHours)} س`
+              )}</td>
                             <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : '#0d9488;'}">${isRej ? '0.00 ج.م' : `${fmt(totalShiftHours * bRate)} ج.م`}</td>
                           </tr>
                         `;
-                      }).join('')}
+          }).join('')}
                     </tbody>
                     <tfoot>
                       <tr style="background: #e2e8f0; font-weight: 800; font-size: 9.5px;">
@@ -1327,8 +1443,8 @@ export function generateOfficialPayslipHTML({
                   </table>
                 </div>
               `;
-            }).join('');
-          })()}
+        }).join('');
+      })()}
 
           <!-- Multi-Branch Grand Total Summary Bar -->
           <div style="background: #0f766e; color: #ffffff; padding: 4px 10px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 10px; margin-top: 4px;">
@@ -1359,9 +1475,9 @@ export function generateOfficialPayslipHTML({
             </thead>
             <tbody>
               ${(unifiedTableRows && unifiedTableRows.length > 0) ? unifiedTableRows.map((item, idx) => {
-                if (item.type === 'shift') {
-                  const isRej = item.isRejectedPhoto;
-                  return `
+        if (item.type === 'shift') {
+          const isRej = item.isRejectedPhoto;
+          return `
                     <tr style="background: ${isRej ? '#fef2f2' : (item.hasPerm ? '#fefce8' : (idx % 2 === 0 ? '#fff' : '#f8fafc'))};">
                       <td style="padding: 2px;">${idx + 1}</td>
                       <td style="padding: 2px; font-weight: bold;">
@@ -1373,13 +1489,13 @@ export function generateOfficialPayslipHTML({
                       <td style="padding: 2px; color: ${isRej ? '#94a3b8; text-decoration: line-through;' : '#dc2626;'}">${item.timeOut || '—'}</td>
                       <td style="padding: 2px;">${fmt(item.breakHours)} س</td>
                       <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : 'inherit;'}">${isRej ? '0 س (غير محتسبة)' : (
-                        item.isOtApproved ? `${fmt(item.totalShiftHours)} س<div style="font-size: 7.5px; color: #16a34a;">(أساسي: ${fmt(item.effHours)} + إضافي: ${fmt(item.otHours)})</div>` : `${fmt(item.effHours)} س`
-                      )}</td>
+              item.isOtApproved ? `${fmt(item.totalShiftHours)} س<div style="font-size: 7.5px; color: #16a34a;">(أساسي: ${fmt(item.effHours)} + إضافي: ${fmt(item.otHours)})</div>` : `${fmt(item.effHours)} س`
+            )}</td>
                       <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : '#0d9488;'}">${isRej ? '0.00 ج.م' : `${fmt(item.earnings)} ج.م`}</td>
                     </tr>
                   `;
-                } else if (item.type === 'pre_hire') {
-                  return `
+        } else if (item.type === 'pre_hire') {
+          return `
                     <tr style="background: #f8fafc;">
                       <td style="padding: 2px; border: 1px solid #cbd5e1; color: #94a3b8;">${idx + 1}</td>
                       <td style="padding: 2px; border: 1px solid #cbd5e1; font-weight: bold; color: #64748b;">
@@ -1395,8 +1511,8 @@ export function generateOfficialPayslipHTML({
                       </td>
                     </tr>
                   `;
-                } else if (item.type === 'rest') {
-                  return `
+        } else if (item.type === 'rest') {
+          return `
                     <tr style="background: #f0f9ff;">
                       <td style="padding: 2px; border: 1px solid #bae6fd;">${idx + 1}</td>
                       <td style="padding: 2px; border: 1px solid #bae6fd; font-weight: bold; color: #0369a1;">
@@ -1412,8 +1528,8 @@ export function generateOfficialPayslipHTML({
                       </td>
                     </tr>
                   `;
-                } else if (item.type === 'leave') {
-                  return `
+        } else if (item.type === 'leave') {
+          return `
                     <tr style="background: ${item.isUnpaid ? '#f8fafc' : (item.earnings < 0 ? '#fef2f2' : '#f0fdf4')};">
                       <td style="padding: 2px; border: 1px solid #cbd5e1;">${idx + 1}</td>
                       <td style="padding: 2px; border: 1px solid #cbd5e1; font-weight: bold;">
@@ -1429,8 +1545,8 @@ export function generateOfficialPayslipHTML({
                       </td>
                     </tr>
                   `;
-                } else if (item.type === 'absence') {
-                  return `
+        } else if (item.type === 'absence') {
+          return `
                     <tr style="background: #fff1f2;">
                       <td style="padding: 2px; border: 1px solid #fecdd3; color: #991b1b;">${idx + 1}</td>
                       <td style="padding: 2px; border: 1px solid #fecdd3; font-weight: bold; color: #991b1b;">
@@ -1446,8 +1562,8 @@ export function generateOfficialPayslipHTML({
                       </td>
                     </tr>
                   `;
-                } else {
-                  return `
+        } else {
+          return `
                     <tr style="background: #f8fafc;">
                       <td style="padding: 2px; border: 1px solid #e2e8f0; color: #94a3b8;">${idx + 1}</td>
                       <td style="padding: 2px; border: 1px solid #e2e8f0; font-weight: bold; color: #64748b;">
@@ -1463,8 +1579,8 @@ export function generateOfficialPayslipHTML({
                       </td>
                     </tr>
                   `;
-                }
-              }).join('') : `
+        }
+      }).join('') : `
                 <tr>
                   <td colspan="7" style="padding: 6px; color: #94a3b8;">لا توجد سجلات حضور أو ورديات مسجلة للموظف عن هذا الشهر</td>
                 </tr>
@@ -1493,6 +1609,82 @@ export function generateOfficialPayslipHTML({
           </table>
         </div>
       `}
+
+      <!-- Secondment Dues & Allowances Official Section (If employee had secondment shifts or allowance) -->
+      ${(() => {
+      const secRows = (unifiedTableRows || []).filter(r => r.type === 'shift' && r.isSecondment && !r.isRejectedPhoto);
+      const totalSecH = Math.round(secRows.reduce((sum, r) => sum + (parseFloat(r.totalHours || r.totalShiftHours) || 0), 0) * 100) / 100;
+      const totalSecEarn = Math.round(secRows.reduce((sum, r) => sum + (parseFloat(r.earnings) || 0), 0) * 100) / 100;
+      const targetBName = secRows[0]?.targetBranchName || secRows[0]?.branchName || 'فرع الانتداب';
+      const secRate = secRows[0]?.secondmentHourlyRate || secRows[0]?.shiftRate || secRows[0]?.hourlyRate || 0;
+
+      if (totalSecH <= 0 && secAllowanceAmt <= 0) return '';
+
+      return `
+          <div style="margin-bottom: 8px; page-break-inside: avoid; border: 1.5px solid #2563eb; border-radius: 6px; overflow: hidden; background: #fff;">
+            <div style="background: #eff6ff; padding: 4px 8px; border-bottom: 1.5px solid #2563eb; display: flex; justify-content: space-between; align-items: center;">
+              <span style="font-weight: 800; color: #1d4ed8; font-size: 10px;">
+                🔄 بيان مستحقات وبدلات فترة الانتداب الرسمية: <strong>${targetBName}</strong>
+              </span>
+              <span style="font-size: 8.5px; color: #1e40af; font-weight: bold; background: #dbeafe; padding: 1px 6px; border-radius: 4px;">
+                معيار أجور الصيدليات المعتمد (/26)
+              </span>
+            </div>
+            <table style="width: 100%; border-collapse: collapse; font-size: 9px; text-align: center;">
+              <thead>
+                <tr style="background: #f8fafc; color: #334155; font-weight: 800;">
+                  <th style="padding: 2.5px; width: 40%;">البند المحاسبي المعتمد</th>
+                  <th style="padding: 2.5px; width: 22%;">ساعات العمل / التفاصيل</th>
+                  <th style="padding: 2.5px; width: 18%;">سعر الساعة المعتمد</th>
+                  <th style="padding: 2.5px; width: 20%;">إجمالي الاستحقاق</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style="padding: 2.5px; border: 1px solid #e2e8f0; font-weight: bold; text-align: right; padding-right: 6px;">
+                    مستحقات فترة الانتداب بفرع (${targetBName})
+                  </td>
+                  <td style="padding: 2.5px; border: 1px solid #e2e8f0; font-weight: bold; color: #1d4ed8;">
+                    ${fmt(totalSecH)} ساعة (${secRows.length} وردية)
+                  </td>
+                  <td style="padding: 2.5px; border: 1px solid #e2e8f0; font-weight: bold;">
+                    ${fmt(secRate)} ج.م/س
+                  </td>
+                  <td style="padding: 2.5px; border: 1px solid #e2e8f0; font-weight: bold; color: #15803d;">
+                    ${fmt(totalSecEarn)} ج.م
+                  </td>
+                </tr>
+                ${secAllowanceAmt > 0 ? `
+                  <tr style="background: #f0fdf4;">
+                    <td style="padding: 2.5px; border: 1px solid #e2e8f0; font-weight: bold; text-align: right; padding-right: 6px;">
+                      بدل انتداب إضافي مقرر (تكليف تشغيلي)
+                    </td>
+                    <td style="padding: 2.5px; border: 1px solid #e2e8f0; color: #64748b;">
+                      مقرر الدورة
+                    </td>
+                    <td style="padding: 2.5px; border: 1px solid #e2e8f0; color: #64748b;">
+                      مبلغ مقطوع
+                    </td>
+                    <td style="padding: 2.5px; border: 1px solid #e2e8f0; font-weight: bold; color: #047857;">
+                      +${fmt(secAllowanceAmt)} ج.م
+                    </td>
+                  </tr>
+                ` : ''}
+              </tbody>
+              <tfoot>
+                <tr style="background: #f1f5f9; font-weight: 800;">
+                  <td colspan="3" style="padding: 2.5px 6px; text-align: right; color: #1e40af;">
+                    إجمالي مستحقات وبدلات فترة الانتداب:
+                  </td>
+                  <td style="padding: 2.5px; color: #1d4ed8; font-size: 9.5px;">
+                    ${fmt(totalSecEarn + secAllowanceAmt)} ج.م
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        `;
+    })()}
 
       <!-- Late Penalties Table (If exists) -->
       ${latePenaltyItems.length > 0 ? `
@@ -1708,7 +1900,11 @@ export function printEmployeePayslipDirect({
     s.date >= startCutoff &&
     s.date <= endCutoff &&
     (!selectedBranchId || String(s.branchId) === String(selectedBranchId))
-  );
+  ).sort((a, b) => {
+    const dComp = String(a.date || '').localeCompare(String(b.date || ''));
+    if (dComp !== 0) return dComp;
+    return String(a.timeIn || '').localeCompare(String(b.timeIn || ''));
+  });
 
   const allAdjs = adjustments.length > 0 ? adjustments : (state.adjustments || []);
   const empAdjs = allAdjs.filter((a) =>
@@ -1764,6 +1960,503 @@ export function printEmployeePayslipDirect({
 
   triggerDirectPrint(html, `كشف مرتب - ${emp.name} - ${fullMonthLabel}`);
 }
+
+/**
+ * توليد كود HTML ملكي ورسمي بالهوية المؤسسية الكاملة لقرار الانتداب أو النقل بين الفروع
+ * يدعم الترويسة الديناميكية من إعدادات المؤسسة، رمز QR/Barcode المشفر، جدول الورديات المعتمد، والأختام الرسمية
+ */
+export function generateSecondmentDecisionHTML({
+  secondment,
+  employee = null,
+  state = {},
+  options = {}
+}) {
+  if (!secondment) return '';
+
+  const orgSettings = state?.orgSettings || state?.settings || options?.orgSettings || {};
+  const companyName = options?.companyName || orgSettings?.companyName || orgSettings?.orgName || state?.companyName || 'مجموعة الصيدليات الطبية';
+  const logoUrl = orgSettings?.logoUrl || orgSettings?.logo || options?.logoUrl || '';
+  const hrManagerName = orgSettings?.hrManagerName || orgSettings?.hrManager || 'إدارة الموارد البشرية';
+
+  const emp = employee || (state?.employees || []).find(e => String(e.id) === String(secondment.employeeId)) || {};
+  const empName = emp.displayName || emp.name || secondment.employeeName || 'عضو الكادر المهني';
+  const empCode = emp.code || secondment.employeeCode || '—';
+  const empNationalId = emp.nationalId || emp.national_id || '—';
+  const empJobTitle = emp.jobTitle || 'صيدلي';
+  const empPhone = emp.phone || emp.phoneNumber || emp.mobile || '—';
+
+  const homeBranchName = secondment.homeBranchName || (state?.branches || []).find(b => String(b.id) === String(secondment.homeBranchId || emp.branchId))?.name || emp.branchName || 'الفرع الأساسي';
+  const targetBranchName = secondment.targetBranchName || (state?.branches || []).find(b => String(b.id) === String(secondment.targetBranchId))?.name || 'الفرع المستضيف';
+
+  const isPermanent = secondment.assignmentType === 'permanent_transfer' || secondment.status === 'TRANSFERRED';
+  const isOpenEnded = secondment.assignmentType === 'open_ended';
+
+  const decisionTypeLabel = isPermanent
+    ? 'قرار إداري بنقل دائم وتعديل مقر العمل'
+    : (isOpenEnded ? 'قرار إداري بانتداب مفتوح المدة' : 'قرار إداري بانتداب محدد المدة');
+
+  const cleanSerial = (() => {
+    const raw = String(secondment.decisionNumber || secondment.id || '1');
+    const digits = raw.replace(/[^0-9]/g, '');
+    const num = digits ? digits.slice(-5) : '00125';
+    return num.padStart(5, '0');
+  })();
+  const issueYear = secondment.startDate ? String(secondment.startDate).slice(0, 4) : new Date().getFullYear();
+  const decisionNumber = (options.decisionNumber && !options.decisionNumber.includes('emp') && !options.decisionNumber.includes('sec_') && !options.decisionNumber.includes('ADM-17'))
+    ? options.decisionNumber
+    : (isPermanent ? `ADM-TRF-${issueYear}-${cleanSerial}` : `ADM-SEC-${issueYear}-${cleanSerial}`);
+  const issueDateFormatted = new Date().toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' });
+
+  // حساب معدلات الأجور
+  const rawHourlyRate = parseFloat(secondment.hourlyRate) || 0;
+  const rawMonthlyRate = parseFloat(secondment.monthlyHourlyRate) || (rawHourlyRate >= 150 ? rawHourlyRate : 0);
+  const workHours = parseFloat(emp.workHoursPerDay || emp.workHours) || 8;
+  const isMonthlyRateStandard = rawMonthlyRate >= 150 || rawHourlyRate >= 150;
+  const effectiveMonthlyHourlyRate = isMonthlyRateStandard ? (rawMonthlyRate || rawHourlyRate) : 0;
+  const effectiveDailyRate = effectiveMonthlyHourlyRate > 0 ? (effectiveMonthlyHourlyRate * workHours) / 26 : 0;
+  const effectiveHourlyRate = effectiveMonthlyHourlyRate > 0 ? effectiveMonthlyHourlyRate / 26 : rawHourlyRate;
+
+  const allowance = parseFloat(secondment.secondmentAllowance) || 0;
+  const allowanceType = secondment.allowanceType === 'daily' ? 'يومياً' : (secondment.allowanceType === 'lump_sum' ? 'مقطوع' : 'شهرياً');
+
+  const barcodeSvg = generateSvgBarcode(decisionNumber);
+  const qrDataUrl = options.qrDataUrl || '';
+
+  // جدول الورديات الأسبوعي
+  const schedule = secondment.schedule || {};
+  const isFixed = secondment.scheduleType === 'fixed' && typeof schedule === 'object';
+  const weekdaysList = ['السبت', 'الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
+
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <title>${decisionTypeLabel} - ${empName}</title>
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 8mm 10mm;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    body {
+      font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif;
+      background: #ffffff;
+      color: #0f172a;
+      line-height: 1.5;
+      padding: 10px;
+      direction: rtl;
+    }
+    .decision-container {
+      border: 2px solid #0f766e;
+      border-radius: 12px;
+      padding: 20px 24px;
+      background: #ffffff;
+      position: relative;
+      box-shadow: 0 4px 12px rgba(15, 118, 110, 0.06);
+    }
+    .header-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 2px solid #0f766e;
+      padding-bottom: 14px;
+      margin-bottom: 16px;
+    }
+    .company-info {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .company-logo {
+      max-height: 54px;
+      max-width: 120px;
+      object-fit: contain;
+    }
+    .company-title {
+      font-size: 19px;
+      font-weight: 900;
+      color: #0f766e;
+      margin: 0;
+    }
+    .company-subtitle {
+      font-size: 11.5px;
+      color: #475569;
+      font-weight: 600;
+    }
+    .meta-box {
+      text-align: left;
+      font-size: 11.5px;
+      color: #334155;
+      line-height: 1.6;
+    }
+    .title-banner {
+      text-align: center;
+      background: linear-gradient(135deg, #f0fdf4 0%, #ecfdf5 100%);
+      border: 1.5px solid #a7f3d0;
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 16px;
+    }
+    .title-banner h2 {
+      font-size: 17px;
+      font-weight: 900;
+      color: #065f46;
+      margin: 0;
+    }
+    .title-banner p {
+      font-size: 12px;
+      color: #047857;
+      margin-top: 4px;
+      font-weight: 700;
+    }
+    .grid-two {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .card-box {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 12px;
+    }
+    .card-box h3 {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: #0f766e;
+      border-bottom: 1px dashed #cbd5e1;
+      padding-bottom: 5px;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .field-row {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .field-label {
+      color: #64748b;
+      font-weight: 600;
+    }
+    .field-val {
+      color: #0f172a;
+      font-weight: 700;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+    }
+    .badge-primary { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
+    .badge-success { background: #dcfce7; color: #15803d; border: 1px solid #bbf7d0; }
+    .badge-purple { background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff; }
+    .table-section {
+      margin-bottom: 14px;
+    }
+    .table-section h3 {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: #0f766e;
+      margin-bottom: 6px;
+    }
+    table.schedule-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      text-align: center;
+    }
+    table.schedule-table th {
+      background: #f1f5f9;
+      color: #334155;
+      font-weight: 800;
+      padding: 5px;
+      border: 1px solid #cbd5e1;
+    }
+    table.schedule-table td {
+      padding: 5px;
+      border: 1px solid #cbd5e1;
+      font-weight: 600;
+    }
+    .articles-section {
+      background: #fafaf9;
+      border: 1px solid #e7e5e4;
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      font-size: 11.5px;
+      line-height: 1.6;
+    }
+    .articles-section h3 {
+      font-size: 12px;
+      font-weight: 800;
+      color: #44403c;
+      margin-bottom: 6px;
+    }
+    .article-item {
+      margin-bottom: 5px;
+      color: #1c1917;
+    }
+    .article-item strong {
+      color: #0f766e;
+    }
+    .signatures-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr) 140px;
+      gap: 8px;
+      align-items: center;
+      margin-top: 14px;
+      padding-top: 10px;
+      border-top: 1.5px dashed #cbd5e1;
+    }
+    .sig-box {
+      text-align: center;
+      font-size: 11.5px;
+      color: #334155;
+    }
+    .sig-role {
+      font-weight: 800;
+      margin-bottom: 4px;
+      color: #0f766e;
+    }
+    .sig-name {
+      font-size: 11px;
+      color: #64748b;
+      margin-bottom: 18px;
+    }
+    .sig-line {
+      border-bottom: 1px solid #94a3b8;
+      width: 80%;
+      margin: 0 auto;
+    }
+    .official-seal {
+      width: 110px;
+      height: 110px;
+      border: 3px double #0f766e;
+      border-radius: 50%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 6px;
+      margin: 0 auto;
+      color: #0f766e;
+      transform: rotate(-5deg);
+      opacity: 0.88;
+    }
+    .official-seal .seal-corp {
+      font-size: 8.5px;
+      font-weight: 900;
+      line-height: 1.2;
+    }
+    .official-seal .seal-star {
+      font-size: 12px;
+      margin: 2px 0;
+    }
+    .official-seal .seal-status {
+      font-size: 9.5px;
+      font-weight: 800;
+      background: #f0fdf4;
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+    .no-print {
+      display: none !important;
+    }
+    @media print {
+      body { padding: 0 !important; }
+      .no-print { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="decision-container">
+    <!-- Header -->
+    <div class="header-bar">
+      <div class="company-info">
+        ${logoUrl ? `<img src="${logoUrl}" class="company-logo" alt="Logo" />` : `<div style="width: 48px; height: 48px; border-radius: 10px; background: #ccfbf1; display: flex; align-items: center; justify-content: center; font-size: 24px;">🏥</div>`}
+        <div>
+          <h1 class="company-title">${companyName}</h1>
+          <div class="company-subtitle">قطاع العمليات والتشغيل الصيدلي | إدارة الموارد البشرية وشؤون العاملين</div>
+        </div>
+      </div>
+      <div class="meta-box">
+        <div>رقم القرار: <strong style="color: #0f766e;">${decisionNumber}</strong></div>
+        <div>تاريخ الإصدار: <strong>${issueDateFormatted}</strong></div>
+        <div>كود الأمان: <strong>${secondment.id ? String(secondment.id).slice(-8) : 'SEC-AUTH'}</strong></div>
+      </div>
+    </div>
+
+    <!-- Title Banner -->
+    <div class="title-banner">
+      <h2>${decisionTypeLabel}</h2>
+      <p>صادر عن الإدارة العامة استناداً لمصلحة العمل ومتطلبات التغطية التشغيلية الدقيقة للفروع</p>
+    </div>
+
+    <!-- Grid Two Columns -->
+    <div class="grid-two">
+      <!-- Employee Profile -->
+      <div class="card-box">
+        <h3><span>👤</span> ${isPermanent ? '📋 بيانات قرار النقل الوظيفي والموظف المنقول' : '👤 بيانات الموظف المنتدب / المكلف'}</h3>
+        <div class="field-row"><span class="field-label">الاسم رباعي:</span><span class="field-val">${empName}</span></div>
+        <div class="field-row"><span class="field-label">كود الموظف:</span><span class="field-val">${empCode}</span></div>
+        <div class="field-row"><span class="field-label">المسمى الوظيفي:</span><span class="field-val">${empJobTitle}</span></div>
+        <div class="field-row"><span class="field-label">الرقم القومي:</span><span class="field-val">${empNationalId}</span></div>
+        <div class="field-row"><span class="field-label">رقم الهاتف:</span><span class="field-val">${empPhone}</span></div>
+      </div>
+
+      <!-- Secondment Details -->
+      <div class="card-box">
+        <h3><span>🏢</span> ${isPermanent ? 'بيانات فرعي النقل وتاريخ سريان العمل' : 'بيانات الفرعين وفترة التكليف'}</h3>
+        <div class="field-row"><span class="field-label">${isPermanent ? 'فرع العمل السابق:' : 'الفرع الأساسي (المُعير):'}</span><span class="field-val">${homeBranchName}</span></div>
+        <div class="field-row"><span class="field-label">${isPermanent ? 'الفرع المنقول إليه (المقر الجديد):' : 'الفرع المُستضيف (المُكلف إليه):'}</span><span class="field-val" style="color: #0f766e;">${targetBranchName}</span></div>
+        <div class="field-row"><span class="field-label">نوع القرار الإداري:</span>
+          <span class="badge ${isPermanent ? 'badge-purple' : (isOpenEnded ? 'badge-primary' : 'badge-success')}">
+            ${isPermanent ? 'نقل دائم ونهائي' : (isOpenEnded ? 'انتداب مفتوح المدة' : 'انتداب مؤقت محدد')}
+          </span>
+        </div>
+        <div class="field-row"><span class="field-label">${isPermanent ? 'تاريخ سريان النقل الدائم والنهائي:' : 'تاريخ السريان:'}</span><span class="field-val">${secondment.startDate || '—'}</span></div>
+        ${!isPermanent && secondment.endDate ? `<div class="field-row"><span class="field-label">تاريخ الانتهاء المقرر:</span><span class="field-val">${secondment.endDate}</span></div>` : ''}
+        <div class="field-row"><span class="field-label">سبب التكليف:</span><span class="field-val">${secondment.reason || (isPermanent ? 'إعادة هيكلة وتوزيع الكوادر التشغيلية' : 'مصلحة العمل وحاجة التشغيل')}</span></div>
+      </div>
+    </div>
+
+    <!-- Financial & Wages Policy (Pharmacy Standard) -->
+    <div class="card-box" style="margin-bottom: 14px; background: #f0fdfa; border-color: #99f6e4;">
+      <h3><span>💰</span> ${isPermanent ? 'المعاملة المالية والأجور المعتمدة بمقر العمل الجديد' : 'المعاملة المالية والأجور بالفرع المُستضيف (المعيار الصيدلي المعتمد)'}</h3>
+      <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 6px;">
+        <div>
+          <span class="field-label" style="display:block; font-size:11px;">سعر الساعة الشهري المعتمد:</span>
+          <span class="field-val" style="color: #0f766e; font-size: 13px;">${effectiveMonthlyHourlyRate > 0 ? `${effectiveMonthlyHourlyRate} ج.م` : 'الأجر الأساسي بالفرع'}</span>
+        </div>
+        <div>
+          <span class="field-label" style="display:block; font-size:11px;">أجر اليوم المقابل (26 يوم):</span>
+          <span class="field-val" style="color: #0f172a; font-size: 13px;">${effectiveDailyRate > 0 ? `${fmt(effectiveDailyRate)} ج.م` : 'وفق المسير الأساسي'}</span>
+        </div>
+        <div>
+          <span class="field-label" style="display:block; font-size:11px;">أجر الساعة الفعلي المعتمد بالمسير:</span>
+          <span class="field-val" style="color: #059669; font-size: 13px;">${effectiveHourlyRate > 0 ? `${fmt(effectiveHourlyRate)} ج.م / ساعة` : 'وفق الفرع'}</span>
+        </div>
+      </div>
+      ${allowance > 0 ? `
+        <div style="margin-top: 8px; padding-top: 6px; border-top: 1px dashed #99f6e4; font-size: 11.5px; color: #047857;">
+          🎁 <strong>بدل انتداب إضافي مقرر:</strong> يُصرف للسيد المذكور مبلغ قدره <strong>(${allowance} ج.م)</strong> ${allowanceType} تقديراً للمسافة ومرونة التغطية التشغيلية.
+        </div>
+      ` : ''}
+    </div>
+
+    <!-- Work Schedule Section -->
+    <div class="table-section">
+      <h3><span>⏱️</span> جدول الورديات ومواعيد العمل المعتمدة بالفرع المُستضيف:</h3>
+      ${isFixed ? `
+        <table class="schedule-table">
+          <thead>
+            <tr>
+              ${weekdaysList.map(d => `<th>${d}</th>`).join('')}
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              ${weekdaysList.map(d => {
+    const conf = schedule[d] || {};
+    const isOff = conf.isOff || conf.type === 'off';
+    if (isOff) return `<td style="background: #f8fafc; color: #94a3b8;">راحة أسبوعية</td>`;
+    const s = conf.start || '09:00';
+    const e = conf.end || '17:00';
+    const h = conf.hours || 8;
+    return `<td style="background: #ffffff; color: #0f172a;">
+                  <div>${s} - ${e}</div>
+                  <div style="font-size: 10px; color: #0f766e; font-weight: 700;">(${h} س)</div>
+                </td>`;
+  }).join('')}
+            </tr>
+          </tbody>
+        </table>
+      ` : `
+        <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: 8px 12px; font-size: 12px; color: #1e40af;">
+          ⏱️ <strong>نظام الدوام المتغير (Flex Roaming):</strong> يتم احتساب ساعات العمل الفعلي بناءً على البصمة الإلكترونية لماكينة الفرع المُستضيف، بما يلبي تغطية العجوزات والورديات الطارئة.
+        </div>
+      `}
+    </div>
+
+    <!-- Articles Section -->
+    <div class="articles-section">
+      <h3>⚖️ المواد والبنود الإدارية الإلزامية النافذة:</h3>
+      <div class="article-item">
+        <strong>المادة الأولى:</strong> ${isPermanent
+      ? `يُنقل السيد المذكور أعلاه نهائياً من فرع (${homeBranchName}) إلى فرع (${targetBranchName}) اعتباراً من تاريخ (${secondment.startDate})، ويُعد الفرع المنقول إليه هو مقره الإداري والتشغيلي المعتمد لسجلاته وبصماته ومستحقاته، وتُلغى تبعيته التشغيلية للفرع السابق.`
+      : `يُنتدب السيد المذكور أعلاه للعمل بفرع (${targetBranchName}) اعتباراً من (${secondment.startDate})${secondment.endDate ? ` وحتى تاريخ (${secondment.endDate})` : ' لفترة مفتوحة'}، ويخضع لإشراف إدارة الفرع المستضيف مع إتاحة الدوام التبادلي بالفرع الأصلي.`
+    }
+      </div>
+      <div class="article-item">
+        <strong>المادة الثانية:</strong> ${isPermanent
+      ? `يتم نقل وتسجيل بصمة الموظف بجهاز بصمة الفرع الجديد (${targetBranchName})، وإلغاء صلاحياته بجهاز الفرع السابق مع الاحتفاظ التام بسجلاته التاريخية وحصر ساعات الحضور والانصراف بدقة واحتساب مستحقاته في مسير الرواتب الموحد.`
+      : `يتم إدراج بيانات وبصمة الموظف في ماكينة البصمة البيومترية بالفرع المستضيف فور صدور القرار، وتُحصر ساعات حضوره وانصرافه بدقة ومطابقتها آلياً مع جداول التشغيل.`
+    }
+      </div>
+      <div class="article-item">
+        <strong>المادة الثالثة:</strong> ${isPermanent
+      ? `تُصرف مستحقات الموظف في مسير الرواتب الموحد بأسعار فرعه السابق للفترة السابقة للنقل، وبأسعار مقره الجديد بدءاً من تاريخ سريان النقل، دون أي مساس بأقدميته أو حقوقه المكتسبة.`
+      : `تُصرف مستحقات الموظف في مسير الرواتب الموحد مع مراعاة كافة المعاملات المالية المحددة أعلاه، ولا يترتب على هذا التكليف أي مساس بحقوقه في الأقدمية أو مستحقاته السابقة.`
+    }
+      </div>
+      <div class="article-item">
+        <strong>المادة الرابعة:</strong> يُعمل بهذا القرار من تاريخ صدوره، وعلى كافة الإدارات والجهات المعنية ومديري الفروع تنفيذه كلٌ فيما يخصه، وتُحفظ صورة منه بالملف الوظيفي للموظف.
+      </div>
+    </div>
+
+    <!-- Signatures Grid -->
+    <div class="signatures-grid">
+      <div class="sig-box">
+        <div class="sig-role">${isPermanent ? 'مدير فرع العمل السابق' : 'مدير الفرع الأساسي (المُعير)'}</div>
+        <div class="sig-name">${homeBranchName}</div>
+        <div class="sig-line"></div>
+      </div>
+      <div class="sig-box">
+        <div class="sig-role">${isPermanent ? 'مدير مقر العمل الجديد' : 'مدير الفرع المُستضيف'}</div>
+        <div class="sig-name">${targetBranchName}</div>
+        <div class="sig-line"></div>
+      </div>
+      <div class="sig-box">
+        <div class="sig-role">مدير عام الموارد البشرية</div>
+        <div class="sig-name">${hrManagerName}</div>
+        <div class="sig-line"></div>
+      </div>
+      <div>
+        <div class="official-seal">
+          <div class="seal-corp">${companyName}</div>
+          <div class="seal-star">★ ★ ★</div>
+          <div class="seal-status">معتمد رسمياً</div>
+          <div style="font-size: 8px; margin-top: 2px;">HR & OPS</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Verification Barcode & Footer -->
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; padding-top: 8px; border-top: 1px solid #e2e8f0; font-size: 10px; color: #94a3b8;">
+      <div>وثيقة رسمية مشفرة صادرة آلياً من المنظومة الإدارية — أي كشط أو تعديل يدوي يُبطل العمل بهذا القرار</div>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        ${qrDataUrl ? `<img src="${qrDataUrl}" style="width: 44px; height: 44px; object-fit: contain;" alt="QR" />` : ''}
+        <div>${barcodeSvg}</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
 
 
 

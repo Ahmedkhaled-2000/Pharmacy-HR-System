@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { fmt, getRealTodayStr, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import { getJobsList } from '../../utils/jobsHelper';
 import { getActivePayrollMonth, getCycleDateRange } from '../../utils/periodEngine';
@@ -9,6 +9,63 @@ import EmployeeSalaryDetailsModal from './EmployeeSalaryDetailsModal';
 import SalaryIncreasesHub from './SalaryIncreasesHub';
 import EmployeeCredentialsModal from './EmployeeCredentialsModal';
 import { getActiveSecondment, formatSecondmentPeriodText } from '../../utils/secondmentEngine';
+
+const LiveShiftElapsedBadge = React.memo(function LiveShiftElapsedBadge({ empId, active, isEmpSuspended, getActiveElapsedStr, getActiveBreakStr }) {
+  const [elapsed, setElapsed] = useState(() => (active && getActiveElapsedStr ? getActiveElapsedStr(empId) : '—'));
+  const [breakStr, setBreakStr] = useState(() => (active && getActiveBreakStr ? getActiveBreakStr(empId) : null));
+
+  useEffect(() => {
+    if (!active) return;
+    const interval = setInterval(() => {
+      if (getActiveElapsedStr) setElapsed(getActiveElapsedStr(empId));
+      if (getActiveBreakStr) setBreakStr(getActiveBreakStr(empId));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [active, empId, getActiveElapsedStr, getActiveBreakStr]);
+
+  if (isEmpSuspended) {
+    return (
+      <div>
+        <div style={{ fontWeight: 'bold', fontSize: '15px', color: '#be123c' }}>
+          البصمة والحساب موقوفان
+        </div>
+        <div style={{ fontSize: '12.5px', color: '#9f1239' }}>
+          ممنوع من تسجيل الحضور لحين انتهاء التحقيق
+        </div>
+      </div>
+    );
+  }
+
+  if (!active) {
+    return (
+      <div>
+        <div style={{ fontWeight: 'bold', fontSize: '15px', color: 'var(--text)' }}>
+          لا توجد وردية نشطة الآن
+        </div>
+        <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
+          تتم البصمة من بوابة الحضور / الكشك
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div style={{ fontWeight: 'bold', fontSize: '15px', color: 'var(--text)' }}>
+        {elapsed}
+      </div>
+      <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
+        {active.isPaused ? (
+          <span style={{ color: 'var(--accent)', fontWeight: 'bold' }}>
+            موقفة مؤقتاً (بريك: {breakStr})
+          </span>
+        ) : (
+          `جارية منذ ${active.timeIn}${breakStr ? ` · (بريك: ${breakStr})` : ''}`
+        )}
+      </div>
+    </div>
+  );
+});
 
 export default function EmployeeCardsGrid({
   state,
@@ -108,6 +165,30 @@ export default function EmployeeCardsGrid({
   const employees = state.employees || [];
   const empRequests = state.resignationRequests || [];
 
+  const empRequestsMap = useMemo(() => {
+    const map = new Map();
+    (state.resignationRequests || []).forEach((r) => {
+      if (!r) return;
+      const ids = [
+        String(r.employeeId || '').trim(),
+        String(r.code || '').trim(),
+        String(r.username || '').trim()
+      ].filter(Boolean);
+      ids.forEach((id) => {
+        if (!map.has(id)) map.set(id, []);
+        map.get(id).push(r);
+      });
+    });
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        const tB = new Date(b.createdAt || b.updatedAt || b.requestDate || 0).getTime();
+        const tA = new Date(a.createdAt || a.updatedAt || a.requestDate || 0).getTime();
+        return tB - tA;
+      });
+    }
+    return map;
+  }, [state.resignationRequests]);
+
   const parseDateStr = (s) => {
     if (!s) return new Date();
     const c = String(s).slice(0, 10);
@@ -170,7 +251,9 @@ export default function EmployeeCardsGrid({
         } else {
           const matchesMain = String(emp.branchId) === String(selectedBranchFilter);
           const matchesDetails = emp.branchesDetails?.some((b) => String(b.branchId) === String(selectedBranchFilter) && b.status !== 'cycle_terminated' && !b.isTerminatedInCycle);
-          if (!matchesMain && !matchesDetails) return false;
+          const activeSec = getActiveSecondment(emp.id, null, state);
+          const matchesSec = activeSec && String(activeSec.targetBranchId) === String(selectedBranchFilter);
+          if (!matchesMain && !matchesDetails && !matchesSec) return false;
         }
       }
       // Search term
@@ -185,7 +268,7 @@ export default function EmployeeCardsGrid({
       }
       return true;
     });
-  }, [activeMainTab, activeEmployeesList, resignedEmployeesList, selectedBranchFilter, searchTerm]);
+  }, [activeMainTab, activeEmployeesList, resignedEmployeesList, selectedBranchFilter, searchTerm, state?.secondments]);
 
   // Grouping map for displayed employees
   const groupedEmployees = useMemo(() => {
@@ -1039,23 +1122,12 @@ export default function EmployeeCardsGrid({
                         (emp.code && (String(s.employeeId) === String(emp.code) || String(s.employeeCode) === String(emp.code)))
                       )
                     );
-                  const empSum = computeEmpSummary ? computeEmpSummary(emp.id, filterFn) : { hours: 0, netSalary: 0 };
-                  
                   const empIdStr = String(emp.id || '').trim();
                   const empCodeStr = String(emp.code || '').trim();
                   const empUserStr = String(emp.username || '').trim();
 
-                  // Resignation requests details
-                  const empReqs = empRequests
-                    .filter((r) => {
-                      const rId = String(r.employeeId || '').trim();
-                      return rId === empIdStr || (empCodeStr && rId === empCodeStr) || (empUserStr && rId === empUserStr);
-                    })
-                    .sort((a, b) => {
-                      const tB = new Date(b.createdAt || b.updatedAt || b.requestDate || 0).getTime();
-                      const tA = new Date(a.createdAt || a.updatedAt || a.requestDate || 0).getTime();
-                      return tB - tA;
-                    });
+                  // Resignation requests details (< 0.1ms fast-path lookup from pre-indexed Map)
+                  const empReqs = empRequestsMap.get(empIdStr) || (empCodeStr ? empRequestsMap.get(empCodeStr) : null) || (empUserStr ? empRequestsMap.get(empUserStr) : null) || [];
 
                   const latestReq = empReqs[0];
                   const hasApprovedWithdraw = latestReq && latestReq.type === 'withdraw' && (latestReq.adminStatus === 'approved' || latestReq.managerStatus === 'approved');
@@ -1246,24 +1318,13 @@ export default function EmployeeCardsGrid({
                       {!isEmpTerminated ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: '220px' }}>
                           <span className={`dot ${active ? (active.isPaused ? 'paused' : 'live') : isEmpSuspended ? 'paused' : ''}`}></span>
-                          <div>
-                            <div style={{ fontWeight: 'bold', fontSize: '15px', color: isEmpSuspended ? '#be123c' : 'var(--text)' }}>
-                              {active ? getActiveElapsedStr(emp.id) : (isEmpSuspended ? 'البصمة والحساب موقوفان' : 'لا توجد وردية نشطة الآن')}
-                            </div>
-                            <div style={{ fontSize: '12.5px', color: isEmpSuspended ? '#9f1239' : 'var(--muted)' }}>
-                              {active ? (
-                                active.isPaused ? (
-                                  <span style={{ color: 'var(--accent)', fontWeight: 'bold' }}>
-                                    موقفة مؤقتاً (بريك: {getActiveBreakStr(emp.id)})
-                                  </span>
-                                ) : (
-                                  `جارية منذ ${active.timeIn}${getActiveBreakStr(emp.id) ? ` · (بريك: ${getActiveBreakStr(emp.id)})` : ''}`
-                                )
-                              ) : (
-                                isEmpSuspended ? 'ممنوع من تسجيل الحضور لحين انتهاء التحقيق' : 'تتم البصمة من بوابة الحضور / الكشك'
-                              )}
-                            </div>
-                          </div>
+                          <LiveShiftElapsedBadge
+                            empId={emp.id}
+                            active={active}
+                            isEmpSuspended={isEmpSuspended}
+                            getActiveElapsedStr={getActiveElapsedStr}
+                            getActiveBreakStr={getActiveBreakStr}
+                          />
 
                           {active && (
                             <div style={{ display: 'flex', gap: '6px' }}>

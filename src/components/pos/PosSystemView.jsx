@@ -17,6 +17,7 @@ import PosDeliveryModal from './PosDeliveryModal';
 import PosCustomerModal from './PosCustomerModal';
 import PosCustomerHistoryModal from './PosCustomerHistoryModal';
 import PosOwnerMultiBranchHub from './PosOwnerMultiBranchHub';
+import PharmaOwnerExecutiveHub from './PharmaOwnerExecutiveHub';
 import PosRightSidebar from './PosRightSidebar';
 import PosWhatsAppModal from './PosWhatsAppModal';
 import PosLabelPrintModal from './PosLabelPrintModal';
@@ -35,6 +36,7 @@ function PosSystemContent() {
   const [isScrapStockOpen, setIsScrapStockOpen] = React.useState(false);
   const [isCustomerDebtsOpen, setIsCustomerDebtsOpen] = React.useState(false);
   const [isPatientHistoryOpen, setIsPatientHistoryOpen] = React.useState(false);
+  const [isLegacyDiscountHubOpen, setIsLegacyDiscountHubOpen] = React.useState(false);
   const {
     openNewSalesWindow,
     setIsSubstitutesModalOpen,
@@ -49,6 +51,7 @@ function PosSystemContent() {
     setIsDeliveryModalOpen,
     setIsBranchStockModalOpen,
     setIsCustomerModalOpen,
+    isOwnerHubOpen,
     setIsOwnerHubOpen,
     setIsWhatsAppModalOpen,
     salesWindows,
@@ -243,6 +246,11 @@ function PosSystemContent() {
         case 'shortcuts':
           setIsShortcutsGuideOpen(true);
           break;
+        case 'owner':
+        case 'owner_hub':
+        case 'executive_hub':
+          setIsOwnerHubOpen(true);
+          break;
         default:
           break;
       }
@@ -255,6 +263,7 @@ function PosSystemContent() {
     const handleOpenScrapStock = () => setIsScrapStockOpen(true);
     const handleOpenCustomerDebts = () => setIsCustomerDebtsOpen(true);
     const handleOpenPatientHistory = () => setIsPatientHistoryOpen(true);
+    const handleOpenDiscountsHub = () => setIsLegacyDiscountHubOpen(true);
 
     window.addEventListener('pos:open-label-print', handleOpenLabelPrint);
     window.addEventListener('pos:open-transfer-receive', handleOpenTransferReceive);
@@ -263,6 +272,7 @@ function PosSystemContent() {
     window.addEventListener('pos:open-scrap-stock', handleOpenScrapStock);
     window.addEventListener('pos:open-customer-debts', handleOpenCustomerDebts);
     window.addEventListener('pos:open-patient-history', handleOpenPatientHistory);
+    window.addEventListener('pos:open-discounts-hub', handleOpenDiscountsHub);
     window.addEventListener('pos:trigger-action', handleTriggerAction);
     return () => {
       window.removeEventListener('pos:open-label-print', handleOpenLabelPrint);
@@ -272,6 +282,7 @@ function PosSystemContent() {
       window.removeEventListener('pos:open-scrap-stock', handleOpenScrapStock);
       window.removeEventListener('pos:open-customer-debts', handleOpenCustomerDebts);
       window.removeEventListener('pos:open-patient-history', handleOpenPatientHistory);
+      window.removeEventListener('pos:open-discounts-hub', handleOpenDiscountsHub);
       window.removeEventListener('pos:trigger-action', handleTriggerAction);
     };
   }, [
@@ -317,7 +328,16 @@ function PosSystemContent() {
       <PosDeliveryModal />
       <PosCustomerModal />
       <PosCustomerHistoryModal />
-      <PosOwnerMultiBranchHub />
+      {/* بوابة المالك والقيادة التنفيذية الموحدة لنظامي نقاط البيع والمخازن */}
+      <PharmaOwnerExecutiveHub
+        isOpen={isOwnerHubOpen}
+        onClose={() => setIsOwnerHubOpen(false)}
+      />
+      {/* بوابة سياسات الخصومات والبروموكود للمالك */}
+      <PosOwnerMultiBranchHub
+        isOpen={isLegacyDiscountHubOpen}
+        onClose={() => setIsLegacyDiscountHubOpen(false)}
+      />
       <PosWhatsAppModal />
 
       {/* مودال طباعة ملصقات الباركود الحرارية */}
@@ -405,7 +425,7 @@ export default function PosSystemView({
       if (localStorage.getItem('app_auth_role') === 'pos') {
         localStorage.removeItem('app_auth_role');
       }
-    } catch {}
+    } catch { }
     if (onLogout) onLogout();
     window.location.href = '/';
   };

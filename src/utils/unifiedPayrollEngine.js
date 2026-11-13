@@ -15,8 +15,8 @@ import { isVariableScheduleEmployee, isApprovedPermissionForDate } from './lateP
 import { computeEmployeeLoanDeductionsForPeriod } from './loansEngine.js';
 import { getActiveSecondment } from './secondmentEngine.js';
 import { getCycleDateRange } from './periodEngine.js';
-import { arabicWeekday } from './formatters.js';
-import { calculateRatesAndSalaries } from './branchMatcher.js';
+import { arabicWeekday, getEmployeeApprovedLeaves } from './formatters.js';
+import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
 
 // الثوابت القياسية الافتراضية
 export const STANDARD_WORK_DAYS = 26;
@@ -27,7 +27,7 @@ export const STANDARD_WORK_HOURS = 8;
  * يضمن تطابقاً حسابياً 100% بين شاشة الرواتب، تقارير الإكسيل، الطباعة، ولوحة الموظف.
  * يعتمد على معيار الصيدليات المعتمد (calculateRatesAndSalaries) مع دعم الفروع المتعددة والانتدابات.
  */
-export function getAuthoritativeEmployeeRates(employee, branchId = null, state = null) {
+export function getAuthoritativeEmployeeRates(employee, branchId = null, state = null, dateStr = null) {
   if (!employee) {
     return {
       dailyRate: 0,
@@ -39,8 +39,18 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
       branchId: null,
       branchName: '',
       isRoaming: false,
-      isSecondment: false
+      isSecondment: false,
+      secondmentAllowance: 0,
+      secondmentId: null
     };
+  }
+
+  // دعم مرونة ترتيب المعاملات في حال تمرير dateStr كثالث معامل و state كرابع معامل
+  let effectiveState = state;
+  let effectiveDateStr = dateStr;
+  if (typeof state === 'string' && typeof dateStr === 'object' && dateStr !== null) {
+    effectiveState = dateStr;
+    effectiveDateStr = state;
   }
 
   let workDays = parseFloat(employee.workDaysPerMonth) || parseFloat(employee.workDays) || STANDARD_WORK_DAYS;
@@ -50,10 +60,12 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
   let branchName = employee.branchName || '';
   let isRoaming = false;
   let isSecondment = false;
+  let secondmentAllowance = 0;
+  let secondmentId = null;
 
   // فحص تفاصيل الفرع المستهدف في قائمة فروع الموظف (branchesDetails)
   if (branchId && Array.isArray(employee.branchesDetails) && employee.branchesDetails.length > 0) {
-    const bd = employee.branchesDetails.find(b => 
+    const bd = employee.branchesDetails.find(b =>
       b && (String(b.branchId) === String(branchId) || String(b.id) === String(branchId) || (b.branchName && b.branchName === branchId))
     );
     if (bd) {
@@ -69,29 +81,81 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
     }
   }
 
-  // فحص ما إذا كان هناك انتداب نشط بفرع مستهدف مع أجر ساعة محدد
-  if (branchId && state?.secondments) {
-    const sec = (state.secondments || []).find(s => 
-      s && s.status === 'ACTIVE' && 
-      (String(s.employeeId) === String(employee.id) || String(s.employeeCode) === String(employee.code)) &&
-      String(s.targetBranchId) === String(branchId)
+  // 🛡️ فحص ما إذا كان الفرع المستهدف فرعاً تاريخياً/مؤرشفاً نُقل منه الموظف خلال الشهر
+  if (branchId && Array.isArray(employee.archivedBranchesDetails) && employee.archivedBranchesDetails.length > 0) {
+    const archBd = employee.archivedBranchesDetails.find(b =>
+      b && (String(b.branchId) === String(branchId) || String(b.id) === String(branchId) || (b.branchName && b.branchName === branchId))
     );
+    if (archBd) {
+      if (archBd.salary !== undefined && archBd.salary !== null && archBd.salary !== '') {
+        baseSalary = parseFloat(archBd.salary) || 0;
+      }
+      if (archBd.hourlyRate !== undefined && archBd.hourlyRate !== null && archBd.hourlyRate !== '') {
+        const archHourly = parseFloat(archBd.hourlyRate) || 0;
+        if (archHourly >= 150) {
+          const calcArch = calculateRatesAndSalaries({
+            salaryInput: archHourly,
+            workHoursPerDay: workHours,
+            workDaysPerMonth: workDays,
+            breakHours
+          });
+          baseSalary = calcArch.monthlySalary || baseSalary;
+        }
+      }
+      workDays = parseFloat(archBd.workDaysPerMonth) || parseFloat(archBd.workDays) || workDays;
+      workHours = parseFloat(archBd.workHoursPerDay) || parseFloat(archBd.workHours) || workHours;
+      breakHours = parseFloat(archBd.breakHours) || breakHours;
+      branchName = archBd.branchName || branchName;
+      isRoaming = false;
+    }
+  }
+
+  // فحص ما إذا كان هناك انتداب بفرع مستهدف مع أجر ساعة محدد (يدعم الشفتات التاريخية)
+  if (branchId && effectiveState?.secondments) {
+    const sec = (effectiveState.secondments || []).find(s => {
+      if (!s || s.isDeleted || s.assignmentType === 'permanent_transfer') return false;
+      const matchEmp = (String(s.employeeId) === String(employee.id) || (employee.code && String(s.employeeCode) === String(employee.code)));
+      if (!matchEmp) return false;
+      if (!isBranchMatch(s.targetBranchId, { id: branchId, branchId })) return false;
+
+      // فحص النطاق الزمني إن مرر تاريخ شفت محدد
+      if (effectiveDateStr) {
+        const d = String(effectiveDateStr).slice(0, 10);
+        if (s.startDate && String(s.startDate).slice(0, 10) > d) return false;
+        const effEnd = s.endDate || (s.recalledAt ? String(s.recalledAt).slice(0, 10) : null);
+        if (effEnd && String(effEnd).slice(0, 10) < d) return false;
+        return s.status === 'ACTIVE' || s.status === 'RECALLED' || s.status === 'EXPIRED';
+      }
+
+      return s.status === 'ACTIVE' || s.status === 'RECALLED' || s.status === 'EXPIRED';
+    });
+
     if (sec) {
       isSecondment = true;
-      if (sec.hourlyRate && parseFloat(sec.hourlyRate) > 0) {
-        const hRate = parseFloat(sec.hourlyRate);
-        const dRate = hRate * workHours;
-        return {
-          dailyRate: Math.round(dRate * 100) / 100,
-          hourlyRate: Math.round(hRate * 100) / 100,
-          minuteRate: Math.round((hRate / 60) * 1000) / 1000,
-          baseSalary: Math.round(dRate * workDays * 100) / 100,
+      secondmentAllowance = parseFloat(sec.secondmentAllowance || sec.allowance) || 0;
+      secondmentId = sec.id;
+      if ((sec.monthlyHourlyRate && parseFloat(sec.monthlyHourlyRate) > 0) || (sec.hourlyRate && parseFloat(sec.hourlyRate) > 0)) {
+        const rawRateInput = parseFloat(sec.monthlyHourlyRate) || parseFloat(sec.hourlyRate) || 0;
+        const calcSec = calculateRatesAndSalaries({
+          salaryInput: rawRateInput,
           workHoursPerDay: workHours,
           workDaysPerMonth: workDays,
+          breakHours
+        });
+        const minuteRateSec = calcSec.hourlyRate > 0 ? Math.round((calcSec.hourlyRate / 60) * 1000) / 1000 : 0;
+        return {
+          dailyRate: calcSec.dailyRate,
+          hourlyRate: calcSec.hourlyRate,
+          minuteRate: minuteRateSec,
+          baseSalary: calcSec.monthlySalary || (calcSec.dailyRate * workDays),
+          workHoursPerDay: calcSec.workHoursPerDay,
+          workDaysPerMonth: calcSec.workDaysPerMonth,
           branchId,
           branchName: sec.targetBranchName || branchName,
           isRoaming: false,
-          isSecondment: true
+          isSecondment: true,
+          secondmentAllowance,
+          secondmentId
         };
       }
     }
@@ -189,7 +253,7 @@ export function getAuthoritativeScheduledShift(employeeId, dateStr, state, targe
   }
 
   // 2. البحث المباشر في جداول الموظف مع تفضيل الفرع المستهدف
-  const rosters = (state.rosters || []).filter(r => 
+  const rosters = (state.rosters || []).filter(r =>
     r && (r.status === 'approved' || r.adminApproved || !r.status) &&
     (String(r.employeeId) === empIdStr || (emp.code && String(r.employeeCode) === String(emp.code)))
   );
@@ -249,14 +313,14 @@ export function getAuthoritativeShiftMetrics(shift, state, branchId = null) {
 
   const effectiveBId = branchId || shift.branchId || null;
   const metrics = calculateShiftMetrics(shift, state);
-  const emp = (state?.employees || []).find(e => 
+  const emp = (state?.employees || []).find(e =>
     e && (String(e.id) === String(shift.employeeId) || (e.code && String(e.code) === String(shift.employeeCode)))
   );
 
-  const rates = getAuthoritativeEmployeeRates(emp, effectiveBId, state);
+  const rates = getAuthoritativeEmployeeRates(emp, effectiveBId, state, shift?.date);
   const payableAmount = Math.round(metrics.payableHours * rates.hourlyRate * 100) / 100;
-  const overtimeAmount = metrics.isOvertimeApproved 
-    ? Math.round(metrics.overtimeHours * rates.hourlyRate * 100) / 100 
+  const overtimeAmount = metrics.isOvertimeApproved
+    ? Math.round(metrics.overtimeHours * rates.hourlyRate * 100) / 100
     : 0;
 
   return {
@@ -343,11 +407,14 @@ export function calculateAuthoritativeCycleSummary({
   empShifts.forEach(shift => {
     const bId = shift.branchId || emp.branchId || 'main';
     if (!perBranch[bId]) {
-      const bRates = getAuthoritativeEmployeeRates(emp, bId, state);
+      const bRates = getAuthoritativeEmployeeRates(emp, bId, state, shift.date);
       perBranch[bId] = {
         branchId: bId,
         branchName: shift.branchName || bRates.branchName || '',
         rates: bRates,
+        isSecondment: Boolean(bRates.isSecondment),
+        secondmentAllowance: bRates.secondmentAllowance || 0,
+        secondmentId: bRates.secondmentId || null,
         hours: 0,
         regularHours: 0,
         approvedOtHours: 0,
@@ -383,13 +450,76 @@ export function calculateAuthoritativeCycleSummary({
     }
   });
 
+  // احتساب الإجازات مدفوعة الأجر ضمن الساعات والأرباح الأساسية
+  const empApprovedLeaves = getEmployeeApprovedLeaves(emp, state, effectiveFilterFn);
+  const workedDatesSet = new Set(
+    empShifts
+      .filter(s => getAuthoritativeShiftHours(s) > 0 || (s.timeIn && s.timeOut))
+      .map(s => s.date)
+  );
+
+  let paidLeaveHours = 0;
+  let paidLeaveEarnings = 0;
+  let paidLeaveDaysCount = 0;
+
+  const leaveDatesMap = new Map();
+  empApprovedLeaves.forEach(l => {
+    const lStart = l.startDate || l.date;
+    const lEnd = l.endDate || l.date || lStart;
+    if (!lStart) return;
+    const isUnpaid = l.leaveType === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true;
+    if (isUnpaid) return;
+
+    let cur = new Date(lStart + 'T00:00:00');
+    const endD = new Date((lEnd || lStart) + 'T00:00:00');
+    if (isNaN(cur.getTime()) || isNaN(endD.getTime())) {
+      if (effectiveFilterFn(lStart) && !leaveDatesMap.has(lStart)) leaveDatesMap.set(lStart, l);
+      return;
+    }
+    while (cur <= endD) {
+      const cy = cur.getFullYear();
+      const cm = String(cur.getMonth() + 1).padStart(2, '0');
+      const cd = String(cur.getDate()).padStart(2, '0');
+      const dateStr = `${cy}-${cm}-${cd}`;
+      if (effectiveFilterFn(dateStr) && !leaveDatesMap.has(dateStr)) {
+        leaveDatesMap.set(dateStr, l);
+      }
+      cur.setDate(cur.getDate() + 1);
+    }
+  });
+
+  const isMultiBranchFilter = Boolean(targetBranchId);
+  const isPrimaryBranch = !targetBranchId || String(targetBranchId) === String(emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId));
+
+  leaveDatesMap.forEach((lObj, dateStr) => {
+    if (workedDatesSet.has(dateStr)) return;
+    const lBranchId = lObj.branchId || emp.branchId || 'main';
+    if (isMultiBranchFilter && lObj.branchId && String(lObj.branchId) !== String(targetBranchId)) return;
+
+    paidLeaveDaysCount += 1;
+    const bRates = getAuthoritativeEmployeeRates(emp, lBranchId, state);
+    const dayHours = bRates.workHoursPerDay || 8;
+    const dayEarnings = bRates.dailyRate > 0 ? bRates.dailyRate : Math.round(dayHours * bRates.hourlyRate * 100) / 100;
+
+    paidLeaveHours += dayHours;
+    paidLeaveEarnings += dayEarnings;
+
+    if (perBranch[lBranchId]) {
+      perBranch[lBranchId].hours += dayHours;
+      perBranch[lBranchId].regularHours += dayHours;
+      perBranch[lBranchId].baseEarnings = Math.round((perBranch[lBranchId].baseEarnings + dayEarnings) * 100) / 100;
+    }
+  });
+
+  totalHours += paidLeaveHours;
+  totalRegularHours += paidLeaveHours;
+  totalBaseEarnings += paidLeaveEarnings;
+
   // تقريب القيم المالية
   totalBaseEarnings = Math.round(totalBaseEarnings * 100) / 100;
   totalOvertimeEarnings = Math.round(totalOvertimeEarnings * 100) / 100;
 
   // 2. المكافآت والخصومات والتسويات (Adjustments)
-  const isMultiBranchFilter = Boolean(targetBranchId);
-  const isPrimaryBranch = !targetBranchId || String(targetBranchId) === String(emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId));
 
   const empAdjs = (state.adjustments || []).filter(a => {
     if (!a || !a.date) return false;
@@ -442,19 +572,100 @@ export function calculateAuthoritativeCycleSummary({
   if (!isMultiBranchFilter || isPrimaryBranch) {
     try {
       const activeMonth = monthStr || new Date().toISOString().slice(0, 7);
-      loanDeduction = computeEmployeeLoanDeductionsForPeriod(emp.id, state, activeMonth);
+      const loanRes = computeEmployeeLoanDeductionsForPeriod(emp.id, state, activeMonth);
+      loanDeduction = (typeof loanRes === 'object' && loanRes !== null)
+        ? (parseFloat(loanRes.totalDeduction) || 0)
+        : (parseFloat(loanRes) || 0);
     } catch {
       loanDeduction = 0;
     }
   }
 
-  // 5. البدلات الثابتة والإدارية (Allowances)
+  // 5. البدلات الثابتة والإدارية واليومية (Allowances)
   let allowancesTotal = 0;
+  let totalSecondmentAllowance = 0;
+
+  // 🔀 حصر بدل الانتداب بدقة من سجلات الانتداب التي تقع حصراً داخل دورة الشهر الموضوعة
+  if (state?.secondments && Array.isArray(state.secondments)) {
+    const activeSecs = state.secondments.filter(sec => {
+      if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
+      const matchEmp = (String(sec.employeeId) === empIdStr || (emp.code && String(sec.employeeCode) === String(emp.code)));
+      if (!matchEmp) return false;
+      if (isMultiBranchFilter && String(sec.targetBranchId) !== String(targetBranchId)) return false;
+
+      // فحص صارم: أن يتقاطع تاريخ الانتداب مع تواريخ دورة الشهر المعروضة
+      const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
+      const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+      if (sDate && effEnd && effEnd !== '9999-12-31') {
+        const isStartIn = effectiveFilterFn(sDate);
+        const isEndIn = effectiveFilterFn(effEnd);
+        if (!isStartIn && !isEndIn) {
+          // فحص تاريخ منتصف الشهر تحسباً لانتداب يغطي كامل الشهر
+          const midStr = monthStr ? `${monthStr.slice(0, 7)}-15` : '';
+          if (!midStr || !effectiveFilterFn(midStr) || midStr < sDate || midStr > effEnd) {
+            return false;
+          }
+        }
+      }
+
+      return sec.status === 'ACTIVE' || sec.status === 'RECALLED' || sec.status === 'EXPIRED';
+    });
+
+    activeSecs.forEach(sec => {
+      const allowAmt = parseFloat(sec.secondmentAllowance || sec.allowance) || 0;
+      if (allowAmt > 0) {
+        totalSecondmentAllowance += allowAmt;
+      }
+    });
+  }
+
+  // إضافة بدلات الانتداب من branchesDetails إن وُجدت
+  const empBranches = Array.isArray(emp.branchesDetails) ? emp.branchesDetails : [];
+  empBranches.forEach(b => {
+    if (isMultiBranchFilter && String(b.branchId) !== String(targetBranchId)) return;
+    const bAllow = parseFloat(b.secondmentAllowance) || 0;
+    if (bAllow > 0) {
+      const alreadyCountedInSec = (state?.secondments || []).some(s =>
+        s && String(s.targetBranchId) === String(b.branchId) &&
+        (parseFloat(s.secondmentAllowance) > 0 || parseFloat(s.allowance) > 0)
+      );
+      if (!alreadyCountedInSec) {
+        totalSecondmentAllowance += bAllow;
+      }
+    }
+  });
+
   if (!isMultiBranchFilter || isPrimaryBranch) {
     const mgmt = parseFloat(emp.managementAllowance) || 0;
     const trans = parseFloat(emp.transportAllowance) || 0;
-    const extra = parseFloat(emp.extraAllowance) || 0;
-    allowancesTotal = Math.round((mgmt + trans + extra) * 100) / 100;
+    let extra = parseFloat(emp.extraAllowance) || 0;
+    if (Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0) {
+      const sumList = emp.extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
+      if (sumList > 0 || extra === 0) extra = sumList;
+    }
+
+    // بدل الحضور اليومي
+    const attendedDatesSet = new Set();
+    empShifts.forEach(s => {
+      if (!s.date || s.excludeDailyAllowance) return;
+      if (s.timeIn || s.checkIn || (parseFloat(s.hours) || 0) > 0) {
+        attendedDatesSet.add(s.date);
+      }
+    });
+    const attendedDaysCount = attendedDatesSet.size;
+    const baseDailyAllowanceAmount = parseFloat(emp.dailyAllowanceAmount) || 0;
+    let dailyAllowancesList = Array.isArray(emp.dailyAllowances) && emp.dailyAllowances.length > 0
+      ? emp.dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0)
+      : [];
+    if (dailyAllowancesList.length === 0 && baseDailyAllowanceAmount > 0) {
+      dailyAllowancesList = [{ id: 'default', amount: baseDailyAllowanceAmount }];
+    }
+    const totalDailyAllowanceRate = dailyAllowancesList.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0) || baseDailyAllowanceAmount;
+    const dailyAllowanceTotal = attendedDaysCount * totalDailyAllowanceRate;
+
+    allowancesTotal = Math.round((mgmt + trans + extra + dailyAllowanceTotal + totalSecondmentAllowance) * 100) / 100;
+  } else {
+    allowancesTotal = Math.round(totalSecondmentAllowance * 100) / 100;
   }
 
   // 6. صافي المرتب المستحق للصرف
@@ -474,6 +685,7 @@ export function calculateAuthoritativeCycleSummary({
     overtimeEarnings: totalOvertimeEarnings,
     bonusTotal,
     allowancesTotal,
+    totalSecondmentAllowance: Math.round(totalSecondmentAllowance * 100) / 100,
     manualDeductionTotal,
     latePenaltyDeduction,
     loanDeduction,

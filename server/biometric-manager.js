@@ -13,7 +13,9 @@ if (typeof process !== 'undefined' && process.env) {
 
 import express from 'express';
 import net from 'net';
+import falconSentinel from './error-sentinel.js';
 import {
+  getEgyptParts,
   getEgyptDate,
   getEgyptTime,
   getEgyptTimeWithSeconds,
@@ -22,6 +24,26 @@ import {
   parseDevicePunchEpoch,
   calculatePunchMinutesDiff
 } from './egypt-time.js';
+
+export function isBranchMatch(candidate, branch) {
+  if (!candidate || !branch) return false;
+  if (typeof branch === 'string') {
+    return String(candidate).trim().toLowerCase() === branch.trim().toLowerCase();
+  }
+  const candStr = (typeof candidate === 'object' && candidate !== null)
+    ? String(candidate.id || candidate.branchId || candidate.code || candidate.name || '').trim()
+    : String(candidate).trim();
+  if (!candStr) return false;
+  const candLower = candStr.toLowerCase();
+  const bId = String(branch.id || branch.branchId || '').trim();
+  const bCode = String(branch.code || branch.branchCode || '').trim();
+  const bName = String(branch.name || branch.branchName || '').trim();
+
+  if (bId && (candStr === bId || candLower === bId.toLowerCase())) return true;
+  if (bCode && (candStr === bCode || candLower === bCode.toLowerCase())) return true;
+  if (bName && candLower === bName.toLowerCase()) return true;
+  return false;
+}
 
 /**
  * ⚡ فاحص الاتصال المباشر عبر بروتوكول ZK TCP Socket المباشر (Port 4370)
@@ -83,19 +105,258 @@ const STORAGE_KEY = 'pharmacy-tracker-data';
 let globalDb = null;
 const hqPendingEnrollments = new Map();
 
+/**
+ * 🏛️ محرك استبانة وعزل سياق المؤسسة والشركة سحابياً (Multi-Tenant SaaS Company Context Resolver)
+ * يضمن عزل كل مؤسسة ببياناتها وموظفيها وقوالب بصماتها دون أي تداخل حتى لو تشابهت أكواد الموظفين
+ */
+export async function resolveCompanyContext(companyIdOrStorageKey, dbInstance = globalDb) {
+  let targetCompId = companyIdOrStorageKey || 'comp_primary_default';
+  let storageKey = 'pharmacy-tracker-data';
+  let companyName = 'مجموعة الصيدليات';
+  let companyCode = 'MAIN-001';
+  let isSuspended = false;
+
+  if (targetCompId === 'pharmacy-tracker-data') {
+    targetCompId = 'comp_primary_default';
+  }
+
+  const db = dbInstance || globalDb;
+  if (db) {
+    try {
+      const q = await db.query(
+        `SELECT id, company_name, company_code, storage_key, status 
+         FROM public.system_companies 
+         WHERE id = $1 OR company_code = $1 OR storage_key = $1 
+         LIMIT 1`,
+        [targetCompId]
+      );
+      if (q.rows && q.rows.length > 0) {
+        const row = q.rows[0];
+        targetCompId = row.id;
+        storageKey = row.storage_key || (targetCompId === 'comp_primary_default' ? 'pharmacy-tracker-data' : `tenant_${targetCompId}`);
+        companyName = row.company_name || 'مجموعة الصيدليات';
+        companyCode = row.company_code || 'MAIN-001';
+        isSuspended = (row.status === 'suspended');
+      } else if (String(targetCompId).startsWith('tenant_')) {
+        storageKey = targetCompId;
+      }
+    } catch (e) {
+      // Fallback seamlessly to primary defaults
+    }
+  }
+
+  return {
+    companyId: targetCompId,
+    storageKey,
+    companyName,
+    companyCode,
+    isSuspended
+  };
+}
+
+/**
+ * 📟 استخراج هوية المؤسسة المالكة لجهاز البصمة اعتماداً على السيريال نمبر الفريد للماكينة (Device Hardware SN)
+ */
+export async function getCompanyIdFromDevice(sn, dbInstance = globalDb) {
+  if (!sn) return 'comp_primary_default';
+  const db = dbInstance || globalDb;
+  if (!db) return 'comp_primary_default';
+  try {
+    const res = await db.query(
+      'SELECT company_id FROM public.biometric_devices WHERE serial_number = $1 LIMIT 1',
+      [sn]
+    );
+    if (res.rows && res.rows.length > 0 && res.rows[0].company_id) {
+      return res.rows[0].company_id;
+    }
+  } catch (e) {
+    // Graceful fallback
+  }
+  return 'comp_primary_default';
+}
+
+/**
+ * 🛡️ فاحص واستخراج ترويسات المؤسسة من طلبات الـ HTTP
+ */
+export function getBiometricTenantContext(req) {
+  const auth = (typeof req.user === 'object' && req.user) || null;
+  const headerCompId = req.headers?.['x-company-id'];
+  const headerTenantKey = req.headers?.['x-tenant-key'] || req.headers?.['x-storage-key'];
+  const queryCompId = req.query?.company_id;
+  const bodyCompId = req.body?.companyId || req.body?.company_id;
+
+  const companyId = headerCompId || queryCompId || bodyCompId || auth?.company_id || 'comp_primary_default';
+  const storageKey = headerTenantKey || (companyId === 'comp_primary_default' ? 'pharmacy-tracker-data' : `tenant_${companyId}`);
+  const isSuperAdmin = Boolean(auth?.role === 'developer' || auth?.role === 'super_admin' || auth?.is_dev === true);
+
+  return { companyId, storageKey, isSuperAdmin };
+}
+
+// ⏰ إعدادات ونطاق توقيت أجهزة البصمة الحيوية (Biometric Clock & Time Engine)
+export let activeBiometricTimeZoneOffset = 2; // التوقيت الشتوي الافتراضي (UTC+2)
+export let activeBiometricTimeMode = 'winter'; // 'winter' | 'summer' | 'custom'
+export let activeBiometricTimeConfig = {
+  mode: 'winter',
+  timezone_offset: 2,
+  auto_egypt_dst: true,
+  scheduled_enabled: false,
+  scheduled_datetime: null,
+  scheduled_mode: 'winter',
+  scheduled_device_sn: 'ALL',
+  scheduled_custom_datetime: null,
+  scheduled_executed: false,
+  scheduled_last_run: null,
+  whatsapp_phone: '',
+  whatsapp_notify_on_sync: true,
+  auto_drift_correction: true,
+  drift_threshold_seconds: 120
+};
+
+export async function loadBiometricTimeSettings(db) {
+  if (!db) return;
+  try {
+    const res = await db.query('SELECT * FROM public.biometric_time_settings WHERE id = $1 LIMIT 1', ['default']);
+    if (res.rows && res.rows.length > 0) {
+      const r = res.rows[0];
+      activeBiometricTimeZoneOffset = parseInt(r.timezone_offset, 10) || 2;
+      activeBiometricTimeMode = r.mode || 'winter';
+      activeBiometricTimeConfig = {
+        mode: r.mode || 'winter',
+        timezone_offset: activeBiometricTimeZoneOffset,
+        auto_egypt_dst: r.auto_egypt_dst !== false,
+        scheduled_enabled: Boolean(r.scheduled_enabled),
+        scheduled_datetime: r.scheduled_datetime,
+        scheduled_mode: r.scheduled_mode || 'winter',
+        scheduled_device_sn: r.scheduled_device_sn || 'ALL',
+        scheduled_custom_datetime: r.scheduled_custom_datetime || null,
+        scheduled_executed: Boolean(r.scheduled_executed),
+        scheduled_last_run: r.scheduled_last_run,
+        whatsapp_phone: r.whatsapp_phone || '',
+        whatsapp_notify_on_sync: r.whatsapp_notify_on_sync !== false,
+        auto_drift_correction: r.auto_drift_correction !== false,
+        drift_threshold_seconds: parseInt(r.drift_threshold_seconds, 10) || 120
+      };
+      console.log(`⏰ [Biometric Time Engine] تم تحميل إعدادات التوقيت: النمط=${activeBiometricTimeMode} (UTC+${activeBiometricTimeZoneOffset}) | هاتف واتساب=${activeBiometricTimeConfig.whatsapp_phone || 'غير محدد'}`);
+    }
+  } catch (err) {
+    console.warn('[Biometric Time Settings Load Warn]:', err.message);
+  }
+}
+
+export function queueTimeSyncCommand(serialNumber, dateTimeStr, tzOffset = 2) {
+  const now = Date.now();
+  // ⏰ إرسال صيغ أوامر التوقيت القياسية المتوافقة 100% مع كافة أجيال ZKTeco (MB20 / iClock / GreenLabel)
+  // استخدام الفاصلة القياسية والخيارات المزدوجة لضمان تعديل ساعة الـ RTC الداخلية
+  const cmd1 = `C:${now}:SET OPTIONS DateTime=${dateTimeStr},TimeZone=${tzOffset},~TimeZone=${tzOffset},ServerTZ=+0${tzOffset}00`;
+  const cmd2 = `C:${now + 1}:SET OPTIONS ServerTime=${dateTimeStr}`;
+  const cmd3 = `C:${now + 2}:RELOAD OPTIONS`;
+  queueDeviceCommand(serialNumber, cmd1, 'TIME_SYNC');
+  queueDeviceCommand(serialNumber, cmd2, 'TIME_SYNC_SERVERTIME');
+  queueDeviceCommand(serialNumber, cmd3, 'TIME_SYNC_RELOAD');
+}
+
+export async function sendTimeSyncWhatsAppAlert({ deviceSerial, deviceName, branchName, targetDateTime, timeZoneLabel, customPhone }) {
+  try {
+    const phone = customPhone || activeBiometricTimeConfig?.whatsapp_phone;
+    if (!phone) return false;
+    const cDate = targetDateTime ? String(targetDateTime).slice(0, 10) : getEgyptDate();
+    const cTime = targetDateTime ? String(targetDateTime).slice(11, 19) : getEgyptTimeWithSeconds();
+    const tzText = timeZoneLabel || (activeBiometricTimeZoneOffset === 2 ? 'التوقيت الشتوي (GMT+2)' : 'التوقيت الصيفي (GMT+3)');
+    const msg = `⏰ *إشعار تأكيد تحديث توقيت ماكينة البصمة* 🟢\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `📟 *الجهاز:* ${deviceName || deviceSerial} (${deviceSerial})\n` +
+      `🏢 *الفرع:* ${branchName || 'الفرع المعتمد'}\n` +
+      `🕒 *الوقت الجديد بالماكينة:* ${cTime}\n` +
+      `📅 *التاريخ:* ${cDate}\n` +
+      `🌐 *النطاق الزمني:* ${tzText}\n` +
+      `✅ *حالة الاستجابة:* تم استلام وتطبيق التوقيت بنجاح داخل الماكينة (Return Code: 0)\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `🏛️ *منظومة أجهزة بصمة الوجه والإصبع (ZKTeco ADMS)*`;
+    return await sendWhatsAppMessageDirect(phone, msg);
+  } catch (err) {
+    console.warn('[WhatsApp Time Alert Error]:', err.message);
+    return false;
+  }
+}
+
 export async function initBiometricTables(db) {
   if (!db) return;
   globalDb = db;
   try {
-    // الترقية التلقائية لحقول المعرفات لتجنب خطأ تجاوز الطول المسموح (Auto-Migration VARCHAR(255))
+    // 🏛️ الترقية التلقائية والترحيل الهيكلي لدعم تعدد الشركات والمؤسسات (Multi-Tenant SaaS Migration)
     try {
       await db.query(`
-        ALTER TABLE public.employee_biometric_profiles ALTER COLUMN id TYPE VARCHAR(255);
+        -- 1. ترقية جدول الأجهزة
         ALTER TABLE public.biometric_devices ALTER COLUMN id TYPE VARCHAR(255);
-        ALTER TABLE public.biometric_templates ADD COLUMN IF NOT EXISTS employee_name VARCHAR(255) NULL;
         ALTER TABLE public.biometric_devices ADD COLUMN IF NOT EXISTS is_hq_station BOOLEAN DEFAULT FALSE;
+        ALTER TABLE public.biometric_devices ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        ALTER TABLE public.biometric_devices ADD COLUMN IF NOT EXISTS company_code VARCHAR(50) NULL;
+        CREATE INDEX IF NOT EXISTS idx_biometric_dev_comp ON public.biometric_devices (company_id);
+        CREATE INDEX IF NOT EXISTS idx_biometric_dev_comp_sn ON public.biometric_devices (company_id, serial_number);
+
+        -- 2. ترقية جدول قوالب البصمة
+        ALTER TABLE public.biometric_templates ADD COLUMN IF NOT EXISTS employee_name VARCHAR(255) NULL;
+        ALTER TABLE public.biometric_templates ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        CREATE INDEX IF NOT EXISTS idx_bio_tpl_comp_pin ON public.biometric_templates (company_id, device_user_pin);
+
+        -- ترقية قيد تفرد القوالب البيومترية ليصبح مركباً على مستوى الشركة بدلاً من كونه عاماً
+        DO $$ BEGIN
+          ALTER TABLE public.biometric_templates DROP CONSTRAINT IF EXISTS uq_bio_tpl;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_bio_tpl_tenant') THEN
+            ALTER TABLE public.biometric_templates ADD CONSTRAINT uq_bio_tpl_tenant UNIQUE (company_id, device_user_pin, template_type, finger_id);
+          END IF;
+        END $$;
+
+        -- 3. ترقية جدول ربط الموظفين بأكواد البصمة (Employee Biometric Profiles)
+        ALTER TABLE public.employee_biometric_profiles ALTER COLUMN id TYPE VARCHAR(255);
+        ALTER TABLE public.employee_biometric_profiles ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        CREATE INDEX IF NOT EXISTS idx_emp_bio_comp_pin ON public.employee_biometric_profiles (company_id, device_user_pin);
+
+        -- تحويل قيود تفرد أرقام البصمة وأكواد الموظفين لتصبح مركبة على مستوى الشركة لمنع التصادم بين المؤسسات
+        DO $$ BEGIN
+          ALTER TABLE public.employee_biometric_profiles DROP CONSTRAINT IF EXISTS employee_biometric_profiles_employee_id_key;
+          ALTER TABLE public.employee_biometric_profiles DROP CONSTRAINT IF EXISTS employee_biometric_profiles_device_user_pin_key;
+          DROP INDEX IF EXISTS idx_emp_bio_pin_unique;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_emp_bio_prof_comp_emp') THEN
+            ALTER TABLE public.employee_biometric_profiles ADD CONSTRAINT uq_emp_bio_prof_comp_emp UNIQUE (company_id, employee_id);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_emp_bio_prof_comp_pin') THEN
+            ALTER TABLE public.employee_biometric_profiles ADD CONSTRAINT uq_emp_bio_prof_comp_pin UNIQUE (company_id, device_user_pin);
+          END IF;
+        END $$;
+
+        -- 4. ترقية جدول سجلات الحركات الخام
+        ALTER TABLE public.biometric_raw_punches ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        CREATE INDEX IF NOT EXISTS idx_raw_punches_comp_time ON public.biometric_raw_punches (company_id, punch_time DESC);
+        CREATE INDEX IF NOT EXISTS idx_raw_punches_comp_emp ON public.biometric_raw_punches (company_id, employee_id);
+
+        -- 5. ترقية جدول مستخدمي ذاكرة الأجهزة
+        ALTER TABLE public.biometric_device_users ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        CREATE INDEX IF NOT EXISTS idx_bio_dev_users_comp ON public.biometric_device_users (company_id, device_serial);
+
+        -- 6. ترقية جدول أكواد الفروع المتعددة
+        ALTER TABLE public.employee_branch_pins ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        DO $$ BEGIN
+          ALTER TABLE public.employee_branch_pins DROP CONSTRAINT IF EXISTS uq_emp_branch_pin;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_emp_branch_pin_comp') THEN
+            ALTER TABLE public.employee_branch_pins ADD CONSTRAINT uq_emp_branch_pin_comp UNIQUE (company_id, employee_id, branch_id);
+          END IF;
+        END $$;
+
+        -- 7. ترقية طوابع وسجلات الأوامر والترحيل
+        ALTER TABLE public.biometric_dispatch_logs ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+        ALTER TABLE public.biometric_device_commands ADD COLUMN IF NOT EXISTS company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default';
+
+        -- التأكد من تحديث أي سجلات سابقة بدون كود مؤسسة لترتبط بالمؤسسة الرئيسية
+        UPDATE public.biometric_devices SET company_id = 'comp_primary_default' WHERE company_id IS NULL;
+        UPDATE public.employee_biometric_profiles SET company_id = 'comp_primary_default' WHERE company_id IS NULL;
+        UPDATE public.biometric_raw_punches SET company_id = 'comp_primary_default' WHERE company_id IS NULL;
+        UPDATE public.biometric_templates SET company_id = 'comp_primary_default' WHERE company_id IS NULL;
+        UPDATE public.biometric_device_users SET company_id = 'comp_primary_default' WHERE company_id IS NULL;
       `);
-    } catch (_) {}
+    } catch (migErr) {
+      console.warn('[Biometric Multi-Tenant Auto-Migration Notice]:', migErr.message);
+    }
 
     const ddl = `
       -- 1. جدول أجهزة البصمة المتصلة بالسحابة
@@ -111,12 +372,15 @@ export async function initBiometricTables(db) {
           last_heartbeat TIMESTAMPTZ NULL,
           firmware_version VARCHAR(50) NULL,
           device_type VARCHAR(50) DEFAULT 'MB20',
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
+          company_code VARCHAR(50) NULL,
           settings JSONB DEFAULT '{}'::jsonb,
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_biometric_dev_serial ON public.biometric_devices (serial_number);
       CREATE INDEX IF NOT EXISTS idx_biometric_dev_branch ON public.biometric_devices (branch_id);
+      CREATE INDEX IF NOT EXISTS idx_biometric_dev_comp ON public.biometric_devices (company_id);
 
       -- 2. جدول سجلات البصمة الخام اللحظية (Immutable Event Stream)
       CREATE TABLE IF NOT EXISTS public.biometric_raw_punches (
@@ -133,28 +397,35 @@ export async function initBiometricTables(db) {
           process_status VARCHAR(30) NOT NULL DEFAULT 'PROCESSED',
           process_notes TEXT NULL,
           raw_payload TEXT NULL,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_raw_punches_dev_time ON public.biometric_raw_punches (device_serial, punch_time DESC);
       CREATE INDEX IF NOT EXISTS idx_raw_punches_emp ON public.biometric_raw_punches (employee_id);
       CREATE INDEX IF NOT EXISTS idx_raw_punches_status ON public.biometric_raw_punches (process_status);
+      CREATE INDEX IF NOT EXISTS idx_raw_punches_comp ON public.biometric_raw_punches (company_id, punch_time DESC);
 
-      -- 3. جدول ربط بصمات وأرقام PIN الموظفين بالأجهزة
+      -- 3. جدول ربط بصمات وأرقام PIN الموظفين بالأجهزة (Scoped by Company)
       CREATE TABLE IF NOT EXISTS public.employee_biometric_profiles (
           id VARCHAR(255) PRIMARY KEY,
-          employee_id VARCHAR(100) NOT NULL UNIQUE,
-          device_user_pin VARCHAR(50) NOT NULL UNIQUE,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
+          employee_id VARCHAR(100) NOT NULL,
+          device_user_pin VARCHAR(50) NOT NULL,
           card_rfid VARCHAR(50) NULL,
           privilege VARCHAR(20) DEFAULT 'USER',
           notes TEXT NULL,
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT uq_emp_bio_prof_comp_emp UNIQUE (company_id, employee_id),
+          CONSTRAINT uq_emp_bio_prof_comp_pin UNIQUE (company_id, device_user_pin)
       );
       CREATE INDEX IF NOT EXISTS idx_emp_bio_pin ON public.employee_biometric_profiles (device_user_pin);
+      CREATE INDEX IF NOT EXISTS idx_emp_bio_comp_pin ON public.employee_biometric_profiles (company_id, device_user_pin);
 
-      -- 4. جدول خزنة القوالب البيومترية السحابية (Fingerprint / Face Biometric Vault)
+      -- 4. جدول خزنة القوالب البيومترية السحابية (Fingerprint / Face Biometric Vault Scoped by Company)
       CREATE TABLE IF NOT EXISTS public.biometric_templates (
           id VARCHAR(100) PRIMARY KEY,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
           employee_id VARCHAR(100) NULL,
           device_user_pin VARCHAR(50) NOT NULL,
           template_type VARCHAR(30) NOT NULL DEFAULT 'FINGERPRINT',
@@ -167,14 +438,16 @@ export async function initBiometricTables(db) {
           source_branch_id VARCHAR(50) NULL,
           created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          CONSTRAINT uq_bio_tpl UNIQUE (device_user_pin, template_type, finger_id)
+          CONSTRAINT uq_bio_tpl_tenant UNIQUE (company_id, device_user_pin, template_type, finger_id)
       );
       CREATE INDEX IF NOT EXISTS idx_bio_tpl_pin ON public.biometric_templates (device_user_pin);
       CREATE INDEX IF NOT EXISTS idx_bio_tpl_emp ON public.biometric_templates (employee_id);
+      CREATE INDEX IF NOT EXISTS idx_bio_tpl_comp ON public.biometric_templates (company_id, device_user_pin);
 
       -- 5. جدول سجلات ترحيل وتوزيع البصمات بين الفروع (Cross-Branch Dispatch Logs)
       CREATE TABLE IF NOT EXISTS public.biometric_dispatch_logs (
           id BIGSERIAL PRIMARY KEY,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
           employee_id VARCHAR(100) NULL,
           employee_name VARCHAR(255) NULL,
           device_user_pin VARCHAR(50) NOT NULL,
@@ -192,6 +465,7 @@ export async function initBiometricTables(db) {
       -- 6. جدول طابور أوامر أجهزة البصمة الدائم (Persistent Device Commands Queue)
       CREATE TABLE IF NOT EXISTS public.biometric_device_commands (
           id BIGSERIAL PRIMARY KEY,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
           device_serial VARCHAR(100) NOT NULL,
           command_text TEXT NOT NULL,
           command_type VARCHAR(50) NOT NULL DEFAULT 'USER_UPDATE',
@@ -208,6 +482,7 @@ export async function initBiometricTables(db) {
       -- 7. جدول مستخدمي جهاز البصمة الفعليين المسجلين في ذاكرة الجهاز (Device Enrolled Users Registry)
       CREATE TABLE IF NOT EXISTS public.biometric_device_users (
           id BIGSERIAL PRIMARY KEY,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
           device_serial VARCHAR(100) NOT NULL,
           employee_id VARCHAR(100) NULL,
           device_user_pin VARCHAR(50) NOT NULL,
@@ -225,19 +500,22 @@ export async function initBiometricTables(db) {
       );
       CREATE INDEX IF NOT EXISTS idx_bio_dev_users_dev ON public.biometric_device_users (device_serial, is_active);
       CREATE INDEX IF NOT EXISTS idx_bio_dev_users_pin ON public.biometric_device_users (device_user_pin);
+      CREATE INDEX IF NOT EXISTS idx_bio_dev_users_comp ON public.biometric_device_users (company_id, device_serial);
 
-      -- 8. جدول أكواد الفروع المتعددة للموظف الواحد (Multi-Branch Multi-PIN Mapping)
+      -- 8. جدول أكواد الفروع المتعددة للموظف الواحد (Multi-Branch Multi-PIN Mapping Scoped by Company)
       CREATE TABLE IF NOT EXISTS public.employee_branch_pins (
           id BIGSERIAL PRIMARY KEY,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
           employee_id VARCHAR(100) NOT NULL,
           branch_id VARCHAR(100) NOT NULL,
           device_user_pin VARCHAR(50) NOT NULL,
           notes TEXT,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-          CONSTRAINT uq_emp_branch_pin UNIQUE (employee_id, branch_id)
+          CONSTRAINT uq_emp_branch_pin_comp UNIQUE (company_id, employee_id, branch_id)
       );
       CREATE INDEX IF NOT EXISTS idx_emp_branch_pin_lookup ON public.employee_branch_pins (device_user_pin, branch_id);
+      CREATE INDEX IF NOT EXISTS idx_emp_branch_pin_comp ON public.employee_branch_pins (company_id, device_user_pin);
 
       -- 9. جدول قرارات وانتدابات ونقل الموظفين بين الفروع (Employee Secondments & Branch Transfers)
       CREATE TABLE IF NOT EXISTS public.employee_secondments (
@@ -269,14 +547,43 @@ export async function initBiometricTables(db) {
       CREATE INDEX IF NOT EXISTS idx_secondment_emp ON public.employee_secondments (employee_id, status);
       CREATE INDEX IF NOT EXISTS idx_secondment_target ON public.employee_secondments (target_branch_id, status);
       CREATE INDEX IF NOT EXISTS idx_secondment_dates ON public.employee_secondments (start_date, end_date);
+
+      -- 10. جدول إعدادات وجدولة توقيت أجهزة البصمة (Biometric Time & Scheduled Sync Settings)
+      CREATE TABLE IF NOT EXISTS public.biometric_time_settings (
+          id VARCHAR(50) PRIMARY KEY DEFAULT 'default',
+          mode VARCHAR(20) NOT NULL DEFAULT 'winter',
+          timezone_offset INT NOT NULL DEFAULT 2,
+          auto_egypt_dst BOOLEAN NOT NULL DEFAULT TRUE,
+          scheduled_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+          scheduled_datetime TIMESTAMPTZ NULL,
+          scheduled_mode VARCHAR(20) DEFAULT 'winter',
+          scheduled_device_sn VARCHAR(100) DEFAULT 'ALL',
+          scheduled_custom_datetime VARCHAR(50) NULL,
+          scheduled_executed BOOLEAN DEFAULT FALSE,
+          scheduled_last_run TIMESTAMPTZ NULL,
+          whatsapp_phone VARCHAR(50) NULL,
+          whatsapp_notify_on_sync BOOLEAN DEFAULT TRUE,
+          auto_drift_correction BOOLEAN DEFAULT TRUE,
+          drift_threshold_seconds INT DEFAULT 120,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT INTO public.biometric_time_settings (id, mode, timezone_offset)
+      VALUES ('default', 'winter', 2)
+      ON CONFLICT (id) DO NOTHING;
     `;
 
     await db.query(ddl);
 
+    // تحميل إعدادات التوقيت الحالية من قاعدة البيانات
+    await loadBiometricTimeSettings(db);
+
     // تنظيف تلقائي فوري لأي مستخدمين وهميين ناتجين عن طوابع زمنية OPLOG السابقة
     try {
       await db.query(`DELETE FROM public.biometric_device_users WHERE device_user_pin LIKE '%:%' OR device_user_pin LIKE '%-%' OR device_user_pin !~ '^\\d+$'`);
-    } catch (cleanErr) {}
+    } catch (cleanErr) {
+      // intentional: safe historical pin cleanup
+    }
 
     console.log('📡 [Biometric Manager] جداول أجهزة البصمة، الخزنة البيومترية، سجل المستخدمين، والفروع المتعددة مفهرسة ومجهزة بنجاح.');
   } catch (err) {
@@ -540,8 +847,8 @@ export function formatAttendanceAlert(template, vars = {}) {
 /**
  * دالة إرسال رسالة واتساب مباشرة وموحدة عبر خادم واتساب
  */
-export async function sendWhatsAppMessageDirect(phone, message) {
-  if (!phone || !message) return false;
+export async function sendWhatsAppMessageDirect(phone, message, options = {}) {
+  if (!phone || (!message && !options.pdfHtml && !options.pdfBase64)) return false;
   let normalized = String(phone).replace(/\D/g, '');
   if (normalized.startsWith('01') && normalized.length === 11) {
     normalized = '2' + normalized;
@@ -555,17 +862,21 @@ export async function sendWhatsAppMessageDirect(phone, message) {
     'http://127.0.0.1:3100/send'
   ];
 
+  const payload = {
+    sessionId: options.sessionId || 'hr_main',
+    phone: normalized,
+    message: message || '',
+    ...(options.pdfHtml ? { pdfHtml: options.pdfHtml, fileName: options.fileName || 'document.pdf' } : {}),
+    ...(options.pdfBase64 ? { pdfBase64: options.pdfBase64, fileName: options.fileName || 'document.pdf' } : {})
+  };
+
   for (const waUrl of waUrls) {
     try {
       const resp = await fetch(waUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId: 'hr_main',
-          phone: normalized,
-          message
-        }),
-        signal: AbortSignal.timeout(4000)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(options.pdfHtml ? 12000 : 4000)
       });
       if (resp.ok) return true;
     } catch {}
@@ -1238,11 +1549,13 @@ export function resolveOvernightOperationalDate({
       };
     }
 
-    // ج) فحص هل يوجد بالفعل وردية عمل حقيقية مكتملة بالأمس للموظف (سواء بدأت بالأمس أو انتهت بالأمس صباحاً)?
+    // ج) فحص هل يوجد بالفعل وردية عمل حقيقية مكتملة بدأت بالأمس واستغرقت دواماً كاملاً للموظف
+    // تنبيه حاسم: الوردية التي بدأت قبل الأمس وانتهت فجر الأمس (s.date < yesterday) لا تمنع وردية مساء الأمس، لأن الصيدليات تعمل بنظام الورديات الليلية اليومية!
     const yesterdayExistingShift = (currentShifts || []).find(s =>
       matchEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
-      (s.date === yesterday || s.timeOutDate === yesterday || s.actualPunchDate === yesterday) &&
-      parseFloat(s.hours || s.actualWorkedHours || 0) >= 3
+      s.date === yesterday &&
+      parseFloat(s.hours || s.actualWorkedHours || 0) >= 3 &&
+      Boolean(s.timeOut && s.timeOut !== '' && s.timeOut !== '—')
     );
 
     if (yesterdayExistingShift) {
@@ -1253,7 +1566,7 @@ export function resolveOvernightOperationalDate({
         isEarlyOvernightIn: false,
         isPostMidnightInForYesterday: false,
         scheduledDetails: todaySched,
-        reason: `دخول بعد منتصف الليل ينسب لليوم الحالي لوجود وردية عمل بالأمس انتهت/عملت في (${yesterdayExistingShift.timeOutDate || yesterdayExistingShift.date})`
+        reason: `دخول بعد منتصف الليل ينسب لليوم الحالي لوجود وردية عمل بالأمس بدأت وانتهت في (${yesterdayExistingShift.timeOutDate || yesterdayExistingShift.date})`
       };
     }
 
@@ -1376,6 +1689,33 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     const empId = String(empObj.id || '');
     const empCode = String(empObj.code || '');
 
+    // 0. فحص جداول الانتداب النشطة ذات الورديات المحددة أولاً
+    const activeSec = (stateData?.secondments || []).find(s => {
+      if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
+      const isEmp = String(s.employeeId) === empId || (empCode && String(s.employeeCode) === empCode);
+      if (!isEmp) return false;
+      const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
+      const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
+      return dateStr >= sDate && dateStr <= eDate;
+    });
+
+    if (activeSec && activeSec.scheduleType === 'fixed' && activeSec.schedule) {
+      const sMap = activeSec.schedule;
+      if (sMap[dateStr]?.start && sMap[dateStr].start !== '—' && !sMap[dateStr].isOff && sMap[dateStr].type !== 'off') {
+        return { start: sMap[dateStr].start.slice(0, 5), hours: parseFloat(sMap[dateStr].hours || 8), branchId: activeSec.targetBranchId };
+      }
+      try {
+        const dObj = new Date(dateStr + 'T12:00:00Z');
+        const dayIdx = dObj.getUTCDay();
+        const AR_DAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+        const arDay = AR_DAYS[dayIdx];
+        const dayItem = sMap[arDay] || sMap[String(dayIdx)];
+        if (dayItem?.start && dayItem.start !== '—' && !dayItem.isOff && dayItem.type !== 'off') {
+          return { start: dayItem.start.slice(0, 5), hours: parseFloat(dayItem.hours || 8), branchId: activeSec.targetBranchId };
+        }
+      } catch {}
+    }
+
     // 1. فحص طلبات تعديل الشيفت المعتمدة
     const approvedReq = (stateData?.requests || []).find(r => {
       if (!r) return false;
@@ -1449,6 +1789,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   // 🛡️ المكنسة الذكية لسلامة الورديات ومراقبة الأجهزة (Watchdog & Shift Safety Sweeper: كل 60 ثانية)
   const watchdogInterval = setInterval(async () => {
     try {
+      falconSentinel.daemonHeartbeat('biometric-watchdog');
       const state = await getSettingsFromStorage(STORAGE_KEY).catch(() => null);
       if (!state) return;
       const org = state?.orgSettings || {};
@@ -1473,9 +1814,14 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           const aShift = activeShiftsMap[empKey];
           if (!aShift) continue;
 
-          const sDate = aShift.date || todayStr;
+          const sDate = aShift.actualPunchDate || aShift.date || todayStr;
           const sTime = (aShift.timeIn || '09:00').slice(0, 5);
-          const elapsedMins = calculatePunchMinutesDiff(sDate, sTime, todayStr, nowTimeStr);
+          let elapsedMins = 0;
+          if (aShift.startEpoch && Number(aShift.startEpoch) > 0) {
+            elapsedMins = Math.max(0, Math.round((now - Number(aShift.startEpoch)) / 60000));
+          } else {
+            elapsedMins = calculatePunchMinutesDiff(sDate, sTime, todayStr, nowTimeStr);
+          }
           const elapsedHours = elapsedMins / 60;
 
           // ⚠️ تنبيه واتساب الذكي التلقائي للورديات المفتوحة التي تجاوزت 15 ساعة مع ذكر عدد ساعات العمل بدقة
@@ -1708,7 +2054,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               SET status = 'CANCELLED', response_payload = 'تم الإلغاء تلقائياً لحماية بصمات الموظفين عند استعادة الاتصال (Auto Clear-Log Guard)'
               WHERE device_serial = $1 AND status = 'PENDING' AND command_text LIKE '%CLEAR LOG%'
             `, [sn]);
-          } catch (_) {}
+          } catch (cmdErr) {
+            console.warn('⚠️ [Auto Clear-Log Guard Warn]:', cmdErr.message); // intentional: safe command update
+          }
 
           // 🛡️ 2. أمر الاسترداد والتفريغ الفوري (Auto-Flush On Reconnect): إجبار الماكينة على دفع كل البصمات المسجلة أوفلاين
           queueDeviceCommand(sn, 'CHECK', 'DEVICE_CHECK');
@@ -1767,6 +2115,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     const lines = rawBody.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     let savedCount = 0;
 
+    const targetCompanyId = devObj?.company_id || (await getCompanyIdFromDevice(sn));
+    const compCtx = await resolveCompanyContext(targetCompanyId);
+    const targetStorageKey = compCtx.storageKey;
+
     for (const line of lines) {
       let pin = '';
       let fingerId = 0;
@@ -1821,21 +2173,21 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       if (!pin || !templateData || templateData.length < 10) continue;
 
       const templateType = (type === 9 || String(table).toUpperCase().includes('FACE')) ? 'FACE' : 'FINGERPRINT';
-      const tplId = `tpl_${pin}_${templateType}_${fingerId}`;
+      const tplId = `tpl_${compCtx.companyId}_${pin}_${templateType}_${fingerId}`;
 
-      // البحث عن الموظف المطابق لهذا الـ PIN
+      // البحث عن الموظف المطابق لهذا الـ PIN في نطاق المؤسسة
       let matchedEmpId = null;
       let matchedEmpName = '';
       const profRes = await db.query(
-        'SELECT employee_id FROM public.employee_biometric_profiles WHERE device_user_pin = $1 LIMIT 1',
-        [pin]
+        'SELECT employee_id FROM public.employee_biometric_profiles WHERE device_user_pin = $1 AND company_id = $2 LIMIT 1',
+        [pin, compCtx.companyId]
       );
       if (profRes.rows && profRes.rows.length > 0) {
         matchedEmpId = profRes.rows[0].employee_id;
       }
 
       if (!matchedEmpId) {
-        const state = await getSettingsFromStorage(STORAGE_KEY);
+        const state = await getSettingsFromStorage(targetStorageKey);
         const employees = Array.isArray(state?.employees) ? state.employees : [];
         const emp = employees.find(e =>
           String(e.code || '').trim() === pin ||
@@ -1847,14 +2199,14 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           matchedEmpId = emp.id;
           matchedEmpName = emp.name;
           await db.query(
-            `INSERT INTO public.employee_biometric_profiles (id, employee_id, device_user_pin, notes, updated_at)
-             VALUES ($1, $2, $3, 'ربط تلقائي عند التقاط البصمة', CURRENT_TIMESTAMP)
-             ON CONFLICT (employee_id) DO UPDATE SET device_user_pin = EXCLUDED.device_user_pin, updated_at = CURRENT_TIMESTAMP`,
-            [`map_${emp.id}_${Date.now()}`, String(emp.id), pin]
+            `INSERT INTO public.employee_biometric_profiles (id, company_id, employee_id, device_user_pin, notes, updated_at)
+             VALUES ($1, $2, $3, $4, 'ربط تلقائي عند التقاط البصمة', CURRENT_TIMESTAMP)
+             ON CONFLICT (company_id, employee_id) DO UPDATE SET device_user_pin = EXCLUDED.device_user_pin, updated_at = CURRENT_TIMESTAMP`,
+            [`map_${compCtx.companyId}_${emp.id}_${Date.now()}`, compCtx.companyId, String(emp.id), pin]
           );
         }
       } else {
-        const state = await getSettingsFromStorage(STORAGE_KEY);
+        const state = await getSettingsFromStorage(targetStorageKey);
         const emp = (state?.employees || []).find(e => String(e.id) === String(matchedEmpId));
         if (emp) matchedEmpName = emp.name;
       }
@@ -1863,8 +2215,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       if (!matchedEmpName) {
         try {
           const devUserQ = await db.query(
-            'SELECT display_name, employee_id FROM public.biometric_device_users WHERE device_user_pin = $1 LIMIT 1',
-            [pin]
+            'SELECT display_name, employee_id FROM public.biometric_device_users WHERE device_user_pin = $1 AND (company_id = $2 OR company_id IS NULL) LIMIT 1',
+            [pin, compCtx.companyId]
           );
           if (devUserQ.rows?.[0]) {
             matchedEmpName = devUserQ.rows[0].display_name;
@@ -1877,9 +2229,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
       await db.query(
         `INSERT INTO public.biometric_templates 
-         (id, employee_id, employee_name, device_user_pin, template_type, finger_id, size, valid, major_ver, template_data, source_device_sn, source_branch_id, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP)
-         ON CONFLICT (device_user_pin, template_type, finger_id) DO UPDATE SET
+         (id, company_id, employee_id, employee_name, device_user_pin, template_type, finger_id, size, valid, major_ver, template_data, source_device_sn, source_branch_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
+         ON CONFLICT (company_id, device_user_pin, template_type, finger_id) DO UPDATE SET
            template_data = EXCLUDED.template_data,
            size = EXCLUDED.size,
            valid = EXCLUDED.valid,
@@ -1889,7 +2241,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
            employee_id = COALESCE(EXCLUDED.employee_id, biometric_templates.employee_id),
            employee_name = COALESCE(EXCLUDED.employee_name, biometric_templates.employee_name),
            updated_at = CURRENT_TIMESTAMP`,
-        [tplId, matchedEmpId, matchedEmpName || null, pin, templateType, fingerId, size || templateData.length, valid, majorVer, templateData, sn, devObj?.branch_id || null]
+        [tplId, compCtx.companyId, matchedEmpId, matchedEmpName || null, pin, templateType, fingerId, size || templateData.length, valid, majorVer, templateData, sn, devObj?.branch_id || null]
       );
 
       savedCount++;
@@ -1902,14 +2254,13 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         fingerId,
         sourceDeviceSn: sn,
         sourceBranchName: devObj?.branch_name || 'الإدارة',
+        companyId: compCtx.companyId,
         timestamp: new Date().toISOString()
       });
 
-      console.log(`[Biometric Vault] 🧬 تم حفظ قالب بيومتري (${templateType} #${fingerId}) للموظف (${matchedEmpName || pin}) من جهاز ${sn}`);
+      console.log(`[Biometric Vault] 🧬 تم حفظ قالب بيومتري (${templateType} #${fingerId}) للموظف (${matchedEmpName || pin}) من جهاز ${sn} - مؤسسة: ${compCtx.companyName}`);
 
       // 🏢 التحقق من محطة تسجيل الإدارة المركزية (HQ Enrollment Station):
-      // إذا كان الجهاز هو ماكينة الإدارة (أو كانت هناك عملية تسجيل مركزي معلقة)، يتم تفريغ بصمة الموظف فوراً
-      // من ذاكرة ماكينة الإدارة لتبقى الماكينة محطة تسجيل فقط ولا تحتفظ ببصمات الموظفين محلياً
       const isHqStation = hqPendingEnrollments.has(`${sn}_${pin}`) || (devObj && (
         devObj.is_hq_station ||
         (devObj.branch_name && (devObj.branch_name.includes('إدارة') || devObj.branch_name.includes('رئيسي') || devObj.branch_name.toLowerCase().includes('hq'))) ||
@@ -1928,6 +2279,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             serialNumber: sn,
             pin,
             employeeName: matchedEmpName,
+            companyId: compCtx.companyId,
             message: `تم تفريغ الموظف (PIN: ${pin}) من ماكينة الإدارة بنجاح وبقيت البصمة في الخزنة السحابية للتعميم`
           });
         }, 3000);
@@ -1935,7 +2287,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
 
     if (savedCount > 0) {
-      io.emit('biometric:templates_updated', { count: savedCount, serialNumber: sn });
+      io.emit('biometric:templates_updated', { count: savedCount, serialNumber: sn, companyId: compCtx.companyId });
     }
 
     return savedCount;
@@ -1947,16 +2299,20 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     const lines = rawBody.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     let count = 0;
 
+    const targetCompanyId = devObj?.company_id || (await getCompanyIdFromDevice(sn));
+    const compCtx = await resolveCompanyContext(targetCompanyId);
+    const targetStorageKey = compCtx.storageKey;
+
     let state = null;
     try {
-      state = await getSettingsFromStorage(STORAGE_KEY);
+      state = await getSettingsFromStorage(targetStorageKey);
     } catch {}
     const employees = Array.isArray(state?.employees) ? state.employees : [];
 
-    // جلب ملفات الـ profiles الحالية للربط السريع
+    // جلب ملفات الـ profiles الحالية للربط السريع في نطاق المؤسسة
     let profilesMap = new Map();
     try {
-      const profQ = await db.query('SELECT employee_id, device_user_pin FROM public.employee_biometric_profiles');
+      const profQ = await db.query('SELECT employee_id, device_user_pin FROM public.employee_biometric_profiles WHERE company_id = $1', [compCtx.companyId]);
       profilesMap = new Map((profQ.rows || []).map(r => [String(r.device_user_pin), r.employee_id]));
     } catch (e) {
       console.warn('[Profiles Map Warn]:', e.message);
@@ -1988,12 +2344,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           continue;
         } else if (line.includes('=')) {
           // استخراج الحقول بدقة دون تكسير الأسماء ذات المسافات:
-          // نفصل أولاً بعلامة TAB (\t)
           const pairs = line.split('\t');
           for (const pair of pairs) {
             const eqIdx = pair.indexOf('=');
             if (eqIdx === -1) {
-              // محاولة ثانوية إذا كانت مفصولة بمسافات
               const subPairs = pair.split(' ');
               for (const sp of subPairs) {
                 const subEq = sp.indexOf('=');
@@ -2032,7 +2386,6 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             else if (h === 'verify') verify = parseInt(val, 10) || 0;
           });
         } else {
-          // سطر مجرد: pin \t name \t pri ... أو USER 1 Sief 0
           let cleanLine = line;
           if (cleanLine.toUpperCase().startsWith('USER ')) cleanLine = cleanLine.replace(/^USER\s+/i, '');
           const tokens = cleanLine.split(/[\t,]/).map(t => t.trim());
@@ -2046,16 +2399,15 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         }
 
         pin = String(pin || '').trim();
-        // درع الحماية الصارم: رفض أي PIN يحتوي على نقطتين (توقيت مثل 21:28:41) أو ليس رقماً بحتاً (1 إلى 10 أرقام)
         if (!pin || !/^\d{1,10}$/.test(pin) || pin.includes(':') || pin.includes('-')) {
           continue;
         }
 
-        // مطابقة الموظف:
-        // 1. من profilesMap
+        // مطابقة الموظف في نطاق المؤسسة:
+        // 1. من profilesMap الخاص بالمؤسسة
         let matchedEmpId = profilesMap.get(String(pin)) || null;
 
-        // 2. إذا لم يطابق، ابحث في قائمة الموظفين بـ (code, id, enrollmentId, biometricPin, name)
+        // 2. إذا لم يطابق، ابحث في قائمة موظفي هذه المؤسسة حصراً
         if (!matchedEmpId) {
           const emp = employees.find(e =>
             String(e.code || '').trim() === String(pin) ||
@@ -2067,13 +2419,13 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           if (emp) {
             matchedEmpId = emp.id;
             if (!name) name = emp.name;
-            // حفظ الربط في employee_biometric_profiles تلقائياً
+            // حفظ الربط في employee_biometric_profiles الخاص بالمؤسسة
             try {
               await db.query(
-                `INSERT INTO public.employee_biometric_profiles (id, employee_id, device_user_pin, notes, updated_at)
-                 VALUES ($1, $2, $3, 'ربط تلقائي عند فحص ذاكرة الماكينة', CURRENT_TIMESTAMP)
-                 ON CONFLICT (employee_id) DO UPDATE SET device_user_pin = EXCLUDED.device_user_pin, updated_at = CURRENT_TIMESTAMP`,
-                [`map_${emp.id}_${Date.now()}`, String(emp.id), String(pin)]
+                `INSERT INTO public.employee_biometric_profiles (id, company_id, employee_id, device_user_pin, notes, updated_at)
+                 VALUES ($1, $2, $3, $4, 'ربط تلقائي عند فحص ذاكرة الماكينة', CURRENT_TIMESTAMP)
+                 ON CONFLICT (company_id, employee_id) DO UPDATE SET device_user_pin = EXCLUDED.device_user_pin, updated_at = CURRENT_TIMESTAMP`,
+                [`map_${compCtx.companyId}_${emp.id}_${Date.now()}`, compCtx.companyId, String(emp.id), String(pin)]
               );
             } catch (errDb) {
               console.warn('[Auto-map Profile DB Warn]:', errDb.message);
@@ -2085,8 +2437,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
         await db.query(
           `INSERT INTO public.biometric_device_users 
-           (device_serial, employee_id, device_user_pin, display_name, privilege, verify_mode, card_number, device_password, is_active, sync_status, last_synced_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, 'SYNCED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+           (device_serial, employee_id, device_user_pin, display_name, privilege, verify_mode, card_number, device_password, is_active, sync_status, last_synced_at, updated_at, company_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, 'SYNCED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $9)
            ON CONFLICT (device_serial, device_user_pin) DO UPDATE SET
              display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), public.biometric_device_users.display_name),
              employee_id = COALESCE(EXCLUDED.employee_id, public.biometric_device_users.employee_id),
@@ -2094,10 +2446,11 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
              verify_mode = EXCLUDED.verify_mode,
              card_number = EXCLUDED.card_number,
              device_password = EXCLUDED.device_password,
+             company_id = EXCLUDED.company_id,
              sync_status = 'SYNCED',
              last_synced_at = CURRENT_TIMESTAMP,
              updated_at = CURRENT_TIMESTAMP`,
-          [sn, matchedEmpId, String(pin), displayName, pri, verify, card, passwd]
+          [sn, matchedEmpId, String(pin), displayName, pri, verify, card, passwd, compCtx.companyId]
         );
         count++;
       } catch (e) {
@@ -2106,7 +2459,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
 
     if (count > 0) {
-      io.emit('biometric:device_users_updated', { serialNumber: sn, count });
+      io.emit('biometric:device_users_updated', { serialNumber: sn, count, companyId: compCtx.companyId });
     }
     return count;
   }
@@ -2146,6 +2499,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       }
       const opStampVal = needsFullSync ? '0' : '9999';
 
+      const nowEgypt = getEgyptDateTime();
+      const currentTzOffset = activeBiometricTimeZoneOffset || 2;
       const responseConfig = [
         `GET OPTION FROM: ${sn}`,
         'Stamp=9999',
@@ -2158,7 +2513,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         'TransInterval=1',
         'TransFlag=TransData AttLog OpLog AttPhoto EnrollUser ChgUser EnrollFP ChgFP FPImag FACE UserPic BioPhoto',
         'PushOptionsFlag=1',
-        'TimeZone=3',
+        `TimeZone=${currentTzOffset}`,
+        `~TimeZone=${currentTzOffset}`,
+        `ServerTZ=+0${currentTzOffset}00`,
+        `ServerTime=${nowEgypt}`,
         'Realtime=1',
         'Encrypt=0',
         'ServerVer=2.4.1',
@@ -2471,14 +2829,19 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       await new Promise((resolve) => {
         cdataProcessingQueue = cdataProcessingQueue.then(async () => {
           try {
-            // ⚡ استخراج واستعلام كافة أرقام الـ PIN في الدفعة دفعة واحدة لتقليص زمن الاستعلام (Bulk Parallel Lookup)
+            // 🏛️ استبانة هوية المؤسسة والشركة الخاصة بجهاز البصمة لضمان العزل التام
+            const targetCompanyId = devObj?.company_id || (await getCompanyIdFromDevice(sn));
+            const compCtx = await resolveCompanyContext(targetCompanyId);
+            const targetStorageKey = compCtx.storageKey;
+
+            // ⚡ استخراج واستعلام كافة أرقام الـ PIN في الدفعة الخاصة بهذه المؤسسة حصراً
             const allPins = [...new Set(lines.map(l => l.split(/[\t\s]+/)[0]?.trim()).filter(Boolean))];
             const profilesMap = new Map();
             if (allPins.length > 0) {
               try {
                 const bulkProf = await db.query(
-                  'SELECT employee_id, device_user_pin FROM public.employee_biometric_profiles WHERE device_user_pin = ANY($1)',
-                  [allPins]
+                  'SELECT employee_id, device_user_pin FROM public.employee_biometric_profiles WHERE device_user_pin = ANY($1) AND company_id = $2',
+                  [allPins, compCtx.companyId]
                 );
                 (bulkProf.rows || []).forEach(r => profilesMap.set(String(r.device_user_pin), r.employee_id));
               } catch (e) {
@@ -2486,8 +2849,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               }
             }
 
-            // جلب بيانات النظام الحالية (الموظفين والورديات والفروع)
-            const state = await getSettingsFromStorage(STORAGE_KEY);
+            // جلب بيانات النظام الحالية الخاصة بالمؤسسة المعنية
+            const state = await getSettingsFromStorage(targetStorageKey);
             const org = state?.orgSettings || {};
             const alertConfig = org.biometricWhatsAppAlerts || {};
             const employees = Array.isArray(state?.employees) ? state.employees : [];
@@ -2580,22 +2943,24 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             `SELECT is_active, display_name FROM public.biometric_device_users 
              WHERE (device_serial = $1 OR $1 IS NULL) 
                AND (device_user_pin = $2 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $2))
+               AND (company_id = $3 OR company_id IS NULL)
              ORDER BY (device_serial = $1) DESC LIMIT 1`,
-            [sn, pin]
+            [sn, pin, compCtx.companyId]
           );
           if (devUserStatusQ.rows?.[0] && devUserStatusQ.rows[0].is_active === false) {
             console.log(`[Biometric Guard] ⛔ بصمة مرفوضة: الموظف (${devUserStatusQ.rows[0].display_name || pin}) موقوف إدارياً على جهاز ${sn}`);
             await db.query(
               `INSERT INTO public.biometric_raw_punches 
-               (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload)
-               VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, 'suspended_user', 'SUSPENDED', 'محاولة تبصيم لموظف موقوف إدارياً على هذا الجهاز', $8)`,
-              [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, devUserStatusQ.rows[0].display_name || `مستخدم ${pin}`, devObj?.branch_id || null, line]
+               (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload, company_id)
+               VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, 'suspended_user', 'SUSPENDED', 'محاولة تبصيم لموظف موقوف إدارياً على هذا الجهاز', $8, $9)`,
+              [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, devUserStatusQ.rows[0].display_name || `مستخدم ${pin}`, devObj?.branch_id || null, line, compCtx.companyId]
             );
             io.emit('biometric:suspended_punch_attempt', {
               serialNumber: sn,
               pin,
               employeeName: devUserStatusQ.rows[0].display_name || `مستخدم ${pin}`,
-              time: `${datePart} ${timePart}`
+              time: `${datePart} ${timePart}`,
+              companyId: compCtx.companyId
             });
             processedCount++;
             continue;
@@ -2613,9 +2978,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         try {
           const branchPinQ = await db.query(
             `SELECT employee_id, branch_id FROM public.employee_branch_pins 
-             WHERE device_user_pin = $1 AND (branch_id = $2 OR $2 = '' OR branch_id IS NULL) 
+             WHERE device_user_pin = $1 AND (branch_id = $2 OR $2 = '' OR branch_id IS NULL) AND company_id = $3
              LIMIT 1`,
-            [pin, physicalBranchId]
+            [pin, physicalBranchId, compCtx.companyId]
           );
           if (branchPinQ.rows && branchPinQ.rows.length > 0) {
             matchedEmpId = branchPinQ.rows[0].employee_id;
@@ -2682,6 +3047,29 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         const priBranchObj = primaryBranchId ? branches.find(b => String(b.id) === String(primaryBranchId) || String(b.code) === String(primaryBranchId)) : null;
         const primaryBranchName = priBranchObj?.name || (isFloatingEmp ? 'قوة مركزية عائمة' : '');
 
+        // 🔀 المطابقة البيومترية الذكية للماكينة والفرع المنتدب إليه (Genius Proposal 1: ADMS Punch Device Cross-Audit)
+        let isSecondmentPunch = false;
+        let secondmentPunchNote = '';
+        let matchedSec = null;
+        if (matchedEmpId && physicalBranchId) {
+          matchedSec = (state?.secondments || []).find(sec => {
+            if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
+            const isEmp = (String(sec.employeeId) === String(matchedEmpId) || (matchedEmpObj?.code && String(sec.employeeCode) === String(matchedEmpObj.code)));
+            if (!isEmp) return false;
+            if (String(sec.targetBranchId) !== String(physicalBranchId)) return false;
+            if (datePart) {
+              if (sec.startDate && datePart < String(sec.startDate).slice(0, 10)) return false;
+              const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : null);
+              if (effEnd && datePart > effEnd) return false;
+            }
+            return sec.status === 'ACTIVE' || sec.status === 'RECALLED' || sec.status === 'EXPIRED';
+          });
+          if (matchedSec) {
+            isSecondmentPunch = true;
+            secondmentPunchNote = `🟢 بصمة حضور في فرع الانتداب المعتمد (${devObj?.device_name || sn} - ${matchedSec.targetBranchName || physicalBranchName})`;
+          }
+        }
+
         // ── 3.2. درع الانتقال المستحيل (Impossible Travel Protection) ──
         let isSuspiciousTravel = false;
         let suspiciousTravelNote = '';
@@ -2718,9 +3106,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         if (!matchedEmpId) {
           await db.query(
             `INSERT INTO public.biometric_raw_punches 
-             (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, process_status, process_notes, raw_payload)
-             VALUES ($1, $2, $3, $4, $5, 'UNMAPPED', 'رقم PIN غير مربوط بأي موظف', $6)`,
-            [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, line]
+             (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, process_status, process_notes, raw_payload, company_id)
+             VALUES ($1, $2, $3, $4, $5, 'UNMAPPED', 'رقم PIN غير مربوط بأي موظف', $6, $7)`,
+            [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, line, compCtx.companyId]
           );
 
           // 🧠 نظام الكشف الذكي عن البصمات غير المعرفة (Auto-Heuristic Punch Mapper)
@@ -2847,9 +3235,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           console.log(`[Biometric Debounce] تم صيانة بصمة سريعة مكررة للموظف ${matchedEmpName || matchedEmpId} (ضمن ${debounceSeconds} ثانية من نفس البصمة)`);
           await db.query(
             `INSERT INTO public.biometric_raw_punches 
-             (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ignored_duplicate', 'DUPLICATE', 'تكرار بصمة سريع غير مقصود تم صده لحماية الوردية (Anti-Bounce)', $9)`,
-            [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, matchedEmpId, matchedEmpName, matchedBranchId, line]
+             (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload, company_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ignored_duplicate', 'DUPLICATE', 'تكرار بصمة سريع غير مقصود تم صده لحماية الوردية (Anti-Bounce)', $9, $10)`,
+            [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, matchedEmpId, matchedEmpName, matchedBranchId, line, compCtx.companyId]
           );
           processedCount++;
           continue;
@@ -2878,20 +3266,22 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         let effectiveActive = activeShift || openShift;
 
         // 🛡️ صمام الأمان الذكي الاستباقي (Intelligent Departure & Break Reconciliation):
-        // إذا لم تكن هناك وردية مفتوحة حالياً، نفحص ما إذا كان للموظف وردية مسجلة في نفس اليوم
+        // إذا لم تكن هناك وردية مفتوحة حالياً، نفحص ما إذا كان للموظف وردية مسجلة في نفس اليوم أو الأمس (للورديات الليلية والعابرة لمنتصف الليل)
         // تم إغلاقها بالخطأ (مثلاً عند وقت بدء الاستراحة breakStartTime أو انصراف غير مقصود بالصورة)،
         // بينما هذه البصمة على جهاز البصمة هي الانصراف الحقيقي الطبيعي للوردية (Check-Out)!
         if (!effectiveActive) {
+          const yesterdayDateStr = getPreviousDateStr(datePart);
           const sameDayShiftIdx = currentShifts.findIndex(s =>
             possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
-            s.date === datePart &&
+            (s.date === datePart || s.date === yesterdayDateStr || s.actualPunchDate === yesterdayDateStr) &&
             s.timeIn && s.timeIn !== ''
           );
 
           if (sameDayShiftIdx >= 0) {
             const candShift = currentShifts[sameDayShiftIdx];
+            const candDate = candShift.actualPunchDate || candShift.date || datePart;
             const candInTime = (candShift.timeIn || '09:00').slice(0, 5);
-            const minsSinceIn = calculatePunchMinutesDiff(datePart, candInTime, datePart, timePart);
+            const minsSinceIn = calculatePunchMinutesDiff(candDate, candInTime, datePart, timePart);
 
             // هل الوردية أغلقت في وقت بدء الاستراحة تحديداً؟
             const closedAtBreakStart = Boolean(
@@ -2924,6 +3314,58 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               currentShifts[sameDayShiftIdx].isLiveActive = true;
               currentShifts[sameDayShiftIdx].status = 'active';
             }
+          }
+        }
+
+        // 🏛️ صمام الأمان السيادي من قاعدة البيانات الخام (Authoritative Raw Punches Fallback):
+        // إذا لم توجد وردية مفتوحة في الذاكرة (بسبب مزامنة متزامنة أو مسح مؤقت)، نفحص جدول البصمات الخام في PostgreSQL
+        // فإذا كان للموظف بصمة حضور خلال آخر 20 ساعة كاملة (حتى لو عبرت منتصف الليل) ولم تسجل انصراف، فالبصمة الحالية هي حتماً انصراف (Check-Out)!
+        if (!effectiveActive && matchedEmpId) {
+          try {
+            const rawPunchesTodayQ = await db.query(
+              `SELECT id, punch_time, action_type, raw_punch_state, device_serial 
+               FROM public.biometric_raw_punches 
+               WHERE (employee_id = $1 OR employee_id = $2 OR employee_name = $3)
+                 AND punch_time >= ($4::timestamp - INTERVAL '20 hours') 
+                 AND punch_time <= ($4::timestamp + INTERVAL '5 minutes')
+                 AND action_type IN ('check_in', 'check_out')
+               ORDER BY punch_time DESC LIMIT 1`,
+              [
+                String(matchedEmpId),
+                matchedEmpObj?.code ? String(matchedEmpObj.code) : String(matchedEmpId),
+                matchedEmpName,
+                `${datePart} ${timePart}:00`
+              ]
+            );
+
+            if (rawPunchesTodayQ.rows?.[0] && rawPunchesTodayQ.rows[0].action_type === 'check_in') {
+              const lastInRow = rawPunchesTodayQ.rows[0];
+              const lastInDateObj = new Date(lastInRow.punch_time);
+              const lastInParts = getEgyptParts(lastInDateObj);
+              const lastInDateStr = lastInParts.date;
+              const lastInTime = lastInParts.time;
+              const minsSinceLastIn = calculatePunchMinutesDiff(lastInDateStr, lastInTime, datePart, timePart);
+
+              if (minsSinceLastIn >= (parseFloat(alertConfig.minCheckoutMinutes) || 2) && minsSinceLastIn <= 20 * 60) {
+                console.log(`[Biometric Resolver] 🏛️ استرداد سيادي من قاعدة البيانات: الموظف ${matchedEmpName} لديه بصمة حضور خام سابقة في ${lastInDateStr} ${lastInTime} (ID: ${lastInRow.id}) - يتم اعتبار الحركة الحالية (${datePart} ${timePart}) انصرافاً مؤكداً (Check-Out).`);
+                effectiveActive = {
+                  id: `shift_${matchedEmpId}_${lastInDateObj.getTime()}`,
+                  employeeId: matchedEmpId,
+                  employeeCode: matchedEmpObj?.code || '',
+                  employeeName: matchedEmpName,
+                  date: lastInDateStr,
+                  actualPunchDate: lastInDateStr,
+                  timeIn: lastInTime,
+                  startEpoch: lastInDateObj.getTime(),
+                  branchId: effectiveShiftBranchId,
+                  branchName: effectiveBranchName,
+                  source: 'biometric_device',
+                  punchSource: 'biometric_device'
+                };
+              }
+            }
+          } catch (rawFallbackErr) {
+            console.warn('[Biometric Raw Punches Fallback Warn]:', rawFallbackErr.message);
           }
         }
 
@@ -3004,9 +3446,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             console.log(`[Biometric Resolver] 🔄 بصمة تأكيد حضور مكررة للموظف ${matchedEmpName} بعد مرور ${Math.round(shiftDurationMins)} دقيقة فقط (أقل من ${minCheckoutMins} دقيقة) - يتم تسجيلها كتأكيد حضور دون تغيير حالة الوردية.`);
             await db.query(
               `INSERT INTO public.biometric_raw_punches 
-               (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'CONFIRMED', 'PROCESSED', $9, $10)`,
-              [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, matchedEmpId, matchedEmpName, matchedBranchId, `تأكيد حضور تلقائي [مرت ${Math.round(shiftDurationMins)} د فقط]`, line]
+               (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload, company_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'CONFIRMED', 'PROCESSED', $9, $10, $11)`,
+              [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, matchedEmpId, matchedEmpName, matchedBranchId, `تأكيد حضور تلقائي [مرت ${Math.round(shiftDurationMins)} د فقط]`, line, compCtx.companyId]
             );
             processedCount++;
             continue;
@@ -3045,16 +3487,25 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
           console.log(`[Biometric Resolver] 🕒 تعيين اليوم التشغيلي للموظف ${matchedEmpName}: تاريخ البصمة=${datePart} ${timePart} ➔ تاريخ الوردية=${operationalShiftDate} [${overnightRes.reason}]`);
 
-          // 🛡️ درع فحص ومنع تكرار الورديات في نفس اليوم التشغيلي لنفس الفرع (Deduplication Shield)
-          const existingSameDayIdx = currentShifts.findIndex(s =>
+          // 🛡️ درع فحص ومنع تكرار الورديات والتقاط الوردية المفتوحة (Deduplication & Open Shift Shield)
+          const yesterdayDateStr = getPreviousDateStr(datePart);
+          let existingSameDayIdx = currentShifts.findIndex(s =>
             possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
-            s.date === operationalShiftDate &&
-            (
-              !effectiveShiftBranchId || !s.branchId ||
-              String(s.branchId).trim() === String(effectiveShiftBranchId).trim() ||
-              (s.branchName && effectiveBranchName && s.branchName.trim() === effectiveBranchName.trim())
-            )
+            (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.isLiveActive) &&
+            (s.date === operationalShiftDate || s.date === datePart || s.date === yesterdayDateStr || s.actualPunchDate === datePart || s.actualPunchDate === yesterdayDateStr)
           );
+
+          if (existingSameDayIdx < 0) {
+            existingSameDayIdx = currentShifts.findIndex(s =>
+              possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
+              (s.date === operationalShiftDate || s.date === datePart) &&
+              (
+                !effectiveShiftBranchId || !s.branchId ||
+                String(s.branchId).trim() === String(effectiveShiftBranchId).trim() ||
+                (s.branchName && effectiveBranchName && s.branchName.trim() === effectiveBranchName.trim())
+              )
+            );
+          }
 
           // 🛡️ توليد معرف جديد فريد دائماً لعدم مسح أو استبدال أي وردية سابقة
           const newShiftId = `shift_${matchedEmpId}_${punchEpoch}`;
@@ -3096,6 +3547,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             isCoverageShift,
             isFloatingEmp,
             isSuspiciousTravel,
+            isSecondment: isSecondmentPunch,
+            is_secondment_punch: isSecondmentPunch,
+            secondmentId: matchedSec?.id || null,
+            secondmentNotes: secondmentPunchNote,
             isLiveActive: true,
             status: 'active',
             statusLabel: isOvernight ? 'حضور حي 🌙 (وردية عابرة لمنتصف الليل)' : 'حضور حي',
@@ -3118,6 +3573,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             isCrossBranch,
             isCoverageShift,
             isFloatingEmp,
+            isSecondment: isSecondmentPunch,
+            is_secondment_punch: isSecondmentPunch,
+            secondmentId: matchedSec?.id || null,
+            secondmentNotes: secondmentPunchNote,
             date: operationalShiftDate,
             actualPunchDate: datePart,
             isEarlyOvernightIn,
@@ -3140,8 +3599,50 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
           if (existingSameDayIdx >= 0) {
             const existingSameDay = currentShifts[existingSameDayIdx];
-            // 1. إذا كانت الوردية القائمة شبحية أو صفرية: نستبدلها بالوردية الحقيقية الجديدة
-            if (parseFloat(existingSameDay.hours || 0) <= 0.1 && (!existingSameDay.timeOut || existingSameDay.timeIn === existingSameDay.timeOut || existingSameDay.timeOut === '—')) {
+            const candShiftDate = existingSameDay.actualPunchDate || existingSameDay.date || operationalShiftDate;
+            const diffFromInMins = calculatePunchMinutesDiff(candShiftDate, existingSameDay.timeIn, datePart, timePart);
+
+            // 🛡️ صمام الأمان الفولاذي: إذا كانت الوردية القائمة مفتوحة وبدأت منذ أكثر من 30 دقيقة:
+            // فهذه البصمة الحالية هي قطعاً انصراف (Check-Out) نظامي وليست حضوراً جديداً!
+            if ((!existingSameDay.timeOut || existingSameDay.timeOut === '' || existingSameDay.timeOut === '—' || existingSameDay.isLiveActive) && diffFromInMins >= 30 && diffFromInMins <= 20 * 60) {
+              console.log(`[Biometric Resolver] 🛡️ صمام حماية الحضور: الوردية القائمة مفتوحة منذ ${Math.round(diffFromInMins)} دقيقة (بدء: ${existingSameDay.timeIn}) - يتم تسجيل الحركة الحالية (${timePart}) كانصراف نظامي (Check-Out) بدلاً من مسح حضورها.`);
+              existingSameDay.timeOut = timePart;
+              existingSameDay.timeOutDate = datePart;
+              existingSameDay.isLiveActive = false;
+              existingSameDay.status = 'completed';
+              existingSameDay.statusLabel = 'حضور حي';
+              existingSameDay.punchOutSource = 'biometric_device';
+              existingSameDay.punchOutDeviceSerial = sn;
+              existingSameDay.punchOutDeviceName = devObj?.device_name || 'جهاز بصمة';
+              existingSameDay.punchOutVerifyType = verifyType;
+              existingSameDay.updatedAt = new Date().toISOString();
+
+              const calcH = Math.max(0, Math.round(((diffFromInMins / 60) - parseFloat(existingSameDay.breakHours || 0)) * 100) / 100);
+              existingSameDay.hours = calcH;
+              existingSameDay.actualWorkedHours = calcH;
+              existingSameDay.netHours = calcH;
+
+              const schedH = parseFloat(existingSameDay.scheduledHours || 8);
+              existingSameDay.regularHours = Math.min(calcH, schedH);
+              existingSameDay.overtimeHours = Math.max(0, Math.round((calcH - schedH) * 100) / 100);
+
+              currentShifts[existingSameDayIdx] = existingSameDay;
+              shiftRecord = existingSameDay;
+
+              // 🌟 تحويل نوع الحركة وتوثيق الملحوظة لمنع تسجيلها كـ check_in في biometric_raw_punches
+              actionType = 'check_out';
+              processNotes = 'تم تسجيل انصراف نظامي عبر صمام حماية الوردية المفتوحة';
+              if (candShiftDate !== datePart) {
+                isOvernightCheckOut = true;
+              }
+
+              possibleEmpKeys.forEach(k => {
+                delete currentActiveShifts[k];
+                endedEmpIds.add(String(k));
+              });
+            }
+            // 1. إذا كانت الوردية القائمة شبحية أو مكررة في غضون 5 دقائق فقط:
+            else if (diffFromInMins <= 5 && parseFloat(existingSameDay.hours || 0) <= 0.1 && (!existingSameDay.timeOut || existingSameDay.timeIn === existingSameDay.timeOut || existingSameDay.timeOut === '—')) {
               console.log(`[Biometric Deduplication] ♻️ استبدال وردية شبحية مكررة (${existingSameDay.id}) بوردية الحضور الفعلية الجديدة.`);
               shiftRecord.id = existingSameDay.id;
               currentShifts[existingSameDayIdx] = shiftRecord;
@@ -3167,9 +3668,9 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
                 currentShifts = [shiftRecord, ...currentShifts.filter(s => s.id !== newShiftId)];
               }
             } else {
-              // الوردية القائمة مفتوحة أصلاً
-              shiftRecord.id = existingSameDay.id;
-              currentShifts[existingSameDayIdx] = shiftRecord;
+              // الوردية القائمة مفتوحة أصلاً ولكن فارق التوقيت صغير (بين 5 و 30 دقيقة): نحتفظ بالوردية الأصلية
+              console.log(`[Biometric Deduplication] 🛡️ الوردية مفتوحة أصلاً (${existingSameDay.timeIn}) - الاحتفاظ بالحضور الأصلي ومنع المسح.`);
+              shiftRecord = existingSameDay;
             }
           } else {
             currentShifts = [shiftRecord, ...currentShifts.filter(s => s.id !== newShiftId)];
@@ -3439,6 +3940,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             isCrossBranch: origShift?.isCrossBranch ?? isCrossBranch,
             isCoverageShift: origShift?.isCoverageShift ?? isCoverageShift,
             isFloatingEmp: origShift?.isFloatingEmp ?? isFloatingEmp,
+            isSecondment: Boolean(origShift?.isSecondment || isSecondmentPunch),
+            is_secondment_punch: Boolean(origShift?.is_secondment_punch || isSecondmentPunch),
+            secondmentId: origShift?.secondmentId || matchedSec?.id || null,
+            secondmentNotes: origShift?.secondmentNotes || secondmentPunchNote,
             date: effectiveDate,
             timeIn: inTime,
             timeOut: outTime,
@@ -3562,15 +4067,16 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         const rawPunchBranchId = physicalBranchId || effectiveShiftBranchId || null;
         await db.query(
           `INSERT INTO public.biometric_raw_punches 
-           (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PROCESSED', $10, $11)`,
-          [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, matchedEmpId, matchedEmpName, rawPunchBranchId, actionType, processNotes, line]
+           (device_serial, device_user_pin, punch_time, verify_type, raw_punch_state, employee_id, employee_name, branch_id, action_type, process_status, process_notes, raw_payload, company_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PROCESSED', $10, $11, $12)`,
+          [sn, pin, `${datePart} ${timePart}:00`, verifyType, rawState, matchedEmpId, matchedEmpName, rawPunchBranchId, actionType, processNotes, line, compCtx.companyId]
         );
 
         // 6. بث لحظي فائق الخفة عبر Socket.io (Micro-Event Broadcast < 1KB)
         const punchPayload = {
           employeeId: matchedEmpId,
           employeeName: matchedEmpName,
+          companyId: compCtx.companyId,
           branchId: effectiveShiftBranchId,
           branchName: effectiveBranchName,
           physicalBranchId,
@@ -3597,27 +4103,30 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           timestamp: new Date().toISOString()
         };
 
-        // بث مزدوج: للفرع المستضيف للوردية وللفرع الأساسي للموظف
+        // بث مزدوج: للفرع المستضيف للوردية وللفرع الأساسي للموظف وللمؤسسة المعنية
         if (effectiveShiftBranchId) {
           io.to(`room:branch:${effectiveShiftBranchId}`).emit('punch:recorded', punchPayload);
         }
         if (primaryBranchId && String(primaryBranchId) !== String(effectiveShiftBranchId)) {
           io.to(`room:branch:${primaryBranchId}`).emit('punch:recorded', punchPayload);
         }
+        io.to(`room:company:${compCtx.companyId}`).emit('punch:recorded', punchPayload);
         io.to(`room:employee:${matchedEmpId}`).emit('punch:recorded', punchPayload);
         io.to('room:admin:live').emit('punch:recorded', punchPayload);
         io.emit('punch:recorded', punchPayload);
+        io.emit(`punch:recorded:${compCtx.companyId}`, punchPayload);
 
         io.emit('entity:changed', {
           entityType: 'activeShifts',
           action: actionType,
           employeeId: matchedEmpId,
+          companyId: compCtx.companyId,
           branchId: effectiveShiftBranchId,
           primaryBranchId: primaryBranchId || '',
           timestamp: new Date().toISOString()
         });
 
-        console.log(`[Biometric Manager] ✅ تم تسجيل البصمة بنجاح: ${actionType} للموظف ${matchedEmpName} (${timePart} - ${verifyType}) [عابرة لمنتصف الليل: ${Boolean(shiftRecord?.isOvernight)}] [أوفلاين: ${isOfflineSync}]`);
+        console.log(`[Biometric Manager] ✅ تم تسجيل البصمة بنجاح: ${actionType} للموظف ${matchedEmpName} (${timePart} - ${verifyType}) [مؤسسة: ${compCtx.companyName}] [عابرة لمنتصف الليل: ${Boolean(shiftRecord?.isOvernight)}] [أوفلاين: ${isOfflineSync}]`);
         processedCount++;
 
         // ⚡ إشعار لحظي عبر واتساب للإدارة العليا وهاتف الموظف فور التبصيم
@@ -3626,6 +4135,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           branchName: devObj?.branch_name || (matchedBranchId ? `فرع (${matchedBranchId})` : 'الإدارة العامة'),
           punchSource: 'biometric_device',
           source: 'biometric_device',
+          companyName: compCtx.companyName,
           isKiosk: false
         }, state).catch(e => console.warn('[Biometric WA Error]:', e.message));
       }
@@ -3654,7 +4164,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             check_in_count: `${checkInCount} حضور`,
             check_out_count: `${checkOutCount} انصراف`,
             employees_summary: empSummaryLines || '• تمت تسوية حركات التبصيم بنجاح',
-            company_name: state?.orgSettings?.companyName || state?.orgSettings?.orgName || 'مجموعة الصيدليات'
+            company_name: compCtx.companyName || state?.orgSettings?.companyName || 'مجموعة الصيدليات'
           }, state).catch(e => console.warn('[Reconciliation Report Error]:', e.message));
         } catch (repErr) {
           console.warn('[Reconciliation Report Summary Error]:', repErr.message);
@@ -3673,7 +4183,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             state.notifications = currentNotifications;
             state._punchSource = 'biometric_adms';
             state._endedShiftEmpIds = Array.from(endedEmpIds);
-            await saveSettingsToStorage(STORAGE_KEY, state, 'batch-worker');
+            await saveSettingsToStorage(targetStorageKey, state, 'batch-worker');
           } catch (batchErr) {
             console.error('[Biometric ATTLOG Batch Error]:', batchErr);
             if (!res.headersSent) res.status(500).send('ERROR');
@@ -3826,6 +4336,43 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               cmdName,
               acknowledgedAt: new Date().toISOString()
             });
+
+            // ⏰ فحص وتأكيد تطبيق أوامر التوقيت وإرسال إشعار واتساب للإدارة فورياً
+            if (isSuccess) {
+              try {
+                const cmdCheck = await db.query(
+                  'SELECT command_type, command_text, device_serial FROM public.biometric_device_commands WHERE id = $1 LIMIT 1',
+                  [cmdId]
+                );
+                const cmdRow = cmdCheck.rows?.[0];
+                if (cmdRow && (cmdRow.command_type === 'TIME_SYNC' || String(cmdRow.command_text).includes('DateTime'))) {
+                  io.emit('biometric:time_synced', {
+                    serialNumber: sn,
+                    commandId: cmdId,
+                    acknowledgedAt: new Date().toISOString()
+                  });
+
+                  // جلب تفاصيل الجهاز لإرسال إشعار واتساب المخصص للإدارة
+                  if (activeBiometricTimeConfig?.whatsapp_notify_on_sync !== false && activeBiometricTimeConfig?.whatsapp_phone) {
+                    const devCheck = await db.query(
+                      'SELECT device_name, branch_name FROM public.biometric_devices WHERE serial_number = $1 LIMIT 1',
+                      [sn]
+                    );
+                    const dInfo = devCheck.rows?.[0] || {};
+                    const parsedTime = cmdRow.command_text.match(/DateTime=([^\t\r\n]+)/)?.[1];
+                    sendTimeSyncWhatsAppAlert({
+                      deviceSerial: sn,
+                      deviceName: dInfo.device_name,
+                      branchName: dInfo.branch_name,
+                      targetDateTime: parsedTime,
+                      timeZoneLabel: activeBiometricTimeZoneOffset === 2 ? 'التوقيت الشتوي (GMT+2)' : 'التوقيت الصيفي (GMT+3)'
+                    }).catch(e => console.warn('[Time Sync WhatsApp Warn]:', e.message));
+                  }
+                }
+              } catch (timeAckErr) {
+                console.warn('[Time Sync ACK Handler Warn]:', timeAckErr.message);
+              }
+            }
           }
         } catch (lineErr) {
           console.warn('[DeviceCmd Parse Warn]:', lineErr.message);
@@ -3979,7 +4526,20 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   // 1. قائمة الأجهزة وحالتها
   app.get('/api/biometrics/devices', async (req, res) => {
     try {
-      const q = await db.query('SELECT * FROM public.biometric_devices ORDER BY created_at DESC');
+      const ctx = getBiometricTenantContext(req);
+      let query = `
+        SELECT d.*, c.company_name, c.company_code 
+        FROM public.biometric_devices d 
+        LEFT JOIN public.system_companies c ON d.company_id = c.id
+      `;
+      const params = [];
+      if (!ctx.isSuperAdmin || req.query.filter_by_company === 'true') {
+        query += ' WHERE d.company_id = $1';
+        params.push(ctx.companyId);
+      }
+      query += ' ORDER BY d.created_at DESC';
+
+      const q = await db.query(query, params);
       const now = Date.now();
       const devices = (q.rows || []).map(dev => {
         const lastHb = dev.last_heartbeat ? new Date(dev.last_heartbeat).getTime() : 0;
@@ -3996,13 +4556,17 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 1.1 إضافة جهاز بصمة جديد يدوياً
+  // 1.1 إضافة جهاز بصمة جديد يدوياً أو ربطه بمؤسسة
   app.post('/api/biometrics/devices', async (req, res) => {
     try {
-      const { deviceName, serialNumber, branchId, branchName, ipAddress, deviceType } = req.body;
+      const ctx = getBiometricTenantContext(req);
+      const { deviceName, serialNumber, branchId, branchName, ipAddress, deviceType, companyId } = req.body;
       if (!serialNumber || !serialNumber.trim()) {
         return res.status(400).json({ success: false, error: 'الرقم التسلسلي (Serial Number) مطلوب' });
       }
+
+      const targetCompanyId = companyId || ctx.companyId || 'comp_primary_default';
+      const compCtx = await resolveCompanyContext(targetCompanyId);
 
       const sn = serialNumber.trim().toUpperCase();
       const id = `dev_${sn.toLowerCase()}`;
@@ -4010,20 +4574,22 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
       const q = await db.query(
         `INSERT INTO public.biometric_devices 
-         (id, device_name, serial_number, branch_id, branch_name, ip_address, protocol, status, device_type, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 'ADMS', 'ONLINE', $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         (id, device_name, serial_number, branch_id, branch_name, ip_address, protocol, status, device_type, company_id, company_code, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'ADMS', 'ONLINE', $7, $8, $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
          ON CONFLICT (serial_number) DO UPDATE SET
            device_name = EXCLUDED.device_name,
            branch_id = COALESCE(EXCLUDED.branch_id, public.biometric_devices.branch_id),
            branch_name = COALESCE(EXCLUDED.branch_name, public.biometric_devices.branch_name),
            ip_address = COALESCE(EXCLUDED.ip_address, public.biometric_devices.ip_address),
            device_type = COALESCE(EXCLUDED.device_type, public.biometric_devices.device_type),
+           company_id = COALESCE(EXCLUDED.company_id, public.biometric_devices.company_id),
+           company_code = COALESCE(EXCLUDED.company_code, public.biometric_devices.company_code),
            updated_at = CURRENT_TIMESTAMP
          RETURNING *`,
-        [id, name, sn, branchId || null, branchName || null, ipAddress || null, deviceType || 'MB20']
+        [id, name, sn, branchId || null, branchName || null, ipAddress || null, deviceType || 'MB20', compCtx.companyId, compCtx.companyCode]
       );
 
-      console.log(`[Biometric Manager] ➕ تم تسجيل جهاز بصمة جديد يدوياً: ${name} (${sn})`);
+      console.log(`[Biometric Manager] ➕ تم تسجيل جهاز بصمة جديد يدوياً: ${name} (${sn}) - مؤسسة: ${compCtx.companyName} (${compCtx.companyId})`);
       res.json({ success: true, device: q.rows[0] });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -4036,11 +4602,15 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const { serialNumber } = req.params;
       const { employeeIds, allBranchUsers } = req.body;
 
-      const state = await getSettingsFromStorage(STORAGE_KEY);
+      const devQ = await db.query('SELECT company_id, branch_id FROM public.biometric_devices WHERE serial_number = $1', [serialNumber]);
+      const targetCompanyId = devQ.rows?.[0]?.company_id || 'comp_primary_default';
+      const compCtx = await resolveCompanyContext(targetCompanyId);
+
+      const state = await getSettingsFromStorage(compCtx.storageKey);
       const employees = Array.isArray(state?.employees) ? state.employees : [];
 
-      // جلب أرقام PIN المعرفة في النظام
-      const profRes = await db.query('SELECT * FROM public.employee_biometric_profiles');
+      // جلب أرقام PIN المعرفة في النظام لنطاق المؤسسة المعنية
+      const profRes = await db.query('SELECT * FROM public.employee_biometric_profiles WHERE company_id = $1', [compCtx.companyId]);
       const profilesMap = new Map((profRes.rows || []).map(p => [String(p.employee_id), p.device_user_pin]));
 
       // تحديد قائمة الموظفين المستهدفين
@@ -4048,8 +4618,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       if (Array.isArray(employeeIds) && employeeIds.length > 0) {
         targetEmps = employees.filter(e => employeeIds.includes(e.id));
       } else if (allBranchUsers) {
-        const devRes = await db.query('SELECT branch_id FROM public.biometric_devices WHERE serial_number = $1', [serialNumber]);
-        const branchId = devRes.rows?.[0]?.branch_id;
+        const branchId = devQ.rows?.[0]?.branch_id;
         targetEmps = branchId ? employees.filter(e => String(e.branchId) === String(branchId)) : employees;
       } else {
         targetEmps = employees;
@@ -4594,21 +5163,31 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 1.8 استعلام قوالب البصمات الحيوية المحفوظة في الخزنة السحابية (Vaulted Templates)
+  // 1.8 استعلام قوالب البصمات الحيوية المحفوظة في الخزنة السحابية (Vaulted Templates Scoped by Tenant)
   app.get('/api/biometrics/templates', async (req, res) => {
     try {
-      const q = await db.query(
-        `SELECT t.*, p.employee_id as profile_emp_id, 
+      const ctx = getBiometricTenantContext(req);
+      const compCtx = await resolveCompanyContext(ctx.companyId);
+
+      let query = `
+        SELECT t.*, p.employee_id as profile_emp_id, 
                 d.device_name as source_device_name, d.branch_name as source_branch_name
          FROM public.biometric_templates t
-         LEFT JOIN public.employee_biometric_profiles p ON p.device_user_pin = t.device_user_pin
+         LEFT JOIN public.employee_biometric_profiles p ON p.device_user_pin = t.device_user_pin AND p.company_id = t.company_id
          LEFT JOIN public.biometric_devices d ON d.serial_number = t.source_device_sn
-         ORDER BY t.updated_at DESC`
-      );
+      `;
+      const params = [];
+      if (!ctx.isSuperAdmin || req.query.filter_by_company === 'true') {
+        query += ' WHERE t.company_id = $1';
+        params.push(ctx.companyId);
+      }
+      query += ' ORDER BY t.updated_at DESC';
+
+      const q = await db.query(query, params);
       const rows = q.rows || [];
       let employees = [];
       try {
-        const state = await getSettingsFromStorage(STORAGE_KEY);
+        const state = await getSettingsFromStorage(compCtx.storageKey);
         employees = Array.isArray(state?.employees) ? state.employees : [];
       } catch {}
 
@@ -4871,21 +5450,67 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 2. تحديث بيانات الجهاز (ربطه بفرع أو تعديل اسمه)
+  // 2. تحديث بيانات الجهاز (ربطه بفرع أو تعديل اسمه أو مؤسسته)
   app.put('/api/biometrics/devices/:serialNumber', async (req, res) => {
     try {
       const { serialNumber } = req.params;
-      const { deviceName, branchId, branchName } = req.body;
+      const { deviceName, branchId, branchName, companyId } = req.body;
+
+      let targetCompId = null;
+      let targetCompCode = null;
+      if (companyId) {
+        const compRes = await db.query('SELECT id, company_code FROM public.system_companies WHERE id = $1 OR company_code = $1 LIMIT 1', [companyId]);
+        if (compRes.rows.length > 0) {
+          targetCompId = compRes.rows[0].id;
+          targetCompCode = compRes.rows[0].company_code;
+        }
+      }
+
       const q = await db.query(
         `UPDATE public.biometric_devices 
          SET device_name = COALESCE($1, device_name), 
              branch_id = COALESCE($2, branch_id), 
              branch_name = COALESCE($3, branch_name), 
+             company_id = COALESCE($4, company_id),
+             company_code = COALESCE($5, company_code),
              updated_at = CURRENT_TIMESTAMP
-         WHERE serial_number = $4 RETURNING *`,
-        [deviceName, branchId, branchName, serialNumber]
+         WHERE serial_number = $6 RETURNING *`,
+        [deviceName, branchId, branchName, targetCompId, targetCompCode, serialNumber]
       );
       res.json({ success: true, device: q.rows[0] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 2.1 تخصيص جهاز بصمة لمؤسسة معينة (Multi-Tenant Device Assignment)
+  app.put('/api/biometrics/devices/:serialNumber/assign-company', async (req, res) => {
+    try {
+      const { serialNumber } = req.params;
+      const { companyId } = req.body;
+      if (!companyId) {
+        return res.status(400).json({ success: false, error: 'معرف المؤسسة (companyId) مطلوب' });
+      }
+
+      const compRes = await db.query('SELECT id, company_name, company_code FROM public.system_companies WHERE id = $1 OR company_code = $1 LIMIT 1', [companyId]);
+      if (compRes.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'المؤسسة غير موجودة بالنظام' });
+      }
+
+      const actualComp = compRes.rows[0];
+      const q = await db.query(
+        `UPDATE public.biometric_devices 
+         SET company_id = $1, company_code = $2, updated_at = CURRENT_TIMESTAMP 
+         WHERE serial_number = $3 RETURNING *`,
+        [actualComp.id, actualComp.company_code, serialNumber]
+      );
+
+      if (q.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'جهاز البصمة غير مسجل بالنظام' });
+      }
+
+      console.log(`[Biometric Multi-Tenant] 🔄 تم نقل وتخصيص الجهاز (${serialNumber}) إلى المؤسسة: ${actualComp.company_name} (${actualComp.company_code})`);
+      res.json({ success: true, message: `تم تخصيص الجهاز للمؤسسة (${actualComp.company_name}) بنجاح`, device: q.rows[0] });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -4902,21 +5527,33 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 4. جلب سجلات البصمات الحية الأخيرة
+  // 4. جلب سجلات البصمات الحية الأخيرة (Scoped by Tenant)
   app.get('/api/biometrics/logs', async (req, res) => {
     try {
+      const ctx = getBiometricTenantContext(req);
       const limit = parseInt(req.query.limit || '100', 10);
-      const q = await db.query(
-        `SELECT 
+      let query = `
+        SELECT 
            p.*,
+           c.company_name,
+           c.company_code,
            TO_CHAR(p.punch_time, 'YYYY-MM-DD') as punch_date,
            TO_CHAR(p.punch_time, 'HH24:MI:SS') as punch_time_str,
            TO_CHAR(p.punch_time, 'YYYY-MM-DD HH24:MI:SS') as punch_time_formatted
          FROM public.biometric_raw_punches p
-         ORDER BY p.punch_time DESC 
-         LIMIT $1`,
-        [limit]
-      );
+         LEFT JOIN public.system_companies c ON p.company_id = c.id
+      `;
+      const params = [];
+      if (!ctx.isSuperAdmin || req.query.filter_by_company === 'true') {
+        query += ' WHERE p.company_id = $1';
+        params.push(ctx.companyId);
+        query += ' ORDER BY p.punch_time DESC LIMIT $2';
+        params.push(limit);
+      } else {
+        query += ' ORDER BY p.punch_time DESC LIMIT $1';
+        params.push(limit);
+      }
+      const q = await db.query(query, params);
       res.json({ success: true, logs: q.rows || [] });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -5231,42 +5868,47 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   // 5. ربط أو تحديث رقم PIN الموظف على الماكينة (وخدمة طلبات تعديل بصمة جهاز البصمة)
   const handleMapPin = async (req, res) => {
     try {
-      const { employeeId, pin, notes, branchId, employeeName, updateRawPunches } = req.body;
+      const ctx = getBiometricTenantContext(req);
+      const { employeeId, pin, notes, branchId, employeeName, updateRawPunches, companyId } = req.body;
+      const compId = companyId || ctx.companyId || 'comp_primary_default';
+
       if (!employeeId || !pin) {
         return res.status(400).json({ success: false, error: 'employeeId and pin are required' });
       }
 
       const cleanEmpId = String(employeeId);
       const cleanPin = String(pin).trim();
-      const id = `map_${cleanEmpId}_${Date.now()}`;
+      const id = `map_${compId}_${cleanEmpId}_${Date.now()}`;
 
-      // 1. تحديث الملف البيومتري المركزي للموظف
+      // 1. تحديث الملف البيومتري المركزي للموظف في نطاق المؤسسة
       const q = await db.query(
-        `INSERT INTO public.employee_biometric_profiles (id, employee_id, device_user_pin, notes, updated_at)
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
-         ON CONFLICT (employee_id) DO UPDATE SET
+        `INSERT INTO public.employee_biometric_profiles (id, company_id, employee_id, device_user_pin, notes, updated_at)
+         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+         ON CONFLICT (company_id, employee_id) DO UPDATE SET
            device_user_pin = EXCLUDED.device_user_pin,
            notes = EXCLUDED.notes,
            updated_at = CURRENT_TIMESTAMP
          RETURNING *`,
-        [id, cleanEmpId, cleanPin, notes || 'تم الربط عبر طلب تعديل بصمة جهاز البصمة']
+        [id, compId, cleanEmpId, cleanPin, notes || 'تم الربط عبر طلب تعديل بصمة جهاز البصمة']
       );
 
       // 2. تحديث جدول PIN الفروع إن وُجد
       if (branchId) {
         try {
           await db.query(
-            `INSERT INTO public.employee_branch_pins (employee_id, branch_id, device_user_pin, updated_at)
-             VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
-             ON CONFLICT (employee_id, branch_id) DO UPDATE SET
+            `INSERT INTO public.employee_branch_pins (employee_id, branch_id, device_user_pin, company_id, updated_at)
+             VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+             ON CONFLICT (company_id, employee_id, branch_id) DO UPDATE SET
                device_user_pin = EXCLUDED.device_user_pin,
                updated_at = CURRENT_TIMESTAMP`,
-            [cleanEmpId, String(branchId), cleanPin]
+            [cleanEmpId, String(branchId), cleanPin, compId]
           );
-        } catch (_) {}
+        } catch (uErr) {
+          console.warn('⚠️ [Biometric Branch Pin Upsert Warn]:', uErr.message); // intentional: safe pin update
+        }
       }
 
-      // 3. تسوية حركات البصمة الخام غير المعرفة السابقة لهذا الـ PIN
+      // 3. تسوية حركات البصمة الخام غير المعرفة السابقة لهذا الـ PIN في هذه المؤسسة حصراً
       if (updateRawPunches !== false) {
         try {
           await db.query(
@@ -5275,10 +5917,12 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
                  employee_name = COALESCE($2, employee_name),
                  process_status = 'PROCESSED',
                  process_notes = 'تمت التسوية بأثر رجعي عبر اعتماد تعديل بصمة جهاز البصمة'
-             WHERE device_user_pin = $3 AND (process_status = 'UNMAPPED' OR employee_id IS NULL)`,
-            [cleanEmpId, employeeName || null, cleanPin]
+             WHERE device_user_pin = $3 AND company_id = $4 AND (process_status = 'UNMAPPED' OR employee_id IS NULL)`,
+            [cleanEmpId, employeeName || null, cleanPin, compId]
           );
-        } catch (_) {}
+        } catch (pErr) {
+          console.warn('⚠️ [Biometric Raw Punch Remap Warn]:', pErr.message); // intentional: safe punch remap
+        }
       }
 
       res.json({ success: true, profile: q.rows[0] });
@@ -5316,10 +5960,19 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 6. قائمة ملفات البصمات الحالية
+  // 6. قائمة ملفات البصمات الحالية (Scoped by Tenant)
   app.get('/api/biometrics/profiles', async (req, res) => {
     try {
-      const q = await db.query('SELECT * FROM public.employee_biometric_profiles ORDER BY created_at DESC');
+      const ctx = getBiometricTenantContext(req);
+      let query = 'SELECT * FROM public.employee_biometric_profiles';
+      const params = [];
+      if (!ctx.isSuperAdmin || req.query.filter_by_company === 'true') {
+        query += ' WHERE company_id = $1';
+        params.push(ctx.companyId);
+      }
+      query += ' ORDER BY created_at DESC';
+
+      const q = await db.query(query, params);
       res.json({ success: true, profiles: q.rows || [] });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -5367,11 +6020,14 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   app.post('/api/biometrics/sync-time/:serialNumber', async (req, res) => {
     try {
       const { serialNumber } = req.params;
-      const now = new Date();
-      const timeStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-      const cmd = `C:1:SET OPTIONS DateTime=${timeStr}`;
-      queueDeviceCommand(serialNumber, cmd);
-      res.json({ success: true, message: `Command queued for ${serialNumber}`, command: cmd });
+      const nowEgypt = getEgyptDateTime();
+      queueTimeSyncCommand(serialNumber, nowEgypt, activeBiometricTimeZoneOffset);
+      res.json({
+        success: true,
+        message: `تم إرسال أمر مزامنة التوقيت للجهاز (${serialNumber}) بنجاح`,
+        targetTime: nowEgypt,
+        timeZoneOffset: activeBiometricTimeZoneOffset
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -5382,7 +6038,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     try {
       try {
         await db.query(`DELETE FROM public.biometric_device_users WHERE device_user_pin LIKE '%:%' OR device_user_pin LIKE '%-%' OR device_user_pin !~ '^\\d+$'`);
-      } catch (_) {}
+      } catch (_) { /* intentional: safe historical pin cleanup */ }
 
       const q = await db.query(
         `SELECT u.*, 
@@ -5413,7 +6069,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       // تنظيف تلقائي استباقي لأي مستخدمين وهميين ناتجين عن طوابع زمنية OPLOG السابقة
       try {
         await db.query(`DELETE FROM public.biometric_device_users WHERE device_user_pin LIKE '%:%' OR device_user_pin LIKE '%-%' OR device_user_pin !~ '^\\d+$'`);
-      } catch (cleanErr) {}
+      } catch (cleanErr) { /* intentional: safe historical pin cleanup */ }
 
       let usersQ = await db.query(
         `SELECT u.*, 
@@ -6091,11 +6747,256 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   }
 
+  // 💬 إرسال رسائل الواتساب الثلاثية الفورية عند تأكيد الانتداب (الموظف، مدير الفرع الأصلي، مدير الفرع المستضيف، الإدارة)
+  async function sendThreePartySecondmentWhatsAppAlert({ secondment, emp, homeBranch, targetBranch, state }) {
+    try {
+      const org = state?.orgSettings || {};
+      const companyName = org.companyName || org.orgName || 'مجموعة الصيدليات';
+      const empName = emp?.name || secondment?.employeeName || 'الموظف';
+      const empCode = emp?.code || secondment?.employeeCode || '';
+      const empJob = emp?.jobTitle || 'موظف';
+      const homeBName = homeBranch?.name || secondment?.homeBranchName || 'الفرع الأساسي';
+      const targetBName = targetBranch?.name || secondment?.targetBranchName || 'الفرع المستضيف';
+      const startDate = secondment?.startDate || getEgyptDate();
+      const endDate = secondment?.endDate ? secondment.endDate : (secondment?.assignmentType === 'open_ended' ? 'فترة مفتوحة مستمرة' : 'غير محدد');
+      const isFixed = secondment?.scheduleType === 'fixed';
+      const scheduleSummary = isFixed ? 'وردية محددة ملزمة (تحسب عليها التأخيرات)' : 'مواعيد متغيرة (ساعات عمل فعلية)';
+
+      // 1. رسالة الموظف المنتدب
+      const empPhone = emp?.phone || emp?.whatsapp || emp?.mobile;
+      if (empPhone) {
+        const empMsg =
+          `📋 *إشعار قرار انتداب إداري رسمي*\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `عزيزنا الزميل/ة: *${empName}* (${empJob})\n` +
+          `نحيطكم علماً بصدور قرار إداري بانتدابكم مؤقتاً:\n` +
+          `🏢 *الفرع المنتدب إليه:* *${targetBName}*\n` +
+          `🏛️ *الفرع الأساسي:* ${homeBName}\n` +
+          `📅 *فترة الانتداب:* من *${startDate}* وحتى *${endDate}*\n` +
+          `⚙️ *نظام الدوام:* ${scheduleSummary}\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `🧬 *تعليمات الحضور والبصمة:*\n` +
+          `• تم إرسال وتفعيل بيانات بصمتكم على جهاز بصمة *${targetBName}*.\n` +
+          `• يُتاح لكم الدوام التبادلي وتوثيق الحضور والانصراف بانتظام.\n` +
+          `• خاضع لسياسة ولوائح الصيدلية.\n\n` +
+          `مع تمنياتنا لكم بكامل التوفيق والتميز.\n` +
+          `🏢 *${companyName}*`;
+        await sendWhatsAppMessageDirect(empPhone, empMsg).catch(() => {});
+      }
+
+      // 2. رسالة مدير الفرع الأصلي (المُعير)
+      const homeManagerPhone = homeBranch?.managerPhone || homeBranch?.phone;
+      if (homeManagerPhone) {
+        const homeMsg =
+          `🏢 *إشعار إداري: قرار انتداب موظف من فرعكم*\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `الزميل مدير *${homeBName}* المحترم،\n` +
+          `نحيطكم علماً بصدور قرار انتداب مؤقت للزميل:\n` +
+          `👤 *الموظف:* *${empName}* (كود: ${empCode})\n` +
+          `🏢 *الفرع المنتدب إليه:* *${targetBName}*\n` +
+          `📅 *الفترة:* من *${startDate}* إلى *${endDate}*\n` +
+          `📝 *سبب الانتداب:* ${secondment?.reason || 'تغطية متطلبات العمل'}\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `📌 بصمة الموظف تظل فعالة بفرعكم لدعم الدوام التبادلي والشفتات المشتركة.\n` +
+          `🏢 *${companyName} - إدارة الموارد البشرية*`;
+        await sendWhatsAppMessageDirect(homeManagerPhone, homeMsg).catch(() => {});
+      }
+
+      // 3. رسالة مدير الفرع المستضيف (المستقبل)
+      const targetManagerPhone = targetBranch?.managerPhone || targetBranch?.phone;
+      if (targetManagerPhone) {
+        const targetMsg =
+          `🏢 *إشعار إداري: استضافة موظف منتدب لفرعكم*\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `الزميل مدير *${targetBName}* المحترم،\n` +
+          `نحيطكم علماً بانضمام الزميل لفرعكم على سبيل الانتداب:\n` +
+          `👤 *الموظف:* *${empName}* (كود: ${empCode} - ${empJob})\n` +
+          `🏛️ *معار من فرع:* ${homeBName}\n` +
+          `📅 *فترة الانتداب:* من *${startDate}* إلى *${endDate}*\n` +
+          `⚙️ *نظام العمل:* ${scheduleSummary}\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `🧬 تم تفعيل بصمة الزميل تلقائياً على ماكينة بصمة فرعكم لتسجيل الحضور والانصراف.\n` +
+          `🏢 *${companyName} - إدارة الموارد البشرية*`;
+        await sendWhatsAppMessageDirect(targetManagerPhone, targetMsg).catch(() => {});
+      }
+
+      // 4. نسخة المراقبة (الإدارة العامة / المالك)
+      const alertConfig = org.biometricWhatsAppAlerts || {};
+      const ownerPhone = alertConfig.ownerWhatsAppNumber || alertConfig.recipientPhones?.[0] || org.ownerPhone || org.adminPhone;
+      if (ownerPhone && ownerPhone !== empPhone && ownerPhone !== homeManagerPhone && ownerPhone !== targetManagerPhone) {
+        const ownerMsg =
+          `🚨 *تنبيه إداري: إصدار قرار انتداب بين الفروع*\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+          `👤 *الموظف:* ${empName} (كود: ${empCode})\n` +
+          `🏛️ *من:* ${homeBName} ➔ 🏢 *إلى:* ${targetBName}\n` +
+          `📅 *الفترة:* ${startDate} إلى ${endDate}\n` +
+          `📝 *السبب:* ${secondment?.reason || 'تغطية العمل'}\n` +
+          `🧬 *حالة البصمة:* تم إرسال أمر المزامنة التلقائية للأجهزة بنجاح.`;
+        await sendWhatsAppMessageDirect(ownerPhone, ownerMsg).catch(() => {});
+      }
+    } catch (e) {
+      console.warn('[WhatsApp Secondment Alert] Error:', e.message);
+    }
+  }
+
+  // 💬 إرسال رسائل الواتساب الثلاثية الفورية عند اعتماد أو جدولة النقل النهائي (الموظف، مدير الفرع القديم، مدير الفرع الجديد، الإدارة)
+  async function sendThreePartyPermanentTransferWhatsAppAlert({ employee, oldBranch, targetBranch, transferDate, notes, state, isScheduled = false }) {
+    try {
+      const org = state?.orgSettings || {};
+      const companyName = org.companyName || org.orgName || 'مجموعة الصيدليات';
+      const empName = employee?.name || 'الموظف';
+      const empCode = employee?.code || '';
+      const empJob = employee?.jobTitle || 'موظف';
+      const oldBName = oldBranch?.name || employee?.previousBranchName || 'الفرع السابق';
+      const targetBName = targetBranch?.name || employee?.branchName || 'الفرع الجديد';
+      const dateStr = transferDate || getEgyptDate();
+
+      // 1. رسالة الموظف المنقول نهائياً
+      const empPhone = employee?.phone || employee?.whatsapp || employee?.mobile;
+      if (empPhone) {
+        const empMsg = isScheduled
+          ? `📋 *قرار إداري رسمي: جدولة النقل النهائي بين الفروع*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `عزيزنا الزميل/ة: *${empName}* (${empJob})\n` +
+            `نحيطكم علماً بصدور قرار إداري بجدولة نقلكم نهائياً:\n` +
+            `🏢 *الفرع الجديد المعتمد:* *${targetBName}*\n` +
+            `🏛️ *الفرع الحالي:* ${oldBName}\n` +
+            `📅 *تاريخ نفاذ النقل المقرر:* *${dateStr}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🧬 *تعليمات الحضور والبصمة:*\n` +
+            `• ستستمرون بالعمل في فرعكم الحالي بصورة طبيعية حتى حلول تاريخ النقل المقرر.\n` +
+            `• في صباح يوم (${dateStr})، سيتم تفعيل بصمتكم تلقائياً على جهاز بصمة *${targetBName}* وإيقافها بالفرع السابق مع الاحتفاظ التام بكافة مستحقاتكم.\n\n` +
+            `مع أطيب تمنياتنا لكم بمسيرة مهنية موفقة.\n` +
+            `🏢 *${companyName}*`
+          : `📋 *قرار إداري رسمي: اعتماد النقل النهائي بين الفروع*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `عزيزنا الزميل/ة: *${empName}* (${empJob})\n` +
+            `نحيطكم علماً بصدور قرار إداري بنقلكم نهائياً:\n` +
+            `🏢 *الفرع الجديد المعتمد:* *${targetBName}*\n` +
+            `🏛️ *الفرع السابق:* ${oldBName}\n` +
+            `📅 *تاريخ سريان النقل:* *${dateStr}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🧬 *تعليمات الحضور والبصمة:*\n` +
+            `• تم تفعيل بصمتكم رسمياً على جهاز بصمة *${targetBName}*.\n` +
+            `• تم إيقاف بصمتكم بالفرع السابق مع الاحتفاظ التام بكافة مستحقاتكم وسجلاتكم السابقة.\n\n` +
+            `مع أطيب تمنياتنا لكم بمسيرة مهنية موفقة في فرعكم الجديد.\n` +
+            `🏢 *${companyName}*`;
+        await sendWhatsAppMessageDirect(empPhone, empMsg).catch(() => {});
+      }
+
+      // 2. رسالة مدير الفرع القديم (إخلاء طرف أو جدولة نقل)
+      const oldManagerPhone = oldBranch?.managerPhone || oldBranch?.phone;
+      if (oldManagerPhone) {
+        const oldMsg = isScheduled
+          ? `🏢 *إشعار إداري: جدولة نقل نهائي لموظف*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `الزميل مدير *${oldBName}* المحترم،\n` +
+            `نحيطكم علماً بأنه قد تمت جدولة النقل النهائي للزميل:\n` +
+            `👤 *الموظف:* *${empName}* (كود: ${empCode})\n` +
+            `🏢 *الفرع المنقول إليه:* *${targetBName}*\n` +
+            `📅 *تاريخ السريان المقرر:* *${dateStr}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `⏳ يستمر الموظف بالعمل بفرعكم حتى تاريخ السريان، وسيتم تحويل بصمته تلقائياً بالموعد المحدد.\n` +
+            `🏢 *${companyName} - إدارة الموارد البشرية*`
+          : `🏢 *إشعار إداري: إخلاء طرف ونقل نهائي لموظف*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `الزميل مدير *${oldBName}* المحترم،\n` +
+            `نحيطكم علماً بأنه قد تم اعتماد النقل النهائي للزميل:\n` +
+            `👤 *الموظف:* *${empName}* (كود: ${empCode})\n` +
+            `🏢 *منقول نهائياً إلى:* *${targetBName}*\n` +
+            `📅 *تاريخ السريان:* *${dateStr}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🔒 تم إيقاف بصمة الموظف تلقائياً من جهاز بصمة فرعكم، وكافة سجلاته وشفتاته السابقة محفوظة.\n` +
+            `🏢 *${companyName} - إدارة الموارد البشرية*`;
+        await sendWhatsAppMessageDirect(oldManagerPhone, oldMsg).catch(() => {});
+      }
+
+      // 3. رسالة مدير الفرع الجديد (استلام وتسكين)
+      const targetManagerPhone = targetBranch?.managerPhone || targetBranch?.phone;
+      if (targetManagerPhone) {
+        const targetMsg = isScheduled
+          ? `🏢 *إشعار إداري: جدولة انضمام موظف بالانتقال الدائم*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `الزميل مدير *${targetBName}* المحترم،\n` +
+            `نحيطكم علماً بجدولة انضمام الزميل لكادر فرعكم الدائم:\n` +
+            `👤 *الموظف:* *${empName}* (كود: ${empCode} - ${empJob})\n` +
+            `🏛️ *منقول من فرع:* ${oldBName}\n` +
+            `📅 *تاريخ بدء العمل المقرر:* *${dateStr}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🧬 سيتم إدراج بصمة الزميل على جهاز فرعكم آلياً في موعد السريان.\n` +
+            `🏢 *${companyName} - إدارة الموارد البشرية*`
+          : `🏢 *إشعار إداري: انضمام موظف بالانتقال الدائم لفرعكم*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `الزميل مدير *${targetBName}* المحترم،\n` +
+            `نحيطكم علماً بانضمام الزميل رسمياً لكادر فرعكم الدائم:\n` +
+            `👤 *الموظف:* *${empName}* (كود: ${empCode} - ${empJob})\n` +
+            `🏛️ *منقول من فرع:* ${oldBName}\n` +
+            `📅 *تاريخ بدء العمل:* *${dateStr}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🧬 تم تفعيل بصمة الزميل على جهاز بصمة فرعكم، وأصبح بإمكانه تسجيل الحضور والانصراف بانتظام.\n` +
+            `🏢 *${companyName} - إدارة الموارد البشرية*`;
+        await sendWhatsAppMessageDirect(targetManagerPhone, targetMsg).catch(() => {});
+      }
+
+      // 4. نسخة المراقبة (الإدارة / المالك)
+      const alertConfig = org.biometricWhatsAppAlerts || {};
+      const ownerPhone = alertConfig.ownerWhatsAppNumber || alertConfig.recipientPhones?.[0] || org.ownerPhone || org.adminPhone;
+      if (ownerPhone && ownerPhone !== empPhone && ownerPhone !== oldManagerPhone && ownerPhone !== targetManagerPhone) {
+        const ownerMsg = isScheduled
+          ? `🚨 *تنبيه إداري: جدولة نقل دائم بين الفروع*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 *الموظف:* ${empName} (كود: ${empCode})\n` +
+            `🏛️ *من:* ${oldBName} ➔ 🏢 *إلى:* ${targetBName}\n` +
+            `📅 *تاريخ السريان:* ${dateStr}\n` +
+            `⏳ الحالة: مجدول للتنفيذ الآلي في الموعد المحدد.`
+          : `🚨 *تنبيه إداري: اعتماد نقل دائم بين الفروع*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 *الموظف:* ${empName} (كود: ${empCode})\n` +
+            `🏛️ *من:* ${oldBName} ➔ 🏢 *إلى:* ${targetBName}\n` +
+            `📅 *تاريخ السريان:* ${dateStr}\n` +
+            `🔒 *أجهزة البصمة:* تم إلغاء البصمة بالفرع القديم وتفعيلها بالفرع الجديد بنجاح.`;
+        await sendWhatsAppMessageDirect(ownerPhone, ownerMsg).catch(() => {});
+      }
+    } catch (e) {
+      console.warn('[WhatsApp Transfer Alert] Error:', e.message);
+    }
+  }
+
+  function mapDbSecondmentToCamel(row) {
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      employeeId: row.employee_id,
+      employeeCode: row.employee_code,
+      employeeName: row.employee_name,
+      homeBranchId: row.home_branch_id,
+      homeBranchName: row.home_branch_name,
+      targetBranchId: row.target_branch_id,
+      targetBranchName: row.target_branch_name,
+      assignmentType: row.assignment_type || 'temporary',
+      startDate: row.start_date ? String(row.start_date).slice(0, 10) : '',
+      endDate: row.end_date ? String(row.end_date).slice(0, 10) : null,
+      scheduleType: row.schedule_type || 'variable',
+      schedule: typeof row.schedule === 'string' ? JSON.parse(row.schedule) : (row.schedule || null),
+      hourlyRate: parseFloat(row.hourly_rate) || 0,
+      secondmentAllowance: parseFloat(row.secondment_allowance) || 0,
+      allowanceType: row.allowance_type || 'monthly',
+      reason: row.reason || '',
+      notes: row.notes || '',
+      status: row.status || 'ACTIVE',
+      biometricSynced: Boolean(row.biometric_synced),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      recalledAt: row.recalled_at,
+      recallReason: row.recall_reason
+    };
+  }
+
   // 17.1 جلب قائمة الانتدابات
   app.get('/api/secondments', async (req, res) => {
     try {
       const q = await db.query('SELECT * FROM public.employee_secondments ORDER BY created_at DESC');
-      res.json({ success: true, secondments: q.rows || [] });
+      res.json({ success: true, secondments: (q.rows || []).map(mapDbSecondmentToCamel) });
     } catch (err) {
       try {
         const state = await getSettingsFromStorage(STORAGE_KEY);
@@ -6149,59 +7050,168 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
       // إذا كان نقل نهائي (Permanent Transfer)
       if (assignmentType === 'permanent_transfer') {
-        const updatedEmployees = employees.map(e => {
-          if (String(e.id) === String(emp.id)) {
-            return {
-              ...e,
-              branchId: targetBranchId,
-              branchName: targetBName,
-              previousBranchId: e.branchId,
-              previousBranchName: e.branchName,
-              transferredAt: new Date().toISOString()
-            };
+        const todayStr = getEgyptDate();
+        const isImmediate = !startDate || startDate <= todayStr;
+        const handoverHours = parseInt(body.handoverWindowHours) || 0;
+
+        if (isImmediate) {
+          let transferredEmp = null;
+          const updatedEmployees = employees.map(e => {
+            if (String(e.id) === String(emp.id)) {
+              const oldBranchId = e.branchId || hBranch?.id || '';
+              const oldBranchName = e.branchName || homeBName;
+              const archiveRecord = {
+                id: `arch_${oldBranchId}_${Date.now()}`,
+                branchId: oldBranchId,
+                branchName: oldBranchName,
+                transferredAt: new Date().toISOString(),
+                effectiveDate: startDate,
+                salary: e.salary,
+                hourlyRate: e.hourlyRate,
+                role: e.jobTitle || 'موظف',
+                reason: reason || 'نقل نهائي معتمد بين الفروع'
+              };
+              const nextArchived = Array.isArray(e.archivedBranchesDetails)
+                ? [archiveRecord, ...e.archivedBranchesDetails.filter(ab => String(ab.branchId) !== String(oldBranchId))]
+                : [archiveRecord];
+
+              transferredEmp = {
+                ...e,
+                branchId: targetBranchId,
+                branchName: targetBName,
+                previousBranchId: oldBranchId,
+                previousBranchName: oldBranchName,
+                archivedBranchesDetails: nextArchived,
+                branchesDetails: Array.isArray(e.branchesDetails)
+                  ? e.branchesDetails.filter(bd => String(bd.branchId) !== String(oldBranchId))
+                  : [],
+                transferredAt: new Date().toISOString()
+              };
+              return transferredEmp;
+            }
+            return e;
+          });
+
+          const newSecDoc = {
+            id: secId,
+            employeeId: emp.id,
+            employeeCode: emp.code,
+            employeeName: emp.name,
+            homeBranchId: hBranch?.id || emp.branchId,
+            homeBranchName: homeBName,
+            targetBranchId,
+            targetBranchName: targetBName,
+            assignmentType: 'permanent_transfer',
+            startDate,
+            endDate: null,
+            scheduleType: 'fixed',
+            reason: reason || 'نقل نهائي إلى الفرع',
+            notes,
+            handoverWindowHours: handoverHours,
+            status: 'TRANSFERRED',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
+
+          try {
+            await db.query(
+              `INSERT INTO public.employee_secondments
+               (id, employee_id, employee_code, employee_name, home_branch_id, home_branch_name, target_branch_id, target_branch_name, assignment_type, start_date, end_date, schedule_type, reason, notes, status, biometric_synced, handover_window_hours, old_device_revoked, transferred_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, CURRENT_TIMESTAMP)
+               ON CONFLICT (id) DO UPDATE SET status = 'TRANSFERRED', updated_at = CURRENT_TIMESTAMP`,
+              [secId, String(emp.id), emp.code, emp.name, String(hBranch?.id || emp.branchId), homeBName, String(targetBranchId), targetBName, 'permanent_transfer', startDate, null, 'fixed', reason, notes, 'TRANSFERRED', autoDispatchBiometrics, handoverHours, handoverHours === 0]
+            );
+          } catch (dbErr) { console.warn('⚠️ [Secondment Permanent Transfer Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
+
+          const updatedSecondments = [newSecDoc, ...(state.secondments || []).filter(s => String(s.id) !== String(secId))];
+          state.employees = updatedEmployees;
+          state.secondments = updatedSecondments;
+          await saveSettingsToStorage(STORAGE_KEY, state, 'permanent-transfer');
+
+          if (autoDispatchBiometrics) {
+            // 1. تفعيل في جهاز الفرع الجديد
+            await dispatchSecondmentToDevices({ employeeId: emp.id, targetBranchId, secondmentId: secId });
+            // 2. إذا كانت فترة التسليم فورية (0 ساعات)، يتم الإيقاف الفوري بالفرع السابق
+            if (handoverHours === 0 && (hBranch?.id || emp.branchId)) {
+              await revokeSecondmentFromDevices({ employeeId: emp.id, targetBranchId: hBranch?.id || emp.branchId });
+            }
           }
-          return e;
-        });
 
-        const newSecDoc = {
-          id: secId,
-          employeeId: emp.id,
-          employeeCode: emp.code,
-          employeeName: emp.name,
-          homeBranchId: hBranch?.id || emp.branchId,
-          homeBranchName: homeBName,
-          targetBranchId,
-          targetBranchName: targetBName,
-          assignmentType: 'permanent_transfer',
-          startDate,
-          endDate: null,
-          scheduleType: 'fixed',
-          reason: reason || 'نقل نهائي إلى الفرع',
-          notes,
-          status: 'TRANSFERRED',
-          createdAt: new Date().toISOString()
-        };
+          // إرسال رسائل الواتساب الثلاثية لقرار النقل النهائي
+          sendThreePartyPermanentTransferWhatsAppAlert({
+            employee: transferredEmp || { ...emp, branchId: targetBranchId, branchName: targetBName },
+            oldBranch: hBranch,
+            targetBranch: tBranch,
+            transferDate: startDate,
+            notes,
+            state,
+            isScheduled: false
+          });
 
-        const updatedSecondments = [newSecDoc, ...(state.secondments || [])];
-        state.employees = updatedEmployees;
-        state.secondments = updatedSecondments;
-        await saveSettingsToStorage(STORAGE_KEY, state, 'permanent-transfer');
+          if (io) {
+            io.emit('entity:changed', { entityType: 'employees', action: 'transferred', employee: transferredEmp });
+            io.emit('entity:changed', { entityType: 'secondments', entityId: secId, action: 'transferred', data: newSecDoc, secondment: newSecDoc });
+          }
+          return res.json({ success: true, secondment: newSecDoc, employee: transferredEmp, message: `تم نقل الموظف نهائياً إلى ${targetBName} بنجاح` });
+        } else {
+          // النقل المجدول لتاريخ مستقبلي: لا نغير فرع الموظف الآن، بل نجدوله
+          const scheduledSecDoc = {
+            id: secId,
+            employeeId: emp.id,
+            employeeCode: emp.code,
+            employeeName: emp.name,
+            homeBranchId: hBranch?.id || emp.branchId,
+            homeBranchName: homeBName,
+            targetBranchId,
+            targetBranchName: targetBName,
+            assignmentType: 'permanent_transfer',
+            startDate,
+            endDate: null,
+            scheduleType: 'fixed',
+            reason: reason || 'نقل نهائي مجدول',
+            notes,
+            handoverWindowHours: handoverHours,
+            status: 'SCHEDULED',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
 
-        try {
-          await db.query(
-            `INSERT INTO public.employee_secondments
-             (id, employee_id, employee_code, employee_name, home_branch_id, home_branch_name, target_branch_id, target_branch_name, assignment_type, start_date, end_date, schedule_type, reason, notes, status, biometric_synced)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-            [secId, String(emp.id), emp.code, emp.name, String(hBranch?.id || emp.branchId), homeBName, String(targetBranchId), targetBName, 'permanent_transfer', startDate, null, 'fixed', reason, notes, 'TRANSFERRED', autoDispatchBiometrics]
-          );
-        } catch (_) {}
+          try {
+            await db.query(
+              `INSERT INTO public.employee_secondments
+               (id, employee_id, employee_code, employee_name, home_branch_id, home_branch_name, target_branch_id, target_branch_name, assignment_type, start_date, end_date, schedule_type, reason, notes, status, biometric_synced, handover_window_hours, old_device_revoked)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+               ON CONFLICT (id) DO UPDATE SET status = 'SCHEDULED', updated_at = CURRENT_TIMESTAMP`,
+              [secId, String(emp.id), emp.code, emp.name, String(hBranch?.id || emp.branchId), homeBName, String(targetBranchId), targetBName, 'permanent_transfer', startDate, null, 'fixed', reason, notes, 'SCHEDULED', autoDispatchBiometrics, handoverHours, false]
+            );
+          } catch (dbErr) { console.warn('⚠️ [Secondment Scheduled Transfer DB Warn]:', dbErr.message); }
 
-        if (autoDispatchBiometrics) {
-          dispatchSecondmentToDevices({ employeeId: emp.id, targetBranchId, secondmentId: secId });
+          const updatedSecondments = [scheduledSecDoc, ...(state.secondments || []).filter(s => String(s.id) !== String(secId))];
+          state.secondments = updatedSecondments;
+          await saveSettingsToStorage(STORAGE_KEY, state, 'scheduled-transfer');
+
+          // إرسال إشعار الجدولة المسبق
+          sendThreePartyPermanentTransferWhatsAppAlert({
+            employee: emp,
+            oldBranch: hBranch,
+            targetBranch: tBranch,
+            transferDate: startDate,
+            notes: (notes ? notes + ' | ' : '') + 'قرار مجدول للتنفيذ الآلي بتاريخ ' + startDate,
+            state,
+            isScheduled: true
+          });
+
+          if (io) {
+            io.emit('entity:changed', { entityType: 'secondments', entityId: secId, action: 'scheduled', data: scheduledSecDoc, secondment: scheduledSecDoc });
+          }
+          return res.json({
+            success: true,
+            secondment: scheduledSecDoc,
+            employee: emp,
+            scheduled: true,
+            message: `تمت جدولة قرار النقل النهائي للزميل ${emp.name} إلى ${targetBName} ليُنفذ آلياً بتاريخ ${startDate}`
+          });
         }
-
-        if (io) io.emit('entity:changed', { entityType: 'secondments', action: 'transferred', secondment: newSecDoc });
-        return res.json({ success: true, secondment: newSecDoc, message: `تم نقل الموظف نهائياً إلى ${targetBName} بنجاح` });
       }
 
       // إذا كان انتداباً مؤقتاً أو مفتوحاً
@@ -6251,11 +7261,6 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         updatedRosters = [secRoster, ...updatedRosters.filter(r => r.id !== rosterId)];
       }
 
-      const updatedSecondments = [newSecDoc, ...(state.secondments || []).filter(s => s.id !== secId)];
-      state.secondments = updatedSecondments;
-      state.rosters = updatedRosters;
-      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-create');
-
       try {
         await db.query(
           `INSERT INTO public.employee_secondments
@@ -6263,13 +7268,27 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
           [secId, String(emp.id), emp.code, emp.name, String(hBranch?.id || emp.branchId), homeBName, String(targetBranchId), targetBName, assignmentType, startDate, endDate, scheduleType, schedule ? JSON.stringify(schedule) : null, parseFloat(hourlyRate) || 0, parseFloat(secondmentAllowance) || 0, allowanceType, reason, notes, 'ACTIVE', autoDispatchBiometrics]
         );
-      } catch (_) {}
+      } catch (dbErr) { console.warn('⚠️ [Secondment Insert Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
+
+      const updatedSecondments = [newSecDoc, ...(state.secondments || []).filter(s => s.id !== secId)];
+      state.secondments = updatedSecondments;
+      state.rosters = updatedRosters;
+      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-create');
 
       if (autoDispatchBiometrics) {
         dispatchSecondmentToDevices({ employeeId: emp.id, targetBranchId, secondmentId: secId });
       }
 
-      if (io) io.emit('entity:changed', { entityType: 'secondments', action: 'created', secondment: newSecDoc });
+      // إرسال رسائل الواتساب الثلاثية الفورية لقرار الانتداب
+      sendThreePartySecondmentWhatsAppAlert({
+        secondment: newSecDoc,
+        emp,
+        homeBranch: hBranch,
+        targetBranch: tBranch,
+        state
+      });
+
+      if (io) io.emit('entity:changed', { entityType: 'secondments', entityId: secId, action: 'created', data: newSecDoc, secondment: newSecDoc });
       res.json({ success: true, secondment: newSecDoc, message: `تم تسجيل انتداب الموظف إلى ${targetBName} بنجاح` });
     } catch (err) {
       console.error('Error creating secondment:', err);
@@ -6305,9 +7324,6 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         return s;
       });
 
-      state.secondments = updatedSecondments;
-      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-recall');
-
       try {
         await db.query(
           `UPDATE public.employee_secondments
@@ -6315,14 +7331,17 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
            WHERE id = $2`,
           [recallReason || 'استدعاء إداري مبكر', secondmentId]
         );
-      } catch (_) {}
+      } catch (dbErr) { console.warn('⚠️ [Secondment Recall Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
+
+      state.secondments = updatedSecondments;
+      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-recall');
 
       await revokeSecondmentFromDevices({
         employeeId: targetSec.employeeId,
         targetBranchId: targetSec.targetBranchId
       });
 
-      if (io) io.emit('entity:changed', { entityType: 'secondments', action: 'recalled', secondmentId });
+      if (io) io.emit('entity:changed', { entityType: 'secondments', entityId: secondmentId, action: 'recalled', data: { id: secondmentId, status: 'RECALLED', recalledAt: new Date().toISOString(), recallReason: recallReason || 'استدعاء إداري مبكر للفرع الأساسي' }, secondmentId });
       res.json({ success: true, message: 'تم استدعاء الموظف بنجاح وإيقاف صلاحية البصمة بالفرع المستضيف' });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -6353,9 +7372,6 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         return s;
       });
 
-      state.secondments = updatedSecondments;
-      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-extend');
-
       try {
         await db.query(
           `UPDATE public.employee_secondments
@@ -6363,22 +7379,612 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
            WHERE id = $2`,
           [newEndDate, secondmentId]
         );
-      } catch (_) {}
+      } catch (dbErr) { console.warn('⚠️ [Secondment Extension Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
 
-      if (io) io.emit('entity:changed', { entityType: 'secondments', action: 'extended', secondmentId, newEndDate });
+      state.secondments = updatedSecondments;
+      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-extend');
+
+      if (io) io.emit('entity:changed', { entityType: 'secondments', entityId: secondmentId, action: 'extended', data: { id: secondmentId, endDate: newEndDate, status: 'ACTIVE' }, secondmentId, newEndDate });
       res.json({ success: true, message: `تم تمديد الانتداب بنجاح حتى ${newEndDate}` });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 17.5 الفاحص الآلي لانتهاء فترات الانتداب (Automated Expiry Watchdog)
+  // 17.5 تعديل بيانات وتاريخ الانتداب القائم
+  app.put('/api/secondments/:id', async (req, res) => {
+    try {
+      const secondmentId = req.params.id;
+      const body = req.body || {};
+      const {
+        startDate,
+        endDate,
+        assignmentType = 'temporary',
+        scheduleType = 'variable',
+        schedule = null,
+        hourlyRate = 0,
+        secondmentAllowance = 0,
+        allowanceType = 'monthly',
+        reason = '',
+        notes = ''
+      } = body;
+
+      if (!secondmentId) {
+        return res.status(400).json({ success: false, error: 'معرف الانتداب مطلوب' });
+      }
+
+      const state = await getSettingsFromStorage(STORAGE_KEY);
+      const secondments = state.secondments || [];
+      const idx = secondments.findIndex(s => String(s.id) === String(secondmentId));
+      if (idx === -1) {
+        return res.status(404).json({ success: false, error: 'سجل الانتداب غير موجود' });
+      }
+
+      const existingSec = secondments[idx];
+      const updatedSec = {
+        ...existingSec,
+        startDate: startDate || existingSec.startDate,
+        endDate: assignmentType === 'open_ended' ? null : (endDate !== undefined ? endDate : existingSec.endDate),
+        assignmentType,
+        scheduleType,
+        schedule: scheduleType === 'fixed' ? (schedule || existingSec.schedule) : null,
+        hourlyRate: parseFloat(hourlyRate) || 0,
+        secondmentAllowance: parseFloat(secondmentAllowance) || 0,
+        allowanceType,
+        reason: reason !== undefined ? reason : existingSec.reason,
+        notes: notes !== undefined ? notes : existingSec.notes,
+        updatedAt: new Date().toISOString()
+      };
+
+      secondments[idx] = updatedSec;
+      state.secondments = secondments;
+
+      // تحديث أو إزالة الروستر المرتبط إذا تغير نظام الدوام
+      if (Array.isArray(state.rosters)) {
+        if (scheduleType === 'fixed' && updatedSec.schedule) {
+          const monthKey = (updatedSec.startDate || '').slice(0, 7);
+          const rId = `roster_sec_${updatedSec.employeeId}_${updatedSec.targetBranchId}_${monthKey}`;
+          const existingRosterIdx = state.rosters.findIndex(r => r && (r.id === rId || r.secondmentId === secondmentId));
+          const newRosterObj = {
+            id: rId,
+            employeeId: updatedSec.employeeId,
+            employeeCode: updatedSec.employeeCode,
+            employeeName: updatedSec.employeeName,
+            branchId: updatedSec.targetBranchId,
+            branchName: updatedSec.targetBranchName,
+            month: monthKey,
+            isSecondmentRoster: true,
+            secondmentId,
+            schedule: updatedSec.schedule,
+            status: 'approved',
+            adminApproved: true,
+            updatedAt: new Date().toISOString()
+          };
+          if (existingRosterIdx >= 0) {
+            state.rosters[existingRosterIdx] = newRosterObj;
+          } else {
+            state.rosters.push(newRosterObj);
+          }
+        } else if (scheduleType === 'variable') {
+          state.rosters = state.rosters.filter(r => r && r.secondmentId !== secondmentId);
+        }
+      }
+
+      try {
+        await db.query(
+          `UPDATE public.employee_secondments
+           SET start_date = $1, end_date = $2, assignment_type = $3, schedule_type = $4,
+               schedule = $5, hourly_rate = $6, secondment_allowance = $7, allowance_type = $8,
+               reason = $9, notes = $10, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $11`,
+          [
+            updatedSec.startDate,
+            updatedSec.endDate,
+            assignmentType,
+            scheduleType,
+            updatedSec.schedule ? JSON.stringify(updatedSec.schedule) : null,
+            updatedSec.hourlyRate,
+            updatedSec.secondmentAllowance,
+            allowanceType,
+            updatedSec.reason,
+            updatedSec.notes,
+            secondmentId
+          ]
+        );
+      } catch (dbErr) { console.warn('⚠️ [Secondment Update Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
+
+      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-update');
+
+      if (io) io.emit('entity:changed', { entityType: 'secondments', entityId: secondmentId, action: 'updated', data: updatedSec, secondment: updatedSec });
+      res.json({ success: true, secondment: updatedSec, message: 'تم تحديث بيانات الانتداب بنجاح' });
+    } catch (err) {
+      console.error('Error updating secondment:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 17.6 الحذف المنطقي الآمن للانتداب (Soft Delete & Device Revoke)
+  app.delete('/api/secondments/:id', async (req, res) => {
+    try {
+      const secondmentId = req.params.id;
+      if (!secondmentId) {
+        return res.status(400).json({ success: false, error: 'معرف الانتداب مطلوب' });
+      }
+
+      const state = await getSettingsFromStorage(STORAGE_KEY);
+      const secondments = state.secondments || [];
+      const targetSec = secondments.find(s => String(s.id) === String(secondmentId));
+
+      if (!targetSec) {
+        return res.status(404).json({ success: false, error: 'سجل الانتداب غير موجود' });
+      }
+
+      // إلغاء الانتداب منطقياً من الحالة
+      const updatedSecondments = secondments.filter(s => String(s.id) !== String(secondmentId));
+      state.secondments = updatedSecondments;
+
+      // سحب أي روستر مرتبط بهذا الانتداب
+      if (Array.isArray(state.rosters)) {
+        state.rosters = state.rosters.filter(r => r && r.secondmentId !== secondmentId);
+      }
+
+      try {
+        await db.query(
+          `UPDATE public.employee_secondments
+           SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [secondmentId]
+        );
+      } catch (dbErr) { console.warn('⚠️ [Secondment Delete Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
+
+      await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-delete');
+
+      // إرسال أمر فوري لإلغاء وتعطيل البصمة بالفرع المستهدف
+      await revokeSecondmentFromDevices({
+        employeeId: targetSec.employeeId,
+        targetBranchId: targetSec.targetBranchId
+      });
+
+      if (io) io.emit('entity:changed', { entityType: 'secondments', entityId: secondmentId, action: 'deleted', secondmentId });
+      res.json({ success: true, message: 'تم إلغاء الانتداب وسحب البصمة من جهاز الفرع بنجاح' });
+    } catch (err) {
+      console.error('Error deleting secondment:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 17.7 استخراج ملخص حساب الموظف بالفرع القديم قبل النقل النهائي (Settlement Review)
+  app.get('/api/secondments/:id/settlement-review', async (req, res) => {
+    try {
+      const secondmentId = req.params.id;
+      const state = await getSettingsFromStorage(STORAGE_KEY);
+      const employees = state.employees || [];
+      const branches = state.branches || [];
+      const secondments = state.secondments || [];
+
+      let targetSec = secondments.find(s => String(s.id) === String(secondmentId));
+      let emp = null;
+      let homeBranch = null;
+      let targetBranch = null;
+
+      if (targetSec) {
+        emp = employees.find(e => String(e.id) === String(targetSec.employeeId) || (e.code && String(e.code) === String(targetSec.employeeCode)));
+        homeBranch = branches.find(b => String(b.id) === String(targetSec.homeBranchId || emp?.branchId));
+        targetBranch = branches.find(b => String(b.id) === String(targetSec.targetBranchId));
+      } else {
+        // دعم البحث بـ Query Params
+        const { employeeId, targetBranchId } = req.query;
+        if (employeeId) {
+          emp = employees.find(e => String(e.id) === String(employeeId) || (e.code && String(e.code) === String(employeeId)));
+          if (emp) {
+            homeBranch = branches.find(b => String(b.id) === String(emp.branchId));
+            targetBranch = branches.find(b => String(b.id) === String(targetBranchId));
+          }
+        }
+      }
+
+      if (!emp) {
+        return res.status(404).json({ success: false, error: 'الموظف غير موجود بالنظام' });
+      }
+
+      const oldBranchId = String(homeBranch?.id || emp.branchId || '');
+      const shifts = state.shifts || [];
+      const currentMonthStr = getEgyptDate().slice(0, 7);
+
+      // استخراج الشفتات المنجزة بالفرع القديم للشهر الحالي
+      const oldBranchShifts = shifts.filter(s => {
+        if (!s || !s.date || !s.date.startsWith(currentMonthStr)) return false;
+        const matchEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+        if (!matchEmp) return false;
+        return String(s.branchId || emp.branchId) === oldBranchId;
+      });
+
+      const totalOldBranchHours = oldBranchShifts.reduce((acc, s) => {
+        const h = parseFloat(s.hours || s.actualWorkedHours || s.regularHours) || 0;
+        return acc + h;
+      }, 0);
+
+      // حساب أجر الساعة الأساسي
+      const baseSal = parseFloat(emp.salary) || 0;
+      const workDays = parseFloat(emp.workDaysPerMonth || emp.workDays) || 26;
+      const workHours = parseFloat(emp.workHoursPerDay || emp.workHours) || 8;
+      const hourlyRate = baseSal >= 200 ? (workDays > 0 ? (baseSal / workDays) / workHours : 0) : baseSal;
+      const accruedOldBranchPay = Math.round(totalOldBranchHours * hourlyRate * 100) / 100;
+
+      // السلف والخصومات المعلقة
+      const adjustments = state.adjustments || [];
+      const empAdjustments = adjustments.filter(a => {
+        if (!a) return false;
+        const matchEmp = String(a.employeeId) === String(emp.id) || (emp.code && String(a.employeeCode) === String(emp.code));
+        if (!matchEmp) return false;
+        return a.date && a.date.startsWith(currentMonthStr);
+      });
+
+      const totalLoans = empAdjustments
+        .filter(a => a.type === 'loan' || a.type === 'advance')
+        .reduce((sum, a) => sum + (parseFloat(a.amount) || 0), 0);
+
+      const totalDeductions = empAdjustments
+        .filter(a => a.type === 'deduction' || a.type === 'penalty')
+        .reduce((sum, a) => sum + (parseFloat(a.amount) || 0), 0);
+
+      res.json({
+        success: true,
+        settlement: {
+          employeeId: emp.id,
+          employeeCode: emp.code,
+          employeeName: emp.name,
+          jobTitle: emp.jobTitle || 'موظف',
+          currentSalary: baseSal,
+          hourlyRate: Math.round(hourlyRate * 100) / 100,
+          workDaysPerMonth: workDays,
+          workHoursPerDay: workHours,
+          annualLeaveBalance: emp.annualLeaveBalance || 21,
+          oldBranchId,
+          oldBranchName: homeBranch?.name || emp.branchName || 'الفرع السابق',
+          targetBranchId: targetBranch?.id || targetSec?.targetBranchId || '',
+          targetBranchName: targetBranch?.name || targetSec?.targetBranchName || 'الفرع المستهدف',
+          currentMonth: currentMonthStr,
+          oldBranchShiftsCount: oldBranchShifts.length,
+          totalOldBranchHours: Math.round(totalOldBranchHours * 100) / 100,
+          accruedOldBranchPay,
+          totalLoans,
+          totalDeductions,
+          secondmentId: targetSec?.id || null
+        }
+      });
+    } catch (err) {
+      console.error('Error fetching settlement review:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 17.8 تأكيد النقل النهائي وترحيل الحساب وإيقاف بصمة الفرع القديم
+  app.post('/api/secondments/transfer-confirm', async (req, res) => {
+    try {
+      const {
+        secondmentId,
+        employeeId,
+        targetBranchId,
+        effectiveDate,
+        newSalary,
+        newHourlyRate,
+        notes = ''
+      } = req.body || {};
+
+      if (!employeeId || !targetBranchId) {
+        return res.status(400).json({ success: false, error: 'الموظف والفرع المنقول إليه إلزاميان' });
+      }
+
+      const state = await getSettingsFromStorage(STORAGE_KEY);
+      const employees = state.employees || [];
+      const branches = state.branches || [];
+      const secondments = state.secondments || [];
+
+      const empIdx = employees.findIndex(e => String(e.id) === String(employeeId) || (e.code && String(e.code) === String(employeeId)));
+      if (empIdx === -1) {
+        return res.status(404).json({ success: false, error: 'الموظف غير موجود بالنظام' });
+      }
+
+      const emp = employees[empIdx];
+      const oldBranchId = String(emp.branchId || '');
+      const oldBranch = branches.find(b => String(b.id) === oldBranchId);
+      const targetBranch = branches.find(b => String(b.id) === String(targetBranchId));
+      const targetBName = targetBranch?.name || 'الفرع الجديد';
+      const oldBName = oldBranch?.name || emp.branchName || 'الفرع السابق';
+      const transferDate = effectiveDate || getEgyptDate();
+
+      // 1. تحديث الفرع الأساسي للموظف وأرشفة الفرع السابق في archivedBranchesDetails لحفظ السجلات التاريخية
+      const archiveRecord = {
+        id: `arch_${oldBranchId}_${Date.now()}`,
+        branchId: oldBranchId,
+        branchName: oldBName,
+        transferredAt: new Date().toISOString(),
+        effectiveDate: transferDate,
+        salary: emp.salary,
+        hourlyRate: emp.hourlyRate,
+        role: emp.jobTitle || 'موظف',
+        reason: notes || 'نقل نهائي معتمد بين الفروع'
+      };
+      const nextArchived = Array.isArray(emp.archivedBranchesDetails)
+        ? [archiveRecord, ...emp.archivedBranchesDetails.filter(ab => String(ab.branchId) !== String(oldBranchId))]
+        : [archiveRecord];
+
+      const updatedEmp = {
+        ...emp,
+        branchId: targetBranchId,
+        branchName: targetBName,
+        previousBranchId: oldBranchId,
+        previousBranchName: oldBName,
+        archivedBranchesDetails: nextArchived,
+        branchesDetails: Array.isArray(emp.branchesDetails)
+          ? emp.branchesDetails.filter(bd => String(bd.branchId) !== String(oldBranchId))
+          : [],
+        transferredAt: new Date().toISOString(),
+        transferEffectiveDate: transferDate,
+        notes: (emp.notes ? emp.notes + ' | ' : '') + `تم نقله نهائياً من ${oldBName} إلى ${targetBName} بتاريخ ${transferDate}`
+      };
+
+      if (newSalary !== undefined && newSalary !== '' && parseFloat(newSalary) > 0) {
+        updatedEmp.salary = parseFloat(newSalary);
+      }
+      if (newHourlyRate !== undefined && newHourlyRate !== '' && parseFloat(newHourlyRate) > 0) {
+        updatedEmp.hourlyRate = parseFloat(newHourlyRate);
+      }
+
+      employees[empIdx] = updatedEmp;
+      state.employees = employees;
+
+      // 2. تحديث سجل الانتداب إن وجد أو إنشاء وثيقة نقل نهائي
+      const secId = secondmentId || `sec_transfer_${Date.now()}_${emp.id}`;
+      let targetSecFound = false;
+      const updatedSecondments = secondments.map(s => {
+        if (String(s.id) === String(secondmentId)) {
+          targetSecFound = true;
+          return {
+            ...s,
+            status: 'TRANSFERRED',
+            assignmentType: 'permanent_transfer',
+            targetBranchId,
+            targetBranchName: targetBName,
+            updatedAt: new Date().toISOString(),
+            notes: (s.notes ? s.notes + ' | ' : '') + `نقل نهائي معتمد بتاريخ ${transferDate} (${notes || 'اعتماد إداري'})`
+          };
+        }
+        return s;
+      });
+
+      if (!targetSecFound) {
+        updatedSecondments.unshift({
+          id: secId,
+          employeeId: emp.id,
+          employeeCode: emp.code,
+          employeeName: emp.name,
+          homeBranchId: oldBranchId,
+          homeBranchName: oldBName,
+          targetBranchId,
+          targetBranchName: targetBName,
+          assignmentType: 'permanent_transfer',
+          startDate: transferDate,
+          endDate: null,
+          scheduleType: 'fixed',
+          reason: notes || 'قرار نقل دائم ونهائي بين الفروع',
+          status: 'TRANSFERRED',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        });
+      }
+
+      state.secondments = updatedSecondments;
+      await saveSettingsToStorage(STORAGE_KEY, state, 'permanent-transfer-confirm');
+
+      // 3. تحديث PostgreSQL
+      try {
+        await db.query(
+          `INSERT INTO public.employee_secondments
+           (id, employee_id, employee_code, employee_name, home_branch_id, home_branch_name, target_branch_id, target_branch_name, assignment_type, start_date, end_date, schedule_type, reason, notes, status, biometric_synced, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, 'fixed', $11, $12, 'TRANSFERRED', TRUE, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO UPDATE SET
+             status = 'TRANSFERRED',
+             assignment_type = 'permanent_transfer',
+             updated_at = CURRENT_TIMESTAMP`,
+          [secId, String(emp.id), emp.code, emp.name, oldBranchId, oldBName, String(targetBranchId), targetBName, 'permanent_transfer', transferDate, notes || 'نقل نهائي', notes]
+        );
+      } catch (dbErr) { console.warn('⚠️ [Secondment Old Branch Transfer Warn]:', dbErr.message); /* intentional: non-fatal db save */ }
+
+      // 4. إرسال أمر إيقاف البصمة فوراً لجهاز الفرع القديم
+      if (oldBranchId) {
+        await revokeSecondmentFromDevices({
+          employeeId: emp.id,
+          targetBranchId: oldBranchId
+        });
+      }
+
+      // 5. تأكيد إرسال وتفعيل البصمة على جهاز الفرع الجديد
+      await dispatchSecondmentToDevices({
+        employeeId: emp.id,
+        targetBranchId,
+        secondmentId: secId
+      });
+
+      // 6. إرسال رسائل الواتساب الثلاثية لقرار النقل النهائي
+      sendThreePartyPermanentTransferWhatsAppAlert({
+        employee: updatedEmp,
+        oldBranch,
+        targetBranch,
+        transferDate,
+        notes,
+        state
+      });
+
+      if (io) {
+        io.emit('entity:changed', { entityType: 'employees', action: 'transferred', employee: updatedEmp });
+        io.emit('entity:changed', { entityType: 'secondments', action: 'transferred', secondmentId: secId });
+      }
+
+      res.json({
+        success: true,
+        message: `تم نقل الموظف نهائياً إلى فرع ${targetBName} بنجاح وإيقاف بصمته بالفرع السابق`,
+        employee: updatedEmp
+      });
+    } catch (err) {
+      console.error('Error confirming transfer:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // إرسال قرار الانتداب أو النقل مع مستند PDF رسمي عبر الواتساب
+  app.post('/api/secondments/:id/send-whatsapp', async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { phone, message, pdfHtml, fileName } = req.body;
+      if (!phone) {
+        return res.status(400).json({ success: false, error: 'رقم هاتف المستلم مطلوب.' });
+      }
+
+      const sent = await sendWhatsAppMessageDirect(phone, message, {
+        pdfHtml,
+        fileName: fileName || `قرار_إداري_${id}.pdf`
+      });
+
+      if (!sent) {
+        return res.status(502).json({
+          success: false,
+          error: 'تعذر إرسال المستند عبر خادم الواتساب. تأكد من تشغيل جلسة الواتساب وسلامة رقم الهاتف.'
+        });
+      }
+
+      // توثيق وقت وعدد مرات الإرسال في قاعدة البيانات
+      await db.query(
+        `UPDATE public.employee_secondments 
+         SET last_whatsapp_sent_at = CURRENT_TIMESTAMP, 
+             whatsapp_sent_count = COALESCE(whatsapp_sent_count, 0) + 1 
+         WHERE id = $1`,
+        [id]
+      ).catch(() => {});
+
+      res.json({
+        success: true,
+        message: 'تم إرسال القرار الإداري ومستند الـ PDF بنجاح عبر الواتساب',
+        sentAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.error('Error in send-whatsapp for secondment:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // استعلام الانتداب الجغرافي الذكي لتطبيق الموظفين (Smart Geofenced Roaming)
+  app.get('/api/secondments/active-geofence/:employeeId', async (req, res) => {
+    try {
+      const { employeeId } = req.params;
+      const todayStr = getEgyptDate();
+      const state = await getSettingsFromStorage(STORAGE_KEY).catch(() => null);
+      if (!state) return res.json({ hasSecondmentToday: false });
+
+      const empIdStr = String(employeeId);
+      const emp = (state.employees || []).find(e => String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr));
+      if (!emp) return res.json({ hasSecondmentToday: false });
+
+      // فحص الانتداب النشط
+      const secondments = state.secondments || [];
+      const activeSec = secondments.find(s => {
+        if (!s || s.status !== 'ACTIVE') return false;
+        const matchEmp = String(s.employeeId) === empIdStr || (emp.code && String(s.employeeCode) === String(emp.code));
+        if (!matchEmp) return false;
+        if (s.startDate && s.startDate > todayStr) return false;
+        if (s.endDate && s.endDate < todayStr) return false;
+        return true;
+      });
+
+      if (!activeSec) {
+        return res.json({ hasSecondmentToday: false });
+      }
+
+      const targetBranch = (state.branches || []).find(b => String(b.id) === String(activeSec.targetBranchId));
+      if (!targetBranch) {
+        return res.json({ hasSecondmentToday: false });
+      }
+
+      res.json({
+        hasSecondmentToday: true,
+        secondmentId: activeSec.id,
+        assignmentType: activeSec.assignmentType,
+        targetBranch: {
+          id: targetBranch.id,
+          name: targetBranch.name,
+          latitude: targetBranch.latitude || targetBranch.lat || null,
+          longitude: targetBranch.longitude || targetBranch.lng || null,
+          radius: targetBranch.radius || targetBranch.geofenceRadius || 150
+        }
+      });
+    } catch (err) {
+      console.error('Error fetching secondment geofence:', err);
+      res.status(500).json({ hasSecondmentToday: false, error: err.message });
+    }
+  });
+
+  // 17.5 الفاحص الآلي لانتهاء فترات الانتداب والتنبيه الاستباقي (Automated Expiry & 48h Watchdog)
   async function runSecondmentExpiryCheck() {
     try {
       const todayStr = getEgyptDate();
+
+      // 🌟 تنبيه استباقي قبل 48 ساعة من انتهاء الانتداب (المقترح 2)
+      const afterTwoDays = new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const preExpiryQuery = await db.query(
+        `SELECT s.*, 
+                e.name as employee_name, e.phone as employee_phone,
+                b_home.name as home_branch_name, b_home.phone as home_branch_phone,
+                b_target.name as target_branch_name, b_target.phone as target_branch_phone
+         FROM public.employee_secondments s
+         LEFT JOIN public.employees e ON e.id = s.employee_id
+         LEFT JOIN public.branches b_home ON b_home.id = s.home_branch_id
+         LEFT JOIN public.branches b_target ON b_target.id = s.target_branch_id
+         WHERE s.status = 'ACTIVE' 
+           AND s.assignment_type = 'temporary' 
+           AND s.end_date IS NOT NULL 
+           AND s.end_date <= $1 
+           AND s.end_date >= $2
+           AND (s.notified_48h IS NOT TRUE)`,
+        [afterTwoDays, todayStr]
+      ).catch(() => ({ rows: [] }));
+
+      const preExpiryList = preExpiryQuery.rows || [];
+      for (const sec of preExpiryList) {
+        try {
+          const ownerPhone = activeBiometricTimeConfig?.whatsapp_phone;
+          const msg = `⏳ *[تنبيه إداري استباقي - اقتراب انتهاء انتداب رسمي]*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 الموظف: *${sec.employee_name || sec.employee_id}*\n` +
+            `🏢 الفرع الأساسي: *${sec.home_branch_name || 'الفرع المعير'}*\n` +
+            `🏥 الفرع المنتدب إليه: *${sec.target_branch_name || 'الفرع المستضيف'}*\n` +
+            `📅 تاريخ الانتهاء المقرر: *${sec.end_date}* (خلال 48 ساعة)\n\n` +
+            `⚠️ يرجى الدخول لمنظومة الموارد البشرية لاتخاذ الإجراء المطلوب:\n` +
+            `• تمديد فترة الانتداب.\n` +
+            `• إنهاء واستدعاء الموظف لفرعه الأصلي.\n` +
+            `• أو تحويله إلى نقل نهائي معتمد.`;
+
+          if (ownerPhone) await sendWhatsAppMessageDirect(ownerPhone, msg).catch(() => {});
+          if (sec.target_branch_phone) await sendWhatsAppMessageDirect(sec.target_branch_phone, msg).catch(() => {});
+
+          await db.query(
+            `UPDATE public.employee_secondments SET notified_48h = true, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [sec.id]
+          ).catch(() => {});
+        } catch (errPre) {
+          console.warn(`[Secondment 48h Watchdog] Warning for ${sec.id}:`, errPre.message);
+        }
+      }
+
+      // 🌟 فحص وسحب الانتدابات المنتهية فعلياً
       const q = await db.query(
-        `SELECT * FROM public.employee_secondments 
-         WHERE status = 'ACTIVE' AND assignment_type = 'temporary' AND end_date < $1`,
+        `SELECT s.*, 
+                e.name as employee_name,
+                b_target.name as target_branch_name
+         FROM public.employee_secondments s
+         LEFT JOIN public.employees e ON e.id = s.employee_id
+         LEFT JOIN public.branches b_target ON b_target.id = s.target_branch_id
+         WHERE s.status = 'ACTIVE' AND s.assignment_type = 'temporary' AND s.end_date IS NOT NULL AND s.end_date < $1`,
         [todayStr]
       );
       const expiredList = q.rows || [];
@@ -6394,28 +8000,228 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           `UPDATE public.employee_secondments SET status = 'EXPIRED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
           [sec.id]
         );
+
+        // إشعار واتساب للإدارة بإتمام السحب والانتهاء تلقائياً
+        const ownerPhone = activeBiometricTimeConfig?.whatsapp_phone;
+        if (ownerPhone) {
+          const completionMsg = `✅ *[تأكيد إداري آلي - اكتمال انتهاء انتداب رسمي]*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 الموظف: *${sec.employee_name || sec.employee_id}*\n` +
+            `🏥 الفرع المستضيف: *${sec.target_branch_name || 'الفرع'}*\n` +
+            `📅 تاريخ الانتهاء: *${sec.end_date}*\n` +
+            `⚡ تم بنجاح سحب البصمة من ماكينة الفرع المستضيف وتنظيف جداول التشغيل آلياً.`;
+          await sendWhatsAppMessageDirect(ownerPhone, completionMsg).catch(() => {});
+        }
       }
 
       const state = await getSettingsFromStorage(STORAGE_KEY).catch(() => null);
       if (state && Array.isArray(state.secondments)) {
-        const expiredIds = new Set(expiredList.map(s => s.id));
+        const expiredIds = new Set(expiredList.map(s => String(s.id)));
         state.secondments = state.secondments.map(s => {
-          if (expiredIds.has(s.id)) {
+          if (expiredIds.has(String(s.id))) {
             return { ...s, status: 'EXPIRED', updatedAt: new Date().toISOString() };
           }
           return s;
         });
+
+        // 🌟 تنظيف روسترات الأشباح فوراً من state.rosters
+        if (Array.isArray(state.rosters)) {
+          state.rosters = state.rosters.filter(r => {
+            if (!r) return false;
+            const matchesExpired = expiredIds.has(String(r.secondmentId)) || Array.from(expiredIds).some(sid => r.id === `roster_sec_${sid}`);
+            return !matchesExpired;
+          });
+        }
         await saveSettingsToStorage(STORAGE_KEY, state, 'secondment-watchdog-expiry');
       }
 
-      if (io) io.emit('entity:changed', { entityType: 'secondments', action: 'expired_auto', count: expiredList.length });
+      if (io) {
+        io.emit('entity:changed', { entityType: 'secondments', action: 'expired_auto', count: expiredList.length });
+        io.emit('entity:changed', { entityType: 'rosters', action: 'purged_expired_secondments' });
+      }
     } catch (e) {
       console.error('Error in secondment expiry check:', e.message);
     }
   }
 
-  setInterval(runSecondmentExpiryCheck, 30 * 60 * 1000);
-  setTimeout(runSecondmentExpiryCheck, 10000);
+  setInterval(runSecondmentExpiryCheck, 5 * 60 * 1000); // كل 5 دقائق
+  setTimeout(runSecondmentExpiryCheck, 5000);
+
+  // 17.6 الفاحص الآلي لقرارات النقل المجدولة وفترات تسليم العهدة (Scheduled Transfers & Handover Watchdog)
+  async function runScheduledTransfersCheck() {
+    try {
+      const todayStr = getEgyptDate();
+
+      // 1. فحص قرارات النقل المجدولة المستحقة
+      let matureList = [];
+      try {
+        const q = await db.query(
+          `SELECT s.*, 
+                  e.name as employee_name, e.code as employee_code, e.salary, e.hourly_rate, e.job_title,
+                  b_home.name as home_branch_name,
+                  b_target.name as target_branch_name
+           FROM public.employee_secondments s
+           LEFT JOIN public.employees e ON e.id = s.employee_id
+           LEFT JOIN public.branches b_home ON b_home.id = s.home_branch_id
+           LEFT JOIN public.branches b_target ON b_target.id = s.target_branch_id
+           WHERE s.status = 'SCHEDULED' 
+             AND s.assignment_type = 'permanent_transfer'
+             AND s.start_date <= $1`,
+          [todayStr]
+        );
+        matureList = q.rows || [];
+      } catch (dbErr) {
+        console.warn('⚠️ [runScheduledTransfersCheck DB query warn]:', dbErr.message);
+      }
+
+      const state = await getSettingsFromStorage(STORAGE_KEY).catch(() => null);
+      if (!state) return;
+
+      const employees = state.employees || [];
+      const secondments = state.secondments || [];
+      const branches = state.branches || [];
+
+      // فحص الحالة المزدوجة من التخزين أيضاً لضمان المتانة 100%
+      const storageMature = secondments.filter(s =>
+        s && s.assignmentType === 'permanent_transfer' &&
+        s.status === 'SCHEDULED' &&
+        s.startDate && s.startDate <= todayStr
+      );
+
+      const combinedMatureIds = new Set([
+        ...matureList.map(s => String(s.id)),
+        ...storageMature.map(s => String(s.id))
+      ]);
+
+      if (combinedMatureIds.size > 0) {
+        console.log(`🚀 [Scheduled Transfers Watchdog] تنفيذ (${combinedMatureIds.size}) قرار نقل مستحق اليوم (${todayStr})...`);
+
+        let stateModified = false;
+
+        for (const secId of combinedMatureIds) {
+          const sec = secondments.find(s => String(s.id) === secId) || matureList.find(s => String(s.id) === secId);
+          if (!sec) continue;
+
+          const emp = employees.find(e => String(e.id) === String(sec.employeeId || sec.employee_id));
+          if (!emp) continue;
+
+          const oldBranchId = String(emp.branchId || sec.homeBranchId || sec.home_branch_id || '');
+          const targetBranchId = String(sec.targetBranchId || sec.target_branch_id);
+          const tBranch = branches.find(b => String(b.id) === targetBranchId);
+          const hBranch = branches.find(b => String(b.id) === oldBranchId);
+          const targetBName = tBranch?.name || sec.targetBranchName || sec.target_branch_name || 'الفرع الجديد';
+          const oldBName = hBranch?.name || emp.branchName || sec.homeBranchName || sec.home_branch_name || 'الفرع السابق';
+          const handoverHours = parseInt(sec.handoverWindowHours || sec.handover_window_hours) || 0;
+
+          // أرشفة الفرع السابق وتحديث فرع الموظف
+          const archiveRecord = {
+            id: `arch_${oldBranchId}_${Date.now()}`,
+            branchId: oldBranchId,
+            branchName: oldBName,
+            transferredAt: new Date().toISOString(),
+            effectiveDate: sec.startDate || sec.start_date,
+            salary: emp.salary,
+            hourlyRate: emp.hourlyRate,
+            role: emp.jobTitle || 'موظف',
+            reason: sec.reason || 'نقل نهائي مجدول تم تنفيذه آلياً'
+          };
+          const nextArchived = Array.isArray(emp.archivedBranchesDetails)
+            ? [archiveRecord, ...emp.archivedBranchesDetails.filter(ab => String(ab.branchId) !== oldBranchId)]
+            : [archiveRecord];
+
+          emp.branchId = targetBranchId;
+          emp.branchName = targetBName;
+          emp.previousBranchId = oldBranchId;
+          emp.previousBranchName = oldBName;
+          emp.archivedBranchesDetails = nextArchived;
+          emp.transferredAt = new Date().toISOString();
+
+          // تحديث حالة وثيقة النقل إلى TRANSFERRED
+          sec.status = 'TRANSFERRED';
+          sec.transferredAt = new Date().toISOString();
+          sec.updatedAt = new Date().toISOString();
+
+          // إرسال أوامر البصمة (تفعيل في الجديد وإيقاف في القديم إذا كانت المهلة 0)
+          await dispatchSecondmentToDevices({ employeeId: emp.id, targetBranchId, secondmentId: sec.id });
+          if (handoverHours === 0 && oldBranchId) {
+            await revokeSecondmentFromDevices({ employeeId: emp.id, targetBranchId: oldBranchId });
+            sec.oldDeviceRevoked = true;
+          }
+
+          // تحديث قاعدة البيانات
+          try {
+            await db.query(
+              `UPDATE public.employee_secondments 
+               SET status = 'TRANSFERRED', 
+                   transferred_at = CURRENT_TIMESTAMP, 
+                   old_device_revoked = $2, 
+                   updated_at = CURRENT_TIMESTAMP 
+               WHERE id = $1`,
+              [sec.id, handoverHours === 0]
+            );
+          } catch (dbUpErr) {
+            console.warn('⚠️ [Scheduled Transfer DB update warn]:', dbUpErr.message);
+          }
+
+          // إرسال رسائل الواتساب الثلاثية
+          sendThreePartyPermanentTransferWhatsAppAlert({
+            employee: emp,
+            oldBranch: hBranch,
+            targetBranch: tBranch,
+            transferDate: sec.startDate || sec.start_date,
+            notes: sec.notes || 'تم التنفيذ الآلي لقرار النقل بتاريخ اليوم',
+            state,
+            isScheduled: false
+          });
+
+          stateModified = true;
+        }
+
+        if (stateModified) {
+          await saveSettingsToStorage(STORAGE_KEY, state, 'scheduled-transfers-executed');
+          if (io) {
+            io.emit('entity:changed', { entityType: 'employees', action: 'transferred_auto' });
+            io.emit('entity:changed', { entityType: 'secondments', action: 'transferred_auto' });
+          }
+        }
+      }
+
+      // 2. فحص انتهاء فترات تسليم العهدة (Handover Window Expiry)
+      try {
+        const handoverExpQ = await db.query(
+          `SELECT s.*, e.name as employee_name
+           FROM public.employee_secondments s
+           LEFT JOIN public.employees e ON e.id = s.employee_id
+           WHERE s.assignment_type = 'permanent_transfer'
+             AND s.status = 'TRANSFERRED'
+             AND (s.old_device_revoked IS NOT TRUE)
+             AND s.handover_window_hours > 0
+             AND (COALESCE(s.transferred_at, s.created_at) + (s.handover_window_hours || ' hours')::interval) <= CURRENT_TIMESTAMP`
+        ).catch(() => ({ rows: [] }));
+        const handoverExpiredList = handoverExpQ.rows || [];
+        for (const hSec of handoverExpiredList) {
+          if (hSec.home_branch_id) {
+            console.log(`🔒 [Handover Watchdog] انتهاء مهلة تسليم العهدة (${hSec.handover_window_hours}h) للموظف ${hSec.employee_name || hSec.employee_id}، جاري إيقاف بصمته بالفرع السابق...`);
+            await revokeSecondmentFromDevices({
+              employeeId: hSec.employee_id,
+              targetBranchId: hSec.home_branch_id
+            });
+            await db.query(
+              `UPDATE public.employee_secondments SET old_device_revoked = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+              [hSec.id]
+            ).catch(() => {});
+          }
+        }
+      } catch (hErr) {
+        // non-fatal
+      }
+    } catch (e) {
+      console.error('Error in scheduled transfers check:', e.message);
+    }
+  }
+
+  setInterval(runScheduledTransfersCheck, 5 * 60 * 1000); // كل 5 دقائق
+  setTimeout(runScheduledTransfersCheck, 6000);
 
   // 17. استعلام إعدادات إشعارات واتساب للإدارة العليا والموظفين
   app.get('/api/biometrics/whatsapp-config', async (req, res) => {
@@ -6886,6 +8692,436 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   // تشغيل الفحص الذكي عند الإقلاع ودورياً
   setTimeout(() => { syncUnmappedPunchesToRequests(); }, 4000);
   setInterval(() => { syncUnmappedPunchesToRequests(); }, 5 * 60 * 1000);
+
+  // ══════════════════════════════════════════════════════════════════════════════
+  // ⏰ منظومة إدارة وتعديل وجدولة توقيت أجهزة البصمة (Biometric Time & Clocks API)
+  // ══════════════════════════════════════════════════════════════════════════════
+
+  // 1. استعلام الحالة اللحظية لتوقيت كافة أجهزة البصمة مع محاكاة الساعات الحية
+  app.get('/api/biometrics/time/status', async (req, res) => {
+    try {
+      await loadBiometricTimeSettings(db);
+      const nowEgypt = getEgyptDateTime();
+      const nowUtc = new Date().toISOString();
+
+      const devRes = await db.query(
+        'SELECT * FROM public.biometric_devices ORDER BY branch_name ASC, created_at DESC'
+      );
+      const devs = devRes.rows || [];
+
+      const punchRes = await db.query(`
+        SELECT DISTINCT ON (device_serial)
+          device_serial, punch_time, created_at, raw_payload, employee_name
+        FROM public.biometric_raw_punches
+        ORDER BY device_serial, punch_time DESC
+      `);
+      const punchesMap = new Map((punchRes.rows || []).map(p => [p.device_serial, p]));
+
+      const cmdRes = await db.query(`
+        SELECT DISTINCT ON (device_serial)
+          device_serial, command_text, status, response_code, acknowledged_at, created_at
+        FROM public.biometric_device_commands
+        WHERE command_type = 'TIME_SYNC' OR command_text LIKE '%DateTime=%'
+        ORDER BY device_serial, id DESC
+      `);
+      const cmdsMap = new Map((cmdRes.rows || []).map(c => [c.device_serial, c]));
+
+      const devicesStatus = devs.map(d => {
+        const lastPunch = punchesMap.get(d.serial_number);
+        const lastCmd = cmdsMap.get(d.serial_number);
+
+        let driftSeconds = 0;
+        let rawPunchTime = null;
+        let serverArrivalUtc = null;
+
+        // 🛡️ فحص حرج: هل تم تنفيذ أمر مزامنة توقيت بنجاح (SUCCESS) بعد تسجيل آخر بصمة؟
+        const lastSyncAckEpoch = (lastCmd && lastCmd.status === 'SUCCESS' && lastCmd.acknowledged_at)
+          ? new Date(lastCmd.acknowledged_at).getTime()
+          : 0;
+        const lastPunchCreatedEpoch = (lastPunch && lastPunch.created_at)
+          ? new Date(lastPunch.created_at).getTime()
+          : 0;
+
+        const isSyncNewerThanPunch = lastSyncAckEpoch > 0 && lastSyncAckEpoch >= lastPunchCreatedEpoch;
+
+        if (lastPunch && lastPunch.raw_payload) {
+          const pStr = lastPunch.raw_payload.split('\t')[1];
+          rawPunchTime = pStr;
+          serverArrivalUtc = lastPunch.created_at;
+
+          // إذا تم ضبط وتأكيد الماكينة بنجاح بعد توقيت تلك البصمة القديمة، فإن انزلاق البصمة القديمة لا يُعتد به
+          if (!isSyncNewerThanPunch && pStr && pStr.includes(':')) {
+            const ptMs = new Date(pStr.replace(' ', 'T') + '+00:00').getTime();
+            const stMs = new Date(lastPunch.created_at).getTime();
+            const expectedArrivalMs = stMs + activeBiometricTimeZoneOffset * 3600000;
+            driftSeconds = Math.round((ptMs - expectedArrivalMs) / 1000);
+          }
+        }
+
+        // محاكاة الساعة الحية الحالية للشاشة
+        let simulatedEpoch = Date.now() + (activeBiometricTimeZoneOffset - 2) * 3600000;
+        if (driftSeconds !== 0 && Math.abs(driftSeconds) < 7200) {
+          simulatedEpoch += driftSeconds * 1000;
+        }
+
+        let syncBadge = 'SYNCED';
+        let syncBadgeLabel = 'متطابق بنسبة 100% ✅';
+        if (Math.abs(driftSeconds) >= 3500 && Math.abs(driftSeconds) <= 3700) {
+          if (driftSeconds > 0) {
+            syncBadge = 'SUMMER_AHEAD';
+            syncBadgeLabel = 'مقدم 1 ساعة (توقيت صيفي) ☀️';
+          } else {
+            syncBadge = 'WINTER_BEHIND';
+            syncBadgeLabel = 'متأخر 1 ساعة (توقيت شتوي) ❄️';
+          }
+        } else if (Math.abs(driftSeconds) > 60) {
+          syncBadge = 'DRIFTED';
+          syncBadgeLabel = `انزلاق (${driftSeconds > 0 ? '+' : ''}${driftSeconds} ثانية) ⚠️`;
+        }
+
+        return {
+          serialNumber: d.serial_number,
+          deviceName: d.device_name,
+          branchName: d.branch_name,
+          branchId: d.branch_id,
+          ipAddress: d.ip_address,
+          status: d.status,
+          lastHeartbeat: d.last_heartbeat,
+          firmwareVersion: d.firmware_version,
+          deviceType: d.device_type,
+          simulatedCurrentTime: getEgyptTimeWithSeconds(new Date(simulatedEpoch)),
+          simulatedCurrentDate: getEgyptDate(new Date(simulatedEpoch)),
+          driftSeconds,
+          syncBadge,
+          syncBadgeLabel,
+          lastPunch: lastPunch ? {
+            time: rawPunchTime,
+            employee: lastPunch.employee_name,
+            recordedAt: lastPunch.created_at
+          } : null,
+          lastTimeSync: lastCmd ? {
+            status: lastCmd.status,
+            commandText: lastCmd.command_text,
+            acknowledgedAt: lastCmd.acknowledged_at,
+            sentAt: lastCmd.created_at
+          } : null
+        };
+      });
+
+      res.json({
+        success: true,
+        serverTimeEgypt: nowEgypt,
+        serverTimeUtc: nowUtc,
+        activeMode: activeBiometricTimeMode,
+        activeTimeZoneOffset: activeBiometricTimeZoneOffset,
+        timeZoneLabel: activeBiometricTimeZoneOffset === 2 ? 'التوقيت الشتوي الرسمي (GMT+2)' : 'التوقيت الصيفي (GMT+3)',
+        config: activeBiometricTimeConfig,
+        devices: devicesStatus
+      });
+    } catch (err) {
+      console.error('[Biometric Time Status Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 2. حفظ وتحديث إعدادات التوقيت وجدولة الأوامر المستقبلية ورقم الواتساب
+  app.post('/api/biometrics/time/settings', async (req, res) => {
+    try {
+      const body = parseReqBody(req);
+      const {
+        whatsappPhone,
+        whatsappNotifyOnSync,
+        autoEgyptDst,
+        autoDriftCorrection,
+        driftThresholdSeconds,
+        scheduledEnabled,
+        scheduledDatetime,
+        scheduledMode,
+        scheduledDeviceSn,
+        scheduledCustomDatetime
+      } = body;
+
+      let cleanPhone = String(whatsappPhone || '').replace(/\D/g, '');
+      if (cleanPhone.startsWith('01') && cleanPhone.length === 11) cleanPhone = '2' + cleanPhone;
+      else if (cleanPhone.startsWith('1') && cleanPhone.length === 10) cleanPhone = '20' + cleanPhone;
+
+      await db.query(`
+        UPDATE public.biometric_time_settings
+        SET whatsapp_phone = $1,
+            whatsapp_notify_on_sync = $2,
+            auto_egypt_dst = $3,
+            auto_drift_correction = $4,
+            drift_threshold_seconds = $5,
+            scheduled_enabled = $6,
+            scheduled_datetime = $7,
+            scheduled_mode = $8,
+            scheduled_device_sn = $9,
+            scheduled_custom_datetime = $10,
+            scheduled_executed = CASE WHEN $6 = true AND (scheduled_datetime IS NULL OR scheduled_datetime != $7) THEN false ELSE scheduled_executed END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = 'default'
+      `, [
+        cleanPhone,
+        whatsappNotifyOnSync !== false,
+        autoEgyptDst !== false,
+        autoDriftCorrection !== false,
+        parseInt(driftThresholdSeconds || '120', 10),
+        Boolean(scheduledEnabled),
+        scheduledDatetime || null,
+        scheduledMode || 'winter',
+        scheduledDeviceSn || 'ALL',
+        scheduledCustomDatetime || null
+      ]);
+
+      await loadBiometricTimeSettings(db);
+
+      io.emit('biometric:time_settings_updated', {
+        config: activeBiometricTimeConfig,
+        updatedAt: new Date().toISOString()
+      });
+
+      res.json({
+        success: true,
+        message: 'تم حفظ إعدادات وجدولة توقيت أجهزة البصمة بنجاح',
+        config: activeBiometricTimeConfig
+      });
+    } catch (err) {
+      console.error('[Save Biometric Time Settings Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 3. التبديل الفوري والشامل بين التوقيت الصيفي والتوقيت الشتوي
+  app.post('/api/biometrics/time/apply-mode', async (req, res) => {
+    try {
+      const { mode, targetDevice = 'ALL' } = parseReqBody(req);
+      if (mode !== 'winter' && mode !== 'summer') {
+        return res.status(400).json({ success: false, error: 'النمط يجب أن يكون winter (شتوي) أو summer (صيفي)' });
+      }
+
+      const newOffset = mode === 'winter' ? 2 : 3;
+      activeBiometricTimeZoneOffset = newOffset;
+      activeBiometricTimeMode = mode;
+
+      await db.query(`
+        UPDATE public.biometric_time_settings
+        SET mode = $1, timezone_offset = $2, updated_at = CURRENT_TIMESTAMP
+        WHERE id = 'default'
+      `, [mode, newOffset]);
+      await loadBiometricTimeSettings(db);
+
+      const nowEgypt = getEgyptDateTime();
+
+      let devQuery = 'SELECT serial_number, device_name, branch_name FROM public.biometric_devices WHERE status = $1';
+      const params = ['ONLINE'];
+      if (targetDevice !== 'ALL') {
+        devQuery += ' AND serial_number = $2';
+        params.push(targetDevice);
+      }
+      const devs = await db.query(devQuery, params);
+
+      let queuedCount = 0;
+      for (const d of (devs.rows || [])) {
+        queueTimeSyncCommand(d.serial_number, nowEgypt, newOffset);
+        queuedCount++;
+      }
+
+      io.emit('biometric:time_mode_applied', {
+        mode,
+        offset: newOffset,
+        targetDevice,
+        queuedCount,
+        time: nowEgypt,
+        timestamp: new Date().toISOString()
+      });
+
+      res.json({
+        success: true,
+        message: `تم اعتماد ${mode === 'winter' ? 'التوقيت الشتوي (GMT+2)' : 'التوقيت الصيفي (GMT+3)'} وإرسال أمر التعديل لعدد ${queuedCount} جهاز بصمة`,
+        mode,
+        offset: newOffset,
+        queuedCount,
+        targetTime: nowEgypt
+      });
+    } catch (err) {
+      console.error('[Apply Time Mode Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 4. ضبط وقت وتاريخ مخصص لجهاز بصمة محدد أو لكافة الأجهزة
+  app.post('/api/biometrics/time/set-custom', async (req, res) => {
+    try {
+      const { targetDevice = 'ALL', customDateTime, timeZoneOffset } = parseReqBody(req);
+      if (!customDateTime || !/^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}(:\d{2})?$/.test(customDateTime.trim())) {
+        return res.status(400).json({ success: false, error: 'صيغة التاريخ والوقت غير صحيحة، الصيغة المطلوبة: YYYY-MM-DD HH:mm:ss' });
+      }
+
+      const formattedDateTime = customDateTime.trim().length === 16 ? `${customDateTime.trim()}:00` : customDateTime.trim();
+      const targetTz = parseInt(timeZoneOffset, 10) || activeBiometricTimeZoneOffset || 2;
+
+      let devQuery = 'SELECT serial_number, device_name, branch_name FROM public.biometric_devices';
+      const params = [];
+      if (targetDevice !== 'ALL') {
+        devQuery += ' WHERE serial_number = $1';
+        params.push(targetDevice);
+      }
+      const devs = await db.query(devQuery, params);
+
+      let queuedCount = 0;
+      for (const d of (devs.rows || [])) {
+        queueTimeSyncCommand(d.serial_number, formattedDateTime, targetTz);
+        queuedCount++;
+      }
+
+      io.emit('biometric:custom_time_queued', {
+        targetDevice,
+        customDateTime: formattedDateTime,
+        timeZoneOffset: targetTz,
+        queuedCount,
+        timestamp: new Date().toISOString()
+      });
+
+      res.json({
+        success: true,
+        message: `تم إرسال أمر الضبط المخصص (${formattedDateTime}) لعدد ${queuedCount} جهاز بصمة بنجاح`,
+        customDateTime: formattedDateTime,
+        timeZoneOffset: targetTz,
+        queuedCount
+      });
+    } catch (err) {
+      console.error('[Set Custom Time Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 5. المزامنة الذرية الشاملة لكافة الأجهزة مع توقيت مصر الحالي بضغطة زر
+  app.post('/api/biometrics/time/sync-all', async (req, res) => {
+    try {
+      const nowEgypt = getEgyptDateTime();
+      const devs = await db.query('SELECT serial_number FROM public.biometric_devices WHERE status = $1', ['ONLINE']);
+      let count = 0;
+      for (const d of (devs.rows || [])) {
+        queueTimeSyncCommand(d.serial_number, nowEgypt, activeBiometricTimeZoneOffset);
+        count++;
+      }
+      res.json({
+        success: true,
+        message: `تم إرسال أوامر المزامنة الذرية لكافة أجهزة البصمة النشطة (${count} جهاز) بنجاح`,
+        targetTime: nowEgypt,
+        timeZoneOffset: activeBiometricTimeZoneOffset,
+        count
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 6. اختبار إرسال رسالة واتساب للرقم المحدد للتحقق من الاتصال
+  app.post('/api/biometrics/time/whatsapp-test', async (req, res) => {
+    try {
+      const { phone } = parseReqBody(req);
+      const targetPhone = phone || activeBiometricTimeConfig?.whatsapp_phone;
+      if (!targetPhone) {
+        return res.status(400).json({ success: false, error: 'يرجى إدخال رقم هاتف واتساب للاختبار' });
+      }
+
+      const cTime = getEgyptTimeWithSeconds();
+      const cDate = getEgyptDate();
+      const tzLabel = activeBiometricTimeZoneOffset === 2 ? 'التوقيت الشتوي الرسمي (GMT+2)' : 'التوقيت الصيفي (GMT+3)';
+      const msg = `🔔 *رسالة اختبار إشعارات توقيت ماكينات البصمة* 🧪\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `✅ تم التحقق من صحة الرقم واستقبال الإشارة بنجاح!\n` +
+        `📱 هذا الرقم معتمد الآن لإرسال إشعارات تأكيد تحديث وتعديل ساعات أجهزة البصمة بالفروع.\n` +
+        `🕒 *وقت الاختبار:* ${cTime}\n` +
+        `📅 *تاريخ اليوم:* ${cDate}\n` +
+        `🌐 *النطاق المعتمد:* ${tzLabel}\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `🏛️ *منظومة إدارة الصيدليات والموارد البشرية*`;
+
+      const sent = await sendWhatsAppMessageDirect(targetPhone, msg);
+      if (sent) {
+        res.json({ success: true, message: `تم إرسال رسالة الاختبار بنجاح إلى الرقم (${targetPhone})` });
+      } else {
+        res.status(500).json({ success: false, error: 'تعذر إرسال رسالة واتساب، يرجى التأكد من تشغيل خادم واتساب' });
+      }
+    } catch (err) {
+      console.error('[WhatsApp Time Test Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 7. دالة الجدولة التلقائية لتنفيذ الأوامر في الوقت والتاريخ المحددين
+  async function checkAndExecuteScheduledTimeJobs() {
+    if (!db) return;
+    try {
+      const q = await db.query(
+        `SELECT * FROM public.biometric_time_settings 
+         WHERE id = 'default' AND scheduled_enabled = TRUE AND scheduled_executed = FALSE 
+           AND scheduled_datetime <= CURRENT_TIMESTAMP 
+         LIMIT 1`
+      );
+      if (q.rows && q.rows.length > 0) {
+        const job = q.rows[0];
+        console.log(`⏰ [Biometric Time Scheduler] حان موعد تنفيذ الأمر المجدول لتوقيت أجهزة البصمة: نمط=${job.scheduled_mode}`);
+
+        const targetMode = job.scheduled_mode || 'winter';
+        const targetOffset = targetMode === 'winter' ? 2 : 3;
+        activeBiometricTimeZoneOffset = targetOffset;
+        activeBiometricTimeMode = targetMode;
+
+        const nowEgypt = getEgyptDateTime();
+        const targetDateTime = job.scheduled_custom_datetime || nowEgypt;
+
+        let devQ = 'SELECT serial_number, device_name, branch_name FROM public.biometric_devices WHERE status = $1';
+        const params = ['ONLINE'];
+        if (job.scheduled_device_sn && job.scheduled_device_sn !== 'ALL') {
+          devQ += ' AND serial_number = $2';
+          params.push(job.scheduled_device_sn);
+        }
+        const devs = await db.query(devQ, params);
+
+        let count = 0;
+        for (const d of (devs.rows || [])) {
+          queueTimeSyncCommand(d.serial_number, targetDateTime, targetOffset);
+          count++;
+        }
+
+        await db.query(
+          `UPDATE public.biometric_time_settings 
+           SET scheduled_executed = TRUE, scheduled_enabled = FALSE, scheduled_last_run = CURRENT_TIMESTAMP,
+               mode = $1, timezone_offset = $2, updated_at = CURRENT_TIMESTAMP
+           WHERE id = 'default'`,
+          [targetMode, targetOffset]
+        );
+        await loadBiometricTimeSettings(db);
+
+        io.emit('biometric:scheduled_time_executed', {
+          scheduledMode: targetMode,
+          targetDevice: job.scheduled_device_sn,
+          targetTime: targetDateTime,
+          executedCount: count,
+          timestamp: new Date().toISOString()
+        });
+
+        if (job.whatsapp_phone) {
+          const msg = `⏰ *تم تنفيذ التغيير التلقائي المجدول لتوقيت أجهزة البصمة* 🚀\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `✅ تم إرسال أوامر تغيير وتعديل الوقت لعدد ${count} جهاز بصمة بنجاح.\n` +
+            `🌐 *النمط الجديد:* ${targetMode === 'winter' ? 'التوقيت الشتوي (GMT+2)' : 'التوقيت الصيفي (GMT+3)'}\n` +
+            `🕒 *الوقت المضبوط:* ${targetDateTime}\n` +
+            `━━━━━━━━━━━━━━━━━━━━━━\n` +
+            `🏛️ *منظومة أجهزة بصمة الوجه والإصبع (ZKTeco ADMS)*`;
+          await sendWhatsAppMessageDirect(job.whatsapp_phone, msg).catch(() => {});
+        }
+      }
+    } catch (schedErr) {
+      console.warn('[Biometric Time Scheduler Warn]:', schedErr.message);
+    }
+  }
+
+  // تشغيل فاحص الجدولة التلقائية كل 30 ثانية
+  setInterval(() => { checkAndExecuteScheduledTimeJobs(); }, 30000);
 
   // 🛡️ تم تعطيل الترميم التلقائي الأعمى عند الإقلاع لمنع التدخل العشوائي في ورديات الموظفين
   // يمكن تشغيل الترميم يدوياً عند الحاجة عبر المسار المخصص POST /api/biometrics/repair-overnight-shifts

@@ -9,97 +9,225 @@
  * 4. حساب ساعات العمل المنجزة في الفرع المنتدب إليه والأجر المستحق وبدل الانتداب
  */
 
-import { fmt, getRealTodayStr } from './formatters.js';
+import { fmt, getRealTodayStr, arabicWeekday } from './formatters.js';
+import { calculateRatesAndSalaries } from './branchMatcher.js';
 
 /**
- * جلب وثيقة الانتداب النشطة لموظف في تاريخ معين (أو اليوم)
+ * فحص ما إذا كان الانتداب منتهي الصلاحية تاريخياً أو إدارياً
  */
-export function getActiveSecondment(employeeId, dateStr = null, state = null) {
-  if (!employeeId || !state || !state.secondments) return null;
-  const targetDate = dateStr ? String(dateStr).slice(0, 10) : (typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10));
-  const empIdStr = String(employeeId);
+export function isSecondmentExpired(sec, todayStr = null) {
+  if (!sec) return true;
+  if (['EXPIRED', 'RECALLED', 'CANCELLED'].includes(sec.status)) return true;
+  // 🛡️ النقل الدائم ليس انتداباً ويعتبر منتهياً بالنسبة لدوال فحص الانتداب
+  if (sec.assignmentType === 'permanent_transfer' || sec.status === 'TRANSFERRED') return true;
+  if (sec.assignmentType === 'open_ended' || !sec.endDate) return false;
+  const today = todayStr || (typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10));
+  const end = String(sec.endDate).slice(0, 10);
+  return end < today;
+}
 
-  return (state.secondments || []).find((sec) => {
-    if (!sec || sec.status !== 'ACTIVE') return false;
-    const matchEmp = String(sec.employeeId) === empIdStr || (sec.employeeCode && String(sec.employeeCode) === empIdStr);
-    if (!matchEmp) return false;
+/**
+ * فحص ما إذا كان قرار الانتداب يغطي تاريخاً معيناً أو شهراً كاملاً
+ * يدعم:
+ * 1. يوم محدد: 'YYYY-MM-DD'
+ * 2. شهر كامل: 'YYYY-MM' (تداخل في أي يوم من أيام الشهر)
+ * 3. القيمة الافتراضية (null): تاريخ اليوم
+ * 4. خيارات إضافية: { currentActiveOnly: true } لاستبعاد أي انتداب انتهى في الماضي
+ */
+export function isDateOrPeriodCovered(sec, targetDateOrPeriod = null, options = {}) {
+  if (!sec) return false;
+  if (['CANCELLED'].includes(sec.status)) return false;
 
-    // فحص فترة الانتداب
-    const start = sec.startDate ? String(sec.startDate).slice(0, 10) : null;
-    const end = sec.endDate ? String(sec.endDate).slice(0, 10) : null;
+  const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
+  const start = sec.startDate ? String(sec.startDate).slice(0, 10) : null;
+  const end = sec.endDate ? String(sec.endDate).slice(0, 10) : null;
 
-    if (start && start > targetDate) return false; // لم يبدأ بعد
-    if (end && end < targetDate) return false;     // انتهى
+  // إذا تم استدعاء أو إلغاء الانتداب مبكراً
+  const recallDate = sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : null;
+  const effectiveEnd = recallDate && end ? (recallDate < end ? recallDate : end) : (recallDate || end);
+
+  // 1. إذا لم يُمرر تاريخ أو فترة، يُفحص بالنسبة لتاريخ اليوم الحالي
+  if (!targetDateOrPeriod) {
+    if (sec.status === 'RECALLED' || sec.status === 'EXPIRED') return false;
+    if (start && start > today) return false;
+    if (effectiveEnd && effectiveEnd < today) return false;
+    return true;
+  }
+
+  const str = String(targetDateOrPeriod).trim();
+
+  // 2. إذا كان الفحص لشهر كامل (مثل: '2026-11' أو '2026-9')
+  if (/^\d{4}-\d{1,2}$/.test(str)) {
+    const parts = str.split('-');
+    const y = parseInt(parts[0], 10);
+    const m = parseInt(parts[1], 10);
+    const lastDay = new Date(y, m, 0).getDate();
+    const monthStart = `${y}-${String(m).padStart(2, '0')}-01`;
+    const monthEnd = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+
+    // شرط التداخل: يبدأ قبل نهاية الشهر، وينتهي بعد بداية الشهر (أو مفتوح)
+    if (start && start > monthEnd) return false;
+    if (effectiveEnd && effectiveEnd < monthStart) return false;
+
+    // 🛡️ صمام الأمان الفوري: إذا كان المطلوب الكادر النشط فقط وكان الانتداب قد انتهى قبل اليوم
+    if (options.currentActiveOnly) {
+      if (effectiveEnd && effectiveEnd < today) return false;
+      if (sec.status === 'EXPIRED' || sec.status === 'RECALLED') return false;
+    }
 
     return true;
+  }
+
+  // 3. إذا كان الفحص لتاريخ يوم محدد (مثل: '2026-11-11')
+  const targetDate = str.slice(0, 10);
+  if (start && start > targetDate) return false;
+  if (effectiveEnd && effectiveEnd < targetDate) return false;
+  if (sec.status === 'RECALLED' && recallDate && targetDate >= recallDate) return false;
+
+  return true;
+}
+
+/**
+ * جلب وثيقة الانتداب النشطة لموظف في تاريخ معين أو شهر معين (أو اليوم)
+ */
+export function getActiveSecondment(employeeId, dateStr = null, state = null, options = {}) {
+  if (!employeeId || !state || !state.secondments) return null;
+  const empIdStr = String(employeeId).trim();
+  const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
+
+  return (state.secondments || []).find((sec) => {
+    if (!sec || sec.status === 'CANCELLED') return false;
+    
+    // 🛡️ صمام الأمان الفوري: النقل النهائي ليس انتداباً ولا يُعامل ككائن انتداب نهائياً
+    if (sec.assignmentType === 'permanent_transfer' || sec.status === 'TRANSFERRED' || sec.status === 'SCHEDULED') {
+      return false;
+    }
+
+    // إذا لم يُمرر تاريخ محدد وكان الانتداب منتهياً صراحة
+    if (!dateStr && isSecondmentExpired(sec, today)) return false;
+
+    const matchEmp =
+      (empIdStr && String(sec.employeeId).trim() === empIdStr) ||
+      (sec.employeeCode && String(sec.employeeCode).trim() === empIdStr) ||
+      (sec.employeeId && String(sec.employeeId).trim() === empIdStr);
+    if (!matchEmp) return false;
+
+    return isDateOrPeriodCovered(sec, dateStr, options);
   }) || null;
 }
 
 /**
  * فحص ما إذا كان الموظف في حالة انتداب نشطة حالياً
  */
-export function isEmployeeSeconded(employeeId, dateStr = null, state = null) {
-  return Boolean(getActiveSecondment(employeeId, dateStr, state));
+export function isEmployeeSeconded(employeeId, dateStr = null, state = null, options = {}) {
+  return Boolean(getActiveSecondment(employeeId, dateStr, state, options));
 }
 
 /**
- * جلب جميع الموظفين المنتدبين حالياً لفرع معين
+ * جلب جميع الموظفين المنتدبين حالياً لفرع معين (يدعم اليوم المحدد أو الشهر الكامل)
  */
-export function getSecondedEmployeesForBranch(branchId, dateStr = null, state = null) {
+export function getSecondedEmployeesForBranch(branchId, dateStr = null, state = null, options = {}) {
   if (!branchId || !state || !state.secondments) return [];
-  const targetDate = dateStr ? String(dateStr).slice(0, 10) : (typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10));
-  const bIdStr = String(branchId);
+  const bIdStr = String(branchId).trim();
+  const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
 
   const activeSecs = (state.secondments || []).filter((sec) => {
-    if (!sec || sec.status !== 'ACTIVE') return false;
-    if (String(sec.targetBranchId) !== bIdStr) return false;
-    const start = sec.startDate ? String(sec.startDate).slice(0, 10) : null;
-    const end = sec.endDate ? String(sec.endDate).slice(0, 10) : null;
-    if (start && start > targetDate) return false;
-    if (end && end < targetDate) return false;
-    return true;
+    if (!sec || sec.status === 'CANCELLED') return false;
+    // 🛡️ استبعاد النقل الدائم والمجدول من قائمة المنتدبين للفرع
+    if (sec.assignmentType === 'permanent_transfer' || sec.status === 'TRANSFERRED' || sec.status === 'SCHEDULED') {
+      return false;
+    }
+    if (String(sec.targetBranchId).trim() !== bIdStr) return false;
+
+    // استبعاد الانتدابات المنتهية تاريخياً إذا كان الفحص للكادر الحالي
+    if (options.currentActiveOnly && isSecondmentExpired(sec, today)) return false;
+
+    return isDateOrPeriodCovered(sec, dateStr, options);
   });
 
   const employees = state.employees || [];
   return activeSecs.map((sec) => {
-    const emp = employees.find((e) => String(e.id) === String(sec.employeeId) || (sec.employeeCode && String(e.code) === String(sec.employeeCode)));
+    const emp = employees.find((e) => e && (
+      String(e.id).trim() === String(sec.employeeId).trim() ||
+      (sec.employeeCode && String(e.code).trim() === String(sec.employeeCode).trim()) ||
+      (sec.employeeId && e.code && String(sec.employeeId).trim() === String(e.code).trim())
+    ));
+    if (!emp) return null;
     return {
       ...emp,
       secondment: sec,
+      secondmentInfo: sec,
       isSeconded: true,
+      isSecondedToThisBranch: true,
       secondedToBranchId: sec.targetBranchId,
       secondedToBranchName: sec.targetBranchName,
       secondmentStartDate: sec.startDate,
       secondmentEndDate: sec.endDate,
-      secondmentScheduleType: sec.scheduleType || 'variable'
+      secondmentScheduleType: sec.scheduleType || 'variable',
+      secondmentSchedule: sec.schedule || null
     };
   }).filter(Boolean);
 }
 
 /**
  * فحص شامل لما إذا كان الموظف ينتمي للفرع (أساسي، متعدد، أو منتدب)
+ * يدعم التواريخ المفردة والشهور الكاملة
  */
-export function isEmployeeInBranchWithSecondment(employee, branchId, dateStr = null, state = null) {
+export function isEmployeeInBranchWithSecondment(employee, branchId, dateStr = null, state = null, options = {}) {
   if (!employee || !branchId) return false;
-  const bIdStr = String(branchId);
+  const bIdStr = String(branchId).trim();
+  const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
 
   // 1. فرع أساسي
-  if (String(employee.branchId) === bIdStr) return true;
+  if (String(employee.branchId).trim() === bIdStr) return true;
 
   // 2. فروع إضافية
-  if (employee.branchesDetails && employee.branchesDetails.some((bd) => String(bd.branchId) === bIdStr)) {
+  if (employee.branchesDetails && employee.branchesDetails.some((bd) => {
+    if (!bd || bd.isResigned || bd.resigned || bd.status === 'resigned' || bd.status === 'cycle_terminated' || bd.isTerminatedInCycle) return false;
+    return String(bd.branchId).trim() === bIdStr;
+  })) {
     return true;
   }
 
-  // 3. انتداب نشط
-  if (state) {
-    const sec = getActiveSecondment(employee.id, dateStr, state);
-    if (sec && String(sec.targetBranchId) === bIdStr) {
-      return true;
-    }
+  // 3. انتداب نشط (يغطي هذا اليوم أو هذا الشهر)
+  if (state && Array.isArray(state.secondments)) {
+    const empId = String(employee.id || '').trim();
+    const empCode = String(employee.code || '').trim();
+    const hasSec = (state.secondments || []).some((sec) => {
+      if (!sec || sec.status === 'CANCELLED') return false;
+      // 🛡️ استبعاد النقل الدائم والمجدول
+      if (sec.assignmentType === 'permanent_transfer' || sec.status === 'TRANSFERRED' || sec.status === 'SCHEDULED') {
+        return false;
+      }
+      if (String(sec.targetBranchId).trim() !== bIdStr) return false;
+      if (options.currentActiveOnly && isSecondmentExpired(sec, today)) return false;
+
+      const matchEmp = (empId && String(sec.employeeId).trim() === empId) ||
+        (empCode && String(sec.employeeCode).trim() === empCode) ||
+        (empCode && String(sec.employeeId).trim() === empCode) ||
+        (empId && String(sec.employeeCode).trim() === empId);
+      if (!matchEmp) return false;
+      return isDateOrPeriodCovered(sec, dateStr, options);
+    });
+    if (hasSec) return true;
   }
 
   return false;
+}
+
+/**
+ * جلب سجل النقل الدائم للموظف إن وجد
+ */
+export function getActivePermanentTransfer(employeeId, state = null) {
+  if (!employeeId || !state || !state.secondments) return null;
+  const empIdStr = String(employeeId).trim();
+  return (state.secondments || []).find((s) => {
+    if (!s || s.status === 'CANCELLED') return false;
+    if (s.assignmentType !== 'permanent_transfer' && s.status !== 'TRANSFERRED') return false;
+    const matchEmp = (empIdStr && String(s.employeeId).trim() === empIdStr) ||
+                     (s.employeeCode && String(s.employeeCode).trim() === empIdStr);
+    return Boolean(matchEmp);
+  }) || null;
 }
 
 /**
@@ -115,25 +243,37 @@ export function getSecondmentScheduleForDate(employeeId, dateStr, state) {
       type: 'variable',
       isVariable: true,
       isOff: false,
+      isSecondment: true,
       branchId: sec.targetBranchId,
       branchName: sec.targetBranchName,
       hourlyRate: parseFloat(sec.hourlyRate) || null,
-      label: 'دوام متغير (انتداب)',
+      label: `دوام متغير (انتداب - ${sec.targetBranchName || 'الفرع المستضيف'})`,
       secondmentId: sec.id
     };
   }
 
   // إذا كان بجدول محدد
-  if (sec.schedule && sec.schedule[dateStr]) {
-    const daySch = sec.schedule[dateStr];
-    return {
-      ...daySch,
-      branchId: sec.targetBranchId,
-      branchName: sec.targetBranchName,
-      hourlyRate: parseFloat(sec.hourlyRate) || null,
-      label: daySch.label || 'وردية عمل (انتداب)',
-      secondmentId: sec.id
-    };
+  if (sec.schedule && typeof sec.schedule === 'object') {
+    const targetDate = String(dateStr).slice(0, 10);
+    let daySch = sec.schedule[targetDate];
+    if (!daySch && typeof arabicWeekday === 'function') {
+      const dayName = arabicWeekday(targetDate);
+      if (dayName && sec.schedule[dayName]) daySch = sec.schedule[dayName];
+    }
+    if (daySch) {
+      const isOff = daySch.type === 'off' || daySch.isOff === true;
+      return {
+        ...daySch,
+        isOff,
+        type: isOff ? 'off' : 'shift',
+        isSecondment: true,
+        branchId: sec.targetBranchId,
+        branchName: sec.targetBranchName,
+        hourlyRate: parseFloat(sec.hourlyRate) || null,
+        label: daySch.label || (isOff ? 'راحة (انتداب)' : `وردية انتداب (${sec.targetBranchName || 'الفرع المستضيف'})`),
+        secondmentId: sec.id
+      };
+    }
   }
 
   return null;
@@ -184,18 +324,30 @@ export function calculateSecondmentBranchEarnings({
     return acc + h;
   }, 0);
 
-  // تحديد أجر الساعة
+  // تحديد أجر الساعة وفق المعادلة القياسية لنظام الأجور بالصيدليات
   let hourlyRate = parseFloat(secondment.hourlyRate) || 0;
-  if (!hourlyRate) {
+  const monthlyRate = parseFloat(secondment.monthlyHourlyRate) || 0;
+  const workHoursPerDay = parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
+  const workDaysPerMonth = parseFloat(employee.workDaysPerMonth || employee.workDays) || 26;
+
+  if (monthlyRate >= 150 || hourlyRate >= 150) {
+    // تطبيق النمط 2 القياسي بالصيدليات: سعر الساعة الشهري (مثلاً 600 ج.م)
+    const inputRate = monthlyRate >= 150 ? monthlyRate : hourlyRate;
+    const calc = calculateRatesAndSalaries({
+      salaryInput: inputRate,
+      workHoursPerDay,
+      workDaysPerMonth
+    });
+    hourlyRate = calc.hourlyRate;
+  } else if (!hourlyRate) {
     // استنتاج سعر الساعة من الراتب الأساسي
     const baseSal = parseFloat(employee.salary) || 0;
-    const workDays = parseFloat(employee.workDaysPerMonth || employee.workDays) || 26;
-    const workHours = parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
-    if (baseSal >= 200) {
-      hourlyRate = workDays > 0 ? (baseSal / workDays) / workHours : 0;
-    } else {
-      hourlyRate = baseSal > 0 ? baseSal : 0;
-    }
+    const calc = calculateRatesAndSalaries({
+      salaryInput: baseSal,
+      workHoursPerDay,
+      workDaysPerMonth
+    });
+    hourlyRate = calc.hourlyRate;
   }
 
   const baseEarnings = Math.round(totalHours * hourlyRate * 100) / 100;
@@ -213,6 +365,22 @@ export function calculateSecondmentBranchEarnings({
 }
 
 /**
+ * حساب أجر الساعة الأساسي التقديري للموظف من راتبه وساعات عمله
+ */
+export function calculateEmployeeBaseHourlyRate(employee) {
+  if (!employee) return 0;
+  const baseSal = parseFloat(employee.salary) || 0;
+  const workDays = parseFloat(employee.workDaysPerMonth || employee.workDays) || 26;
+  const workHours = parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
+  const calc = calculateRatesAndSalaries({
+    salaryInput: baseSal,
+    workHoursPerDay: workHours,
+    workDaysPerMonth: workDays
+  });
+  return calc.hourlyRate || 0;
+}
+
+/**
  * تنسيق فترة الانتداب لعرضها في الشارات والجداول
  */
 export function formatSecondmentPeriodText(sec) {
@@ -224,4 +392,93 @@ export function formatSecondmentPeriodText(sec) {
     return `من ${sec.startDate || '—'} (فترة مفتوحة)`;
   }
   return `من ${sec.startDate || '—'} حتى ${sec.endDate || '—'}`;
+}
+
+/**
+ * كشف تضارب مواعيد العمل بين الفرع الأساسي والفرع المنتدب إليه
+ * يفحص التداخل الزمني في نفس اليوم لكل أيام الوردية المحددة
+ */
+export function detectSecondmentScheduleConflicts({
+  employee,
+  targetBranchId,
+  proposedSchedule,
+  state = null
+}) {
+  if (!employee || !proposedSchedule || typeof proposedSchedule !== 'object') {
+    return { hasConflict: false, conflicts: [], conflictCount: 0 };
+  }
+
+  const conflicts = [];
+  const homeBranchId = String(employee.branchId || '');
+  const homeBranchName = employee.branchName || 'الفرع الأساسي';
+
+  // تحويل الوقت إلى دقائق من منتصف الليل للمقارنة
+  const toMinutes = (timeStr) => {
+    if (!timeStr || typeof timeStr !== 'string') return null;
+    const [h, m] = timeStr.trim().slice(0, 5).split(':').map(Number);
+    if (isNaN(h)) return null;
+    return h * 60 + (m || 0);
+  };
+
+  // فحص التداخل بين فترتين زمنيتين مع دعم الورديات الليلية
+  const checkIntervalOverlap = (s1Str, e1Str, s2Str, e2Str) => {
+    let s1 = toMinutes(s1Str);
+    let e1 = toMinutes(e1Str);
+    let s2 = toMinutes(s2Str);
+    let e2 = toMinutes(e2Str);
+
+    if (s1 === null || e1 === null || s2 === null || e2 === null) return false;
+
+    // معالجة الورديات الليلية العابرة لمنتصف الليل
+    if (e1 <= s1) e1 += 24 * 60;
+    if (e2 <= s2) e2 += 24 * 60;
+
+    // فحص التداخل الأساسي: max(start) < min(end)
+    return Math.max(s1, s2) < Math.min(e1, e2);
+  };
+
+  // جلب الروستر المعتمد للفرع الأساسي للموظف
+  const homeRoster = (state?.rosters || []).find((r) => {
+    if (!r) return false;
+    const matchEmp = String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code));
+    if (!matchEmp) return false;
+    const matchBranch = String(r.branchId) === homeBranchId;
+    return matchBranch && r.status !== 'rejected';
+  });
+
+  const homeSchedule = homeRoster?.schedule || employee.workSchedule || {};
+
+  // فحص الأيام (أيام أسبوعية أو تواريخ محددة)
+  const proposedEntries = Object.entries(proposedSchedule);
+  proposedEntries.forEach(([dayOrDate, propShift]) => {
+    if (!propShift || propShift.isOff || propShift.type === 'off' || !propShift.start || !propShift.end) {
+      return;
+    }
+
+    // البحث عن وردية الفرع الأساسي لهذا اليوم
+    let homeShift = homeSchedule[dayOrDate];
+    if (!homeShift && typeof arabicWeekday === 'function' && /^\d{4}-\d{2}-\d{2}$/.test(dayOrDate)) {
+      const arDay = arabicWeekday(dayOrDate);
+      if (arDay && homeSchedule[arDay]) homeShift = homeSchedule[arDay];
+    }
+
+    if (homeShift && !homeShift.isOff && homeShift.type !== 'off' && homeShift.start && homeShift.end) {
+      const isOverlap = checkIntervalOverlap(homeShift.start, homeShift.end, propShift.start, propShift.end);
+      if (isOverlap) {
+        conflicts.push({
+          dayOrDate,
+          homeBranchName,
+          homeShift: { start: homeShift.start, end: homeShift.end, hours: homeShift.hours || 8 },
+          targetShift: { start: propShift.start, end: propShift.end, hours: propShift.hours || 8 },
+          reason: `تداخل بين دوام الفرع الأساسي (${homeShift.start} - ${homeShift.end}) ودوام الانتداب (${propShift.start} - ${propShift.end})`
+        });
+      }
+    }
+  });
+
+  return {
+    hasConflict: conflicts.length > 0,
+    conflicts,
+    conflictCount: conflicts.length
+  };
 }

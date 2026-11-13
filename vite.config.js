@@ -97,12 +97,18 @@ export default defineConfig({
   ].filter(Boolean),
   build: {
     emptyOutDir: true,
-    cssMinify: false,
+    cssMinify: true,
     chunkSizeWarningLimit: 3000,
     rollupOptions: {
       output: {
         manualChunks(id) {
           if (id.includes('node_modules')) {
+            if (id.includes('onnxruntime-web') || id.includes('face-api.js') || id.includes('@mediapipe')) {
+              return 'vendor-ai';
+            }
+            if (id.includes('socket.io-client')) {
+              return 'vendor-socket';
+            }
             if (id.includes('exceljs') || id.includes('xlsx') || id.includes('papaparse')) {
               return 'vendor-excel';
             }

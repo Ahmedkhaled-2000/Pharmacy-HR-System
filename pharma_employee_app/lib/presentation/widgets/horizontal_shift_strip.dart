@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../core/constants/app_colors.dart';
 import '../../data/models/roster_model.dart';
 import '../providers/employee_data_provider.dart';
@@ -10,7 +11,8 @@ class HorizontalShiftStrip extends ConsumerStatefulWidget {
   const HorizontalShiftStrip({super.key, this.onDateSelected});
 
   @override
-  ConsumerState<HorizontalShiftStrip> createState() => _HorizontalShiftStripState();
+  ConsumerState<HorizontalShiftStrip> createState() =>
+      _HorizontalShiftStripState();
 }
 
 class _HorizontalShiftStripState extends ConsumerState<HorizontalShiftStrip> {
@@ -63,12 +65,19 @@ class _HorizontalShiftStripState extends ConsumerState<HorizontalShiftStrip> {
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             itemCount: weekDays.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            separatorBuilder: (_, _) => const SizedBox(width: 8),
             itemBuilder: (context, index) {
               final date = weekDays[index];
-              final dateStr = '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
-              final isToday = date.year == today.year && date.month == today.month && date.day == today.day;
-              final isSelected = date.year == _selectedDate.year && date.month == _selectedDate.month && date.day == _selectedDate.day;
+              final dateStr =
+                  '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+              final isToday =
+                  date.year == today.year &&
+                  date.month == today.month &&
+                  date.day == today.day;
+              final isSelected =
+                  date.year == _selectedDate.year &&
+                  date.month == _selectedDate.month &&
+                  date.day == _selectedDate.day;
 
               // البحث عن الوردية في الجدول
               final rosterItem = roster.firstWhere(
@@ -77,10 +86,14 @@ class _HorizontalShiftStripState extends ConsumerState<HorizontalShiftStrip> {
                   date: dateStr,
                   dayNumber: date.day,
                   dayNameAr: _arabicDayNames[date.weekday - 1],
-                  period: date.weekday == DateTime.friday ? ShiftPeriod.dayOff : ShiftPeriod.morning,
+                  period: date.weekday == DateTime.friday
+                      ? ShiftPeriod.dayOff
+                      : ShiftPeriod.morning,
                   branchId: '',
                   branchName: '',
-                  timeRange: date.weekday == DateTime.friday ? 'راحة أسبوعية' : '08:00 ص - 04:00 م',
+                  timeRange: date.weekday == DateTime.friday
+                      ? 'راحة أسبوعية'
+                      : '08:00 ص - 04:00 م',
                 ),
               );
 
@@ -109,14 +122,19 @@ class _HorizontalShiftStripState extends ConsumerState<HorizontalShiftStrip> {
                   width: 66,
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   decoration: BoxDecoration(
-                    color: isSelected 
-                        ? shiftColor.withValues(alpha: isDark ? 0.25 : 0.15) 
-                        : (Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white)),
+                    color: isSelected
+                        ? shiftColor.withValues(alpha: isDark ? 0.25 : 0.15)
+                        : (Theme.of(context).cardTheme.color ??
+                              (isDark ? AppColors.darkSurface : Colors.white)),
                     borderRadius: BorderRadius.circular(16),
                     border: Border.all(
-                      color: isSelected 
-                          ? shiftColor 
-                          : (isToday ? AppColors.primary : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0))),
+                      color: isSelected
+                          ? shiftColor
+                          : (isToday
+                                ? AppColors.primary
+                                : (isDark
+                                      ? AppColors.darkBorder
+                                      : const Color(0xFFE2E8F0))),
                       width: isSelected ? 2.0 : (isToday ? 1.5 : 1.1),
                     ),
                     boxShadow: isDark || !isSelected
@@ -136,8 +154,14 @@ class _HorizontalShiftStripState extends ConsumerState<HorizontalShiftStrip> {
                         _arabicDayNames[date.weekday - 1],
                         style: TextStyle(
                           fontSize: 10,
-                          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                          color: isSelected ? shiftColor : (isDark ? Colors.grey : const Color(0xFF64748B)),
+                          fontWeight: isSelected
+                              ? FontWeight.bold
+                              : FontWeight.normal,
+                          color: isSelected
+                              ? shiftColor
+                              : (isDark
+                                    ? Colors.grey
+                                    : const Color(0xFF64748B)),
                         ),
                       ),
                       Text(
@@ -145,7 +169,11 @@ class _HorizontalShiftStripState extends ConsumerState<HorizontalShiftStrip> {
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w900,
-                          color: isSelected ? shiftColor : (isDark ? Colors.white : const Color(0xFF0F172A)),
+                          color: isSelected
+                              ? shiftColor
+                              : (isDark
+                                    ? Colors.white
+                                    : const Color(0xFF0F172A)),
                         ),
                       ),
                       Container(

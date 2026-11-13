@@ -61,3 +61,5 @@ whatsapp-auth/
 server/data/
 scratch_*
 backups/
+# Playwright CLI output (may contain credentials)
+.playwright-cli/

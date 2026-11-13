@@ -44,7 +44,9 @@ import {
   outstockGetEmployees,
   outstockGetBranches,
   outstockGetBranchPermissions,
-  broadcastOutstockLocalMessage
+  broadcastOutstockLocalMessage,
+  outstockScanPrescriptionAI,
+  outstockGetTransferSuggestions
 } from '../../../utils/outstockApiClient';
 import MedicationAutocompleteInput from './MedicationAutocompleteInput';
 import AddMedicationModal from '../common/AddMedicationModal';
@@ -239,6 +241,12 @@ export default function NewCustomerOrderModal({
   const [deliveryTargetBranchId, setDeliveryTargetBranchId] = useState('');
   const [isCustomUnitSelected, setIsCustomUnitSelected] = useState(false);
   const [isDiscountAllowed, setIsDiscountAllowed] = useState(true);
+
+  // ── الذكاء الاصطناعي واقتراحات التحويل بين الفروع ──
+  const [isScanningPrescription, setIsScanningPrescription] = useState(false);
+  const [prescriptionAiNotice, setPrescriptionAiNotice] = useState('');
+  const [transferSuggestions, setTransferSuggestions] = useState({});
+  const transferDebounceRef = useRef({});
 
   // قائمة الفروع المستبعد منها الفرع الحالي لضمان عدم التحويل لنفس الفرع
   const targetBranchesList = useMemo(() => {
@@ -796,9 +804,94 @@ export default function NewCustomerOrderModal({
     if (editingItemIndex === index) setEditingItemIndex(null);
   };
 
+  const checkTransferSuggestions = (index, medName) => {
+    const trimmed = String(medName || '').trim();
+    if (!trimmed || trimmed.length < 2) {
+      setTransferSuggestions((prev) => ({ ...prev, [index]: [] }));
+      return;
+    }
+    if (transferDebounceRef.current[index]) {
+      clearTimeout(transferDebounceRef.current[index]);
+    }
+    transferDebounceRef.current[index] = setTimeout(async () => {
+      try {
+        const res = await outstockGetTransferSuggestions(trimmed, branchId);
+        if (res?.success && Array.isArray(res.matches)) {
+          setTransferSuggestions((prev) => ({ ...prev, [index]: res.matches }));
+        } else {
+          setTransferSuggestions((prev) => ({ ...prev, [index]: [] }));
+        }
+      } catch {
+        setTransferSuggestions((prev) => ({ ...prev, [index]: [] }));
+      }
+    }, 350);
+  };
+
+  const handleApplyTransferBranch = (match) => {
+    setDeliveryType('other_branch_pickup');
+    setDeliveryTargetBranch(match.branch_name || '');
+    setDeliveryTargetBranchId(match.branch_id || '');
+    setPasteSuccessAlert(`🔄 تم تعيين تحويل الطلب فوراً من فرع: ${match.branch_name} (الرصيد: ${match.available_quantity} علبة)`);
+    setTimeout(() => setPasteSuccessAlert(''), 5000);
+  };
+
+  const handleScanPrescriptionWithAI = async (imgUrl) => {
+    const targetImage = imgUrl || medicationImageUrl;
+    if (!targetImage) {
+      setErrorMsg('يرجى إرفاق صورة الروشتة أو لصقها أولاً (Ctrl + V) لفحصها بالذكاء الاصطناعي');
+      return;
+    }
+    setIsScanningPrescription(true);
+    setPrescriptionAiNotice('⏳ جارٍ تحليل خط يد الطبيب واستخراج أسماء الأدوية بـ Gemini Vision...');
+    setErrorMsg('');
+    try {
+      let base64Data = targetImage;
+      let mimeType = 'image/jpeg';
+      if (targetImage.startsWith('data:')) {
+        const parts = targetImage.split(',');
+        const match = parts[0].match(/:(.*?);/);
+        if (match) mimeType = match[1];
+        base64Data = parts[1];
+      }
+      const res = await outstockScanPrescriptionAI(base64Data, mimeType);
+      if (res?.success && Array.isArray(res.recognizedItems) && res.recognizedItems.length > 0) {
+        const recognized = res.recognizedItems;
+        setItems((prevItems) => {
+          const filteredPrev = prevItems.filter(it => it.medicationName && it.medicationName.trim());
+          const newItems = recognized.map(rItem => ({
+            medicationName: rItem.medicationName || '',
+            quantity: String(rItem.quantity || 1),
+            unitType: 'pack',
+            unitPrice: '',
+            isPriceEstimated: false,
+            priceMin: '',
+            priceMax: '',
+            itemType: 'medication',
+            notes: rItem.dosageInstructions || '',
+            imageUrl: targetImage
+          }));
+          return filteredPrev.length > 0 ? [...filteredPrev, ...newItems] : newItems;
+        });
+        setPrescriptionAiNotice(`✨ نجح الذكاء الاصطناعي في قراءة ${recognized.length} صنف/أدوية من الروشتة وتعبئة بنود الطلب تلقائياً!`);
+        setTimeout(() => setPrescriptionAiNotice(''), 8000);
+      } else {
+        setPrescriptionAiNotice(res?.error || 'لم يتمكن الذكاء الاصطناعي من قراءة أصناف واضحة من الروشتة. يمكنك كتابة الأصناف يدوياً.');
+        setTimeout(() => setPrescriptionAiNotice(''), 6000);
+      }
+    } catch {
+      setPrescriptionAiNotice('تعذر إتمام الفحص بالذكاء الاصطناعي حالياً');
+      setTimeout(() => setPrescriptionAiNotice(''), 5000);
+    } finally {
+      setIsScanningPrescription(false);
+    }
+  };
+
   const handleItemChange = (index, field, value) => {
     if (items[index]?.isLocked && field !== 'id') {
       return; // محمي من التعديل
+    }
+    if (field === 'medicationName') {
+      checkTransferSuggestions(index, value);
     }
     setItems((prev) => {
       const next = [...prev];
@@ -836,6 +929,7 @@ export default function NewCustomerOrderModal({
 
   // اختيار دواء من القائمة
   const handleMedicationSelect = (index, displayName, medObj) => {
+    checkTransferSuggestions(index, displayName);
     setItems((prev) => {
       const next = [...prev];
       let autoPrice = '';
@@ -857,24 +951,46 @@ export default function NewCustomerOrderModal({
     });
   };
 
-  // معالجة ملف الصورة (من الرفع أو الإفلات أو اللصق) مع ربطه بالروشتة والصنف المحدد
-  const handleProcessImageFile = (file, targetIndex = null) => {
+  // معالجة ملف الصورة وضغطها تلقائياً لتسريع النظام وتوفير مساحة التخزين
+  const handleProcessImageFile = async (file, targetIndex = null) => {
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      setErrorMsg('حجم الصورة كبير جداً، يرجى اختيار صورة أقل من 5 ميجابايت');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const dataUrl = event.target.result;
-      const fileName = file.name || `image_${Date.now()}.png`;
+    try {
+      const fileName = file.name || `image_${Date.now()}.jpg`;
+      const compressedDataUrl = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          const img = new Image();
+          img.onload = () => {
+            const maxWidth = 1024;
+            let w = img.width;
+            let h = img.height;
+            if (w > maxWidth) {
+              h = Math.round((h * maxWidth) / w);
+              w = maxWidth;
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL('image/jpeg', 0.75));
+          };
+          img.onerror = () => resolve(event.target.result);
+          img.src = event.target.result;
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
 
-      // 1. تعيين صورة الروشتة/الدواء الرئيسية
-      setMedicationImageUrl(dataUrl);
+      if (!compressedDataUrl) {
+        setErrorMsg('تعذر قراءة ملف الصورة');
+        return;
+      }
+
+      setMedicationImageUrl(compressedDataUrl);
       setMedicationImageName(fileName);
       setErrorMsg('');
 
-      // 2. تعيين الصورة للصنف المستهدف (الصنف النشط أو المحدد أو أول صنف بدون صورة)
       setItems((prevItems) => {
         let tIdx = targetIndex;
         if (tIdx === null || tIdx === undefined || tIdx < 0 || tIdx >= prevItems.length) {
@@ -885,21 +1001,18 @@ export default function NewCustomerOrderModal({
           const updated = [...prevItems];
           updated[tIdx] = {
             ...updated[tIdx],
-            imageUrl: dataUrl
+            imageUrl: compressedDataUrl
           };
           return updated;
         }
         return prevItems;
       });
 
-      // 3. إشعار تأكيد اللصق الناجح
-      setPasteSuccessAlert('تم لصق وإرفاق الصورة بنجاح من الحافظة 📋✅');
+      setPasteSuccessAlert('تم حفظ وضغط الصورة بنجاح 📋✅');
       setTimeout(() => setPasteSuccessAlert(''), 4500);
-    };
-    reader.onerror = () => {
-      setErrorMsg('تعذر قراءة ملف الصورة');
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      setErrorMsg('حدث خطأ أثناء معالجة الصورة');
+    }
   };
 
   // لصق الصورة مباشرة من الحافظة عبر زر اللصق (Clipboard API)
@@ -1601,8 +1714,55 @@ export default function NewCustomerOrderModal({
                     onChange={(e) => handleImageChange(e, 0)}
                   />
                 </label>
+
+                <button
+                  type="button"
+                  disabled={isScanningPrescription}
+                  onClick={() => handleScanPrescriptionWithAI(medicationImageUrl)}
+                  className="outstock-btn"
+                  style={{
+                    padding: '6px 13px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    background: isScanningPrescription ? '#fef3c7' : 'linear-gradient(135deg, #eff6ff 0%, #e0e7ff 100%)',
+                    color: '#3730a3',
+                    border: '1.5px solid #a5b4fc',
+                    borderRadius: '8px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    cursor: isScanningPrescription ? 'wait' : 'pointer',
+                    boxShadow: '0 1px 3px rgba(99, 102, 241, 0.15)'
+                  }}
+                  title="قراءة خط يد الطبيب واستخراج أسماء الأدوية والجرعات بالذكاء الاصطناعي (Gemini Vision)"
+                >
+                  <Sparkles size={14} color="#6366f1" />
+                  <span>{isScanningPrescription ? '⏳ جارٍ قراءة الروشتة...' : '✨ قراءة بـ Gemini AI'}</span>
+                </button>
               </div>
             </div>
+
+            {prescriptionAiNotice && (
+              <div
+                style={{
+                  marginTop: '8px',
+                  padding: '10px 14px',
+                  borderRadius: '10px',
+                  background: prescriptionAiNotice.includes('✨') ? '#f0fdf4' : (prescriptionAiNotice.includes('⏳') ? '#eff6ff' : '#fffbeb'),
+                  border: prescriptionAiNotice.includes('✨') ? '1.5px solid #86efac' : (prescriptionAiNotice.includes('⏳') ? '1.5px solid #bfdbfe' : '1.5px solid #fde68a'),
+                  color: prescriptionAiNotice.includes('✨') ? '#166534' : (prescriptionAiNotice.includes('⏳') ? '#1e40af' : '#92400e'),
+                  fontSize: '12.5px',
+                  fontWeight: '800',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  boxShadow: '0 2px 6px rgba(0,0,0,0.04)'
+                }}
+              >
+                <Sparkles size={16} />
+                <span>{prescriptionAiNotice}</span>
+              </div>
+            )}
           </div>
 
           {/* ── 1. بيانات العميل والبحث الذكي ── */}
@@ -2293,6 +2453,57 @@ export default function NewCustomerOrderModal({
                         required
                         disabled={it.isLocked}
                       />
+                      {transferSuggestions[idx] && transferSuggestions[idx].length > 0 && (
+                        <div
+                          style={{
+                            marginTop: '6px',
+                            padding: '8px 12px',
+                            background: '#f0fdf4',
+                            border: '1.5px solid #86efac',
+                            borderRadius: '8px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                            flexWrap: 'wrap'
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#166534', fontWeight: '800' }}>
+                            <Zap size={14} color="#16a34a" />
+                            <span>متوفر برصيد فوري في الفروع الأخرى:</span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                            {transferSuggestions[idx].slice(0, 3).map((match, mIdx) => (
+                              <button
+                                key={mIdx}
+                                type="button"
+                                onClick={() => handleApplyTransferBranch(match)}
+                                title={`اضغط لتحويل وتوصيل الطلب من فرع ${match.branch_name}`}
+                                style={{
+                                  background: '#ffffff',
+                                  border: '1px solid #16a34a',
+                                  color: '#15803d',
+                                  borderRadius: '6px',
+                                  padding: '4px 9px',
+                                  fontSize: '11.5px',
+                                  fontWeight: '800',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  boxShadow: '0 1px 2px rgba(0,0,0,0.05)',
+                                  transition: 'background 0.15s ease'
+                                }}
+                                onMouseEnter={(e) => { e.currentTarget.style.background = '#dcfce7'; }}
+                                onMouseLeave={(e) => { e.currentTarget.style.background = '#ffffff'; }}
+                              >
+                                <span>🔄 {match.branch_name} ({match.available_quantity} علبة)</span>
+                                <span style={{ fontSize: '10.5px', background: '#16a34a', color: '#fff', padding: '1px 5px', borderRadius: '4px' }}>تحويل ⚡</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* الصف الثاني: تفاصيل الصنف (الوحدة، الكمية، سعر العلبة وزر وضع السعر التقريبي كأيقونة فقط، إجمالي الصنف، وزر الحذف) */}

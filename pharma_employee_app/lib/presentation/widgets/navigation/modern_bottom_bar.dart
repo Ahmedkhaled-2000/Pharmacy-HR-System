@@ -37,7 +37,7 @@ class ModernBottomBar extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.spaceAround,
         children: [
           _buildNavItem(context, 0, 'الرئيسية', Icons.dashboard_rounded),
-          _buildNavItem(context, 1, 'الورديات', Icons.calendar_month_rounded),
+          _buildNavItem(context, 1, 'سجل البصمات', Icons.fingerprint_rounded),
           _buildNavItem(context, 2, 'الطلبات', Icons.inbox_rounded),
           _buildNavItem(context, 3, 'الرواتب', Icons.payments_rounded),
           _buildNavItem(context, 4, 'الملف', Icons.person_rounded),

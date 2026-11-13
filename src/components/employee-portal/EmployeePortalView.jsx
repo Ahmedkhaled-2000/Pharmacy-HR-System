@@ -93,7 +93,8 @@ function nextMonth(m) {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
 }
 
-const CURRENT_MONTH = new Date().toISOString().slice(0, 7);
+// دالة ديناميكية للحصول على الشهر الحالي بتوقيت مصر وتجنب كمين الـ UTC في الساعات الأولى من الشهر
+const getCurrentMonth = () => (typeof getRealTodayStr === 'function' ? getRealTodayStr().slice(0, 7) : new Date().toISOString().slice(0, 7));
 
 // Arabic weekday name => JS getDay() index mapping
 const WEEKDAY_AR_MAP = {
@@ -142,6 +143,58 @@ const NAV_ITEMS = [
   { id: 'addresses',   icon: '📍', label: 'عناوين الفروع' },
 ];
 
+const PortalClockBadge = React.memo(function PortalClockBadge() {
+  const liveTime = useLiveRealTime(1000);
+  return (
+    <div className="ep-live-clock" title={liveTime.isServerSynced ? '🌐 التوقيت الفعلي الموثق من الخادم' : '⏱️ التوقيت المباشر'} style={{
+      display: 'flex',
+      alignItems: 'center',
+      gap: '8px',
+      background: 'var(--surface)',
+      padding: '4px 10px',
+      borderRadius: '8px',
+      border: '1px solid var(--border)',
+      fontSize: '11px',
+      boxShadow: '0 1px 3px rgba(0,0,0,0.03)'
+    }}>
+      <span className="ep-clock-dot" style={{
+        width: '7px',
+        height: '7px',
+        borderRadius: '50%',
+        background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b',
+        boxShadow: liveTime.isServerSynced ? '0 0 6px #22c55e' : '0 0 6px #f59e0b',
+        flexShrink: 0
+      }} />
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: '1.2' }}>
+        <span style={{ fontWeight: 'bold', color: 'var(--primary)', fontFamily: 'monospace', fontSize: '11px' }}>
+          ⏰ {liveTime.formatted12Time}
+        </span>
+        <span style={{ color: 'var(--text-muted)', fontSize: '9.5px' }}>
+          {liveTime.fullArabicDate}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+const PortalMobileClockBadge = React.memo(function PortalMobileClockBadge() {
+  const liveTime = useLiveRealTime(1000);
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+      <span style={{
+        width: '6px',
+        height: '6px',
+        borderRadius: '50%',
+        background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b',
+        flexShrink: 0
+      }} />
+      <span style={{ fontWeight: 800, color: 'var(--primary)', fontFamily: 'monospace' }}>
+        ⏰ {liveTime.formatted12Time}
+      </span>
+    </div>
+  );
+});
+
 // ─────────────────────────────────────────
 //  Main Employee Portal View
 // ─────────────────────────────────────────
@@ -181,9 +234,6 @@ export default function EmployeePortalView({
   const [mobileConfig, setMobileConfig] = useState(() => getMobileConfig());
 
   const effectiveComputeEmpSummary = computeEmpSummary || state?.computeEmpSummary;
-  if (state && !state.computeEmpSummary && effectiveComputeEmpSummary) {
-    state.computeEmpSummary = effectiveComputeEmpSummary;
-  }
 
   const emp = useMemo(() => {
     if (!currentEmpUser) return null;
@@ -291,7 +341,6 @@ export default function EmployeePortalView({
     });
   };
 
-  const liveTime = useLiveRealTime(1000);
   const menuContainerRef = useRef(null);
   const notifDropdownRef = useRef(null);
 
@@ -3197,18 +3246,7 @@ export default function EmployeePortalView({
             boxSizing: 'border-box'
           }}>
             {/* Realtime Live Clock */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-              <span style={{
-                width: '6px',
-                height: '6px',
-                borderRadius: '50%',
-                background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b',
-                flexShrink: 0
-              }} />
-              <span style={{ fontWeight: 800, color: 'var(--primary)', fontFamily: 'monospace' }}>
-                ⏰ {liveTime.formatted12Time}
-              </span>
-            </div>
+            <PortalMobileClockBadge />
 
             {/* Month Navigator */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
@@ -3361,34 +3399,7 @@ export default function EmployeePortalView({
           {/* Left Side: Live Synced Clock, Period Filter, Notifs, Theme, Logout */}
           <div className="ep-titlebar-left app-no-drag" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             {/* Synced Real-time Live Clock */}
-            <div className="ep-live-clock" title={liveTime.isServerSynced ? '🌐 التوقيت الفعلي الموثق من الخادم' : '⏱️ التوقيت المباشر'} style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              background: 'var(--surface)',
-              padding: '4px 10px',
-              borderRadius: '8px',
-              border: '1px solid var(--border)',
-              fontSize: '11px',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.03)'
-            }}>
-              <span className="ep-clock-dot" style={{
-                width: '7px',
-                height: '7px',
-                borderRadius: '50%',
-                background: liveTime.isServerSynced ? '#22c55e' : '#f59e0b',
-                boxShadow: liveTime.isServerSynced ? '0 0 6px #22c55e' : '0 0 6px #f59e0b',
-                flexShrink: 0
-              }} />
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: '1.2' }}>
-                <span style={{ fontWeight: 'bold', color: 'var(--primary)', fontFamily: 'monospace', fontSize: '11px' }}>
-                  ⏰ {liveTime.formatted12Time}
-                </span>
-                <span style={{ color: 'var(--text-muted)', fontSize: '9.5px' }}>
-                  {liveTime.fullArabicDate}
-                </span>
-              </div>
-            </div>
+            <PortalClockBadge />
 
             {/* Month / Period Picker in Titlebar */}
             <div style={{

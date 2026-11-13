@@ -211,7 +211,7 @@ export default function BranchEmergencyCoverModal({
         enqueueNewRequest(newReq).catch(err => console.warn('Outbox error:', err));
         apiSubmitRequestAtomic(newReq).catch(err => console.warn('Atomic error:', err));
         emitLiveRequestUpdated(newReq);
-        broadcastStateChange('requests', updatedRequests);
+        broadcastStateChange(updatedState);
 
         // محاولة مزامنة القالب البيومتري مسبقاً إذا كان الموظف محدداً مباشرة
         if (isDirect && selectedCandidateObj) {

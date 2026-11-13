@@ -1,6 +1,10 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/services/app_notification_service.dart';
 import '../../data/models/user_model.dart';
 import '../../data/repositories/auth_repository.dart';
+import 'employee_data_provider.dart';
+import 'requests_provider.dart';
 
 class AuthState {
   final bool isAuthenticated;
@@ -39,11 +43,11 @@ class AuthState {
 }
 
 class AuthNotifier extends Notifier<AuthState> {
-  late final AuthRepository _repository;
+  AuthRepository get _repository => ref.read(authRepositoryProvider);
 
   @override
   AuthState build() {
-    _repository = ref.watch(authRepositoryProvider);
+    ref.watch(authRepositoryProvider);
     Future.microtask(() => _initSession());
     return const AuthState(isCheckingSession: true);
   }
@@ -105,7 +109,9 @@ class AuthNotifier extends Notifier<AuthState> {
       final cleanMsg = e.toString().replaceFirst('Exception: ', '').trim();
       state = state.copyWith(
         isLoading: false,
-        errorMessage: cleanMsg.isNotEmpty ? cleanMsg : 'تعذر تسجيل الدخول: تأكد من صحة الكود وكلمة المرور',
+        errorMessage: cleanMsg.isNotEmpty
+            ? cleanMsg
+            : 'تعذر تسجيل الدخول: تأكد من صحة الكود وكلمة المرور',
       );
       return false;
     }
@@ -117,7 +123,10 @@ class AuthNotifier extends Notifier<AuthState> {
       final success = await _repository.authenticateBiometric();
       if (success) {
         final storedCode = await _repository.getStoredUserCode() ?? '00';
-        final user = await _repository.login(username: storedCode, password: '123');
+        final user = await _repository.login(
+          username: storedCode,
+          password: '123',
+        );
         state = state.copyWith(
           isAuthenticated: true,
           isLoading: false,
@@ -146,10 +155,22 @@ class AuthNotifier extends Notifier<AuthState> {
 
   Future<void> logout() async {
     await _repository.logout();
-    state = const AuthState();
+    AppNotificationService.cancelOngoingShiftNotification();
+    ref.read(employeeDataProvider.notifier).clearState();
+    ref.read(requestsProvider.notifier).clearState();
+    state = const AuthState(
+      isAuthenticated: false,
+      isCheckingSession: false,
+      user: null,
+      isLoading: false,
+    );
   }
 }
 
-final authRepositoryProvider = Provider<AuthRepository>((ref) => AuthRepository());
+final authRepositoryProvider = Provider<AuthRepository>(
+  (ref) => AuthRepository(),
+);
 
-final authProvider = NotifierProvider<AuthNotifier, AuthState>(AuthNotifier.new);
+final authProvider = NotifierProvider<AuthNotifier, AuthState>(
+  AuthNotifier.new,
+);

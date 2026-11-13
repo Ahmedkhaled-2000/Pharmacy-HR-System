@@ -48,12 +48,14 @@ import {
   outstockSendMedicationRequestWhatsApp,
   outstockConvertMedicationRequestToOrder,
   outstockMarkMedicationRequestsRead,
-  outstockMarkMedicationRequestRead
+  outstockMarkMedicationRequestRead,
+  outstockConvertRequestItemType
 } from '../../../utils/outstockApiClient';
 import MedicationAutocompleteInput from '../pharmacy/MedicationAutocompleteInput';
 import NewCustomerOrderModal from '../pharmacy/NewCustomerOrderModal';
 import EmployeeCodeAuthModal from './EmployeeCodeAuthModal';
 import ProcurementReplyModal from './ProcurementReplyModal';
+import OutstockConfirmModal from './OutstockConfirmModal';
 import { printInquiryReceipt } from '../../../utils/printInquiryReceipt';
 import { useDeliveryZones } from '../../../utils/deliveryZonesService';
 
@@ -87,6 +89,8 @@ export default function ItemInquiryAndCorrectionTab({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('pending'); // default: 'pending' (في انتظار رد المشتريات)
   const [previewReplyRequest, setPreviewReplyRequest] = useState(null); // نافذة معاينة رد المشتريات المفصلة
+  const [convertingRequestId, setConvertingRequestId] = useState(null);
+  const [confirmModalData, setConfirmModalData] = useState(null);
 
   // التحقق من كود الموظف قبل فتح الاستعلام أو التصحيح
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -871,6 +875,38 @@ export default function ItemInquiryAndCorrectionTab({
     }
   };
 
+  // تحويل المعاملة والاستعلام لمسؤول مستحضرات التجميل أو مدير المشتريات
+  const handleConvertItemType = (reqItem) => {
+    const isCurrentlyCosmetics = reqItem.item_type === 'cosmetics';
+    const targetType = isCurrentlyCosmetics ? 'medication' : 'cosmetics';
+    const targetTitle = isCurrentlyCosmetics ? 'مدير المشتريات (أدوية 💊)' : 'مسؤول مستحضرات التجميل 💄';
+
+    setConfirmModalData({
+      title: isCurrentlyCosmetics ? 'تحويل المعاملة إلى مدير المشتريات' : 'تحويل المعاملة إلى مسؤول مستحضرات التجميل',
+      message: `هل أنت متأكد من تحويل المعاملة الخاصة بالصنف "${reqItem.medication_name}" إلى ${targetTitle}؟\nسيتم نقله فوراً إلى شاشة ${targetTitle} وتحديث الكتالوج العام تلقائياً لتصحيح المعاملات القادمة.`,
+      confirmText: 'نعم، تحويل فوري 🚀',
+      cancelText: 'إلغاء',
+      variant: 'primary',
+      onConfirm: async () => {
+        setConvertingRequestId(reqItem.id);
+        try {
+          const res = await outstockConvertRequestItemType(reqItem.id, targetType, true);
+          if (res?.success) {
+            showToast?.(res.message || 'تم تحويل المعاملة بنجاح ✅');
+            fetchRequests();
+          } else {
+            showToast?.(`⚠️ ${res?.error || 'تعذر تحويل المعاملة'}`);
+          }
+        } catch (e) {
+          showToast?.('حدث خطأ أثناء تحويل المعاملة');
+        } finally {
+          setConvertingRequestId(null);
+          setConfirmModalData(null);
+        }
+      }
+    });
+  };
+
   // تصعيد شكوى لعدم الرد على الاستعلام للمالك والمشتريات
   const handleSendComplaint = async (e) => {
     e?.preventDefault();
@@ -1394,6 +1430,31 @@ export default function ItemInquiryAndCorrectionTab({
                               }}
                             >
                               {isItemReplied ? 'تعديل الرد' : 'رد / تحديث'}
+                            </button>
+
+                            {/* زر تحويل المعاملة لمسؤول مستحضرات التجميل / الأدوية */}
+                            <button
+                              type="button"
+                              onClick={() => handleConvertItemType(reqItem)}
+                              disabled={convertingRequestId === reqItem.id}
+                              style={{
+                                background: reqItem.item_type === 'cosmetics' ? '#eff6ff' : '#fdf2f8',
+                                color: reqItem.item_type === 'cosmetics' ? '#1d4ed8' : '#be185d',
+                                border: reqItem.item_type === 'cosmetics' ? '1px solid #bfdbfe' : '1px solid #fbcfe8',
+                                borderRadius: '6px',
+                                padding: '5px 9px',
+                                fontSize: '11.5px',
+                                fontWeight: '800',
+                                cursor: convertingRequestId === reqItem.id ? 'wait' : 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                transition: 'all 0.15s ease'
+                              }}
+                              title={reqItem.item_type === 'cosmetics' ? 'تحويل المعاملة إلى مدير المشتريات (أدوية 💊)' : 'تحويل المعاملة إلى مسؤول مستحضرات التجميل 💄'}
+                            >
+                              {reqItem.item_type === 'cosmetics' ? <Pill size={12} color="#2563eb" /> : <Sparkles size={12} color="#db2777" />}
+                              <span>{reqItem.item_type === 'cosmetics' ? 'تحويل للأدوية 💊' : 'تحويل للتجميل 💄'}</span>
                             </button>
                           </div>
                         ) : (
@@ -3809,6 +3870,22 @@ export default function ItemInquiryAndCorrectionTab({
             setOrderReceiverEmployee(null);
           }}
           showToast={showToast}
+        />
+      )}
+
+      {/* ── نافذة تأكيد الإجراءات (مثل تحويل الصنف لمستحضرات التجميل) ── */}
+      {confirmModalData && (
+        <OutstockConfirmModal
+          isOpen={Boolean(confirmModalData)}
+          title={confirmModalData.title}
+          message={confirmModalData.message}
+          iconType={confirmModalData.iconType || 'help'}
+          confirmText={confirmModalData.confirmText || 'نعم، تحويل فوري 🚀'}
+          cancelText={confirmModalData.cancelText || 'إلغاء'}
+          confirmBtnStyle={confirmModalData.variant || 'primary'}
+          isProcessing={Boolean(convertingRequestId)}
+          onConfirm={confirmModalData.onConfirm}
+          onClose={() => setConfirmModalData(null)}
         />
       )}
     </div>

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/period_cycle_service.dart';
 import '../../providers/employee_data_provider.dart';
 import 'bylaws_screen.dart';
 
@@ -12,36 +13,60 @@ class EmployeePenaltiesScreen extends ConsumerStatefulWidget {
 }
 
 class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScreen> {
-  String _selectedFilter = 'all'; // 'all', 'financial', 'warning'
+  String _selectedFilter = 'all'; // 'all', 'admin', 'lateness'
+  String _selectedCycle = ''; // '' defaults to active cycle, 'all' means all cycles
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(employeeDataProvider).snapshot;
+    final orgSettings = snapshot?.orgSettings;
+    final activePayrollMonth = PeriodCycleService.getActivePayrollMonth(orgSettings);
+    final availableCycles = PeriodCycleService.getAvailableCycles(orgSettings);
+
+    final currentCycle = _selectedCycle.isEmpty ? activePayrollMonth : _selectedCycle;
+    final cycleRange = currentCycle != 'all'
+        ? PeriodCycleService.getCycleDateRange(currentCycle, orgSettings)
+        : null;
+
     final penalties = snapshot?.penalties ?? [];
 
-    // تصفية السجلات حسب التبويب
-    final filteredPenalties = penalties.where((p) {
-      final amount = double.tryParse(p['financialAmount']?.toString() ?? p['amount']?.toString() ?? '0') ?? 0.0;
-      final days = double.tryParse(p['deductionDays']?.toString() ?? p['days']?.toString() ?? '0') ?? 0.0;
-      final isFinancial = amount > 0 || days > 0;
+    // تصفية الجزاءات حسب دورة الشهر المحددة
+    final cyclePenalties = currentCycle == 'all'
+        ? penalties
+        : penalties.where((p) {
+            final dateStr = p['date']?.toString() ?? p['createdAt']?.toString() ?? p['timestamp']?.toString() ?? '';
+            return cycleRange != null && cycleRange.containsDateStr(dateStr);
+          }).toList();
 
-      if (_selectedFilter == 'financial') return isFinancial;
-      if (_selectedFilter == 'warning') return !isFinancial;
-      return true;
+    // تصنيف الجزاءات: قرارات إدارية مقابل جزاءات التأخير التلقائية
+    final adminPenalties = cyclePenalties.where((p) {
+      final cat = p['categoryType']?.toString().toLowerCase();
+      final type = p['type']?.toString().toLowerCase();
+      final id = p['id']?.toString() ?? '';
+      return cat == 'admin' || (cat != 'lateness' && type != 'lateness' && !id.startsWith('req_late_'));
     }).toList();
 
-    // حساب الإحصائيات
+    final latenessPenalties = cyclePenalties.where((p) {
+      final cat = p['categoryType']?.toString().toLowerCase();
+      final type = p['type']?.toString().toLowerCase();
+      final id = p['id']?.toString() ?? '';
+      return cat == 'lateness' || type == 'lateness' || id.startsWith('req_late_');
+    }).toList();
+
+    // تصفية السجلات حسب التبويب النشط
+    final filteredPenalties = _selectedFilter == 'admin'
+        ? adminPenalties
+        : (_selectedFilter == 'lateness' ? latenessPenalties : cyclePenalties);
+
+    // حساب إجمالي الخصم المالي
     double totalDeductionAmount = 0.0;
-    int warningCount = 0;
-    for (final p in penalties) {
-      final amount = double.tryParse(p['financialAmount']?.toString() ?? p['amount']?.toString() ?? '0') ?? 0.0;
-      final days = double.tryParse(p['deductionDays']?.toString() ?? p['days']?.toString() ?? '0') ?? 0.0;
-      if (amount > 0 || days > 0) {
-        totalDeductionAmount += amount;
-      } else {
-        warningCount++;
-      }
+    int totalDeductionDays = 0;
+    for (final p in cyclePenalties) {
+      final amount = double.tryParse(p['financialAmount']?.toString() ?? p['penaltyAmount']?.toString() ?? p['amount']?.toString() ?? '0') ?? 0.0;
+      final days = int.tryParse(p['deductionDays']?.toString() ?? p['days']?.toString() ?? '0') ?? 0;
+      totalDeductionAmount += amount;
+      totalDeductionDays += days;
     }
 
     return Scaffold(
@@ -72,24 +97,119 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            // بطاقة الملخص الإحصائي
+            // محدد دورة الشهر والفلترة الزمنية
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+                  width: 1.2,
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.calendar_month_rounded, color: AppColors.primary, size: 20),
+                  const SizedBox(width: 8),
+                  Text(
+                    'دورة الشهر:',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButton<String>(
+                      value: currentCycle,
+                      isExpanded: true,
+                      dropdownColor: isDark ? AppColors.darkSurface : Colors.white,
+                      underline: const SizedBox(),
+                      items: [
+                        const DropdownMenuItem(
+                          value: 'all',
+                          child: Text(
+                            '🌐 كافة الدورات والفترات (سجل شامل)',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        ...availableCycles.map((c) {
+                          final isCur = c.cycleMonth == activePayrollMonth;
+                          return DropdownMenuItem(
+                            value: c.cycleMonth,
+                            child: Text(
+                              '${c.label} ${isCur ? "★ (الحالية)" : ""}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: isCur ? FontWeight.bold : FontWeight.normal,
+                                color: isCur ? AppColors.primary : (isDark ? Colors.white : const Color(0xFF0F172A)),
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          );
+                        }),
+                      ],
+                      onChanged: (val) {
+                        if (val != null) setState(() => _selectedCycle = val);
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            if (cycleRange != null) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: isDark ? 0.15 : 0.08),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.primary.withValues(alpha: 0.2)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.info_outline_rounded, size: 16, color: AppColors.primary),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'عرض الجزاءات الواقعة بين ${cycleRange.startDate} و ${cycleRange.endDate} فقط',
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.primary),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+
+            // بطاقة الملخص الإحصائي الشامل
             _buildStatsHeader(
               context,
-              totalPenalties: penalties.length,
+              totalCount: cyclePenalties.length,
+              adminCount: adminPenalties.length,
+              latenessCount: latenessPenalties.length,
               totalFinancial: totalDeductionAmount,
-              warningCount: warningCount,
+              totalDays: totalDeductionDays,
+              isDark: isDark,
             ),
             const SizedBox(height: 16),
 
             // أزرار الفلترة والتصنيف
-            Row(
-              children: [
-                _buildFilterChip('all', 'الكل (${penalties.length})'),
-                const SizedBox(width: 8),
-                _buildFilterChip('financial', 'جزاءات مالية'),
-                const SizedBox(width: 8),
-                _buildFilterChip('warning', 'إنذارات وتنبيهات ($warningCount)'),
-              ],
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _buildFilterChip('all', 'الكل (${cyclePenalties.length})'),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('admin', '⚖️ قرارات وجزاءات الإدارة (${adminPenalties.length})'),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('lateness', '⏱️ جزاءات وخصومات التأخير (${latenessPenalties.length})'),
+                ],
+              ),
             ),
             const SizedBox(height: 16),
 
@@ -97,7 +217,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
             if (filteredPenalties.isEmpty)
               _buildEmptyState(context, isDark)
             else
-              ...filteredPenalties.map((pen) => _buildPenaltyCard(context, pen, isDark)),
+              ...filteredPenalties.map((pen) => _buildPenaltyCard(context, pen, isDark, orgSettings)),
 
             const SizedBox(height: 24),
           ],
@@ -134,12 +254,13 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
 
   Widget _buildStatsHeader(
     BuildContext context, {
-    required int totalPenalties,
+    required int totalCount,
+    required int adminCount,
+    required int latenessCount,
     required double totalFinancial,
-    required int warningCount,
+    required int totalDays,
+    required bool isDark,
   }) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -177,7 +298,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'سجل الانضباط والقرارات الإدارية',
+                    'سجل الانضباط والقرارات والخصومات',
                     style: TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: 14,
@@ -185,7 +306,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                     ),
                   ),
                   Text(
-                    'مسجل رسمياً في قاعدة بيانات شؤون العاملين',
+                    'يشمل قرارات الإدارة العليا وتأخيرات المنظومة المعتمدة',
                     style: TextStyle(
                       fontSize: 11,
                       color: isDark ? Colors.grey : const Color(0xFF64748B),
@@ -200,27 +321,38 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
             children: [
               Expanded(
                 child: _buildMiniStat(
-                  'إجمالي القرارات',
-                  '$totalPenalties',
+                  'إجمالي الجزاءات',
+                  '$totalCount',
                   AppColors.primary,
                   isDark,
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Expanded(
                 child: _buildMiniStat(
-                  'إجمالي الخصم المالي',
-                  '${totalFinancial.toStringAsFixed(0)} ج.م',
-                  AppColors.danger,
+                  'قرارات الإدارة',
+                  '$adminCount',
+                  const Color(0xFF6366F1),
                   isDark,
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Expanded(
                 child: _buildMiniStat(
-                  'الإنذارات الكتابية',
-                  '$warningCount',
+                  'مخالفات التأخير',
+                  '$latenessCount',
                   AppColors.warning,
+                  isDark,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _buildMiniStat(
+                  'إجمالي الخصم',
+                  totalFinancial > 0
+                      ? '${totalFinancial.toStringAsFixed(0)} ج.م'
+                      : (totalDays > 0 ? '$totalDays يوم' : '0 ج.م'),
+                  AppColors.danger,
                   isDark,
                 ),
               ),
@@ -233,7 +365,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
 
   Widget _buildMiniStat(String label, String value, Color color, bool isDark) {
     return Container(
-      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
       decoration: BoxDecoration(
         color: color.withValues(alpha: isDark ? 0.15 : 0.08),
         borderRadius: BorderRadius.circular(12),
@@ -244,20 +376,24 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
           Text(
             value,
             style: TextStyle(
-              fontSize: 14,
+              fontSize: 13,
               fontWeight: FontWeight.bold,
               color: color,
             ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
           const SizedBox(height: 2),
           Text(
             label,
             style: TextStyle(
-              fontSize: 9.5,
+              fontSize: 9,
               fontWeight: FontWeight.w600,
               color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
             ),
             textAlign: TextAlign.center,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
         ],
       ),
@@ -296,7 +432,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
           ),
           const SizedBox(height: 8),
           Text(
-            'لا توجد أي مخالفات أو جزاءات مسجلة بحقك في هذا القسم.\nاستمر في أدائك المتميز والالتزام بلائحة العمل.',
+            'لا توجد أي مخالفات أو جزاءات مسجلة بحقك في هذا القسم.\nاستمر في أدائك المتميز والالتزام بلائحة العمل ومواعيد الورديات.',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 12,
@@ -309,20 +445,42 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
     );
   }
 
-  Widget _buildPenaltyCard(BuildContext context, Map<String, dynamic> pen, bool isDark) {
+  Widget _buildPenaltyCard(BuildContext context, Map<String, dynamic> pen, bool isDark, [Map<String, dynamic>? orgSettings]) {
+    final cat = pen['categoryType']?.toString().toLowerCase();
+    final type = pen['type']?.toString().toLowerCase();
+    final id = pen['id']?.toString() ?? '';
+    final isLateness = cat == 'lateness' || type == 'lateness' || id.startsWith('req_late_');
+
     final title = pen['ruleTitle']?.toString() ??
         pen['title']?.toString() ??
         pen['violationName']?.toString() ??
         pen['reason']?.toString() ??
-        'مخالفة إدارية';
-    final action = pen['actionTitle']?.toString() ?? pen['penaltyAction']?.toString() ?? pen['action']?.toString() ?? 'إجراء تأديبي';
-    final date = pen['date']?.toString().split('T').first ?? pen['createdAt']?.toString().split('T').first ?? '—';
-    final amount = double.tryParse(pen['financialAmount']?.toString() ?? pen['amount']?.toString() ?? '0') ?? 0.0;
+        (isLateness ? 'تأخير عن موعد الوردية' : 'مخالفة إدارية');
+    final action = pen['actionTitle']?.toString() ??
+        pen['penaltyAction']?.toString() ??
+        pen['action']?.toString() ??
+        (isLateness ? 'خصم دقائق تأخير' : 'إجراء تأديبي');
+    final date = pen['date']?.toString().split('T').first ??
+        pen['createdAt']?.toString().split('T').first ??
+        pen['timestamp']?.toString().split('T').first ??
+        '—';
+    final penaltyMonth = date != '—' ? PeriodCycleService.getPayrollMonthForDate(date, orgSettings) : '';
+    final amount = double.tryParse(pen['financialAmount']?.toString() ??
+            pen['penaltyAmount']?.toString() ??
+            pen['amount']?.toString() ??
+            '0') ??
+        0.0;
     final days = double.tryParse(pen['deductionDays']?.toString() ?? pen['days']?.toString() ?? '0') ?? 0.0;
-    final occurrence = pen['occurrence']?.toString() ?? '1';
+    final occurrence = pen['occurrence']?.toString() ?? pen['tierIndex']?.toString() ?? '1';
     final status = pen['status']?.toString() ?? 'approved';
-    final notes = pen['notes']?.toString() ?? pen['adminNotes']?.toString() ?? pen['details']?.toString() ?? '';
-    final category = pen['categoryCode']?.toString() ?? pen['categoryName']?.toString() ?? '';
+    final notes = pen['notes']?.toString() ??
+        pen['adminNotes']?.toString() ??
+        pen['details']?.toString() ??
+        pen['comment']?.toString() ??
+        '';
+    final branchName = pen['branchName']?.toString() ?? '';
+    final lateMinutes = pen['lateMinutes']?.toString() ?? pen['delayMinutes']?.toString() ?? '';
+    final dedMinutes = pen['deductionMinutes']?.toString() ?? '';
 
     final isFinancial = amount > 0 || days > 0;
 
@@ -333,9 +491,11 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
         color: isDark ? AppColors.darkSurface : Colors.white,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: isFinancial
-              ? AppColors.danger.withValues(alpha: isDark ? 0.3 : 0.2)
-              : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+          color: isLateness
+              ? AppColors.warning.withValues(alpha: isDark ? 0.35 : 0.25)
+              : (isFinancial
+                  ? AppColors.danger.withValues(alpha: isDark ? 0.35 : 0.25)
+                  : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0))),
           width: 1.2,
         ),
         boxShadow: isDark
@@ -356,30 +516,33 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                  color: (isFinancial ? AppColors.danger : AppColors.warning).withValues(alpha: 0.12),
+                  color: (isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1)))
+                      .withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      isFinancial ? Icons.monetization_on_outlined : Icons.report_problem_rounded,
+                      isLateness
+                          ? Icons.timer_outlined
+                          : (isFinancial ? Icons.monetization_on_outlined : Icons.gavel_rounded),
                       size: 13,
-                      color: isFinancial ? AppColors.danger : AppColors.warning,
+                      color: isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1)),
                     ),
                     const SizedBox(width: 4),
                     Text(
-                      isFinancial ? 'جزاء مالي' : 'تنبيه إداري',
+                      isLateness ? 'تأخير دوام ⏱️' : (isFinancial ? 'قرار إداري مالي ⚖️' : 'إنذار وتنبيه ⚠️'),
                       style: TextStyle(
                         fontSize: 10.5,
                         fontWeight: FontWeight.bold,
-                        color: isFinancial ? AppColors.danger : AppColors.warning,
+                        color: isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1)),
                       ),
                     ),
                   ],
                 ),
               ),
-              if (category.isNotEmpty) ...[
+              if (branchName.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -388,7 +551,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
-                    'فئة $category',
+                    branchName,
                     style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: AppColors.primary),
                   ),
                 ),
@@ -401,7 +564,9 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: Text(
-                  'التكرار: المرة $occurrence',
+                  isLateness && lateMinutes.isNotEmpty
+                      ? 'تأخير: $lateMinutes دقيقة'
+                      : 'التكرار: المرة $occurrence',
                   style: const TextStyle(fontSize: 10, color: Color(0xFF475569), fontWeight: FontWeight.w600),
                 ),
               ),
@@ -425,6 +590,29 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                 'تاريخ الواقعة: $date',
                 style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
               ),
+              if (penaltyMonth.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppColors.primary.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    'دورة: $penaltyMonth',
+                    style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: AppColors.primary),
+                  ),
+                ),
+              ],
+              if (isLateness) ...[
+                const SizedBox(width: 12),
+                const Icon(Icons.bolt_rounded, size: 13, color: AppColors.warning),
+                const SizedBox(width: 2),
+                const Text(
+                  'رصد إلكتروني تلقائي',
+                  style: TextStyle(fontSize: 10.5, color: AppColors.warning, fontWeight: FontWeight.w600),
+                ),
+              ],
             ],
           ),
           const SizedBox(height: 10),
@@ -441,12 +629,14 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'الإجراء الصادر: $action',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.bold,
-                        color: isFinancial ? AppColors.danger : const Color(0xFF334155),
+                    Expanded(
+                      child: Text(
+                        'الإجراء المطبق: $action',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.bold,
+                          color: isFinancial ? AppColors.danger : const Color(0xFF334155),
+                        ),
                       ),
                     ),
                     if (isFinancial)
@@ -457,13 +647,22 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                           fontWeight: FontWeight.w900,
                           color: AppColors.danger,
                         ),
+                      )
+                    else if (dedMinutes.isNotEmpty && dedMinutes != '0')
+                      Text(
+                        '-$dedMinutes دقيقة',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w900,
+                          color: AppColors.warning,
+                        ),
                       ),
                   ],
                 ),
                 if (notes.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
-                    'ملاحظات الإدارة: $notes',
+                    'تفاصيل / ملاحظات: $notes',
                     style: TextStyle(
                       fontSize: 11,
                       height: 1.4,
@@ -485,7 +684,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
               ),
               const SizedBox(width: 4),
               Text(
-                status == 'approved' ? 'معتمد رسمياً' : 'قيد المراجعة',
+                status == 'approved' ? 'معتمد ومطبق في الحسابات' : 'قيد المراجعة الإدارية',
                 style: TextStyle(
                   fontSize: 10.5,
                   fontWeight: FontWeight.bold,
@@ -499,4 +698,3 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
     );
   }
 }
-

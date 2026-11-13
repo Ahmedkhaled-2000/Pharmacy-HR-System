@@ -1094,7 +1094,18 @@ export default function PosDeliveryModal() {
                   </tr>
                 </thead>
                 <tbody>
-                  {pilots.map((p) => (
+                  {pilots.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ padding: '36px 18px', textAlign: 'center', color: '#64748b' }}>
+                        <Bike size={36} style={{ margin: '0 auto 8px', opacity: 0.4 }} />
+                        <div style={{ fontWeight: 800, fontSize: '14px', color: '#0f172a' }}>لم يتم إضافة طيارين بعد</div>
+                        <div style={{ fontSize: '12px', marginTop: '4px', color: '#64748b' }}>
+                          اضغط على "+ إضافة طيار جديد" أعلاه لتسجيل مندوبي التوصيل والطيارين لهذا الفرع
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    pilots.map((p) => (
                     <tr key={p.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
                       <td style={{ padding: '12px 18px', fontWeight: 800, color: '#0f172a' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -1140,7 +1151,8 @@ export default function PosDeliveryModal() {
                         </button>
                       </td>
                     </tr>
-                  ))}
+                  ))
+                  )}
                 </tbody>
               </table>
             </div>

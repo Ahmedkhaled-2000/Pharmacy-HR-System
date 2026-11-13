@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import './stock.css';
+import '../outstock/outstock.css';
 import {
   stockGetOverview,
   stockGetLocations,
@@ -20,7 +21,8 @@ import {
   stockPostCountReconciliation,
   stockGetReport,
   stockReconcileBalance,
-  stockToggleBatchQuarantine
+  stockToggleBatchQuarantine,
+  stockGetSuppliers
 } from '../../utils/stockApiClient';
 import StockMenuBar from './StockMenuBar';
 import StockQuickRibbon from './StockQuickRibbon';
@@ -35,8 +37,14 @@ import StockRecallsTab from './StockRecallsTab';
 import StockScrapReturnsTab from './StockScrapReturnsTab';
 import StockSuppliersTab from './StockSuppliersTab';
 import StockLabelPrinterTab from './StockLabelPrinterTab';
+import WarehouseManagementModal from './WarehouseManagementModal';
+import ProcurementOrderReceivingTab from '../outstock/procurement/ProcurementOrderReceivingTab';
+import ProcurementSuppliersTab from '../outstock/procurement/ProcurementSuppliersTab';
+import SupplierDiscountsComparisonTab from '../outstock/procurement/SupplierDiscountsComparisonTab';
+import PharmaOwnerExecutiveHub from '../pos/PharmaOwnerExecutiveHub';
 import { printTransferInvoicePdf } from '../../utils/transferInvoicePdfGenerator';
 import { printThermalLabels } from '../../utils/labelPrintService';
+import { isUserEligibleForSwitcher } from '../../utils/permissionUtils';
 import { Tag, KeyRound } from 'lucide-react';
 import {
   Boxes,
@@ -82,6 +90,32 @@ export default function StockSystemView({
 
   const activeTheme = internalTheme;
 
+  // ── التحقق من استحقاق زر تبديل مسار العمل للموظف الموحد ──
+  const canSwitchWorkspaces = useMemo(() => {
+    let orgSet = null;
+    try {
+      const raw = localStorage.getItem('pharmacy_org_settings');
+      if (raw) orgSet = JSON.parse(raw);
+    } catch {}
+    const targetUser = currentUser || (() => {
+      try {
+        const raw = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+        return raw ? JSON.parse(raw) : null;
+      } catch { return null; }
+    })();
+    return isUserEligibleForSwitcher(targetUser, orgSet, 'stock');
+  }, [currentUser]);
+
+  const handleTriggerWorkspaceSwitcher = useCallback(() => {
+    const targetUser = currentUser || (() => {
+      try {
+        const raw = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+        return raw ? JSON.parse(raw) : null;
+      } catch { return null; }
+    })();
+    window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: targetUser } }));
+  }, [currentUser]);
+
   const handleToggleTheme = () => {
     const nextTheme = activeTheme === 'light' ? 'dark' : 'light';
     setInternalTheme(nextTheme);
@@ -110,6 +144,19 @@ export default function StockSystemView({
   const [isNewCountModalOpen, setIsNewCountModalOpen] = useState(false);
   const [selectedCountDetails, setSelectedCountDetails] = useState(null);
   const [isCountDetailsModalOpen, setIsCountDetailsModalOpen] = useState(false);
+  const [isOwnerExecutiveHubOpen, setIsOwnerExecutiveHubOpen] = useState(false);
+
+  // اختصار لوحة المفاتيح لفتح بوابة المالك والقيادة التنفيذية [Alt+O]
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.altKey && (e.key === 'o' || e.key === 'O' || e.key === 'خ' || e.key === 'ه')) {
+        e.preventDefault();
+        setIsOwnerExecutiveHubOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   // ── بيانات التقارير الـ 20 ──
   const [selectedReportType, setSelectedReportType] = useState('balances_by_store');
@@ -144,12 +191,13 @@ export default function StockSystemView({
   const loadAllStockData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [ovRes, locRes, balRes, batRes, trRes] = await Promise.all([
+      const [ovRes, locRes, balRes, batRes, trRes, supRes] = await Promise.all([
         stockGetOverview(currentBranch?.id).catch(() => ({})),
         stockGetLocations().catch(() => ({ locations: [] })),
         stockGetBalances().catch(() => ({ balances: [] })),
         stockGetBatches().catch(() => ({ batches: [] })),
-        stockGetTransfers().catch(() => ({ transfers: [] }))
+        stockGetTransfers().catch(() => ({ transfers: [] })),
+        stockGetSuppliers().catch(() => ({ suppliers: [] }))
       ]);
 
       setOverview(ovRes || {});
@@ -157,17 +205,23 @@ export default function StockSystemView({
       setBalances(balRes?.balances || []);
       setBatches(batRes?.batches || []);
       setTransfers(trRes?.transfers || []);
+      setSuppliers(supRes?.suppliers || []);
 
-      // توليد قائمة الأدوية المتاحة من الأرصدة
-      const uniqueMeds = (balRes?.balances || []).map((b) => ({
-        id: b.medication_id,
-        trade_name_ar: b.name_ar,
-        trade_name_en: b.name_en,
-        category: b.category,
-        barcode: b.barcode,
-        public_price: b.public_price
-      }));
-      setMedications(uniqueMeds);
+      // توليد قائمة الأدوية المتاحة من الأرصدة بدون تكرار
+      const medMap = new Map();
+      (balRes?.balances || []).forEach((b) => {
+        if (b.medication_id && !medMap.has(b.medication_id)) {
+          medMap.set(b.medication_id, {
+            id: b.medication_id,
+            trade_name_ar: b.name_ar,
+            trade_name_en: b.name_en,
+            category: b.category,
+            barcode: b.barcode,
+            public_price: b.public_price
+          });
+        }
+      });
+      setMedications(Array.from(medMap.values()));
     } catch (err) {
       console.error('[Stock Load Error]:', err);
       showToast?.('تعذر تحديث بعض بيانات المخازن من السيرفر', 'error');
@@ -487,10 +541,13 @@ export default function StockSystemView({
       <StockMenuBar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
+        onOpenOwnerHub={() => setIsOwnerExecutiveHubOpen(true)}
         onNewReceipt={() => setActiveTab('receipts')}
         onNewTransfer={() => setIsTransferModalOpen(true)}
         onNewCount={() => setIsNewCountModalOpen(true)}
         onRefresh={loadAllStockData}
+        canSwitchWorkspaces={canSwitchWorkspaces}
+        onOpenWorkspaceSwitcher={handleTriggerWorkspaceSwitcher}
         onExit={() => {
           if (onLogout) onLogout();
           else window.location.href = '/';
@@ -515,6 +572,7 @@ export default function StockSystemView({
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         stats={ribbonStats}
+        onOpenOwnerHub={() => setIsOwnerExecutiveHubOpen(true)}
         onNewReceipt={() => setActiveTab('receipts')}
         onNewTransfer={() => setIsTransferModalOpen(true)}
         onNewCount={() => setIsNewCountModalOpen(true)}
@@ -583,6 +641,15 @@ export default function StockSystemView({
             showToast={showToast}
           />
         )}
+
+        {/* ── استلام ومطابقة الطلبيات (منقول من OutStock بنفس الربط) ── */}
+        {activeTab === 'order_receiving' && (
+          <div className="stock-integrated-tab-wrapper">
+            <ProcurementOrderReceivingTab showToast={showToast} />
+          </div>
+        )}
+
+
 
         {activeTab === 'suppliers' && (
           <StockSuppliersTab showToast={showToast} />
@@ -939,7 +1006,7 @@ export default function StockSystemView({
                     <option value="">-- اختر المخزن المصدر --</option>
                     {locations.map((loc) => (
                       <option key={loc.id} value={loc.id}>
-                        {loc.name_ar || loc.name} {loc.is_central ? '⭐ (مركزي)' : ''}
+                        {loc.is_sub_warehouse ? `↳ ${loc.name_ar || loc.name} (فرعي)` : (loc.name_ar || loc.name)} {loc.is_central ? '⭐ (مركزي)' : ''}
                       </option>
                     ))}
                   </select>
@@ -955,7 +1022,7 @@ export default function StockSystemView({
                     <option value="">-- اختر فرع الاستلام --</option>
                     {locations.map((loc) => (
                       <option key={loc.id} value={loc.id}>
-                        {loc.name_ar || loc.name}
+                        {loc.is_sub_warehouse ? `↳ ${loc.name_ar || loc.name} (فرعي)` : (loc.name_ar || loc.name)}
                       </option>
                     ))}
                   </select>
@@ -1275,71 +1342,14 @@ export default function StockSystemView({
         </div>
       )}
 
-      {/* ── مودال إدارة المستودعات والمواقع التخزينية ── */}
-      {isLocationsModalOpen && (
-        <div className="stock-modal-overlay">
-          <div className="stock-modal-card" style={{ maxWidth: '650px' }}>
-            <div className="stock-modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Warehouse size={18} color="#38bdf8" />
-                <h3 style={{ margin: 0, fontSize: '16px' }}>دليل المستودعات ومواقع التخزين</h3>
-              </div>
-              <button
-                type="button"
-                className="stock-modal-close-btn"
-                onClick={() => setIsLocationsModalOpen(false)}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <div className="stock-modal-body">
-              <div className="stock-table-container">
-                <table className="stock-data-table">
-                  <thead>
-                    <tr>
-                      <th>الكود</th>
-                      <th>اسم المستودع</th>
-                      <th>نوع الموقع</th>
-                      <th>النوع</th>
-                      <th>الحالة</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {locations.map((loc) => (
-                      <tr key={loc.id}>
-                        <td><strong>{loc.code}</strong></td>
-                        <td>{loc.name_ar || loc.name}</td>
-                        <td>{loc.location_type}</td>
-                        <td>
-                          {loc.is_central ? (
-                            <span style={{ color: '#38bdf8', fontWeight: 800 }}>مركزي رئيسي</span>
-                          ) : (
-                            <span style={{ color: '#94a3b8' }}>فرع صيدلية</span>
-                          )}
-                        </td>
-                        <td>
-                          <span className="stock-status-chip success">نشط</span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div className="stock-modal-footer">
-              <button
-                type="button"
-                className="stock-quick-action-btn outline"
-                onClick={() => setIsLocationsModalOpen(false)}
-              >
-                إغلاق
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* ── مودال إدارة المستودعات والمخازن الفرعية للفروع ── */}
+      <WarehouseManagementModal
+        isOpen={isLocationsModalOpen}
+        onClose={() => setIsLocationsModalOpen(false)}
+        locations={locations}
+        onReloadLocations={loadAllStockData}
+        showToast={showToast}
+      />
 
       {/* ── مودال فتح جلسة جرد جديدة ── */}
       {isNewCountModalOpen && (
@@ -1588,6 +1598,12 @@ export default function StockSystemView({
           </div>
         </div>
       )}
+
+      {/* 👑 بوابة المالك والقيادة التنفيذية الموحدة لنظامي نقاط البيع والمخازن */}
+      <PharmaOwnerExecutiveHub
+        isOpen={isOwnerExecutiveHubOpen}
+        onClose={() => setIsOwnerExecutiveHubOpen(false)}
+      />
     </div>
   );
 }

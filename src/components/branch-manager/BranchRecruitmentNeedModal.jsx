@@ -165,7 +165,7 @@ export default function BranchRecruitmentNeedModal({
         enqueueNewRequest(newReq).catch(err => console.warn('Outbox enqueue recruitment error:', err));
         apiSubmitRequestAtomic(newReq).catch(err => console.warn('Atomic submit recruitment error:', err));
         emitLiveRequestUpdated(newReq);
-        broadcastStateChange('requests', updatedRequests);
+        broadcastStateChange(updatedState);
         notifyAdminOnNewRequest({
           state: updatedState,
           newRequest: newReq,

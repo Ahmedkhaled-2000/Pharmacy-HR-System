@@ -1,17 +1,18 @@
 import React, { Suspense, lazy, useState, useMemo, useEffect, useCallback } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { getPublicSystemUrl } from '../utils/systemUrlHelper';
 
 import ErrorBoundary from '../components/common/ErrorBoundary';
 import { selfHealingEngine } from '../utils/selfHealingEngine';
 import LoginPage from '../components/auth/LoginPage';
 import DesktopLayout from '../components/layout/DesktopLayout';
-import Dashboard from '../components/dashboard/Dashboard';
-import EmployeesHubModule from '../components/employees/EmployeesHubModule';
 // Lazy Loaded Independent Systems (Code-Splitting for Lightning Speed)
+import Dashboard from '../components/dashboard/Dashboard';
+const EmployeesHubModule = lazy(() => import('../components/employees/EmployeesHubModule'));
 const BranchManagementModule = lazy(() => import('../components/branches/BranchManagementModule'));
 const BranchMonthlyRosterModule = lazy(() => import('../components/branches/BranchMonthlyRosterModule'));
 const BranchSalesModule = lazy(() => import('../components/branches/BranchSalesModule'));
+const BranchAttendanceTimelineModule = lazy(() => import('../components/branches/BranchAttendanceTimelineModule'));
 const RequestsModule = lazy(() => import('../components/requests/RequestsModule'));
 const LeavesTrackingModule = lazy(() => import('../components/leaves/LeavesTrackingModule'));
 const EmployeePermissionsManagementModule = lazy(() => import('../components/permissions/EmployeePermissionsManagementModule'));
@@ -46,7 +47,7 @@ const OwnerAccessAndIdentityModule = lazy(() => import('../components/permission
 import OwnerCommandLaunchpadModal from '../components/auth/OwnerCommandLaunchpadModal';
 import UnifiedWorkspaceSwitcherModal from '../components/auth/UnifiedWorkspaceSwitcherModal';
 import { applyBrandIdentityToDOM, getEffectiveBrandIdentity } from '../utils/brandThemeEngine';
-import { isModuleAllowed, resolveFirstAllowedRoute, resolveEmployeeUnifiedAccess, isUserEligibleForSwitcher } from '../utils/permissionUtils';
+import { isModuleAllowed, resolveFirstAllowedRoute, resolveEmployeeUnifiedAccess } from '../utils/permissionUtils';
 import OutstockOwnerGate from '../components/outstock/OutstockOwnerGate';
 import AdminSuspensionView from '../components/auth/AdminSuspensionView';
 import StaffSuspensionView from '../components/auth/StaffSuspensionView';
@@ -66,7 +67,7 @@ import { useDailyDigestCron } from '../hooks/useDailyDigestCron';
 import { arabicMonthLabel, fmt, getEmpWhatsAppPhone, normalizeState } from '../utils/formatters';
 import { fetchRemoteState, saveStateLocally } from '../utils/offlineSync';
 import { smartMergeStates } from '../utils/stateMerger';
-import { apiLogin } from '../utils/apiClient';
+import { apiLogin, extractValidSubdomain } from '../utils/apiClient';
 import { outstockLogin, outstockGetBranches } from '../utils/outstockApiClient';
 import {
   getAuthoritativeEmployeeRates,
@@ -80,8 +81,30 @@ import {
   formatPayrollHealthAlertsForWhatsApp
 } from '../utils/payrollWatchdog';
 
+/**
+ * ⚡ غلاف ذري فائق الأداء للتبويبات المحفوظة في الذاكرة (Keep-Alive Frozen Tab Pane)
+ * يضمن تجميد إعادة الرسم تماماً (0ms CPU) طالما أن القسم غير نشط (display: none)
+ * ويعيد التفعيل فور اختيار المستخدم للتبويب بأحدث البيانات دون أي تأخير
+ */
+const KeepAliveFrozenPane = React.memo(function KeepAliveFrozenPane({ active, children }) {
+  return (
+    <div style={{ display: active ? 'block' : 'none', width: '100%' }}>
+      {children}
+    </div>
+  );
+}, (prev, next) => {
+  // إذا كان التبويب مخفياً في الرندرة السابقة وما زال مخفياً في الرندرة الحالية:
+  // نمنع إعادة رسم الشجرة الداخلية نهائياً (Skip Diffing & Calculations)!
+  if (!prev.active && !next.active) {
+    return true;
+  }
+  // إذا أصبح نشطاً، أو كان نشطاً وأصبح مخفياً، ننفذ التحديث
+  return false;
+});
+
 export default function AppRoutes() {
   const location = useLocation();
+  const navigate = useNavigate();
   const [selectedRosterBranchId, setSelectedRosterBranchId] = useState('');
 
   // حالة إيقاف النظام مؤقتاً (Scroll Lock) - تستمر سارية حتى بعد إغلاق التطبيق أو المتصفح أو إعادة تشغيل الجهاز
@@ -126,6 +149,84 @@ export default function AppRoutes() {
     computeGrandPayroll
   } = useData();
 
+  // ── الاحتفاظ بالأقسام الإدارية الرئيسية في الذاكرة لمنع إعادة التحميل (Keep-Alive Visited Tabs) ──
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set(['dashboard']));
+
+  useEffect(() => {
+    if (activeNavTab) {
+      const canonicalTab = (activeNavTab === 'attendance' || activeNavTab === 'electronic-attendance' || activeNavTab === 'roster')
+        ? 'employees'
+        : activeNavTab;
+      setVisitedTabs(prev => {
+        if (prev.has(canonicalTab)) return prev;
+        const next = new Set(prev);
+        next.add(canonicalTab);
+        return next;
+      });
+    }
+  }, [activeNavTab]);
+
+  // ── تحميل استباقي خامل لأقسام الإدارة في الخلفية (Idle Preloading for Zero-Delay Navigation) ──
+  useEffect(() => {
+    const modulesToPreload = [
+      () => import('../components/payroll/PayrollModule'),
+      () => import('../components/employees/EmployeesHubModule'),
+      () => import('../components/requests/RequestsModule'),
+      () => import('../components/branches/BranchManagementModule'),
+      () => import('../components/adjustments/AdjustmentsModule'),
+      () => import('../components/leaves/LeavesTrackingModule'),
+      () => import('../components/loans/LoansMedsModule'),
+      () => import('../components/finance/IncomeExpensesModule'),
+      () => import('../components/finance/FinancialReportsModule'),
+      () => import('../components/settings/SettingsModule'),
+    ];
+
+    let currentIdx = 0;
+    const loadNext = () => {
+      if (currentIdx >= modulesToPreload.length) return;
+      const fn = modulesToPreload[currentIdx++];
+      fn().catch(() => { }).finally(() => {
+        if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+          window.requestIdleCallback(loadNext, { timeout: 4000 });
+        } else {
+          setTimeout(loadNext, 1000);
+        }
+      });
+    };
+
+    const startTimer = setTimeout(() => {
+      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+        window.requestIdleCallback(loadNext, { timeout: 5000 });
+      } else {
+        setTimeout(loadNext, 1000);
+      }
+    }, 3500);
+
+    return () => clearTimeout(startTimer);
+  }, []);
+
+  const handleTabSwitch = useCallback((targetTab) => {
+    const canonicalTab = (targetTab === 'attendance' || targetTab === 'electronic-attendance' || targetTab === 'roster')
+      ? 'employees'
+      : targetTab;
+    setVisitedTabs(prev => {
+      if (prev.has(canonicalTab)) return prev;
+      const next = new Set(prev);
+      next.add(canonicalTab);
+      return next;
+    });
+    setActiveNavTab(targetTab);
+  }, [setActiveNavTab]);
+
+  // دالة فحص فورية لتصيير التبويب بدون أي تأخير زمني أو انتظار لـ useEffect
+  const isTabVisited = useCallback((tabKey) => {
+    if (visitedTabs.has(tabKey)) return true;
+    const canonical = (activeNavTab === 'attendance' || activeNavTab === 'electronic-attendance' || activeNavTab === 'roster')
+      ? 'employees'
+      : activeNavTab;
+    return canonical === tabKey;
+  }, [visitedTabs, activeNavTab]);
+
   // ── فحص حالة إيقاف الشركة أو تعليق الحساب (Tenant Suspension State) ──
   const [tenantSuspension, setTenantSuspension] = useState(() => {
     try {
@@ -148,10 +249,10 @@ export default function AppRoutes() {
           customStaffMsg: data.custom_staff_msg || data.customStaffMsg || ''
         };
         setTenantSuspension(suspObj);
-        try { localStorage.setItem('app_tenant_suspension', JSON.stringify(suspObj)); } catch {}
+        try { localStorage.setItem('app_tenant_suspension', JSON.stringify(suspObj)); } catch { }
       } else if (data.status === 'active') {
         setTenantSuspension(null);
-        try { localStorage.removeItem('app_tenant_suspension'); } catch {}
+        try { localStorage.removeItem('app_tenant_suspension'); } catch { }
       }
     };
 
@@ -206,17 +307,23 @@ export default function AppRoutes() {
         try {
           const saved = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
           if (saved) u = JSON.parse(saved);
-        } catch {}
+        } catch { }
       }
       if (!u && authRole === 'branch' && currentBranch?.managerId) {
         u = (state?.employees || []).find(emp => emp && (String(emp.id) === String(currentBranch.managerId) || (currentBranch.code && String(emp.code) === String(currentBranch.code))));
       }
       if (u) {
-        const uAccess = resolveEmployeeUnifiedAccess(u, state?.orgSettings);
+        const fullEmp = (state?.employees || []).find(emp => emp && (
+          (u.id && (String(emp.id) === String(u.id) || String(emp.code) === String(u.id))) ||
+          (u.code && (String(emp.code) === String(u.code) || String(emp.id) === String(u.code))) ||
+          (u.username && (String(emp.username) === String(u.username) || String(emp.code) === String(u.username)))
+        ));
+        const mergedUser = fullEmp ? { ...fullEmp, ...u } : { ...u };
+        const uAccess = resolveEmployeeUnifiedAccess(mergedUser, state?.orgSettings);
         if (uAccess) {
-          u = { ...u, unifiedAccess: uAccess };
+          mergedUser.unifiedAccess = uAccess;
         }
-        setSwitcherUser(u);
+        setSwitcherUser(mergedUser);
       }
       setShowWorkspaceSwitcher(true);
     };
@@ -287,7 +394,7 @@ export default function AppRoutes() {
         sessionStorage.setItem('app_owner_simulation_type', simType);
         setIsOwnerSimulating(true);
         setOwnerSimulationTitle(simTitle);
-      } catch {}
+      } catch { }
     };
 
     // 1. التعامل مع بوابات المحاكاة الثلاثة (صيدلية فرع / مدير فرع / فريق المشتريات والتجميل)
@@ -312,7 +419,7 @@ export default function AppRoutes() {
         try {
           localStorage.setItem('outstock_branch', JSON.stringify(branch));
           localStorage.setItem('outstock_user', JSON.stringify(simUser));
-        } catch {}
+        } catch { }
 
         handleUnifiedLogin({
           role: 'outstock_pharmacy',
@@ -373,7 +480,7 @@ export default function AppRoutes() {
           try {
             localStorage.setItem('outstock_user', JSON.stringify(simUser));
             localStorage.setItem('outstock_branch', JSON.stringify({ id: 'all', name: 'كافة الفروع' }));
-          } catch {}
+          } catch { }
 
           handleUnifiedLogin({
             role: 'outstock_procurement_manager',
@@ -397,7 +504,7 @@ export default function AppRoutes() {
 
           try {
             localStorage.setItem('outstock_user', JSON.stringify(simUser));
-          } catch {}
+          } catch { }
 
           handleUnifiedLogin({
             role: 'outstock_cosmetics_officer',
@@ -420,7 +527,7 @@ export default function AppRoutes() {
 
         try {
           localStorage.setItem('outstock_user', JSON.stringify(simUser));
-        } catch {}
+        } catch { }
 
         handleUnifiedLogin({
           role: 'outstock_procurement_officer',
@@ -465,7 +572,7 @@ export default function AppRoutes() {
           sessionStorage.setItem('app_owner_authenticated', 'true');
           sessionStorage.setItem('app_owner_username_snapshot', ownerUsername);
           sessionStorage.setItem('app_owner_session_version', ownerSessionVer);
-        } catch {}
+        } catch { }
         setIsOwnerLoginGateActive(false);
         setPendingOwnerAuth(null);
       }
@@ -497,7 +604,7 @@ export default function AppRoutes() {
         sessionStorage.setItem('app_owner_authenticated', 'true');
         sessionStorage.setItem('app_owner_username_snapshot', ownerUsername);
         sessionStorage.setItem('app_owner_session_version', ownerSessionVer);
-      } catch {}
+      } catch { }
       setIsOwnerLoginGateActive(false);
       setPendingOwnerAuth(null);
 
@@ -520,18 +627,30 @@ export default function AppRoutes() {
 
   const handleSelectWorkspace = useCallback((workspace) => {
     setShowWorkspaceSwitcher(false);
-    const targetUser = switcherUser || currentEmpUser;
+    const targetUser = switcherUser || currentEmpUser || (() => {
+      try {
+        const raw = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+        return raw ? JSON.parse(raw) : null;
+      } catch { return null; }
+    })();
     if (!workspace || !targetUser) return;
 
     const kind = workspace.type || workspace.id;
+    const isStandalonePath = location.pathname.startsWith('/outstock') ||
+      location.pathname.startsWith('/stock') ||
+      location.pathname.startsWith('/accounts') ||
+      location.pathname.startsWith('/pos');
 
     if (kind === 'portal' || kind === 'hr_portal') {
+      if (isStandalonePath) navigate('/');
       handleUnifiedLogin({ role: 'employee', user: targetUser, redirectTab: 'portal' });
     } else if (kind === 'branch' || kind === 'branch_manager') {
+      if (isStandalonePath) navigate('/');
       const bId = workspace.branchId || workspace.branch?.id || targetUser.branchId;
       const targetBranch = workspace.branch || (state?.branches || []).find(b => String(b.id) === String(bId) || String(b.code) === String(bId)) || { id: bId };
       handleUnifiedLogin({ role: 'branch', branch: targetBranch, user: targetUser, redirectTab: 'branch' });
     } else if (kind === 'top_management') {
+      if (isStandalonePath) navigate('/');
       const target = resolveFirstAllowedRoute(workspace.allowedModules);
       handleUnifiedLogin({
         role: 'admin',
@@ -560,7 +679,7 @@ export default function AppRoutes() {
     } else if (kind === 'stock') {
       window.location.href = '/stock';
     }
-  }, [switcherUser, currentEmpUser, state?.branches, handleUnifiedLogin]);
+  }, [switcherUser, currentEmpUser, state?.branches, handleUnifiedLogin, location.pathname, navigate, setActiveSubTab]);
 
   // ── فحص حالة صيانة شاشات المنظومة وبيئة Sandbox ──
   const [maintenanceStatus, setMaintenanceStatus] = useState(() => {
@@ -589,9 +708,9 @@ export default function AppRoutes() {
         const data = await res.json();
         if (data && data.success) {
           setMaintenanceStatus(data);
-          try { localStorage.setItem('app_maintenance_status', JSON.stringify(data)); } catch {}
+          try { localStorage.setItem('app_maintenance_status', JSON.stringify(data)); } catch { }
         }
-      } catch {}
+      } catch { }
     };
 
     fetchMaintenance();
@@ -662,7 +781,7 @@ export default function AppRoutes() {
     try {
       sessionStorage.setItem(`sandbox_bypass_${screenId}`, 'true');
       sessionStorage.setItem('sandbox_bypass_global', 'true');
-    } catch {}
+    } catch { }
     showToast?.('🧪 تم تفعيل وضع تجربة المطور (Sandbox) بنجاح');
   };
 
@@ -697,8 +816,8 @@ export default function AppRoutes() {
           filename: event.filename,
           lineno: event.lineno,
           colno: event.colno
-        }).catch(() => {});
-      } catch {}
+        }).catch(() => { });
+      } catch { }
     };
 
     const handleUnhandledRejection = (event) => {
@@ -714,8 +833,8 @@ export default function AppRoutes() {
           companyCode: state?.orgSettings?.companyCode || '',
           userRole: authRole || 'none',
           type: 'unhandledrejection'
-        }).catch(() => {});
-      } catch {}
+        }).catch(() => { });
+      } catch { }
     };
 
     window.addEventListener('error', handleWindowError);
@@ -802,7 +921,7 @@ export default function AppRoutes() {
           try {
             localStorage.setItem('app_system_locked', 'true');
             sessionStorage.setItem('app_system_locked', 'true');
-          } catch {}
+          } catch { }
         }
       }
     };
@@ -813,7 +932,7 @@ export default function AppRoutes() {
         try {
           localStorage.setItem('app_system_locked', 'true');
           sessionStorage.setItem('app_system_locked', 'true');
-        } catch {}
+        } catch { }
       }
     };
 
@@ -834,6 +953,17 @@ export default function AppRoutes() {
   }, []);
 
   // Guarantee null-safe arrays for all child components and modules + Central SSOT Engines
+  const sanitizedEmployees = useMemo(() => (state?.employees || []).filter((e) => e && typeof e === 'object' && (e.id || e.code)), [state?.employees]);
+  const sanitizedBranches = useMemo(() => (state?.branches || []).filter((b) => b && typeof b === 'object' && b.id), [state?.branches]);
+  const sanitizedShifts = useMemo(() => (state?.shifts || []).filter((s) => s && typeof s === 'object' && (s.id || s.date || s.timestamp)), [state?.shifts]);
+  const sanitizedRequests = useMemo(() => (state?.requests || []).filter((r) => r && typeof r === 'object' && r.id), [state?.requests]);
+  const sanitizedLeaveRequests = useMemo(() => (state?.leaveRequests || []).filter((r) => r && typeof r === 'object' && r.id), [state?.leaveRequests]);
+  const sanitizedLateIncidents = useMemo(() => (state?.lateIncidents || []).filter((i) => i && typeof i === 'object' && i.id), [state?.lateIncidents]);
+  const sanitizedAdjustments = useMemo(() => (state?.adjustments || []).filter((a) => a && typeof a === 'object' && a.id), [state?.adjustments]);
+  const sanitizedLoans = useMemo(() => (state?.loans || []).filter((l) => l && typeof l === 'object' && l.id), [state?.loans]);
+  const sanitizedEvaluations = useMemo(() => (state?.evaluations || []).filter((e) => e && typeof e === 'object' && e.id), [state?.evaluations]);
+  const sanitizedRosters = useMemo(() => (state?.rosters || []).filter((r) => r && typeof r === 'object' && r.id), [state?.rosters]);
+
   const sanitizedState = useMemo(() => {
     if (!state) return state;
     return {
@@ -846,43 +976,85 @@ export default function AppRoutes() {
       generateAuthoritativeAuditDossier: (empId, monthStr) => generateAuthoritativeAuditDossier(empId, monthStr, state),
       runPayrollHealthAudit: (targetMonth) => runPayrollHealthAudit(state, targetMonth),
       formatPayrollHealthAlertsForWhatsApp,
-      employees: (state.employees || []).filter((e) => e && typeof e === 'object' && (e.id || e.code)),
-      branches: (state.branches || []).filter((b) => b && typeof b === 'object' && b.id),
-      shifts: (state.shifts || []).filter((s) => s && typeof s === 'object' && (s.id || s.date || s.timestamp)),
-      requests: (state.requests || []).filter((r) => r && typeof r === 'object' && r.id),
-      leaveRequests: (state.leaveRequests || []).filter((r) => r && typeof r === 'object' && r.id),
-      lateIncidents: (state.lateIncidents || []).filter((i) => i && typeof i === 'object' && i.id),
-      adjustments: (state.adjustments || []).filter((a) => a && typeof a === 'object' && a.id),
-      loans: (state.loans || []).filter((l) => l && typeof l === 'object' && l.id),
-      evaluations: (state.evaluations || []).filter((e) => e && typeof e === 'object' && e.id),
-      rosters: (state.rosters || []).filter((r) => r && typeof r === 'object' && r.id)
+      employees: sanitizedEmployees,
+      branches: sanitizedBranches,
+      shifts: sanitizedShifts,
+      requests: sanitizedRequests,
+      leaveRequests: sanitizedLeaveRequests,
+      lateIncidents: sanitizedLateIncidents,
+      adjustments: sanitizedAdjustments,
+      loans: sanitizedLoans,
+      evaluations: sanitizedEvaluations,
+      rosters: sanitizedRosters
     };
-  }, [state, computeEmpSummary]);
+  }, [
+    state,
+    computeEmpSummary,
+    sanitizedEmployees,
+    sanitizedBranches,
+    sanitizedShifts,
+    sanitizedRequests,
+    sanitizedLeaveRequests,
+    sanitizedLateIncidents,
+    sanitizedAdjustments,
+    sanitizedLoans,
+    sanitizedEvaluations,
+    sanitizedRosters
+  ]);
+
+  const userProfile = useMemo(() => {
+    if (authRole === 'owner') {
+      return {
+        name: ownerDisplayName || 'المالك (Owner)',
+        jobTitle: 'مالك المنظومة والمشرف العام',
+        code: 'OWNER',
+        isOwner: true,
+        unifiedAccess: { isEnabled: true }
+      };
+    }
+    if (authRole === 'branch') {
+      const mgr = (state.employees || []).find((e) => e && e.id === currentBranch?.managerId);
+      return {
+        name: mgr?.name || (currentBranch?.name ? `مدير فرع ${currentBranch.name}` : 'مدير الفرع'),
+        jobTitle: mgr?.jobTitle || 'مدير فرع',
+        code: mgr?.code || 'MGR',
+        photoUrl: mgr?.photoUrl || '',
+        unifiedAccess: resolveEmployeeUnifiedAccess(currentEmpUser || mgr, state?.orgSettings)
+      };
+    }
+    return {
+      name: currentEmpUser?.name || 'الإدارة العليا',
+      jobTitle: currentEmpUser?.jobTitle || 'Super Admin',
+      code: currentEmpUser?.code || 'ADMIN',
+      unifiedAccess: resolveEmployeeUnifiedAccess(currentEmpUser, state?.orgSettings),
+      allowedModules: currentEmpUser?.allowedModules || currentEmpUser?.unifiedAccess?.permissions?.topManagement?.allowedModules || null
+    };
+  }, [authRole, ownerDisplayName, currentBranch, currentEmpUser, state.employees, state?.orgSettings]);
 
   // Navigation mode via URL
   const viewMode = location.pathname.startsWith('/developer')
     ? 'developer'
     : location.pathname.startsWith('/register') || location.pathname.startsWith('/subscribe')
-    ? 'register'
-    : location.pathname.startsWith('/careers')
-    ? 'careers'
-    : location.pathname.startsWith('/interview')
-    ? 'interview'
-    : location.pathname.startsWith('/archive')
-    ? 'archive'
-    : location.pathname.startsWith('/accounts')
-    ? 'accounts'
-    : location.pathname.startsWith('/kiosk')
-    ? 'kiosk'
-    : location.pathname.startsWith('/outstock')
-    ? 'outstock'
-    : location.pathname.startsWith('/stock') || authRole === 'stock'
-    ? 'stock'
-    : location.pathname.startsWith('/pos') || authRole === 'pos'
-    ? 'pos'
-    : location.pathname === '/employee'
-    ? 'employee'
-    : 'admin';
+      ? 'register'
+      : location.pathname.startsWith('/careers')
+        ? 'careers'
+        : location.pathname.startsWith('/interview')
+          ? 'interview'
+          : location.pathname.startsWith('/archive')
+            ? 'archive'
+            : location.pathname.startsWith('/accounts')
+              ? 'accounts'
+              : location.pathname.startsWith('/kiosk')
+                ? 'kiosk'
+                : location.pathname.startsWith('/outstock')
+                  ? 'outstock'
+                  : location.pathname.startsWith('/stock') || authRole === 'stock'
+                    ? 'stock'
+                    : location.pathname.startsWith('/pos') || authRole === 'pos'
+                      ? 'pos'
+                      : location.pathname === '/employee'
+                        ? 'employee'
+                        : 'admin';
 
   const kioskBranchId = (() => {
     if (location.pathname.startsWith('/kiosk/')) {
@@ -893,7 +1065,7 @@ export default function AppRoutes() {
       const q = new URLSearchParams(location.search);
       const bParam = q.get('branchId') || q.get('branch');
       if (bParam) return decodeURIComponent(bParam.trim());
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -977,7 +1149,7 @@ export default function AppRoutes() {
       }
       const duplicateEmp = (state.employees || []).find(
         (e) => e && ((e.code && String(e.code).trim().toLowerCase() === cleanUsername) ||
-               (e.username && String(e.username).trim().toLowerCase() === cleanUsername))
+          (e.username && String(e.username).trim().toLowerCase() === cleanUsername))
       );
       if (duplicateEmp) {
         showToast(`⚠️ خطأ: اسم المستخدم (${branchData.username}) مستخدم بالفعل ككود للموظف "${duplicateEmp.name}" (كود: ${duplicateEmp.code})!`);
@@ -996,7 +1168,7 @@ export default function AppRoutes() {
             return;
           }
         }
-      } catch (e) {}
+      } catch (e) { }
     }
 
     const performSaveBranch = async () => {
@@ -1131,7 +1303,7 @@ export default function AppRoutes() {
     return `السلام عليكم ورحمة الله وبركاته،\n\nعزيزي الموظف: ${emp.name} (كود: ${emp.code})\nإليك تفاصيل مرتب شهر ${monthLabel}:\n\n• ساعات العمل المسجلة: ${fmt(summary.hours)} ساعة\n• المستحقات الأساسية: ${fmt(summary.baseEarnings)} ج.م\n• إجمالي المكافآت (+): ${fmt(summary.totalBonus)} ج.م\n• إجمالي الخصومات (-): ${fmt(summary.totalDeduction)} ج.م\n-----------------------------------------\n★ صافي المرتب المستحق: ${fmt(summary.netSalary)} ج.م\n\nمع تحيات إدارة ${orgName}.`;
   };
 
-  const handleLogin = async (username, password) => {
+  const handleLogin = async (username, password, companyCode = '') => {
     // ── دوال مساعدة لتنقية المدخلات وتوحيد الأرقام والمحارف الخفية ──
     const cleanStr = (str) => {
       if (!str) return '';
@@ -1170,9 +1342,34 @@ export default function AppRoutes() {
     const cleanUser = rawUser.toLowerCase();
     const stdUser = toStdDigits(cleanUser);
     const cleanPass = rawPass;
+    const cleanCompanyCode = cleanStr(companyCode);
 
     if (!cleanUser || !cleanPass) {
       return { success: false, error: 'يرجى إدخال اسم المستخدم وكلمة المرور' };
+    }
+
+    // 0. فحص هوية المطور السيادي (المستثنى الوحيد من إجبارية كود المؤسسة)
+    const isDev = cleanUser === 'developer';
+
+    // فحص سياسات المصادقة المركزية (Company Code Mode & Subdomains)
+    let cachedAuthSettings = null;
+    try {
+      const raw = localStorage.getItem('cached_auth_settings');
+      if (raw) cachedAuthSettings = JSON.parse(raw);
+    } catch (_) { }
+
+    const companyCodeMode = cachedAuthSettings?.company_code_mode || 'smart';
+    const isMandatoryMode = companyCodeMode === 'required' || companyCodeMode === 'mandatory';
+    const detectedSub = typeof window !== 'undefined' && typeof extractValidSubdomain === 'function' ? extractValidSubdomain(window.location?.hostname) : '';
+    const isSubdomainActive = Boolean(detectedSub && cachedAuthSettings?.enable_subdomain_routing !== false);
+
+    // ⛔ التحقق الإجباري من كود المؤسسة/الصيدلية لجميع المستخدمين عدا مطور النظام
+    if (!isDev && isMandatoryMode && !isSubdomainActive && !cleanCompanyCode) {
+      return {
+        success: false,
+        require_company_code: true,
+        error: 'كود المؤسسة / الصيدلية إجباري لتسجيل الدخول. يرجى كتابة كود المؤسسة للمتابعة.'
+      };
     }
 
     // ⛔ منع صريح لأي محاولة دخول باستخدام يوزر owner القديم أو admin-stock الملغى
@@ -1200,7 +1397,7 @@ export default function AppRoutes() {
             try {
               localStorage.setItem('outstock_token', outRes.token);
               localStorage.setItem('app_auth_token', outRes.token);
-            } catch {}
+            } catch { }
           }
           const isBranchRole = oUser.role === 'branch' || targetRole === 'outstock_branch' || Boolean(oUser.branch_id || oUser.branchData?.id);
           handleUnifiedLogin({
@@ -1226,7 +1423,7 @@ export default function AppRoutes() {
       let savedOwnerPass = '';
       try {
         savedOwnerPass = localStorage.getItem('pharmacy_owner_password') || '';
-      } catch {}
+      } catch { }
 
       const adminUser = cleanStr(org.adminUsername || org.adminUser || 'admin').toLowerCase();
       const adminPass = cleanStr(org.adminPassword || org.adminPass || '123');
@@ -1250,8 +1447,8 @@ export default function AppRoutes() {
       // 0. Check Developer (يوزر مطور النظام السيادي)
       const isDevUserMatch = cleanUser === 'developer';
       const isDevPassMatch = isPasswordMatch('Dev@Master#2026', cleanPass) ||
-                             isPasswordMatch('developer123', cleanPass) ||
-                             isPasswordMatch('Dev@Admin#2026!', cleanPass);
+        isPasswordMatch('developer123', cleanPass) ||
+        isPasswordMatch('Dev@Admin#2026!', cleanPass);
       if (isDevUserMatch && isDevPassMatch) {
         return { role: 'developer', matched: true };
       }
@@ -1271,7 +1468,7 @@ export default function AppRoutes() {
       // فحص المالك الأساسي المخصص في إعدادات المنظومة
       const primaryOwnerUser = cleanStr(org.ownerUsername || 'saif').toLowerCase();
       if ((cleanUser === primaryOwnerUser || stdUser === toStdDigits(primaryOwnerUser)) &&
-          (isPasswordMatch('181013', cleanPass) || isPasswordMatch(saifPass, cleanPass))) {
+        (isPasswordMatch('181013', cleanPass) || isPasswordMatch(saifPass, cleanPass))) {
         return {
           role: 'owner',
           matched: true,
@@ -1439,13 +1636,18 @@ export default function AppRoutes() {
       return { matched: false };
     };
 
-    let authResult = checkMatch(state);
+    // للمطور فقط: يتم التحقق المباشر من الذاكرة المحلية أولاً لتسريع دخوله السيادي
+    // لكافة المستخدمين الآخرين: نتوجه للـ API السحابي للتحقق من هوية المؤسسة والفرع وعزل البيانات
+    let authResult = isDev ? checkMatch(state) : { matched: false };
 
-    // إذا لم يتطابق محلياً (مثل أول تثبيت للتطبيق على الهاتف أو عدم مزامنة البيانات بعد):
+    // إذا لم يتطابق محلياً (أو كان مستخدماً عادياً يتطلب التحقق من مساحة عمل شركته):
     // نقوم بالمصادقة المباشرة أولاً عبر API الخادم السحابي
     if (!authResult.matched) {
       try {
-        const loginRes = await apiLogin({ username: cleanUser, password: cleanPass, role: 'auto' });
+        const loginRes = await apiLogin({ username: cleanUser, password: cleanPass, role: 'auto', company_code: cleanCompanyCode });
+        if (loginRes?.require_workspace_selection || loginRes?.require_company_code) {
+          return loginRes;
+        }
         if (loginRes?.is_suspended) {
           const suspObj = {
             isSuspended: true,
@@ -1454,7 +1656,7 @@ export default function AppRoutes() {
             customStaffMsg: loginRes.custom_staff_msg || loginRes.suspension_reason || ''
           };
           setTenantSuspension(suspObj);
-          try { localStorage.setItem('app_tenant_suspension', JSON.stringify(suspObj)); } catch {}
+          try { localStorage.setItem('app_tenant_suspension', JSON.stringify(suspObj)); } catch { }
           return {
             success: false,
             error: loginRes.error || 'تم إيقاف حساب هذه المنظومة من قبل المطور.'
@@ -1465,7 +1667,13 @@ export default function AppRoutes() {
             try {
               localStorage.setItem('app_auth_token', loginRes.token);
               localStorage.setItem('outstock_token', loginRes.token);
-            } catch {}
+            } catch { }
+          }
+          if (loginRes?.company?.storage_key) {
+            try {
+              localStorage.setItem('app_tenant_storage_key', loginRes.company.storage_key);
+              localStorage.setItem('app_tenant_company_id', loginRes.company.id);
+            } catch { }
           }
           const sRole = loginRes.role || 'employee';
           const sUser = loginRes.user;
@@ -1506,7 +1714,7 @@ export default function AppRoutes() {
               try {
                 localStorage.setItem('outstock_token', loginRes.token);
                 localStorage.setItem('app_auth_token', loginRes.token);
-              } catch {}
+              } catch { }
             }
             const isBranchRole = sRole === 'outstock_branch' || sUser.role === 'branch' || Boolean(sUser.branch_id || sUser.branchId);
             handleUnifiedLogin({
@@ -1535,7 +1743,7 @@ export default function AppRoutes() {
               if (window.location.pathname !== '/pos') {
                 window.history.pushState({}, '', '/pos');
               }
-            } catch {}
+            } catch { }
             return { success: true, role: 'pos' };
           } else if (sRole === 'stock') {
             authResult = {
@@ -1557,7 +1765,7 @@ export default function AppRoutes() {
             try {
               localStorage.setItem('app_auth_role', 'stock');
               localStorage.setItem('outstock_user', JSON.stringify(authResult.user));
-            } catch {}
+            } catch { }
             return { success: true, role: 'stock' };
           } else if (sRole === 'admin') {
             authResult = { role: 'admin', matched: true, org: state?.orgSettings || {} };
@@ -1587,25 +1795,35 @@ export default function AppRoutes() {
               if (freshCloud && typeof freshCloud === 'object' && !freshCloud.notModified) {
                 const freshNormalized = normalizeState(freshCloud);
                 setState((prev) => normalizeState(smartMergeStates(prev, freshNormalized)));
-                saveStateLocally(freshNormalized).catch(() => {});
+                saveStateLocally(freshNormalized).catch(() => { });
               }
             })
-            .catch(() => {});
+            .catch(() => { });
         } else if (loginRes && loginRes.networkError) {
-          // تعذر الاتصال بالخادم، نحاول جلب ملف الحالة كحل أخير
-          try {
-            const freshCloud = await fetchRemoteState({ timeout: 6000, useETag: false, isBackground: false });
-            if (freshCloud && typeof freshCloud === 'object' && !freshCloud.notModified) {
-              const freshNormalized = normalizeState(freshCloud);
-              const cloudAuthResult = checkMatch(freshNormalized);
-              if (cloudAuthResult.matched) {
-                authResult = cloudAuthResult;
-                setState((prev) => normalizeState(smartMergeStates(prev, freshNormalized)));
-                saveStateLocally(freshNormalized).catch(() => {});
+          // تعذر الاتصال بالخادم، نحاول التحقق في وضع عدم الاتصال (Offline Mode) مع التأكد من مطابقة كود المؤسسة
+          const localCompCode = (localStorage.getItem('app_company_code') || '').toUpperCase();
+          const isCompMatch = isDev || !cleanCompanyCode || cleanCompanyCode.toUpperCase() === localCompCode || isSubdomainActive;
+          if (isCompMatch) {
+            try {
+              const freshCloud = await fetchRemoteState({ timeout: 6000, useETag: false, isBackground: false });
+              if (freshCloud && typeof freshCloud === 'object' && !freshCloud.notModified) {
+                const freshNormalized = normalizeState(freshCloud);
+                const cloudAuthResult = checkMatch(freshNormalized);
+                if (cloudAuthResult.matched) {
+                  authResult = cloudAuthResult;
+                  setState((prev) => normalizeState(smartMergeStates(prev, freshNormalized)));
+                  saveStateLocally(freshNormalized).catch(() => { });
+                }
+              }
+            } catch (e) {
+              console.warn('[Login Cloud Fetch Warning]:', e);
+            }
+            if (!authResult.matched) {
+              const localAuthResult = checkMatch(state);
+              if (localAuthResult.matched) {
+                authResult = localAuthResult;
               }
             }
-          } catch (e) {
-            console.warn('[Login Cloud Fetch Warning]:', e);
           }
           if (!authResult.matched) {
             return {
@@ -1625,7 +1843,7 @@ export default function AppRoutes() {
                   localStorage.setItem('outstock_token', outRes.token);
                   localStorage.setItem('app_auth_token', outRes.token);
                   localStorage.setItem('outstock_user', JSON.stringify(oUser));
-                } catch {}
+                } catch { }
               }
               handleUnifiedLogin({
                 role: targetRole,
@@ -1658,7 +1876,7 @@ export default function AppRoutes() {
             if (cloudAuthResult.matched) {
               authResult = cloudAuthResult;
               setState((prev) => normalizeState(smartMergeStates(prev, freshNormalized)));
-              saveStateLocally(freshNormalized).catch(() => {});
+              saveStateLocally(freshNormalized).catch(() => { });
             }
           }
         } catch (e) {
@@ -1692,10 +1910,16 @@ export default function AppRoutes() {
           try {
             localStorage.setItem('app_auth_token', res.token);
             localStorage.setItem('outstock_token', res.token);
-          } catch {}
+          } catch { }
         }
         if (res?.company) {
-          try { localStorage.setItem('app_company_subscription', JSON.stringify(res.company)); } catch {}
+          try {
+            localStorage.setItem('app_company_subscription', JSON.stringify(res.company));
+            if (res.company.storage_key) {
+              localStorage.setItem('app_tenant_storage_key', res.company.storage_key);
+              localStorage.setItem('app_tenant_company_id', res.company.id);
+            }
+          } catch { }
         }
         if (res?.isSuspended) {
           const suspObj = {
@@ -1705,7 +1929,7 @@ export default function AppRoutes() {
             customStaffMsg: res.customMsg || ''
           };
           setTenantSuspension(suspObj);
-          try { localStorage.setItem('app_tenant_suspension', JSON.stringify(suspObj)); } catch {}
+          try { localStorage.setItem('app_tenant_suspension', JSON.stringify(suspObj)); } catch { }
         }
       } catch (err) {
         console.warn('[apiLogin handling in handleLogin]:', err);
@@ -1720,14 +1944,14 @@ export default function AppRoutes() {
         if (currentResetTok) {
           localStorage.setItem('last_known_reset_token', currentResetTok);
         }
-      } catch {}
+      } catch { }
 
       if (role === 'developer') {
         handleUnifiedLogin({ role: 'developer', redirectTab: 'overview' });
         try {
           localStorage.setItem('app_auth_role', 'developer');
           localStorage.setItem('app_is_developer', 'true');
-        } catch {}
+        } catch { }
         return { success: true, role: 'developer' };
       }
 
@@ -1748,7 +1972,7 @@ export default function AppRoutes() {
             isOwner: true,
             password: cleanPass
           }));
-        } catch {}
+        } catch { }
         setOwnerDisplayName(dName);
         setPendingOwnerAuth({
           authResult,
@@ -1770,7 +1994,7 @@ export default function AppRoutes() {
           localStorage.removeItem('app_owner_authenticated');
           sessionStorage.removeItem('app_owner_authenticated');
           sessionStorage.removeItem('app_settings_owner_tab_unlocked');
-        } catch {}
+        } catch { }
         return { success: true, role: 'admin' };
       }
 
@@ -1790,7 +2014,7 @@ export default function AppRoutes() {
         try {
           localStorage.setItem('app_auth_role', 'stock');
           localStorage.setItem('outstock_user', JSON.stringify(stockUser));
-        } catch {}
+        } catch { }
         return { success: true, role: 'stock' };
       }
 
@@ -1799,7 +2023,7 @@ export default function AppRoutes() {
         try {
           localStorage.setItem('app_branch_password_snapshot', cleanPass);
           localStorage.setItem('app_branch_session_version', String(branch?.sessionVersion || 1));
-        } catch {}
+        } catch { }
         return { success: true, role: 'branch' };
       }
 
@@ -1818,7 +2042,7 @@ export default function AppRoutes() {
           if (window.location.pathname !== '/pos') {
             window.history.pushState({}, '', '/pos');
           }
-        } catch {}
+        } catch { }
 
         return { success: true, role: 'pos' };
       }
@@ -1911,14 +2135,14 @@ export default function AppRoutes() {
             try {
               localStorage.setItem('app_emp_password_snapshot', cleanPass);
               localStorage.setItem('app_emp_session_version', String(targetUser?.sessionVersion || 1));
-            } catch {}
+            } catch { }
             return { success: true, pendingWorkspaceSelection: true, user: userWithWorkspaces };
           } else if (workspaces.length === 1) {
             const single = workspaces[0];
             try {
               localStorage.setItem('app_emp_password_snapshot', cleanPass);
               localStorage.setItem('app_emp_session_version', String(targetUser?.sessionVersion || 1));
-            } catch {}
+            } catch { }
             if (single.type === 'portal') {
               handleUnifiedLogin({ role: 'employee', user: targetUser, redirectTab: 'portal' });
             } else if (single.type === 'branch') {
@@ -1957,7 +2181,7 @@ export default function AppRoutes() {
         try {
           localStorage.setItem('app_emp_password_snapshot', cleanPass);
           localStorage.setItem('app_emp_session_version', String(targetUser?.sessionVersion || 1));
-        } catch {}
+        } catch { }
         return { success: true, role: 'employee' };
       }
     }
@@ -1973,7 +2197,7 @@ export default function AppRoutes() {
             localStorage.setItem('outstock_token', outRes.token);
             localStorage.setItem('app_auth_token', outRes.token);
             localStorage.setItem('outstock_user', JSON.stringify(oUser));
-          } catch {}
+          } catch { }
         }
         handleUnifiedLogin({
           role: targetRole,
@@ -1983,7 +2207,7 @@ export default function AppRoutes() {
         });
         return { success: true, role: targetRole };
       }
-    } catch {}
+    } catch { }
 
     return { success: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة' };
   };
@@ -2000,7 +2224,7 @@ export default function AppRoutes() {
                 const parsed = JSON.parse(saved);
                 if (parsed?.orgSettings?.logoUrl) return parsed.orgSettings.logoUrl;
               }
-            } catch {}
+            } catch { }
             return '/icons/logo_512x512.png';
           })();
 
@@ -2012,7 +2236,7 @@ export default function AppRoutes() {
                 const parsed = JSON.parse(saved);
                 if (parsed?.orgSettings?.orgName) return parsed.orgSettings.orgName;
               }
-            } catch {}
+            } catch { }
             return 'نظام إدارة الصيدليات';
           })();
         const isCorruptedOrg = !rawOrg || rawOrg.includes('?') || rawOrg.includes('الموارد البشرية');
@@ -2292,6 +2516,11 @@ export default function AppRoutes() {
                 })()
               }
               currentUser={getOutstockCurrentUser(currentEmpUser, isOwnerSimulating)}
+              orgSettings={state?.orgSettings}
+              onOpenWorkspaceSwitcher={() => {
+                const targetUser = currentEmpUser || getOutstockCurrentUser(currentEmpUser, isOwnerSimulating);
+                window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: targetUser } }));
+              }}
               isOwnerSimulating={isOwnerSimulating}
               onLogout={handleLogout}
               themeMode={themeMode}
@@ -2337,7 +2566,7 @@ export default function AppRoutes() {
               reason={tenantSuspension.reason}
               customMessage={tenantSuspension.customAdminMsg}
               onLogout={() => {
-                try { localStorage.removeItem('app_tenant_suspension'); } catch {}
+                try { localStorage.removeItem('app_tenant_suspension'); } catch { }
                 setTenantSuspension(null);
                 handleLogout();
               }}
@@ -2346,7 +2575,7 @@ export default function AppRoutes() {
             <StaffSuspensionView
               customMessage={tenantSuspension.customStaffMsg}
               onLogout={() => {
-                try { localStorage.removeItem('app_tenant_suspension'); } catch {}
+                try { localStorage.removeItem('app_tenant_suspension'); } catch { }
                 setTenantSuspension(null);
                 handleLogout();
               }}
@@ -2403,34 +2632,10 @@ export default function AppRoutes() {
             onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
             onDeleteNotification={handleDeleteNotification}
             onClearReadNotifications={handleClearReadNotifications}
-            userProfile={
-              authRole === 'owner'
-                ? {
-                    name: ownerDisplayName || 'المالك (Owner)',
-                    jobTitle: 'مالك المنظومة والمشرف العام',
-                    code: 'OWNER',
-                    isOwner: true,
-                    unifiedAccess: { isEnabled: true }
-                  }
-                : authRole === 'branch'
-                ? {
-                    name: (state.employees || []).find((e) => e && e.id === currentBranch?.managerId)?.name || (currentBranch?.name ? `مدير فرع ${currentBranch.name}` : 'مدير الفرع'),
-                    jobTitle: (state.employees || []).find((e) => e && e.id === currentBranch?.managerId)?.jobTitle || 'مدير فرع',
-                    code: (state.employees || []).find((e) => e && e.id === currentBranch?.managerId)?.code || 'MGR',
-                    photoUrl: (state.employees || []).find((e) => e && e.id === currentBranch?.managerId)?.photoUrl || '',
-                    unifiedAccess: resolveEmployeeUnifiedAccess(currentEmpUser || (state.employees || []).find((e) => e && e.id === currentBranch?.managerId), state?.orgSettings)
-                  }
-                : {
-                    name: currentEmpUser?.name || 'الإدارة العليا',
-                    jobTitle: currentEmpUser?.jobTitle || 'Super Admin',
-                    code: currentEmpUser?.code || 'ADMIN',
-                    unifiedAccess: resolveEmployeeUnifiedAccess(currentEmpUser, state?.orgSettings),
-                    allowedModules: currentEmpUser?.allowedModules || currentEmpUser?.unifiedAccess?.permissions?.topManagement?.allowedModules || null
-                  }
-            }
+            userProfile={userProfile}
             orgSettings={state?.orgSettings}
             activeTab={activeNavTab}
-            setActiveTab={setActiveNavTab}
+            setActiveTab={handleTabSwitch}
             activeSubTab={activeSubTab}
             setActiveSubTab={setActiveSubTab}
             onLogout={handleLogout}
@@ -2450,10 +2655,10 @@ export default function AppRoutes() {
             onExportExcel={
               authRole === 'branch'
                 ? () => {
-                    const mgrEmp = (state.employees || []).find((e) => e && e.id === currentBranch?.managerId) || (state.employees || []).find((e) => e && e.branchId === currentBranch?.id);
-                    if (mgrEmp) exportEmpExcel(mgrEmp.id, 'month');
-                    else exportAllPayrollExcel();
-                  }
+                  const mgrEmp = (state.employees || []).find((e) => e && e.id === currentBranch?.managerId) || (state.employees || []).find((e) => e && e.branchId === currentBranch?.id);
+                  if (mgrEmp) exportEmpExcel(mgrEmp.id, 'month');
+                  else exportAllPayrollExcel();
+                }
                 : undefined
             }
           >
@@ -2467,7 +2672,7 @@ export default function AppRoutes() {
                     computeEmpSummary={computeEmpSummary}
                     currentBranch={currentBranch}
                     activeTab={activeNavTab}
-                    setActiveTab={setActiveNavTab}
+                    setActiveTab={handleTabSwitch}
                     showToast={showToast}
                     startShift={startShift}
                     pauseShift={pauseShift}
@@ -2533,690 +2738,743 @@ export default function AppRoutes() {
               </div>
             ) : (
               <ErrorBoundary fallbackTitle="حدث خطأ في عرض هذا القسم">
-                <Suspense fallback={<div className="loading-fallback" style={{ padding: '60px 20px', textAlign: 'center', fontSize: '15px', color: 'var(--muted, #64748b)' }}>⏳ جاري تحميل بيانات القسم...</div>}>
-                {/* 1. Dashboard */}
-                {activeNavTab === 'dashboard' && (
-                  <Dashboard
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    monthPicker={monthPicker}
-                    setMonthPicker={setMonthPicker}
-                    filterMode={adminFilterMode}
-                    setFilterMode={setAdminFilterMode}
-                    customFrom={adminCustomFrom}
-                    setCustomFrom={setAdminCustomFrom}
-                    customTo={adminCustomTo}
-                    setCustomTo={setAdminCustomTo}
-                    filterFn={currentFilterFn}
-                    exportAllPayrollExcel={exportAllPayrollExcel}
-                    showToast={showToast}
-                    onApproveRequest={(reqId) => handleApproveRequest(reqId, 'admin')}
-                    onRejectRequest={(reqId) => handleRejectRequest(reqId, 'admin')}
-                    onSendEarlyExitEmail={handleSendEarlyExitEmail}
-                    onWaiveEarlyExit={handleWaiveEarlyExit}
-                  />
-                )}
+                <Suspense fallback={
+                  <div className="loading-fallback" style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    minHeight: '360px',
+                    padding: '40px 20px',
+                    gap: '14px',
+                    color: 'var(--primary, #0d9488)',
+                    textAlign: 'center'
+                  }}>
+                    <div style={{
+                      width: '36px',
+                      height: '36px',
+                      border: '3px solid rgba(13, 148, 136, 0.18)',
+                      borderTopColor: '#0d9488',
+                      borderRadius: '50%',
+                      animation: 'spin 0.75s linear infinite'
+                    }} />
+                    <span style={{ fontSize: '14px', fontWeight: 'bold', color: 'var(--muted, #64748b)' }}>
+                      ⚡ جاري تحميل بيانات القسم...
+                    </span>
+                  </div>
+                }>
+                  {/* 1. Dashboard (محمل مسبقاً ومحتفظ به في الذاكرة لسرعة 0ms) */}
+                  {isTabVisited('dashboard') && (
+                    <KeepAliveFrozenPane key="tab-dashboard" active={activeNavTab === 'dashboard'}>
+                      <Dashboard
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        monthPicker={monthPicker}
+                        setMonthPicker={setMonthPicker}
+                        filterMode={adminFilterMode}
+                        setFilterMode={setAdminFilterMode}
+                        customFrom={adminCustomFrom}
+                        setCustomFrom={setAdminCustomFrom}
+                        customTo={adminCustomTo}
+                        setCustomTo={setAdminCustomTo}
+                        filterFn={currentFilterFn}
+                        exportAllPayrollExcel={exportAllPayrollExcel}
+                        showToast={showToast}
+                        onApproveRequest={(reqId) => handleApproveRequest(reqId, 'admin')}
+                        onRejectRequest={(reqId) => handleRejectRequest(reqId, 'admin')}
+                        onSendEarlyExitEmail={handleSendEarlyExitEmail}
+                        onWaiveEarlyExit={handleWaiveEarlyExit}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
 
-                {/* 2. Employees Hub */}
-                {(activeNavTab === 'employees' || activeNavTab === 'attendance' || activeNavTab === 'electronic-attendance' || activeNavTab === 'roster') && (
-                  <EmployeesHubModule
-                    subTab={
-                      activeNavTab === 'attendance'
-                        ? 'attendance'
-                        : activeNavTab === 'electronic-attendance'
-                        ? 'biometrics'
-                        : activeNavTab === 'roster'
-                        ? 'roster'
-                        : activeSubTab
-                    }
-                    onSubTabChange={(sub) => setActiveSubTab(sub)}
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    monthPicker={monthPicker}
-                    setMonthPicker={setMonthPicker}
-                    filterMode={adminFilterMode}
-                    setFilterMode={setAdminFilterMode}
-                    customFrom={adminCustomFrom}
-                    setCustomFrom={setAdminCustomFrom}
-                    customTo={adminCustomTo}
-                    setCustomTo={setAdminCustomTo}
-                    filterFn={currentFilterFn}
-                    computeEmpSummary={computeEmpSummary}
-                    openEmpCard={openEmpCard}
-                    openEditEmpModal={(emp) => {
-                      setEditingEmpFile(emp);
-                      setIsEmpFileModalOpen(true);
-                    }}
-                    handleDeleteEmp={handleDeleteEmp}
-                    getActiveElapsedStr={getActiveElapsedStr}
-                    getActiveBreakStr={getActiveBreakStr}
-                    startShift={startShift}
-                    pauseShift={pauseShift}
-                    resumeShift={resumeShift}
-                    stopShift={stopShift}
-                    setInspectedEmp={setInspectedEmp}
-                    sendWhatsAppMsg={sendWhatsAppMsg}
-                    generatePayslipMsg={generatePayslipMsg}
-                    importEmployeesFromExcel={handleExcelImport}
-                    exportEmployeesToExcel={exportEmployeesDirectoryExcel}
-                    openAddEmpModal={() => {
-                      setEditingEmpFile(null);
-                      setIsEmpFileModalOpen(true);
-                    }}
-                    openEmpPhonesModal={openEmpPhonesModal}
-                    setIsEmpPhonesModalOpen={openEmpPhonesModal}
-                    setEditingEmpFile={setEditingEmpFile}
-                    setIsEmpFileModalOpen={setIsEmpFileModalOpen}
-                  />
-                )}
+                  {/* 2. Employees Hub (محمل ومحتفظ به في الذاكرة) */}
+                  {isTabVisited('employees') && (
+                    <KeepAliveFrozenPane key="tab-employees" active={(activeNavTab === 'employees' || activeNavTab === 'attendance' || activeNavTab === 'electronic-attendance' || activeNavTab === 'roster')}>
+                      <EmployeesHubModule
+                        subTab={
+                          activeNavTab === 'attendance'
+                            ? 'attendance'
+                            : activeNavTab === 'electronic-attendance'
+                              ? 'biometrics'
+                              : activeNavTab === 'roster'
+                                ? 'roster'
+                                : activeSubTab
+                        }
+                        onSubTabChange={(sub) => setActiveSubTab(sub)}
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        showToast={showToast}
+                        monthPicker={monthPicker}
+                        setMonthPicker={setMonthPicker}
+                        filterMode={adminFilterMode}
+                        setFilterMode={setAdminFilterMode}
+                        customFrom={adminCustomFrom}
+                        setCustomFrom={setAdminCustomFrom}
+                        customTo={adminCustomTo}
+                        setCustomTo={setAdminCustomTo}
+                        filterFn={currentFilterFn}
+                        computeEmpSummary={computeEmpSummary}
+                        openEmpCard={openEmpCard}
+                        openEditEmpModal={(emp) => {
+                          setEditingEmpFile(emp);
+                          setIsEmpFileModalOpen(true);
+                        }}
+                        handleDeleteEmp={handleDeleteEmp}
+                        getActiveElapsedStr={getActiveElapsedStr}
+                        getActiveBreakStr={getActiveBreakStr}
+                        startShift={startShift}
+                        pauseShift={pauseShift}
+                        resumeShift={resumeShift}
+                        stopShift={stopShift}
+                        setInspectedEmp={setInspectedEmp}
+                        sendWhatsAppMsg={sendWhatsAppMsg}
+                        generatePayslipMsg={generatePayslipMsg}
+                        importEmployeesFromExcel={handleExcelImport}
+                        exportEmployeesToExcel={exportEmployeesDirectoryExcel}
+                        openAddEmpModal={() => {
+                          setEditingEmpFile(null);
+                          setIsEmpFileModalOpen(true);
+                        }}
+                        openEmpPhonesModal={openEmpPhonesModal}
+                        setIsEmpPhonesModalOpen={openEmpPhonesModal}
+                        setEditingEmpFile={setEditingEmpFile}
+                        setIsEmpFileModalOpen={setIsEmpFileModalOpen}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
 
-                {/* 3. Branch Management & Branch Monthly Roster & Branch Sales */}
-                {activeNavTab === 'branches' && (
-                  activeSubTab === 'sales' ? (
-                    <BranchSalesModule
+                  {/* 3. Branch Management & Branch Monthly Roster & Branch Sales (محمل ومحتفظ به) */}
+                  {isTabVisited('branches') && (
+                    <KeepAliveFrozenPane key="tab-branches" active={activeNavTab === 'branches'}>
+                      {activeSubTab === 'sales' ? (
+                        <BranchSalesModule
+                          state={sanitizedState}
+                          setState={setState}
+                          saveState={saveState}
+                          showToast={showToast}
+                          onSwitchSubTab={setActiveSubTab}
+                        />
+                      ) : activeSubTab === 'roster' ? (
+                        <BranchMonthlyRosterModule
+                          state={sanitizedState}
+                          setState={setState}
+                          saveState={saveState}
+                          showToast={showToast}
+                          initialBranchId={selectedRosterBranchId}
+                          onNavigateTab={setActiveNavTab}
+                          onSwitchSubTab={setActiveSubTab}
+                        />
+                      ) : activeSubTab === 'punches_timeline' ? (
+                        <BranchAttendanceTimelineModule
+                          state={sanitizedState}
+                          setState={setState}
+                          saveState={saveState}
+                          showToast={showToast}
+                          onSwitchSubTab={setActiveSubTab}
+                        />
+                      ) : (
+                        <BranchManagementModule
+                          state={sanitizedState}
+                          onSaveBranch={handleSaveBranch}
+                          onDeleteBranch={handleDeleteBranch}
+                          onSwitchSubTab={setActiveSubTab}
+                          showToast={showToast}
+                          onOpenBranchRoster={(branchId) => {
+                            setSelectedRosterBranchId(branchId);
+                            setActiveSubTab('roster');
+                          }}
+                        />
+                      )}
+                    </KeepAliveFrozenPane>
+                  )}
+
+                  {/* 4. Requests Center (محمل ومحتفظ به) */}
+                  {isTabVisited('requests') && (
+                    <KeepAliveFrozenPane key="tab-requests" active={activeNavTab === 'requests'}>
+                      <RequestsModule
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        showToast={showToast}
+                        startShift={startShift}
+                        pauseShift={pauseShift}
+                        resumeShift={resumeShift}
+                        stopShift={stopShift}
+                        filterFn={currentFilterFn}
+                        monthPicker={monthPicker}
+                        filterMode={adminFilterMode}
+                        customFrom={adminCustomFrom}
+                        customTo={adminCustomTo}
+                        currentBranch={currentBranch}
+                        authRole={authRole}
+                        currentRole={authRole === 'branch' ? 'branch' : 'admin'}
+                        executeWithOwnerGuard={executeWithOwnerGuard}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
+
+                  {/* 5. Leaves Tracking (محمل ومحتفظ به) */}
+                  {isTabVisited('leaves-tracking') && (
+                    <KeepAliveFrozenPane key="tab-leaves" active={activeNavTab === 'leaves-tracking'}>
+                      <LeavesTrackingModule
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        showToast={showToast}
+                        filterFn={currentFilterFn}
+                        monthPicker={monthPicker}
+                        filterMode={adminFilterMode}
+                        customFrom={adminCustomFrom}
+                        customTo={adminCustomTo}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
+
+                  {/* 6. Employee Permissions Management (محمل ومحتفظ به) */}
+                  {isTabVisited('permissions-management') && (
+                    <KeepAliveFrozenPane key="tab-permissions" active={activeNavTab === 'permissions-management'}>
+                      <EmployeePermissionsManagementModule
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        currentBranch={currentBranch}
+                        authRole={authRole}
+                        currentEmployee={null}
+                        showToast={showToast}
+                        filterFn={currentFilterFn}
+                        monthPicker={monthPicker}
+                        filterMode={adminFilterMode}
+                        customFrom={adminCustomFrom}
+                        customTo={adminCustomTo}
+                        executeWithOwnerGuard={executeWithOwnerGuard}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
+
+                  {/* 7. Payroll Summary (محمل ومحتفظ به - سرعة فورية 0ms عند العودة للرواتب) */}
+                  {isTabVisited('payroll') && (
+                    <KeepAliveFrozenPane key="tab-payroll" active={activeNavTab === 'payroll'}>
+                      <PayrollModule
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        monthPicker={monthPicker}
+                        setMonthPicker={setMonthPicker}
+                        filterMode={adminFilterMode}
+                        setFilterMode={setAdminFilterMode}
+                        customFrom={adminCustomFrom}
+                        setCustomFrom={setAdminCustomFrom}
+                        customTo={adminCustomTo}
+                        setCustomTo={setAdminCustomTo}
+                        filterFn={currentFilterFn}
+                        exportAllPayrollExcel={exportAllPayrollExcel}
+                        exportEmpExcel={exportEmpExcel}
+                        showToast={showToast}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
+
+                  {/* 8. Adjustments & Bonuses/Deductions (محمل ومحتفظ به) */}
+                  {isTabVisited('adjustments-module') && (
+                    <KeepAliveFrozenPane key="tab-adjustments" active={activeNavTab === 'adjustments-module'}>
+                      <AdjustmentsModule
+                        state={sanitizedState}
+                        setState={setState}
+                        saveState={saveState}
+                        showToast={showToast}
+                        filterFn={currentFilterFn}
+                        monthPicker={monthPicker}
+                        filterMode={adminFilterMode}
+                        customFrom={adminCustomFrom}
+                        customTo={adminCustomTo}
+                        executeWithOwnerGuard={executeWithOwnerGuard}
+                      />
+                    </KeepAliveFrozenPane>
+                  )}
+
+                  {/* 8.5. Admin Directives */}
+                  {activeNavTab === 'admin-directives' && (
+                    <AdminDirectivesModule
                       state={sanitizedState}
                       setState={setState}
                       saveState={saveState}
                       showToast={showToast}
-                      onSwitchSubTab={setActiveSubTab}
                     />
-                  ) : activeSubTab === 'roster' ? (
-                    <BranchMonthlyRosterModule
+                  )}
+
+                  {activeNavTab === 'branch-directives' && (
+                    <AdminDirectivesModule
                       state={sanitizedState}
                       setState={setState}
                       saveState={saveState}
                       showToast={showToast}
-                      initialBranchId={selectedRosterBranchId}
-                      onNavigateTab={setActiveNavTab}
-                      onSwitchSubTab={setActiveSubTab}
+                      initialTab="branch_directives"
                     />
-                  ) : (
-                    <BranchManagementModule
+                  )}
+
+                  {/* 9. WhatsApp Center */}
+                  {activeNavTab === 'whatsapp-center' && (
+                    <WhatsAppCenterModule
                       state={sanitizedState}
-                      onSaveBranch={handleSaveBranch}
-                      onDeleteBranch={handleDeleteBranch}
-                      onSwitchSubTab={setActiveSubTab}
-                      showToast={showToast}
-                      onOpenBranchRoster={(branchId) => {
-                        setSelectedRosterBranchId(branchId);
-                        setActiveSubTab('roster');
-                      }}
-                    />
-                  )
-                )}
-
-                {/* 4. Requests Center */}
-                {activeNavTab === 'requests' && (
-                  <RequestsModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    startShift={startShift}
-                    pauseShift={pauseShift}
-                    resumeShift={resumeShift}
-                    stopShift={stopShift}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                    currentBranch={currentBranch}
-                    authRole={authRole}
-                    currentRole={authRole === 'branch' ? 'branch' : 'admin'}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
-
-                {/* 5. Leaves Tracking */}
-                {activeNavTab === 'leaves-tracking' && (
-                  <LeavesTrackingModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                  />
-                )}
-
-                {/* 6. Employee Permissions Management */}
-                {activeNavTab === 'permissions-management' && (
-                  <EmployeePermissionsManagementModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    currentBranch={currentBranch}
-                    authRole={authRole}
-                    currentEmployee={null}
-                    showToast={showToast}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
-
-                {/* 7. Payroll Summary */}
-                {activeNavTab === 'payroll' && (
-                  <PayrollModule
-                    state={{ ...sanitizedState, computeEmpSummary }}
-                    setState={setState}
-                    saveState={saveState}
-                    monthPicker={monthPicker}
-                    setMonthPicker={setMonthPicker}
-                    filterMode={adminFilterMode}
-                    setFilterMode={setAdminFilterMode}
-                    customFrom={adminCustomFrom}
-                    setCustomFrom={setAdminCustomFrom}
-                    customTo={adminCustomTo}
-                    setCustomTo={setAdminCustomTo}
-                    filterFn={currentFilterFn}
-                    exportAllPayrollExcel={exportAllPayrollExcel}
-                    exportEmpExcel={exportEmpExcel}
-                    showToast={showToast}
-                  />
-                )}
-
-                {/* 8. Adjustments & Bonuses/Deductions */}
-                {activeNavTab === 'adjustments-module' && (
-                  <AdjustmentsModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
-
-                {/* 8.5. Admin Directives */}
-                {activeNavTab === 'admin-directives' && (
-                  <AdminDirectivesModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                  />
-                )}
-
-                {activeNavTab === 'branch-directives' && (
-                  <AdminDirectivesModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    initialTab="branch_directives"
-                  />
-                )}
-
-                {/* 9. WhatsApp Center */}
-                {activeNavTab === 'whatsapp-center' && (
-                  <WhatsAppCenterModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    monthPicker={monthPicker}
-                    computeEmpSummary={computeEmpSummary}
-                    arabicMonthLabel={arabicMonthLabel}
-                  />
-                )}
-
-                {/* 10. Work Bylaws */}
-                {activeNavTab === 'bylaws' && (
-                  <BylawsModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    userRole={authRole === 'branch' ? 'branch' : 'admin'}
-                    currentBranch={currentBranch}
-                    currentBranchId={currentBranch?.id}
-                    activeSubTab={activeSubTab}
-                    setActiveSubTab={setActiveSubTab}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
-
-                {/* 11. Resignation Module */}
-                {activeNavTab === 'resignation' && (
-                  <AdminResignationModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
-
-                {/* 12. Performance Evaluations */}
-                {activeNavTab === 'evaluations' && (
-                  <EvaluationsModule
-                    subTab={activeSubTab}
-                    onSubTabChange={setActiveSubTab}
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    currentRole={authRole === 'branch' ? 'branch' : 'admin'}
-                    currentBranchId={currentBranch?.id}
-                    onSaveEvaluation={handleSaveEvaluation}
-                    onSaveEmployeeNote={handleSaveEmployeeNote}
-                    onReplyToNote={handleReplyToNote}
-                    showToast={showToast}
-                  />
-                )}
-
-                {/* 13. Loans & Credit Meds */}
-                {activeNavTab === 'loans-meds' && (
-                  <LoansMedsModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
-
-                {/* 14. Income & Expenses */}
-                {activeNavTab === 'income-expenses' && (
-                  <IncomeExpensesModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                  />
-                )}
-
-                {/* 14.5. Financial Reports & Comprehensive P&L */}
-                {activeNavTab === 'financial-reports' && (
-                  authRole !== 'branch' ? (
-                    <FinancialReportsModule
-                      state={{ ...sanitizedState, computeEmpSummary }}
                       setState={setState}
                       saveState={saveState}
                       showToast={showToast}
                       monthPicker={monthPicker}
-                      setMonthPicker={setMonthPicker}
-                      filterMode={adminFilterMode}
-                      setFilterMode={setAdminFilterMode}
-                      customFrom={adminCustomFrom}
-                      setCustomFrom={setAdminCustomFrom}
-                      customTo={adminCustomTo}
-                      setCustomTo={setAdminCustomTo}
+                      computeEmpSummary={computeEmpSummary}
+                      arabicMonthLabel={arabicMonthLabel}
                     />
-                  ) : (
-                    <div className="card settings-card" style={{ padding: '30px', textAlign: 'center' }}>
-                      <h3 style={{ color: '#dc2626' }}>⛔ غير مصرح بالدخول</h3>
-                      <p style={{ color: 'var(--muted)' }}>التقارير المالية والأرباح مخصصة حصرياً للإدارة العليا والمالك.</p>
-                    </div>
-                  )
-                )}
+                  )}
 
-                {/* 15. System Settings */}
-                {activeNavTab === 'settings' && (
-                  <SettingsModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    authRole={authRole}
-                    activeSubTab={activeSubTab}
-                    setActiveSubTab={setActiveSubTab}
-                    executeWithOwnerGuard={executeWithOwnerGuard}
-                  />
-                )}
+                  {/* 10. Work Bylaws */}
+                  {activeNavTab === 'bylaws' && (
+                    <BylawsModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      userRole={authRole === 'branch' ? 'branch' : 'admin'}
+                      currentBranch={currentBranch}
+                      currentBranchId={currentBranch?.id}
+                      activeSubTab={activeSubTab}
+                      setActiveSubTab={setActiveSubTab}
+                      filterFn={currentFilterFn}
+                      monthPicker={monthPicker}
+                      filterMode={adminFilterMode}
+                      customFrom={adminCustomFrom}
+                      customTo={adminCustomTo}
+                      executeWithOwnerGuard={executeWithOwnerGuard}
+                    />
+                  )}
 
-                {/* 16. Notification Center */}
-                {activeNavTab === 'notifications' && (
-                  <NotificationCenterModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    onNavigateTab={setActiveNavTab}
-                    onNavigateSubTab={setActiveSubTab}
-                    setActiveSubTab={setActiveSubTab}
-                    onApproveRequest={(id) => handleApproveRequest(id, authRole === 'branch' ? 'branch' : 'admin')}
-                    onRejectRequest={(id) => handleRejectRequest(id, authRole === 'branch' ? 'branch' : 'admin')}
-                    onApproveLoan={handleApproveLoan}
-                    onRejectLoan={handleRejectLoan}
-                    onSendEarlyExitEmail={handleSendEarlyExitEmail}
-                    onWaiveEarlyExit={handleWaiveEarlyExit}
-                    filterFn={currentFilterFn}
-                    monthPicker={monthPicker}
-                    filterMode={adminFilterMode}
-                    customFrom={adminCustomFrom}
-                    customTo={adminCustomTo}
-                    currentBranch={currentBranch}
-                    authRole={authRole}
-                  />
-                )}
+                  {/* 11. Resignation Module */}
+                  {activeNavTab === 'resignation' && (
+                    <AdminResignationModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      executeWithOwnerGuard={executeWithOwnerGuard}
+                    />
+                  )}
 
-                {/* 17. Dual Approval Rules */}
-                {(activeNavTab === 'approval-rules' || activeNavTab === 'approvals') && (
-                  <ApprovalCenterModule
-                    state={sanitizedState}
-                    setState={setState}
-                    saveState={saveState}
-                    showToast={showToast}
-                    currentRole="admin"
-                    currentBranchId={null}
-                    onApproveRequest={(reqId) => handleApproveRequest(reqId, 'admin')}
-                    onRejectRequest={(reqId) => handleRejectRequest(reqId, 'admin')}
-                    onSaveApprovalRules={handleSaveApprovalRules}
-                  />
-                )}
+                  {/* 12. Performance Evaluations */}
+                  {activeNavTab === 'evaluations' && (
+                    <EvaluationsModule
+                      subTab={activeSubTab}
+                      onSubTabChange={setActiveSubTab}
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      currentRole={authRole === 'branch' ? 'branch' : 'admin'}
+                      currentBranchId={currentBranch?.id}
+                      onSaveEvaluation={handleSaveEvaluation}
+                      onSaveEmployeeNote={handleSaveEmployeeNote}
+                      onReplyToNote={handleReplyToNote}
+                      showToast={showToast}
+                    />
+                  )}
 
-                {/* 18. Pharmacy Archive System */}
-                {activeNavTab === 'pharmacy-archive' && (
-                  <ErrorBoundary fallbackTitle="حدث خطأ في نظام أرشيف الصيدلية">
-                    <Suspense fallback={<div className="loading-fallback">جاري تحميل الأرشيف...</div>}>
-                      <ArchiveSystemView isStandalone={false} />
-                    </Suspense>
-                  </ErrorBoundary>
-                )}
+                  {/* 13. Loans & Credit Meds */}
+                  {activeNavTab === 'loans-meds' && (
+                    <LoansMedsModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      executeWithOwnerGuard={executeWithOwnerGuard}
+                    />
+                  )}
 
-                {/* 19. General Accounts & Chart of Accounts System */}
-                {activeNavTab === 'accounts' && (
-                  <div style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    minHeight: '65vh',
-                    padding: '40px 20px',
-                    textAlign: 'center',
-                    background: 'var(--surface, #ffffff)',
-                    borderRadius: '16px',
-                    border: '1px solid var(--border, #e2e8f0)',
-                    boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
-                    maxWidth: '680px',
-                    margin: '30px auto',
-                  }}>
-                    <div style={{
-                      width: '64px',
-                      height: '64px',
-                      borderRadius: '16px',
-                      background: 'linear-gradient(135deg, #0d9488 0%, #0284c7 100%)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontSize: '32px',
-                      marginBottom: '16px',
-                      boxShadow: '0 8px 16px rgba(13, 148, 136, 0.25)',
-                    }}>
-                      🏛️
-                    </div>
-                    <h2 style={{ fontSize: '20px', fontWeight: '900', color: 'var(--text, #0f172a)', margin: '0 0 8px' }}>
-                      منظومة الحسابات العامة وشجرة الحسابات (ERP)
-                    </h2>
-                    <p style={{ fontSize: '13px', color: 'var(--muted, #64748b)', maxWidth: '480px', lineHeight: '1.6', margin: '0 0 20px' }}>
-                      تعمل منظومة الحسابات العامة في بيئة سطح مكتب احترافية منفصلة تماماً (مثل الأرشيف الإلكتروني) لمنحك أقصى قدر من السرعة والتركيز وسهولة مراجعة القيود والتقارير.
-                    </p>
-                    <div style={{ display: 'flex', gap: '10px' }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => {
-                          window.open(getPublicSystemUrl('/accounts'), '_blank');
-                          setActiveNavTab('dashboard');
-                        }}
-                        style={{
-                          padding: '10px 24px',
-                          fontSize: '14px',
-                          fontWeight: '800',
-                          borderRadius: '10px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          background: '#0d9488',
-                          borderColor: '#0f766e',
-                        }}
-                      >
-                        🚀 فتح منظومة الحسابات في صفحة منفصلة
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => setActiveNavTab('dashboard')}
-                        style={{ padding: '10px 18px', fontSize: '13px', borderRadius: '10px' }}
-                      >
-                        العودة للوحة التحكم
-                      </button>
-                    </div>
-                  </div>
-                )}
+                  {/* 14. Income & Expenses */}
+                  {activeNavTab === 'income-expenses' && (
+                    <IncomeExpensesModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      filterFn={currentFilterFn}
+                      monthPicker={monthPicker}
+                      filterMode={adminFilterMode}
+                      customFrom={adminCustomFrom}
+                      customTo={adminCustomTo}
+                    />
+                  )}
 
-                {/* 20. Fingerprint Kiosk Mode System */}
-                {activeNavTab === 'kiosk' && (
-                  <div style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    minHeight: '65vh',
-                    padding: '40px 20px',
-                    textAlign: 'center',
-                    background: 'var(--surface, #ffffff)',
-                    borderRadius: '16px',
-                    border: '1px solid var(--border, #e2e8f0)',
-                    boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
-                    maxWidth: '680px',
-                    margin: '30px auto',
-                  }}>
-                    <div style={{
-                      width: '64px',
-                      height: '64px',
-                      borderRadius: '16px',
-                      background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontSize: '32px',
-                      marginBottom: '16px',
-                      boxShadow: '0 8px 16px rgba(16, 185, 129, 0.25)',
-                    }}>
-                      📱
-                    </div>
-                    <h2 style={{ fontSize: '20px', fontWeight: '900', color: 'var(--text, #0f172a)', margin: '0 0 8px' }}>
-                      شاشة كشك البصمة السريعة (Kiosk Mode)
-                    </h2>
-                    <p style={{ fontSize: '13px', color: 'var(--muted, #64748b)', maxWidth: '480px', lineHeight: '1.6', margin: '0 0 20px' }}>
-                      تعمل شاشة كشك البصمة في صفحة مستقلة كاملة مخصصة للموظفين لتسجيل الحضور والانصراف بالوجه واليد، مع بقاء لوحة تحكم الإدارة قيد العمل في صفحتك الحالية دون مقاطعة.
-                    </p>
-                    <div style={{ display: 'flex', gap: '10px' }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => {
-                          const link = document.createElement('a');
-                          link.href = getPublicSystemUrl('/kiosk');
-                          link.target = '_blank';
-                          link.rel = 'noopener noreferrer';
-                          document.body.appendChild(link);
-                          link.click();
-                          document.body.removeChild(link);
-                          setActiveNavTab('dashboard');
-                        }}
-                        style={{
-                          padding: '10px 24px',
-                          fontSize: '14px',
-                          fontWeight: '800',
-                          borderRadius: '10px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          background: '#10b981',
-                          borderColor: '#059669',
-                        }}
-                      >
-                        🚀 فتح كشك البصمة في صفحة جديدة ↗
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => setActiveNavTab('dashboard')}
-                        style={{ padding: '10px 18px', fontSize: '13px', borderRadius: '10px' }}
-                      >
-                        العودة للوحة التحكم
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* 21. OutStock Handling System (نظام النواقص والمشتريات) */}
-                {activeNavTab === 'outstock' && (
-                  <ErrorBoundary fallbackTitle="حدث خطأ في نظام نواقص الأدوية والطلبات">
-                    <Suspense fallback={<div className="loading-fallback">جاري تحميل نظام النواقص والمشتريات...</div>}>
-                      {authRole === 'admin' && !((() => {
-                        try {
-                          return localStorage.getItem('app_auth_role') === 'owner' ||
-                                 localStorage.getItem('app_owner_authenticated') === 'true' ||
-                                 sessionStorage.getItem('app_owner_authenticated') === 'true' ||
-                                 sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
-                        } catch {
-                          return false;
-                        }
-                      })()) ? (
-                        <OutstockOwnerGate
-                          orgSettings={state?.orgSettings}
-                          onUnlocked={() => {
-                            setOutstockUnlockedEpoch(Date.now());
-                          }}
-                          onCancel={() => {
-                            setActiveNavTab('dashboard');
-                          }}
-                          showToast={showToast}
-                        />
-                      ) : (
-                        <OutstockSystemView
-                          key={`${outstockUnlockedEpoch}_${currentBranch?.id || currentBranch?.code || 'default'}_${authRole}`}
-                          initialRole={
-                            authRole === 'owner' ? 'outstock_owner' :
-                            (authRole === 'outstock_procurement_manager' || authRole === 'procurement_manager' || currentEmpUser?.role === 'procurement_manager' || currentEmpUser?.unifiedAccess?.permissions?.outstockHandling?.role === 'procurement_manager') ? 'procurement_manager' :
-                            (authRole === 'outstock_cosmetics_officer' || currentEmpUser?.role === 'cosmetics_officer' || currentEmpUser?.unifiedAccess?.permissions?.outstockHandling?.role === 'cosmetics_officer') ? 'cosmetics_officer' :
-                            (authRole === 'outstock_procurement_officer' || currentEmpUser?.role === 'procurement_officer' || currentEmpUser?.unifiedAccess?.permissions?.outstockHandling?.role === 'procurement_team') ? 'procurement_officer' :
-                            authRole === 'branch' ? 'outstock_pharmacy' :
-                            (typeof authRole === 'string' && authRole.startsWith('outstock_')) ? authRole : 'outstock_owner'
-                          }
-                          currentBranch={
-                            (() => {
-                              const outUser = getOutstockCurrentUser(currentEmpUser, isOwnerSimulating);
-                              return (outUser?.allBranchesAccess || outUser?.role === 'procurement_manager')
-                                ? { id: 'all', name: 'كافة الفروع' }
-                                : currentBranch;
-                            })()
-                          }
-                          currentUser={getOutstockCurrentUser(currentEmpUser, isOwnerSimulating)}
-                          isOwnerSimulating={isOwnerSimulating}
-                          onLogout={handleLogout}
-                          themeMode={themeMode}
-                          toggleTheme={toggleTheme}
-                          showToast={showToast}
-                        />
-                      )}
-                    </Suspense>
-                  </ErrorBoundary>
-                )}
-
-                {/* 22. Sovereign Owner Access & Brand Identity (صلاحيات الموظفين وهوية النظام السيادية) */}
-                {activeNavTab === 'owner-permissions' && (
-                  <ErrorBoundary fallbackTitle="حدث خطأ في عرض صلاحيات الموظفين وهوية النظام">
-                    <Suspense fallback={<div className="loading-fallback">جاري تحميل منظومة الصلاحيات والهوية...</div>}>
-                      <OwnerAccessAndIdentityModule
+                  {/* 14.5. Financial Reports & Comprehensive P&L */}
+                  {activeNavTab === 'financial-reports' && (
+                    authRole !== 'branch' ? (
+                      <FinancialReportsModule
                         state={sanitizedState}
                         setState={setState}
                         saveState={saveState}
-                        currentRole={authRole}
                         showToast={showToast}
-                        themeMode={themeMode}
-                        onNavigateTab={setActiveNavTab}
+                        monthPicker={monthPicker}
+                        setMonthPicker={setMonthPicker}
+                        filterMode={adminFilterMode}
+                        setFilterMode={setAdminFilterMode}
+                        customFrom={adminCustomFrom}
+                        setCustomFrom={setAdminCustomFrom}
+                        customTo={adminCustomTo}
+                        setCustomTo={setAdminCustomTo}
                       />
-                    </Suspense>
-                  </ErrorBoundary>
-                )}
+                    ) : (
+                      <div className="card settings-card" style={{ padding: '30px', textAlign: 'center' }}>
+                        <h3 style={{ color: '#dc2626' }}>⛔ غير مصرح بالدخول</h3>
+                        <p style={{ color: 'var(--muted)' }}>التقارير المالية والأرباح مخصصة حصرياً للإدارة العليا والمالك.</p>
+                      </div>
+                    )
+                  )}
 
-                {/* Fallback for Unknown Tab */}
-                {![
-                  'dashboard',
-                  'employees',
-                  'branches',
-                  'attendance',
-                  'electronic-attendance',
-                  'roster',
-                  'requests',
-                  'leaves-tracking',
-                  'payroll',
-                  'adjustments-module',
-                  'admin-directives',
-                  'branch-directives',
-                  'branch-whatsapp',
-                  'financial-reports',
-                  'whatsapp-center',
-                  'bylaws',
-                  'evaluations',
-                  'loans-meds',
-                  'income-expenses',
-                  'pharmacy-archive',
-                  'accounts',
-                  'permissions-management',
-                  'settings',
-                  'notifications',
-                  'approval-rules',
-                  'approvals',
-                  'resignation',
-                  'kiosk',
-                  'outstock',
-                  'owner-permissions'
-                ].includes(activeNavTab) && (
-                  <div style={{
-                    background: 'var(--surface)',
-                    border: '1px solid var(--border)',
-                    borderRadius: '16px',
-                    padding: '40px 24px',
-                    textAlign: 'center',
-                    fontFamily: "'Tajawal', 'Cairo', sans-serif"
-                  }}>
-                    <div style={{ fontSize: '48px', marginBottom: '12px' }}>📊</div>
-                    <h3 style={{ margin: '0 0 8px', color: 'var(--text)', fontSize: '20px', fontWeight: '800' }}>
-                      القسم غير معرّف أو تم نقله
-                    </h3>
-                    <p style={{ color: 'var(--muted)', fontSize: '14px', margin: '0 0 20px' }}>
-                      القسم المطلوب ({activeNavTab}) غير متوفر حالياً. يمكنك العودة إلى لوحة التحكم الرئيسية.
-                    </p>
-                    <button
-                      type="button"
-                      className="btn btn-start"
-                      onClick={() => setActiveNavTab('dashboard')}
-                      style={{ padding: '10px 24px', fontSize: '14px', fontWeight: 'bold' }}
-                    >
-                      🏠 الانتقال إلى لوحة التحكم الرئيسية
-                    </button>
-                  </div>
-                )}
+                  {/* 15. System Settings */}
+                  {activeNavTab === 'settings' && (
+                    <SettingsModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      authRole={authRole}
+                      activeSubTab={activeSubTab}
+                      setActiveSubTab={setActiveSubTab}
+                      executeWithOwnerGuard={executeWithOwnerGuard}
+                    />
+                  )}
+
+                  {/* 16. Notification Center */}
+                  {activeNavTab === 'notifications' && (
+                    <NotificationCenterModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      onNavigateTab={setActiveNavTab}
+                      onNavigateSubTab={setActiveSubTab}
+                      setActiveSubTab={setActiveSubTab}
+                      onApproveRequest={(id) => handleApproveRequest(id, authRole === 'branch' ? 'branch' : 'admin')}
+                      onRejectRequest={(id) => handleRejectRequest(id, authRole === 'branch' ? 'branch' : 'admin')}
+                      onApproveLoan={handleApproveLoan}
+                      onRejectLoan={handleRejectLoan}
+                      onSendEarlyExitEmail={handleSendEarlyExitEmail}
+                      onWaiveEarlyExit={handleWaiveEarlyExit}
+                      filterFn={currentFilterFn}
+                      monthPicker={monthPicker}
+                      filterMode={adminFilterMode}
+                      customFrom={adminCustomFrom}
+                      customTo={adminCustomTo}
+                      currentBranch={currentBranch}
+                      authRole={authRole}
+                    />
+                  )}
+
+                  {/* 17. Dual Approval Rules */}
+                  {(activeNavTab === 'approval-rules' || activeNavTab === 'approvals') && (
+                    <ApprovalCenterModule
+                      state={sanitizedState}
+                      setState={setState}
+                      saveState={saveState}
+                      showToast={showToast}
+                      currentRole="admin"
+                      currentBranchId={null}
+                      onApproveRequest={(reqId) => handleApproveRequest(reqId, 'admin')}
+                      onRejectRequest={(reqId) => handleRejectRequest(reqId, 'admin')}
+                      onSaveApprovalRules={handleSaveApprovalRules}
+                    />
+                  )}
+
+                  {/* 18. Pharmacy Archive System */}
+                  {activeNavTab === 'pharmacy-archive' && (
+                    <ErrorBoundary fallbackTitle="حدث خطأ في نظام أرشيف الصيدلية">
+                      <Suspense fallback={<div className="loading-fallback">جاري تحميل الأرشيف...</div>}>
+                        <ArchiveSystemView isStandalone={false} />
+                      </Suspense>
+                    </ErrorBoundary>
+                  )}
+
+                  {/* 19. General Accounts & Chart of Accounts System */}
+                  {activeNavTab === 'accounts' && (
+                    <div style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      minHeight: '65vh',
+                      padding: '40px 20px',
+                      textAlign: 'center',
+                      background: 'var(--surface, #ffffff)',
+                      borderRadius: '16px',
+                      border: '1px solid var(--border, #e2e8f0)',
+                      boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
+                      maxWidth: '680px',
+                      margin: '30px auto',
+                    }}>
+                      <div style={{
+                        width: '64px',
+                        height: '64px',
+                        borderRadius: '16px',
+                        background: 'linear-gradient(135deg, #0d9488 0%, #0284c7 100%)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '32px',
+                        marginBottom: '16px',
+                        boxShadow: '0 8px 16px rgba(13, 148, 136, 0.25)',
+                      }}>
+                        🏛️
+                      </div>
+                      <h2 style={{ fontSize: '20px', fontWeight: '900', color: 'var(--text, #0f172a)', margin: '0 0 8px' }}>
+                        منظومة الحسابات العامة وشجرة الحسابات (ERP)
+                      </h2>
+                      <p style={{ fontSize: '13px', color: 'var(--muted, #64748b)', maxWidth: '480px', lineHeight: '1.6', margin: '0 0 20px' }}>
+                        تعمل منظومة الحسابات العامة في بيئة سطح مكتب احترافية منفصلة تماماً (مثل الأرشيف الإلكتروني) لمنحك أقصى قدر من السرعة والتركيز وسهولة مراجعة القيود والتقارير.
+                      </p>
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            window.open(getPublicSystemUrl('/accounts'), '_blank');
+                            setActiveNavTab('dashboard');
+                          }}
+                          style={{
+                            padding: '10px 24px',
+                            fontSize: '14px',
+                            fontWeight: '800',
+                            borderRadius: '10px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            background: '#0d9488',
+                            borderColor: '#0f766e',
+                          }}
+                        >
+                          🚀 فتح منظومة الحسابات في صفحة منفصلة
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => setActiveNavTab('dashboard')}
+                          style={{ padding: '10px 18px', fontSize: '13px', borderRadius: '10px' }}
+                        >
+                          العودة للوحة التحكم
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 20. Fingerprint Kiosk Mode System */}
+                  {activeNavTab === 'kiosk' && (
+                    <div style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      minHeight: '65vh',
+                      padding: '40px 20px',
+                      textAlign: 'center',
+                      background: 'var(--surface, #ffffff)',
+                      borderRadius: '16px',
+                      border: '1px solid var(--border, #e2e8f0)',
+                      boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
+                      maxWidth: '680px',
+                      margin: '30px auto',
+                    }}>
+                      <div style={{
+                        width: '64px',
+                        height: '64px',
+                        borderRadius: '16px',
+                        background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '32px',
+                        marginBottom: '16px',
+                        boxShadow: '0 8px 16px rgba(16, 185, 129, 0.25)',
+                      }}>
+                        📱
+                      </div>
+                      <h2 style={{ fontSize: '20px', fontWeight: '900', color: 'var(--text, #0f172a)', margin: '0 0 8px' }}>
+                        شاشة كشك البصمة السريعة (Kiosk Mode)
+                      </h2>
+                      <p style={{ fontSize: '13px', color: 'var(--muted, #64748b)', maxWidth: '480px', lineHeight: '1.6', margin: '0 0 20px' }}>
+                        تعمل شاشة كشك البصمة في صفحة مستقلة كاملة مخصصة للموظفين لتسجيل الحضور والانصراف بالوجه واليد، مع بقاء لوحة تحكم الإدارة قيد العمل في صفحتك الحالية دون مقاطعة.
+                      </p>
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            const link = document.createElement('a');
+                            link.href = getPublicSystemUrl('/kiosk');
+                            link.target = '_blank';
+                            link.rel = 'noopener noreferrer';
+                            document.body.appendChild(link);
+                            link.click();
+                            document.body.removeChild(link);
+                            setActiveNavTab('dashboard');
+                          }}
+                          style={{
+                            padding: '10px 24px',
+                            fontSize: '14px',
+                            fontWeight: '800',
+                            borderRadius: '10px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            background: '#10b981',
+                            borderColor: '#059669',
+                          }}
+                        >
+                          🚀 فتح كشك البصمة في صفحة جديدة ↗
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => setActiveNavTab('dashboard')}
+                          style={{ padding: '10px 18px', fontSize: '13px', borderRadius: '10px' }}
+                        >
+                          العودة للوحة التحكم
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 21. OutStock Handling System (نظام النواقص والمشتريات) */}
+                  {activeNavTab === 'outstock' && (
+                    <ErrorBoundary fallbackTitle="حدث خطأ في نظام نواقص الأدوية والطلبات">
+                      <Suspense fallback={<div className="loading-fallback">جاري تحميل نظام النواقص والمشتريات...</div>}>
+                        {authRole === 'admin' && !((() => {
+                          try {
+                            return localStorage.getItem('app_auth_role') === 'owner' ||
+                              localStorage.getItem('app_owner_authenticated') === 'true' ||
+                              sessionStorage.getItem('app_owner_authenticated') === 'true' ||
+                              sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
+                          } catch {
+                            return false;
+                          }
+                        })()) ? (
+                          <OutstockOwnerGate
+                            orgSettings={state?.orgSettings}
+                            onUnlocked={() => {
+                              setOutstockUnlockedEpoch(Date.now());
+                            }}
+                            onCancel={() => {
+                              setActiveNavTab('dashboard');
+                            }}
+                            showToast={showToast}
+                          />
+                        ) : (
+                          <OutstockSystemView
+                            key={`${outstockUnlockedEpoch}_${currentBranch?.id || currentBranch?.code || 'default'}_${authRole}`}
+                            initialRole={
+                              authRole === 'owner' ? 'outstock_owner' :
+                                (authRole === 'outstock_procurement_manager' || authRole === 'procurement_manager' || currentEmpUser?.role === 'procurement_manager' || currentEmpUser?.unifiedAccess?.permissions?.outstockHandling?.role === 'procurement_manager') ? 'procurement_manager' :
+                                  (authRole === 'outstock_cosmetics_officer' || currentEmpUser?.role === 'cosmetics_officer' || currentEmpUser?.unifiedAccess?.permissions?.outstockHandling?.role === 'cosmetics_officer') ? 'cosmetics_officer' :
+                                    (authRole === 'outstock_procurement_officer' || currentEmpUser?.role === 'procurement_officer' || currentEmpUser?.unifiedAccess?.permissions?.outstockHandling?.role === 'procurement_team') ? 'procurement_officer' :
+                                      authRole === 'branch' ? 'outstock_pharmacy' :
+                                        (typeof authRole === 'string' && authRole.startsWith('outstock_')) ? authRole : 'outstock_owner'
+                            }
+                            currentBranch={
+                              (() => {
+                                const outUser = getOutstockCurrentUser(currentEmpUser, isOwnerSimulating);
+                                return (outUser?.allBranchesAccess || outUser?.role === 'procurement_manager')
+                                  ? { id: 'all', name: 'كافة الفروع' }
+                                  : currentBranch;
+                              })()
+                            }
+                            currentUser={getOutstockCurrentUser(currentEmpUser, isOwnerSimulating)}
+                            orgSettings={state?.orgSettings}
+                            onOpenWorkspaceSwitcher={() => {
+                              const targetUser = currentEmpUser || getOutstockCurrentUser(currentEmpUser, isOwnerSimulating);
+                              window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: targetUser } }));
+                            }}
+                            isOwnerSimulating={isOwnerSimulating}
+                            onLogout={handleLogout}
+                            themeMode={themeMode}
+                            toggleTheme={toggleTheme}
+                            showToast={showToast}
+                          />
+                        )}
+                      </Suspense>
+                    </ErrorBoundary>
+                  )}
+
+                  {/* 22. Sovereign Owner Access & Brand Identity (صلاحيات الموظفين وهوية النظام السيادية) */}
+                  {activeNavTab === 'owner-permissions' && (
+                    <ErrorBoundary fallbackTitle="حدث خطأ في عرض صلاحيات الموظفين وهوية النظام">
+                      <Suspense fallback={<div className="loading-fallback">جاري تحميل منظومة الصلاحيات والهوية...</div>}>
+                        <OwnerAccessAndIdentityModule
+                          state={sanitizedState}
+                          setState={setState}
+                          saveState={saveState}
+                          currentRole={authRole}
+                          showToast={showToast}
+                          themeMode={themeMode}
+                          onNavigateTab={setActiveNavTab}
+                        />
+                      </Suspense>
+                    </ErrorBoundary>
+                  )}
+
+                  {/* Fallback for Unknown Tab */}
+                  {![
+                    'dashboard',
+                    'employees',
+                    'branches',
+                    'attendance',
+                    'electronic-attendance',
+                    'roster',
+                    'requests',
+                    'leaves-tracking',
+                    'payroll',
+                    'adjustments-module',
+                    'admin-directives',
+                    'branch-directives',
+                    'branch-whatsapp',
+                    'financial-reports',
+                    'whatsapp-center',
+                    'bylaws',
+                    'evaluations',
+                    'loans-meds',
+                    'income-expenses',
+                    'pharmacy-archive',
+                    'accounts',
+                    'permissions-management',
+                    'settings',
+                    'notifications',
+                    'approval-rules',
+                    'approvals',
+                    'resignation',
+                    'kiosk',
+                    'outstock',
+                    'owner-permissions'
+                  ].includes(activeNavTab) && (
+                      <div style={{
+                        background: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                        borderRadius: '16px',
+                        padding: '40px 24px',
+                        textAlign: 'center',
+                        fontFamily: "'Tajawal', 'Cairo', sans-serif"
+                      }}>
+                        <div style={{ fontSize: '48px', marginBottom: '12px' }}>📊</div>
+                        <h3 style={{ margin: '0 0 8px', color: 'var(--text)', fontSize: '20px', fontWeight: '800' }}>
+                          القسم غير معرّف أو تم نقله
+                        </h3>
+                        <p style={{ color: 'var(--muted)', fontSize: '14px', margin: '0 0 20px' }}>
+                          القسم المطلوب ({activeNavTab}) غير متوفر حالياً. يمكنك العودة إلى لوحة التحكم الرئيسية.
+                        </p>
+                        <button
+                          type="button"
+                          className="btn btn-start"
+                          onClick={() => setActiveNavTab('dashboard')}
+                          style={{ padding: '10px 24px', fontSize: '14px', fontWeight: 'bold' }}
+                        >
+                          🏠 الانتقال إلى لوحة التحكم الرئيسية
+                        </button>
+                      </div>
+                    )}
                 </Suspense>
               </ErrorBoundary>
             )}
@@ -3258,14 +3516,14 @@ export default function AppRoutes() {
             try {
               localStorage.removeItem('app_system_locked');
               sessionStorage.removeItem('app_system_locked');
-            } catch {}
+            } catch { }
           }}
           onLogout={() => {
             setIsSystemLocked(false);
             try {
               localStorage.removeItem('app_system_locked');
               sessionStorage.removeItem('app_system_locked');
-            } catch {}
+            } catch { }
             handleLogout();
           }}
           themeMode={themeMode}

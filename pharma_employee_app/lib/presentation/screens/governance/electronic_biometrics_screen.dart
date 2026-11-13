@@ -56,6 +56,11 @@ class _ElectronicBiometricsScreenState
 
     final repo = ref.read(employeeRepositoryProvider);
 
+    // ⚡ تحديث فوري لحظي (0ms Optimistic UI) لعكس حالة إرسال البصمة بدون انتظار السيرفر
+    ref.read(employeeDataProvider.notifier).applyOptimisticBiometricRegistration(
+      descriptor: descriptor,
+    );
+
     // رفع لقطة صورة الوجه الحقيقية إلى السيرفر لتظهر في طلب الاعتماد للإدارة العليا
     String? uploadedPhotoUrl;
     try {
@@ -219,6 +224,11 @@ class _ElectronicBiometricsScreenState
     if (user == null) return;
 
     final repo = ref.read(employeeRepositoryProvider);
+
+    // ⚡ تحديث فوري لحظي (0ms Optimistic UI) لظهور إشعار إرسال طلب إعادة التعيين فوراً
+    ref.read(employeeDataProvider.notifier).applyOptimisticBiometricResetRequest(
+      reason: reason,
+    );
 
     final success = await repo.submitRequestToServer(
       user: user,

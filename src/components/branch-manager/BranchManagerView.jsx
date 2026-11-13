@@ -29,8 +29,10 @@ import { getEmployeeDaySchedule, findEmployeeRoster } from '../../utils/rosterEn
 import { getBranchIdentifiers, isEmployeeInBranch } from '../../utils/disciplinaryPenaltyEngine';
 import { triggerAndroidApkDownload } from '../../utils/nativeAppUpdater';
 import { enqueueRequestDecision } from '../../utils/syncEngine';
+import { apiSubmitRequestDecision } from '../../utils/apiClient';
 import { emitLiveRequestUpdated } from '../../utils/socketClient';
 import { broadcastStateChange } from '../../utils/offlineSync';
+import { safeStorage } from '../../utils/safeStorage';
 
 const WEEKDAYS_AR = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 
@@ -448,9 +450,6 @@ export default function BranchManagerView({
   getEmpPermission
 }) {
   const effectiveComputeEmpSummary = computeEmpSummary || state?.computeEmpSummary;
-  if (state && !state.computeEmpSummary && effectiveComputeEmpSummary) {
-    state.computeEmpSummary = effectiveComputeEmpSummary;
-  }
 
   const [selectedPunchEmpId, setSelectedPunchEmpId] = useState('');
   const [showPrintModal, setShowPrintModal] = useState(false);
@@ -606,10 +605,10 @@ export default function BranchManagerView({
 
   useEffect(() => {
     try {
-      localStorage.setItem('bm_filter_mode', filterMode);
-      localStorage.setItem('bm_selected_month', selectedMonth);
-      localStorage.setItem('bm_custom_from', customFromDate);
-      localStorage.setItem('bm_custom_to', customToDate);
+      safeStorage.setItem('bm_filter_mode', filterMode);
+      safeStorage.setItem('bm_selected_month', selectedMonth);
+      safeStorage.setItem('bm_custom_from', customFromDate);
+      safeStorage.setItem('bm_custom_to', customToDate);
     } catch { }
   }, [filterMode, selectedMonth, customFromDate, customToDate]);
 
@@ -898,13 +897,23 @@ export default function BranchManagerView({
       if (belongs) return true;
 
       // Include employee if currently actively seconded to this branch
+      const curToday = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
       const sec = (state.secondments || []).find(
-        (s) => s && s.status === 'ACTIVE' && (String(s.employeeId) === String(e.id) || (e.code && String(s.employeeCode) === String(e.code))) && branchIds.ids.has(String(s.targetBranchId))
+        (s) => s && s.status === 'ACTIVE' &&
+          (String(s.employeeId) === String(e.id) || (e.code && String(s.employeeCode) === String(e.code))) &&
+          branchIds.ids.has(String(s.targetBranchId)) &&
+          (!s.startDate || String(s.startDate).slice(0, 10) <= curToday) &&
+          (!s.endDate || String(s.endDate).slice(0, 10) >= curToday)
       );
       return Boolean(sec);
     }).map((e) => {
+      const curToday = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
       const sec = (state.secondments || []).find(
-        (s) => s && s.status === 'ACTIVE' && (String(s.employeeId) === String(e.id) || (e.code && String(s.employeeCode) === String(e.code))) && branchIds.ids.has(String(s.targetBranchId))
+        (s) => s && s.status === 'ACTIVE' &&
+          (String(s.employeeId) === String(e.id) || (e.code && String(s.employeeCode) === String(e.code))) &&
+          branchIds.ids.has(String(s.targetBranchId)) &&
+          (!s.startDate || String(s.startDate).slice(0, 10) <= curToday) &&
+          (!s.endDate || String(s.endDate).slice(0, 10) >= curToday)
       );
       if (sec) {
         return { ...e, isSeconded: true, secondmentInfo: sec };
@@ -967,6 +976,19 @@ export default function BranchManagerView({
       if (r.submittedByBranchManager || r.creatorRole === 'branch' || r.createdRole === 'branch' || r.createdRole === 'branch_manager') return false;
 
       if (!cIdStr) return true;
+
+      // Exclude requests explicitly cancelled for this branch
+      if (r.cancelledBranchIds && Array.isArray(r.cancelledBranchIds) && r.cancelledBranchIds.map(String).includes(cIdStr)) {
+        return false;
+      }
+
+      // If request has a designated branch and it is not 'all', it must strictly match this branch
+      if (r.branchId && r.branchId !== 'all') {
+        return String(r.branchId) === cIdStr;
+      }
+      if (r.targetBranchId && r.targetBranchId !== 'all') {
+        return String(r.targetBranchId) === cIdStr;
+      }
 
       // 2. Direct branch match on request
       if (r.branchId && String(r.branchId) === cIdStr) return true;
@@ -1399,6 +1421,7 @@ export default function BranchManagerView({
       return;
     }
 
+    const nowIso = new Date().toISOString();
     const isAdminApproved = Boolean(foundReq.adminApproved);
     const isFullyApproved = isAdminApproved; // Fully approved if admin already approved
 
@@ -1407,9 +1430,12 @@ export default function BranchManagerView({
       branchApproved: true,
       branchDecision: 'approved',
       branchRejected: false,
-      branchApprovedAt: new Date().toISOString(),
+      branchApprovedAt: nowIso,
+      updatedAt: nowIso,
+      decided_at: nowIso,
+      decided_by: 'مدير الفرع',
       status: isFullyApproved ? 'approved' : 'pending_admin',
-      approvedAt: isFullyApproved ? new Date().toISOString() : foundReq.approvedAt
+      approvedAt: isFullyApproved ? nowIso : foundReq.approvedAt
     };
 
     let updatedRequests = [...(state.requests || [])];
@@ -1750,7 +1776,36 @@ export default function BranchManagerView({
     };
 
     setState(updatedState);
-    if (saveState) await saveState(updatedState, { entityType: 'requests' });
+
+    const affectedSlices = {
+      requests: updatedRequests,
+      rosters: updatedRosters,
+      shifts: updatedShifts,
+      leaveRequests: updatedLeaveRequests,
+      permissionRequests: updatedPermRequests,
+      shiftSwaps: updatedSwaps,
+      notifications: updatedNotifications,
+      lateIncidents: updatedLateIncidents
+    };
+
+    // 🚀 1. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide (< 20ms) بالتوازي مع حفظ الشريحة
+    const atomicDecisionPromise = apiSubmitRequestDecision({
+      requestId: reqId,
+      decision: 'approve',
+      newStatus: isFullyApproved ? 'approved' : 'pending_admin',
+      role: 'branch',
+      actorRole: 'branch',
+      actorName: 'مدير الفرع',
+      branchApproved: true,
+      branchDecision: 'approved',
+      branchApprovedAt: nowIso,
+      request: updatedTargetReq
+    }, { keepalive: true }).catch(apiErr => {
+      console.warn('apiSubmitRequestDecision branch error:', apiErr);
+    });
+
+    const saveSlicePromise = saveState ? saveState(updatedState, { slices: affectedSlices }) : Promise.resolve();
+    await Promise.allSettled([atomicDecisionPromise, saveSlicePromise]);
 
     try {
       enqueueRequestDecision({
@@ -1763,7 +1818,7 @@ export default function BranchManagerView({
           branchApproved: true,
           branchDecision: 'approved',
           branchRejected: false,
-          branchApprovedAt: new Date().toISOString()
+          branchApprovedAt: nowIso
         }
       }).catch(err => console.warn('Outbox enqueue decision error:', err));
       emitLiveRequestUpdated({
@@ -1776,7 +1831,7 @@ export default function BranchManagerView({
         branchDecision: 'approved',
         branchRejected: false
       });
-      broadcastStateChange('requests', updatedRequests);
+      broadcastStateChange(updatedState);
     } catch (syncErr) {
       console.warn('Sync dispatch error in manager approve:', syncErr);
     }
@@ -1784,7 +1839,7 @@ export default function BranchManagerView({
     showToast?.(isFullyApproved ? '✅ تم اعتماد وقبول الطلب بنجاح وتطبيقه بالنظام' : '✅ تم توقيع وموافقة مدير الفرع، والطلب الآن بانتظار الاعتماد النهائي من الإدارة العليا');
   };
 
-  const handleManagerRejectRequest = async (reqId) => {
+  const handleManagerRejectRequest = async (reqId, rejectReason = '') => {
     let foundReq = (state.requests || []).find(r => r && r.id === reqId) ||
       (state.leaveRequests || []).find(r => r && r.id === reqId) ||
       (state.shiftSwaps || []).find(r => r && r.id === reqId) ||
@@ -1795,13 +1850,23 @@ export default function BranchManagerView({
       return;
     }
 
+    const nowIso = new Date().toISOString();
+    const finalReason = rejectReason || foundReq.rejectionReason || 'عدم موافقة مدير الفرع (محال للإدارة العليا)';
+
     // Branch manager rejection: marks branchApproved: false, branchDecision: 'rejected', and stays 'pending_admin' for Higher Management final review
     const updatedTargetReq = {
       ...foundReq,
       branchApproved: false,
       branchDecision: 'rejected',
       branchRejected: true,
-      branchRejectedAt: new Date().toISOString(),
+      branchRejectedAt: nowIso,
+      updatedAt: nowIso,
+      decided_at: nowIso,
+      decided_by: 'مدير الفرع',
+      rejectedAt: nowIso,
+      rejectedBy: 'مدير الفرع',
+      rejectionReason: finalReason,
+      branchComment: finalReason,
       status: 'pending_admin' // Referred to Higher Management with rejection note
     };
 
@@ -1817,7 +1882,7 @@ export default function BranchManagerView({
     if (updatedTargetReq.type === 'leave' || updatedTargetReq.type === 'leave_request' || updatedTargetReq.leaveType) {
       const lIdx = updatedLeaveRequests.findIndex(lr => lr.id === reqId || (String(lr.employeeId) === String(updatedTargetReq.employeeId) && lr.startDate === updatedTargetReq.startDate));
       if (lIdx >= 0) {
-        updatedLeaveRequests[lIdx] = { ...updatedLeaveRequests[lIdx], branchApproved: false, branchDecision: 'rejected', status: 'pending_admin' };
+        updatedLeaveRequests[lIdx] = { ...updatedLeaveRequests[lIdx], branchApproved: false, branchDecision: 'rejected', branchRejected: true, branchRejectedAt: nowIso, updatedAt: nowIso, rejectionReason: finalReason, status: 'pending_admin' };
       } else {
         updatedLeaveRequests.unshift(updatedTargetReq);
       }
@@ -1827,7 +1892,7 @@ export default function BranchManagerView({
     if (updatedTargetReq.type === 'swap' || updatedTargetReq.type === 'shift_swap') {
       const sIdx = updatedSwaps.findIndex(s => s.id === reqId);
       if (sIdx >= 0) {
-        updatedSwaps[sIdx] = { ...updatedSwaps[sIdx], branchApproved: false, branchDecision: 'rejected', status: 'pending_admin' };
+        updatedSwaps[sIdx] = { ...updatedSwaps[sIdx], branchApproved: false, branchDecision: 'rejected', branchRejected: true, branchRejectedAt: nowIso, updatedAt: nowIso, rejectionReason: finalReason, status: 'pending_admin' };
       } else {
         updatedSwaps.unshift(updatedTargetReq);
       }
@@ -1837,9 +1902,9 @@ export default function BranchManagerView({
     if (updatedTargetReq.type === 'permission' || updatedTargetReq.type === 'إذن' || updatedTargetReq.type === 'late_permission' || updatedTargetReq.type === 'early_leave' || updatedTargetReq.permType || updatedTargetReq.type === 'permission_request') {
       const pIdx = updatedPermRequests.findIndex(p => p.id === reqId || (String(p.employeeId) === String(updatedTargetReq.employeeId) && p.date === updatedTargetReq.date));
       if (pIdx >= 0) {
-        updatedPermRequests[pIdx] = { ...updatedPermRequests[pIdx], branchApproved: false, branchDecision: 'rejected', branchRejected: true, status: 'pending_admin' };
+        updatedPermRequests[pIdx] = { ...updatedPermRequests[pIdx], branchApproved: false, branchDecision: 'rejected', branchRejected: true, branchRejectedAt: nowIso, updatedAt: nowIso, rejectionReason: finalReason, status: 'pending_admin' };
       } else {
-        updatedPermRequests.unshift({ ...updatedTargetReq, branchApproved: false, branchDecision: 'rejected', branchRejected: true, status: 'pending_admin' });
+        updatedPermRequests.unshift({ ...updatedTargetReq, branchApproved: false, branchDecision: 'rejected', branchRejected: true, branchRejectedAt: nowIso, updatedAt: nowIso, rejectionReason: finalReason, status: 'pending_admin' });
       }
     }
 
@@ -1858,7 +1923,36 @@ export default function BranchManagerView({
     };
 
     setState(updatedState);
-    if (saveState) await saveState(updatedState, { entityType: 'requests' });
+
+    const affectedSlices = {
+      requests: updatedRequests,
+      leaveRequests: updatedLeaveRequests,
+      permissionRequests: updatedPermRequests,
+      shiftSwaps: updatedSwaps,
+      notifications: updatedNotifications
+    };
+
+    // 🚀 1. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide (< 20ms) بالتوازي مع حفظ الشريحة
+    const atomicRejectionPromise = apiSubmitRequestDecision({
+      requestId: reqId,
+      decision: 'reject',
+      newStatus: 'pending_admin',
+      role: 'branch',
+      actorRole: 'branch',
+      actorName: 'مدير الفرع',
+      branchApproved: false,
+      branchDecision: 'rejected',
+      branchRejected: true,
+      branchRejectedAt: nowIso,
+      reason: finalReason,
+      comment: finalReason,
+      request: updatedTargetReq
+    }, { keepalive: true }).catch(apiErr => {
+      console.warn('apiSubmitRequestDecision branch rejection error:', apiErr);
+    });
+
+    const saveSlicePromise = saveState ? saveState(updatedState, { slices: affectedSlices }) : Promise.resolve();
+    await Promise.allSettled([atomicRejectionPromise, saveSlicePromise]);
 
     try {
       enqueueRequestDecision({
@@ -1866,13 +1960,13 @@ export default function BranchManagerView({
         decision: 'status_change',
         newStatus: 'pending_admin',
         reviewer: { role: 'branch' },
-        reason: 'عدم موافقة مدير الفرع (محال للإدارة العليا)',
+        reason: finalReason,
         branchId: updatedTargetReq.branchId || currentBranch?.id,
         additionalData: {
           branchApproved: false,
           branchDecision: 'rejected',
           branchRejected: true,
-          branchRejectedAt: new Date().toISOString()
+          branchRejectedAt: nowIso
         }
       }).catch(err => console.warn('Outbox enqueue rejection error:', err));
       emitLiveRequestUpdated({
@@ -1885,7 +1979,7 @@ export default function BranchManagerView({
         branchDecision: 'rejected',
         branchRejected: true
       });
-      broadcastStateChange('requests', updatedRequests);
+      broadcastStateChange(updatedState);
     } catch (syncErr) {
       console.warn('Sync dispatch error in manager reject:', syncErr);
     }
@@ -1934,8 +2028,7 @@ export default function BranchManagerView({
         }).catch(err => console.warn('Outbox roster error:', err));
         emitLiveRequestUpdated(targetReq);
       }
-      broadcastStateChange('requests', updatedRequests);
-      broadcastStateChange('rosters', updatedRosters);
+      broadcastStateChange(updatedState);
     } catch (e) {
       console.warn('Sync roster error:', e);
     }
@@ -2754,6 +2847,8 @@ export default function BranchManagerView({
       employeeCode: emp.code,
       branchId: currentBranch?.id || emp.branchId,
       branchName: currentBranch?.name || 'الفرع',
+      targetBranchId: currentBranch?.id || emp.branchId,
+      applyOnlyToBranch: true,
       type: 'leave',
       leaveType: leaveData.leaveType,
       typeLabel: `طلب إجازة (${leaveData.leaveType === 'annual' ? 'سنوية' : leaveData.leaveType === 'sick' ? 'مرضية' : leaveData.leaveType === 'unpaid' ? 'بدون أجر' : 'اعتيادية'})`,
@@ -6185,7 +6280,14 @@ export default function BranchManagerView({
                                       {emp.name ? emp.name.charAt(0) : 'م'}
                                     </div>
                                     <div>
-                                      <strong style={{ fontSize: '13.5px', color: '#0f172a', display: 'block' }}>{emp.name}</strong>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                        <strong style={{ fontSize: '13.5px', color: '#0f172a' }}>{emp.name}</strong>
+                                        {emp.isSeconded && (
+                                          <span style={{ background: '#e0f2fe', color: '#0284c7', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: '700' }}>
+                                            🔄 منتدب من {emp.secondmentInfo?.homeBranchName || 'فرع آخر'}
+                                          </span>
+                                        )}
+                                      </div>
                                       <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
                                         كود: <strong>{emp.code}</strong> {emp.jobTitle ? `— ${emp.jobTitle}` : ''}
                                       </span>

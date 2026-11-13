@@ -98,6 +98,10 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
   const [isLoading, setIsLoading] = useState(true);
   const [isDeliveredLoading, setIsDeliveredLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const [visibleActiveCount, setVisibleActiveCount] = useState(35);
+  const [visibleDeliveredCount, setVisibleDeliveredCount] = useState(35);
+  const [visibleTransferredCount, setVisibleTransferredCount] = useState(35);
   const [isNewOrderModalOpen, setIsNewOrderModalOpen] = useState(false);
   const [printingOrder, setPrintingOrder] = useState(null);
 
@@ -167,6 +171,26 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     window.addEventListener('outstock:settings_updated', handleSettingsUpdate);
     return () => window.removeEventListener('outstock:settings_updated', handleSettingsUpdate);
   }, []);
+
+  // تأخير إدخال البحث 200ms لمنع إعادة الرندرة المتكررة مع كل حرف
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setVisibleActiveCount(35);
+  }, [activeSubFilter, debouncedSearchQuery]);
+
+  useEffect(() => {
+    setVisibleDeliveredCount(35);
+  }, [debouncedSearchQuery]);
+
+  useEffect(() => {
+    setVisibleTransferredCount(35);
+  }, [transferredFilter, debouncedSearchQuery]);
 
   // جلب الطلبات النشطة
   const fetchOrders = useCallback(async () => {
@@ -568,7 +592,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
   };
 
   // حساب زمن الاستجابة (SLA) الفعلي بين الإرسال والرد مستبعداً العطلات وساعات الإغلاق
-  const calculateResponseTime = (sentIso, repliedIso) => {
+  const calculateResponseTime = useCallback((sentIso, repliedIso) => {
     if (!sentIso || !repliedIso) return null;
     try {
       const netMinutes = calculateNetBusinessMinutes(sentIso, repliedIso, slaBusinessHoursConfig);
@@ -576,7 +600,27 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     } catch {
       return null;
     }
-  };
+  }, [slaBusinessHoursConfig]);
+
+  // جدول كاش SLA فوري لكافة الطلبات لتجنب تكرار العمليات الحسابية داخل حلقات الرندرة O(1)
+  const slaMap = useMemo(() => {
+    const map = new Map();
+    const allList = [...orders, ...transferredOrders, ...deliveredOrders];
+    for (const o of allList) {
+      if (!o || !o.id) continue;
+      const sent = o.sent_to_procurement_at || o.created_at;
+      const replied = o.procurement_replied_at;
+      if (sent && replied) {
+        try {
+          const netMinutes = calculateNetBusinessMinutes(sent, replied, slaBusinessHoursConfig);
+          map.set(o.id, `خلال ${formatSlaDuration(netMinutes)}`);
+        } catch {
+          map.set(o.id, null);
+        }
+      }
+    }
+    return map;
+  }, [orders, transferredOrders, deliveredOrders, slaBusinessHoursConfig]);
 
   // فحص دقيق وشامل هل تم الرد من إدارة المشتريات على الطلب (كلياً أو جزئياً)
   const isOrderReplied = useCallback((order) => {
@@ -623,8 +667,8 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     });
 
     // إذا وجد بحث نصي، نبحث في كافة الطلبات النشطة مباشرة لتسهيل العثور على أي طلب
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
+    if (debouncedSearchQuery.trim()) {
+      const q = debouncedSearchQuery.toLowerCase().trim();
       return baseOrders.filter((o) => {
         const num = String(o.order_number || o.orderNumber || '').toLowerCase();
         const barcode = String(o.barcode_data || o.barcodeData || '').toLowerCase();
@@ -660,14 +704,14 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     }
 
     return result.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0));
-  }, [orders, activeSubFilter, searchQuery, isOrderReplied, isTransferredOrder]);
+  }, [orders, activeSubFilter, debouncedSearchQuery, isOrderReplied, isTransferredOrder]);
 
   // فلترة الطلبات المسلمة (استبعاد المحولة)
   const filteredDeliveredOrders = useMemo(() => {
     let result = deliveredOrders.filter((o) => !isTransferredOrder(o));
 
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
+    if (debouncedSearchQuery.trim()) {
+      const q = debouncedSearchQuery.toLowerCase().trim();
       result = result.filter((o) => {
         const num = String(o.order_number || o.orderNumber || '').toLowerCase();
         const barcode = String(o.barcode_data || o.barcodeData || '').toLowerCase();
@@ -681,7 +725,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     }
 
     return result.sort((a, b) => new Date(b.delivered_at || b.deliveredAt || b.created_at || 0) - new Date(a.delivered_at || a.deliveredAt || a.created_at || 0));
-  }, [deliveredOrders, searchQuery, isTransferredOrder]);
+  }, [deliveredOrders, debouncedSearchQuery, isTransferredOrder]);
 
   // إحصائيات سريعة للطلبات النشطة (بدون المحولة والمرتجعة بالكامل)
   const activeStats = useMemo(() => {
@@ -745,8 +789,8 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     }
 
     // فلتر البحث النصي
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
+    if (debouncedSearchQuery.trim()) {
+      const q = debouncedSearchQuery.toLowerCase().trim();
       result = result.filter((o) => {
         const num = String(o.order_number || o.orderNumber || '').toLowerCase();
         const barcode = String(o.barcode_data || o.barcodeData || '').toLowerCase();
@@ -762,7 +806,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     }
 
     return result;
-  }, [transferredOrders, transferredFilter, searchQuery, branchId, branch]);
+  }, [transferredOrders, transferredFilter, debouncedSearchQuery, branchId, branch]);
 
   // إحصائيات الطلبات المحولة
   const transferredStats = useMemo(() => {
@@ -1227,8 +1271,9 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
               </p>
             </div>
           ) : (
+            <>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              {filteredActiveOrders.map((order) => {
+              {filteredActiveOrders.slice(0, visibleActiveCount).map((order) => {
                 const itemsList = order.items || [];
                 const activeItems = itemsList.filter((i) => !i.prunedFromBill && !i.pruned_from_bill && i.itemStatus !== 'returned' && i.item_status !== 'returned');
                 const prunedItems = itemsList.filter((i) => (i.prunedFromBill || i.pruned_from_bill) && i.itemStatus !== 'returned' && i.item_status !== 'returned');
@@ -1250,7 +1295,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                 );
                 const remainingDeposit = parseFloat(order.paid_amount || order.paidAmount || 0);
                 const hasDeliverableItems = activeItems.some((i) => !i.is_delivered && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered' && (i.itemStatus === 'available_by_procurement' || i.status === 'available' || i.item_status === 'available'));
-                const slaTime = calculateResponseTime(order.sent_to_procurement_at || order.created_at, order.procurement_replied_at);
+                const slaTime = slaMap.get(order.id) || null;
 
                 return (
                   <div
@@ -2196,6 +2241,49 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                 );
               })}
             </div>
+
+            {filteredActiveOrders.length > visibleActiveCount && (
+              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleActiveCount((prev) => prev + 35)}
+                  style={{
+                    padding: '9px 20px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f8fafc',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#0f172a',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض المزيد (+35 طلب) ⚡</span>
+                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                    (المتبقي {filteredActiveOrders.length - visibleActiveCount} من أصل {filteredActiveOrders.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleActiveCount(filteredActiveOrders.length)}
+                  style={{
+                    padding: '9px 16px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f1f5f9',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#475569',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض الكل ({filteredActiveOrders.length})</span>
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       ) : activeInnerTab === 'transferred' ? (
@@ -2226,8 +2314,9 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
               </p>
             </div>
           ) : (
+            <>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              {filteredTransferredOrders.map((order) => {
+              {filteredTransferredOrders.slice(0, visibleTransferredCount).map((order) => {
                 const itemsList = order.items || [];
                 const activeItems = itemsList.filter((i) => !i.prunedFromBill && !i.pruned_from_bill && i.itemStatus !== 'returned' && i.item_status !== 'returned');
                 const prunedItems = itemsList.filter((i) => (i.prunedFromBill || i.pruned_from_bill) && i.itemStatus !== 'returned' && i.item_status !== 'returned');
@@ -2468,6 +2557,49 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                 );
               })}
             </div>
+
+            {filteredTransferredOrders.length > visibleTransferredCount && (
+              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleTransferredCount((prev) => prev + 35)}
+                  style={{
+                    padding: '9px 20px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f8fafc',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#0f172a',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض المزيد (+35 طلب محول) ⚡</span>
+                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                    (المتبقي {filteredTransferredOrders.length - visibleTransferredCount} من أصل {filteredTransferredOrders.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleTransferredCount(filteredTransferredOrders.length)}
+                  style={{
+                    padding: '9px 16px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f1f5f9',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#475569',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض الكل ({filteredTransferredOrders.length})</span>
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       ) : activeInnerTab === 'returns' ? (
@@ -2696,8 +2828,9 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
               </p>
             </div>
           ) : (
+            <>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              {filteredDeliveredOrders.map((order) => {
+              {filteredDeliveredOrders.slice(0, visibleDeliveredCount).map((order) => {
                 const itemsList = order.items || [];
 
                 // فحص إذا كان الطلب يتضمن أصناف غير متوفرة بالسوق أو تم شطبها ورد عربونها
@@ -2961,6 +3094,49 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                 );
               })}
             </div>
+
+            {filteredDeliveredOrders.length > visibleDeliveredCount && (
+              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleDeliveredCount((prev) => prev + 35)}
+                  style={{
+                    padding: '9px 20px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f8fafc',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#0f172a',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض المزيد (+35 طلب مسلّم) ⚡</span>
+                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                    (المتبقي {filteredDeliveredOrders.length - visibleDeliveredCount} من أصل {filteredDeliveredOrders.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleDeliveredCount(filteredDeliveredOrders.length)}
+                  style={{
+                    padding: '9px 16px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f1f5f9',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#475569',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض الكل ({filteredDeliveredOrders.length})</span>
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}

@@ -9,7 +9,6 @@ import {
   findSmartSubstitutes,
   checkBatchExpiryStatus,
   INVOICE_TYPES,
-  PHARMA_FAST_OTC_ITEMS,
   FAST_OTC_CATEGORIES
 } from '../../utils/posEngine';
 import PosQuickItemsModal from './PosQuickItemsModal';
@@ -25,6 +24,8 @@ import {
 import { searchUnifiedCustomers } from '../../services/posCustomerService';
 import { parsePharmaFlyBarcode } from '../../utils/labelPrintService';
 import { stockSearchMedications } from '../../utils/stockApiClient';
+import { getLocalInsurancePolicies, syncInsurancePolicies, isInsuranceModuleEnabled } from '../../services/posInsuranceService';
+import { playBarcodeSuccessBeep, playCashRegisterChime } from '../../utils/posAudioService';
 import { Truck } from 'lucide-react';
 import { getDeliveryPilots } from '../../services/posDeliveryService';
 import {
@@ -99,8 +100,24 @@ export default function PosSalesWindow({ windowId }) {
     setIsDeliveryModalOpen,
     setIsCustomerModalOpen,
     openCustomerHistoryModal,
-    closeSalesWindow
+    closeSalesWindow,
+    updateWindowInsurancePolicy
   } = usePOS();
+
+  const [insurancePolicies, setInsurancePolicies] = useState(() => getLocalInsurancePolicies());
+  const [isInsuranceEnabled, setIsInsuranceEnabled] = useState(() => isInsuranceModuleEnabled());
+
+  useEffect(() => {
+    syncInsurancePolicies().then((p) => {
+      if (Array.isArray(p) && p.length > 0) setInsurancePolicies(p);
+    });
+
+    const handleToggle = (e) => {
+      setIsInsuranceEnabled(e.detail?.enabled ?? isInsuranceModuleEnabled());
+    };
+    window.addEventListener('pos:insurance-toggle', handleToggle);
+    return () => window.removeEventListener('pos:insurance-toggle', handleToggle);
+  }, []);
 
   const currentWindow = salesWindows.find((w) => w.id === windowId);
   const cart = currentWindow?.cart || [];
@@ -121,6 +138,60 @@ export default function PosSalesWindow({ windowId }) {
   const [batchModalProduct, setBatchModalProduct] = useState(null);
   const [batchModalUnitType, setBatchModalUnitType] = useState('base');
   const [isBatchModalOpen, setIsBatchModalOpen] = useState(false);
+
+  // التمرير للعنصر المحدد في نتائج البحث
+  const scrollSelectedIntoView = (index) => {
+    if (!resultsContainerRef.current) return;
+    const items = resultsContainerRef.current.children;
+    if (items[index]) {
+      items[index].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  };
+
+  // إضافة صنف للسلة مع فحص تعدد التشغيلات وتواريخ الصلاحية (FEFO Strategy)
+  const handleSelectProduct = useCallback((product, unitType = 'base') => {
+    const batches = Array.isArray(product.batches) ? product.batches : [];
+    // إذا كان للصنف أكثر من تاريخ صلاحية أو تشغيلة، نفتح نافذة اختيار الصلاحية الفورية
+    if (batches.length > 1) {
+      setBatchModalProduct(product);
+      setBatchModalUnitType(unitType);
+      setIsBatchModalOpen(true);
+      return;
+    }
+
+    // إذا كانت تشغيلة واحدة أو محددة مسبقاً، تضاف فوراً
+    const prodWithBatch = {
+      ...product,
+      selectedBatch: batches.length === 1 ? batches[0] : null
+    };
+
+    addItemToActiveWindowCart(prodWithBatch, unitType, 1, invoiceType);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSelectedResultIndex(0);
+    setTimeout(() => {
+      if (barcodeInputRef.current) barcodeInputRef.current.focus();
+    }, 40);
+  }, [invoiceType, addItemToActiveWindowCart]);
+
+  const handleBatchSelected = useCallback((chosenBatch) => {
+    if (!batchModalProduct) return;
+    const prodWithSpecificBatch = {
+      ...batchModalProduct,
+      selectedBatch: chosenBatch,
+      isProvisionalStock: Boolean(chosenBatch.isProvisional),
+      batches: [chosenBatch]
+    };
+    addItemToActiveWindowCart(prodWithSpecificBatch, batchModalUnitType, 1, invoiceType);
+    setIsBatchModalOpen(false);
+    setBatchModalProduct(null);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSelectedResultIndex(0);
+    setTimeout(() => {
+      if (barcodeInputRef.current) barcodeInputRef.current.focus();
+    }, 40);
+  }, [batchModalProduct, batchModalUnitType, invoiceType, addItemToActiveWindowCart]);
 
   // ── نافذة توثيق كود الموظف بنظام الـ HR لحركات البيع والإلغاء ──
   const [isEmployeeAuthOpen, setIsEmployeeAuthOpen] = useState(false);
@@ -294,23 +365,29 @@ export default function PosSalesWindow({ windowId }) {
     const method = isOptsObj ? (options.method || 'cash') : options;
     const printReceipt = isOptsObj ? (options.printReceipt !== false) : true;
 
+    const hasInsurance = Boolean(currentWindow?.insuranceDetails?.hasInsurance);
+    const finalPayable = hasInsurance
+      ? Math.max(0, parseFloat((currentWindow.insuranceDetails.patientTotal - walletDeducted).toFixed(2)))
+      : netTotal;
+
     setActivePaymentSale({
       windowId,
       cart,
       subtotal,
       discountAmount: calculatedDiscount,
       walletDeducted,
-      totalAmount: netTotal,
+      totalAmount: finalPayable,
       customer,
       invoiceType,
       rxImage,
       deliveryDetails,
       paymentMethod: method,
       printReceipt,
-      isWalletVerified: isWalletOtpVerified
+      isWalletVerified: isWalletOtpVerified,
+      insuranceDetails: currentWindow?.insuranceDetails || null
     });
     setIsPaymentModalOpen(true);
-  }, [cart, windowId, subtotal, calculatedDiscount, walletDeducted, netTotal, customer, invoiceType, rxImage, deliveryDetails, isWalletOtpVerified, setActivePaymentSale, setIsPaymentModalOpen]);
+  }, [cart, windowId, subtotal, calculatedDiscount, walletDeducted, netTotal, customer, invoiceType, rxImage, deliveryDetails, isWalletOtpVerified, currentWindow?.insuranceDetails, setActivePaymentSale, setIsPaymentModalOpen]);
 
   // إرسال كود OTP للموافقة على الخصم من محفظة العميل بالنظام
   const handleSendCustomerWalletOtp = async () => {
@@ -337,7 +414,7 @@ export default function PosSalesWindow({ windowId }) {
           message: msg
         })
       }).catch(() => null);
-    } catch {}
+    } catch { }
 
     showToast?.(`📲 تم إرسال كود التحقق OTP إلى هاتف العميل [${cleanPhone}] (رمز التجربة: ${randomCode})`);
   };
@@ -435,23 +512,12 @@ export default function PosSalesWindow({ windowId }) {
 
   // ── إضافة صنف سريع بضغطة واحدة (OTC Fast Item Selection) ──
   const handleSelectFastItem = useCallback((fastItem) => {
-    const fullProd = productsCatalog.find((p) => p.id === fastItem.id || p.barcode === fastItem.barcode) || {
-      id: fastItem.id,
-      tradeNameAr: fastItem.tradeName,
-      tradeNameEn: fastItem.tradeNameEn || fastItem.tradeName,
-      publicPrice: fastItem.publicPrice,
-      subUnitPrice: fastItem.subUnitPrice || (fastItem.publicPrice / (fastItem.packSize || 1)),
-      packSize: fastItem.packSize || 1,
-      barcode: fastItem.barcode,
-      genericName: fastItem.activeIngredient || 'OTC',
-      dosageForm: fastItem.dosageForm || 'أقراص',
-      strength: fastItem.strength || '',
-      batches: [{ id: `batch_${fastItem.id}`, expiryDate: '2028-12-31', qtyBase: 100, batchNumber: 'BATCH-OTC' }]
-    };
-    addItemToActiveWindowCart(fullProd, 'base', 1, invoiceType);
-    showToast?.(`⚡ تم إضافة ${fastItem.tradeName} إلى الفاتورة`);
+    if (!fastItem) return;
+    const fullProd = productsCatalog.find((p) => p.id === fastItem.id || (p.barcode && fastItem.barcode && p.barcode === fastItem.barcode)) || fastItem;
+    handleSelectProduct(fullProd, 'base');
+    showToast?.(`⚡ تم إضافة ${fullProd.tradeNameAr || fullProd.tradeName || ''} إلى الفاتورة`);
     if (barcodeInputRef.current) barcodeInputRef.current.focus();
-  }, [productsCatalog, addItemToActiveWindowCart, invoiceType, showToast]);
+  }, [productsCatalog, handleSelectProduct, showToast]);
 
   // إبقاء مؤشر الكتابة داخل حقل الباركود دائماً عند تنشيط النافذة
   useEffect(() => {
@@ -1026,7 +1092,16 @@ export default function PosSalesWindow({ windowId }) {
                 isTableDrug: Boolean(m.is_table_drug),
                 isChronic: false,
                 commissionPct: 2.0,
-                batches: [{ id: `b_${m.id}`, batchNo: 'EDA-ONLINE', expiryDate: '2027-12-31', qtyBase: m.current_stock || 15 }]
+                batches: Array.isArray(m.batches) && m.batches.length > 0
+                  ? m.batches.map((b) => ({
+                    id: b.id,
+                    batchNo: b.batch_number || b.batchNo,
+                    batchNumber: b.batch_number || b.batchNo,
+                    expiryDate: b.expiry_date || b.expiryDate,
+                    costPrice: parseFloat(b.cost_price || 0),
+                    qtyBase: parseFloat(b.batch_qty !== undefined ? b.batch_qty : (b.branch_stock_on_hand !== undefined ? b.branch_stock_on_hand : (b.total_stock_on_hand || 0)))
+                  }))
+                  : []
               }));
 
               setSearchResults((prev) => {
@@ -1046,44 +1121,6 @@ export default function PosSalesWindow({ windowId }) {
 
     return () => clearTimeout(timer);
   }, [searchQuery, productsCatalog]);
-
-  // إضافة صنف للسلة مع فحص تعدد التشغيلات وتواريخ الصلاحية (FEFO Strategy)
-  const handleSelectProduct = (product, unitType = 'base') => {
-    const batches = Array.isArray(product.batches) ? product.batches : [];
-    // إذا كان للصنف أكثر من تاريخ صلاحية أو تشغيلة، نفتح نافذة اختيار الصلاحية الفورية
-    if (batches.length > 1) {
-      setBatchModalProduct(product);
-      setBatchModalUnitType(unitType);
-      setIsBatchModalOpen(true);
-      return;
-    }
-
-    // إذا كانت تشغيلة واحدة أو محددة مسبقاً، تضاف فوراً
-    addItemToActiveWindowCart(product, unitType, 1, invoiceType);
-    setSearchQuery('');
-    setSearchResults([]);
-    setSelectedResultIndex(0);
-    setTimeout(() => {
-      if (barcodeInputRef.current) barcodeInputRef.current.focus();
-    }, 40);
-  };
-
-  const handleBatchSelected = (chosenBatch) => {
-    if (!batchModalProduct) return;
-    const prodWithSpecificBatch = {
-      ...batchModalProduct,
-      batches: [chosenBatch]
-    };
-    addItemToActiveWindowCart(prodWithSpecificBatch, batchModalUnitType, 1, invoiceType);
-    setIsBatchModalOpen(false);
-    setBatchModalProduct(null);
-    setSearchQuery('');
-    setSearchResults([]);
-    setSelectedResultIndex(0);
-    setTimeout(() => {
-      if (barcodeInputRef.current) barcodeInputRef.current.focus();
-    }, 40);
-  };
 
   // معالجة مفاتيح الكيبورد داخل حقل البحث (Zero-Mouse Navigation بالأسهم و Tab و Enter و Esc)
   const handleSearchKeyDown = (e) => {
@@ -1265,14 +1302,6 @@ export default function PosSalesWindow({ windowId }) {
         e.preventDefault();
         toggleCartItemUnit(windowId, selectedCartIndex);
       }
-    }
-  };
-
-  const scrollSelectedIntoView = (index) => {
-    if (!resultsContainerRef.current) return;
-    const items = resultsContainerRef.current.children;
-    if (items[index]) {
-      items[index].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
   };
 
@@ -1756,13 +1785,53 @@ export default function PosSalesWindow({ windowId }) {
                               ✨ صنف حر غير مكود
                             </span>
                           )}
+                          {(item.isProvisionalStock || item.selectedBatch?.isProvisional) && (
+                            <span className="pos-badge-provisional">
+                              ⚠️ رصيد مؤقت لحين المزامنة
+                            </span>
+                          )}
                         </div>
-                        <div style={{ fontSize: '11px', color: 'var(--muted, #475569)' }}>
-                          {item.genericName}
+                        <div style={{ fontSize: '11px', color: 'var(--muted, #475569)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '2px' }}>
+                          <span>{item.genericName}</span>
+                          {(item.selectedBatch?.batchNumber || item.batchNumber) && (
+                            <span className="pos-cart-batch-badge">
+                              تشغيلة: {item.selectedBatch?.batchNumber || item.batchNumber}
+                              {(item.selectedBatch?.expiryDate || item.expiryDate) ? ` (${(item.selectedBatch?.expiryDate || item.expiryDate).slice(0, 7)})` : ''}
+                            </span>
+                          )}
                         </div>
 
                         {!item.isUncoded && (
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '3px' }}>
+                            {/* زر اختيار وتغيير التشغيلة */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const prod = productsCatalog.find((p) => p.id === item.productId) || item;
+                                setBatchModalProduct({
+                                  ...prod,
+                                  batches: Array.isArray(prod.batches) && prod.batches.length > 0 ? prod.batches : (item.selectedBatch ? [item.selectedBatch] : [])
+                                });
+                                setBatchModalUnitType(item.unitType || 'base');
+                                setIsBatchModalOpen(true);
+                              }}
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                color: '#0d9488',
+                                fontSize: '11px',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                padding: 0,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '3px'
+                              }}
+                            >
+                              <Clock size={12} />
+                              التشغيلة والصلاحية
+                            </button>
+
                             {/* شارة فحص البدائل الذكية */}
                             <button
                               type="button"
@@ -2148,6 +2217,71 @@ export default function PosSalesWindow({ windowId }) {
                   <Tag size={12} color="#d97706" />
                   <span>كود: {appliedPromo.code} (-{calculatedDiscount.toFixed(2)} ج)</span>
                   <button type="button" onClick={() => { setAppliedPromo(null); setDiscountValue(0); }} style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#b45309', fontWeight: 900, padding: 0 }}>×</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* شريط التأمين الصحي والروشتات التعاقدية */}
+          {isInsuranceEnabled && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+                marginTop: '6px',
+                padding: '6px 10px',
+                background: currentWindow?.insurancePolicy ? '#eff6ff' : '#f8fafc',
+                border: currentWindow?.insurancePolicy ? '1.5px solid #bfdbfe' : '1px solid #e2e8f0',
+                borderRadius: '8px',
+                fontSize: '11px'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <ShieldCheck size={14} color={currentWindow?.insurancePolicy ? '#2563eb' : '#64748b'} />
+                <span style={{ fontWeight: 800, color: currentWindow?.insurancePolicy ? '#1e40af' : '#475569' }}>
+                  جهة التأمين:
+                </span>
+                <select
+                  value={currentWindow?.insurancePolicy?.id || ''}
+                  onChange={(e) => {
+                    const chosen = insurancePolicies.find((p) => p.id === e.target.value) || null;
+                    updateWindowInsurancePolicy(windowId, chosen);
+                    if (chosen) {
+                      showToast?.(`🏥 تم تفعيل تأمين: ${chosen.name}`);
+                    }
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: '6px',
+                    border: '1px solid #cbd5e1',
+                    background: '#ffffff',
+                    fontSize: '11px',
+                    fontWeight: 800,
+                    color: '#0f172a',
+                    outline: 'none',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <option value="">بدون تأمين (دفع مريض 100%)</option>
+                  {insurancePolicies.map((pol) => (
+                    <option key={pol.id} value={pol.id}>
+                      {pol.name} ({pol.copay_percent}% تحمل)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {currentWindow?.insuranceDetails?.hasInsurance && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', fontWeight: 900 }}>
+                  <span style={{ color: '#2563eb' }}>
+                    تغطية التأمين: {currentWindow.insuranceDetails.insuranceTotal.toFixed(2)} ج
+                  </span>
+                  <span>•</span>
+                  <span style={{ color: '#059669' }}>
+                    سداد المريض: {currentWindow.insuranceDetails.patientTotal.toFixed(2)} ج
+                  </span>
                 </div>
               )}
             </div>

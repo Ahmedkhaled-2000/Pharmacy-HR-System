@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:intl/intl.dart';
 
 import '../../../core/constants/app_colors.dart';
 import '../../../core/services/period_cycle_service.dart';
@@ -216,8 +217,9 @@ class _MonthlyRosterScreenState extends ConsumerState<MonthlyRosterScreen> {
                         );
                       }).toList(),
                       onChanged: (val) {
-                        if (val != null)
+                        if (val != null) {
                           setState(() => _selectedCycleMonth = val);
+                        }
                       },
                     ),
                   ),
@@ -303,8 +305,9 @@ class _MonthlyRosterScreenState extends ConsumerState<MonthlyRosterScreen> {
                           );
                         }).toList(),
                         onChanged: (val) {
-                          if (val != null)
+                          if (val != null) {
                             setState(() => _selectedBranchId = val);
+                          }
                         },
                       )
                     else
@@ -551,7 +554,7 @@ class _MonthlyRosterScreenState extends ConsumerState<MonthlyRosterScreen> {
     return ListView.separated(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
       itemCount: rosterList.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 10),
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
         final item = rosterList[index];
         Color periodColor;
@@ -741,8 +744,10 @@ class _RosterEditModal extends ConsumerStatefulWidget {
 
 class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
   late Map<String, Map<String, dynamic>> _schedule;
+  final Map<String, Map<String, dynamic>> _customMonthDays = {};
   final _notesController = TextEditingController();
   bool _isSubmitting = false;
+  int _tabMode = 0; // 0 = النمط الأسبوعي, 1 = الجدول الشهري المخصص
 
   static const List<String> _days = [
     'السبت',
@@ -782,6 +787,128 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
     super.dispose();
   }
 
+  /// حساب عدد ساعات الوردية
+  int _calcHours(String start, String end) {
+    try {
+      final sp = start.split(':');
+      final ep = end.split(':');
+      int sm = int.parse(sp[0]) * 60 + int.parse(sp[1]);
+      int em = int.parse(ep[0]) * 60 + int.parse(ep[1]);
+      if (em < sm) em += 24 * 60; // وردية ليلية تعبر منتصف الليل
+      final diff = (em - sm) ~/ 60;
+      return diff > 0 ? diff : 8;
+    } catch (_) {
+      return 8;
+    }
+  }
+
+  /// اختيار وقت الحضور أو الانصراف
+  Future<void> _pickTime(
+    BuildContext context,
+    Map<String, dynamic> conf,
+    String field,
+  ) async {
+    final currentStr =
+        conf[field]?.toString() ?? (field == 'start' ? '08:00' : '16:00');
+    final parts = currentStr.split(':');
+    final initialTime = TimeOfDay(
+      hour: int.tryParse(parts[0]) ?? (field == 'start' ? 8 : 16),
+      minute: int.tryParse(parts.length > 1 ? parts[1] : '0') ?? 0,
+    );
+
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initialTime,
+      builder: (ctx, child) {
+        return MediaQuery(
+          data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: false),
+          child: child ?? const SizedBox(),
+        );
+      },
+    );
+
+    if (picked != null) {
+      final h = picked.hour.toString().padLeft(2, '0');
+      final m = picked.minute.toString().padLeft(2, '0');
+      setState(() {
+        conf[field] = '$h:$m';
+      });
+    }
+  }
+
+  String _formatTimeDisplay(String time24) {
+    try {
+      final p = time24.split(':');
+      int h = int.parse(p[0]);
+      int m = int.parse(p[1]);
+      final amPm = h >= 12 ? 'م' : 'ص';
+      int displayH = h % 12;
+      if (displayH == 0) displayH = 12;
+      return '$displayH:${m.toString().padLeft(2, '0')} $amPm';
+    } catch (_) {
+      return time24;
+    }
+  }
+
+  /// ⚡ تطبيق النمط الأسبوعي على كامل أيام الشهر الحالي
+  void _applyWeeklyPatternToMonth() {
+    final now = DateTime.now();
+    final year = now.year;
+    final month = now.month;
+    final daysInMonth = DateTime(year, month + 1, 0).day;
+
+    setState(() {
+      _customMonthDays.clear();
+      for (int day = 1; day <= daysInMonth; day++) {
+        final date = DateTime(year, month, day);
+        final dateStr = DateFormat('yyyy-MM-dd').format(date);
+        final weekdayName = _getArabicWeekday(date.weekday);
+
+        final template =
+            _schedule[weekdayName] ??
+            {'type': 'shift', 'start': '08:00', 'end': '16:00'};
+        _customMonthDays[dateStr] = {
+          'type': template['type'] ?? 'shift',
+          'start': template['start'] ?? '08:00',
+          'end': template['end'] ?? '16:00',
+          'weekday': weekdayName,
+        };
+      }
+      _tabMode = 1; // التحويل التلقائي لتبويبة التقويم الشهري المخصص
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '⚡ تم تطبيق النمط الأسبوعي على كامل أيام الشهر ($daysInMonth يوماً) بنجاح!',
+        ),
+        backgroundColor: AppColors.primary,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  String _getArabicWeekday(int weekday) {
+    switch (weekday) {
+      case DateTime.saturday:
+        return 'السبت';
+      case DateTime.sunday:
+        return 'الأحد';
+      case DateTime.monday:
+        return 'الاثنين';
+      case DateTime.tuesday:
+        return 'الثلاثاء';
+      case DateTime.wednesday:
+        return 'الأربعاء';
+      case DateTime.thursday:
+        return 'الخميس';
+      case DateTime.friday:
+        return 'الجمعة';
+      default:
+        return 'السبت';
+    }
+  }
+
   Future<void> _submitRequest() async {
     setState(() => _isSubmitting = true);
     final user = ref.read(authProvider).user;
@@ -798,12 +925,16 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
       reason: _notesController.text.trim().isNotEmpty
           ? _notesController.text.trim()
           : 'طلب اعتماد جدول الورديات الشهري',
-      details: 'طلب اعتماد جدول العمل وتوزيع الورديات لشهر $monthStr',
+      details:
+          'طلب اعتماد جدول العمل وتوزيع الورديات لشهر $monthStr (${_customMonthDays.isNotEmpty ? "نمط شهري مخصص ${_customMonthDays.length} يوم" : "نمط أسبوعي"})',
       targetBranchId: user.branchId,
       targetBranchName: user.branchName,
       extraPayload: {
         'month': monthStr,
+        'weeklySchedule': _schedule,
         'schedule': _schedule,
+        'customMonthDays': _customMonthDays,
+        'hasCustomMonthlyMatrix': _customMonthDays.isNotEmpty,
         'requestType': 'roster_update',
       },
     );
@@ -830,7 +961,7 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
-      height: MediaQuery.of(context).size.height * 0.85,
+      height: MediaQuery.of(context).size.height * 0.90,
       padding: EdgeInsets.only(
         top: 20,
         left: 20,
@@ -869,82 +1000,94 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           const Text(
-            'حدد مواعيد العمل وأيام الراحة للأسبوع، وسيتم تطبيقها تلقائياً على مدار الشهر فور اعتماد الإدارة',
+            'حدد مواعيد وساعات العمل، وطبّق النمط الأسبوعي على كامل أيام الشهر مع إمكانية التخصيص',
             style: TextStyle(fontSize: 11.5, color: Colors.grey),
           ),
-          const Divider(height: 20),
+          const SizedBox(height: 12),
 
-          Expanded(
-            child: ListView.separated(
-              itemCount: _days.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 10),
-              itemBuilder: (context, index) {
-                final day = _days[index];
-                final conf = _schedule[day]!;
-                final isOff = conf['type'] == 'off';
-
-                return Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isDark
-                        ? Colors.black.withValues(alpha: 0.25)
-                        : const Color(0xFFF8FAFC),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isDark
-                          ? AppColors.darkBorder
-                          : const Color(0xFFE2E8F0),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        day,
-                        style: const TextStyle(
+          // ── مبدل النمطين (أسبوعي قياسي vs شهري مخصص) ──
+          Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: isDark ? Colors.black26 : const Color(0xFFF1F5F9),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    onTap: () => setState(() => _tabMode = 0),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      decoration: BoxDecoration(
+                        color: _tabMode == 0
+                            ? AppColors.primary
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        '1. النمط الأسبوعي (Weekly)',
+                        style: TextStyle(
+                          fontSize: 12,
                           fontWeight: FontWeight.bold,
-                          fontSize: 13.5,
+                          color: _tabMode == 0
+                              ? Colors.white
+                              : (isDark
+                                    ? Colors.white70
+                                    : const Color(0xFF475569)),
                         ),
                       ),
-                      Row(
-                        children: [
-                          ChoiceChip(
-                            label: const Text(
-                              'عمل',
-                              style: TextStyle(fontSize: 11),
-                            ),
-                            selected: !isOff,
-                            onSelected: (val) =>
-                                setState(() => conf['type'] = 'shift'),
-                            selectedColor: AppColors.morningShift.withValues(
-                              alpha: 0.2,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          ChoiceChip(
-                            label: const Text(
-                              'راحة OFF',
-                              style: TextStyle(fontSize: 11),
-                            ),
-                            selected: isOff,
-                            onSelected: (val) =>
-                                setState(() => conf['type'] = 'off'),
-                            selectedColor: AppColors.dayOff.withValues(
-                              alpha: 0.2,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
+                    ),
                   ),
-                );
-              },
+                ),
+                Expanded(
+                  child: InkWell(
+                    onTap: () {
+                      if (_customMonthDays.isEmpty) {
+                        _applyWeeklyPatternToMonth();
+                      } else {
+                        setState(() => _tabMode = 1);
+                      }
+                    },
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      decoration: BoxDecoration(
+                        color: _tabMode == 1
+                            ? AppColors.primary
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        '2. الجدول الشهري المخصص (${_customMonthDays.length})',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: _tabMode == 1
+                              ? Colors.white
+                              : (isDark
+                                    ? Colors.white70
+                                    : const Color(0xFF475569)),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
+          ),
+          const SizedBox(height: 12),
+
+          // ── محتوى التبويبات ──
+          Expanded(
+            child: _tabMode == 0
+                ? _buildWeeklyPatternTab(isDark)
+                : _buildMonthlyCustomTab(isDark),
           ),
 
           const SizedBox(height: 10),
@@ -959,9 +1102,13 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
               ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 10,
+              ),
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
 
           SizedBox(
             width: double.infinity,
@@ -985,14 +1132,342 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
                       ),
                     )
                   : const Icon(Icons.send_rounded, size: 18),
-              label: const Text(
-                'إرسال طلب الاعتماد إلى الإدارة',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              label: Text(
+                _tabMode == 1 && _customMonthDays.isNotEmpty
+                    ? 'إرسال الجدول الشهري المعتمد (${_customMonthDays.length} يوم)'
+                    : 'إرسال طلب اعتماد الجدول إلى الإدارة',
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
           ),
         ],
       ),
+    );
+  }
+
+  /// 📅 عرض النمط الأسبوعي مع ساعات العمل وزر التطبيق على الشهر
+  Widget _buildWeeklyPatternTab(bool isDark) {
+    return Column(
+      children: [
+        Expanded(
+          child: ListView.separated(
+            itemCount: _days.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, index) {
+              final day = _days[index];
+              final conf = _schedule[day]!;
+              final isOff = conf['type'] == 'off';
+              final start = conf['start']?.toString() ?? '08:00';
+              final end = conf['end']?.toString() ?? '16:00';
+              final hours = _calcHours(start, end);
+
+              return Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? Colors.black.withValues(alpha: 0.25)
+                      : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isDark
+                        ? AppColors.darkBorder
+                        : const Color(0xFFE2E8F0),
+                  ),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          day,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                          ),
+                        ),
+                        Row(
+                          children: [
+                            ChoiceChip(
+                              label: const Text(
+                                'عمل 🟢',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                              selected: !isOff,
+                              onSelected: (val) =>
+                                  setState(() => conf['type'] = 'shift'),
+                              selectedColor: AppColors.morningShift.withValues(
+                                alpha: 0.2,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            ChoiceChip(
+                              label: const Text(
+                                'راحة OFF ⚪',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                              selected: isOff,
+                              onSelected: (val) =>
+                                  setState(() => conf['type'] = 'off'),
+                              selectedColor: AppColors.dayOff.withValues(
+                                alpha: 0.2,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    if (!isOff) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () =>
+                                  _pickTime(context, conf, 'start'),
+                              icon: const Icon(
+                                Icons.access_time_rounded,
+                                size: 15,
+                              ),
+                              label: Text(
+                                'من: ${_formatTimeDisplay(start)}',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 8,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () => _pickTime(context, conf, 'end'),
+                              icon: const Icon(
+                                Icons.access_time_filled_rounded,
+                                size: 15,
+                              ),
+                              label: Text(
+                                'إلى: ${_formatTimeDisplay(end)}',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 8,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              '$hours س',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 11,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          height: 44,
+          child: OutlinedButton.icon(
+            onPressed: _applyWeeklyPatternToMonth,
+            style: OutlinedButton.styleFrom(
+              side: const BorderSide(color: AppColors.primary, width: 1.5),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            icon: const Icon(
+              Icons.auto_awesome_rounded,
+              color: AppColors.primary,
+              size: 18,
+            ),
+            label: const Text(
+              '⚡ تطبيق هذا النمط على كامل أيام الشهر المعتمد',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 12.5,
+                color: AppColors.primary,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 🗓️ عرض وتخصيص أيام الشهر المنفردة (Fine-Tuning)
+  Widget _buildMonthlyCustomTab(bool isDark) {
+    final dates = _customMonthDays.keys.toList()..sort();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'أيام الشهر المخصصة (${dates.length} يوم):',
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+            ),
+            TextButton.icon(
+              onPressed: _applyWeeklyPatternToMonth,
+              icon: const Icon(Icons.refresh, size: 14),
+              label: const Text(
+                'إعادة تطبيق الأسبوعي',
+                style: TextStyle(fontSize: 11),
+              ),
+            ),
+          ],
+        ),
+        Expanded(
+          child: ListView.separated(
+            itemCount: dates.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 8),
+            itemBuilder: (context, index) {
+              final dateStr = dates[index];
+              final conf = _customMonthDays[dateStr]!;
+              final isOff = conf['type'] == 'off';
+              final weekday = conf['weekday'] ?? '';
+              final start = conf['start']?.toString() ?? '08:00';
+              final end = conf['end']?.toString() ?? '16:00';
+
+              return Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: isDark ? Colors.black26 : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isOff
+                        ? (isDark ? Colors.white12 : Colors.grey.shade300)
+                        : AppColors.primary.withValues(alpha: 0.3),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: isOff
+                            ? Colors.grey.withValues(alpha: 0.15)
+                            : AppColors.primary.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        dateStr.split('-').last,
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: isOff ? Colors.grey : AppColors.primary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '$weekday • $dateStr',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          Text(
+                            isOff
+                                ? 'راحة OFF'
+                                : '${_formatTimeDisplay(start)} — ${_formatTimeDisplay(end)} (${_calcHours(start, end)}س)',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: isOff ? Colors.grey : AppColors.primary,
+                              fontWeight: isOff
+                                  ? FontWeight.normal
+                                  : FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Row(
+                      children: [
+                        IconButton(
+                          icon: Icon(
+                            isOff
+                                ? Icons.work_outline_rounded
+                                : Icons.beach_access_rounded,
+                            size: 18,
+                            color: isOff
+                                ? AppColors.primary
+                                : AppColors.warning,
+                          ),
+                          tooltip: isOff ? 'تحويل لعمل' : 'تحويل لراحة',
+                          onPressed: () {
+                            setState(() {
+                              conf['type'] = isOff ? 'shift' : 'off';
+                            });
+                          },
+                        ),
+                        if (!isOff)
+                          IconButton(
+                            icon: const Icon(
+                              Icons.access_time_rounded,
+                              size: 18,
+                            ),
+                            tooltip: 'تعديل الساعات',
+                            onPressed: () async {
+                              await _pickTime(context, conf, 'start');
+                              if (context.mounted) {
+                                await _pickTime(context, conf, 'end');
+                              }
+                            },
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }

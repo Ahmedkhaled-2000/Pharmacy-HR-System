@@ -27,8 +27,29 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
   DateTime _startDate = DateTime.now().add(const Duration(days: 1));
   DateTime _endDate = DateTime.now().add(const Duration(days: 3));
   final _reasonController = TextEditingController();
+  String? _selectedBranchId;
+  String? _selectedBranchName;
   String? _error;
   bool _isSubmitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final user = ref.read(authProvider).user;
+    if (user != null) {
+      if (user.branches.isNotEmpty) {
+        _selectedBranchId = (user.branchId != null && user.branchId!.isNotEmpty)
+            ? user.branchId
+            : user.branches.first.id;
+        _selectedBranchName = (user.branchName != null && user.branchName!.isNotEmpty)
+            ? user.branchName
+            : user.branches.first.name;
+      } else {
+        _selectedBranchId = user.branchId;
+        _selectedBranchName = user.branchName;
+      }
+    }
+  }
 
   int get _calculatedDays => _endDate.difference(_startDate).inDays + 1;
 
@@ -75,6 +96,8 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
     final newReq = LeaveRequest(
       id: 'req_leave_${DateTime.now().millisecondsSinceEpoch}',
       employeeId: empId,
+      branchId: _selectedBranchId ?? user?.branchId,
+      branchName: _selectedBranchName ?? user?.branchName,
       type: _selectedType,
       startDate: _startDate,
       endDate: _endDate,
@@ -109,6 +132,7 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
   Widget build(BuildContext context) {
     final dateFormat = DateFormat('yyyy/MM/dd');
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final user = ref.watch(authProvider).user;
 
     return Container(
       padding: EdgeInsets.only(
@@ -240,6 +264,60 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
               ),
             ],
 
+            if (user != null && (user.isMultiBranch || user.branches.length > 1)) ...[
+              Text(
+                'الفرع المطلوب للإجازة',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: isDark ? Colors.white70 : const Color(0xFF334155),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: isDark ? AppColors.darkSurface : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+                  ),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    isExpanded: true,
+                    value: _selectedBranchId ?? (user.branches.isNotEmpty ? user.branches.first.id : 'all'),
+                    items: [
+                      const DropdownMenuItem<String>(
+                        value: 'all',
+                        child: Text('🌐 كافة الفروع المشترك بها'),
+                      ),
+                      ...user.branches.map(
+                        (b) => DropdownMenuItem<String>(
+                          value: b.id,
+                          child: Text('📍 ${b.name}'),
+                        ),
+                      ),
+                    ],
+                    onChanged: (val) {
+                      setState(() {
+                        _selectedBranchId = val;
+                        if (val == 'all') {
+                          _selectedBranchName = 'كافة الفروع';
+                        } else {
+                          final match = user.branches.where((b) => b.id == val);
+                          if (match.isNotEmpty) {
+                            _selectedBranchName = match.first.name;
+                          }
+                        }
+                      });
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+            ],
+
             Text(
               'نوع الإجازة',
               style: TextStyle(
@@ -250,7 +328,7 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
             ),
             const SizedBox(height: 8),
             DropdownButtonFormField<LeaveType>(
-              value: _selectedType,
+              initialValue: _selectedType,
               dropdownColor: isDark ? AppColors.darkSurface : Colors.white,
               items: LeaveType.values.map((t) {
                 return DropdownMenuItem(

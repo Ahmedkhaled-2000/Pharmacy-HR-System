@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../../core/constants/app_colors.dart';
+import '../../../core/network/api_client.dart';
 import '../../../core/services/app_notification_service.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../providers/requests_provider.dart';
@@ -51,12 +53,18 @@ class AppSettingsScreen extends ConsumerWidget {
                     return Container(
                       margin: const EdgeInsets.only(bottom: 8),
                       decoration: BoxDecoration(
-                        color: isSel ? AppColors.primary.withValues(alpha: isDark ? 0.15 : 0.08) : Colors.transparent,
+                        color: isSel
+                            ? AppColors.primary.withValues(
+                                alpha: isDark ? 0.15 : 0.08,
+                              )
+                            : Colors.transparent,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: isSel 
-                              ? AppColors.primary 
-                              : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                          color: isSel
+                              ? AppColors.primary
+                              : (isDark
+                                    ? AppColors.darkBorder
+                                    : const Color(0xFFE2E8F0)),
                           width: isSel ? 1.5 : 1.0,
                         ),
                       ),
@@ -64,28 +72,49 @@ class AppSettingsScreen extends ConsumerWidget {
                         leading: Container(
                           padding: const EdgeInsets.all(8),
                           decoration: BoxDecoration(
-                            color: isSel ? AppColors.primary : (isDark ? Colors.grey.withValues(alpha: 0.2) : const Color(0xFFF1F5F9)),
+                            color: isSel
+                                ? AppColors.primary
+                                : (isDark
+                                      ? Colors.grey.withValues(alpha: 0.2)
+                                      : const Color(0xFFF1F5F9)),
                             shape: BoxShape.circle,
                           ),
                           child: Icon(
                             iconEnum.iconData,
-                            color: isSel ? Colors.white : (isDark ? Colors.grey : const Color(0xFF64748B)),
+                            color: isSel
+                                ? Colors.white
+                                : (isDark
+                                      ? Colors.grey
+                                      : const Color(0xFF64748B)),
                             size: 18,
                           ),
                         ),
                         title: Text(
                           iconEnum.labelAr,
                           style: TextStyle(
-                            fontWeight: isSel ? FontWeight.bold : FontWeight.normal,
+                            fontWeight: isSel
+                                ? FontWeight.bold
+                                : FontWeight.normal,
                             fontSize: 13,
-                            color: isDark ? Colors.white : const Color(0xFF0F172A),
+                            color: isDark
+                                ? Colors.white
+                                : const Color(0xFF0F172A),
                           ),
                         ),
-                        trailing: isSel ? const Icon(Icons.check_circle_rounded, color: AppColors.primary) : null,
+                        trailing: isSel
+                            ? const Icon(
+                                Icons.check_circle_rounded,
+                                color: AppColors.primary,
+                              )
+                            : null,
                         onTap: () {
                           themeNotifier.setBrandIcon(iconEnum);
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('✅ تم تعيين ${iconEnum.labelAr} كأيقونة معتمدة للمؤسسة')),
+                            SnackBar(
+                              content: Text(
+                                '✅ تم تعيين ${iconEnum.labelAr} كأيقونة معتمدة للمؤسسة',
+                              ),
+                            ),
                           );
                         },
                       ),
@@ -115,30 +144,43 @@ class AppSettingsScreen extends ConsumerWidget {
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.bold,
-                              color: isDark ? Colors.white : const Color(0xFF0F172A),
+                              color: isDark
+                                  ? Colors.white
+                                  : const Color(0xFF0F172A),
                             ),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            isDark ? 'الوضع الليلي مفعّل حالياً' : 'الوضع الفاتح مفعّل ومُعتمد',
+                            isDark
+                                ? 'الوضع الليلي مفعّل حالياً'
+                                : 'الوضع الفاتح مفعّل ومُعتمد',
                             style: TextStyle(
                               fontSize: 11,
-                              color: isDark ? Colors.grey : const Color(0xFF64748B),
+                              color: isDark
+                                  ? Colors.grey
+                                  : const Color(0xFF64748B),
                             ),
                           ),
                         ],
                       ),
                       Switch(
                         value: themeSettings.themeMode == ThemeMode.light,
-                        activeColor: AppColors.primary,
+                        activeThumbColor: AppColors.primary,
                         inactiveTrackColor: AppColors.darkBorder,
                         onChanged: (val) {
-                          themeNotifier.toggleThemeMode(val ? ThemeMode.light : ThemeMode.dark);
+                          themeNotifier.toggleThemeMode(
+                            val ? ThemeMode.light : ThemeMode.dark,
+                          );
                         },
                       ),
                     ],
                   ),
-                  Divider(height: 20, color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                  Divider(
+                    height: 20,
+                    color: isDark
+                        ? AppColors.darkBorder
+                        : const Color(0xFFE2E8F0),
+                  ),
                   Text(
                     'لوحة الألوان الطبية الأساسية:',
                     style: TextStyle(
@@ -151,10 +193,34 @@ class AppSettingsScreen extends ConsumerWidget {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceAround,
                     children: [
-                      _buildColorSwatch(context, themeNotifier, AppColors.primary, 'زمردي صيدلي', themeSettings.primaryColor),
-                      _buildColorSwatch(context, themeNotifier, AppColors.accentCyan, 'سماوي بحري', themeSettings.primaryColor),
-                      _buildColorSwatch(context, themeNotifier, AppColors.eveningShift, 'بنفسجي ملكي', themeSettings.primaryColor),
-                      _buildColorSwatch(context, themeNotifier, const Color(0xFF0284C7), 'أزرق طبي', themeSettings.primaryColor),
+                      _buildColorSwatch(
+                        context,
+                        themeNotifier,
+                        AppColors.primary,
+                        'زمردي صيدلي',
+                        themeSettings.primaryColor,
+                      ),
+                      _buildColorSwatch(
+                        context,
+                        themeNotifier,
+                        AppColors.accentCyan,
+                        'سماوي بحري',
+                        themeSettings.primaryColor,
+                      ),
+                      _buildColorSwatch(
+                        context,
+                        themeNotifier,
+                        AppColors.eveningShift,
+                        'بنفسجي ملكي',
+                        themeSettings.primaryColor,
+                      ),
+                      _buildColorSwatch(
+                        context,
+                        themeNotifier,
+                        const Color(0xFF0284C7),
+                        'أزرق طبي',
+                        themeSettings.primaryColor,
+                      ),
                     ],
                   ),
                 ],
@@ -187,10 +253,15 @@ class AppSettingsScreen extends ConsumerWidget {
                       ),
                     ),
                     value: themeSettings.isBiometricsEnabled,
-                    activeColor: AppColors.primary,
+                    activeThumbColor: AppColors.primary,
                     onChanged: (val) => themeNotifier.toggleBiometrics(val),
                   ),
-                  Divider(height: 10, color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                  Divider(
+                    height: 10,
+                    color: isDark
+                        ? AppColors.darkBorder
+                        : const Color(0xFFE2E8F0),
+                  ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
@@ -209,7 +280,7 @@ class AppSettingsScreen extends ConsumerWidget {
                       ),
                     ),
                     value: themeSettings.isPrivacyMode,
-                    activeColor: AppColors.primary,
+                    activeThumbColor: AppColors.primary,
                     onChanged: (val) => themeNotifier.togglePrivacyMode(val),
                   ),
                 ],
@@ -241,27 +312,53 @@ class AppSettingsScreen extends ConsumerWidget {
                         color: AppColors.primary.withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Icon(Icons.notifications_rounded, color: AppColors.primary, size: 20),
+                      child: const Icon(
+                        Icons.notifications_rounded,
+                        color: AppColors.primary,
+                        size: 20,
+                      ),
                     ),
-                    title: const Text('إشعارات الهاتف وتنبيهات الورديات', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                    subtitle: const Text('استقبال إشعارات اعتماد الطلبات ومواعيد الورديات', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                    title: const Text(
+                      'إشعارات الهاتف وتنبيهات الورديات',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'استقبال إشعارات اعتماد الطلبات ومواعيد الورديات',
+                      style: TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
                     trailing: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
                       ),
                       onPressed: () async {
-                        final ok = await AppNotificationService.requestNotificationPermission();
+                        final ok =
+                            await AppNotificationService.requestNotificationPermission();
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text(ok ? '✅ تم تفعيل إذن الإشعارات بنجاح' : '⚠️ يرجى تفعيل إذن الإشعارات من إعدادات النظام'),
-                              backgroundColor: ok ? AppColors.primary : AppColors.warning,
+                              content: Text(
+                                ok ? '✅ تم تفعيل إذن الإشعارات بنجاح' : '⚠️ يرجى تفعيل إذن الإشعارات من إعدادات النظام',
+                              ),
+                              backgroundColor: ok
+                                  ? AppColors.primary
+                                  : AppColors.warning,
                             ),
                           );
                         }
                       },
-                      child: const Text('تفعيل / فحص', style: TextStyle(fontSize: 11)),
+                      child: const Text(
+                        'تفعيل / فحص',
+                        style: TextStyle(fontSize: 11),
+                      ),
                     ),
                   ),
                   const Divider(height: 14),
@@ -273,27 +370,53 @@ class AppSettingsScreen extends ConsumerWidget {
                         color: AppColors.accentCyan.withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Icon(Icons.folder_shared_rounded, color: AppColors.accentCyan, size: 20),
+                      child: const Icon(
+                        Icons.folder_shared_rounded,
+                        color: AppColors.accentCyan,
+                        size: 20,
+                      ),
                     ),
-                    title: const Text('الوصول إلى وحدة التخزين (Downloads)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                    subtitle: const Text('حفظ كشوفات البصمة ومسيرات الرواتب PDF محلياً', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                    title: const Text(
+                      'الوصول إلى وحدة التخزين (Downloads)',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'حفظ كشوفات البصمة ومسيرات الرواتب PDF محلياً',
+                      style: TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
                     trailing: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
                       ),
                       onPressed: () async {
-                        final ok = await AppNotificationService.requestStoragePermission();
+                        final ok =
+                            await AppNotificationService.requestStoragePermission();
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text(ok ? '✅ وحدة التخزين ومجلد التنزيلات جاهزة لحفظ الـ PDF' : '⚠️ تم فحص أذونات التخزين'),
+                              content: Text(
+                                ok
+                                    ? '✅ وحدة التخزين ومجلد التنزيلات جاهزة لحفظ الـ PDF'
+                                    : '⚠️ تم فحص أذونات التخزين',
+                              ),
                               backgroundColor: AppColors.primary,
                             ),
                           );
                         }
                       },
-                      child: const Text('تفعيل / فحص', style: TextStyle(fontSize: 11)),
+                      child: const Text(
+                        'تفعيل / فحص',
+                        style: TextStyle(fontSize: 11),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -301,14 +424,24 @@ class AppSettingsScreen extends ConsumerWidget {
                     width: double.infinity,
                     child: ElevatedButton.icon(
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primary.withValues(alpha: isDark ? 0.2 : 0.1),
+                        backgroundColor: AppColors.primary.withValues(
+                          alpha: isDark ? 0.2 : 0.1,
+                        ),
                         foregroundColor: AppColors.primary,
                         elevation: 0,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
                         padding: const EdgeInsets.symmetric(vertical: 10),
                       ),
                       icon: const Icon(Icons.send_to_mobile_rounded, size: 16),
-                      label: const Text('إرسال إشعار تجريبي لاختبار التنبيهات', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                      label: const Text(
+                        'إرسال إشعار تجريبي لاختبار التنبيهات',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
                       onPressed: () async {
                         await AppNotificationService.showNotification(
                           id: 9999,
@@ -318,7 +451,9 @@ class AppSettingsScreen extends ConsumerWidget {
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
-                              content: Text('🔔 تم إرسال إشعار تجريبي إلى شريط إشعارات هاتفك!'),
+                              content: Text(
+                                '🔔 تم إرسال إشعار تجريبي إلى شريط إشعارات هاتفك!',
+                              ),
                               backgroundColor: AppColors.primary,
                             ),
                           );
@@ -339,11 +474,25 @@ class AppSettingsScreen extends ConsumerWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Row(
+                  Row(
                     children: [
-                      Icon(Icons.check_circle, color: AppColors.primary, size: 16),
-                      SizedBox(width: 6),
-                      Text('الخادم المركزي: https://169-58-214-20.sslip.io/api', style: TextStyle(fontSize: 11, color: AppColors.primary, fontWeight: FontWeight.bold)),
+                      const Icon(
+                        Icons.check_circle,
+                        color: AppColors.primary,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'الخادم المتصل: ${ApiClient.baseUrl}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: AppColors.primary,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 6),
@@ -360,19 +509,33 @@ class AppSettingsScreen extends ConsumerWidget {
                     height: 44,
                     child: ElevatedButton.icon(
                       onPressed: () {
-                        ref.read(requestsProvider.notifier).loadServerRequests();
+                        ref
+                            .read(requestsProvider.notifier)
+                            .loadServerRequests();
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('🔄 تمت المزامنة الفورية وتحديث كافة البيانات من السيرفر بنجاح!')),
+                          const SnackBar(
+                            content: Text(
+                              '🔄 تمت المزامنة الفورية وتحديث كافة البيانات من السيرفر بنجاح!',
+                            ),
+                          ),
                         );
                       },
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.primary,
                         foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
                         elevation: 0,
                       ),
                       icon: const Icon(Icons.sync, size: 18),
-                      label: const Text('مزامنة فورية الآن مع السيرفر', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                      label: const Text(
+                        'مزامنة فورية الآن مع السيرفر',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -388,7 +551,9 @@ class AppSettingsScreen extends ConsumerWidget {
                     'نظام إدارة الصيدليات الموحد • تطبيق بوابة الموظف',
                     style: TextStyle(
                       fontSize: 11,
-                      color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+                      color: isDark
+                          ? Colors.grey.shade400
+                          : const Color(0xFF64748B),
                     ),
                   ),
                   const SizedBox(height: 2),
@@ -409,13 +574,20 @@ class AppSettingsScreen extends ConsumerWidget {
     );
   }
 
-  Widget _buildContainer(BuildContext context, {required String title, required IconData icon, required Widget child}) {
+  Widget _buildContainer(
+    BuildContext context, {
+    required String title,
+    required IconData icon,
+    required Widget child,
+  }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardTheme.color ?? (isDark ? AppColors.darkSurface : Colors.white),
+        color:
+            Theme.of(context).cardTheme.color ??
+            (isDark ? AppColors.darkSurface : Colors.white),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
           color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
@@ -448,15 +620,24 @@ class AppSettingsScreen extends ConsumerWidget {
               ),
             ],
           ),
-          Divider(height: 20, color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+          Divider(
+            height: 20,
+            color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+          ),
           child,
         ],
       ),
     );
   }
 
-  Widget _buildColorSwatch(BuildContext context, AppThemeNotifier notifier, Color color, String name, Color selectedColor) {
-    final isSel = selectedColor.value == color.value;
+  Widget _buildColorSwatch(
+    BuildContext context,
+    AppThemeNotifier notifier,
+    Color color,
+    String name,
+    Color selectedColor,
+  ) {
+    final isSel = selectedColor.toARGB32() == color.toARGB32();
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return GestureDetector(
@@ -469,7 +650,12 @@ class AppSettingsScreen extends ConsumerWidget {
             decoration: BoxDecoration(
               color: color,
               shape: BoxShape.circle,
-              border: Border.all(color: isSel ? (isDark ? Colors.white : const Color(0xFF0F172A)) : Colors.transparent, width: 2.5),
+              border: Border.all(
+                color: isSel
+                    ? (isDark ? Colors.white : const Color(0xFF0F172A))
+                    : Colors.transparent,
+                width: 2.5,
+              ),
               boxShadow: [
                 if (isSel)
                   BoxShadow(
@@ -485,7 +671,9 @@ class AppSettingsScreen extends ConsumerWidget {
             name,
             style: TextStyle(
               fontSize: 9.5,
-              color: isSel ? color : (isDark ? Colors.grey : const Color(0xFF64748B)),
+              color: isSel
+                  ? color
+                  : (isDark ? Colors.grey : const Color(0xFF64748B)),
               fontWeight: isSel ? FontWeight.bold : FontWeight.normal,
             ),
           ),

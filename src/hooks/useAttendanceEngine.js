@@ -43,21 +43,12 @@ export function useAttendanceEngine() {
     setEditingShift
   } = useUI();
 
-  const [now, setNow] = useState(Date.now());
-
-  // Clock tick for active elapsed/break timer calculations
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   // 1. حساب الوقت المنقضي للوردية الحية بدقة تامة ومناعة من فروق التوقيت والورديات الليلية
   const getActiveElapsedStr = useCallback((empId) => {
     const active = state.activeShifts?.[empId];
     if (!active) return '—';
     const accumulatedPauseMs = active.accumulatedPauseMs || 0;
+    const currentNow = Date.now();
 
     let startEpoch = 0;
 
@@ -73,7 +64,7 @@ export function useAttendanceEngine() {
           // إذا لم يتوفر تاريخ صريح، يتم فحص اليوم أو الأمس للورديات العابرة لمنتصف الليل
           const t = new Date();
           t.setHours(h, m, 0, 0);
-          if (t.getTime() <= now) {
+          if (t.getTime() <= currentNow) {
             startEpoch = t.getTime();
           } else {
             t.setDate(t.getDate() - 1);
@@ -86,42 +77,43 @@ export function useAttendanceEngine() {
     // ب. إذا لم يتوفر timeIn صريح، الاعتماد على startEpoch إن وجد وكان صالحاً
     if (!startEpoch || isNaN(startEpoch)) {
       const parsedEpoch = Number(active.startEpoch);
-      if (parsedEpoch && !isNaN(parsedEpoch) && parsedEpoch <= now) {
+      if (parsedEpoch && !isNaN(parsedEpoch) && parsedEpoch <= currentNow) {
         startEpoch = parsedEpoch;
       }
     }
 
-    if (!startEpoch || isNaN(startEpoch) || startEpoch > now) {
-      startEpoch = now;
+    if (!startEpoch || isNaN(startEpoch) || startEpoch > currentNow) {
+      startEpoch = currentNow;
     }
 
     let elapsedMs = 0;
     if (active.isPaused && active.pauseStartEpoch) {
       elapsedMs = active.pauseStartEpoch - startEpoch - accumulatedPauseMs;
     } else {
-      elapsedMs = now - startEpoch - accumulatedPauseMs;
+      elapsedMs = currentNow - startEpoch - accumulatedPauseMs;
     }
     if (elapsedMs < 0) elapsedMs = 0;
     const hrs = Math.floor(elapsedMs / 3600000);
     const mins = Math.floor((elapsedMs % 3600000) / 60000);
     const secs = Math.floor((elapsedMs % 60000) / 1000);
     return String(hrs).padStart(2, '0') + ':' + String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
-  }, [state.activeShifts, now]);
+  }, [state.activeShifts]);
 
   // 2. حساب وقت الاستراحة (البريك) الحالي
   const getActiveBreakStr = useCallback((empId) => {
     const active = state.activeShifts?.[empId];
     if (!active) return null;
+    const currentNow = Date.now();
     let totalPauseMs = active.accumulatedPauseMs || 0;
     if (active.isPaused && active.pauseStartEpoch) {
-      totalPauseMs += (now - active.pauseStartEpoch);
+      totalPauseMs += (currentNow - active.pauseStartEpoch);
     }
     if (totalPauseMs <= 0) return null;
     const h = Math.floor(totalPauseMs / 3600000);
     const m = Math.floor((totalPauseMs % 3600000) / 60000);
     const s = Math.floor((totalPauseMs % 60000) / 1000);
     return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
-  }, [state.activeShifts, now]);
+  }, [state.activeShifts]);
 
   // 3. فحص وتسجيل وقائع التأخير اللائحية
   const checkAndRecordLateness = (empId, dateStr, timeInStr, currentState) => {

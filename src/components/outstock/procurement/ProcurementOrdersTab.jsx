@@ -27,7 +27,8 @@ import {
   LayoutList,
   Layers,
   User,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Tag
 } from 'lucide-react';
 import {
   outstockGetProcurementAggregated,
@@ -54,6 +55,18 @@ import { getSocket } from '../../../utils/socketClient';
  * - تصدير شيت إكسل فاخر: شيت 1 تنفيذي موحد للموزعين + شيت 2 تفصيلي بالطلبات الفردية
  * - زر "قيد التجهيز 🚚" وقفل التسليم على فرع الصيدلية لحين التوفير
  */
+/**
+ * دالة معيارية موحدة لتوحيد ومطابقة حالات الأصناف مع قاعدة البيانات ومنع ارتداد الحالات
+ */
+const normalizeItemStatus = (status, prunedFromBill = false) => {
+  if (prunedFromBill) return 'unavailable';
+  const s = String(status || '').toLowerCase().trim();
+  if (s === 'available' || s === 'available_by_procurement' || s === 'delivered') return 'available';
+  if (s === 'in_preparation') return 'in_preparation';
+  if (s === 'unavailable' || s === 'unavailable_in_market' || s === 'cancelled' || s === 'cancelled_by_customer') return 'unavailable';
+  return 'pending';
+};
+
 export default function ProcurementOrdersTab({ showToast, categoryScope = null, currentUser = null }) {
   // نمط العرض: 'individual' (عرض كل طلب فرع في سطر مستقل - افتراضي) | 'aggregated' (عرض كميات الأصناف المجمعة)
   const [viewMode, setViewMode] = useState('individual');
@@ -64,6 +77,9 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
   const [isExporting, setIsExporting] = useState(false);
   const [selectedBranchId, setSelectedBranchId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const [visibleIndividualCount, setVisibleIndividualCount] = useState(40);
+  const [visibleAggregatedCount, setVisibleAggregatedCount] = useState(50);
   const [categoryFilter, setCategoryFilter] = useState(() => categoryScope || 'medication'); // 'medication' | 'cosmetics' | 'all'
 
   // فلتر حالة البند: 'all_active' (النشط) | 'pending' (بانتظار القرار) | 'in_preparation' (قيد التجهيز)
@@ -127,15 +143,16 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
     loadCycles();
   }, []);
 
-  const fetchAggregatedOrders = useCallback(async (isSilent = false) => {
+  const fetchAggregatedOrders = useCallback(async (isSilent = false, forceRefresh = false) => {
     if (!isSilent) setIsLoading(true);
     try {
       const activeCat = categoryScope || categoryFilter;
       const res = await outstockGetProcurementAggregated({
         category: activeCat,
         status: statusFilter,
-        cutoffTime: cutoffTimeFilter || undefined
-      });
+        cutoffTime: cutoffTimeFilter || undefined,
+        forceRefresh: Boolean(forceRefresh)
+      }, { forceRefresh: Boolean(forceRefresh) });
       if (res?.success) {
         setAggregatedData(Array.isArray(res.aggregated) ? res.aggregated : []);
         setIndividualOrders(Array.isArray(res.individualOrders) ? res.individualOrders : []);
@@ -190,10 +207,10 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleWindowFocus);
 
-    // 4. استطلاع ذكي دوري كل 8 ثوان لضمان عدم فوات أي طلب في الخلفية
+    // 4. استطلاع ذكي دوري كل 20 ثانية في الخلفية مع الاعتماد على المزامنة اللحظية
     const pollInterval = setInterval(() => {
       fetchAggregatedOrders(true);
-    }, 8000);
+    }, 20000);
 
     return () => {
       if (socket) {
@@ -208,6 +225,22 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       clearInterval(pollInterval);
     };
   }, [fetchAggregatedOrders]);
+
+  // تأخير إدخال البحث 200ms لمنع إعادة الرندرة المتكررة مع كل حرف
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setVisibleIndividualCount(40);
+  }, [selectedBranchId, debouncedSearchQuery]);
+
+  useEffect(() => {
+    setVisibleAggregatedCount(50);
+  }, [selectedBranchId, debouncedSearchQuery]);
 
   // التحقق من صلاحية تغيير حالة الطلبات واتخاذ قرارات التوريد
   const canChangeStatus = useMemo(() => {
@@ -271,7 +304,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       if (res?.success) {
         showToast?.(`✅ تم شطب الصنف وتسجيل سبب عدم التوفر وإرسال البدائل لواتساب الفرع بنجاح`);
         setUnavailabilityModalItem(null);
-        fetchAggregatedOrders();
+        fetchAggregatedOrders(false, true);
       } else {
         showToast?.(`⚠️ ${res?.error || 'تعذر شطب الصنف'}`);
       }
@@ -329,7 +362,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
 
           if (res?.success) {
             showToast?.(`✅ ${res.message || 'تم تحديث حالة الصنف بنجاح'}`);
-            fetchAggregatedOrders();
+            fetchAggregatedOrders(false, true);
           } else {
             showToast?.(`⚠️ ${res?.error || 'تعذر تطبيق القرار'}`);
           }
@@ -400,7 +433,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
 
           if (res?.success) {
             showToast?.(`✅ ${res.message || 'تم تحديث حالة الطلب بنجاح'}`);
-            fetchAggregatedOrders();
+            fetchAggregatedOrders(false, true);
           } else {
             showToast?.(`⚠️ ${res?.error || 'تعذر تطبيق القرار'}`);
           }
@@ -623,7 +656,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
         setIsProcessing(true);
         try {
           const actions = [];
-          for (const item of filteredItems) {
+          for (const item of aggregatedData) {
             const key = `${item.branch_id}_${item.medication_name}_${item.unit_type}`;
             const action = decisions[key];
             if (action) {
@@ -641,7 +674,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
           if (res?.success) {
             showToast?.(`✅ ${res.message || `تم إرسال وتطبيق (${actions.length}) تحديث بنجاح ومزامنتها مع الفروع فورياً`}`);
             setDecisions({});
-            fetchAggregatedOrders();
+            fetchAggregatedOrders(false, true);
           } else {
             showToast?.(`⚠️ ${res?.error || 'حدث خطأ أثناء إرسال الدفعة'}`);
           }
@@ -716,7 +749,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
           if (res?.success) {
             showToast?.(`✅ ${res.message || `تم إرسال وتطبيق (${actions.length}) قرار بنجاح ومزامنتها مع الفروع فورياً`}`);
             setIndividualDecisions({});
-            fetchAggregatedOrders();
+            fetchAggregatedOrders(false, true);
           } else {
             showToast?.(`⚠️ ${res?.error || 'حدث خطأ أثناء إرسال الدفعة'}`);
           }
@@ -761,8 +794,8 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       if (selectedBranchId !== 'all' && order.branchId !== selectedBranchId) {
         return false;
       }
-      if (searchQuery && String(searchQuery).trim()) {
-        const q = String(searchQuery).trim().toLowerCase();
+      if (debouncedSearchQuery && String(debouncedSearchQuery).trim()) {
+        const q = String(debouncedSearchQuery).trim().toLowerCase();
         const med = String(order.medicationName || '').toLowerCase();
         const bName = String(order.branchName || '').toLowerCase();
         const pharm = String(order.responsiblePharmacist || '').toLowerCase();
@@ -777,7 +810,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       const timeB = new Date(b.createdAt || 0).getTime();
       return timeB - timeA;
     });
-  }, [individualOrders, selectedBranchId, searchQuery, currentUser]);
+  }, [individualOrders, selectedBranchId, debouncedSearchQuery, currentUser]);
 
   // تصدير شيت إكسل فاخر لطلبات الفروع (شيت 1 تنفيذي موحد للموزعين + شيت 2 تفصيلي بالطلبات بدون أرقام العملاء)
   const handleExportExcel = async () => {
@@ -815,8 +848,8 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       if (selectedBranchId !== 'all' && item.branch_id !== selectedBranchId) {
         return false;
       }
-      if (searchQuery && String(searchQuery).trim()) {
-        const q = String(searchQuery).trim().toLowerCase();
+      if (debouncedSearchQuery && String(debouncedSearchQuery).trim()) {
+        const q = String(debouncedSearchQuery).trim().toLowerCase();
         const med = String(item.medication_name || '').toLowerCase();
         const bName = String(item.branch_name || '').toLowerCase();
         return med.includes(q) || bName.includes(q);
@@ -834,7 +867,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       };
       return getLatest(b) - getLatest(a);
     });
-  }, [aggregatedData, selectedBranchId, searchQuery, currentUser]);
+  }, [aggregatedData, selectedBranchId, debouncedSearchQuery, currentUser]);
 
   return (
     <div>
@@ -1416,6 +1449,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
               </p>
             </div>
           ) : (
+            <>
             <div className="outstock-table-wrap">
               <table className="outstock-table">
                 <thead>
@@ -1430,7 +1464,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredIndividualOrders.map((order, idx) => {
+                  {filteredIndividualOrders.slice(0, visibleIndividualCount).map((order, idx) => {
                     const isStock = order.isBranchStock || order.orderType === 'branch';
                     return (
                       <tr key={order.itemId || idx} style={{ transition: 'background 0.15s' }}>
@@ -1557,6 +1591,33 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                                 </button>
                               )}
                             </div>
+                            {order.bestSupplierMatch && (
+                              <div
+                                style={{
+                                  marginTop: '4px',
+                                  padding: '3px 8px',
+                                  borderRadius: '6px',
+                                  background: '#f0fdf4',
+                                  border: '1px solid #86efac',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  fontSize: '11px',
+                                  fontWeight: '800',
+                                  color: '#15803d',
+                                  boxShadow: '0 1px 2px rgba(16, 185, 129, 0.08)'
+                                }}
+                                title={`سعر الشراء المتوقع: ${order.bestSupplierMatch.unitPrice} ج (الرسمي: ${order.bestSupplierMatch.publicPrice} ج) — وفر ${order.bestSupplierMatch.savingsPerPack} ج`}
+                              >
+                                <Tag size={12} color="#16a34a" />
+                                <span>أفضل خصم: <strong>{order.bestSupplierMatch.supplierName}</strong> ({order.bestSupplierMatch.discountPercent}%)</span>
+                                {order.bestSupplierMatch.savingsPerPack > 0 && (
+                                  <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 5px', borderRadius: '4px', fontSize: '10px' }}>
+                                    وفر {order.bestSupplierMatch.savingsPerPack} ج
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </td>
 
@@ -1611,71 +1672,83 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
 
                         {/* 8. الحالة الحالية */}
                         <td>
-                          {order.itemStatus === 'in_preparation' ? (
-                            <span style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              background: '#e0f2fe',
-                              color: '#0284c7',
-                              padding: '3px 8px',
-                              borderRadius: '6px',
-                              fontWeight: '800',
-                              fontSize: '11.5px',
-                              border: '1px solid #bae6fd'
-                            }}>
-                              <Truck size={13} />
-                              <span>قيد التجهيز والشحن 🚚</span>
-                            </span>
-                          ) : order.itemStatus === 'available' ? (
-                            <span style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              background: '#dcfce7',
-                              color: '#15803d',
-                              padding: '3px 8px',
-                              borderRadius: '6px',
-                              fontWeight: '800',
-                              fontSize: '11.5px',
-                              border: '1px solid #bbf7d0'
-                            }}>
-                              <CheckCircle2 size={13} />
-                              <span>متوفر بالفرع ✅</span>
-                            </span>
-                          ) : order.itemStatus === 'unavailable' ? (
-                            <span style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              background: '#fee2e2',
-                              color: '#b91c1c',
-                              padding: '3px 8px',
-                              borderRadius: '6px',
-                              fontWeight: '800',
-                              fontSize: '11.5px',
-                              border: '1px solid #fecaca'
-                            }}>
-                              <XCircle size={13} />
-                              <span>غير متوفر ❌</span>
-                            </span>
-                          ) : (
-                            <span style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              background: '#fef3c7',
-                              color: '#92400e',
-                              padding: '3px 8px',
-                              borderRadius: '6px',
-                              fontWeight: '800',
-                              fontSize: '11.5px',
-                              border: '1px solid #fde68a'
-                            }}>
-                              <Clock size={13} />
-                              <span>بانتظار القرار ⏳</span>
-                            </span>
-                          )}
+                          {(() => {
+                            const normStatus = normalizeItemStatus(order.itemStatus);
+                            if (normStatus === 'in_preparation') {
+                              return (
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: '#e0f2fe',
+                                  color: '#0284c7',
+                                  padding: '3px 8px',
+                                  borderRadius: '6px',
+                                  fontWeight: '800',
+                                  fontSize: '11.5px',
+                                  border: '1px solid #bae6fd'
+                                }}>
+                                  <Truck size={13} />
+                                  <span>قيد التجهيز والشحن 🚚</span>
+                                </span>
+                              );
+                            }
+                            if (normStatus === 'available') {
+                              return (
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: '#dcfce7',
+                                  color: '#15803d',
+                                  padding: '3px 8px',
+                                  borderRadius: '6px',
+                                  fontWeight: '800',
+                                  fontSize: '11.5px',
+                                  border: '1px solid #bbf7d0'
+                                }}>
+                                  <CheckCircle2 size={13} />
+                                  <span>متوفر بالفرع ✅</span>
+                                </span>
+                              );
+                            }
+                            if (normStatus === 'unavailable') {
+                              return (
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: '#fee2e2',
+                                  color: '#b91c1c',
+                                  padding: '3px 8px',
+                                  borderRadius: '6px',
+                                  fontWeight: '800',
+                                  fontSize: '11.5px',
+                                  border: '1px solid #fecaca'
+                                }}>
+                                  <XCircle size={13} />
+                                  <span>غير متوفر ❌</span>
+                                </span>
+                              );
+                            }
+                            return (
+                              <span style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                background: '#fef3c7',
+                                color: '#92400e',
+                                padding: '3px 8px',
+                                borderRadius: '6px',
+                                fontWeight: '800',
+                                fontSize: '11.5px',
+                                border: '1px solid #fde68a'
+                              }}>
+                                <Clock size={13} />
+                                <span>بانتظار القرار ⏳</span>
+                              </span>
+                            );
+                          })()}
                         </td>
 
                         {/* 9. القرار السريع الفردي لكل بند */}
@@ -1796,6 +1869,49 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                 </tbody>
               </table>
             </div>
+
+            {filteredIndividualOrders.length > visibleIndividualCount && (
+              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleIndividualCount((prev) => prev + 40)}
+                  style={{
+                    padding: '9px 20px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f8fafc',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#0f172a',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض المزيد (+40 طلب) ⚡</span>
+                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                    (المتبقي {filteredIndividualOrders.length - visibleIndividualCount} من أصل {filteredIndividualOrders.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleIndividualCount(filteredIndividualOrders.length)}
+                  style={{
+                    padding: '9px 16px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f1f5f9',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#475569',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض الكل ({filteredIndividualOrders.length})</span>
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       ) : (
@@ -1831,6 +1947,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
               </p>
             </div>
           ) : (
+            <>
             <div className="outstock-table-wrap">
               <table className="outstock-table">
                 <thead>
@@ -1844,7 +1961,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredItems.map((item, idx) => {
+                  {filteredItems.slice(0, visibleAggregatedCount).map((item, idx) => {
                     const key = `${item.branch_id}_${item.medication_name}_${item.unit_type}`;
                     const decision = decisions[key];
 
@@ -1987,6 +2104,33 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                                 </button>
                               );
                             })()}
+                            {item.bestSupplierMatch && (
+                              <div
+                                style={{
+                                  marginTop: '5px',
+                                  padding: '4px 9px',
+                                  borderRadius: '6px',
+                                  background: '#f0fdf4',
+                                  border: '1.5px solid #86efac',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  fontSize: '11.5px',
+                                  fontWeight: '800',
+                                  color: '#15803d',
+                                  boxShadow: '0 1px 2px rgba(16, 185, 129, 0.1)'
+                                }}
+                                title={`سعر الشراء المتوقع: ${item.bestSupplierMatch.unitPrice} ج (الرسمي: ${item.bestSupplierMatch.publicPrice} ج) — وفر ${item.bestSupplierMatch.savingsPerPack} ج لكل علبة`}
+                              >
+                                <Tag size={13} color="#16a34a" />
+                                <span>أفضل خصم: <strong>{item.bestSupplierMatch.supplierName}</strong> ({item.bestSupplierMatch.discountPercent}%)</span>
+                                {item.bestSupplierMatch.savingsPerPack > 0 && (
+                                  <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 5px', borderRadius: '4px', fontSize: '10.5px' }}>
+                                    وفر {item.bestSupplierMatch.savingsPerPack} ج/علبة
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                             <small style={{ color: 'var(--muted, #64748b)', fontSize: '11px' }}>
                               {(item.order_type === 'branch' || (item.item_details || []).some(d => d.orderType === 'branch'))
@@ -2024,9 +2168,54 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
 
                         {/* عدد طلبات العملاء */}
                         <td>
-                          <span className="outstock-badge partial">
-                            {item.orders_count} عميل بانتظار التوفير
-                          </span>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                            <span className="outstock-badge partial">
+                              {item.orders_count} عميل بانتظار التوفير
+                            </span>
+                            {(() => {
+                              const inPrepCount = (item.item_details || []).filter(d => normalizeItemStatus(d.itemStatus) === 'in_preparation').length;
+                              const totalCount = (item.item_details || []).length || item.orders_count || 1;
+                              if (inPrepCount === totalCount && totalCount > 0) {
+                                return (
+                                  <span style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: '#e0f2fe',
+                                    color: '#0284c7',
+                                    padding: '2px 7px',
+                                    borderRadius: '5px',
+                                    fontWeight: '800',
+                                    fontSize: '11px',
+                                    border: '1px solid #bae6fd'
+                                  }}>
+                                    <Truck size={11} />
+                                    <span>قيد التجهيز بالفعل 🚚</span>
+                                  </span>
+                                );
+                              }
+                              if (inPrepCount > 0) {
+                                return (
+                                  <span style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: '#e0f2fe',
+                                    color: '#0284c7',
+                                    padding: '2px 7px',
+                                    borderRadius: '5px',
+                                    fontWeight: '800',
+                                    fontSize: '11px',
+                                    border: '1px solid #bae6fd'
+                                  }}>
+                                    <Truck size={11} />
+                                    <span>قيد التجهيز ({inPrepCount}/{totalCount}) 🚚</span>
+                                  </span>
+                                );
+                              }
+                              return null;
+                            })()}
+                          </div>
                         </td>
 
                         {/* أزرار اتخاذ القرار المباشرة */}
@@ -2054,25 +2243,33 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                             </button>
 
                             {/* 2. قيد التجهيز 🚚 */}
-                            <button
-                              type="button"
-                              className={`outstock-btn ${decision === 'in_preparation' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
-                              onClick={() => canChangeStatus ? handleSetDecision(key, 'in_preparation', item) : showToast?.('⛔ ليس لديك صلاحية')}
-                              disabled={!canChangeStatus}
-                              style={{
-                                padding: '6px 10px',
-                                fontSize: '12px',
-                                borderColor: decision === 'in_preparation' ? '#0284c7' : '#7dd3fc',
-                                color: decision === 'in_preparation' ? '#ffffff' : '#0369a1',
-                                background: decision === 'in_preparation' ? '#0284c7' : '#f0f9ff',
-                                opacity: !canChangeStatus ? 0.45 : 1,
-                                cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
-                              }}
-                              title={!canChangeStatus ? 'ليس لديك صلاحية' : 'تحديد الصنف كقيد التجهيز والشحن للفرع'}
-                            >
-                              <Truck size={14} />
-                              <span>قيد التجهيز 🚚</span>
-                            </button>
+                            {(() => {
+                              const inPrepCount = (item.item_details || []).filter(d => normalizeItemStatus(d.itemStatus) === 'in_preparation').length;
+                              const totalCount = (item.item_details || []).length || item.orders_count || 1;
+                              const isAlreadyInPrep = inPrepCount === totalCount && totalCount > 0;
+
+                              return (
+                                <button
+                                  type="button"
+                                  className={`outstock-btn ${decision === 'in_preparation' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
+                                  onClick={() => canChangeStatus ? handleSetDecision(key, 'in_preparation', item) : showToast?.('⛔ ليس لديك صلاحية')}
+                                  disabled={!canChangeStatus}
+                                  style={{
+                                    padding: '6px 10px',
+                                    fontSize: '12px',
+                                    borderColor: decision === 'in_preparation' ? '#0284c7' : (isAlreadyInPrep ? '#38bdf8' : '#7dd3fc'),
+                                    color: decision === 'in_preparation' ? '#ffffff' : (isAlreadyInPrep ? '#0284c7' : '#0369a1'),
+                                    background: decision === 'in_preparation' ? '#0284c7' : '#f0f9ff',
+                                    opacity: !canChangeStatus ? 0.45 : 1,
+                                    cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
+                                  }}
+                                  title={!canChangeStatus ? 'ليس لديك صلاحية' : (isAlreadyInPrep ? 'الصنف معتمد كـ قيد التجهيز بالفعل بقاعدة البيانات 🚚' : 'تحديد الصنف كقيد التجهيز والشحن للفرع')}
+                                >
+                                  <Truck size={14} />
+                                  <span>{isAlreadyInPrep && !decision ? 'قيد التجهيز (معتمد) 🚚' : 'قيد التجهيز 🚚'}</span>
+                                </button>
+                              );
+                            })()}
 
                             {/* 3. غير متوفر بالسوق */}
                             <button
@@ -2183,6 +2380,49 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                 </tbody>
               </table>
             </div>
+
+            {filteredItems.length > visibleAggregatedCount && (
+              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleAggregatedCount((prev) => prev + 50)}
+                  style={{
+                    padding: '9px 20px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f8fafc',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#0f172a',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض المزيد (+50 صنف) ⚡</span>
+                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                    (المتبقي {filteredItems.length - visibleAggregatedCount} من أصل {filteredItems.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="outstock-btn outstock-btn-secondary"
+                  onClick={() => setVisibleAggregatedCount(filteredItems.length)}
+                  style={{
+                    padding: '9px 16px',
+                    fontWeight: '800',
+                    fontSize: '13px',
+                    borderRadius: '8px',
+                    background: '#f1f5f9',
+                    border: '1.5px solid #cbd5e1',
+                    color: '#475569',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <span>عرض الكل ({filteredItems.length})</span>
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}

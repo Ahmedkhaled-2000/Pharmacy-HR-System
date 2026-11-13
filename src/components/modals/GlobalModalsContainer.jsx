@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { fmt, arabicWeekday, parseArabicFloat, parseAnnualLeaveBalance, uid } from '../../utils/formatters';
 import { getRealTodayStr } from '../../utils/timeEngine';
 import { compressImage } from '../../utils/imageCompressor';
@@ -10,13 +10,13 @@ import { syncEmployeeEntireDrive } from '../../utils/googleDriveService';
 import { getJobsList, getDepartmentsList } from '../../utils/jobsHelper';
 import { emitRevokeSession } from '../../utils/socketClient';
 
-import EmployeeModal from '../employees/EmployeeModal';
-import EmployeeIDCardModal from '../employees/EmployeeIDCardModal';
-import EmployeeFileModal from '../employees/EmployeeFileModal';
-import EmployeePhonesDirectoryModal from '../employees/EmployeePhonesDirectoryModal';
+const EmployeeModal = lazy(() => import('../employees/EmployeeModal'));
+const EmployeeIDCardModal = lazy(() => import('../employees/EmployeeIDCardModal'));
+const EmployeeFileModal = lazy(() => import('../employees/EmployeeFileModal'));
+const EmployeePhonesDirectoryModal = lazy(() => import('../employees/EmployeePhonesDirectoryModal'));
 import EditShiftModal from '../shifts/EditShiftModal';
-import ExportPayrollModal from '../payroll/ExportPayrollModal';
-import KioskConfirmModal from '../kiosk/KioskConfirmModal';
+const ExportPayrollModal = lazy(() => import('../payroll/ExportPayrollModal'));
+const KioskConfirmModal = lazy(() => import('../kiosk/KioskConfirmModal'));
 import OwnerOverrideModal from '../common/OwnerOverrideModal';
 import OfflineStateOverlay from '../common/OfflineStateOverlay';
 import ConfirmDialogModal from '../common/ConfirmDialogModal';
@@ -29,6 +29,30 @@ import { useExcelOperations } from '../../hooks/useExcelOperations';
 
 export default function GlobalModalsContainer() {
   const { authRole } = useAuth();
+
+  // ⚡ تسريع ذري: تحميل مسبق للنوافذ المنبثقة الشائعة أثناء خمول المتصفح (Zero-Latency Idle Preload)
+  useEffect(() => {
+    const preloadCommonModals = () => {
+      try {
+        import('../employees/EmployeeModal');
+        import('../employees/EmployeeIDCardModal');
+        import('../employees/EmployeeFileModal');
+        import('../employees/EmployeePhonesDirectoryModal');
+        import('../payroll/ExportPayrollModal');
+      } catch (err) {}
+    };
+
+    if (typeof window !== 'undefined') {
+      if ('requestIdleCallback' in window) {
+        const handle = window.requestIdleCallback(preloadCommonModals, { timeout: 3500 });
+        return () => window.cancelIdleCallback?.(handle);
+      } else {
+        const timer = setTimeout(preloadCommonModals, 2500);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, []);
+
   const {
     state,
     setState,
@@ -199,22 +223,22 @@ export default function GlobalModalsContainer() {
         updatedEmps = (state.employees || []).map((e) =>
           e.id === editingEmp.id
             ? {
-                ...e,
-                name: empName.trim(),
-                nickname: empNickname.trim(),
-                code: cleanEmpCode,
-                phone: empPhone.trim(),
-                jobTitle: empJobTitle.trim(),
-                salary: String(salary),
-                workHoursPerDay: String(workHoursPerDay),
-                workDaysPerMonth: String(workDaysPerMonth),
-                password: empPassword.trim(),
-                passwordChangedAt: isPassChanged ? new Date().toISOString() : (editingEmp.passwordChangedAt || null),
-                sessionVersion: nextEmpSessionVer,
-                annualLeaveBalance,
-                photoUrl: empPhotoUrl,
-                updatedAt: new Date().toISOString()
-              }
+              ...e,
+              name: empName.trim(),
+              nickname: empNickname.trim(),
+              code: cleanEmpCode,
+              phone: empPhone.trim(),
+              jobTitle: empJobTitle.trim(),
+              salary: String(salary),
+              workHoursPerDay: String(workHoursPerDay),
+              workDaysPerMonth: String(workDaysPerMonth),
+              password: empPassword.trim(),
+              passwordChangedAt: isPassChanged ? new Date().toISOString() : (editingEmp.passwordChangedAt || null),
+              sessionVersion: nextEmpSessionVer,
+              annualLeaveBalance,
+              photoUrl: empPhotoUrl,
+              updatedAt: new Date().toISOString()
+            }
             : e
         );
 
@@ -415,78 +439,90 @@ export default function GlobalModalsContainer() {
         </div>
       )}
 
-      {/* 2. Admin Add/Edit Employee Modal */}
-      <EmployeeModal
-        isEmpModalOpen={isEmpModalOpen}
-        setIsEmpModalOpen={setIsEmpModalOpen}
-        editingEmp={editingEmp}
-        empPhotoUrl={empPhotoUrl}
-        setEmpPhotoUrl={setEmpPhotoUrl}
-        empName={empName}
-        setEmpName={setEmpName}
-        empNickname={empNickname}
-        setEmpNickname={setEmpNickname}
-        empCode={empCode}
-        setEmpCode={setEmpCode}
-        empPhone={empPhone}
-        setEmpPhone={setEmpPhone}
-        empJobTitle={empJobTitle}
-        setEmpJobTitle={setEmpJobTitle}
-        empSalary={empSalary}
-        setEmpSalary={setEmpSalary}
-        empWorkHours={empWorkHours}
-        setEmpWorkHours={setEmpWorkHours}
-        empWorkDays={empWorkDays}
-        setEmpWorkDays={setEmpWorkDays}
-        empPassword={empPassword}
-        setEmpPassword={setEmpPassword}
-        empAnnualLeaveBalance={empAnnualLeaveBalance}
-        setEmpAnnualLeaveBalance={setEmpAnnualLeaveBalance}
-        handleFileUpload={handleFileUpload}
-        handleSaveEmp={handleSaveEmp}
-        handleAdminDeviceStatus={handleAdminDeviceStatus}
-      />
-
-      {/* 3. Employee ID Card Modal */}
-      <EmployeeIDCardModal
-        selectedEmpCard={selectedEmpCard}
-        setSelectedEmpCard={setSelectedEmpCard}
-        orgSettings={state.orgSettings}
-        qrCardDataUrl={qrCardDataUrl}
-      />
-
-      {/* 4. Employee Comprehensive File Modal */}
-      {isEmpFileModalOpen && (
-        <EmployeeFileModal
-          isOpen={isEmpFileModalOpen}
-          emp={editingEmpFile}
-          editingEmp={editingEmpFile}
-          branches={state.branches || []}
-          allEmployees={state.employees || []}
-          jobs={getJobsList(state)}
-          departments={getDepartmentsList(state)}
-          handleFileUpload={handleFileUpload}
-          executeWithOwnerGuard={executeWithOwnerGuard}
-          authRole={authRole}
-          onClose={() => {
-            setIsEmpFileModalOpen(false);
-            setEditingEmpFile(null);
-          }}
-          state={state}
-          setState={setState}
-          saveState={saveState}
-          showToast={showToast}
-        />
+      {/* 2. Admin Add/Edit Employee Modal (Lazy Loaded) */}
+      {isEmpModalOpen && (
+        <Suspense fallback={null}>
+          <EmployeeModal
+            isEmpModalOpen={isEmpModalOpen}
+            setIsEmpModalOpen={setIsEmpModalOpen}
+            editingEmp={editingEmp}
+            empPhotoUrl={empPhotoUrl}
+            setEmpPhotoUrl={setEmpPhotoUrl}
+            empName={empName}
+            setEmpName={setEmpName}
+            empNickname={empNickname}
+            setEmpNickname={setEmpNickname}
+            empCode={empCode}
+            setEmpCode={setEmpCode}
+            empPhone={empPhone}
+            setEmpPhone={setEmpPhone}
+            empJobTitle={empJobTitle}
+            setEmpJobTitle={setEmpJobTitle}
+            empSalary={empSalary}
+            setEmpSalary={setEmpSalary}
+            empWorkHours={empWorkHours}
+            setEmpWorkHours={setEmpWorkHours}
+            empWorkDays={empWorkDays}
+            setEmpWorkDays={setEmpWorkDays}
+            empPassword={empPassword}
+            setEmpPassword={setEmpPassword}
+            empAnnualLeaveBalance={empAnnualLeaveBalance}
+            setEmpAnnualLeaveBalance={setEmpAnnualLeaveBalance}
+            handleFileUpload={handleFileUpload}
+            handleSaveEmp={handleSaveEmp}
+            handleAdminDeviceStatus={handleAdminDeviceStatus}
+          />
+        </Suspense>
       )}
 
-      {/* 5. Employee Phones Directory Modal */}
+      {/* 3. Employee ID Card Modal (Lazy Loaded) */}
+      {selectedEmpCard && (
+        <Suspense fallback={null}>
+          <EmployeeIDCardModal
+            selectedEmpCard={selectedEmpCard}
+            setSelectedEmpCard={setSelectedEmpCard}
+            orgSettings={state.orgSettings}
+            qrCardDataUrl={qrCardDataUrl}
+          />
+        </Suspense>
+      )}
+
+      {/* 4. Employee Comprehensive File Modal (Lazy Loaded) */}
+      {isEmpFileModalOpen && (
+        <Suspense fallback={null}>
+          <EmployeeFileModal
+            isOpen={isEmpFileModalOpen}
+            emp={editingEmpFile}
+            editingEmp={editingEmpFile}
+            branches={state.branches || []}
+            allEmployees={state.employees || []}
+            jobs={getJobsList(state)}
+            departments={getDepartmentsList(state)}
+            handleFileUpload={handleFileUpload}
+            executeWithOwnerGuard={executeWithOwnerGuard}
+            authRole={authRole}
+            onClose={() => {
+              setIsEmpFileModalOpen(false);
+              setEditingEmpFile(null);
+            }}
+            state={state}
+            setState={setState}
+            saveState={saveState}
+            showToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {/* 5. Employee Phones Directory Modal (Lazy Loaded) */}
       {isEmpPhonesModalOpen && (
-        <EmployeePhonesDirectoryModal
-          isOpen={true}
-          employees={state.employees || []}
-          branches={state.branches || []}
-          onClose={() => setIsEmpPhonesModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <EmployeePhonesDirectoryModal
+            isOpen={true}
+            employees={state.employees || []}
+            branches={state.branches || []}
+            onClose={() => setIsEmpPhonesModalOpen(false)}
+          />
+        </Suspense>
       )}
 
       {/* 6. Edit Shift Modal */}
@@ -496,12 +532,14 @@ export default function GlobalModalsContainer() {
         saveEditShift={saveEditShift}
       />
 
-      {/* 7. Kiosk Biometric Confirmation Modal */}
+      {/* 7. Kiosk Biometric Confirmation Modal (Lazy Loaded) */}
       {kioskConfirmModal?.open && (
-        <KioskConfirmModal
-          kioskConfirmModal={kioskConfirmModal}
-          onClose={() => setKioskConfirmModal && setKioskConfirmModal({ open: false })}
-        />
+        <Suspense fallback={null}>
+          <KioskConfirmModal
+            kioskConfirmModal={kioskConfirmModal}
+            onClose={() => setKioskConfirmModal && setKioskConfirmModal({ open: false })}
+          />
+        </Suspense>
       )}
 
       {/* 8. Kiosk Inquiry Status Modal */}
@@ -554,25 +592,29 @@ export default function GlobalModalsContainer() {
         </div>
       )}
 
-      {/* 9. Export Payroll Modal */}
-      <ExportPayrollModal
-        isExportModalOpen={isExportModalOpen}
-        setIsExportModalOpen={setIsExportModalOpen}
-        exportType={exportType}
-        setExportType={setExportType}
-        exportEmpId={exportEmpId}
-        setExportEmpId={setExportEmpId}
-        exportRangeMode={exportRangeMode}
-        setExportRangeMode={setExportRangeMode}
-        exportStartDate={exportStartDate}
-        setExportStartDate={setExportStartDate}
-        exportEndDate={exportEndDate}
-        setExportEndDate={setExportEndDate}
-        state={state}
-        monthPicker={monthPicker}
-        exportEmpExcel={exportEmpExcel}
-        exportAllPayrollExcel={exportAllPayrollExcel}
-      />
+      {/* 9. Export Payroll Modal (Lazy Loaded on Demand) */}
+      {isExportModalOpen && (
+        <Suspense fallback={null}>
+          <ExportPayrollModal
+            isExportModalOpen={isExportModalOpen}
+            setIsExportModalOpen={setIsExportModalOpen}
+            exportType={exportType}
+            setExportType={setExportType}
+            exportEmpId={exportEmpId}
+            setExportEmpId={setExportEmpId}
+            exportRangeMode={exportRangeMode}
+            setExportRangeMode={setExportRangeMode}
+            exportStartDate={exportStartDate}
+            setExportStartDate={setExportStartDate}
+            exportEndDate={exportEndDate}
+            setExportEndDate={setExportEndDate}
+            state={state}
+            monthPicker={monthPicker}
+            exportEmpExcel={exportEmpExcel}
+            exportAllPayrollExcel={exportAllPayrollExcel}
+          />
+        </Suspense>
+      )}
 
       {/* 10. Owner Override Verification Modal */}
       <OwnerOverrideModal

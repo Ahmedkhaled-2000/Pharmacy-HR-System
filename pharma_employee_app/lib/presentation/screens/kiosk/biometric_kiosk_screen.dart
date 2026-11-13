@@ -10,6 +10,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/services/branch_network_auth_service.dart';
 import '../../../core/services/face_embedding_service.dart';
+import '../../../core/services/app_realtime_socket_service.dart';
 import '../../../data/models/branch_model.dart';
 import '../../../data/models/user_model.dart';
 import '../../../data/repositories/employee_repository.dart';
@@ -153,6 +154,66 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
     return null;
   }
 
+  /// 🛡️ فحص صارم وموثوق لتبعية الموظف للفرع النشط في الكشك (منع البصمة من فرع غير مصرح)
+  bool _isEmployeeAuthorizedForBranch(UserModel? user, String targetBranchId) {
+    if (user == null || targetBranchId.trim().isEmpty) return false;
+    final cleanBranchId = targetBranchId.trim().toLowerCase();
+
+    // 1. فحص الفرع الأساسي للموظف
+    if (user.branchId != null &&
+        user.branchId!.trim().toLowerCase() == cleanBranchId) {
+      return true;
+    }
+
+    // 2. فحص قائمة الفروع المعينة للموظف (متعدد الفروع)
+    for (final b in user.branches) {
+      if (b.id.trim().toLowerCase() == cleanBranchId ||
+          b.name.trim().toLowerCase() == cleanBranchId) {
+        return true;
+      }
+    }
+
+    // 3. فحص تفاصيل فروع الموظف من قاعدة البيانات (branchesDetails)
+    final allEmployees =
+        ref.read(employeeDataProvider).snapshot?.allEmployees ?? [];
+    final empMap = allEmployees.firstWhere((e) {
+      final c = e['code']?.toString().trim();
+      final id = e['id']?.toString().trim();
+      return (c == user.code.trim() || id == user.id.trim());
+    }, orElse: () => <String, dynamic>{});
+
+    if (empMap.isNotEmpty) {
+      final bId = empMap['branchId']?.toString().trim().toLowerCase();
+      if (bId == cleanBranchId) return true;
+
+      final bDetails = empMap['branchesDetails'];
+      if (bDetails is Map && bDetails.containsKey(targetBranchId)) return true;
+      if (bDetails is List) {
+        for (final item in bDetails) {
+          if (item is Map &&
+              item['branchId']?.toString().trim().toLowerCase() ==
+                  cleanBranchId) {
+            return true;
+          }
+        }
+      }
+      final rawBranches = empMap['branches'];
+      if (rawBranches is List) {
+        for (final item in rawBranches) {
+          if (item is Map &&
+              item['id']?.toString().trim().toLowerCase() == cleanBranchId) {
+            return true;
+          }
+          if (item is String && item.trim().toLowerCase() == cleanBranchId) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
   Future<void> _executeKioskPunch({
     required UserModel targetUser,
     required String actionType,
@@ -176,6 +237,41 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
             .name ??
         'فرع الكشك';
 
+    if (!_isEmployeeAuthorizedForBranch(targetUser, _selectedKioskBranchId)) {
+      setState(() => _isPunching = false);
+      if (mounted) {
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.block_rounded, color: AppColors.danger),
+                SizedBox(width: 8),
+                Text(
+                  'عملية البصمة محظورة',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ],
+            ),
+            content: Text(
+              'الموظف (${targetUser.name}) غير مصرح له بالبصمة من فرع ($branchName).\nفرع الموظف المعتمد: (${(targetUser.branchName != null && targetUser.branchName!.isNotEmpty) ? targetUser.branchName! : "فرع آخر"}).',
+              style: const TextStyle(fontSize: 13, height: 1.4),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('حسناً'),
+              ),
+            ],
+          ),
+        );
+      }
+      return;
+    }
+
     final repo = ref.read(employeeRepositoryProvider);
     final ok = await repo.recordPunch(
       user: targetUser,
@@ -186,6 +282,17 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
       photoUrl: photoUrl,
       requestId: requestId,
     );
+
+    // ⚡ إرسال حدث سوكيت فوري لجميع الأطراف المفتوحة (الويب وتطبيقات الإدارة)
+    AppRealtimeSocketService.instance.emit('kiosk:punch', {
+      'employeeId': targetUser.id,
+      'employeeCode': targetUser.code,
+      'employeeName': targetUser.name,
+      'branchId': _selectedKioskBranchId,
+      'branchName': branchName,
+      'actionType': actionType,
+      'timestamp': DateTime.now().toIso8601String(),
+    });
 
     setState(() => _isPunching = false);
     await ref.read(employeeDataProvider.notifier).refresh();
@@ -386,23 +493,80 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
     required Color color,
   }) async {
     final snapshot = ref.read(employeeDataProvider).snapshot;
+
+    if (!_isEmployeeAuthorizedForBranch(targetUser, _selectedKioskBranchId)) {
+      if (mounted) {
+        final bName =
+            snapshot?.allBranches
+                .firstWhere(
+                  (b) => b.id == _selectedKioskBranchId,
+                  orElse: () =>
+                      BranchModel(id: _selectedKioskBranchId, name: 'الفرع'),
+                )
+                .name ??
+            'الفرع';
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.block_rounded, color: AppColors.danger),
+                SizedBox(width: 8),
+                Text(
+                  'عملية البصمة محظورة',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ],
+            ),
+            content: Text(
+              'الموظف (${targetUser.name}) غير مصرح له بالبصمة من فرع ($bName).\nفرع الموظف المعتمد: (${(targetUser.branchName != null && targetUser.branchName!.isNotEmpty) ? targetUser.branchName! : "فرع آخر"}).',
+              style: const TextStyle(fontSize: 13, height: 1.4),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('حسناً'),
+              ),
+            ],
+          ),
+        );
+      }
+      return;
+    }
+    final cleanTId = targetUser.id.replaceAll('emp_', '').trim();
+    final cleanTCode = targetUser.code.replaceAll('emp_', '').trim();
+    final facesMap = snapshot?.allFaceDescriptors ?? {};
     String? registeredDescriptor =
-        snapshot?.allFaceDescriptors[targetUser.id]?.toString() ??
-        snapshot?.allFaceDescriptors[targetUser.code]?.toString() ??
+        facesMap[targetUser.id]?.toString() ??
+        facesMap[cleanTId]?.toString() ??
+        facesMap['emp_$cleanTId']?.toString() ??
+        facesMap[targetUser.code]?.toString() ??
+        facesMap[cleanTCode]?.toString() ??
+        facesMap['emp_$cleanTCode']?.toString() ??
         (targetUser.id == snapshot?.user.id ? snapshot?.faceDescriptor : null);
 
-    if (registeredDescriptor == null || registeredDescriptor.trim().isEmpty) {
+    if (registeredDescriptor == null ||
+        registeredDescriptor.trim().isEmpty ||
+        registeredDescriptor == 'null' ||
+        registeredDescriptor == '[]') {
       final allEmps = snapshot?.allEmployees ?? [];
       for (final e in allEmps) {
-        if (e is Map) {
-          final id = e['id']?.toString().trim();
-          final c = e['code']?.toString().trim();
-          if (id == targetUser.id || c == targetUser.code) {
-            final desc = e['face_descriptor']?.toString();
-            if (desc != null && desc.trim().isNotEmpty) {
-              registeredDescriptor = desc;
-              break;
-            }
+        final id = e['id']?.toString().replaceAll('emp_', '').trim() ?? '';
+        final c = e['code']?.toString().replaceAll('emp_', '').trim() ?? '';
+        if (id == cleanTId ||
+            id == cleanTCode ||
+            c == cleanTId ||
+            c == cleanTCode) {
+          final desc = e['face_descriptor']?.toString();
+          if (desc != null &&
+              desc.trim().isNotEmpty &&
+              desc != 'null' &&
+              desc != '[]') {
+            registeredDescriptor = desc;
+            break;
           }
         }
       }
@@ -667,29 +831,60 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
 
     if (matchedEmp != null) {
       // 1. الموظف محدد بالفعل عبر لوحة الأرقام (PIN): التحقق المباشر من بصمته المسجلة
+      final empActiveShift = _getEmployeeActiveShift(matchedEmp);
+      final isEmpActive = empActiveShift != null;
+      final isEmpOnBreak = empActiveShift != null &&
+          (empActiveShift['isOnBreak'] == true ||
+           empActiveShift['isPaused'] == true ||
+           empActiveShift['status'] == 'break');
+
+      String actionType = isEmpActive ? 'stop_shift' : 'start_shift';
+      String actionTitle = isEmpActive ? 'توثيق الانصراف وإنهاء الوردية 🔴' : 'تسجيل حضور وبدء الوردية 🟢';
+      Color actionColor = isEmpActive ? AppColors.danger : AppColors.primary;
+
+      if (isEmpOnBreak) {
+        actionType = 'break_end';
+        actionTitle = 'استئناف الوردية وإنهاء الراحة ☕';
+        actionColor = AppColors.warning;
+      }
+
       await _handlePunchWithFaceVerification(
         targetUser: matchedEmp,
-        actionType: (snapshot?.isShiftActive ?? false)
-            ? 'stop_shift'
-            : 'start_shift',
-        actionTitle: (snapshot?.isShiftActive ?? false)
-            ? 'إنهاء الوردية'
-            : 'تسجيل حضور',
-        color: (snapshot?.isShiftActive ?? false)
-            ? AppColors.danger
-            : AppColors.primary,
+        actionType: actionType,
+        actionTitle: actionTitle,
+        color: actionColor,
       );
     } else {
-      // 2. التحقق الذكي عبر ملامح الوجه التلقائية لكافة موظفي الفرع (Zero-Touch Scan)
+      // 2. التحقق الذكي عبر ملامح الوجه التلقائية لكافة موظفي الفرع المختار فقط (Zero-Touch Scan)
       final allEmps = snapshot?.allEmployees ?? [];
+      final facesMap = snapshot?.allFaceDescriptors ?? {};
       final enrolledEmps = allEmps.where((e) {
+        // حصر المطابقة حصراً على موظفي فرع الكشك المختار فقط ومنع أي موظف من فرع آخر
+        final empBranchId = e['branchId']?.toString();
+        final rawBD = e['branchesDetails'] as List<dynamic>? ?? [];
+        final isInBranch =
+            empBranchId == _selectedKioskBranchId ||
+            rawBD.any(
+              (bd) =>
+                  bd is Map &&
+                  bd['branchId']?.toString() == _selectedKioskBranchId,
+            ) ||
+            e['isMultiBranch'] == true;
+        if (!isInBranch) return false;
+
         final id = e['id']?.toString() ?? '';
         final code = e['code']?.toString() ?? '';
+        final cleanId = id.replaceAll('emp_', '').trim();
+        final cleanCode = code.replaceAll('emp_', '').trim();
         final d =
             e['face_descriptor']?.toString() ??
-            snapshot?.allFaceDescriptors[id]?.toString() ??
-            snapshot?.allFaceDescriptors[code]?.toString();
-        return d != null && d.isNotEmpty;
+            facesMap[id]?.toString() ??
+            facesMap[cleanId]?.toString() ??
+            facesMap['emp_$cleanId']?.toString() ??
+            facesMap[code]?.toString() ??
+            facesMap[cleanCode]?.toString() ??
+            facesMap['emp_$cleanCode']?.toString();
+        return d != null && d.trim().isNotEmpty && d != 'null' && d != '[]';
       }).toList();
 
       if (enrolledEmps.isEmpty) {
@@ -732,7 +927,7 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
         context,
         MaterialPageRoute(
           builder: (_) => const FaceCameraScannerModal(
-            mode: FaceScannerMode.enroll,
+            mode: FaceScannerMode.identify,
             employeeName: 'التعرف الذكي التلقائي على الوجه',
           ),
         ),
@@ -743,17 +938,24 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
         UserModel? bestMatchUser;
         UserModel? topCandidateUser;
         double bestMatchPercentage = 0.0;
-        double bestSim = 0.0;
 
         for (final empMap in enrolledEmps) {
           final id = empMap['id']?.toString() ?? '';
           final code = empMap['code']?.toString() ?? '';
+          final cleanId = id.replaceAll('emp_', '').trim();
+          final cleanCode = code.replaceAll('emp_', '').trim();
           final sDesc =
               empMap['face_descriptor']?.toString() ??
-              snapshot?.allFaceDescriptors[id]?.toString() ??
-              snapshot?.allFaceDescriptors[code]?.toString() ??
+              facesMap[id]?.toString() ??
+              facesMap[cleanId]?.toString() ??
+              facesMap['emp_$cleanId']?.toString() ??
+              facesMap[code]?.toString() ??
+              facesMap[cleanCode]?.toString() ??
+              facesMap['emp_$cleanCode']?.toString() ??
               '';
-          if (sDesc.isEmpty) continue;
+          if (sDesc.trim().isEmpty || sDesc == 'null' || sDesc == '[]') {
+            continue;
+          }
 
           final matchRes = FaceEmbeddingService.compareFaces(
             savedDescriptor: sDesc,
@@ -763,7 +965,6 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
 
           if (matchRes.matchPercentage > bestMatchPercentage) {
             bestMatchPercentage = matchRes.matchPercentage;
-            bestSim = matchRes.similarity;
             topCandidateUser = UserModel.fromMap(empMap);
             if (matchRes.isMatch) {
               bestMatchUser = topCandidateUser;
@@ -772,22 +973,53 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
         }
 
         if (bestMatchUser != null && bestMatchPercentage >= 70.0) {
-          final isShiftActive = (bestMatchUser.id == snapshot?.user.id)
-              ? (snapshot?.isShiftActive ?? false)
-              : false;
-          final actionType = isShiftActive ? 'stop_shift' : 'start_shift';
-          final title = isShiftActive
-              ? 'تم تسجيل الانصراف بنجاح عبر الوجه (${bestMatchPercentage.toStringAsFixed(1)}%)'
-              : 'تم تسجيل الحضور بنجاح عبر الوجه (${bestMatchPercentage.toStringAsFixed(1)}%)';
-          final color = isShiftActive ? AppColors.danger : AppColors.primary;
+          final targetMatchedUser = bestMatchUser;
+          if (!_isEmployeeAuthorizedForBranch(
+            targetMatchedUser,
+            _selectedKioskBranchId,
+          )) {
+            if (mounted) {
+              showDialog(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  title: const Row(
+                    children: [
+                      Icon(Icons.block_rounded, color: AppColors.danger),
+                      SizedBox(width: 8),
+                      Text(
+                        'عملية البصمة محظورة',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 16,
+                        ),
+                      ),
+                    ],
+                  ),
+                  content: Text(
+                    'تم التعرف على الموظف (${targetMatchedUser.name}) بنجاح، ولكنه غير مصرح له بالبصمة من هذا الفرع.\nفرع الموظف المعتمد: (${(targetMatchedUser.branchName != null && targetMatchedUser.branchName!.isNotEmpty) ? targetMatchedUser.branchName! : "فرع آخر"}).',
+                    style: const TextStyle(fontSize: 13, height: 1.4),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('حسناً'),
+                    ),
+                  ],
+                ),
+              );
+            }
+            return;
+          }
 
-          await _executeKioskPunch(
-            targetUser: bestMatchUser,
-            actionType: actionType,
-            actionTitle: title,
-            color: color,
-            punchType: 'biometric_face',
-          );
+          if (mounted) {
+            _showSmartActionSelectionModal(
+              targetUser: targetMatchedUser,
+              matchPercentage: bestMatchPercentage,
+            );
+          }
         } else {
           if (mounted) {
             showDialog(
@@ -830,15 +1062,399 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
     }
   }
 
+  /// فحص حالة الوردية اللحظية للموظف المتطابق عبر الكشك
+  Map<String, dynamic>? _getEmployeeActiveShift(UserModel emp) {
+    final snapshot = ref.read(employeeDataProvider).snapshot;
+    if (snapshot == null) return null;
+    return snapshot.getActiveShiftForEmployee(emp.id, emp.code);
+  }
+
+  /// 🌟 نافذة اختيار الإجراء الذكي عند التعرف التلقائي على الوجه
+  /// تمنع تكرار نفس الإجراء المأخوذ وتحترم آلة الحالة (State Machine)
+  void _showSmartActionSelectionModal({
+    required UserModel targetUser,
+    required double matchPercentage,
+  }) {
+    final activeShift = _getEmployeeActiveShift(targetUser);
+    final bool isShiftActive = activeShift != null;
+    final bool isOnBreak =
+        activeShift != null &&
+        (activeShift['isOnBreak'] == true || activeShift['status'] == 'break');
+    final String? shiftTimeIn = activeShift?['timeIn']?.toString();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
+        return StatefulBuilder(
+          builder: (modalCtx, setModalState) {
+            return Container(
+              padding: const EdgeInsets.all(22),
+              decoration: BoxDecoration(
+                color: isDark ? const Color(0xFF0F172A) : Colors.white,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(28),
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.25),
+                    blurRadius: 25,
+                    offset: const Offset(0, -5),
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // شريط السحب العلوي
+                  Center(
+                    child: Container(
+                      width: 44,
+                      height: 5,
+                      margin: const EdgeInsets.only(bottom: 18),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.withValues(alpha: 0.35),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                  ),
+
+                  // بطاقة هوية الموظف ومطابقة الوجه
+                  Row(
+                    children: [
+                      Container(
+                        width: 58,
+                        height: 58,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: AppColors.primary.withValues(alpha: 0.15),
+                          border: Border.all(
+                            color: AppColors.primary,
+                            width: 2,
+                          ),
+                        ),
+                        child: ClipOval(
+                          child: targetUser.fullPhotoUrl != null
+                              ? CachedNetworkImage(
+                                  imageUrl: targetUser.fullPhotoUrl!,
+                                  fit: BoxFit.cover,
+                                  placeholder: (_, _) => const Icon(
+                                    Icons.person,
+                                    color: AppColors.primary,
+                                  ),
+                                  errorWidget: (_, _, _) => const Icon(
+                                    Icons.person,
+                                    color: AppColors.primary,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.person,
+                                  color: AppColors.primary,
+                                  size: 30,
+                                ),
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              targetUser.name,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '${targetUser.jobTitle} • كود: ${targetUser.code}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: isDark
+                                    ? Colors.grey.shade400
+                                    : const Color(0xFF64748B),
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.primary.withValues(
+                                  alpha: 0.12,
+                                ),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'بصمة وجه معتمدة (مطابقة: ${matchPercentage.toStringAsFixed(1)}%) ✅',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+
+                  // شارة حالة الوردية الحالية للموظف
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isShiftActive
+                          ? (isOnBreak
+                                ? AppColors.warning.withValues(alpha: 0.12)
+                                : AppColors.primary.withValues(alpha: 0.1))
+                          : Colors.grey.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: isShiftActive
+                            ? (isOnBreak
+                                  ? AppColors.warning
+                                  : AppColors.primary)
+                            : Colors.grey.shade400,
+                        width: 1,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          isShiftActive
+                              ? (isOnBreak
+                                    ? Icons.coffee_rounded
+                                    : Icons.fiber_manual_record)
+                              : Icons.schedule,
+                          size: 16,
+                          color: isShiftActive
+                              ? (isOnBreak
+                                    ? AppColors.warning
+                                    : AppColors.primary)
+                              : Colors.grey,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            !isShiftActive
+                                ? 'حالة الوردية: خارج العمل حالياً (لم يتم تسجيل الحضور)'
+                                : (isOnBreak
+                                      ? 'حالة الوردية: في استراحة بريك مؤقتة ☕'
+                                      : 'حالة الوردية: يعمل بالوردية الآن (بدأ: ${shiftTimeIn ?? "--:--"})'),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: isShiftActive
+                                  ? (isOnBreak
+                                        ? AppColors.warning
+                                        : AppColors.primary)
+                                  : (isDark
+                                        ? Colors.grey.shade300
+                                        : const Color(0xFF475569)),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+
+                  // أزرار آلة الحالة (State Machine) مع منع تكرار نفس الإجراء
+                  // 1. زر تسجيل الحضور
+                  _buildSmartActionButton(
+                    title: 'تسجيل حضور وبدء الوردية 🟢',
+                    subtitle: isShiftActive
+                        ? 'تم تسجيل الحضور بالفعل لهذه الوردية'
+                        : 'توثيق حضور فوري بالكشك',
+                    icon: Icons.play_arrow_rounded,
+                    color: AppColors.primary,
+                    isEnabled: !isShiftActive && !_isPunching,
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      await _executeKioskPunch(
+                        targetUser: targetUser,
+                        actionType: 'start_shift',
+                        actionTitle: 'تسجيل حضور وبدء الوردية 🟢',
+                        color: AppColors.primary,
+                        punchType: 'biometric_face',
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 2. زر البريك
+                  _buildSmartActionButton(
+                    title: isOnBreak
+                        ? 'استئناف الوردية وإنهاء الراحة ☕'
+                        : 'بدء استراحة البريك ⏸️',
+                    subtitle: !isShiftActive
+                        ? 'غير متاح - يجب تسجيل الحضور أولاً'
+                        : (isOnBreak
+                              ? 'العودة للعمل ومتابعة الوردية'
+                              : 'إيقاف الوردية مؤقتاً للراحة'),
+                    icon: isOnBreak
+                        ? Icons.play_arrow_rounded
+                        : Icons.coffee_rounded,
+                    color: AppColors.warning,
+                    isEnabled: isShiftActive && !_isPunching,
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      await _executeKioskPunch(
+                        targetUser: targetUser,
+                        actionType: isOnBreak ? 'break_end' : 'break_start',
+                        actionTitle: isOnBreak
+                            ? 'استئناف الوردية وإنهاء الراحة ☕'
+                            : 'بدء استراحة البريك ⏸️',
+                        color: AppColors.warning,
+                        punchType: 'biometric_face',
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 3. زر الانصراف
+                  _buildSmartActionButton(
+                    title: 'توثيق الانصراف وإنهاء الوردية 🔴',
+                    subtitle: !isShiftActive
+                        ? 'غير متاح - الموظف غير مسجل حضور'
+                        : 'إغلاق الوردية وحساب الساعات',
+                    icon: Icons.stop_rounded,
+                    color: AppColors.danger,
+                    isEnabled: isShiftActive && !_isPunching,
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      await _executeKioskPunch(
+                        targetUser: targetUser,
+                        actionType: 'stop_shift',
+                        actionTitle: 'توثيق الانصراف وإنهاء الوردية 🔴',
+                        color: AppColors.danger,
+                        punchType: 'biometric_face',
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildSmartActionButton({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color color,
+    required bool isEnabled,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: isEnabled ? onTap : null,
+        borderRadius: BorderRadius.circular(16),
+        child: Opacity(
+          opacity: isEnabled ? 1.0 : 0.45,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: isEnabled ? 0.12 : 0.05),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: isEnabled
+                    ? color.withValues(alpha: 0.4)
+                    : Colors.grey.withValues(alpha: 0.2),
+                width: 1.5,
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: isEnabled ? 0.2 : 0.1),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    icon,
+                    color: isEnabled ? color : Colors.grey,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                          color: isEnabled ? color : Colors.grey,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: isEnabled
+                              ? Colors.grey.shade600
+                              : Colors.grey.shade400,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (isEnabled)
+                  Icon(Icons.arrow_forward_ios_rounded, size: 14, color: color),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(employeeDataProvider).snapshot;
     final allBranches = snapshot?.allBranches ?? [];
     final currentUser = ref.watch(authProvider).user;
-    final canSwitchBranch = BiometricKioskScreen.canUserSwitchBranch(
-      currentUser,
-    );
+
+    // 🔒 حصر الفروع المصرح بها للموظف بدقة لمنع ظهور أي فرع غريب
+    List<BranchModel> allowedKioskBranches = [];
+    if (currentUser != null) {
+      if (currentUser.isMultiBranch && currentUser.branches.isNotEmpty) {
+        allowedKioskBranches = currentUser.branches;
+      } else if (currentUser.branches.isNotEmpty) {
+        allowedKioskBranches = currentUser.branches;
+      } else if (currentUser.branchId != null) {
+        final bName = currentUser.branchName ?? 'الفرع المعتمد';
+        allowedKioskBranches = [
+          BranchModel(id: currentUser.branchId!, name: bName),
+        ];
+      }
+    }
+    if (allowedKioskBranches.isEmpty && allBranches.isNotEmpty) {
+      allowedKioskBranches = allBranches;
+    }
+    final canSwitchBranch = allowedKioskBranches.length > 1;
 
     // ── في حال جاري فحص شبكة الـ IP ──
     if (_isCheckingIp) {
@@ -1172,12 +1788,12 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
 
     // ── واجهة الكشك المعتمدة بعد التحقق من راوتر الفرع ──
     final matchedEmp = _findMatchedEmployee(_inputCode);
-    final isShiftActive = (matchedEmp?.id == snapshot?.user.id)
-        ? (snapshot?.isShiftActive ?? false)
-        : false;
-    final isOnBreak = (matchedEmp?.id == snapshot?.user.id)
-        ? (snapshot?.isOnBreak ?? false)
-        : false;
+    final matchedActiveShift = matchedEmp != null ? _getEmployeeActiveShift(matchedEmp) : null;
+    final isShiftActive = matchedActiveShift != null;
+    final isOnBreak = matchedActiveShift != null &&
+        (matchedActiveShift['isOnBreak'] == true ||
+         matchedActiveShift['isPaused'] == true ||
+         matchedActiveShift['status'] == 'break');
 
     final clockTimeStr = DateFormat(
       'hh:mm:ss a',
@@ -1285,24 +1901,24 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                             ),
                           ],
                         ),
-                        // قائمة اختيار أو قفل فرع الكشك
-                        if (allBranches.isNotEmpty) ...[
+                        // قائمة اختيار أو قفل فرع الكشك المخصص للموظف فقط
+                        if (allowedKioskBranches.isNotEmpty) ...[
                           if (canSwitchBranch)
                             DropdownButtonHideUnderline(
                               child: DropdownButton<String>(
                                 value:
                                     _selectedKioskBranchId.isNotEmpty &&
-                                        allBranches.any(
+                                        allowedKioskBranches.any(
                                           (b) => b.id == _selectedKioskBranchId,
                                         )
                                     ? _selectedKioskBranchId
-                                    : allBranches.first.id,
+                                    : allowedKioskBranches.first.id,
                                 dropdownColor: const Color(0xFF1E293B),
                                 icon: const Icon(
                                   Icons.arrow_drop_down,
                                   color: Colors.white70,
                                 ),
-                                items: allBranches.map((b) {
+                                items: allowedKioskBranches.map((b) {
                                   return DropdownMenuItem(
                                     value: b.id,
                                     child: Text(
@@ -1346,10 +1962,11 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                                   ),
                                   const SizedBox(width: 4),
                                   Text(
-                                    allBranches
+                                    allowedKioskBranches
                                         .firstWhere(
                                           (b) => b.id == _selectedKioskBranchId,
-                                          orElse: () => allBranches.first,
+                                          orElse: () =>
+                                              allowedKioskBranches.first,
                                         )
                                         .name,
                                     style: const TextStyle(
@@ -1464,7 +2081,7 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                                   ? CachedNetworkImage(
                                       imageUrl: matchedEmp.fullPhotoUrl!,
                                       fit: BoxFit.cover,
-                                      placeholder: (_, __) => CircleAvatar(
+                                      placeholder: (_, _) => CircleAvatar(
                                         backgroundColor: AppColors.primary
                                             .withValues(alpha: 0.15),
                                         child: Text(
@@ -1477,7 +2094,7 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                                           ),
                                         ),
                                       ),
-                                      errorWidget: (_, __, ___) => CircleAvatar(
+                                      errorWidget: (_, _, _) => CircleAvatar(
                                         backgroundColor: AppColors.primary
                                             .withValues(alpha: 0.15),
                                         child: Text(
@@ -1540,125 +2157,218 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                       ),
                       const SizedBox(height: 14),
 
-                      // أزرار الحضور والانصراف والبريك
-                      // أزرار الحضور والانصراف والبريك (موثقة بالكامل بكاميرا الوجه والذكاء الاصطناعي)
-                      Row(
-                        children: [
-                          if (!isShiftActive) ...[
-                            Expanded(
-                              child: ElevatedButton.icon(
-                                onPressed: _isPunching
-                                    ? null
-                                    : () => _handlePunchWithFaceVerification(
-                                        targetUser: matchedEmp,
-                                        actionType: 'start_shift',
-                                        actionTitle:
-                                            'تسجيل حضور وبدء الوردية 🟢',
-                                        color: AppColors.primary,
-                                      ),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: AppColors.primary,
-                                  foregroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 12,
-                                  ),
-                                ),
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 20,
-                                ),
-                                label: const Text(
-                                  'تسجيل حضور (بدء)',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
+                      // أزرار الحضور والانصراف والبريك (موثقة بالكامل بكاميرا الوجه والذكاء الاصطناعي مع الحماية الصارمة من الفروع الأخرى)
+                      Builder(
+                        builder: (context) {
+                          final isBranchAuthorized =
+                              _isEmployeeAuthorizedForBranch(
+                                matchedEmp,
+                                _selectedKioskBranchId,
+                              );
+
+                          if (!isBranchAuthorized) {
+                            return Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.danger.withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: AppColors.danger.withValues(
+                                    alpha: 0.35,
                                   ),
                                 ),
                               ),
-                            ),
-                          ] else ...[
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: _isPunching
-                                    ? null
-                                    : () => _handlePunchWithFaceVerification(
-                                        targetUser: matchedEmp,
-                                        actionType: isOnBreak
-                                            ? 'break_end'
-                                            : 'break_start',
-                                        actionTitle: isOnBreak
-                                            ? 'استئناف الوردية وإنهاء الراحة ☕'
-                                            : 'بدء استراحة البريك ⏸️',
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Row(
+                                    children: [
+                                      Icon(
+                                        Icons.block_rounded,
+                                        color: AppColors.danger,
+                                        size: 20,
+                                      ),
+                                      SizedBox(width: 8),
+                                      Text(
+                                        '⛔ غير مصرح بالبصمة من هذا الفرع!',
+                                        style: TextStyle(
+                                          color: AppColors.danger,
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 13,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    'الموظف (${matchedEmp.name}) معين في فرع (${(matchedEmp.branchName != null && matchedEmp.branchName!.isNotEmpty) ? matchedEmp.branchName! : "فرع آخر"}).\nممنوع تماماً من تسجيل الحضور أو الانصراف عبر كشك هذا الفرع.',
+                                    style: TextStyle(
+                                      color: isDark
+                                          ? Colors.red.shade200
+                                          : const Color(0xFF991B1B),
+                                      fontSize: 11.5,
+                                      height: 1.35,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  SizedBox(
+                                    width: double.infinity,
+                                    child: ElevatedButton.icon(
+                                      onPressed: null,
+                                      icon: const Icon(
+                                        Icons.lock_rounded,
+                                        size: 16,
+                                      ),
+                                      label: const Text(
+                                        'البصمة محظورة للموظف من هذا الفرع',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.grey.shade400,
+                                        foregroundColor: Colors.white,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          }
+
+                          return Row(
+                            children: [
+                              if (!isShiftActive) ...[
+                                Expanded(
+                                  child: ElevatedButton.icon(
+                                    onPressed: _isPunching
+                                        ? null
+                                        : () =>
+                                              _handlePunchWithFaceVerification(
+                                                targetUser: matchedEmp,
+                                                actionType: 'start_shift',
+                                                actionTitle: 'تسجيل حضور وبدء الوردية 🟢',
+                                                color: AppColors.primary,
+                                              ),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: AppColors.primary,
+                                      foregroundColor: Colors.white,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 12,
+                                      ),
+                                    ),
+                                    icon: const Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 20,
+                                    ),
+                                    label: const Text(
+                                      'تسجيل حضور (بدء)',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ] else ...[
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    onPressed: _isPunching
+                                        ? null
+                                        : () =>
+                                              _handlePunchWithFaceVerification(
+                                                targetUser: matchedEmp,
+                                                actionType: isOnBreak
+                                                    ? 'break_end'
+                                                    : 'break_start',
+                                                actionTitle: isOnBreak
+                                                    ? 'استئناف الوردية وإنهاء الراحة ☕'
+                                                    : 'بدء استراحة البريك ⏸️',
+                                                color: AppColors.warning,
+                                              ),
+                                    style: OutlinedButton.styleFrom(
+                                      side: const BorderSide(
+                                        color: AppColors.warning,
+                                        width: 1.5,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 11,
+                                      ),
+                                    ),
+                                    icon: Icon(
+                                      isOnBreak
+                                          ? Icons.play_arrow_rounded
+                                          : Icons.coffee_rounded,
+                                      size: 18,
+                                      color: AppColors.warning,
+                                    ),
+                                    label: Text(
+                                      isOnBreak
+                                          ? 'استئناف الوردية'
+                                          : 'استراحة بريك',
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 12,
                                         color: AppColors.warning,
                                       ),
-                                style: OutlinedButton.styleFrom(
-                                  side: const BorderSide(
-                                    color: AppColors.warning,
-                                    width: 1.5,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 11,
+                                    ),
                                   ),
                                 ),
-                                icon: Icon(
-                                  isOnBreak
-                                      ? Icons.play_arrow_rounded
-                                      : Icons.coffee_rounded,
-                                  size: 18,
-                                  color: AppColors.warning,
-                                ),
-                                label: Text(
-                                  isOnBreak
-                                      ? 'استئناف الوردية'
-                                      : 'استراحة بريك',
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                    color: AppColors.warning,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: ElevatedButton.icon(
-                                onPressed: _isPunching
-                                    ? null
-                                    : () => _handlePunchWithFaceVerification(
-                                        targetUser: matchedEmp,
-                                        actionType: 'stop_shift',
-                                        actionTitle:
-                                            'توثيق الانصراف وإنهاء الوردية 🔴',
-                                        color: AppColors.danger,
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: ElevatedButton.icon(
+                                    onPressed: _isPunching
+                                        ? null
+                                        : () =>
+                                              _handlePunchWithFaceVerification(
+                                                targetUser: matchedEmp,
+                                                actionType: 'stop_shift',
+                                                actionTitle: 'توثيق الانصراف وإنهاء الوردية 🔴',
+                                                color: AppColors.danger,
+                                              ),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: AppColors.danger,
+                                      foregroundColor: Colors.white,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
                                       ),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: AppColors.danger,
-                                  foregroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 11,
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 11,
+                                      ),
+                                    ),
+                                    icon: const Icon(
+                                      Icons.stop_rounded,
+                                      size: 18,
+                                    ),
+                                    label: const Text(
+                                      'إنهاء الوردية',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 12,
+                                      ),
+                                    ),
                                   ),
                                 ),
-                                icon: const Icon(Icons.stop_rounded, size: 18),
-                                label: const Text(
-                                  'إنهاء الوردية',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
+                              ],
+                            ],
+                          );
+                        },
                       ),
                     ],
                   ),

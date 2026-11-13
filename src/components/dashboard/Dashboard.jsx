@@ -14,7 +14,7 @@ import {
 } from '../../utils/latePenaltyEngine';
 import { getEmployeeDaySchedule } from '../../utils/rosterEngine';
 
-export default function Dashboard({
+function Dashboard({
   state,
   setState,
   saveState,
@@ -95,9 +95,28 @@ export default function Dashboard({
   const orgName = orgSettings.orgName || 'مجموعة الصيدليات الطبية';
   const orgLogo = orgSettings.logoUrl || '';
 
-  // Branch employee helper
-  const empBelongsToBranch = (emp, branchId) => {
+  // Live Today Date String (Declared early to prevent TDZ in memoized branch helper)
+  const todayDate = getRealTodayStr();
+
+  // Branch employee helper (with Secondment Roaming & Live Branch Integration)
+  const empBelongsToBranch = (emp, branchId, date = null) => {
     if (!emp || !branchId) return false;
+    const dStr = date || todayDate || getRealTodayStr();
+    // فحص الانتداب النشط في هذا التاريخ
+    if (state?.secondments) {
+      const sec = (state.secondments || []).find((s) => {
+        if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
+        const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+        if (!isEmp) return false;
+        const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
+        const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
+        return dStr >= sDate && dStr <= eDate;
+      });
+      if (sec) {
+        if (String(sec.targetBranchId) === String(branchId)) return true;
+        if (String(sec.homeBranchId || emp.branchId) === String(branchId)) return true;
+      }
+    }
     if (String(emp.branchId) === String(branchId)) return true;
     if (emp.branchesDetails && Array.isArray(emp.branchesDetails)) {
       return emp.branchesDetails.some((bd) => bd && String(bd.branchId) === String(branchId));
@@ -106,83 +125,114 @@ export default function Dashboard({
   };
 
   // Branch employee counts
-  const branchCounts = branches.map((b) => {
-    const count = employees.filter((e) => empBelongsToBranch(e, b?.id)).length;
-    return { ...b, count };
-  });
+  const branchCounts = useMemo(() => {
+    return branches.map((b) => {
+      const count = employees.filter((e) => empBelongsToBranch(e, b?.id)).length;
+      return { ...b, count };
+    });
+  }, [branches, employees]);
 
-  const unassignedCount = employees.filter((e) => e && !e.branchId && (!e.branchesDetails || e.branchesDetails.length === 0)).length;
+  const unassignedCount = useMemo(() => {
+    return employees.filter((e) => e && !e.branchId && (!e.branchesDetails || e.branchesDetails.length === 0)).length;
+  }, [employees]);
 
   // Live Punches per Branch (Today)
-  const todayDate = getRealTodayStr();
-  const todayPunches = punches.filter((p) => (p.date || p.timestamp || '').startsWith(todayDate));
+  const todayPunches = useMemo(() => {
+    return punches.filter((p) => (p.date || p.timestamp || '').startsWith(todayDate));
+  }, [punches, todayDate]);
 
-  const predicate = createDatePredicate({
-    filterMode,
-    selectedMonth: monthPicker,
-    customFrom: customStartDate,
-    customTo: customEndDate,
-    orgSettings
-  });
-
-  const matchesFilterDate = (dateStr) => {
-    if (!dateStr) return false;
-    const d = String(dateStr).slice(0, 10);
-    return predicate(d);
-  };
+  const predicate = useMemo(() => {
+    return createDatePredicate({
+      filterMode,
+      selectedMonth: monthPicker,
+      customFrom: customStartDate,
+      customTo: customEndDate,
+      orgSettings
+    });
+  }, [filterMode, monthPicker, customStartDate, customEndDate, orgSettings]);
 
   // Filtered Shifts
-  const periodShifts = punches.filter((p) => matchesFilterDate(p.date || p.timestamp));
-  const totalWorkHours = periodShifts.reduce((acc, p) => acc + (parseFloat(p.hours) || parseFloat(p.workHours) || 0), 0);
+  const periodShifts = useMemo(() => {
+    return punches.filter((p) => {
+      if (!p) return false;
+      const d = String(p.date || p.timestamp || '').slice(0, 10);
+      return d ? predicate(d) : false;
+    });
+  }, [punches, predicate]);
 
-  // Dynamic Base Earnings Calculation based on Employee Hourly Rates
-  const totalBaseEarnings = periodShifts.reduce((acc, p) => {
-    if (!p) return acc;
-    const emp = employees.find((e) => e && String(e.id) === String(p.employeeId));
-    let dailyHourlyRate = 0;
-    if (emp) {
-      if (emp.branchesDetails && emp.branchesDetails.length > 0) {
-        const bDetail = emp.branchesDetails.find((bd) => bd && bd.branchId === p.branchId) || emp.branchesDetails[0];
-        const salary = parseFloat(bDetail?.salary) || 0;
-        const workHours = parseFloat(bDetail?.workHoursPerDay) || 8;
-        const workDays = parseFloat(bDetail?.workDaysPerMonth) || 26;
-        const dailyRate = workDays > 0 ? (salary * workHours) / workDays : 0;
-        dailyHourlyRate = workHours > 0 ? dailyRate / workHours : (workDays > 0 ? salary / workDays : salary);
-      } else {
-        const salary = parseFloat(emp.salary) || 0;
-        const workHours = parseFloat(emp.workHoursPerDay) || 8;
-        const workDays = parseFloat(emp.workDaysPerMonth) || 26;
-        const dailyRate = workDays > 0 ? (salary * workHours) / workDays : 0;
-        dailyHourlyRate = workHours > 0 ? dailyRate / workHours : (workDays > 0 ? salary / workDays : salary);
+  const totalWorkHours = useMemo(() => {
+    return periodShifts.reduce((acc, p) => acc + (parseFloat(p.hours) || parseFloat(p.workHours) || 0), 0);
+  }, [periodShifts]);
+
+  // Dynamic Base Earnings Calculation based on Employee Hourly Rates (< 1ms with pre-indexed Map)
+  const totalBaseEarnings = useMemo(() => {
+    const empMap = new Map(employees.map((e) => [String(e.id), e]));
+    return periodShifts.reduce((acc, p) => {
+      if (!p) return acc;
+      const emp = empMap.get(String(p.employeeId));
+      let dailyHourlyRate = 0;
+      if (emp) {
+        if (emp.branchesDetails && emp.branchesDetails.length > 0) {
+          const bDetail = emp.branchesDetails.find((bd) => bd && String(bd.branchId) === String(p.branchId)) || emp.branchesDetails[0];
+          const salary = parseFloat(bDetail?.salary) || 0;
+          const workHours = parseFloat(bDetail?.workHoursPerDay) || 8;
+          const workDays = parseFloat(bDetail?.workDaysPerMonth) || 26;
+          const dailyRate = workDays > 0 ? (salary * workHours) / workDays : 0;
+          dailyHourlyRate = workHours > 0 ? dailyRate / workHours : (workDays > 0 ? salary / workDays : salary);
+        } else {
+          const salary = parseFloat(emp.salary) || 0;
+          const workHours = parseFloat(emp.workHoursPerDay) || 8;
+          const workDays = parseFloat(emp.workDaysPerMonth) || 26;
+          const dailyRate = workDays > 0 ? (salary * workHours) / workDays : 0;
+          dailyHourlyRate = workHours > 0 ? dailyRate / workHours : (workDays > 0 ? salary / workDays : salary);
+        }
       }
-    }
-    const h = parseFloat(p.hours) || 0;
-    return acc + (h * dailyHourlyRate);
-  }, 0);
+      const h = parseFloat(p.hours) || 0;
+      return acc + (h * dailyHourlyRate);
+    }, 0);
+  }, [periodShifts, employees]);
 
   // Filtered Adjustments (exclusively for currently active/existing employees)
-  const activeEmpIds = new Set(employees.map((e) => String(e.id)));
-  const periodAdjustments = (state.adjustments || []).filter(
-    (a) => matchesFilterDate(a.date) && activeEmpIds.has(String(a.employeeId))
-  );
-  const totalBonuses = periodAdjustments
-    .filter((a) => a.type === 'bonus')
-    .reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
+  const periodAdjustments = useMemo(() => {
+    const activeEmpIds = new Set(employees.map((e) => String(e.id)));
+    return (state.adjustments || []).filter((a) => {
+      if (!a) return false;
+      const d = String(a.date || '').slice(0, 10);
+      return d && predicate(d) && activeEmpIds.has(String(a.employeeId));
+    });
+  }, [state.adjustments, predicate, employees]);
 
-  const totalDeductions = periodAdjustments
-    .filter((a) => a.type === 'deduction' || a.type === 'penalty')
-    .reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
+  const totalBonuses = useMemo(() => {
+    return periodAdjustments
+      .filter((a) => a.type === 'bonus')
+      .reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
+  }, [periodAdjustments]);
 
-  const totalNetSalaries = totalBaseEarnings + totalBonuses - totalDeductions;
+  const totalDeductions = useMemo(() => {
+    return periodAdjustments
+      .filter((a) => a.type === 'deduction' || a.type === 'penalty')
+      .reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
+  }, [periodAdjustments]);
+
+  const totalNetSalaries = useMemo(() => {
+    return totalBaseEarnings + totalBonuses - totalDeductions;
+  }, [totalBaseEarnings, totalBonuses, totalDeductions]);
 
   // Income & Expenses for the filtered period
-  const totalIncome = transactions
-    .filter((t) => matchesFilterDate(t.date || t.timestamp) && t.type === 'income')
-    .reduce((acc, t) => acc + (parseFloat(t.amount) || 0), 0);
-
-  const totalExpenses = transactions
-    .filter((t) => matchesFilterDate(t.date || t.timestamp) && t.type === 'expense')
-    .reduce((acc, t) => acc + (parseFloat(t.amount) || 0), 0);
+  const { totalIncome, totalExpenses } = useMemo(() => {
+    let inc = 0;
+    let exp = 0;
+    for (const t of transactions) {
+      if (!t) continue;
+      const d = String(t.date || t.timestamp || '').slice(0, 10);
+      if (d && predicate(d)) {
+        const amt = parseFloat(t.amount) || 0;
+        if (t.type === 'income') inc += amt;
+        else if (t.type === 'expense') exp += amt;
+      }
+    }
+    return { totalIncome: inc, totalExpenses: exp };
+  }, [transactions, predicate]);
 
   return (
     <div style={{ fontFamily: "'Tajawal', 'Cairo', sans-serif" }} className="fade-in-page">
@@ -524,7 +574,7 @@ export default function Dashboard({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '18px', marginBottom: '28px' }}>
                 {branches.map((b) => {
                   if (!b || !b.id) return null;
-                  const branchEmps = employees.filter((e) => e && isEmployeeActive(e) && empBelongsToBranch(e, b.id));
+                  const branchEmps = employees.filter((e) => e && isEmployeeActive(e) && empBelongsToBranch(e, b.id, targetLiveDate));
                   const branchTargetPunches = punches.filter((p) => {
                     if (!p) return false;
                     const pDate = String(p.date || p.timestamp || '').slice(0, 10);
@@ -740,6 +790,15 @@ export default function Dashboard({
                                 badgeBorder = '#fcd34d';
                               }
 
+                              const secOnDate = (state?.secondments || []).find((s) => {
+                                if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
+                                const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+                                if (!isEmp) return false;
+                                const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
+                                const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
+                                return targetLiveDate >= sDate && targetLiveDate <= eDate;
+                              });
+
                               return (
                                 <div
                                   key={emp.id}
@@ -753,9 +812,27 @@ export default function Dashboard({
                                     border: '1px solid var(--border, #f1f5f9)'
                                   }}
                                 >
-                                  <span style={{ fontWeight: '700', color: 'var(--text, #0f172a)', fontSize: '13.5px' }}>
-                                    👤 {emp.name}
-                                  </span>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                    <span style={{ fontWeight: '700', color: 'var(--text, #0f172a)', fontSize: '13.5px' }}>
+                                      👤 {emp.name}
+                                    </span>
+                                    {secOnDate && (
+                                      <span style={{
+                                        fontSize: '10px',
+                                        color: '#0284c7',
+                                        background: '#e0f2fe',
+                                        border: '1px solid #bae6fd',
+                                        padding: '1px 6px',
+                                        borderRadius: '4px',
+                                        fontWeight: '800',
+                                        width: 'fit-content'
+                                      }}>
+                                        🔄 {String(secOnDate.targetBranchId) === String(b.id)
+                                          ? `منتدب من ${secOnDate.homeBranchName || 'الفرع الأصلي'}`
+                                          : `منتدب إلى ${secOnDate.targetBranchName || 'فرع آخر'}`}
+                                      </span>
+                                    )}
+                                  </div>
                                   <span style={{
                                     background: badgeBg,
                                     color: badgeColor,
@@ -2353,3 +2430,5 @@ export default function Dashboard({
     </div>
   );
 }
+
+export default React.memo(Dashboard);

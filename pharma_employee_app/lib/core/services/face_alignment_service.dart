@@ -1,8 +1,9 @@
 import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
 
-/// خدمة محاذاة الوجه هندسياً باستخدام التحويل التآلفي (5-Point Similarity Affine Transform)
+/// خدمة محاذاة الوجه هندسياً باستخدام التحويل التآلفي الصلب لمركزي العينين (2-Eye Rigid Similarity Transform)
 /// متطابقة 100% مع خوارزمية faceAlignment.js في كشك الويب ومبنية على قالب ArcFace المعياري (112x112)
 class FaceAlignmentService {
   FaceAlignmentService._();
@@ -10,74 +11,44 @@ class FaceAlignmentService {
 
   static const int outputSize = 112;
 
-  /// القالب المعياري لأبعاد معالم الوجه الخمسة على مصفوفة 112x112 (InsightFace standard template)
-  static const List<math.Point<double>> arcfaceTemplate = [
-    math.Point(38.2946, 51.6963), // العين اليسرى (Left Eye)
-    math.Point(73.5318, 51.5014), // العين اليمنى (Right Eye)
-    math.Point(56.0252, 71.7366), // طرف الأنف (Nose Tip)
-    math.Point(41.5493, 92.3655), // زاوية الفم اليسرى (Left Mouth Corner)
-    math.Point(70.7299, 92.2041), // زاوية الفم اليمنى (Right Mouth Corner)
-  ];
+  // إحداثيات مركزي العينين المعياريين في قالب ArcFace 112x112 (InsightFace standard)
+  // Left Eye: [38.2946, 51.6963], Right Eye: [73.5318, 51.5014]
+  static const double dstCenterX = 55.9132;
+  static const double dstCenterY = 51.59885;
+  static const double dstEyeDistance = 35.2372;
 
-  /// محاذاة وقص الوجه هندسياً من الصورة الأصلية باستخدام النقاط الخمس
-  /// [srcPoints]: قائمة المعالم الخمسة [العين اليسرى، العين اليمنى، الأنف، زاوية الفم اليسرى، زاوية الفم اليمنى]
-  img.Image? alignFace({
+  /// محاذاة وقص الوجه هندسياً بالاعتماد المباشر على مركزي العينين (2-Eye Rigid Similarity Transform)
+  /// [sourceImage]: الصورة الأصلية الموجهة رأسياً
+  /// [leftEye]: موضع العين اليسرى بصرياً على الصورة (X الأصغر)
+  /// [rightEye]: موضع العين اليمنى بصرياً على الصورة (X الأكبر)
+  img.Image? alignFaceFromEyes({
     required img.Image sourceImage,
-    required List<math.Point<double>> srcPoints,
+    required math.Point<double> leftEye,
+    required math.Point<double> rightEye,
   }) {
-    if (srcPoints.length != 5) return null;
-
     try {
-      // 1. حساب المتوسط الحسابي لنقاط المصدر والهدف (Centers)
-      double srcMeanX = 0.0;
-      double srcMeanY = 0.0;
-      double dstMeanX = 0.0;
-      double dstMeanY = 0.0;
+      final eyeL = leftEye.x <= rightEye.x ? leftEye : rightEye;
+      final eyeR = leftEye.x <= rightEye.x ? rightEye : leftEye;
 
-      for (int i = 0; i < 5; i++) {
-        srcMeanX += srcPoints[i].x;
-        srcMeanY += srcPoints[i].y;
-        dstMeanX += arcfaceTemplate[i].x;
-        dstMeanY += arcfaceTemplate[i].y;
+      final dx = eyeR.x - eyeL.x;
+      final dy = eyeR.y - eyeL.y;
+      final srcDist = math.sqrt(dx * dx + dy * dy);
+
+      // التأكد من وجود مسافة معقولة بين العينين
+      if (srcDist < 8.0) {
+        debugPrint('[FaceAlignment] مسافة العينين صغيرة جداً: $srcDist');
+        return null;
       }
 
-      srcMeanX /= 5.0;
-      srcMeanY /= 5.0;
-      dstMeanX /= 5.0;
-      dstMeanY /= 5.0;
+      final angle = math.atan2(dy, dx);
+      final scale = dstEyeDistance / srcDist;
+      final invScale = 1.0 / scale;
 
-      // 2. إزاحة النقاط حول المركز وحساب مصفوفات التباين المشترك
-      double srcVar = 0.0;
-      double covXX = 0.0;
-      double covXY = 0.0;
-      double covYX = 0.0;
-      double covYY = 0.0;
+      final srcCenterX = (eyeL.x + eyeR.x) * 0.5;
+      final srcCenterY = (eyeL.y + eyeR.y) * 0.5;
 
-      for (int i = 0; i < 5; i++) {
-        final sx = srcPoints[i].x - srcMeanX;
-        final sy = srcPoints[i].y - srcMeanY;
-        final dx = arcfaceTemplate[i].x - dstMeanX;
-        final dy = arcfaceTemplate[i].y - dstMeanY;
-
-        srcVar += sx * sx + sy * sy;
-        covXX += sx * dx;
-        covXY += sx * dy;
-        covYX += sy * dx;
-        covYY += sy * dy;
-      }
-
-      if (srcVar <= 1e-6) srcVar = 1e-6;
-
-      // 3. معاملات المقياس والدوران (Scale & Rotation)
-      final a = (covXX + covYY) / srcVar;
-      final b = (covXY - covYX) / srcVar;
-
-      final denom = a * a + b * b;
-      if (denom <= 1e-6) return null;
-
-      // 4. معاملات التحويل العكسي (من Target 112x112 إلى Source)
-      final invA = a / denom;
-      final invB = -b / denom;
+      final cosA = math.cos(angle);
+      final sinA = math.sin(angle);
 
       final aligned = img.Image(
         width: outputSize,
@@ -88,21 +59,35 @@ class FaceAlignmentService {
       final srcW = sourceImage.width;
       final srcH = sourceImage.height;
 
-      // 5. تطبيق التحويل مع استيفاء خطي ثنائي (Bilinear Interpolation)
+      // تطبيق التحويل العكسي المباشر بدقة استيفاء خطي ثنائي (Bilinear Interpolation)
       for (int dstY = 0; dstY < outputSize; dstY++) {
-        final dy = dstY.toDouble() - dstMeanY;
+        final deltaY = dstY.toDouble() - dstCenterY;
         for (int dstX = 0; dstX < outputSize; dstX++) {
-          final dx = dstX.toDouble() - dstMeanX;
+          final deltaX = dstX.toDouble() - dstCenterX;
 
-          final srcX = invA * dx - invB * dy + srcMeanX;
-          final srcY = invB * dx + invA * dy + srcMeanY;
+          // دوران وتكبير عكسي نحو فضاء الصورة المصدرية
+          final x2 = (deltaX * cosA - deltaY * sinA) * invScale;
+          final y2 = (deltaX * sinA + deltaY * cosA) * invScale;
 
+          final srcX = x2 + srcCenterX;
+          final srcY = y2 + srcCenterY;
+
+          // معالجة الحواف الآمنة (Edge Clamping)
           if (srcX < 0 || srcX >= srcW - 1 || srcY < 0 || srcY >= srcH - 1) {
-            aligned.setPixelRgb(dstX, dstY, 0, 0, 0);
+            // تثبيت الحافة بدلاً من السواد لمنع تشويه حدود الوجه
+            final clampedX = srcX.clamp(0.0, (srcW - 1).toDouble());
+            final clampedY = srcY.clamp(0.0, (srcH - 1).toDouble());
+            final p = sourceImage.getPixel(clampedX.round(), clampedY.round());
+            aligned.setPixelRgb(
+              dstX,
+              dstY,
+              p.r.round(),
+              p.g.round(),
+              p.b.round(),
+            );
             continue;
           }
 
-          // استيفاء خطي ثنائي للألوان بدقة فائقة
           final x0 = srcX.floor();
           final y0 = srcY.floor();
           final x1 = x0 + 1;
@@ -131,6 +116,24 @@ class FaceAlignmentService {
     }
   }
 
+  /// محاذاة وقص الوجه هندسياً من مصفوفة معالم الوجه
+  /// [srcPoints]: تدعم تمرير نقطتين (العينين) أو 5 نقاط [eyeLeft, eyeRight, nose, mouthLeft, mouthRight]
+  img.Image? alignFace({
+    required img.Image sourceImage,
+    required List<math.Point<double>> srcPoints,
+  }) {
+    if (srcPoints.length < 2) return null;
+
+    final eyeL = srcPoints[0];
+    final eyeR = srcPoints[1];
+
+    return alignFaceFromEyes(
+      sourceImage: sourceImage,
+      leftEye: eyeL,
+      rightEye: eyeR,
+    );
+  }
+
   static double _bilerp(
     num v00,
     num v10,
@@ -144,4 +147,3 @@ class FaceAlignmentService {
     return top * (1.0 - fy) + bottom * fy;
   }
 }
-

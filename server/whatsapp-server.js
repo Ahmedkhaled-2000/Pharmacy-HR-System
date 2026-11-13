@@ -86,12 +86,12 @@ export async function renderHtmlToPdfBuffer(htmlContent) {
     ], (err) => {
       try {
         if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
-      } catch {}
+      } catch { }
 
       if (err) {
         try {
           if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
-        } catch {}
+        } catch { }
         return reject(err);
       }
 
@@ -164,6 +164,139 @@ function migrateLegacySessionIfNeeded() {
 }
 migrateLegacySessionIfNeeded();
 
+// ── ذاكرة التخزين المؤقت وحل معرفات أجهزة الواتساب (LID to Phone Resolver) ───────
+const lidToPhoneCache = new Map();
+const phoneToLidCache = new Map();
+
+/**
+ * حل معرف الـ LID إلى رقم الهاتف الحقيقي عبر فحص ملفات الجلسات المتعددة
+ */
+export function resolveLidToPhone(rawLid, preferredSessionDir = null) {
+  if (!rawLid) return null;
+  const cleanLid = String(rawLid).replace(/\D/g, '');
+  if (!cleanLid) return null;
+
+  // 1. فحص كاش الذاكرة السريع O(1)
+  if (lidToPhoneCache.has(cleanLid)) {
+    return lidToPhoneCache.get(cleanLid);
+  }
+
+  const searchDirs = [];
+  if (preferredSessionDir && fs.existsSync(preferredSessionDir)) {
+    searchDirs.push(preferredSessionDir);
+  }
+  try {
+    if (fs.existsSync(AUTH_BASE_DIR)) {
+      const entries = fs.readdirSync(AUTH_BASE_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const fullPath = path.join(AUTH_BASE_DIR, entry.name);
+          if (!searchDirs.includes(fullPath)) searchDirs.push(fullPath);
+        }
+      }
+    }
+  } catch { }
+
+  // 2. البحث عن ملف التعيين العكسي lid-mapping-<lid>_reverse.json
+  for (const sDir of searchDirs) {
+    const reverseFile = path.join(sDir, `lid-mapping-${cleanLid}_reverse.json`);
+    if (fs.existsSync(reverseFile)) {
+      try {
+        const content = JSON.parse(fs.readFileSync(reverseFile, 'utf8'));
+        const resolvedPhone = String(content || '').replace(/\D/g, '');
+        if (resolvedPhone) {
+          lidToPhoneCache.set(cleanLid, resolvedPhone);
+          phoneToLidCache.set(resolvedPhone, cleanLid);
+          return resolvedPhone;
+        }
+      } catch { }
+    }
+  }
+
+  // 3. البحث في ملفات التعيين المباشر lid-mapping-<phone>.json
+  for (const sDir of searchDirs) {
+    try {
+      const files = fs.readdirSync(sDir);
+      for (const f of files) {
+        if (f.startsWith('lid-mapping-') && !f.endsWith('_reverse.json') && f.endsWith('.json')) {
+          const fPhone = f.replace(/^lid-mapping-/, '').replace(/\.json$/, '').replace(/\D/g, '');
+          try {
+            const fContent = JSON.parse(fs.readFileSync(path.join(sDir, f), 'utf8'));
+            const fLid = String(fContent || '').replace(/\D/g, '');
+            if (fLid && fPhone) {
+              lidToPhoneCache.set(fLid, fPhone);
+              phoneToLidCache.set(fPhone, fLid);
+              if (fLid === cleanLid) return fPhone;
+            }
+          } catch { }
+        }
+      }
+    } catch { }
+  }
+
+  // 4. فحص creds.json للجلسات النشطة (me.lid -> me.id)
+  for (const sDir of searchDirs) {
+    const credsFile = path.join(sDir, 'creds.json');
+    if (fs.existsSync(credsFile)) {
+      try {
+        const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+        const myLid = (creds?.me?.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        const myPhone = (creds?.me?.id || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (myLid && myPhone) {
+          lidToPhoneCache.set(myLid, myPhone);
+          phoneToLidCache.set(myPhone, myLid);
+          if (myLid === cleanLid) return myPhone;
+        }
+      } catch { }
+    }
+  }
+
+  return null;
+}
+
+export function resolvePhoneToLid(phone, preferredSessionDir = null) {
+  if (!phone) return null;
+  const cleanPhone = String(phone).replace(/\D/g, '');
+  if (!cleanPhone) return null;
+
+  if (phoneToLidCache.has(cleanPhone)) {
+    return phoneToLidCache.get(cleanPhone);
+  }
+
+  const searchDirs = [];
+  if (preferredSessionDir && fs.existsSync(preferredSessionDir)) {
+    searchDirs.push(preferredSessionDir);
+  }
+  try {
+    if (fs.existsSync(AUTH_BASE_DIR)) {
+      const entries = fs.readdirSync(AUTH_BASE_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const fullPath = path.join(AUTH_BASE_DIR, entry.name);
+          if (!searchDirs.includes(fullPath)) searchDirs.push(fullPath);
+        }
+      }
+    }
+  } catch { }
+
+  for (const sDir of searchDirs) {
+    const fFile = path.join(sDir, `lid-mapping-${cleanPhone}.json`);
+    if (fs.existsSync(fFile)) {
+      try {
+        const content = JSON.parse(fs.readFileSync(fFile, 'utf8'));
+        const resolvedLid = String(content || '').replace(/\D/g, '');
+        if (resolvedLid) {
+          phoneToLidCache.set(cleanPhone, resolvedLid);
+          lidToPhoneCache.set(resolvedLid, cleanPhone);
+          return resolvedLid;
+        }
+      } catch { }
+    }
+  }
+
+  return null;
+}
+
 // استكشاف عناوين الـ IP الخاصة بالشبكة المحلية
 function getLocalNetworkIps() {
   const interfaces = os.networkInterfaces();
@@ -184,8 +317,11 @@ function getLocalNetworkIps() {
 function formatWhatsAppNumber(phone) {
   let clean = String(phone || '').replace(/\D/g, '');
   if (!clean) return null;
-  if (clean.startsWith('01') && clean.length === 11) {
-    clean = '2' + clean; // الأرقام المصرية
+  if (clean.startsWith('00')) clean = clean.replace(/^00+/, '');
+  if (clean.startsWith('01')) {
+    clean = '2' + clean; // الأرقام المصرية بكافة أطوالها
+  } else if (clean.startsWith('1') && (clean.length === 10 || clean.length === 11)) {
+    clean = '20' + clean;
   }
   return `${clean}@s.whatsapp.net`;
 }
@@ -249,8 +385,8 @@ class WhatsAppSession {
 
     try {
       if (this.sock) {
-        try { this.sock.ev.removeAllListeners(); } catch {}
-        try { this.sock.end(undefined); } catch {}
+        try { this.sock.ev.removeAllListeners(); } catch { }
+        try { this.sock.end(undefined); } catch { }
         this.sock = null;
       }
 
@@ -274,7 +410,7 @@ class WhatsAppSession {
       try {
         const fetched = await fetchLatestBaileysVersion();
         if (fetched?.version) waVersion = fetched.version;
-      } catch {}
+      } catch { }
 
       const sessionBrowserName = this.sessionId.startsWith('branch_')
         ? `Pharmacy Branch (${this.sessionId.replace('branch_', '')})`
@@ -297,6 +433,106 @@ class WhatsAppSession {
       });
 
       this.sock.ev.on('creds.update', saveCreds);
+
+      // 📡 [Falcon Sentinel] الاستماع للرسائل الواردة وتوجيه أوامر المطور (WhatsApp Dev CLI)
+      this.sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (type !== 'notify' || !messages || !messages.length) return;
+        for (const msg of messages) {
+          try {
+            if (!msg.message || msg.key.fromMe) continue;
+
+            // 1. استبعاد تام لرسائل الحالات والإعلانات الجماعية (WhatsApp Status & Broadcast)
+            const senderJid = msg.key.remoteJid || '';
+            if (!senderJid || senderJid === 'status@broadcast' || senderJid.endsWith('@broadcast')) {
+              continue;
+            }
+
+            const rawMsg = msg.message;
+            const text = rawMsg?.conversation ||
+              rawMsg?.extendedTextMessage?.text ||
+              rawMsg?.ephemeralMessage?.message?.extendedTextMessage?.text ||
+              rawMsg?.ephemeralMessage?.message?.conversation ||
+              rawMsg?.viewOnceMessage?.message?.extendedTextMessage?.text ||
+              rawMsg?.viewOnceMessageV2?.message?.extendedTextMessage?.text ||
+              '';
+
+            const trimmed = String(text || '').trim();
+            if (!trimmed) continue;
+
+            // استخراج وتطبيع الكلمة الأولى بمرونة تامة (تدعم "! status" أو "status!" أو "!audit:")
+            const normalized = trimmed.replace(/^[\s!#\/:]+|[\s!#\/:]+$/g, '');
+            const firstWord = (normalized.split(/\s+/)[0] || '').toLowerCase();
+
+            const isPrefixed = trimmed.startsWith('!') || trimmed.startsWith('#') || trimmed.startsWith('/');
+            const isSuffixed = trimmed.endsWith('!') || trimmed.endsWith('#') || trimmed.endsWith('/');
+            const devKeywords = [
+              'status', 'audit', 'check', 'help', 'restart', 'mute', 'unmute', 'logs', 'purge',
+              'حالة', 'فحص', 'مساعدة', 'إعادة_تشغيل', 'صمت', 'تنبيه', 'سجل', 'تطهير'
+            ];
+            const isDevKeyword = devKeywords.includes(firstWord);
+
+            if (!isPrefixed && !isSuffixed && !isDevKeyword) continue;
+
+            const participant = msg.key.participant || msg.participant || '';
+            const rawSender = (participant ? participant.split('@')[0] : senderJid.split('@')[0]) || '';
+            const rawId = rawSender.split(':')[0].replace(/\D/g, '');
+            const isLid = senderJid.endsWith('@lid') || (participant && participant.endsWith('@lid'));
+
+            let senderPhone = rawId;
+            let senderLid = isLid ? rawId : '';
+
+            // إذا كان المعرف عبارة عن LID أو رقماً طويلاً، نقوم بحله فوراً إلى رقم الهاتف الحقيقي
+            if (isLid || rawId.length >= 14) {
+              const resolved = resolveLidToPhone(rawId, this.sessionDir);
+              if (resolved) {
+                senderPhone = resolved;
+                senderLid = rawId;
+              }
+            }
+
+            console.log(`[Dev CLI Inbound] Session: ${this.sessionId}, from: ${senderPhone} (LID: ${senderLid || 'none'}, JID: ${senderJid}), text: "${trimmed}"`);
+
+            // توجيه الأمر إلى محرك الصقر السيادي على خادم الباك إند
+            const sentinelUrls = [
+              'http://hr-backend-server:5000/api/sentinel/wa-incoming',
+              'http://127.0.0.1:5000/api/sentinel/wa-incoming',
+              'http://localhost:5000/api/sentinel/wa-incoming'
+            ];
+
+            for (const sUrl of sentinelUrls) {
+              try {
+                const resp = await fetch(sUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    sessionId: this.sessionId,
+                    senderPhone,
+                    senderLid,
+                    senderJid,
+                    message: trimmed
+                  }),
+                  signal: AbortSignal.timeout(12000)
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (resp.ok && data.reply) {
+                  try {
+                    await this.sock.sendMessage(senderJid, { text: data.reply }, { quoted: msg });
+                  } catch {
+                    // في حال تعذر الاقتباس لأي سبب، يتم الإرسال المباشر لضمان وصول الرد
+                    await this.sock.sendMessage(senderJid, { text: data.reply });
+                  }
+                  console.log(`[Dev CLI Reply] ✅ Sent command response to ${senderJid}`);
+                  break;
+                }
+              } catch (fetchErr) {
+                console.warn(`[Dev CLI Fetch Warning] Failed trying ${sUrl}:`, fetchErr.message);
+              }
+            }
+          } catch (cmdErr) {
+            console.warn(`[WhatsApp:${this.sessionId}] Dev CLI command error:`, cmdErr.message);
+          }
+        }
+      });
 
       this.sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
@@ -400,10 +636,10 @@ class WhatsAppSession {
   async restart() {
     try {
       if (this.sock) {
-        try { this.sock.ev.removeAllListeners(); } catch {}
-        try { this.sock.end(undefined); } catch {}
+        try { this.sock.ev.removeAllListeners(); } catch { }
+        try { this.sock.end(undefined); } catch { }
       }
-    } catch {}
+    } catch { }
     this.sock = null;
     this.status = 'CONNECTING';
     this.isConnecting = false;
@@ -415,12 +651,12 @@ class WhatsAppSession {
   async logout() {
     try {
       if (this.sock) {
-        try { this.sock.ev.removeAllListeners(); } catch {}
+        try { this.sock.ev.removeAllListeners(); } catch { }
         await Promise.race([
-          this.sock.logout().catch(() => {}),
+          this.sock.logout().catch(() => { }),
           new Promise((resolve) => setTimeout(resolve, 1500))
         ]);
-        try { this.sock.end(undefined); } catch {}
+        try { this.sock.end(undefined); } catch { }
       }
     } catch (err) {
       console.warn(`[WhatsApp:${this.sessionId}] Logout cleanup warning:`, err.message);
@@ -442,10 +678,10 @@ class WhatsAppSession {
   async forceReset() {
     try {
       if (this.sock) {
-        try { this.sock.ev.removeAllListeners(); } catch {}
-        try { this.sock.end(undefined); } catch {}
+        try { this.sock.ev.removeAllListeners(); } catch { }
+        try { this.sock.end(undefined); } catch { }
       }
-    } catch {}
+    } catch { }
     this.sock = null;
     this.status = 'CONNECTING';
     this.phone = '';
@@ -700,7 +936,7 @@ async function resolveImageBuffer(input) {
     if (trimmed.length > 100 && !trimmed.includes(' ') && !trimmed.startsWith('{')) {
       try {
         return Buffer.from(trimmed, 'base64');
-      } catch {}
+      } catch { }
     }
   }
   return null;
@@ -722,8 +958,9 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
   let usedFallback = false;
 
   // في حال كانت جلسة الفرع أو المشتريات غير متصلة، نتحقق فوراً من توفر جلسة الإدارة العامة (hr_main) كاحتياطي فقط إذا لم يُطلب strictSession
+  // حظر قاطع: جلسة مطور النظام السيادي (dev_master) معزولة تماماً ولا ترتد نهائياً إلى واتساب الإدارة (hr_main)
   if (!strictSession && (activeSession.status !== 'CONNECTED' || !activeSession.sock)) {
-    if (sId !== 'hr_main') {
+    if (sId !== 'hr_main' && sId !== 'dev_master') {
       const hrSession = sessionRegistry.get('hr_main');
       if (hrSession && hrSession.status === 'CONNECTED' && hrSession.sock) {
         console.log(`[WhatsApp] 🔄 Session (${sId}) is not connected. Automatically falling back to backup session (hr_main)...`);
@@ -737,7 +974,7 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
   if (activeSession.status !== 'CONNECTED' || !activeSession.sock) {
     const sessionLabel = sId.startsWith('branch_')
       ? `فرع الصيدلية (#${sId.replace('branch_', '')})`
-      : (sId === 'procurement' ? 'إدارة المشتريات' : 'إدارة الـ HR');
+      : (sId === 'procurement' ? 'إدارة المشتريات' : (sId === 'dev_master' ? 'مطور المنظومة السيادي (dev_master)' : 'إدارة الـ HR'));
 
     return res.status(503).json({
       success: false,
@@ -789,7 +1026,7 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
       await activeSession.sock.sendPresenceUpdate('composing', jid);
       await new Promise((resolve) => setTimeout(resolve, 1200));
       await activeSession.sock.sendPresenceUpdate('paused', jid);
-    } catch {}
+    } catch { }
 
     let sent;
     if (pdfBuffer) {
@@ -1001,8 +1238,8 @@ server.on('error', async (err) => {
           process.exit(0);
         }
       });
-      testReq.on('error', () => {});
-    } catch {}
+      testReq.on('error', () => { });
+    } catch { }
   } else {
     console.error('[WhatsApp Gateway Server Error]:', err);
   }

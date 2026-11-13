@@ -34,25 +34,62 @@ export function getDeviceDetails() {
 }
 
 // جلب الـ IP الحالي للجهاز من خدمة خفيفة وموثوقة مع التخزين المؤقت
-let cachedIp = null;
+let cachedIp = (typeof localStorage !== 'undefined' ? localStorage.getItem('last_verified_device_ip') : null);
 let lastIpFetch = 0;
 
 export async function fetchCurrentIP() {
-  // استخدام الكاش إن تم الجلب خلال آخر 30 ثانية
-  if (cachedIp && Date.now() - lastIpFetch < 30000) {
+  // استخدام الكاش إن تم الجلب خلال آخر 60 ثانية
+  if (cachedIp && Date.now() - lastIpFetch < 60000) {
     return cachedIp;
   }
 
+  // 1. الأولوية القصوى: استعلام فوري من خادمنا المحلي الداخلي (0-15ms)
   try {
-    const res = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(4000) });
+    const res = await fetch('/api/my-ip', { signal: AbortSignal.timeout(1500) });
+    if (res.ok) {
+      const data = await res.json();
+      const resolved = data.ip || data.clientIp;
+      if (resolved) {
+        cachedIp = resolved;
+        lastIpFetch = Date.now();
+        try { localStorage.setItem('last_verified_device_ip', resolved); } catch {}
+        return cachedIp;
+      }
+    }
+  } catch {
+    // المحاولة عبر نقطة النهاية الموثوقة /api/time
+    try {
+      const res = await fetch('/api/time', { signal: AbortSignal.timeout(1200) });
+      if (res.ok) {
+        const data = await res.json();
+        const resolved = data.clientIp;
+        if (resolved) {
+          cachedIp = resolved;
+          lastIpFetch = Date.now();
+          try { localStorage.setItem('last_verified_device_ip', resolved); } catch {}
+          return cachedIp;
+        }
+      }
+    } catch {}
+  }
+
+  // 2. إذا كنا متصلين بالإنترنت ومسجل IP سابق في المتصفح، نستخدمه فوراً دون إبطاء
+  if (cachedIp) {
+    return cachedIp;
+  }
+
+  // 3. الملاذ الخارجي في حال عدم استجابة الخادم المحلي نهائياً (مهلة قصيرة 1500ms)
+  try {
+    const res = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(1500) });
     if (res.ok) {
       const data = await res.json();
       cachedIp = data.ip;
       lastIpFetch = Date.now();
+      try { localStorage.setItem('last_verified_device_ip', cachedIp); } catch {}
       return cachedIp;
     }
   } catch (err) {
-    console.warn('تعذر جلب الـ IP من الخادم الخارجي، جاري استخدام الفحص المحلي:', err);
+    console.warn('[DeviceAuth] تعذر جلب الـ IP الخارجي، جاري اعتماد المعرف المحلي:', err.message);
   }
 
   return cachedIp || '127.0.0.1 (شبكة محلية)';

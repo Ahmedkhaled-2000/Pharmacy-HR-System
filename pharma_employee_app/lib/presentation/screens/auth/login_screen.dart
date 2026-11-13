@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/device_provisioning_service.dart';
+import '../../../main.dart';
 import '../../providers/auth_provider.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
@@ -15,6 +17,20 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _passwordController = TextEditingController();
   bool _obscurePassword = true;
   String? _localError;
+  ProvisionedCompanyInfo? _provisionedCompany;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProvisionedCompany();
+  }
+
+  Future<void> _loadProvisionedCompany() async {
+    final comp = await DeviceProvisioningService.instance.getProvisionedCompany();
+    if (mounted) {
+      setState(() => _provisionedCompany = comp);
+    }
+  }
 
   @override
   void dispose() {
@@ -41,6 +57,50 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     setState(() => _localError = null);
     // التوجيه يدار تلقائياً عبر AppAuthGate
     await ref.read(authProvider.notifier).loginWithBiometrics();
+  }
+
+  Future<void> _showUnpairConfirmation() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: const [
+            Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 26),
+            SizedBox(width: 8),
+            Text('إلغاء ربط الجهاز؟', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          ],
+        ),
+        content: const Text(
+          'سيتم حذف اقتران هذا الجهاز مع الصيدلية الحالية، وسيتطلب الأمر مسح رمز QR جديد أو إدخال كود اقتران من المطور للعمل مرة أخرى.',
+          style: TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('إلغاء', style: TextStyle(color: Colors.grey)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            child: const Text('نعم، فك الارتباط', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      await DeviceProvisioningService.instance.unpairDevice();
+      if (!mounted) return;
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const PharmaEmployeeApp()),
+        (route) => false,
+      );
+    }
   }
 
   @override
@@ -127,7 +187,56 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                       color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
                     ),
                   ),
-                  const SizedBox(height: 32),
+
+                  // 🏢 شارة المؤسسة / الصيدلية المربوطة بالجهاز
+                  if (_provisionedCompany != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF064E3B) : const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: isDark ? const Color(0xFF047857) : const Color(0xFFA7F3D0),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.business_rounded, size: 16, color: Color(0xFF059669)),
+                          const SizedBox(width: 6),
+                          Text(
+                            _provisionedCompany!.name,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.bold,
+                              color: isDark ? Colors.white : const Color(0xFF065F46),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: const Color(0xFFD1FAE5)),
+                            ),
+                            child: Text(
+                              _provisionedCompany!.code,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w900,
+                                color: Color(0xFF047857),
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+
+                  const SizedBox(height: 24),
 
                   // بطاقة الإدخال
                   Container(
@@ -324,6 +433,18 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                       ),
                     ),
                   ),
+
+                  if (_provisionedCompany != null) ...[
+                    const SizedBox(height: 12),
+                    TextButton.icon(
+                      onPressed: _showUnpairConfirmation,
+                      icon: const Icon(Icons.phonelink_erase_rounded, size: 15, color: Colors.grey),
+                      label: const Text(
+                        'إلغاء ربط الجهاز أو تغيير المؤسسة',
+                        style: TextStyle(fontSize: 11, color: Colors.grey, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

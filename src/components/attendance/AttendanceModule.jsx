@@ -38,6 +38,7 @@ export default function AttendanceModule({
   const [selectedBranch, setSelectedBranch] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedPunchEmp, setSelectedPunchEmp] = useState(null);
+  const [isSecondmentRadarOpen, setIsSecondmentRadarOpen] = useState(true);
 
   // Default active cycle from orgSettings or fallback to current month
   const autoActiveCycle = useMemo(() => {
@@ -173,33 +174,71 @@ export default function AttendanceModule({
   const employees = state.employees || [];
   const branches = state.branches || [];
 
-  const filteredEmployees = employees.filter((emp) => {
-    if (!isEmployeeActive(emp)) return false;
-    if (selectedBranch) {
-      const matchPrimary = isBranchMatch(emp.branchId, { id: selectedBranch });
-      const matchDetails = emp.branchesDetails && emp.branchesDetails.some((bd) => isBranchMatch(bd.branchId, { id: selectedBranch }));
-      const hasShiftsInBranch = (state.shifts || []).some(s => {
-        if (!s || !s.date || !activePeriodFilter(s.date)) return false;
-        if (s.status === 'cancelled' || s.isCancelled) return false;
-        const sEmpId = String(s.employeeId || '');
-        const sEmpCode = String(s.employeeCode || '');
-        const eId = String(emp.id || '');
-        const eCode = String(emp.code || '');
-        const isMatchEmp = (eId && (sEmpId === eId || sEmpCode === eId)) || (eCode && (sEmpId === eCode || sEmpCode === eCode));
-        if (!isMatchEmp) return false;
-        return isBranchMatch(s.branchId, { id: selectedBranch });
-      });
-      if (!matchPrimary && !matchDetails && !hasShiftsInBranch) return false;
+  // ⚡ تسريع فائق: فهرسة مسبقة للورديات والطلبات حسب الموظف O(1) لمنع تكرار مئات آلاف العمليات O(N*M)
+  const shiftsByEmpIdMap = useMemo(() => {
+    const map = new Map();
+    for (const s of state.shifts || []) {
+      if (!s || s.status === 'cancelled' || s.isCancelled) continue;
+      const k1 = s.employeeId ? String(s.employeeId) : null;
+      const k2 = s.employeeCode ? String(s.employeeCode) : null;
+      if (k1) {
+        if (!map.has(k1)) map.set(k1, []);
+        map.get(k1).push(s);
+      }
+      if (k2 && k2 !== k1) {
+        if (!map.has(k2)) map.set(k2, []);
+        map.get(k2).push(s);
+      }
     }
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const matchName = emp.name?.toLowerCase().includes(q);
-      const matchNickname = emp.nickname?.toLowerCase().includes(q);
-      const matchCode = emp.code?.includes(q);
-      if (!matchName && !matchNickname && !matchCode) return false;
+    return map;
+  }, [state.shifts]);
+
+  const requestsByEmpIdMap = useMemo(() => {
+    const map = new Map();
+    for (const r of state.requests || []) {
+      if (!r || r.status === 'cancelled' || r.isCancelled || r.status === 'rejected') continue;
+      const k1 = r.employeeId ? String(r.employeeId) : (r.empId ? String(r.empId) : null);
+      const k2 = r.employeeCode ? String(r.employeeCode) : null;
+      if (k1) {
+        if (!map.has(k1)) map.set(k1, []);
+        map.get(k1).push(r);
+      }
+      if (k2 && k2 !== k1) {
+        if (!map.has(k2)) map.set(k2, []);
+        map.get(k2).push(r);
+      }
     }
-    return true;
-  });
+    return map;
+  }, [state.requests]);
+
+  const filteredEmployees = useMemo(() => {
+    const q = searchQuery ? searchQuery.trim().toLowerCase() : '';
+    const targetBranchObj = selectedBranch ? { id: selectedBranch } : null;
+
+    return employees.filter((emp) => {
+      if (!isEmployeeActive(emp)) return false;
+      if (selectedBranch) {
+        const matchPrimary = isBranchMatch(emp.branchId, targetBranchObj);
+        const matchDetails = emp.branchesDetails && emp.branchesDetails.some((bd) => isBranchMatch(bd.branchId, targetBranchObj));
+        const empShifts = shiftsByEmpIdMap.get(String(emp.id)) || (emp.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || [];
+        const hasShiftsInBranch = empShifts.some(s => s && s.date && activePeriodFilter(s.date) && isBranchMatch(s.branchId, targetBranchObj));
+        const isSecondedToBranch = (state?.secondments || []).some(sec => {
+          if (!sec || sec.status === 'RECALLED' || sec.status === 'CANCELLED' || sec.isDeleted) return false;
+          const isEmp = String(sec.employeeId) === String(emp.id) || (emp.code && String(sec.employeeCode) === String(emp.code));
+          if (!isEmp) return false;
+          return isBranchMatch(sec.targetBranchId, targetBranchObj);
+        });
+        if (!matchPrimary && !matchDetails && !hasShiftsInBranch && !isSecondedToBranch) return false;
+      }
+      if (q) {
+        const matchName = emp.name?.toLowerCase().includes(q);
+        const matchNickname = emp.nickname?.toLowerCase().includes(q);
+        const matchCode = emp.code?.includes(q);
+        if (!matchName && !matchNickname && !matchCode) return false;
+      }
+      return true;
+    });
+  }, [employees, selectedBranch, searchQuery, shiftsByEmpIdMap, activePeriodFilter]);
 
   const manualFilteredEmployees = useMemo(() => {
     return employees.filter(isEmployeeActive).filter((emp) => {
@@ -227,6 +266,104 @@ export default function AttendanceModule({
       branches: state.branches || []
     });
   }, [manualEmpId, manualDate, manualInTime, manualOutTime, manualBranchId, employees, state]);
+
+  // 📡 المقترح 3: رادار التواجد اللحظي للمنتدبين بالصيدليات اليوم (Live Secondment Presence Radar)
+  const activeSecondmentsToday = useMemo(() => {
+    const todayStr = getRealTodayStr();
+    const d = new Date();
+    const currentMinutes = d.getHours() * 60 + d.getMinutes();
+    const weekdaysEnToAr = {
+      0: 'الأحد', 1: 'الاثنين', 2: 'الثلاثاء', 3: 'الأربعاء', 4: 'الخميس', 5: 'الجمعة', 6: 'السبت'
+    };
+    const dayName = weekdaysEnToAr[d.getDay()];
+
+    const list = (state?.secondments || []).filter((sec) => {
+      if (!sec || sec.status === 'RECALLED' || sec.status === 'CANCELLED' || sec.isDeleted) return false;
+      if (sec.assignmentType === 'permanent_transfer') return false;
+      if (sec.status === 'TRANSFERRED' || sec.status === 'EXPIRED') return false;
+      const sDate = sec.startDate || '';
+      const eDate = sec.endDate || '';
+      if (sDate && sDate > todayStr) return false;
+      if (eDate && eDate < todayStr) return false;
+      return true;
+    });
+
+    return list.map((sec) => {
+      const emp = employees.find((e) => String(e.id) === String(sec.employeeId) || (sec.employeeCode && String(e.code) === String(sec.employeeCode)));
+      const homeBranch = branches.find((b) => isBranchMatch(sec.homeBranchId || emp?.branchId, b));
+      const targetBranch = branches.find((b) => isBranchMatch(sec.targetBranchId, b));
+
+      const activeShift = (state.activeShifts || []).find((as) => {
+        if (!as) return false;
+        return String(as.employeeId) === String(emp?.id) || (emp?.code && String(as.employeeCode) === String(emp.code));
+      });
+
+      const empShifts = shiftsByEmpIdMap.get(String(emp?.id)) || (emp?.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || [];
+      const todayHostShift = empShifts.find((s) => s && s.date === todayStr && isBranchMatch(s.branchId, targetBranch));
+      const todayHomeShift = empShifts.find((s) => s && s.date === todayStr && isBranchMatch(s.branchId, homeBranch));
+
+      const daySched = sec.schedule?.[dayName] || {};
+      const scheduledStart = daySched.start || '09:00';
+      const scheduledEnd = daySched.end || '17:00';
+      const isOffDay = daySched.isOff || daySched.type === 'off';
+
+      let presenceStatus = 'pending';
+      let statusLabel = 'بانتظار الحضور';
+      let statusColor = '#f59e0b';
+      let punchTime = null;
+
+      if (isOffDay) {
+        presenceStatus = 'rest';
+        statusLabel = 'راحة أسبوعية بالانتداب';
+        statusColor = '#64748b';
+      } else if (activeShift && isBranchMatch(activeShift.branchId, targetBranch)) {
+        presenceStatus = 'active_host';
+        statusLabel = '🟢 حاضر الآن بالفرع المستضيف';
+        statusColor = '#16a34a';
+        punchTime = activeShift.timeIn || activeShift.startTime;
+      } else if (activeShift && isBranchMatch(activeShift.branchId, homeBranch)) {
+        presenceStatus = 'active_home';
+        statusLabel = '🔵 حاضر بالفرع الأساسي (تغطية)';
+        statusColor = '#0284c7';
+        punchTime = activeShift.timeIn || activeShift.startTime;
+      } else if (todayHostShift) {
+        presenceStatus = 'completed';
+        statusLabel = '✅ أتم ورديته بالفرع المستضيف';
+        statusColor = '#059669';
+        punchTime = `${todayHostShift.timeIn || ''} - ${todayHostShift.timeOut || ''}`;
+      } else {
+        const [shH, shM] = scheduledStart.split(':').map(Number);
+        const schedMinutes = (shH || 0) * 60 + (shM || 0);
+        if (currentMinutes > schedMinutes + 30) {
+          presenceStatus = 'delayed';
+          statusLabel = '⚠️ متأخر عن موعد الحضور';
+          statusColor = '#dc2626';
+        } else {
+          presenceStatus = 'upcoming';
+          statusLabel = '⏱️ لم يحضر بعد (الوردية قادمة)';
+          statusColor = '#d97706';
+        }
+      }
+
+      return {
+        sec,
+        emp,
+        empName: emp?.name || sec.employeeName,
+        empCode: emp?.code || sec.employeeCode || '—',
+        empPhone: emp?.phone || sec.employeePhone || '',
+        homeBranchName: homeBranch?.name || sec.homeBranchName || 'الفرع الأساسي',
+        targetBranchName: targetBranch?.name || sec.targetBranchName || 'الفرع المستضيف',
+        targetBranchPhone: targetBranch?.phone || targetBranch?.whatsapp_phone || '',
+        scheduledStart,
+        scheduledEnd,
+        isOffDay,
+        presenceStatus,
+        statusLabel,
+        statusColor,
+        punchTime
+      };
+    });
+  }, [state?.secondments, state?.activeShifts, employees, branches, shiftsByEmpIdMap]);
 
   const handleAddManualPunch = async (e) => {
     e.preventDefault();
@@ -313,9 +450,9 @@ export default function AttendanceModule({
         isAdminCreated: true,
         adminApproved: true,
         acknowledgedByAdmin: true,
-        note: (manualNotes.trim() ? manualNotes.trim() + ' | ' : '') + 
-              (bH > 0 ? `تسجيل بصمة يدوية من الأدمن (بريك: ${bH} س)` : 'تسجيل بصمة يدوية من الأدمن') +
-              (overtimeHours > 0 ? ` (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)` : ''),
+        note: (manualNotes.trim() ? manualNotes.trim() + ' | ' : '') +
+          (bH > 0 ? `تسجيل بصمة يدوية من الأدمن (بريك: ${bH} س)` : 'تسجيل بصمة يدوية من الأدمن') +
+          (overtimeHours > 0 ? ` (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)` : ''),
         statusLabel: overtimeHours > 0 ? 'تسجيل يدوي (مع إضافي معتمد)' : 'تسجيل يدوي',
         excludeDailyAllowance: !includeDailyAllowance,
         createdAt: new Date().toISOString()
@@ -323,7 +460,7 @@ export default function AttendanceModule({
 
       const updatedShifts = [newPunch, ...(state.shifts || [])];
       let updatedState = { ...state, shifts: updatedShifts };
-      
+
       // Auto-recalculate employee lateness via unified reconciliation engine
       const { updatedState: reconState } = reconcileEmployeeScheduleOrPunchChange({
         employeeId: manualEmpId,
@@ -841,25 +978,20 @@ export default function AttendanceModule({
             ) : (
               filteredEmployees.map((emp) => {
                 const b = branches.find((br) => br.id === emp.branchId);
-                const empPunches = (state.shifts || []).filter((p) => {
-                  if (p.status === 'cancelled' || p.isCancelled) return false;
-                  const isMatch = String(p.employeeId) === String(emp.id) || String(p.employeeCode) === String(emp.code);
-                  return isMatch && activePeriodFilter(p.date);
-                });
+                const empShiftsAll = shiftsByEmpIdMap.get(String(emp.id)) || (emp.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || [];
+                const empPunches = empShiftsAll.filter((p) => activePeriodFilter(p.date));
 
                 // فحص إجازة الموظف المعتمدة لليوم
                 const todayStrNow = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
                 const approvedLeaveToday = getEmployeeCurrentApprovedLeave(emp, todayStrNow, state);
-                const hasActualPunchToday = (state.shifts || []).some(s =>
-                  (String(s.employeeId) === String(emp.id) || String(s.employeeCode) === String(emp.code)) &&
+                const hasActualPunchToday = empShiftsAll.some(s =>
                   s.date === todayStrNow &&
                   Boolean(s.timeIn && s.timeIn !== '—') &&
                   s.status !== 'cancelled' && !s.isCancelled
                 );
 
                 // فحص ما إذا كان الموظف لديه بصمة حضور نشطة اليوم أو وردية ليلية عابرة لمنتصف الليل حقيقية (Live Active Shift)
-                const openShiftInShifts = (state.shifts || []).find(s => {
-                  if (String(s.employeeId) !== String(emp.id) && String(s.employeeCode) !== String(emp.code)) return false;
+                const openShiftInShifts = empShiftsAll.find(s => {
                   if (s.status === 'cancelled' || s.isCancelled || s.status === 'completed') return false;
                   if (!s.timeIn || s.timeIn === '—') return false;
                   const hasTimeOut = Boolean(s.timeOut && s.timeOut !== '—' && s.timeOut !== '' && s.timeOut !== 'قيد العمل الآن');
@@ -902,11 +1034,57 @@ export default function AttendanceModule({
                 const totalShiftsCount = validPunches.length + (hasLiveShift && !hasLiveAlreadyInValidPunches ? 1 : 0);
                 const manualCount = getEmployeeManualPunchesCount(emp.id, state, activePeriodFilter);
 
+                // احتساب الإجازات مدفوعة الأجر المعتمدة للموظف في الفترة لضمان اتساق الساعات الإجمالية
+                const empReqsAll = requestsByEmpIdMap.get(String(emp.id)) || (emp.code ? requestsByEmpIdMap.get(String(emp.code)) : null) || [];
+                const empPaidLeavesInPeriod = empReqsAll.filter(r => {
+                  if (!r) return false;
+                  if (r.status !== 'approved' && r.adminApproved !== true) return false;
+                  if (r.status === 'cancelled' || r.isCancelled || r.status === 'rejected') return false;
+                  if (r.type !== 'leave' && r.type !== 'annual_leave' && r.type !== 'sick_leave' && (!r.leaveType || r.leaveType === '')) return false;
+                  if (r.leaveType === 'unpaid' || r.type === 'unpaid_leave' || r.isUnpaid === true) return false;
+                  const lDate = r.startDate || r.date;
+                  return lDate && activePeriodFilter(lDate);
+                });
+                const paidLeaveDaysCount = empPaidLeavesInPeriod.length;
+                const paidLeaveHoursSum = paidLeaveDaysCount * (parseFloat(emp.workHoursPerDay || emp.workHours) || 8);
+                const effectiveTotalHours = (parseFloat(totalHours) + paidLeaveHoursSum).toFixed(1);
+
                 return (
                   <tr key={emp.id} style={{ background: hasLiveShift ? 'rgba(236, 253, 245, 0.45)' : 'transparent' }}>
                     <td style={{ fontWeight: '700' }}>{emp.code}</td>
                     <td style={{ fontWeight: '800' }}>
                       {getEmpDisplayName(emp)}
+                      {(() => {
+                        const secToday = (state?.secondments || []).find(s => {
+                          if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
+                          const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+                          if (!isEmp) return false;
+                          const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
+                          const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
+                          return todayStrNow >= sDate && todayStrNow <= eDate;
+                        });
+                        if (!secToday) return null;
+                        const isHostBranch = String(secToday.targetBranchId) === String(b?.id || emp.branchId);
+                        return (
+                          <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                            <span style={{
+                              fontSize: '10.5px',
+                              color: '#0284c7',
+                              background: '#e0f2fe',
+                              border: '1px solid #7dd3fc',
+                              padding: '1px 8px',
+                              borderRadius: '6px',
+                              fontWeight: '800',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px'
+                            }}>
+                              <span>🔄</span>
+                              <span>{isHostBranch ? `منتدب من ${secToday.homeBranchName}` : `منتدب إلى ${secToday.targetBranchName}`}</span>
+                            </span>
+                          </div>
+                        );
+                      })()}
                       {approvedLeaveToday && !hasLiveShift && (
                         <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
                           <span style={{ fontSize: '11px', color: '#0369a1', background: '#e0f2fe', border: '1px solid #7dd3fc', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
@@ -953,7 +1131,9 @@ export default function AttendanceModule({
                     <td>{emp.jobTitle}</td>
                     <td>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                        <span className="badge badge-primary">{totalShiftsCount} وردية</span>
+                        <span className="badge badge-primary">
+                          {totalShiftsCount} وردية{paidLeaveDaysCount > 0 ? ` + ${paidLeaveDaysCount} إجازة` : ''}
+                        </span>
                         {hasLiveShift && (
                           <span style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '6px', fontSize: '10.5px', fontWeight: '800', textAlign: 'center' }}>
                             {isOvernightActive ? 'حضور حي 🌙 عابر لمنتصف الليل' : 'حضور حي'}
@@ -986,7 +1166,12 @@ export default function AttendanceModule({
                       )}
                     </td>
                     <td style={{ color: '#0d9488', fontWeight: '800' }}>
-                      {totalHours} ساعة
+                      {effectiveTotalHours} ساعة
+                      {paidLeaveHoursSum > 0 && (
+                        <span style={{ display: 'block', fontSize: '10px', color: '#047857', fontWeight: 'bold' }}>
+                          (عمل: {totalHours} س + 🌴 إجازات: {paidLeaveHoursSum} س)
+                        </span>
+                      )}
                       {hasLiveShift && (
                         <span style={{ display: 'block', fontSize: '10.5px', color: '#16a34a', fontWeight: 'normal' }}>
                           (+{liveElapsedHours} س جارية)

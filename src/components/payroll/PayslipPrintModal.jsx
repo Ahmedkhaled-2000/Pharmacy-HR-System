@@ -462,14 +462,14 @@ export default function PayslipPrintModal({
   const empCodeStr = String(emp?.code || '');
   const empRoster = (state?.rosters || []).find(
     r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-         (r.month === month || !r.month) && r.status === 'approved'
+      (r.month === month || !r.month) && r.status === 'approved'
   ) || (state?.rosters || []).find(
     r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-         (r.month === month || !r.month)
+      (r.month === month || !r.month)
   ) || (state?.requests || []).find(
     r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-         (r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request') &&
-         (r.month === month || !r.month) && (r.status === 'approved' || r.adminApproved)
+      (r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request') &&
+      (r.month === month || !r.month) && (r.status === 'approved' || r.adminApproved)
   );
 
   const normalizeDateStr = (d) => {
@@ -710,6 +710,11 @@ export default function PayslipPrintModal({
               🔄 وردية متبدلة {row.swappedWithName ? `(بديل عن ${row.swappedWithName})` : ''}
             </span>
           ) : null}
+          {row.isSecondment && (
+            <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
+              🔄 وردية انتداب ({row.targetBranchName || row.branchName || 'فرع الانتداب'})
+            </span>
+          )}
           {restWorkBadge}
           {otBadge}
         </>
@@ -1571,6 +1576,82 @@ export default function PayslipPrintModal({
                 </table>
               </div>
             )}
+
+            {/* 🔄 بيان مستحقات وبدلات فترة الانتداب الرسمية */}
+            {(() => {
+              const secRows = (unifiedTableRows || []).filter(r => r.type === 'shift' && r.isSecondment && !r.isRejectedPhoto);
+              const totalSecH = Math.round(secRows.reduce((sum, r) => sum + (parseFloat(r.totalHours || r.totalShiftHours) || 0), 0) * 100) / 100;
+              const totalSecEarn = Math.round(secRows.reduce((sum, r) => sum + (parseFloat(r.earnings) || 0), 0) * 100) / 100;
+              const targetBName = secRows[0]?.targetBranchName || secRows[0]?.branchName || 'فرع الانتداب';
+              const secRate = secRows[0]?.secondmentHourlyRate || secRows[0]?.shiftRate || secRows[0]?.hourlyRate || 0;
+
+              if (totalSecH <= 0 && secAllowanceAmt <= 0) return null;
+
+              return (
+                <div style={{ marginBottom: '12px', border: '1.5px solid #2563eb', borderRadius: '8px', overflow: 'hidden', background: '#fff' }}>
+                  <div style={{ background: '#eff6ff', padding: '6px 12px', borderBottom: '1.5px solid #2563eb', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontWeight: 800, color: '#1d4ed8', fontSize: '12px' }}>
+                      🔄 بيان مستحقات وبدلات فترة الانتداب الرسمية: <strong>{targetBName}</strong>
+                    </span>
+                    <span style={{ fontSize: '10.5px', color: '#1e40af', fontWeight: 'bold', background: '#dbeafe', padding: '2px 8px', borderRadius: '4px' }}>
+                      معيار أجور الصيدليات المعتمد (/26)
+                    </span>
+                  </div>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px', textAlign: 'center' }}>
+                    <thead>
+                      <tr style={{ background: '#f8fafc', color: '#334155', fontWeight: 800 }}>
+                        <th style={{ padding: '4px', width: '40%' }}>البند المحاسبي المعتمد</th>
+                        <th style={{ padding: '4px', width: '22%' }}>ساعات العمل / التفاصيل</th>
+                        <th style={{ padding: '4px', width: '18%' }}>سعر الساعة المعتمد</th>
+                        <th style={{ padding: '4px', width: '20%' }}>إجمالي الاستحقاق</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td style={{ padding: '4px 8px', border: '1px solid #e2e8f0', fontWeight: 'bold', textAlign: 'right' }}>
+                          مستحقات فترة الانتداب بفرع ({targetBName})
+                        </td>
+                        <td style={{ padding: '4px', border: '1px solid #e2e8f0', fontWeight: 'bold', color: '#1d4ed8' }}>
+                          {fmt(totalSecH)} ساعة ({secRows.length} وردية)
+                        </td>
+                        <td style={{ padding: '4px', border: '1px solid #e2e8f0', fontWeight: 'bold' }}>
+                          {fmt(secRate)} ج.م/س
+                        </td>
+                        <td style={{ padding: '4px', border: '1px solid #e2e8f0', fontWeight: 'bold', color: '#15803d' }}>
+                          {fmt(totalSecEarn)} ج.م
+                        </td>
+                      </tr>
+                      {secAllowanceAmt > 0 && (
+                        <tr style={{ background: '#f0fdf4' }}>
+                          <td style={{ padding: '4px 8px', border: '1px solid #e2e8f0', fontWeight: 'bold', textAlign: 'right' }}>
+                            بدل انتداب إضافي مقرر (تكليف تشغيلي)
+                          </td>
+                          <td style={{ padding: '4px', border: '1px solid #e2e8f0', color: '#64748b' }}>
+                            مقرر الدورة
+                          </td>
+                          <td style={{ padding: '4px', border: '1px solid #e2e8f0', color: '#64748b' }}>
+                            مبلغ مقطوع
+                          </td>
+                          <td style={{ padding: '4px', border: '1px solid #e2e8f0', fontWeight: 'bold', color: '#047857' }}>
+                            +{fmt(secAllowanceAmt)} ج.م
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                    <tfoot>
+                      <tr style={{ background: '#f1f5f9', fontWeight: 800 }}>
+                        <td colspan={3} style={{ padding: '4px 8px', textAlign: 'right', color: '#1e40af' }}>
+                          إجمالي مستحقات وبدلات فترة الانتداب:
+                        </td>
+                        <td style={{ padding: '4px', color: '#1d4ed8', fontSize: '11.5px' }}>
+                          {fmt(totalSecEarn + secAllowanceAmt)} ج.م
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              );
+            })()}
 
             {/* Late Penalties Table (If exists) */}
             {latePenaltyItems.length > 0 && (

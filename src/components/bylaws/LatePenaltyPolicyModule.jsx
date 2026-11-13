@@ -1,3 +1,4 @@
+import { getCycleDateRange } from '../../utils/periodEngine';
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   DEFAULT_LATE_PENALTY_POLICY,
@@ -48,7 +49,7 @@ export default function LatePenaltyPolicyModule({
     try {
       const uStr = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
       if (uStr) return JSON.parse(uStr);
-    } catch {}
+    } catch { }
     return null;
   }, [currentEmpUser, currentEmpId, employees]);
 
@@ -75,6 +76,26 @@ export default function LatePenaltyPolicyModule({
   const [filterTier, setFilterTier] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCycleMonth, setSelectedCycleMonth] = useState(() => {
+    if (monthPicker) return monthPicker;
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
+
+  const effectiveCycleRange = useMemo(() => {
+    return getCycleDateRange(selectedCycleMonth, state.orgSettings);
+  }, [selectedCycleMonth, state.orgSettings]);
+
+  const effectiveCycleFilter = useMemo(() => {
+    if (effectiveCycleRange && effectiveCycleRange.startDate && effectiveCycleRange.endDate) {
+      return (d) => {
+        if (!d) return false;
+        const clean = String(d).slice(0, 10);
+        return clean >= effectiveCycleRange.startDate && clean <= effectiveCycleRange.endDate;
+      };
+    }
+    return (d) => d && String(d).startsWith(selectedCycleMonth);
+  }, [effectiveCycleRange, selectedCycleMonth]);
 
   // Keep filterBranch and filterEmpId in sync with props
   useEffect(() => {
@@ -124,7 +145,7 @@ export default function LatePenaltyPolicyModule({
       return loggedInEmp ? [loggedInEmp] : [];
     }
     if (isBranchManager) {
-      const bObj = (state.branches || []).find((b) => 
+      const bObj = (state.branches || []).find((b) =>
         b && (
           (currentBranchId && String(b.id) === String(currentBranchId)) ||
           (currentBranchId && String(b.code) === String(currentBranchId)) ||
@@ -136,7 +157,7 @@ export default function LatePenaltyPolicyModule({
     }
     // Admin
     if (filterBranch) {
-      const bObj = (state.branches || []).find((b) => 
+      const bObj = (state.branches || []).find((b) =>
         b && (
           String(b.id) === String(filterBranch) ||
           String(b.code) === String(filterBranch) ||
@@ -162,7 +183,7 @@ export default function LatePenaltyPolicyModule({
     (state.lateIncidents || []).forEach((inc) => {
       if (!inc || !inc.date || !inc.employeeId) return;
       if (variableScheduleEmpIds.has(String(inc.employeeId))) return; // معفى تماماً من لائحة التأخيرات
-      if (filterFn && !filterFn(inc.date)) return;
+      if (effectiveCycleFilter && !effectiveCycleFilter(inc.date)) return;
       if (isEmployee) {
         if (String(inc.employeeId) !== String(currentEmpId)) return;
         if (filterBranch && String(inc.branchId) !== String(filterBranch)) return;
@@ -191,9 +212,9 @@ export default function LatePenaltyPolicyModule({
       try {
         const { incidents } = recalculateEmployeeCycleLateness({
           employeeId: emp.id,
-          cycleFilterFn: filterFn,
+          cycleFilterFn: effectiveCycleFilter,
           state,
-          payrollCycleId: monthPicker || 'current'
+          payrollCycleId: selectedCycleMonth
         });
 
         // تجميع تواريخ الوقائع المحسوبة حالياً لهذا الموظف
@@ -201,7 +222,7 @@ export default function LatePenaltyPolicyModule({
 
         // إذا كان لدى الموظف شفتات في الدورة، نحذف أي واقعة قديمة في الـ Map لم تعد موجودة في الحسابات الجديدة
         // (مثلاً: تم تعديل البصمة لتصبح في الموعد diffMinutes <= 0)
-        (state.shifts || []).filter(s => String(s.employeeId) === String(emp.id) && (!filterFn || filterFn(s.date))).forEach(s => {
+        (state.shifts || []).filter(s => String(s.employeeId) === String(emp.id) && (!effectiveCycleFilter || effectiveCycleFilter(s.date))).forEach(s => {
           if (!currentCalculatedDates.has(s.date)) {
             const staleKey = `${emp.id}_${s.date}${s.id ? '_' + s.id : ''}`;
             map.delete(staleKey);
@@ -210,7 +231,7 @@ export default function LatePenaltyPolicyModule({
         });
 
         incidents.forEach((inc) => {
-          if (filterFn && !filterFn(inc.date)) return;
+          if (effectiveCycleFilter && !effectiveCycleFilter(inc.date)) return;
           if (isEmployee) {
             if (filterBranch && String(inc.branchId) !== String(filterBranch)) return;
           } else if (isBranchManager) {
@@ -304,28 +325,40 @@ export default function LatePenaltyPolicyModule({
       return;
     }
     try {
-      let updatedRequests = [...(state.requests || [])];
+      // 🛡️ الحفاظ على وقائع الدورات الأخرى خارج نطاق التصفية المحددة لضمان عدم مسح سجلات الشهور الأخرى
+      const otherCyclesIncidents = (state.lateIncidents || []).filter((inc) => {
+        if (!inc || !inc.date) return false;
+        if (effectiveCycleFilter && effectiveCycleFilter(inc.date)) return false;
+        return true;
+      });
+
+      let currentState = { ...state };
       const allNewIncidents = [];
 
       targetEmployees.forEach((emp) => {
         const res = recalculateEmployeeCycleLateness({
           employeeId: emp.id,
-          cycleFilterFn: filterFn,
-          state,
-          payrollCycleId: monthPicker || 'current'
+          cycleFilterFn: effectiveCycleFilter,
+          state: currentState,
+          payrollCycleId: selectedCycleMonth
         });
         allNewIncidents.push(...res.incidents);
-        updatedRequests = res.updatedRequests;
+        currentState = {
+          ...currentState,
+          requests: res.updatedRequests
+        };
       });
+
+      const finalIncidents = [...otherCyclesIncidents, ...allNewIncidents];
 
       const updatedState = {
         ...state,
-        lateIncidents: allNewIncidents,
-        requests: updatedRequests
+        lateIncidents: finalIncidents,
+        requests: currentState.requests
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState);
+      if (saveState) await saveState(updatedState, undefined, { lateIncidents: finalIncidents, requests: currentState.requests });
 
       showToast?.('✅ تم إعادة احتساب وترتيب تكرارات التأخير بنجاح ومطابقة كافة الجداول الشهرية!');
     } catch (err) {
@@ -351,17 +384,44 @@ export default function LatePenaltyPolicyModule({
     const penaltyAmt = computeLatenessFinancialAmount(overrideDeductionMinutes, emp, selectedIncidentForEdit.branchId);
 
     const performSaveOverride = async () => {
+      const targetDate = selectedIncidentForEdit.date;
+      const isWaivedAction = overrideAction === 'grace' || overrideStatus === 'cancelled';
+
+      // 1. تحصين وتحديث الوردية في state.shifts
+      const updatedShifts = (state.shifts || []).map((s) => {
+        if (!s) return s;
+        const isTargetShift = s.date === targetDate && (
+          String(s.employeeId) === String(selectedIncidentForEdit.employeeId) ||
+          (emp?.code && String(s.employeeCode) === String(emp.code)) ||
+          (selectedIncidentForEdit.shiftId && s.id === selectedIncidentForEdit.shiftId)
+        );
+        if (isTargetShift) {
+          return {
+            ...s,
+            latePenaltyExempt: isWaivedAction,
+            latePenaltyWaived: isWaivedAction,
+            waiveReason: overrideReason.trim() || 'استثناء لائحي بقرار الإدارة',
+            penaltyAmount: isWaivedAction ? 0 : penaltyAmt
+          };
+        }
+        return s;
+      });
+
+      // 2. تحديث واقعة التأخير في state.lateIncidents
       const updatedIncidents = (state.lateIncidents || []).map((inc) => {
         if (inc.id === targetId) {
           return {
             ...inc,
             actionType: overrideAction,
             actionLabel: overrideAction === 'grace' ? 'سماح (استثناء إداري)' : `خصم ${overrideDeductionMinutes} دقيقة`,
-            deductionMinutes: parseFloat(overrideDeductionMinutes) || 0,
-            deductionHours: Math.round(((parseFloat(overrideDeductionMinutes) || 0) / 60) * 100) / 100,
-            penaltyAmount: penaltyAmt,
-            status: overrideStatus,
+            deductionMinutes: isWaivedAction ? 0 : (parseFloat(overrideDeductionMinutes) || 0),
+            deductionHours: isWaivedAction ? 0 : Math.round(((parseFloat(overrideDeductionMinutes) || 0) / 60) * 100) / 100,
+            penaltyAmount: isWaivedAction ? 0 : penaltyAmt,
+            status: isWaivedAction ? 'cancelled' : overrideStatus,
+            isCancelled: isWaivedAction,
+            waived: isWaivedAction,
             overrideReason: overrideReason.trim(),
+            cancellationReason: isWaivedAction ? (overrideReason.trim() || 'استثناء لائحي بقرار الإدارة') : (inc.cancellationReason || ''),
             modifiedBy: {
               userId: resolvedCurrentUser?.id || currentEmpId || 'admin',
               userName: resolvedCurrentUser?.name || 'الإدارة العليا',
@@ -373,17 +433,23 @@ export default function LatePenaltyPolicyModule({
         return inc;
       });
 
-      // Also update associated request in state.requests
+      // 3. تحديث أو إلغاء أي طلب مقترن في state.requests
       const updatedRequests = (state.requests || []).map((r) => {
-        if (r.id === `req_${targetId}`) {
+        if (!r) return r;
+        const isTarget = r.id === `req_${targetId}` || r.id === targetId ||
+          (r.date === targetDate && (String(r.employeeId) === String(selectedIncidentForEdit.employeeId) || (emp?.code && String(r.employeeCode) === String(emp.code))) && (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_')));
+        if (isTarget) {
           return {
             ...r,
-            impactVal: parseFloat(overrideDeductionMinutes) || 0,
-            deductionMinutes: parseFloat(overrideDeductionMinutes) || 0,
-            amount: penaltyAmt,
-            status: overrideStatus === 'cancelled' ? 'cancelled' : 'approved',
-            adminApproved: overrideStatus !== 'cancelled',
-            reason: `${r.reason} [تعديل إداري: ${overrideReason.trim()}]`
+            impactVal: isWaivedAction ? 0 : (parseFloat(overrideDeductionMinutes) || 0),
+            deductionMinutes: isWaivedAction ? 0 : (parseFloat(overrideDeductionMinutes) || 0),
+            amount: isWaivedAction ? 0 : penaltyAmt,
+            status: isWaivedAction ? 'cancelled' : 'approved',
+            isCancelled: isWaivedAction,
+            waived: isWaivedAction,
+            adminApproved: !isWaivedAction,
+            cancellationReason: isWaivedAction ? (overrideReason.trim() || 'استثناء لائحي بقرار الإدارة') : '',
+            reason: `${r.reason || ''} [تعديل إداري: ${overrideReason.trim()}]`
           };
         }
         return r;
@@ -391,12 +457,13 @@ export default function LatePenaltyPolicyModule({
 
       const updatedState = {
         ...state,
+        shifts: updatedShifts,
         lateIncidents: updatedIncidents,
         requests: updatedRequests
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState);
+      if (saveState) await saveState(updatedState, undefined, { shifts: updatedShifts, lateIncidents: updatedIncidents, requests: updatedRequests });
 
       setSelectedIncidentForEdit(null);
       showToast?.('✅ تم حفظ التعديل والاستثناء اللائحي بنجاح');
@@ -414,7 +481,7 @@ export default function LatePenaltyPolicyModule({
           },
           branchName: emp?.branchName,
           source: 'late_penalty'
-        })?.catch?.(() => {});
+        })?.catch?.(() => { });
       }
     };
 
@@ -444,9 +511,9 @@ export default function LatePenaltyPolicyModule({
         employees.forEach((emp) => {
           const res = recalculateEmployeeCycleLateness({
             employeeId: emp.id,
-            cycleFilterFn: filterFn,
+            cycleFilterFn: effectiveCycleFilter,
             state: { ...state, latePenaltyPolicy: policyDraft },
-            payrollCycleId: monthPicker || 'current'
+            payrollCycleId: selectedCycleMonth
           });
           allNewIncidents.push(...res.incidents);
           updatedRequests = res.updatedRequests;
@@ -511,9 +578,9 @@ export default function LatePenaltyPolicyModule({
         employees.forEach((emp) => {
           const res = recalculateEmployeeCycleLateness({
             employeeId: emp.id,
-            cycleFilterFn: filterFn,
+            cycleFilterFn: effectiveCycleFilter,
             state: { ...state, latePenaltyPolicy: DEFAULT_LATE_PENALTY_POLICY },
-            payrollCycleId: monthPicker || 'current'
+            payrollCycleId: selectedCycleMonth
           });
           allNewIncidents.push(...res.incidents);
           updatedRequests = res.updatedRequests;
@@ -580,8 +647,8 @@ export default function LatePenaltyPolicyModule({
               {isEmployee
                 ? `سجل جزاءات وتأخيرات: ${loggedInEmp?.name || ''}`
                 : isBranchManager
-                ? `لائحة وجزاءات التأخير - فرع ${currentBranchName || ''}`
-                : 'لائحة وجزاءات التأخير المستقلة (5 فئات)'}
+                  ? `لائحة وجزاءات التأخير - فرع ${currentBranchName || ''}`
+                  : 'لائحة وجزاءات التأخير المستقلة (5 فئات)'}
             </h2>
             <span style={{
               background: 'rgba(16, 185, 129, 0.2)',
@@ -808,6 +875,16 @@ export default function LatePenaltyPolicyModule({
             gap: '12px',
             alignItems: 'center'
           }}>
+            {/* Month Cycle Filter */}
+            <div className="field" style={{ margin: 0 }}>
+              <label style={{ fontSize: '12px', color: '#0f766e', fontWeight: 'bold' }}>📅 دورة الشهر</label>
+              <input
+                type="month"
+                value={selectedCycleMonth}
+                onChange={(e) => setSelectedCycleMonth(e.target.value)}
+                style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px', border: '1.5px solid #0f766e', background: 'var(--surface)', fontWeight: 'bold', width: '100%' }}
+              />
+            </div>
             {/* Search (For managers & admins) */}
             {!isEmployee && (
               <div className="field" style={{ margin: 0 }}>

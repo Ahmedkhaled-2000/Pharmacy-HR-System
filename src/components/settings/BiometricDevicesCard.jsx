@@ -17,11 +17,16 @@ const bioFetch = async (url, options = {}) => {
   const role = (typeof localStorage !== 'undefined' && localStorage.getItem('app_auth_role')) || 'owner';
   const pass = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_owner_password_snapshot') || localStorage.getItem('app_admin_password_snapshot'))) || 'owner123';
   
+  const tenantKey = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_tenant_storage_key') || localStorage.getItem('company_storage_key'))) || '';
+  const companyId = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_current_company_id') || localStorage.getItem('company_id'))) || '';
+
   const headers = {
     ...(options.headers || {}),
     ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
     'X-App-Role': role,
     'X-App-Password': pass,
+    ...(tenantKey ? { 'X-Tenant-Key': tenantKey } : {}),
+    ...(companyId ? { 'X-Company-Id': companyId } : {}),
   };
   return fetch(targetUrl, { ...options, headers });
 };
@@ -342,6 +347,24 @@ export default function BiometricDevicesCard({ state, showToast }) {
   const [pinSearchTerm, setPinSearchTerm] = useState('');
   const [pinBranchFilter, setPinBranchFilter] = useState('ALL');
 
+  // ⏰ منظومة ضبط وتوقيت وجدولة أجهزة البصمة (Device Clocks & Scheduled Sync)
+  const [timeStatus, setTimeStatus] = useState(null);
+  const [isLoadingTimeStatus, setIsLoadingTimeStatus] = useState(false);
+  const [isApplyingTimeMode, setIsApplyingTimeMode] = useState(false);
+  const [isTestingTimeWhatsApp, setIsTestingTimeWhatsApp] = useState(false);
+  const [isSavingTimeSettings, setIsSavingTimeSettings] = useState(false);
+  const [isSyncingAllTime, setIsSyncingAllTime] = useState(false);
+  const [customDeviceTimes, setCustomDeviceTimes] = useState({}); // sn -> { date: '', time: '' }
+  const [timeWhatsAppPhone, setTimeWhatsAppPhone] = useState('');
+  const [timeWhatsAppNotify, setTimeWhatsAppNotify] = useState(true);
+  const [timeAutoEgyptDst, setTimeAutoEgyptDst] = useState(true);
+  const [timeAutoDriftCorrection, setTimeAutoDriftCorrection] = useState(true);
+  const [scheduledEnabled, setScheduledEnabled] = useState(false);
+  const [scheduledDatetime, setScheduledDatetime] = useState('');
+  const [scheduledMode, setScheduledMode] = useState('winter');
+  const [scheduledDeviceSn, setScheduledDeviceSn] = useState('ALL');
+  const [liveSecondsTicker, setLiveSecondsTicker] = useState(0);
+
   // جلب قائمة الأجهزة
   const fetchDevices = useCallback(async () => {
     try {
@@ -354,6 +377,169 @@ export default function BiometricDevicesCard({ state, showToast }) {
       console.warn('Error fetching biometric devices:', e.message);
     }
   }, []);
+
+  // ⏰ جلب حالة توقيت أجهزة البصمة وإعدادات الجدولة
+  const fetchTimeStatus = useCallback(async () => {
+    setIsLoadingTimeStatus(true);
+    try {
+      const res = await bioFetch('/api/biometrics/time/status');
+      const data = await res.json();
+      if (data.success) {
+        setTimeStatus(data);
+        const cfg = data.config || {};
+        setTimeWhatsAppPhone(cfg.whatsapp_phone || '');
+        setTimeWhatsAppNotify(cfg.whatsapp_notify_on_sync !== false);
+        setTimeAutoEgyptDst(cfg.auto_egypt_dst !== false);
+        setTimeAutoDriftCorrection(cfg.auto_drift_correction !== false);
+        setScheduledEnabled(Boolean(cfg.scheduled_enabled));
+        if (cfg.scheduled_datetime) {
+          const dt = new Date(cfg.scheduled_datetime);
+          const y = dt.getFullYear();
+          const m = String(dt.getMonth() + 1).padStart(2, '0');
+          const d = String(dt.getDate()).padStart(2, '0');
+          const hh = String(dt.getHours()).padStart(2, '0');
+          const mm = String(dt.getMinutes()).padStart(2, '0');
+          setScheduledDatetime(`${y}-${m}-${d}T${hh}:${mm}`);
+        }
+        setScheduledMode(cfg.scheduled_mode || 'winter');
+        setScheduledDeviceSn(cfg.scheduled_device_sn || 'ALL');
+      }
+    } catch (e) {
+      console.warn('Error fetching biometric time status:', e.message);
+    } finally {
+      setIsLoadingTimeStatus(false);
+    }
+  }, []);
+
+  // تطبيق التوقيت الصيفي أو الشتوي
+  const handleApplyTimeMode = async (mode, targetDevice = 'ALL') => {
+    setIsApplyingTimeMode(true);
+    try {
+      const res = await bioFetch('/api/biometrics/time/apply-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, targetDevice })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(data.message || '✅ تم تطبيق نمط التوقيت وإرسال الأوامر بنجاح');
+        await fetchTimeStatus();
+      } else {
+        showToast?.(`❌ ${data.error || 'تعذر تطبيق نمط التوقيت'}`);
+      }
+    } catch (e) {
+      showToast?.('❌ خطأ في الاتصال بالخادم لتطبيق التوقيت');
+    } finally {
+      setIsApplyingTimeMode(false);
+    }
+  };
+
+  // إرسال توقيت وتاريخ مخصص لجهاز معين أو لكافة الأجهزة
+  const handleSetCustomTime = async (targetDevice = 'ALL', customDateTime) => {
+    if (!customDateTime) {
+      showToast?.('⚠️ يرجى تحديد التاريخ والوقت أولاً');
+      return;
+    }
+    try {
+      const res = await bioFetch('/api/biometrics/time/set-custom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetDevice, customDateTime })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(data.message || '✅ تم إرسال أمر الضبط المخصص بنجاح');
+        await fetchTimeStatus();
+      } else {
+        showToast?.(`❌ ${data.error || 'تعذر إرسال التوقيت المخصص'}`);
+      }
+    } catch {
+      showToast?.('❌ تعذر إرسال أمر التوقيت المخصص');
+    }
+  };
+
+  // المزامنة الذرية الشاملة لكافة الأجهزة
+  const handleSyncAllTime = async () => {
+    setIsSyncingAllTime(true);
+    try {
+      const res = await bioFetch('/api/biometrics/time/sync-all', {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(data.message || '✅ تم إرسال أوامر المزامنة لكافة الأجهزة بنجاح');
+        await fetchTimeStatus();
+      } else {
+        showToast?.(`❌ ${data.error || 'تعذر مزامنة الأجهزة'}`);
+      }
+    } catch {
+      showToast?.('❌ خطأ في إرسال أمر المزامنة الذرية');
+    } finally {
+      setIsSyncingAllTime(false);
+    }
+  };
+
+  // حفظ إعدادات الجدولة والتوقيت
+  const handleSaveTimeSettings = async () => {
+    setIsSavingTimeSettings(true);
+    try {
+      let formattedScheduled = null;
+      if (scheduledEnabled && scheduledDatetime) {
+        formattedScheduled = scheduledDatetime.replace('T', ' ') + ':00';
+      }
+      const res = await bioFetch('/api/biometrics/time/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          whatsappPhone: timeWhatsAppPhone,
+          whatsappNotifyOnSync: timeWhatsAppNotify,
+          autoEgyptDst: timeAutoEgyptDst,
+          autoDriftCorrection: timeAutoDriftCorrection,
+          scheduledEnabled,
+          scheduledDatetime: formattedScheduled,
+          scheduledMode,
+          scheduledDeviceSn
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.('✅ تم حفظ إعدادات التوقيت والجدولة بنجاح');
+        await fetchTimeStatus();
+      } else {
+        showToast?.(`❌ ${data.error || 'تعذر حفظ الإعدادات'}`);
+      }
+    } catch {
+      showToast?.('❌ تعذر حفظ إعدادات التوقيت');
+    } finally {
+      setIsSavingTimeSettings(false);
+    }
+  };
+
+  // اختبار إرسال واتساب للرقم المحدد
+  const handleTestTimeWhatsApp = async () => {
+    if (!timeWhatsAppPhone || timeWhatsAppPhone.replace(/\D/g, '').length < 9) {
+      showToast?.('⚠️ يرجى كتابة رقم واتساب صالح أولاً للاختبار (مثال: 010xxxxxxxx)');
+      return;
+    }
+    setIsTestingTimeWhatsApp(true);
+    try {
+      const res = await bioFetch('/api/biometrics/time/whatsapp-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: timeWhatsAppPhone })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(data.message || '✅ تم إرسال رسالة الاختبار بنجاح');
+      } else {
+        showToast?.(`❌ ${data.error || 'تعذر إرسال رسالة واتساب التجريبية'}`);
+      }
+    } catch {
+      showToast?.('❌ تعذر الاتصال بخادم واتساب لإرسال التجربة');
+    } finally {
+      setIsTestingTimeWhatsApp(false);
+    }
+  };
 
   // جلب سجلات البصمات الحية
   const fetchLogs = useCallback(async () => {
@@ -479,6 +665,12 @@ export default function BiometricDevicesCard({ state, showToast }) {
     fetchBranchPins();
     fetchWaConfig();
     fetchAllDeviceUsers();
+    fetchTimeStatus();
+
+    // تشغيل العداد الحي للثواني لتحديث الساعات الرقمية لحظياً
+    const tickerInterval = setInterval(() => {
+      setLiveSecondsTicker(t => t + 1);
+    }, 1000);
 
     // الاستماع لنبض الجهاز ولحظية البصمات عبر Socket.io
     const socket = getSocket();
@@ -538,21 +730,52 @@ export default function BiometricDevicesCard({ state, showToast }) {
         }
       };
 
+      const onTimeSynced = (data) => {
+        showToast?.(`✅ تم تأكيد استلام وضبط التوقيت في الماكينة (${data.serialNumber}) بنجاح!`);
+        fetchTimeStatus();
+      };
+
+      const onTimeModeApplied = () => {
+        fetchTimeStatus();
+      };
+
+      const onScheduledTimeExecuted = (data) => {
+        showToast?.(`🚀 تم تنفيذ أمر التوقيت المجدول للماكينات بنجاح (${data.scheduledMode === 'winter' ? 'توقيت شتوي' : 'توقيت صيفي'})`);
+        fetchTimeStatus();
+      };
+
+      const onTimeSettingsUpdated = () => {
+        fetchTimeStatus();
+      };
+
       socket.on('biometric:device_status', onStatus);
       socket.on('punch:recorded', onPunch);
       socket.on('biometric:template_vaulted', onTemplateVaulted);
       socket.on('biometric:command_ack', onCmdAck);
       socket.on('biometric:device_users_updated', onDeviceUsersUpdated);
+      socket.on('biometric:time_synced', onTimeSynced);
+      socket.on('biometric:time_mode_applied', onTimeModeApplied);
+      socket.on('biometric:scheduled_time_executed', onScheduledTimeExecuted);
+      socket.on('biometric:time_settings_updated', onTimeSettingsUpdated);
 
       return () => {
+        clearInterval(tickerInterval);
         socket.off('biometric:device_status', onStatus);
         socket.off('punch:recorded', onPunch);
         socket.off('biometric:template_vaulted', onTemplateVaulted);
         socket.off('biometric:command_ack', onCmdAck);
         socket.off('biometric:device_users_updated', onDeviceUsersUpdated);
+        socket.off('biometric:time_synced', onTimeSynced);
+        socket.off('biometric:time_mode_applied', onTimeModeApplied);
+        socket.off('biometric:scheduled_time_executed', onScheduledTimeExecuted);
+        socket.off('biometric:time_settings_updated', onTimeSettingsUpdated);
+      };
+    } else {
+      return () => {
+        clearInterval(tickerInterval);
       };
     }
-  }, [fetchDevices, fetchLogs, fetchProfiles, fetchTemplates, fetchDispatchLogs, fetchBranchPins, fetchWaConfig, fetchDeviceUsers, fetchAllDeviceUsers, showToast]);
+  }, [fetchDevices, fetchLogs, fetchProfiles, fetchTemplates, fetchDispatchLogs, fetchBranchPins, fetchWaConfig, fetchDeviceUsers, fetchAllDeviceUsers, fetchTimeStatus, showToast]);
 
   useEffect(() => {
     if (!selectedDeviceSnForUsers && devices.length > 0) {
@@ -1708,6 +1931,39 @@ export default function BiometricDevicesCard({ state, showToast }) {
             }}
           >
             🔌 الأجهزة ({devices.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('deviceTime')}
+            style={{
+              padding: '8px 16px',
+              borderRadius: '9px',
+              border: 'none',
+              cursor: 'pointer',
+              fontWeight: 700,
+              fontSize: '0.88rem',
+              fontFamily: 'Cairo',
+              background: activeSubTab === 'deviceTime' ? '#ffffff' : 'transparent',
+              color: activeSubTab === 'deviceTime' ? '#0d9488' : '#64748b',
+              boxShadow: activeSubTab === 'deviceTime' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px'
+            }}
+          >
+            <span>⏰ توقيت ومزامنة الأجهزة</span>
+            {timeStatus?.activeMode && (
+              <span style={{
+                fontSize: '0.72rem',
+                padding: '2px 7px',
+                borderRadius: '6px',
+                background: timeStatus.activeMode === 'winter' ? '#e0f2fe' : '#fef3c7',
+                color: timeStatus.activeMode === 'winter' ? '#0369a1' : '#b45309',
+                fontWeight: 800
+              }}>
+                {timeStatus.activeMode === 'winter' ? '❄️ شتوي' : '☀️ صيفي'}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -3078,6 +3334,768 @@ export default function BiometricDevicesCard({ state, showToast }) {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* ── ⏰ التبويب الجديد: منظومة إدارة وضبط وجدولة توقيت أجهزة البصمة ── */}
+      {activeSubTab === 'deviceTime' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+
+          {/* 1. البانر الرئيسي: ساعة مصر الرسمية، النمط النشط، وأزرار التحكم الجماعية */}
+          <div style={{
+            background: 'linear-gradient(135deg, #f0fdfa 0%, #e0f2fe 100%)',
+            border: '1px solid #99f6e4',
+            borderRadius: '16px',
+            padding: '22px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '18px',
+            boxShadow: '0 4px 15px rgba(13, 148, 136, 0.06)'
+          }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '1.25rem', fontWeight: 900, color: '#0f766e', fontFamily: 'Cairo' }}>
+                  ⏰ منظومة إدارة وتعديل وجدولة توقيت أجهزة البصمة (ZKTeco Clock Engine)
+                </span>
+                <span style={{
+                  padding: '4px 12px',
+                  borderRadius: '20px',
+                  fontSize: '0.82rem',
+                  fontWeight: 800,
+                  background: timeStatus?.activeMode === 'winter' ? '#dbeafe' : '#fef3c7',
+                  color: timeStatus?.activeMode === 'winter' ? '#1e40af' : '#92400e',
+                  border: `1px solid ${timeStatus?.activeMode === 'winter' ? '#93c5fd' : '#fde68a'}`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}>
+                  {timeStatus?.activeMode === 'winter' ? '❄️ التوقيت الشتوي المعتمد (GMT+2)' : '☀️ التوقيت الصيفي المعتمد (GMT+3)'}
+                </span>
+              </div>
+              <span style={{ fontSize: '0.84rem', color: '#475569' }}>
+                تحكم كامل في التوقيت الصيفي والشتوي، المزامنة الذرية لكافة الفروع، وجدولة الأوامر المستقبلية مع إشعارات واتساب الفورية للإدارة
+              </span>
+            </div>
+
+            {/* ساعة مصر الرقمية الحية (Live Cairo Digital Clock) */}
+            <div style={{
+              background: '#0f172a',
+              border: '2px solid #14b8a6',
+              borderRadius: '14px',
+              padding: '12px 24px',
+              textAlign: 'center',
+              boxShadow: '0 6px 18px rgba(15, 23, 42, 0.25)',
+              minWidth: '220px'
+            }}>
+              <div style={{
+                fontFamily: 'monospace',
+                fontSize: '1.85rem',
+                fontWeight: 900,
+                color: '#2dd4bf',
+                letterSpacing: '2px',
+                direction: 'ltr'
+              }}>
+                {new Date().toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+              </div>
+              <div style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 700, marginTop: '2px' }}>
+                🕒 التوقيت الرسمي لمصر (Cairo Time)
+              </div>
+            </div>
+          </div>
+
+          {/* أزرار الإجراءات السريعة الشاملة (Master Batch Actions) */}
+          <div style={{
+            background: '#ffffff',
+            border: '1px solid #e2e8f0',
+            borderRadius: '14px',
+            padding: '16px 20px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '12px',
+            boxShadow: '0 2px 6px rgba(0,0,0,0.03)'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ fontWeight: 800, color: '#0f172a', fontSize: '0.9rem' }}>⚡ التحكم الجماعي الفوري (كافة الأجهزة):</span>
+            </div>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                disabled={isApplyingTimeMode}
+                onClick={() => handleApplyTimeMode('winter', 'ALL')}
+                style={{
+                  padding: '9px 18px',
+                  borderRadius: '10px',
+                  border: '1px solid #93c5fd',
+                  background: 'linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)',
+                  color: '#1d4ed8',
+                  fontWeight: 800,
+                  fontSize: '0.86rem',
+                  cursor: isApplyingTimeMode ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  boxShadow: '0 2px 6px rgba(29, 78, 216, 0.12)'
+                }}
+              >
+                <span>❄️ تطبيق التوقيت الشتوي على الكل (GMT+2)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isApplyingTimeMode}
+                onClick={() => handleApplyTimeMode('summer', 'ALL')}
+                style={{
+                  padding: '9px 18px',
+                  borderRadius: '10px',
+                  border: '1px solid #fde68a',
+                  background: 'linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%)',
+                  color: '#b45309',
+                  fontWeight: 800,
+                  fontSize: '0.86rem',
+                  cursor: isApplyingTimeMode ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  boxShadow: '0 2px 6px rgba(180, 83, 9, 0.12)'
+                }}
+              >
+                <span>☀️ تطبيق التوقيت الصيفي على الكل (GMT+3)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSyncingAllTime}
+                onClick={handleSyncAllTime}
+                style={{
+                  padding: '9px 18px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #0d9488 0%, #059669 100%)',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: '0.86rem',
+                  cursor: isSyncingAllTime ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  boxShadow: '0 2px 8px rgba(13, 148, 136, 0.25)'
+                }}
+              >
+                <span>🔄 مزامنة ذرية لكافة الأجهزة (NTP)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isLoadingTimeStatus}
+                onClick={fetchTimeStatus}
+                style={{
+                  padding: '9px 14px',
+                  borderRadius: '10px',
+                  border: '1px solid #cbd5e1',
+                  background: '#f8fafc',
+                  color: '#475569',
+                  fontWeight: 700,
+                  fontSize: '0.86rem',
+                  cursor: 'pointer'
+                }}
+                title="تحديث البيانات اللحظية"
+              >
+                <span>🔄 تحديث</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 2. قسم الجدولة التلقائية + قسم إشعارات واتساب للإدارة (بطاقتان متجاورتان) */}
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
+            gap: '18px'
+          }}>
+
+            {/* البطاقة الأولى: الجدولة التلقائية لتغيير الوقت وإرسال الأوامر */}
+            <div style={{
+              background: '#ffffff',
+              border: '1px solid #e2e8f0',
+              borderRadius: '14px',
+              padding: '20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+              boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ fontSize: '1.15rem' }}>🕒</span>
+                  <span style={{ fontWeight: 800, color: '#0f172a', fontSize: '0.94rem' }}>
+                    الجدولة التلقائية لتغيير التوقيت
+                  </span>
+                </div>
+                {scheduledEnabled && !timeStatus?.config?.scheduled_executed && (
+                  <span style={{
+                    fontSize: '0.74rem',
+                    fontWeight: 800,
+                    padding: '3px 8px',
+                    borderRadius: '6px',
+                    background: '#fef3c7',
+                    color: '#b45309',
+                    border: '1px solid #fde68a'
+                  }}>
+                    ⏳ الجدولة نشطة
+                  </span>
+                )}
+                {timeStatus?.config?.scheduled_last_run && !scheduledEnabled && (
+                  <span style={{
+                    fontSize: '0.74rem',
+                    fontWeight: 800,
+                    padding: '3px 8px',
+                    borderRadius: '6px',
+                    background: '#ecfdf5',
+                    color: '#059669',
+                    border: '1px solid #a7f3d0'
+                  }}>
+                    ✅ تم التنفيذ الأخير
+                  </span>
+                )}
+              </div>
+
+              <div style={{ fontSize: '0.78rem', color: '#64748b' }}>
+                برمجة إرسال أوامر تغيير وقت الماكينات تلقائياً في تاريخ ووقت مستقبلي محدد دون الحاجة لتواجد المدير في منتصف الليل
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', background: '#f8fafc', padding: '10px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                <input
+                  type="checkbox"
+                  checked={scheduledEnabled}
+                  onChange={(e) => setScheduledEnabled(e.target.checked)}
+                  style={{ width: '17px', height: '17px', accentColor: '#0d9488', cursor: 'pointer' }}
+                />
+                <span style={{ fontWeight: 700, fontSize: '0.86rem', color: '#1e293b' }}>
+                  تفعيل الإرسال التلقائي في وقت وتاريخ محدد
+                </span>
+              </label>
+
+              {scheduledEnabled && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
+                      📅 موعد وتاريخ الإرسال التلقائي:
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={scheduledDatetime}
+                      onChange={(e) => setScheduledDatetime(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '8px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '0.88rem',
+                        fontFamily: 'Cairo',
+                        background: '#ffffff'
+                      }}
+                    />
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
+                        🌐 النمط المطلوب تطبيقه:
+                      </label>
+                      <select
+                        value={scheduledMode}
+                        onChange={(e) => setScheduledMode(e.target.value)}
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          border: '1px solid #cbd5e1',
+                          fontSize: '0.82rem',
+                          fontFamily: 'Cairo',
+                          background: '#ffffff'
+                        }}
+                      >
+                        <option value="winter">❄️ التوقيت الشتوي (GMT+2)</option>
+                        <option value="summer">☀️ التوقيت الصيفي (GMT+3)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
+                        📟 الأجهزة المستهدفة:
+                      </label>
+                      <select
+                        value={scheduledDeviceSn}
+                        onChange={(e) => setScheduledDeviceSn(e.target.value)}
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          border: '1px solid #cbd5e1',
+                          fontSize: '0.82rem',
+                          fontFamily: 'Cairo',
+                          background: '#ffffff'
+                        }}
+                      >
+                        <option value="ALL">🌐 كافة أجهزة البصمة</option>
+                        {devices.map(d => (
+                          <option key={d.serial_number} value={d.serial_number}>
+                            {d.device_name || d.serial_number}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '0.82rem', color: '#334155' }}>
+                <input
+                  type="checkbox"
+                  checked={timeAutoEgyptDst}
+                  onChange={(e) => setTimeAutoEgyptDst(e.target.checked)}
+                  style={{ width: '16px', height: '16px', accentColor: '#0d9488', cursor: 'pointer' }}
+                />
+                <span style={{ fontWeight: 600 }}>
+                  🇪🇬 التحول السنوي التلقائي لمواعيد التوقيت الصيفي والشتوي في مصر (Auto-Egypt DST Sentinel)
+                </span>
+              </label>
+
+              <button
+                type="button"
+                disabled={isSavingTimeSettings}
+                onClick={handleSaveTimeSettings}
+                style={{
+                  marginTop: 'auto',
+                  padding: '10px 16px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: '0.88rem',
+                  cursor: isSavingTimeSettings ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  boxShadow: '0 2px 6px rgba(15, 118, 110, 0.2)'
+                }}
+              >
+                <span>💾 {isSavingTimeSettings ? 'جاري الحفظ...' : 'حفظ إعدادات الجدولة والتوقيت التلقائي'}</span>
+              </button>
+            </div>
+
+            {/* البطاقة الثانية: إشعارات واتساب للإدارة لتأكيد تحديث الساعة */}
+            <div style={{
+              background: '#ffffff',
+              border: '1px solid #e2e8f0',
+              borderRadius: '14px',
+              padding: '20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+              boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '1.15rem' }}>📱</span>
+                <span style={{ fontWeight: 800, color: '#0f172a', fontSize: '0.94rem' }}>
+                  إشعارات واتساب لتأكيد تحديث وقت الماكينات
+                </span>
+              </div>
+
+              <div style={{ fontSize: '0.78rem', color: '#64748b' }}>
+                إرسال رسالة واتساب فورية للإدارة فور استلام ماكينة البصمة للأمر وتطبيقه بنجاح على شاشتها (Return Code: 0)
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                  📱 رقم هاتف واتساب المعتمد للإدارة لاستقبال إشعارات التوقيت:
+                </label>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <input
+                    type="tel"
+                    placeholder="مثال: 01012345678 أو 201012345678"
+                    value={timeWhatsAppPhone}
+                    onChange={(e) => setTimeWhatsAppPhone(e.target.value)}
+                    style={{
+                      flex: 1,
+                      padding: '10px 14px',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '0.9rem',
+                      fontFamily: 'monospace',
+                      direction: 'ltr',
+                      textAlign: 'left'
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isTestingTimeWhatsApp || !timeWhatsAppPhone}
+                    onClick={handleTestTimeWhatsApp}
+                    style={{
+                      padding: '10px 16px',
+                      borderRadius: '10px',
+                      border: '1px solid #22c55e',
+                      background: '#f0fdf4',
+                      color: '#15803d',
+                      fontWeight: 800,
+                      fontSize: '0.84rem',
+                      cursor: (isTestingTimeWhatsApp || !timeWhatsAppPhone) ? 'not-allowed' : 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    <span>🧪 {isTestingTimeWhatsApp ? 'جاري الاختبار...' : 'اختبار الرقم'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', background: '#f8fafc', padding: '10px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                <input
+                  type="checkbox"
+                  checked={timeWhatsAppNotify}
+                  onChange={(e) => setTimeWhatsAppNotify(e.target.checked)}
+                  style={{ width: '17px', height: '17px', accentColor: '#16a34a', cursor: 'pointer' }}
+                />
+                <span style={{ fontWeight: 700, fontSize: '0.84rem', color: '#1e293b' }}>
+                  إرسال إشعار فوري عند اكتمال ضبط وقت أي ماكينة بنجاح
+                </span>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '0.82rem', color: '#334155' }}>
+                <input
+                  type="checkbox"
+                  checked={timeAutoDriftCorrection}
+                  onChange={(e) => setTimeAutoDriftCorrection(e.target.checked)}
+                  style={{ width: '16px', height: '16px', accentColor: '#0d9488', cursor: 'pointer' }}
+                />
+                <span style={{ fontWeight: 600 }}>
+                  🛡️ التصحيح التلقائي الصامت للانزلاق الزمني إذا زاد الفارق عن دقيقتين (Auto-Heal Drift)
+                </span>
+              </label>
+
+              <button
+                type="button"
+                disabled={isSavingTimeSettings}
+                onClick={handleSaveTimeSettings}
+                style={{
+                  marginTop: 'auto',
+                  padding: '10px 16px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #16a34a 0%, #15803d 100%)',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: '0.88rem',
+                  cursor: isSavingTimeSettings ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  boxShadow: '0 2px 6px rgba(22, 163, 74, 0.2)'
+                }}
+              >
+                <span>💾 {isSavingTimeSettings ? 'جاري الحفظ...' : 'حفظ رقم الواتساب والإعدادات'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 3. شبكة كروت ساعات أجهزة البصمة الحية بالفروع (Live Device Clocks) */}
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
+              <span style={{ fontWeight: 800, color: '#0f172a', fontSize: '0.96rem' }}>
+                📟 ساعات أجهزة البصمة الحية بالفروع وتدقيق الانزلاق الزمني (Live Hardware Clocks):
+              </span>
+              <span style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                يتم تحديث وعرض ما تظهره شاشات الماكينات بالثواني في هذا الجزء من الثانية
+              </span>
+            </div>
+
+            {isLoadingTimeStatus && !timeStatus ? (
+              <div style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>
+                جاري استطلاع ساعات الأجهزة وتحليل الانزلاق الزمني...
+              </div>
+            ) : (
+              <div style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+                gap: '18px'
+              }}>
+                {(timeStatus?.devices || devices).map((dev) => {
+                  const isOnline = dev.status === 'ONLINE';
+                  const syncBadge = dev.syncBadge || 'SYNCED';
+
+                  return (
+                    <div
+                      key={dev.serialNumber || dev.serial_number}
+                      style={{
+                        background: '#ffffff',
+                        border: '1px solid #e2e8f0',
+                        borderRadius: '16px',
+                        padding: '18px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '14px',
+                        boxShadow: '0 4px 12px rgba(0,0,0,0.03)',
+                        position: 'relative'
+                      }}
+                    >
+                      {/* رأس كارت الجهاز */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                        <div>
+                          <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#0f172a' }}>
+                            {dev.deviceName || dev.device_name || `جهاز ${dev.serialNumber || dev.serial_number}`}
+                          </div>
+                          <div style={{ fontSize: '0.78rem', color: '#64748b', marginTop: '2px', display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                            <span>🏢 {dev.branchName || dev.branch_name || 'فرع معتمد'}</span>
+                            {(dev.company_name || dev.companyName) && (
+                              <span style={{
+                                padding: '1px 6px',
+                                borderRadius: '6px',
+                                background: '#eff6ff',
+                                color: '#1d4ed8',
+                                border: '1px solid #bfdbfe',
+                                fontSize: '0.7rem',
+                                fontWeight: 700
+                              }}>
+                                🏛️ {dev.company_name || dev.companyName}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <span style={{
+                          padding: '3px 9px',
+                          borderRadius: '12px',
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          background: isOnline ? '#dcfce7' : '#fee2e2',
+                          color: isOnline ? '#15803d' : '#b91c1c'
+                        }}>
+                          {isOnline ? '🟢 متصل حياً' : '🔴 غير متصل'}
+                        </span>
+                      </div>
+
+                      {/* شاشة الساعة الرقمية للماكينة (Live Machine Screen Simulation) */}
+                      <div style={{
+                        background: '#0f172a',
+                        border: `2px solid ${syncBadge === 'SYNCED' ? '#10b981' : syncBadge === 'SUMMER_AHEAD' ? '#f59e0b' : '#38bdf8'}`,
+                        borderRadius: '14px',
+                        padding: '14px 16px',
+                        textAlign: 'center',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        boxShadow: '0 4px 14px rgba(0,0,0,0.2)'
+                      }}>
+                        <div style={{ fontSize: '0.68rem', color: '#94a3b8', fontWeight: 700, marginBottom: '2px' }}>
+                          📟 شاشة الماكينة الآن (Live Hardware Clock)
+                        </div>
+                        <div style={{
+                          fontFamily: 'monospace',
+                          fontSize: '1.95rem',
+                          fontWeight: 900,
+                          color: syncBadge === 'SYNCED' ? '#34d399' : syncBadge === 'SUMMER_AHEAD' ? '#fbbf24' : '#38bdf8',
+                          letterSpacing: '2px',
+                          direction: 'ltr'
+                        }}>
+                          {dev.simulatedCurrentTime || new Date().toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+                        </div>
+                        <div style={{ fontSize: '0.72rem', color: '#cbd5e1', fontWeight: 600, marginTop: '2px' }}>
+                          📅 {dev.simulatedCurrentDate || new Date().toISOString().slice(0, 10)}
+                        </div>
+                      </div>
+
+                      {/* شارة حالة الانزلاق والتطابق */}
+                      <div style={{
+                        padding: '8px 12px',
+                        borderRadius: '10px',
+                        fontSize: '0.78rem',
+                        fontWeight: 700,
+                        background: syncBadge === 'SYNCED' ? '#f0fdf4' : syncBadge === 'SUMMER_AHEAD' ? '#fffbeb' : '#f8fafc',
+                        border: `1px solid ${syncBadge === 'SYNCED' ? '#bbf7d0' : syncBadge === 'SUMMER_AHEAD' ? '#fde68a' : '#e2e8f0'}`,
+                        color: syncBadge === 'SYNCED' ? '#166534' : syncBadge === 'SUMMER_AHEAD' ? '#92400e' : '#334155',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center'
+                      }}>
+                        <span>{dev.syncBadgeLabel || 'متطابق بنسبة 100% ✅'}</span>
+                        <span style={{ fontSize: '0.72rem', color: '#64748b', direction: 'ltr' }}>
+                          SN: {dev.serialNumber || dev.serial_number}
+                        </span>
+                      </div>
+
+                      {/* بيانات الاتصال وآخر الحركات */}
+                      <div style={{ fontSize: '0.76rem', color: '#64748b', display: 'flex', flexDirection: 'column', gap: '3px', background: '#f8fafc', padding: '10px', borderRadius: '10px' }}>
+                        <div>
+                          📌 <strong>آخر بصمة مسجلة:</strong> {dev.lastPunch ? `${dev.lastPunch.employee || 'موظف'} (${dev.lastPunch.time})` : 'لا توجد حركات مؤخراً'}
+                        </div>
+                        <div>
+                          📡 <strong>عنوان الـ IP:</strong> {dev.ipAddress || dev.ip_address || '127.0.0.1'} | <strong>البروتوكول:</strong> ADMS MB20
+                        </div>
+                      </div>
+
+                      {/* أزرار الإجراءات السريعة للجهاز */}
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleApplyTimeMode('winter', dev.serialNumber || dev.serial_number)}
+                          style={{
+                            padding: '8px',
+                            borderRadius: '8px',
+                            border: '1px solid #93c5fd',
+                            background: '#eff6ff',
+                            color: '#1d4ed8',
+                            fontSize: '0.8rem',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '4px'
+                          }}
+                        >
+                          <span>❄️ شتوي (-1h)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleApplyTimeMode('summer', dev.serialNumber || dev.serial_number)}
+                          style={{
+                            padding: '8px',
+                            borderRadius: '8px',
+                            border: '1px solid #fde68a',
+                            background: '#fffbeb',
+                            color: '#b45309',
+                            fontSize: '0.8rem',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '4px'
+                          }}
+                        >
+                          <span>☀️ صيفي (+1h)</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSyncTime(dev.serialNumber || dev.serial_number)}
+                        style={{
+                          padding: '9px',
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: 'linear-gradient(135deg, #0d9488 0%, #059669 100%)',
+                          color: '#ffffff',
+                          fontSize: '0.84rem',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px',
+                          boxShadow: '0 2px 6px rgba(13, 148, 136, 0.2)'
+                        }}
+                      >
+                        <span>⚡ مزامنة فورية مع توقيت مصر</span>
+                      </button>
+
+                      {/* نموذج ضبط وقت وتاريخ مخصص لهذا الجهاز */}
+                      <div style={{
+                        background: '#f8fafc',
+                        border: '1px solid #e2e8f0',
+                        borderRadius: '10px',
+                        padding: '10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                        marginTop: 'auto'
+                      }}>
+                        <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#475569' }}>
+                          ⚙️ ضبط وقت وتاريخ مخصص لهذا الجهاز:
+                        </span>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                          <input
+                            type="date"
+                            value={customDeviceTimes[dev.serialNumber || dev.serial_number]?.date || ''}
+                            onChange={(e) => {
+                              const sn = dev.serialNumber || dev.serial_number;
+                              setCustomDeviceTimes(prev => ({
+                                ...prev,
+                                [sn]: { ...(prev[sn] || {}), date: e.target.value }
+                              }));
+                            }}
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid #cbd5e1',
+                              fontSize: '0.76rem',
+                              fontFamily: 'Cairo'
+                            }}
+                          />
+                          <input
+                            type="time"
+                            step="1"
+                            value={customDeviceTimes[dev.serialNumber || dev.serial_number]?.time || ''}
+                            onChange={(e) => {
+                              const sn = dev.serialNumber || dev.serial_number;
+                              setCustomDeviceTimes(prev => ({
+                                ...prev,
+                                [sn]: { ...(prev[sn] || {}), time: e.target.value }
+                              }));
+                            }}
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid #cbd5e1',
+                              fontSize: '0.76rem',
+                              fontFamily: 'Cairo'
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const sn = dev.serialNumber || dev.serial_number;
+                            const dtObj = customDeviceTimes[sn];
+                            if (!dtObj?.date || !dtObj?.time) {
+                              showToast?.('يرجى تحديد التاريخ والوقت للجهاز');
+                              return;
+                            }
+                            const fullTime = dtObj.time.length === 5 ? `${dtObj.time}:00` : dtObj.time;
+                            handleSetCustomTime(sn, `${dtObj.date} ${fullTime}`);
+                          }}
+                          style={{
+                            padding: '6px 10px',
+                            borderRadius: '6px',
+                            border: '1px solid #cbd5e1',
+                            background: '#ffffff',
+                            color: '#334155',
+                            fontSize: '0.76rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          🚀 إرسال التوقيت المخصص للجهاز
+                        </button>
+                      </div>
+
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
         </div>
       )}
 
@@ -5354,9 +6372,24 @@ export default function BiometricDevicesCard({ state, showToast }) {
                 <h3 style={{ margin: '0 0 4px', fontSize: '1.2rem', fontWeight: 800, color: '#0f172a' }}>
                   ⚙️ إعدادات وأوامر ماكينة البصمة
                 </h3>
-                <span style={{ fontSize: '0.8rem', color: '#64748b', fontFamily: 'monospace' }}>
-                  السيريال: {selectedDeviceForManage.serial_number}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '0.8rem', color: '#64748b', fontFamily: 'monospace' }}>
+                    السيريال: {selectedDeviceForManage.serial_number}
+                  </span>
+                  {(selectedDeviceForManage.company_name || selectedDeviceForManage.companyName) && (
+                    <span style={{
+                      fontSize: '0.72rem',
+                      padding: '2px 8px',
+                      borderRadius: '6px',
+                      background: '#f0fdf4',
+                      color: '#166534',
+                      border: '1px solid #bbf7d0',
+                      fontWeight: 700
+                    }}>
+                      المؤسسة: {selectedDeviceForManage.company_name || selectedDeviceForManage.companyName}
+                    </span>
+                  )}
+                </div>
               </div>
               <button
                 type="button"

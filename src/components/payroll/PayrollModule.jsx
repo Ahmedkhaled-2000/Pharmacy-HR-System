@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import PayslipPrintModal from './PayslipPrintModal';
 import { fmt, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import { computeLatenessFinancialAmount, isApprovedPermissionForDate, isVariableScheduleEmployee } from '../../utils/latePenaltyEngine';
@@ -10,7 +10,7 @@ import { isBranchMatch } from '../../utils/branchMatcher';
 import { useUI } from '../../context/UIContext';
 import { buildEmployeeMonthTimeline } from '../../utils/payrollTimelineHelper';
 
-export default function PayrollModule({
+function PayrollModule({
   state,
   setState,
   saveState,
@@ -38,7 +38,7 @@ export default function PayrollModule({
     try {
       const v = localStorage.getItem('payroll_payout_start_day');
       if (v !== null) return parseInt(v, 10);
-    } catch {}
+    } catch { }
     return state.orgSettings?.payrollPayoutStartDay !== undefined ? state.orgSettings.payrollPayoutStartDay : 21;
   });
 
@@ -46,7 +46,7 @@ export default function PayrollModule({
     try {
       const v = localStorage.getItem('payroll_payout_end_day');
       if (v !== null) return parseInt(v, 10);
-    } catch {}
+    } catch { }
     return state.orgSettings?.payrollPayoutEndDay !== undefined ? state.orgSettings.payrollPayoutEndDay : 20;
   });
 
@@ -77,11 +77,11 @@ export default function PayrollModule({
   const isPeriodFrozen = Boolean(state.orgSettings?.payrollPeriodFrozen?.[monthPicker]?.isFrozen || state.orgSettings?.isPeriodFrozen);
 
   useEffect(() => {
-    const sDay = state.orgSettings?.payrollPayoutStartDay !== undefined 
-      ? state.orgSettings.payrollPayoutStartDay 
+    const sDay = state.orgSettings?.payrollPayoutStartDay !== undefined
+      ? state.orgSettings.payrollPayoutStartDay
       : (() => { try { const v = localStorage.getItem('payroll_payout_start_day'); return v !== null && v !== '' ? parseInt(v, 10) : 21; } catch { return 21; } })();
-    const eDay = state.orgSettings?.payrollPayoutEndDay !== undefined 
-      ? state.orgSettings.payrollPayoutEndDay 
+    const eDay = state.orgSettings?.payrollPayoutEndDay !== undefined
+      ? state.orgSettings.payrollPayoutEndDay
       : (() => { try { const v = localStorage.getItem('payroll_payout_end_day'); return v !== null && v !== '' ? parseInt(v, 10) : 20; } catch { return 20; } })();
     const sTime = state.orgSettings?.payrollPayoutStartTime || (() => { try { return localStorage.getItem('payroll_payout_start_time') || '00:00'; } catch { return '00:00'; } })();
     const eTime = state.orgSettings?.payrollPayoutEndTime || (() => { try { return localStorage.getItem('payroll_payout_end_time') || '03:00'; } catch { return '03:00'; } })();
@@ -98,45 +98,169 @@ export default function PayrollModule({
     setCustomTo(cTo);
   }, [state.orgSettings?.payrollPayoutStartDay, state.orgSettings?.payrollPayoutEndDay, state.orgSettings?.payrollPayoutStartTime, state.orgSettings?.payrollPayoutEndTime, state.orgSettings?.payrollPeriodType, state.orgSettings?.payrollCustomFrom, state.orgSettings?.payrollCustomTo]);
 
+  // Helper to compute date range description for active settings via Period Engine
+  const getPeriodDesc = useCallback(() => {
+    const range = getCycleDateRange(monthPicker, state.orgSettings);
+    return `${range.label} (${payoutStartTime} إلى ${payoutEndTime})`;
+  }, [monthPicker, state.orgSettings, payoutStartTime, payoutEndTime]);
+
+  const getPayrollRangeObj = useCallback(() => {
+    return getCycleDateRange(monthPicker, state.orgSettings);
+  }, [monthPicker, state.orgSettings]);
+
+  const payrollFilterFn = useCallback((d) => {
+    if (!d) return false;
+    const cleanDate = String(d).slice(0, 10);
+    const range = getPayrollRangeObj();
+    if (range) {
+      return cleanDate >= range.startDate && cleanDate <= range.endDate;
+    }
+    return cleanDate.startsWith(monthPicker);
+  }, [getPayrollRangeObj, monthPicker]);
+
   const employees = state.employees || [];
   const branches = state.branches || [];
 
-  const filteredEmployees = employees.filter((emp) => {
-    if (!isEmployeeActive(emp)) return false;
-    if (filterBranch) {
-      const matchPrimary = isBranchMatch(emp.branchId, { id: filterBranch });
-      const matchDetails = emp.branchesDetails && emp.branchesDetails.some((bd) => isBranchMatch(bd.branchId, { id: filterBranch }));
-      const hasActiveSecondmentInBranch = (state.secondments || []).some(sec => {
-        if (!sec || sec.status !== 'ACTIVE') return false;
-        if (!isBranchMatch(sec.targetBranchId, { id: filterBranch })) return false;
-        const sEmpId = String(sec.employeeId || '');
-        const sEmpCode = String(sec.employeeCode || '');
-        const eId = String(emp.id || '');
-        const eCode = String(emp.code || '');
-        return (eId && (sEmpId === eId || sEmpCode === eId)) || (eCode && (sEmpId === eCode || sEmpCode === eCode));
-      });
-      const hasShiftsInBranch = (state.shifts || []).some(s => {
-        if (!s || !s.date || !payrollFilterFn(s.date)) return false;
-        if (s.status === 'cancelled' || s.isCancelled) return false;
-        const sEmpId = String(s.employeeId || '');
-        const sEmpCode = String(s.employeeCode || '');
-        const eId = String(emp.id || '');
-        const eCode = String(emp.code || '');
-        const isMatchEmp = (eId && (sEmpId === eId || sEmpCode === eId)) || (eCode && (sEmpId === eCode || sEmpCode === eCode));
-        if (!isMatchEmp) return false;
-        return isBranchMatch(s.branchId, { id: filterBranch });
-      });
-      if (!matchPrimary && !matchDetails && !hasActiveSecondmentInBranch && !hasShiftsInBranch) return false;
+  // ⚡ تسريع O(1) للوصول المباشر للفروع في جدول الرواتب
+  const branchMap = useMemo(() => {
+    const map = new Map();
+    for (const b of branches) {
+      if (b && b.id) map.set(String(b.id), b);
     }
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const matchName = emp.name?.toLowerCase().includes(q);
-      const matchNickname = emp.nickname?.toLowerCase().includes(q);
-      const matchCode = emp.code?.includes(q);
-      if (!matchName && !matchNickname && !matchCode) return false;
+    return map;
+  }, [branches]);
+
+  // ⚡ تسريع فائق: فهرسة نشاط الفرع (ورديات وانتدابات) مسبقاً لمنع التكرار O(E * S)
+  const branchEmployeeIds = useMemo(() => {
+    if (!filterBranch) return null;
+    const targetObj = { id: filterBranch };
+    const empIdSet = new Set();
+
+    // 1. الموظفون المنتدبون لهذا الفرع
+    for (const sec of state.secondments || []) {
+      if (!sec || sec.status !== 'ACTIVE') continue;
+      if (isBranchMatch(sec.targetBranchId, targetObj)) {
+        if (sec.employeeId) empIdSet.add(String(sec.employeeId));
+        if (sec.employeeCode) empIdSet.add(String(sec.employeeCode));
+      }
     }
-    return true;
-  });
+
+    // 2. الموظفون الذين لديهم ورديات مسجلة بهذا الفرع خلال الدورة
+    for (const s of state.shifts || []) {
+      if (!s || !s.date || !payrollFilterFn(s.date)) continue;
+      if (s.status === 'cancelled' || s.isCancelled) continue;
+      if (isBranchMatch(s.branchId, targetObj)) {
+        if (s.employeeId) empIdSet.add(String(s.employeeId));
+        if (s.employeeCode) empIdSet.add(String(s.employeeCode));
+      }
+    }
+
+    return empIdSet;
+  }, [filterBranch, state.secondments, state.shifts, payrollFilterFn]);
+
+  // ⚡ فلترة قائمة الموظفين بحفظ مؤقت لمنع إعادة الحساب مع كل حركة أو رسم
+  const filteredEmployees = useMemo(() => {
+    const q = searchQuery ? searchQuery.trim().toLowerCase() : '';
+    const targetObj = filterBranch ? { id: filterBranch } : null;
+
+    return employees.filter((emp) => {
+      if (!isEmployeeActive(emp)) return false;
+
+      if (filterBranch) {
+        const matchPrimary = isBranchMatch(emp.branchId, targetObj);
+        const matchDetails = emp.branchesDetails && emp.branchesDetails.some((bd) => isBranchMatch(bd.branchId, targetObj));
+        const matchArchived = emp.archivedBranchesDetails && emp.archivedBranchesDetails.some((ad) => isBranchMatch(ad.branchId, targetObj));
+        const hasActivity = branchEmployeeIds ? (
+          (emp.id && branchEmployeeIds.has(String(emp.id))) ||
+          (emp.code && branchEmployeeIds.has(String(emp.code)))
+        ) : false;
+
+        if (!matchPrimary && !matchDetails && !matchArchived && !hasActivity) return false;
+      }
+
+      if (q) {
+        const matchName = emp.name?.toLowerCase().includes(q);
+        const matchNickname = emp.nickname?.toLowerCase().includes(q);
+        const matchCode = emp.code?.toLowerCase().includes(q);
+        if (!matchName && !matchNickname && !matchCode) return false;
+      }
+
+      return true;
+    });
+  }, [employees, filterBranch, branchEmployeeIds, searchQuery]);
+
+  // ⚡ احتساب كشوف الموظفين المعروضين مسبقاً وتخزينها ذرياً لمنع تشغيل computeEmpSummary 100 مرة على كل إعادة رسم
+  const employeesSummariesMap = useMemo(() => {
+    const map = new Map();
+    if (!state.computeEmpSummary) return map;
+    for (const emp of filteredEmployees) {
+      try {
+        const sum = state.computeEmpSummary(emp.id, payrollFilterFn, monthPicker, filterBranch || null);
+        map.set(emp.id, sum);
+      } catch (err) {
+        console.warn('Error computing emp summary for payroll table:', emp.id, err);
+      }
+    }
+    return map;
+  }, [filteredEmployees, state.computeEmpSummary, payrollFilterFn, monthPicker, filterBranch]);
+
+  // ⚡ تسريع نافذة التفاصيل: حفظ مؤقت لخط زمني الشهر للموظف المختار لمنع إعادة الحساب الثقيل على كل رسم
+  const selectedEmpTimeline = useMemo(() => {
+    if (!selectedEmpModal) return null;
+    const payrollRange = getPayrollRangeObj();
+    const empSum = employeesSummariesMap.get(selectedEmpModal.id);
+    return buildEmployeeMonthTimeline({
+      emp: selectedEmpModal,
+      month: monthPicker,
+      state,
+      startCutoff: payrollRange?.startDate,
+      endCutoff: payrollRange?.endDate,
+      selectedBranchId: filterBranch || null,
+      hourlyRate: empSum?.rate || null,
+      dailyRate: empSum?.dailyRate || null
+    });
+  }, [selectedEmpModal, monthPicker, filterBranch, state.shifts, state.requests, state.leaveRequests, state.adjustments, state.rosters, employeesSummariesMap, getPayrollRangeObj]);
+
+  const filteredTimelineRows = useMemo(() => {
+    if (!selectedEmpTimeline?.rows) return [];
+    return selectedEmpTimeline.rows.filter((row) => {
+      if (timelineFilter === 'shifts') return row.type === 'shift';
+      if (timelineFilter === 'rests') return row.type === 'rest' || row.isRestDayWork;
+      if (timelineFilter === 'leaves') return row.type === 'leave';
+      if (timelineFilter === 'absences') return row.type === 'absence';
+      return true;
+    });
+  }, [selectedEmpTimeline, timelineFilter]);
+
+  const selectedEmpLateIncidents = useMemo(() => {
+    if (!selectedEmpModal || isVariableScheduleEmployee(selectedEmpModal)) return [];
+    const empSum = employeesSummariesMap.get(selectedEmpModal.id) || {};
+    const list = (Array.isArray(empSum.lateIncidentsList) && empSum.lateIncidentsList.length > 0)
+      ? empSum.lateIncidentsList.filter(
+        (inc) =>
+          (!filterBranch || String(inc.branchId) === String(filterBranch)) &&
+          payrollFilterFn(inc.date)
+      )
+      : (state.lateIncidents || []).filter(
+        (inc) =>
+          String(inc.employeeId) === String(selectedEmpModal.id) &&
+          inc.status !== 'cancelled' &&
+          !inc.isCancelled &&
+          inc.objection?.status !== 'approved' &&
+          (inc.deductionMinutes > 0 || inc.penaltyAmount > 0) &&
+          (!filterBranch || String(inc.branchId) === String(filterBranch)) &&
+          payrollFilterFn(inc.date)
+      );
+
+    return list.map((inc) => {
+      const dayAmt = computeLatenessFinancialAmount(inc.deductionMinutes || 0, selectedEmpModal, inc.branchId || filterBranch);
+      const penaltyVal = dayAmt > 0 ? dayAmt : (parseFloat(inc.penaltyAmount) || 0);
+      return {
+        ...inc,
+        calculatedPenalty: penaltyVal
+      };
+    });
+  }, [selectedEmpModal, employeesSummariesMap, filterBranch, payrollFilterFn, state.lateIncidents]);
 
   const handleSavePeriodSettings = async (newType, sVal, eVal, fromVal, toVal, sTimeVal = '00:00', eTimeVal = '03:00') => {
     const updatedSettings = {
@@ -179,7 +303,7 @@ export default function PayrollModule({
       data: updatedSettings,
       action: 'update'
     });
-    
+
     if (newType === 'custom') {
       showToast?.(`✅ تم حفظ وتطبيق الفترة اليدوية المخصصة (من ${fromVal} إلى ${toVal}) على رواتب المنظومة وصفحة الموظف بنجاح`);
     } else {
@@ -247,26 +371,6 @@ export default function PayrollModule({
         ? `🔒 تم تجميد دورة رواتب شهر (${monthPicker}) بنجاح${settledCount > 0 ? ` وتوثيق خصم (${settledCount}) سلفة وقسط آلياً` : ''}`
         : `🔓 تم فك تجميد دورة رواتب شهر (${monthPicker})${revertedCount > 0 ? ` وإلغاء قيود (${revertedCount}) تسوية آلية` : ''}`
     );
-  };
-
-  // Helper to compute date range description for active settings via Period Engine
-  const getPeriodDesc = () => {
-    const range = getCycleDateRange(monthPicker, state.orgSettings);
-    return `${range.label} (${payoutStartTime} إلى ${payoutEndTime})`;
-  };
-
-  const getPayrollRangeObj = () => {
-    return getCycleDateRange(monthPicker, state.orgSettings);
-  };
-
-  const payrollFilterFn = (d) => {
-    if (!d) return false;
-    const cleanDate = String(d).slice(0, 10);
-    const range = getPayrollRangeObj();
-    if (range) {
-      return cleanDate >= range.startDate && cleanDate <= range.endDate;
-    }
-    return cleanDate.startsWith(monthPicker);
   };
 
   return (
@@ -491,7 +595,7 @@ export default function PayrollModule({
           <input
             type="month"
             value={monthPicker}
-            onChange={(e) => setMonthPicker(e.target.value)}
+            onChange={(e) => { const v = e.target.value; React.startTransition(() => { setMonthPicker(v); }); }}
             style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}
           />
         </div>
@@ -517,25 +621,29 @@ export default function PayrollModule({
             ) : (
               filteredEmployees.map((emp) => {
                 const isMultiBranch = emp.branchesDetails && emp.branchesDetails.length > 1;
-                let branchNameDisplay = branches.find((br) => br.id === emp.branchId)?.name || 'المركز الرئيسي';
+                let branchNameDisplay = branchMap.get(String(emp.branchId))?.name || 'المركز الرئيسي';
 
-                if (isMultiBranch) {
+                const archivedMatch = filterBranch && Array.isArray(emp.archivedBranchesDetails) && emp.archivedBranchesDetails.find(ad => isBranchMatch(ad.branchId, targetObj));
+                if (archivedMatch && String(emp.branchId) !== String(filterBranch)) {
+                  const newBName = branchMap.get(String(emp.branchId))?.name || 'فرع آخر';
+                  branchNameDisplay = `${branchMap.get(String(filterBranch))?.name || 'الفرع السابق'} 🚀 (نُقل إلى ${newBName})`;
+                } else if (isMultiBranch) {
                   if (filterBranch) {
-                    const targetB = branches.find((br) => br.id === filterBranch);
+                    const targetB = branchMap.get(String(filterBranch));
                     const isTerm = emp.branchesDetails?.some((bd) => String(bd.branchId) === String(filterBranch) && (bd.status === 'cycle_terminated' || bd.isTerminatedInCycle));
                     branchNameDisplay = (targetB?.name || 'فرع مخصص') + (isTerm ? ' (منتهي خلال الدورة)' : '');
                   } else {
                     branchNameDisplay = emp.branchesDetails.map((bd) => {
-                      const brObj = branches.find((br) => br.id === bd.branchId);
+                      const brObj = branchMap.get(String(bd.branchId));
                       const isTerm = bd.status === 'cycle_terminated' || bd.isTerminatedInCycle;
                       return (brObj?.name || bd.branchId) + (isTerm ? ' 🔒(منتهي)' : '');
                     }).join(' + ');
                   }
                 }
 
-                const empSum = state.computeEmpSummary
+                const empSum = employeesSummariesMap.get(emp.id) || (state.computeEmpSummary
                   ? state.computeEmpSummary(emp.id, payrollFilterFn, monthPicker, filterBranch || null)
-                  : { hours: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, approvedOvertimeHours: 0, overtimeEarnings: 0 };
+                  : { hours: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, approvedOvertimeHours: 0, overtimeEarnings: 0 });
 
                 const totalDed = empSum.totalDeduction || 0;
 
@@ -656,9 +764,9 @@ export default function PayrollModule({
       {/* Salary Detail & PDF Modal */}
       {selectedEmpModal && (() => {
         const empSalary = parseFloat(selectedEmpModal.salary) || 0;
-        const empSum = state.computeEmpSummary
+        const empSum = employeesSummariesMap.get(selectedEmpModal.id) || (state.computeEmpSummary
           ? state.computeEmpSummary(selectedEmpModal.id, payrollFilterFn, monthPicker, filterBranch || null)
-          : { hours: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, absenceDaysCount: 0, approvedOvertimeHours: 0, pendingOvertimeHours: 0, overtimeEarnings: 0 };
+          : { hours: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, absenceDaysCount: 0, approvedOvertimeHours: 0, pendingOvertimeHours: 0, overtimeEarnings: 0 });
 
         const totalDed = empSum.totalDeduction || 0;
 
@@ -689,13 +797,18 @@ export default function PayrollModule({
               {/* Salary Breakdown */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '14px', marginBottom: '20px' }}>
                 <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>1. سعر الساعة الشهري</span>
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>1. الراتب التعاقدي / المعيار المعتمد</span>
                   <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>{empSalary.toLocaleString()} ج.م</h4>
                 </div>
 
                 <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>2. ساعات العمل بالفترة</span>
-                  <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>{empSum.hours || 0} ساعة ({fmt(empSum.baseEarnings)} ج.م)</h4>
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>2. ساعات العمل والإجازات المدفوعة</span>
+                  <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>{fmt(empSum.hours || 0)} ساعة ({fmt(empSum.baseEarnings)} ج.م)</h4>
+                  {empSum.paidLeaveDaysCount > 0 && (
+                    <div style={{ fontSize: '11px', color: '#0f766e', marginTop: '3px', fontWeight: 'bold' }}>
+                      عمل فعلي: {fmt(empSum.actualWorkedHours ?? (empSum.hours - empSum.paidLeaveHours))} س | 🌴 إجازات مدفوعة: {empSum.paidLeaveDaysCount} يوم ({fmt(empSum.paidLeaveHours)} س - +{fmt(empSum.paidLeaveEarnings)} ج.م)
+                    </div>
+                  )}
                 </div>
 
                 {(empSum.approvedOvertimeHours > 0 || empSum.pendingOvertimeHours > 0) && (
@@ -720,7 +833,7 @@ export default function PayrollModule({
                     <div style={{ fontSize: '11px', color: '#1e40af', marginTop: '2px' }}>
                       {empSum.managementAllowance > 0 && `إدارة: ${fmt(empSum.managementAllowance)} | `}
                       {empSum.transportAllowance > 0 && `مواصلات: ${fmt(empSum.transportAllowance)} | `}
-                      {Array.isArray(empSum.extraAllowances) && empSum.extraAllowances.length > 0 
+                      {Array.isArray(empSum.extraAllowances) && empSum.extraAllowances.length > 0
                         ? empSum.extraAllowances.map(a => `${a.title || 'إضافي'}: ${fmt(a.amount)}`).join(' | ')
                         : (empSum.extraAllowance > 0 && `${empSum.extraAllowanceTitle || 'إضافي'}: ${fmt(empSum.extraAllowance)}`)}
                     </div>
@@ -792,25 +905,9 @@ export default function PayrollModule({
 
               {/* Full Month Chronological Timeline Table (سجل الشهر بالكامل بالتسلسل الزمني الدقيق: ورديات، راحات أسبوعية، إجازات) */}
               {(() => {
+                const timeline = selectedEmpTimeline;
+                if (!timeline) return null;
                 const payrollRange = getPayrollRangeObj();
-                const timeline = buildEmployeeMonthTimeline({
-                  emp: selectedEmpModal,
-                  month: monthPicker,
-                  state,
-                  startCutoff: payrollRange?.startDate,
-                  endCutoff: payrollRange?.endDate,
-                  selectedBranchId: filterBranch || null,
-                  hourlyRate: empSum?.rate || null,
-                  dailyRate: empSum?.dailyRate || null
-                });
-
-                const filteredTimelineRows = timeline.rows.filter((row) => {
-                  if (timelineFilter === 'shifts') return row.type === 'shift';
-                  if (timelineFilter === 'rests') return row.type === 'rest' || row.isRestDayWork;
-                  if (timelineFilter === 'leaves') return row.type === 'leave';
-                  if (timelineFilter === 'absences') return row.type === 'absence';
-                  return true;
-                });
 
                 return (
                   <div style={{ marginBottom: '22px', background: 'var(--surface)', border: '1.5px solid #0d9488', borderRadius: '12px', padding: '16px', boxShadow: '0 2px 8px rgba(13,148,136,0.06)' }}>
@@ -833,7 +930,7 @@ export default function PayrollModule({
                           🛋️ راحات أسبوعية: {timeline.stats.restDaysCount}{timeline.stats.restDaysWorkCount > 0 ? ` (+${timeline.stats.restDaysWorkCount} عمل راحة)` : ''}
                         </span>
                         <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold' }}>
-                          🌴 إجازات: {timeline.stats.leavesCount}{timeline.stats.unpaidLeavesCount > 0 ? ` (${timeline.stats.unpaidLeavesCount} بدون أجر)` : ''}
+                          🌴 إجازات: {timeline.stats.leavesCount} ({timeline.stats.paidLeavesCount || 0} مدفوعة{timeline.stats.unpaidLeavesCount > 0 ? ` | ${timeline.stats.unpaidLeavesCount} بدون أجر` : ''})
                         </span>
                         {timeline.stats.absenceDaysCount > 0 && (
                           <span style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold' }}>
@@ -842,6 +939,51 @@ export default function PayrollModule({
                         )}
                       </div>
                     </div>
+
+                    {/* 🔄 بطاقة ملخص ساعات وبدلات الانتداب المعتمدة */}
+                    {Boolean(
+                      timeline.stats.secondmentShiftsCount > 0 ||
+                      empSum.secondmentAllowance > 0 ||
+                      timeline.rows.some(r => r.isSecondment)
+                    ) && (
+                        <div style={{
+                          background: 'linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)',
+                          border: '1.5px solid #93c5fd',
+                          borderRadius: '10px',
+                          padding: '10px 14px',
+                          marginBottom: '12px',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '10px'
+                        }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ fontSize: '18px' }}>🔄</span>
+                            <div>
+                              <div style={{ fontWeight: 800, color: '#1e40af', fontSize: '13px' }}>
+                                ملخص ساعات وتكليف الانتداب خلال الدورة
+                              </div>
+                              <div style={{ fontSize: '11px', color: '#3b82f6' }}>
+                                تطبيق معيار أجور الصيدليات المعتمد (/26) لساعات الفرع المستضيف
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                            <span style={{ background: '#fff', color: '#0f766e', border: '1px solid #99f6e4', padding: '4px 10px', borderRadius: '8px', fontSize: '11.5px', fontWeight: 800 }}>
+                              🏢 ساعات الفرع الأساسي: {fmt(timeline.stats.homeBranchRegularHours || 0)} س{timeline.stats.homeBranchOvertimeHours > 0 ? ` (+${fmt(timeline.stats.homeBranchOvertimeHours)} س إضافي)` : ''}
+                            </span>
+                            <span style={{ background: '#fff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '4px 10px', borderRadius: '8px', fontSize: '11.5px', fontWeight: 800 }}>
+                              🔄 ساعات فرع الانتداب: {fmt(timeline.stats.secondmentRegularHours || 0)} س{timeline.stats.secondmentOvertimeHours > 0 ? ` (+${fmt(timeline.stats.secondmentOvertimeHours)} س إضافي)` : ''}
+                            </span>
+                            {(empSum.totalSecondmentAllowance > 0 || empSum.secondmentAllowance > 0 || timeline.stats.totalSecondmentAllowance > 0) && (
+                              <span style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', padding: '4px 10px', borderRadius: '8px', fontSize: '11.5px', fontWeight: 800 }}>
+                                🎁 بدل انتداب مستحق: {fmt(empSum.totalSecondmentAllowance || empSum.secondmentAllowance || timeline.stats.totalSecondmentAllowance || 0)} ج.م
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
 
                     {/* Filter buttons */}
                     <div style={{ display: 'flex', gap: '6px', marginBottom: '12px', flexWrap: 'wrap' }}>
@@ -994,17 +1136,22 @@ export default function PayrollModule({
                                     {isShift ? (
                                       <div>
                                         <span style={{
-                                          background: row.isRestDayWork ? '#e0f2fe' : (row.isSwapped ? '#fef3c7' : '#dcfce7'),
-                                          color: row.isRestDayWork ? '#0369a1' : (row.isSwapped ? '#b45309' : '#15803d'),
-                                          border: `1px solid ${row.isRestDayWork ? '#bae6fd' : (row.isSwapped ? '#fde68a' : '#86efac')}`,
+                                          background: row.isSecondment ? '#eff6ff' : (row.isRestDayWork ? '#e0f2fe' : (row.isSwapped ? '#fef3c7' : '#dcfce7')),
+                                          color: row.isSecondment ? '#1d4ed8' : (row.isRestDayWork ? '#0369a1' : (row.isSwapped ? '#b45309' : '#15803d')),
+                                          border: `1px solid ${row.isSecondment ? '#bfdbfe' : (row.isRestDayWork ? '#bae6fd' : (row.isSwapped ? '#fde68a' : '#86efac'))}`,
                                           padding: '2px 6px',
                                           borderRadius: '4px',
                                           fontWeight: 'bold',
                                           fontSize: '10px',
                                           display: 'inline-block'
                                         }}>
-                                          {row.isRestDayWork ? '🛋️ عمل في يوم راحة' : (row.isSwapped ? '🔄 وردية متبدلة' : '🟢 وردية عمل')}
+                                          {row.isSecondment ? `🔄 وردية انتداب (${row.targetBranchName || row.branchName || 'فرع الانتداب'})` : (row.isRestDayWork ? '🛋️ عمل في يوم راحة' : (row.isSwapped ? '🔄 وردية متبدلة' : '🟢 وردية عمل'))}
                                         </span>
+                                        {row.isSecondment && (
+                                          <div style={{ fontSize: '9px', color: '#1e40af', marginTop: '2px', fontWeight: 'bold' }}>
+                                            سعر ساعة الانتداب: {fmt(row.shiftRate || row.hourlyRate)} ج.م/س
+                                          </div>
+                                        )}
                                         {row.isRestDayWork && (
                                           <div style={{ fontSize: '9px', color: '#0369a1', marginTop: '2px', fontWeight: 'bold' }}>
                                             (راحة أسبوعية مجدولة)
@@ -1113,7 +1260,12 @@ export default function PayrollModule({
                                     )}
                                   </td>
                                   <td style={{ padding: '5px 8px', fontWeight: 'bold', color: row.effectColor || 'inherit' }}>
-                                    {row.financialStatus}
+                                    <div>{row.financialStatus}</div>
+                                    {row.isSecondment && (
+                                      <div style={{ fontSize: '9px', color: '#1d4ed8', marginTop: '2px', fontWeight: 'normal' }}>
+                                        سعر ساعة الانتداب: {fmt(row.secondmentHourlyRate || row.shiftRate || row.hourlyRate)} ج.م/س | إجمالي الوردية: {fmt(row.earnings)} ج.م
+                                      </div>
+                                    )}
                                   </td>
                                   <td style={{ padding: '5px 8px', textAlign: 'right', fontSize: '10.5px', color: row.reason ? 'var(--text)' : 'var(--muted)' }}>
                                     {row.reason || '—'}
@@ -1132,24 +1284,8 @@ export default function PayrollModule({
               {/* Late Penalties Detailed Incidents Table */}
               {(() => {
                 if (isVariableScheduleEmployee(selectedEmpModal)) return null;
-                const empLateIncidents = (Array.isArray(empSum.lateIncidentsList) && empSum.lateIncidentsList.length > 0)
-                  ? empSum.lateIncidentsList.filter(
-                      (inc) =>
-                        (!filterBranch || String(inc.branchId) === String(filterBranch)) &&
-                        payrollFilterFn(inc.date)
-                    )
-                  : (state.lateIncidents || []).filter(
-                      (inc) =>
-                        String(inc.employeeId) === String(selectedEmpModal.id) &&
-                        inc.status !== 'cancelled' &&
-                        !inc.isCancelled &&
-                        inc.objection?.status !== 'approved' &&
-                        (inc.deductionMinutes > 0 || inc.penaltyAmount > 0) &&
-                        (!filterBranch || String(inc.branchId) === String(filterBranch)) &&
-                        payrollFilterFn(inc.date)
-                    );
-
-                if (empLateIncidents.length === 0) return null;
+                const empLateIncidents = selectedEmpLateIncidents;
+                if (!empLateIncidents || empLateIncidents.length === 0) return null;
 
                 return (
                   <div style={{ marginBottom: '22px', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: '12px', padding: '16px' }}>
@@ -1179,8 +1315,7 @@ export default function PayrollModule({
                         </thead>
                         <tbody>
                           {empLateIncidents.map((inc) => {
-                            const dayAmt = computeLatenessFinancialAmount(inc.deductionMinutes || 0, selectedEmpModal, inc.branchId || filterBranch);
-                            const penaltyVal = dayAmt > 0 ? dayAmt : (parseFloat(inc.penaltyAmount) || 0);
+                            const penaltyVal = inc.calculatedPenalty !== undefined ? inc.calculatedPenalty : (parseFloat(inc.penaltyAmount) || 0);
                             return (
                               <tr key={inc.id} style={{ borderBottom: '1px solid var(--border)' }}>
                                 <td style={{ padding: '7px 10px', fontWeight: 600 }}>{inc.date}</td>
@@ -1359,3 +1494,5 @@ export default function PayrollModule({
     </div>
   );
 }
+
+export default React.memo(PayrollModule);

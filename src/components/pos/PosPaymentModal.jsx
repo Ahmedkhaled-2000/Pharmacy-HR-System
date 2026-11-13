@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { usePOS } from '../../context/POSContext';
 import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
@@ -33,6 +33,31 @@ export default function PosPaymentModal() {
   const { showToast } = useUI?.() || {};
 
   if (!isPaymentModalOpen || !activePaymentSale) return null;
+
+  return (
+    <PosPaymentModalContent
+      isPaymentModalOpen={isPaymentModalOpen}
+      setIsPaymentModalOpen={setIsPaymentModalOpen}
+      activePaymentSale={activePaymentSale}
+      finalizeSale={finalizeSale}
+      currentBranch={currentBranch}
+      currentEmpUser={currentEmpUser}
+      state={state}
+      showToast={showToast}
+    />
+  );
+}
+
+function PosPaymentModalContent({
+  isPaymentModalOpen,
+  setIsPaymentModalOpen,
+  activePaymentSale,
+  finalizeSale,
+  currentBranch,
+  currentEmpUser,
+  state,
+  showToast
+}) {
 
   const totalAmount = parseFloat(activePaymentSale.totalAmount || 0);
   const currentCustomer = activePaymentSale.customer || {};
@@ -345,6 +370,35 @@ export default function PosPaymentModal() {
               </div>
             )}
           </div>
+
+          {/* ملخص التأمين الصحي إن وجد */}
+          {activePaymentSale.insuranceDetails?.hasInsurance && (
+            <div
+              style={{
+                background: '#eff6ff',
+                border: '1.5px solid #bfdbfe',
+                borderRadius: '14px',
+                padding: '10px 14px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+                fontSize: '12px'
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 900, color: '#1e40af' }}>
+                <span>🏥 جهة التأمين: {activePaymentSale.insuranceDetails.policyName}</span>
+                <span>نسبة التحمل: {activePaymentSale.insuranceDetails.copayPercent}%</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#1d4ed8', fontSize: '11.5px' }}>
+                <span>قيمة الأدوية: <strong>{activePaymentSale.insuranceDetails.coveredSubtotal.toFixed(2)} ج</strong></span>
+                {activePaymentSale.insuranceDetails.excludedSubtotal > 0 && (
+                  <span style={{ color: '#b45309' }}>مستبعد (تجميل): <strong>{activePaymentSale.insuranceDetails.excludedSubtotal.toFixed(2)} ج</strong></span>
+                )}
+                <span>مساهمة التأمين: <strong>{activePaymentSale.insuranceDetails.insuranceTotal.toFixed(2)} ج</strong></span>
+                <span>سداد المريض: <strong style={{ color: '#059669' }}>{activePaymentSale.insuranceDetails.patientTotal.toFixed(2)} ج</strong></span>
+              </div>
+            </div>
+          )}
 
           {/* تبويبات وسائل السداد الأربعة */}
           <div>

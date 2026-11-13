@@ -3,12 +3,18 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hive_flutter/hive_flutter.dart';
 
 import 'core/constants/app_colors.dart';
 import 'core/services/app_notification_service.dart';
+import 'core/services/device_provisioning_service.dart';
+import 'core/services/network_connectivity_service.dart';
+import 'core/services/offline_sync_engine.dart';
+import 'core/services/shift_persistence_service.dart';
 import 'core/theme/app_theme.dart';
 import 'core/theme/theme_provider.dart';
 import 'presentation/providers/auth_provider.dart';
+import 'presentation/screens/auth/device_provisioning_screen.dart';
 import 'presentation/screens/auth/login_screen.dart';
 import 'presentation/screens/dashboard_screen.dart';
 
@@ -17,6 +23,27 @@ void main() async {
 
   // 🔔 تهيئة محرك الإشعارات وقنوات النظام
   await AppNotificationService.initialize();
+
+  // 💾 تهيئة محرك قواعد البيانات المحلية المشفرة (Hive) ومحركات الأوفلاين
+  await Hive.initFlutter();
+  await ShiftPersistenceService.instance.initialize();
+  await OfflineSyncEngine.instance.initialize();
+  await NetworkConnectivityService.instance.initialize();
+
+  // ⏱️ استعادة فورية للإشعار الدائم للوردية النشطة في شريط إشعارات الهاتف حتى لو كان التطبيق مغلقاً تماماً
+  try {
+    final activeShift = ShiftPersistenceService.instance.getShiftStateSync('', '');
+    if (activeShift.isShiftActive) {
+      final startTime = (activeShift.startEpoch != null && activeShift.startEpoch! > 0)
+          ? DateTime.fromMillisecondsSinceEpoch(activeShift.startEpoch!)
+          : DateTime.now();
+      AppNotificationService.showOngoingShiftNotification(
+        branchName: activeShift.branchName ?? 'الفرع المعتمد',
+        startTime: startTime,
+        isOnBreak: activeShift.isOnBreak,
+      );
+    }
+  } catch (_) {}
 
   // 🛡️ حماية متقدمة ضد أخطاء المنصة غير المعالجة
   PlatformDispatcher.instance.onError = (error, stack) {
@@ -144,11 +171,56 @@ class PharmaEmployeeApp extends ConsumerWidget {
   }
 }
 
-class AppAuthGate extends ConsumerWidget {
+class AppAuthGate extends ConsumerStatefulWidget {
   const AppAuthGate({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AppAuthGate> createState() => _AppAuthGateState();
+}
+
+class _AppAuthGateState extends ConsumerState<AppAuthGate> {
+  bool _isCheckingProvisioning = true;
+  bool _isProvisioned = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkProvisioningStatus();
+  }
+
+  Future<void> _checkProvisioningStatus() async {
+    final isProv = await DeviceProvisioningService.instance.isProvisioned();
+    if (mounted) {
+      setState(() {
+        _isProvisioned = isProv;
+        _isCheckingProvisioning = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_isCheckingProvisioning) {
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      return Scaffold(
+        backgroundColor: isDark ? AppColors.darkBackground : const Color(0xFFF8FAFC),
+        body: const Center(
+          child: CircularProgressIndicator(color: AppColors.primary),
+        ),
+      );
+    }
+
+    // 📱 إذا لم يتم تهيئة وربط الجهاز بالمؤسسة، يظهر فحص QR أو كود الربط لمرة واحدة فقط
+    if (!_isProvisioned) {
+      return DeviceProvisioningScreen(
+        onProvisioned: () {
+          setState(() {
+            _isProvisioned = true;
+          });
+        },
+      );
+    }
+
     final authState = ref.watch(authProvider);
 
     if (authState.isCheckingSession) {
@@ -162,27 +234,32 @@ class AppAuthGate extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: 76,
-                height: 76,
+                width: 80,
+                height: 80,
                 decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [AppColors.primary, AppColors.accentCyan],
-                    begin: Alignment.topRight,
-                    end: Alignment.bottomLeft,
-                  ),
+                  color: Colors.white,
                   borderRadius: BorderRadius.circular(22),
+                  border: Border.all(
+                    color: isDark
+                        ? AppColors.darkBorder
+                        : const Color(0xFFE2E8F0),
+                    width: 1.5,
+                  ),
                   boxShadow: [
                     BoxShadow(
-                      color: AppColors.primary.withValues(alpha: 0.3),
-                      blurRadius: 18,
+                      color: AppColors.primary.withValues(alpha: 0.18),
+                      blurRadius: 20,
                       offset: const Offset(0, 8),
                     ),
                   ],
                 ),
-                child: const Icon(
-                  Icons.local_pharmacy_rounded,
-                  color: Colors.white,
-                  size: 40,
+                padding: const EdgeInsets.all(8),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: Image.asset(
+                    'assets/images/app_logo.png',
+                    fit: BoxFit.contain,
+                  ),
                 ),
               ),
               const SizedBox(height: 24),

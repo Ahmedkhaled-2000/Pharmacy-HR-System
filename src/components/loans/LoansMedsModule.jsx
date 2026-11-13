@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { fmt, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import { getActivePayrollMonth, getCycleDateRange } from '../../utils/periodEngine';
 import { checkAndAutoSettleExpiredPayrollLoans } from '../../utils/loansEngine';
+import { hardDeleteEntityFast } from '../../utils/offlineSync';
 import { useUI } from '../../context/UIContext';
 
 export default function LoansMedsModule({
@@ -105,13 +106,29 @@ export default function LoansMedsModule({
   const branches = state.branches || [];
 
   const loansList = React.useMemo(() => {
-    const directLoans = state.loans || [];
+    const deletedSet = new Set((state._deletedIds || []).map(String));
+    const directLoans = (state.loans || []).filter((l) => {
+      if (!l) return false;
+      const lId = String(l.id || '');
+      const rawLId = lId.replace(/^(loan_|req_|medreq_)/, '');
+      if (deletedSet.has(lId) || (rawLId && deletedSet.has(rawLId))) return false;
+      if (l.status === 'rejected' || l.status === 'cancelled' || l.isCancelled) return false;
+      return true;
+    });
+
     const allLoanRequests = (state.requests || [])
-      .filter(
-        (r) =>
-          (r.type === 'loan' || r.type === 'advance' || r.type === 'meds' || r.type === 'credit_medicine') &&
-          (r.status === 'approved' || r.adminApproved || r.status === 'partial' || r.status === 'paid')
-      )
+      .filter((r) => {
+        if (!r) return false;
+        const rId = String(r.id || '');
+        const rawRId = rId.replace(/^(loan_|req_|medreq_)/, '');
+        if (deletedSet.has(rId) || (rawRId && deletedSet.has(rawRId))) return false;
+        if (r.status === 'cancelled' || r.isCancelled || r.status === 'rejected') return false;
+
+        const isLoanOrMeds = r.type === 'loan' || r.type === 'advance' || r.type === 'meds' || r.type === 'credit_medicine';
+        if (!isLoanOrMeds) return false;
+
+        return r.status === 'approved' || r.status === 'partial' || r.status === 'paid' || (r.adminApproved && r.status !== 'cancelled' && !r.isCancelled);
+      })
       .map((r) => {
         const directLoan = directLoans.find((l) => String(l.id) === String(r.id));
         const history = (directLoan?.paymentsHistory && directLoan.paymentsHistory.length > 0)
@@ -424,8 +441,8 @@ export default function LoansMedsModule({
     const loan = loansList.find((l) => String(l.id) === String(loanId));
     const isConfirmed = await showConfirm({
       title: 'حذف السلفة نهائياً',
-      message: `هل أنت متأكد من حذف هذه السلفة نهائياً للموظف (${loan?.employeeName || 'الموظف'})؟\nسيتم إلغاء السلفة وكافة استقطاعاتها المستقبلية فوراً.`,
-      confirmText: 'نعم، احذف السلفة',
+      message: `هل أنت متأكد من حذف هذه السلفة نهائياً للموظف (${loan?.employeeName || 'الموظف'})؟\nسيتم إلغاء السلفة وكافة استقطاعاتها المستقبلية فوراً وحذفها نهائياً من قاعدة البيانات.`,
+      confirmText: 'نعم، احذف السلفة نهائياً',
       cancelText: 'إلغاء وتراجع',
       type: 'danger',
       icon: '🗑️'
@@ -434,31 +451,44 @@ export default function LoansMedsModule({
 
     const performDelete = async () => {
       const idStr = String(loanId);
+      const rawId = idStr.replace(/^(loan_|req_|medreq_)/, '');
       const reqId = loan?.requestId ? String(loan.requestId) : idStr;
+      const rawReqId = reqId.replace(/^(loan_|req_|medreq_)/, '');
 
-      const updatedLoans = (state.loans || []).filter((l) => String(l.id) !== idStr && String(l.requestId) !== idStr && String(l.id) !== reqId);
+      const matchesTarget = (item) => {
+        if (!item) return false;
+        const itemId = String(item.id || '');
+        const itemReqId = String(item.requestId || '');
+        const itemLoanId = String(item.loanId || '');
+        const rawItemId = itemId.replace(/^(loan_|req_|medreq_|adj_loan_)/, '');
+        return itemId === idStr ||
+               itemId === reqId ||
+               rawItemId === rawId ||
+               (rawReqId && rawItemId === rawReqId) ||
+               itemReqId === idStr ||
+               itemReqId === reqId ||
+               itemLoanId === idStr ||
+               itemLoanId === reqId;
+      };
 
-      const updatedRequests = (state.requests || []).map((r) => {
-        if (String(r.id) === idStr || String(r.id) === reqId) {
-          return {
-            ...r,
-            status: 'cancelled',
-            isCancelled: true,
-            cancelledAt: new Date().toISOString(),
-            cancellationReason: 'تم حذف السلفة يدوياً بواسطة الإدارة العليا'
-          };
-        }
-        return r;
-      });
+      const updatedLoans = (state.loans || []).filter((l) => !matchesTarget(l));
+      const updatedRequests = (state.requests || []).filter((r) => !matchesTarget(r));
+      const updatedAdjustments = (state.adjustments || []).filter((a) => !matchesTarget(a) && a.id !== `adj_loan_${idStr}`);
 
-      const updatedAdjustments = (state.adjustments || []).filter((a) => {
-        if (!a) return false;
-        const aLoanId = String(a.loanId || a.requestId || a.id || '');
-        if (aLoanId === idStr || aLoanId === reqId || a.id === `adj_loan_${idStr}`) return false;
-        return true;
-      });
+      const targetDeletedIds = [
+        idStr,
+        rawId,
+        reqId,
+        rawReqId,
+        `loan_${idStr}`,
+        `loan_${rawId}`,
+        `req_${idStr}`,
+        `req_${rawId}`,
+        `adj_loan_${idStr}`,
+        `adj_loan_${rawId}`
+      ].filter(Boolean);
 
-      const updatedDeletedIds = Array.from(new Set([...(state._deletedIds || []), idStr, reqId, `adj_loan_${idStr}`]));
+      const updatedDeletedIds = Array.from(new Set([...(state._deletedIds || []), ...targetDeletedIds])).slice(-25000);
 
       const updatedState = {
         ...state,
@@ -468,9 +498,19 @@ export default function LoansMedsModule({
         _deletedIds: updatedDeletedIds
       };
 
+      // 1. الحذف النهائي البات للسيرفر وقاعدة البيانات وقاعدة البيانات المحلية
+      try {
+        await hardDeleteEntityFast('loan', idStr);
+        if (reqId && reqId !== idStr) {
+          await hardDeleteEntityFast('request', reqId);
+        }
+      } catch (err) {
+        console.warn('[LoansMedsModule] hardDelete warning:', err);
+      }
+
       if (setState) setState(updatedState);
       if (saveState) await saveState(updatedState);
-      showToast?.('✅ تم حذف السلفة بنجاح وإلغاء كافة استقطاعاتها');
+      showToast?.('✅ تم حذف السلفة نهائياً وإلغاء كافة استقطاعاتها');
     };
 
     if (executeWithOwnerGuard) {

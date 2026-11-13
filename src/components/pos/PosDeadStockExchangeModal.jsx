@@ -1,51 +1,53 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { usePOS } from '../../context/POSContext';
+import { useAuth } from '../../context/AuthContext';
 import { useUI } from '../../context/UIContext';
 import { Package, X, ArrowLeftRight, Building2, CheckCircle2, TrendingUp, AlertTriangle } from 'lucide-react';
 
 export default function PosDeadStockExchangeModal() {
   const { isDeadStockModalOpen, setIsDeadStockModalOpen } = usePOS();
+  const { currentBranch } = useAuth?.() || {};
   const { showToast } = useUI?.() || {};
 
-  // بيانات افتراضية لأدوية راكدة في هذا الفرع وتطلب بكثرة في فروع أخرى
-  const [deadStockItems, setDeadStockItems] = useState([
-    {
-      id: 'ds-1',
-      tradeNameAr: 'سيرفيتام كبسول (Cervitam)',
-      batchNo: 'EGY2401',
-      expiryDate: '2026-12-30',
-      daysLeft: 68,
-      stockHere: 15,
-      price: 45.00,
-      targetBranch: 'صيدلية فرع فيصل - الجيزة',
-      targetDemand: 'مرتفع جداً (بيع 40 علبة/شهر)',
-      status: 'ready'
-    },
-    {
-      id: 'ds-2',
-      tradeNameAr: 'نيوروتون أمبول (Neuroton)',
-      batchNo: 'AMP990',
-      expiryDate: '2027-01-15',
-      daysLeft: 84,
-      stockHere: 22,
-      price: 54.00,
-      targetBranch: 'صيدلية فرع مدينة نصر - القاهرة',
-      targetDemand: 'مرتفع (بيع 60 علبة/شهر)',
-      status: 'ready'
-    },
-    {
-      id: 'ds-3',
-      tradeNameAr: 'إنتوسيد أقراص (Entocid)',
-      batchNo: 'CID112',
-      expiryDate: '2027-02-10',
-      daysLeft: 110,
-      stockHere: 30,
-      price: 21.00,
-      targetBranch: 'صيدلية فرع الإسكندرية - سموحة',
-      targetDemand: 'طلب مستمر',
-      status: 'ready'
-    }
-  ]);
+  // قائمة الأدوية الراكدة الفعلية الحقيقية (خالية تماماً من أي بيانات وهمية)
+  const [deadStockItems, setDeadStockItems] = useState([]);
+  const [isLoading, setIsLoading] = useState(false);
+
+  // جلب الأصناف الراكدة وقريبة الانتهاء الفعلية من تقارير المخزن المركزي
+  useEffect(() => {
+    if (!isDeadStockModalOpen) return;
+    let isMounted = true;
+    setIsLoading(true);
+
+    const branchId = currentBranch?.id || '';
+    fetch(`/api/stock/reports?type=near_expiry&locationId=${encodeURIComponent(branchId)}`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (isMounted && data.success && Array.isArray(data.items)) {
+          const mapped = data.items.map((it, idx) => ({
+            id: it.batch_id || `ds-${idx}`,
+            tradeNameAr: it.trade_name_ar || it.trade_name_en,
+            batchNo: it.batch_number || it.batchNo || 'بدون رقم',
+            expiryDate: it.expiry_date || it.expiryDate || '',
+            daysLeft: parseInt(it.days_until_expiry || 0, 10),
+            stockHere: parseFloat(it.quantity_on_hand || 0),
+            price: parseFloat(it.public_price || 0),
+            targetBranch: 'المستودع الرئيسي / أقرب فرع ذو طلب',
+            targetDemand: 'طلب نشط',
+            status: 'ready'
+          })).filter((it) => it.stockHere > 0);
+          setDeadStockItems(mapped);
+        }
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (isMounted) setIsLoading(false);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isDeadStockModalOpen, currentBranch?.id]);
 
   if (!isDeadStockModalOpen) return null;
 
@@ -118,8 +120,32 @@ export default function PosDeadStockExchangeModal() {
 
         {/* جسم النافذة */}
         <div style={{ padding: '20px', flex: 1, overflowY: 'auto' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {deadStockItems.map((item) => (
+          {isLoading ? (
+            <div style={{ padding: '48px 20px', textAlign: 'center', color: '#64748b' }}>
+              <div style={{ fontSize: '14px', fontWeight: 800 }}>جاري فحص أرصدة الرواكد الحقيقية... ⏳</div>
+            </div>
+          ) : deadStockItems.length === 0 ? (
+            <div
+              style={{
+                padding: '48px 24px',
+                textAlign: 'center',
+                color: '#64748b',
+                background: '#f8fafc',
+                borderRadius: '16px',
+                border: '1.5px dashed #cbd5e1'
+              }}
+            >
+              <Package size={44} style={{ margin: '0 auto 12px', color: '#0d9488', opacity: 0.6 }} />
+              <div style={{ fontSize: '15px', fontWeight: 900, color: '#0f172a' }}>
+                لا توجد أدوية راكدة مسجلة في هذا الفرع حالياً
+              </div>
+              <div style={{ fontSize: '12.5px', marginTop: '6px', color: '#64748b', maxWidth: '440px', margin: '6px auto 0', lineHeight: 1.5 }}>
+                رائع! مخزون الفرع نشط بالكامل ولا توجد تشغيلات بطيئة الحركة أو وشيكة الانتهاء. يتم رصد الرواكد آلياً بمجرد تجاوز أي تشغيلة لفترة الركود المحددة بالمستودع.
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {deadStockItems.map((item) => (
               <div
                 key={item.id}
                 style={{
@@ -208,6 +234,7 @@ export default function PosDeadStockExchangeModal() {
               </div>
             ))}
           </div>
+          )}
         </div>
       </div>
     </div>

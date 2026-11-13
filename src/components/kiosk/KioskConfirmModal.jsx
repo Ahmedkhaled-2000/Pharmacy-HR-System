@@ -56,14 +56,7 @@ export default function KioskConfirmModal({ confirmData, kioskConfirmModal: prop
     return null;
   }, [
     confirmData,
-    kioskConfirmModal?.open,
-    kioskConfirmModal?.type,
-    kioskConfirmModal?.empName,
-    kioskConfirmModal?.branchName,
-    kioskConfirmModal?.timestamp,
-    kioskConfirmModal?.message,
-    kioskConfirmModal?.actionType,
-    kioskConfirmModal?.autoCloseMs
+    kioskConfirmModal
   ]);
 
   // Whenever new confirmation data arrives, reset visible and progress

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import '../../styles/contracts.css';
 import {
   FileText,
@@ -29,9 +29,11 @@ import {
   Eye,
   Check,
   X,
-  FileCheck
+  FileCheck,
+  BookmarkPlus
 } from 'lucide-react';
 import { triggerDirectPrint } from '../../utils/printHelper';
+import { API_BASE_URL } from '../../utils/apiClient';
 
 // الصياغة القانونية النموذجية المحكمة للعقد وفق القانون المصري
 export const DEFAULT_LEGAL_ARTICLES = [
@@ -103,7 +105,30 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
   const [previewContractModalOpen, setPreviewContractModalOpen] = useState(false);
   const [activePreviewContract, setActivePreviewContract] = useState(null);
 
-  // استرجاع العقود المحفوظة من التخزين المحلي
+  // حالة إدارة وتخصيص نماذج العقود المتعددة
+  const [templates, setTemplates] = useState([
+    {
+      id: 'tpl_saas_standard',
+      title: 'عقد ترخيص استخدام سحابي قياسي (Standard SaaS MSA)',
+      description: 'النموذج القياسي المعتمد للصيدليات والمؤسسات المتوسطة',
+      contract_type: 'saas_standard',
+      is_default: true,
+      articles: DEFAULT_LEGAL_ARTICLES
+    }
+  ]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState('tpl_saas_standard');
+  const [isSaveTemplateModalOpen, setIsSaveTemplateModalOpen] = useState(false);
+  const [newTemplateForm, setNewTemplateForm] = useState({
+    title: '',
+    description: '',
+    contract_type: 'saas_standard'
+  });
+
+  // حالة تعديل عقد موجود مسبقاً
+  const [isEditingContract, setIsEditingContract] = useState(false);
+  const [editingContractId, setEditingContractId] = useState(null);
+
+  // استرجاع العقود المحفوظة من التخزين المحلي كقيمة أولية
   const [savedContracts, setSavedContracts] = useState(() => {
     try {
       const stored = localStorage.getItem('developer_legal_contracts_v1');
@@ -111,13 +136,12 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
     } catch (e) {
       console.warn('Failed to parse saved contracts', e);
     }
-    // بيانات أولية نموذجية مبنية على الشركات
     return [
       {
         id: 'cnt_001',
         contractNumber: 'SaaS-MSA-2026-101',
         companyId: companies[0]?.id || 'comp_alpha',
-        clientName: companies[0]?.name || 'مجموعة صيدليات النخبة والشفاء',
+        clientName: companies[0]?.company_name || companies[0]?.name || 'مجموعة صيدليات النخبة والشفاء',
         commercialRegister: '109842 / جيزة',
         taxNumber: '482-194-092',
         representativeName: 'د. خالد عبد الرحمن الشريف',
@@ -140,39 +164,11 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
         articles: DEFAULT_LEGAL_ARTICLES,
         status: 'active',
         createdAt: '2026-01-01T10:00:00Z'
-      },
-      {
-        id: 'cnt_002',
-        contractNumber: 'SaaS-MSA-2026-102',
-        companyId: companies[1]?.id || 'comp_beta',
-        clientName: companies[1]?.name || 'صيدلية الأمل المركزية',
-        commercialRegister: '94821 / القاهرة',
-        taxNumber: '312-884-219',
-        representativeName: 'د. محمود صبري حسن',
-        representativeTitle: 'المدير العام والممثل القانوني',
-        clientPhone: '01123456789',
-        clientAddress: '28 شارع الهرم، الجيزة، مصر',
-        branchesCount: 2,
-        employeesCount: 18,
-        planType: 'pro',
-        planName: 'باقة الأعمال والنمو (Business Pro)',
-        subscriptionModel: 'annual',
-        subscriptionPrice: 17500,
-        setupFee: 1500,
-        startDate: '2026-09-01',
-        endDate: '2026-10-31', // ستنتهي قريباً لاختبار مؤشر التنبيه
-        gracePeriodDays: 5,
-        slaUptime: '99.5%',
-        paymentTerms: 'دفع سنوي مع إمكانية التجديد بخصم 15% للتجديد المبكر',
-        customClauses: 'تفعيل كشك بصمة الوجه الذكي على شاشات الفروع مع نظام نواقص الأدوية.',
-        articles: DEFAULT_LEGAL_ARTICLES,
-        status: 'expiring_soon',
-        createdAt: '2026-09-01T10:00:00Z'
       }
     ];
   });
 
-  // نموذج محرر العقد الحالي
+  // نموذج محرر ومولد العقد
   const [formData, setFormData] = useState({
     contractNumber: `SaaS-MSA-2026-${Math.floor(100 + Math.random() * 900)}`,
     companyId: '',
@@ -196,10 +192,73 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
     slaUptime: '99.5%',
     paymentTerms: 'سداد الاشتراك مقدماً سنوياً، مع فترة سماح 5 أيام عمل قبل تعليق الخدمة.',
     customClauses: 'يشمل العقد تفعيل كشك بصمة الوجه الذكي بكافة الفروع وربط إشعارات الواتساب المباشرة.',
+    templateId: 'tpl_saas_standard',
     articles: DEFAULT_LEGAL_ARTICLES
   });
 
-  // حفظ في التخزين المحلي عند أي تعديل في العقود
+  const getAuthHeaders = useCallback(() => {
+    const token = localStorage.getItem('developer_token') || localStorage.getItem('dev_master_token');
+    return {
+      'Content-Type': 'application/json',
+      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+    };
+  }, []);
+
+  // المزامنة الحية لجلب النماذج والعقود من السيرفر السحابي
+  const fetchCloudData = useCallback(async () => {
+    try {
+      const [tplRes, cntRes] = await Promise.all([
+        fetch(`${API_BASE_URL}/developer/contract-templates`, { headers: getAuthHeaders() }),
+        fetch(`${API_BASE_URL}/developer/contracts`, { headers: getAuthHeaders() })
+      ]);
+      const tplData = await tplRes.json();
+      if (tplData.success && Array.isArray(tplData.templates) && tplData.templates.length > 0) {
+        setTemplates(tplData.templates);
+      }
+      const cntData = await cntRes.json();
+      if (cntData.success && Array.isArray(cntData.contracts) && cntData.contracts.length > 0) {
+        const mapped = cntData.contracts.map(c => ({
+          id: c.id,
+          contractNumber: c.contract_number,
+          companyId: c.company_id,
+          clientName: c.client_name,
+          clientPhone: c.client_phone || '',
+          commercialRegister: c.commercial_reg || '',
+          taxNumber: c.tax_number || '',
+          representativeName: c.legal_rep || '',
+          representativeTitle: c.legal_rep_title || 'المدير العام والممثل القانوني',
+          clientAddress: c.address || '',
+          branchesCount: c.branches_count || 1,
+          employeesCount: c.employees_count || 10,
+          planType: c.plan_type || 'pro',
+          planName: c.plan_name || 'باقة الأعمال والنمو',
+          subscriptionModel: c.subscription_model || 'annual',
+          subscriptionPrice: parseFloat(c.subscription_price) || 0,
+          setupFee: parseFloat(c.setup_fee) || 0,
+          startDate: c.start_date ? String(c.start_date).slice(0, 10) : '',
+          endDate: c.end_date ? String(c.end_date).slice(0, 10) : '',
+          gracePeriodDays: c.grace_period_days || 5,
+          slaUptime: c.sla_uptime || '99.5%',
+          paymentTerms: c.payment_terms || '',
+          customClauses: c.custom_clauses || '',
+          templateId: c.template_id,
+          articles: Array.isArray(c.articles) && c.articles.length > 0 ? c.articles : DEFAULT_LEGAL_ARTICLES,
+          status: c.status || 'active',
+          notes: c.notes || '',
+          createdAt: c.created_at
+        }));
+        setSavedContracts(mapped);
+      }
+    } catch (e) {
+      console.warn('Contracts sync warning, using local state:', e.message);
+    }
+  }, [getAuthHeaders]);
+
+  useEffect(() => {
+    fetchCloudData();
+  }, [fetchCloudData]);
+
+  // حفظ في التخزين المحلي عند أي تعديل في العقود كحماية إضافية
   useEffect(() => {
     try {
       localStorage.setItem('developer_legal_contracts_v1', JSON.stringify(savedContracts));
@@ -208,22 +267,85 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
     }
   }, [savedContracts]);
 
-  // عند اختيار شركة من القائمة، تعبئة بياناتها تلقائياً
+  // عند اختيار شركة من القائمة، تعبئة بياناتها تلقائياً بدون أي undefined
   const handleSelectCompany = (comp) => {
     if (!comp) return;
+    const name = comp.company_name || comp.name || '';
     setFormData(prev => ({
       ...prev,
       companyId: comp.id,
-      clientName: comp.name || '',
-      clientPhone: comp.contact_phone || comp.phone || '',
-      branchesCount: comp.branches_count || comp.branches?.length || 1,
-      employeesCount: comp.employees_count || comp.employees?.length || 10,
-      representativeName: comp.contact_name || comp.owner_name || '',
-      planName: comp.plan_name || prev.planName,
-      startDate: comp.subscription_start ? comp.subscription_start.slice(0, 10) : prev.startDate,
-      endDate: comp.subscription_end ? comp.subscription_end.slice(0, 10) : prev.endDate
+      clientName: name,
+      commercialRegister: comp.commercial_reg || comp.commercial_register || prev.commercialRegister,
+      taxNumber: comp.tax_number || prev.taxNumber,
+      clientPhone: comp.phone || comp.contact_phone || prev.clientPhone,
+      clientAddress: comp.address || prev.clientAddress,
+      branchesCount: comp.branches_count || (Array.isArray(comp.branches) ? comp.branches.length : prev.branchesCount),
+      employeesCount: comp.employees_count || (Array.isArray(comp.employees) ? comp.employees.length : prev.employeesCount),
+      representativeName: comp.owner_name || comp.contact_name || prev.representativeName,
+      representativeTitle: comp.legal_rep_title || prev.representativeTitle,
+      planType: comp.plan_id || prev.planType,
+      planName: comp.plan_id ? `باقة (${String(comp.plan_id).toUpperCase()}) السحابية` : prev.planName,
+      startDate: comp.subscription_start ? String(comp.subscription_start).slice(0, 10) : prev.startDate,
+      endDate: comp.subscription_end ? String(comp.subscription_end).slice(0, 10) : prev.endDate,
+      gracePeriodDays: comp.grace_period_days !== undefined ? comp.grace_period_days : prev.gracePeriodDays
     }));
-    showToast?.(`تم جلب بيانات ${comp.name} بنجاح إلى نموذج العقد`, 'info');
+    showToast?.(`✅ تم جلب كافة بيانات "${name}" بنجاح إلى نموذج العقد`, 'info');
+  };
+
+  // اختيار نموذج عقد جاهز وتطبيق بنوده
+  const handleSelectTemplate = (templateId) => {
+    const tpl = templates.find(t => t.id === templateId);
+    if (!tpl) return;
+    setSelectedTemplateId(templateId);
+    const articles = Array.isArray(tpl.articles) && tpl.articles.length > 0 ? tpl.articles : DEFAULT_LEGAL_ARTICLES;
+    setFormData(prev => ({
+      ...prev,
+      templateId,
+      articles: JSON.parse(JSON.stringify(articles)),
+      slaUptime: tpl.contract_type === 'saas_enterprise_sla' ? '99.9%' : prev.slaUptime,
+      paymentTerms: tpl.contract_type === 'saas_pilot_trial' 
+        ? 'فترة تشغيل تجريبي مجانية/رمزية لتقييم المنظومة دون أي التزام مالي لاحق.'
+        : prev.paymentTerms
+    }));
+    showToast?.(`تم تطبيق نموذج: ${tpl.title}`, 'info');
+  };
+
+  // حفظ الصياغة الحالية كنموذج تعاقد جديد في السيرفر السحابي
+  const handleSaveAsTemplate = async (e) => {
+    e?.preventDefault();
+    if (!newTemplateForm.title.trim()) {
+      showToast?.('يرجى إدخال عنوان النموذج', 'error');
+      return;
+    }
+    const templatePayload = {
+      title: newTemplateForm.title.trim(),
+      description: newTemplateForm.description.trim(),
+      contract_type: newTemplateForm.contract_type || 'saas_standard',
+      articles: formData.articles,
+      is_default: false
+    };
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/developer/contract-templates`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(templatePayload)
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.('✅ تم حفظ نموذج العقد الجديد بنجاح في قاعدة البيانات السحابية', 'success');
+        setIsSaveTemplateModalOpen(false);
+        setNewTemplateForm({ title: '', description: '', contract_type: 'saas_standard' });
+        fetchCloudData();
+      } else {
+        showToast?.(`❌ خطأ: ${data.error}`, 'error');
+      }
+    } catch {
+      const localId = `tpl_custom_${Date.now()}`;
+      setTemplates(prev => [...prev, { id: localId, ...templatePayload }]);
+      showToast?.('✅ تم حفظ النموذج محلياً بنجاح', 'success');
+      setIsSaveTemplateModalOpen(false);
+    }
   };
 
   // تعديل نص بند معين في العقد
@@ -242,11 +364,104 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
     showToast?.(`تمت استعادة الصياغة القانونية النموذجية للبند`, 'info');
   };
 
-  // حفظ العقد الجديد
-  const handleSaveContract = (e) => {
+  // فتح عقد مسجل لتعديل بياناته
+  const handleEditContract = (cnt) => {
+    setIsEditingContract(true);
+    setEditingContractId(cnt.id);
+    setFormData({
+      contractNumber: cnt.contractNumber,
+      companyId: cnt.companyId || '',
+      clientName: cnt.clientName || '',
+      commercialRegister: cnt.commercialRegister || '',
+      taxNumber: cnt.taxNumber || '',
+      representativeName: cnt.representativeName || '',
+      representativeTitle: cnt.representativeTitle || 'المدير العام والممثل القانوني',
+      clientPhone: cnt.clientPhone || '',
+      clientAddress: cnt.clientAddress || '',
+      branchesCount: cnt.branchesCount || 1,
+      employeesCount: cnt.employeesCount || 10,
+      planType: cnt.planType || 'pro',
+      planName: cnt.planName || 'باقة الأعمال والنمو (Business Pro)',
+      subscriptionModel: cnt.subscriptionModel || 'annual',
+      subscriptionPrice: cnt.subscriptionPrice || 0,
+      setupFee: cnt.setupFee || 0,
+      startDate: cnt.startDate || new Date().toISOString().slice(0, 10),
+      endDate: cnt.endDate || new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString().slice(0, 10),
+      gracePeriodDays: cnt.gracePeriodDays || 5,
+      slaUptime: cnt.slaUptime || '99.5%',
+      paymentTerms: cnt.paymentTerms || '',
+      customClauses: cnt.customClauses || '',
+      templateId: cnt.templateId || 'tpl_saas_standard',
+      articles: Array.isArray(cnt.articles) && cnt.articles.length > 0 ? cnt.articles : DEFAULT_LEGAL_ARTICLES
+    });
+    setActiveSubTab('generator');
+    showToast?.(`✏️ تم فتح العقد رقم ${cnt.contractNumber} للتعديل المباشر`, 'info');
+  };
+
+  // إلغاء وضع التعديل والعودة لإنشاء عقد جديد
+  const handleCancelEdit = () => {
+    setIsEditingContract(false);
+    setEditingContractId(null);
+    setFormData({
+      contractNumber: `SaaS-MSA-2026-${Math.floor(100 + Math.random() * 900)}`,
+      companyId: '',
+      clientName: '',
+      commercialRegister: '',
+      taxNumber: '',
+      representativeName: '',
+      representativeTitle: 'المدير العام والممثل القانوني',
+      clientPhone: '',
+      clientAddress: '',
+      branchesCount: 1,
+      employeesCount: 10,
+      planType: 'pro',
+      planName: 'باقة الأعمال والنمو (Business Pro)',
+      subscriptionModel: 'annual',
+      subscriptionPrice: 17500,
+      setupFee: 2000,
+      startDate: new Date().toISOString().split('T')[0],
+      endDate: new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString().split('T')[0],
+      gracePeriodDays: 5,
+      slaUptime: '99.5%',
+      paymentTerms: 'سداد الاشتراك مقدماً سنوياً، مع فترة سماح 5 أيام عمل قبل تعليق الخدمة.',
+      customClauses: 'يشمل العقد تفعيل كشك بصمة الوجه الذكي بكافة الفروع وربط إشعارات الواتساب المباشرة.',
+      templateId: 'tpl_saas_standard',
+      articles: DEFAULT_LEGAL_ARTICLES
+    });
+    showToast?.('تم إلغاء وضع التعديل والعودة لإنشاء عقد جديد', 'info');
+  };
+
+  // حفظ العقد الجديد أو تحديث العقد القائم
+  const handleSaveContract = async (e) => {
     e?.preventDefault();
     if (!formData.clientName.trim()) {
       showToast?.('يرجى كتابة اسم المؤسسة / السلسلة المتعاقدة', 'error');
+      return;
+    }
+
+    if (isEditingContract && editingContractId) {
+      const updatedContract = {
+        id: editingContractId,
+        ...formData,
+        status: formData.status || 'active',
+        updatedAt: new Date().toISOString()
+      };
+
+      try {
+        await fetch(`${API_BASE_URL}/developer/contracts/${editingContractId}`, {
+          method: 'PUT',
+          headers: getAuthHeaders(),
+          body: JSON.stringify(formData)
+        });
+      } catch (err) {
+        console.warn('Backend contract PUT error, state updated locally', err);
+      }
+
+      setSavedContracts(prev => prev.map(c => c.id === editingContractId ? { ...c, ...updatedContract } : c));
+      showToast?.(`✅ تم تحديث بيانات العقد رقم ${formData.contractNumber} بنجاح!`, 'success');
+      setIsEditingContract(false);
+      setEditingContractId(null);
+      setActiveSubTab('subscriptions');
       return;
     }
 
@@ -257,20 +472,36 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
       createdAt: new Date().toISOString()
     };
 
+    try {
+      await fetch(`${API_BASE_URL}/developer/contracts`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(formData)
+      });
+    } catch (err) {
+      console.warn('Backend contract POST error, state updated locally', err);
+    }
+
     setSavedContracts(prev => [newContract, ...prev.filter(c => c.contractNumber !== formData.contractNumber)]);
-    showToast?.(`تم اعتماد وحفظ العقد برقم ${newContract.contractNumber} بنجاح!`, 'success');
+    showToast?.(`✅ تم اعتماد وحفظ العقد برقم ${newContract.contractNumber} بنجاح!`, 'success');
     setActiveSubTab('subscriptions');
   };
 
   // حذف عقد
-  const handleDeleteContract = (id) => {
+  const handleDeleteContract = async (id) => {
     if (!window.confirm('هل أنت متأكد من حذف هذا العقد وسجله من المنظومة؟')) return;
+    try {
+      await fetch(`${API_BASE_URL}/developer/contracts/${id}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders()
+      });
+    } catch { }
     setSavedContracts(prev => prev.filter(c => c.id !== id));
     showToast?.('تم حذف العقد بنجاح', 'info');
   };
 
   // تجديد الاشتراك بنقرة واحدة لسنة إضافية
-  const handleQuickRenew = (contract) => {
+  const handleQuickRenew = async (contract) => {
     const currentEnd = new Date(contract.endDate);
     const newEnd = new Date(currentEnd.getTime() + 365 * 24 * 3600 * 1000).toISOString().split('T')[0];
 
@@ -281,8 +512,16 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
       renewedAt: new Date().toISOString()
     };
 
+    try {
+      await fetch(`${API_BASE_URL}/developer/contracts/${contract.id}`, {
+        method: 'PUT',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ endDate: newEnd, status: 'active' })
+      });
+    } catch { }
+
     setSavedContracts(prev => prev.map(c => c.id === contract.id ? updated : c));
-    showToast?.(`تم تجديد اشتراك ${contract.clientName} لمدة عام حتى ${newEnd}`, 'success');
+    showToast?.(`✅ تم تجديد اشتراك ${contract.clientName} لمدة عام حتى ${newEnd}`, 'success');
   };
 
   // إرسال تذكير عبر الواتساب للعميل
@@ -427,32 +666,112 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
           ═════════════════════════════════════════════════════════════════════════ */}
       {activeSubTab === 'generator' && (
         <form onSubmit={handleSaveContract} className="contracts-glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+          {/* شريط تنبيه وضع تعديل العقد */}
+          {isEditingContract && (
+            <div style={{
+              background: 'rgba(2, 132, 199, 0.08)',
+              border: '1.5px solid #0284c7',
+              borderRadius: '12px',
+              padding: '12px 18px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '12px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <Edit3 size={20} color="#0284c7" />
+                <div>
+                  <div style={{ fontSize: '14px', fontWeight: 800, color: '#0284c7' }}>
+                    أنت الآن في وضع تعديل العقد: <span style={{ textDecoration: 'underline' }}>{formData.contractNumber}</span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                    المؤسسة: {formData.clientName || 'غير محدد'} | سيتم تحديث نفس السجل بدون تكرار
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelEdit}
+                style={{
+                  background: '#ffffff',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '8px',
+                  padding: '6px 14px',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  color: '#475569',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                <X size={14} /> إلغاء التعديل والعودة لعقد جديد
+              </button>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #e2e8f0', paddingBottom: '16px', flexWrap: 'wrap', gap: '14px' }}>
             <div>
-              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800 }}>تجهيز وتوليد عقد تقديم خدمات برمجية سحابية (SaaS Agreement)</h3>
-              <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#94a3b8' }}>
-                املأ بيانات المؤسسة والاشتراك لتوليد صيغة قانونية معتمدة قابلة للتعديل والطباعة فوراً
+              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: '#0f172a' }}>
+                {isEditingContract ? 'تعديل وتحديث بيانات العقد والاشتراك' : 'تجهيز وتوليد عقد تقديم خدمات برمجية سحابية (SaaS Agreement)'}
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#64748b' }}>
+                اختر نموذج العقد المطلوب أو املأ بيانات المؤسسة لتوليد صيغة قانونية معتمدة قابلة للتعديل والطباعة فوراً
               </p>
             </div>
-            {companies?.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '12px', color: '#cbd5e1' }}>جلب سريع من الشركات المسجلة:</span>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              {/* اختيار نموذج العقد */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{ fontSize: '12px', color: '#475569', fontWeight: 700 }}>نموذج العقد:</span>
                 <select
                   className="contracts-field-select"
-                  onChange={(e) => {
-                    const comp = companies.find(c => String(c.id) === String(e.target.value));
-                    handleSelectCompany(comp);
-                  }}
-                  defaultValue=""
-                  style={{ minWidth: '180px' }}
+                  value={selectedTemplateId}
+                  onChange={(e) => handleSelectTemplate(e.target.value)}
+                  style={{ minWidth: '220px', fontWeight: 700 }}
                 >
-                  <option value="" disabled>-- اختر شركة مسجلة --</option>
-                  {companies.map(c => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
+                  {templates.map(t => (
+                    <option key={t.id} value={t.id}>
+                      {t.title} {t.is_default ? '(معتمد)' : '(مخصص)'}
+                    </option>
                   ))}
                 </select>
               </div>
-            )}
+
+              {/* زر حفظ الصياغة كنموذج جديد */}
+              <button
+                type="button"
+                onClick={() => setIsSaveTemplateModalOpen(true)}
+                className="contracts-btn-outline"
+                style={{ fontSize: '12px', padding: '6px 12px', color: '#0284c7', borderColor: 'rgba(2, 132, 199, 0.4)' }}
+                title="حفظ البنود الحالية كنموذج تعاقدي جديد لاستخدامه لاحقاً"
+              >
+                <BookmarkPlus size={14} /> حفظ كنموذج جديد
+              </button>
+
+              {/* اختيار شركة مسجلة */}
+              {companies?.length > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ fontSize: '12px', color: '#475569', fontWeight: 700 }}>جلب شركة:</span>
+                  <select
+                    className="contracts-field-select"
+                    onChange={(e) => {
+                      const comp = companies.find(c => String(c.id) === String(e.target.value));
+                      handleSelectCompany(comp);
+                    }}
+                    defaultValue=""
+                    style={{ minWidth: '180px' }}
+                  >
+                    <option value="" disabled>-- اختر شركة مسجلة --</option>
+                    {companies.map(c => (
+                      <option key={c.id} value={c.id}>{c.company_name || c.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* بيانات العقد والمؤسسة */}
@@ -763,7 +1082,7 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
                 type="submit"
                 className="contracts-btn-primary"
               >
-                <FileCheck size={16} /> اعتماد وحفظ العقد والاشتراك
+                <FileCheck size={16} /> {isEditingContract ? 'حفظ وتحديث بيانات العقد' : 'اعتماد وحفظ العقد والاشتراك'}
               </button>
             </div>
           </div>
@@ -785,7 +1104,10 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
             <button
               type="button"
               className="contracts-btn-primary"
-              onClick={() => setActiveSubTab('generator')}
+              onClick={() => {
+                handleCancelEdit();
+                setActiveSubTab('generator');
+              }}
             >
               <Plus size={15} /> إضافة وتوليد عقد جديد
             </button>
@@ -853,6 +1175,15 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
                       </td>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+                          <button
+                            type="button"
+                            className="contracts-btn-outline"
+                            style={{ color: '#0284c7', borderColor: 'rgba(2, 132, 199, 0.4)' }}
+                            title="تعديل بيانات وبنود هذا العقد"
+                            onClick={() => handleEditContract(cnt)}
+                          >
+                            <Edit3 size={13} /> تعديل
+                          </button>
                           <button
                             type="button"
                             className="contracts-btn-outline"
@@ -1056,13 +1387,13 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
           نافذة المعاينة والطباعة الرسمية للعقد (Formal Print Preview Modal)
           ═════════════════════════════════════════════════════════════════════════ */}
       {previewContractModalOpen && activePreviewContract && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 100000, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(10px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '20px', width: '100%', maxWidth: '980px', maxHeight: '92vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 25px 60px rgba(0,0,0,0.7)' }}>
+        <div style={{ position: 'fixed', inset: 0, zIndex: 100000, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+          <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '20px', width: '100%', maxWidth: '980px', maxHeight: '92vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 25px 60px rgba(0,0,0,0.2)' }}>
             {/* رأس النافذة */}
-            <div style={{ padding: '16px 24px', background: 'rgba(255,255,255,0.03)', borderBottom: '1px solid rgba(255,255,255,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ padding: '16px 24px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <FileText size={20} color="#38bdf8" />
-                <span style={{ fontSize: '15px', fontWeight: 800 }}>معاينة النسخة الرسمية للعقد التعاقدي ({activePreviewContract.contractNumber})</span>
+                <FileText size={20} color="#0284c7" />
+                <span style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a' }}>معاينة النسخة الرسمية للعقد التعاقدي ({activePreviewContract.contractNumber})</span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <button
@@ -1075,7 +1406,7 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
                 <button
                   type="button"
                   onClick={() => setPreviewContractModalOpen(false)}
-                  style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '4px' }}
+                  style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer', padding: '4px' }}
                 >
                   <X size={20} />
                 </button>
@@ -1083,9 +1414,98 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
             </div>
 
             {/* محتوى الورقة الرسمية المعاينة */}
-            <div style={{ overflowY: 'auto', padding: '24px', background: '#0b0f19' }}>
+            <div style={{ overflowY: 'auto', padding: '24px', background: '#f1f5f9' }}>
               <div className="contract-paper-preview" dangerouslySetInnerHTML={{ __html: generateContractPrintableHtml(activePreviewContract, false) }} />
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ═════════════════════════════════════════════════════════════════════════
+          نافذة حفظ بنود العقد كنموذج تعاقدي جديد (Save as Template Modal)
+          ═════════════════════════════════════════════════════════════════════════ */}
+      {isSaveTemplateModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 100000, background: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+          <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', width: '100%', maxWidth: '520px', padding: '24px', boxShadow: '0 25px 50px rgba(0,0,0,0.15)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid #f1f5f9', paddingBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <BookmarkPlus size={20} color="#0284c7" />
+                <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: '#0f172a' }}>حفظ الصياغة كنموذج تعاقدي جديد</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSaveTemplateModalOpen(false)}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveAsTemplate} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 700, color: '#475569', display: 'block', marginBottom: '4px' }}>
+                  اسم / عنوان النموذج الجديد *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newTemplateForm.title}
+                  onChange={e => setNewTemplateForm({ ...newTemplateForm, title: e.target.value })}
+                  placeholder="مثال: عقد الصيدليات الكبرى (شروط خاصة 2026)"
+                  style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box', background: '#f8fafc', color: '#0f172a' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 700, color: '#475569', display: 'block', marginBottom: '4px' }}>
+                  نوع التصنيف القانوني
+                </label>
+                <select
+                  value={newTemplateForm.contract_type}
+                  onChange={e => setNewTemplateForm({ ...newTemplateForm, contract_type: e.target.value })}
+                  style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box', background: '#f8fafc', color: '#0f172a' }}
+                >
+                  <option value="saas_standard">ترخيص سحابي قياسي (SaaS Standard)</option>
+                  <option value="saas_enterprise_sla">اتفاقية مستوى خدمة مؤسسية (Enterprise SLA)</option>
+                  <option value="saas_maintenance">صيانة ودعم فني (Maintenance & Support)</option>
+                  <option value="saas_pilot_trial">تشغيل تجريبي وسرية بيانات (Pilot Trial & NDA)</option>
+                  <option value="custom">نموذج خاص ومخصص (Custom Model)</option>
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 700, color: '#475569', display: 'block', marginBottom: '4px' }}>
+                  وصف واستخدام هذا النموذج
+                </label>
+                <textarea
+                  rows="3"
+                  value={newTemplateForm.description}
+                  onChange={e => setNewTemplateForm({ ...newTemplateForm, description: e.target.value })}
+                  placeholder="ملاحظات حول متى يستخدم هذا النموذج وبنوده الخاصة..."
+                  style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box', background: '#f8fafc', color: '#0f172a', resize: 'vertical' }}
+                />
+              </div>
+
+              <div style={{ fontSize: '12px', color: '#475569', background: 'rgba(2, 132, 199, 0.08)', padding: '10px 14px', borderRadius: '8px', border: '1px solid rgba(2, 132, 199, 0.2)' }}>
+                💡 سيتم حفظ كافة البنود الـ <strong>{formData.articles?.length || 10}</strong> الحالية وصياغاتها المعدلة داخل هذا النموذج لاسترجاعها وتطبيقها على أي عميل بضغطة زر.
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '10px' }}>
+                <button
+                  type="button"
+                  onClick={() => setIsSaveTemplateModalOpen(false)}
+                  style={{ padding: '8px 16px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#f8fafc', color: '#475569', cursor: 'pointer', fontWeight: 700 }}
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  style={{ padding: '8px 18px', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#fff', cursor: 'pointer', fontWeight: 800 }}
+                >
+                  حفظ النموذج في المنظومة
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

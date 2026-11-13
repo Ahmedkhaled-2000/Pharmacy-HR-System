@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:intl/intl.dart';
 import '../../core/network/api_client.dart';
 import '../models/user_model.dart';
 import '../models/branch_model.dart';
@@ -12,6 +13,9 @@ import '../models/request_models.dart';
 import '../models/attendance_model.dart';
 import '../models/roster_model.dart';
 import '../../core/services/period_cycle_service.dart';
+import '../../core/services/offline_sync_engine.dart';
+import '../../core/services/shift_persistence_service.dart';
+import '../../core/services/network_connectivity_service.dart';
 
 class EmployeeDataSnapshot {
   final UserModel user;
@@ -24,6 +28,11 @@ class EmployeeDataSnapshot {
   final List<AttendanceRecord> attendanceRecords;
   final List<ShiftRosterItem> rosterItems;
   final List<Map<String, dynamic>> penalties;
+  final List<Map<String, dynamic>> adjustments;
+  final List<Map<String, dynamic>> evaluations;
+  final List<Map<String, dynamic>> delayTiers;
+  final List<Map<String, dynamic>> complaints;
+  final List<Map<String, dynamic>> disciplinaryPolicy;
   final List<Map<String, dynamic>> bylawsSections;
   final String bylawsText;
   final Map<String, dynamic> orgSettings;
@@ -46,6 +55,180 @@ class EmployeeDataSnapshot {
   final Map<String, dynamic> allFaceDescriptors;
   final Map<String, dynamic> ipRestrictions;
   final PayrollCycleRange? activePayrollCycle;
+  final Map<String, dynamic> allActiveShifts;
+  final List<dynamic> allShifts;
+
+  EmployeeDataSnapshot copyWith({
+    UserModel? user,
+    List<LeaveRequest>? leaves,
+    List<PermissionRequest>? permissions,
+    List<LoanRequest>? loans,
+    List<ShiftSwapRequest>? swaps,
+    List<MissedPunchRequest>? missedPunches,
+    List<ResignationRequest>? resignations,
+    List<AttendanceRecord>? attendanceRecords,
+    List<ShiftRosterItem>? rosterItems,
+    List<Map<String, dynamic>>? penalties,
+    List<Map<String, dynamic>>? adjustments,
+    List<Map<String, dynamic>>? evaluations,
+    List<Map<String, dynamic>>? complaints,
+    List<Map<String, dynamic>>? delayTiers,
+    List<Map<String, dynamic>>? disciplinaryPolicy,
+    List<Map<String, dynamic>>? bylawsSections,
+    String? bylawsText,
+    Map<String, dynamic>? orgSettings,
+    List<Map<String, dynamic>>? salaries,
+    List<Map<String, dynamic>>? allEmployees,
+    List<BranchModel>? allBranches,
+    Map<String, dynamic>? activeRosterSchedule,
+    bool? hasFaceDescriptor,
+    String? faceDescriptor,
+    bool? isFaceResetApproved,
+    Map<String, dynamic>? pendingBiometricRequest,
+    bool? isLiveOnline,
+    bool? isShiftActive,
+    bool? isOnBreak,
+    Map<String, dynamic>? activeShiftData,
+    String? activeShiftStartEpoch,
+    String? activeShiftTimeIn,
+    String? activeShiftBranchId,
+    String? activeShiftBranchName,
+    Map<String, dynamic>? allFaceDescriptors,
+    Map<String, dynamic>? ipRestrictions,
+    PayrollCycleRange? activePayrollCycle,
+    Map<String, dynamic>? allActiveShifts,
+    List<dynamic>? allShifts,
+  }) {
+    return EmployeeDataSnapshot(
+      user: user ?? this.user,
+      leaves: leaves ?? this.leaves,
+      permissions: permissions ?? this.permissions,
+      loans: loans ?? this.loans,
+      swaps: swaps ?? this.swaps,
+      missedPunches: missedPunches ?? this.missedPunches,
+      resignations: resignations ?? this.resignations,
+      attendanceRecords: attendanceRecords ?? this.attendanceRecords,
+      rosterItems: rosterItems ?? this.rosterItems,
+      penalties: penalties ?? this.penalties,
+      adjustments: adjustments ?? this.adjustments,
+      evaluations: evaluations ?? this.evaluations,
+      complaints: complaints ?? this.complaints,
+      delayTiers: delayTiers ?? this.delayTiers,
+      disciplinaryPolicy: disciplinaryPolicy ?? this.disciplinaryPolicy,
+      bylawsSections: bylawsSections ?? this.bylawsSections,
+      bylawsText: bylawsText ?? this.bylawsText,
+      orgSettings: orgSettings ?? this.orgSettings,
+      salaries: salaries ?? this.salaries,
+      allEmployees: allEmployees ?? this.allEmployees,
+      allBranches: allBranches ?? this.allBranches,
+      activeRosterSchedule: activeRosterSchedule ?? this.activeRosterSchedule,
+      hasFaceDescriptor: hasFaceDescriptor ?? this.hasFaceDescriptor,
+      faceDescriptor: faceDescriptor ?? this.faceDescriptor,
+      isFaceResetApproved: isFaceResetApproved ?? this.isFaceResetApproved,
+      pendingBiometricRequest:
+          pendingBiometricRequest ?? this.pendingBiometricRequest,
+      isLiveOnline: isLiveOnline ?? this.isLiveOnline,
+      isShiftActive: isShiftActive ?? this.isShiftActive,
+      isOnBreak: isOnBreak ?? this.isOnBreak,
+      activeShiftData: (isShiftActive == false) ? null : (activeShiftData ?? this.activeShiftData),
+      activeShiftStartEpoch:
+          (isShiftActive == false) ? null : (activeShiftStartEpoch ?? this.activeShiftStartEpoch),
+      activeShiftTimeIn:
+          (isShiftActive == false) ? null : (activeShiftTimeIn ?? this.activeShiftTimeIn),
+      activeShiftBranchId:
+          (isShiftActive == false) ? null : (activeShiftBranchId ?? this.activeShiftBranchId),
+      activeShiftBranchName:
+          (isShiftActive == false) ? null : (activeShiftBranchName ?? this.activeShiftBranchName),
+      allFaceDescriptors: allFaceDescriptors ?? this.allFaceDescriptors,
+      ipRestrictions: ipRestrictions ?? this.ipRestrictions,
+      activePayrollCycle: activePayrollCycle ?? this.activePayrollCycle,
+      allActiveShifts: allActiveShifts ?? this.allActiveShifts,
+      allShifts: allShifts ?? this.allShifts,
+    );
+  }
+
+
+  /// 🔍 استرجاع ذري وموثوق للوردية النشطة أو المفتوحة لأي موظف بالمنظومة
+  Map<String, dynamic>? getActiveShiftForEmployee(String empId, [String? empCode]) {
+    final cleanId = empId.replaceAll('emp_', '').trim();
+    final cleanCode = (empCode ?? '').replaceAll('emp_', '').trim();
+    if (cleanId.isEmpty && cleanCode.isEmpty) return null;
+
+    final candidateKeys = <String>{
+      empId.trim(),
+      'emp_$cleanId',
+      cleanId,
+      if (empCode != null && empCode.trim().isNotEmpty) ...[
+        empCode.trim(),
+        'emp_$cleanCode',
+        cleanCode,
+      ],
+    };
+
+    // 1. فحص خريطة الورديات النشطة بالذاكرة السريعة (allActiveShifts)
+    for (final k in candidateKeys) {
+      if (allActiveShifts.containsKey(k) && allActiveShifts[k] is Map) {
+        final act = Map<String, dynamic>.from(allActiveShifts[k] as Map);
+        final startEpoch = act['startEpoch'] ?? act['startTime'];
+        final num? sEpoch = startEpoch is num ? startEpoch : num.tryParse(startEpoch?.toString() ?? '');
+        if (sEpoch != null && sEpoch > 0) {
+          final elapsedHours = (DateTime.now().millisecondsSinceEpoch - sEpoch) / (3600 * 1000);
+          if (elapsedHours > 36) continue; // وردية مهجورة متجاوزة 36 ساعة
+        }
+        return act;
+      }
+    }
+
+    // فحص إضافي في قيم allActiveShifts
+    for (final entry in allActiveShifts.values) {
+      if (entry is Map) {
+        final eId = entry['employeeId']?.toString().replaceAll('emp_', '').trim();
+        final eCode = entry['employeeCode']?.toString().replaceAll('emp_', '').trim();
+        final isMatch = (cleanId.isNotEmpty && (eId == cleanId || eCode == cleanId)) ||
+            (cleanCode.isNotEmpty && (eId == cleanCode || eCode == cleanCode));
+        if (isMatch) {
+          final act = Map<String, dynamic>.from(entry);
+          final startEpoch = act['startEpoch'] ?? act['startTime'];
+          final num? sEpoch = startEpoch is num ? startEpoch : num.tryParse(startEpoch?.toString() ?? '');
+          if (sEpoch != null && sEpoch > 0) {
+            final elapsedHours = (DateTime.now().millisecondsSinceEpoch - sEpoch) / (3600 * 1000);
+            if (elapsedHours > 36) continue;
+          }
+          return act;
+        }
+      }
+    }
+
+    // 2. فحص سجلات الورديات العامة (allShifts) لمعرفة ما إذا كانت هناك وردية مفتوحة بدون انصراف
+    for (final s in allShifts) {
+      if (s is Map) {
+        final sEmpId = s['employeeId']?.toString().replaceAll('emp_', '').trim() ?? '';
+        final sEmpCode = s['employeeCode']?.toString().replaceAll('emp_', '').trim() ?? '';
+
+        final isMatch = (cleanId.isNotEmpty && (sEmpId == cleanId || sEmpCode == cleanId)) ||
+            (cleanCode.isNotEmpty && (sEmpId == cleanCode || sEmpCode == cleanCode));
+
+        if (isMatch) {
+          final tOut = s['timeOut'] ?? s['checkOut'] ?? '';
+          final tIn = s['timeIn'] ?? s['checkIn'] ?? '';
+          final isOpen = tIn.toString().isNotEmpty &&
+              (tOut == null ||
+                  tOut.toString().trim().isEmpty ||
+                  tOut.toString().trim() == '--:--' ||
+                  tOut.toString().trim() == '—' ||
+                  tOut.toString().trim() == '-' ||
+                  tOut.toString().trim() == 'قيد العمل الآن' ||
+                  s['isLiveActive'] == true);
+
+          if (isOpen) {
+            return Map<String, dynamic>.from(s);
+          }
+        }
+      }
+    }
+
+    return null;
+  }
 
   const EmployeeDataSnapshot({
     required this.user,
@@ -58,6 +241,11 @@ class EmployeeDataSnapshot {
     this.attendanceRecords = const [],
     this.rosterItems = const [],
     this.penalties = const [],
+    this.adjustments = const [],
+    this.evaluations = const [],
+    this.complaints = const [],
+    this.delayTiers = const [],
+    this.disciplinaryPolicy = const [],
     this.bylawsSections = const [],
     this.bylawsText = '',
     this.orgSettings = const {},
@@ -80,6 +268,8 @@ class EmployeeDataSnapshot {
     this.allFaceDescriptors = const {},
     this.ipRestrictions = const {},
     this.activePayrollCycle,
+    this.allActiveShifts = const {},
+    this.allShifts = const [],
   });
 }
 
@@ -100,15 +290,39 @@ class EmployeeRepository {
       throw Exception('يرجى تحديد كود الموظف');
     }
 
+    // ⚡ 1. صمام الأمان الفوري فائق السرعة في وضع عدم الاتصال (Instant Offline Bailout)
+    // إذا كان الهاتف غير متصل بالإنترنت، لا ننتظر مهلة انتهاء الاتصال (8 ثوانٍ) ونرجع الكاش المحلي في أقل من 2ms!
+    if (!NetworkConnectivityService.instance.isOnline) {
+      debugPrint('📴 [EmployeeRepo] وضع عدم الاتصال نشط — استرجاع فوري فائق السرعة من الكاش المحلي للموظف $cleanCode...');
+      final cachedVal = ShiftPersistenceService.instance.getCachedEmployeeSnapshotSync(cleanCode) ??
+          await ShiftPersistenceService.instance.getCachedEmployeeSnapshot(cleanCode);
+      if (cachedVal != null) {
+        final cachedSnapshot = _parseLiveSnapshot(cachedVal, cleanCode, const {});
+        final localShift = ShiftPersistenceService.instance.getShiftStateSync(cachedSnapshot.user.id, cleanCode);
+
+        debugPrint('✅ [EmployeeRepo] تم استرجاع كاش الموظف الفوري بنجاح (وضع الأوفلاين 📴). حالة الوردية: ${localShift.isShiftActive}');
+        return cachedSnapshot.copyWith(
+          isLiveOnline: false,
+          isShiftActive: localShift.isShiftActive,
+          isOnBreak: localShift.isOnBreak,
+          activeShiftBranchId: localShift.branchId ?? cachedSnapshot.activeShiftBranchId,
+          activeShiftBranchName: localShift.branchName ?? cachedSnapshot.activeShiftBranchName,
+          activeShiftTimeIn: localShift.timeIn ?? cachedSnapshot.activeShiftTimeIn,
+          activeShiftStartEpoch: localShift.startEpoch != null ? localShift.startEpoch.toString() : cachedSnapshot.activeShiftStartEpoch,
+          activeShiftData: localShift.activeShiftData ?? cachedSnapshot.activeShiftData,
+        );
+      }
+    }
+
     try {
       final futures = await Future.wait([
-        _apiClient.get(
-          '/settings',
-          queryParameters: {'key': _storageKey},
-        ),
+        _apiClient.get('/settings', queryParameters: {'key': _storageKey}),
         _apiClient.get('/faces').catchError((err) {
           debugPrint('[Faces] Error loading faces in parallel: $err');
-          return Response(requestOptions: RequestOptions(path: '/faces'), statusCode: 500);
+          return Response(
+            requestOptions: RequestOptions(path: '/faces'),
+            statusCode: 500,
+          );
         }),
       ]);
 
@@ -124,7 +338,7 @@ class EmployeeRepository {
 
         // جلب بصمات الوجه الحيوية المسجلة رسمياً من السيرفر
         final Map<String, dynamic> allFaces = {};
-        if (facesRes is Response && facesRes.statusCode == 200 && facesRes.data is Map) {
+        if (facesRes.statusCode == 200 && facesRes.data is Map) {
           final fData = facesRes.data['data'];
           if (fData is List) {
             for (final f in fData) {
@@ -133,7 +347,9 @@ class EmployeeRepository {
                 final desc = f['descriptor'];
                 if (desc != null) {
                   final strDesc = desc is String ? desc : jsonEncode(desc);
-                  if (strDesc.isNotEmpty && strDesc != 'null' && strDesc != '[]') {
+                  if (strDesc.isNotEmpty &&
+                      strDesc != 'null' &&
+                      strDesc != '[]') {
                     allFaces[eId] = strDesc;
                   }
                 }
@@ -150,7 +366,9 @@ class EmployeeRepository {
           final c = emp['code']?.toString().trim() ?? '';
           final directDesc = emp['face_descriptor'];
           if (directDesc != null) {
-            final descStr = directDesc is String ? directDesc : jsonEncode(directDesc);
+            final descStr = directDesc is String
+                ? directDesc
+                : jsonEncode(directDesc);
             if (descStr.isNotEmpty && descStr != 'null' && descStr != '[]') {
               if (id.isNotEmpty) allFaces[id] = descStr;
               if (c.isNotEmpty) allFaces[c] = descStr;
@@ -158,7 +376,9 @@ class EmployeeRepository {
           }
           final existingFace = allFaces[id] ?? allFaces[c];
           if (existingFace != null) {
-            final faceStr = existingFace is String ? existingFace : jsonEncode(existingFace);
+            final faceStr = existingFace is String
+                ? existingFace
+                : jsonEncode(existingFace);
             if (faceStr.isNotEmpty && faceStr != 'null' && faceStr != '[]') {
               if (id.isNotEmpty) allFaces[id] = faceStr;
               if (c.isNotEmpty) allFaces[c] = faceStr;
@@ -166,11 +386,77 @@ class EmployeeRepository {
           }
         }
 
-        return _parseLiveSnapshot(val, cleanCode, allFaces);
+        // 💾 حفظ كاش محلي كامل لبيانات الموظف للاسترجاع السريع في وضع الأوفلاين
+        await ShiftPersistenceService.instance.cacheEmployeeSnapshot(cleanCode, val);
+
+        final liveSnapshot = _parseLiveSnapshot(val, cleanCode, allFaces);
+
+        // 🔄 فحص دمج حالة الوردية المحلية إذا كانت هناك بصمة معلقة لم تُزامن بعد
+        final localShift = ShiftPersistenceService.instance.getShiftStateSync(liveSnapshot.user.id, cleanCode);
+        if (localShift.isPendingSync) {
+          debugPrint('🔄 [EmployeeRepo] دمج حالة الوردية المحلية المعلقة فوق استجابة السيرفر...');
+          return liveSnapshot.copyWith(
+            isShiftActive: localShift.isShiftActive,
+            isOnBreak: localShift.isOnBreak,
+            activeShiftBranchId: localShift.branchId,
+            activeShiftBranchName: localShift.branchName,
+            activeShiftTimeIn: localShift.timeIn,
+            activeShiftStartEpoch: localShift.startEpoch?.toString(),
+            activeShiftData: localShift.activeShiftData,
+          );
+        } else {
+          // 💾 مزامنة حالة الوردية المعتمدة من السيرفر في الكاش المستدام محلياً
+          if (liveSnapshot.isShiftActive) {
+            await ShiftPersistenceService.instance.saveShiftState(
+              liveSnapshot.user.id,
+              PersistentShiftState(
+                isShiftActive: true,
+                isOnBreak: liveSnapshot.isOnBreak,
+                branchId: liveSnapshot.activeShiftBranchId,
+                branchName: liveSnapshot.activeShiftBranchName,
+                timeIn: liveSnapshot.activeShiftTimeIn,
+                startEpoch: int.tryParse(liveSnapshot.activeShiftStartEpoch ?? '') ?? DateTime.now().millisecondsSinceEpoch,
+                activeShiftData: liveSnapshot.activeShiftData,
+                isPendingSync: false,
+                lastUpdatedEpoch: DateTime.now().millisecondsSinceEpoch,
+              ),
+              employeeCode: cleanCode,
+            );
+          } else if (!localShift.isPendingSync && localShift.isShiftActive) {
+            // إذا أنهى الموظف الوردية على السيرفر، يتم تحديث الحالة المحلية
+            await ShiftPersistenceService.instance.recordLocalClockOut(
+              liveSnapshot.user.id,
+              employeeCode: cleanCode,
+            );
+          }
+        }
+
+        return liveSnapshot;
       }
     } catch (e) {
       if (e is Exception && e.toString().contains('غير مسجل')) {
         rethrow;
+      }
+
+      debugPrint('🌐 [EmployeeRepo] تعذر جلب البيانات أونلاين ($e) — جاري فحص الكاش المحلي للموظف $cleanCode...');
+      // 🛡️ استرجاع الكاش المحلي فائق السرعة في وضع عدم الاتصال (Offline Stale-While-Revalidate)
+      final cachedVal = ShiftPersistenceService.instance.getCachedEmployeeSnapshotSync(cleanCode) ??
+          await ShiftPersistenceService.instance.getCachedEmployeeSnapshot(cleanCode);
+      if (cachedVal != null) {
+        final cachedSnapshot = _parseLiveSnapshot(cachedVal, cleanCode, const {});
+        final localShift = ShiftPersistenceService.instance.getShiftStateSync(cachedSnapshot.user.id, cleanCode);
+
+        debugPrint('✅ [EmployeeRepo] تم استرجاع كاش الموظف بنجاح (وضع الأوفلاين 📴). حالة الوردية: ${localShift.isShiftActive}');
+        return cachedSnapshot.copyWith(
+          isLiveOnline: false,
+          isShiftActive: localShift.isShiftActive,
+          isOnBreak: localShift.isOnBreak,
+          activeShiftBranchId: localShift.branchId ?? cachedSnapshot.activeShiftBranchId,
+          activeShiftBranchName: localShift.branchName ?? cachedSnapshot.activeShiftBranchName,
+          activeShiftTimeIn: localShift.timeIn ?? cachedSnapshot.activeShiftTimeIn,
+          activeShiftStartEpoch: localShift.startEpoch != null ? localShift.startEpoch.toString() : cachedSnapshot.activeShiftStartEpoch,
+          activeShiftData: localShift.activeShiftData ?? cachedSnapshot.activeShiftData,
+        );
       }
     }
 
@@ -185,7 +471,11 @@ class EmployeeRepository {
     required String employeeCode,
     Map<String, dynamic> allFaces = const {},
   }) {
-    return _parseLiveSnapshot(val, employeeCode, Map<String, dynamic>.from(allFaces));
+    return _parseLiveSnapshot(
+      val,
+      employeeCode,
+      Map<String, dynamic>.from(allFaces),
+    );
   }
 
   static EmployeeDataSnapshot _parseLiveSnapshot(
@@ -236,6 +526,18 @@ class EmployeeRepository {
     final Map<String, dynamic> orgSettings = val['orgSettings'] is Map
         ? Map<String, dynamic>.from(val['orgSettings'] as Map)
         : {};
+    if (val['notifications'] != null) {
+      orgSettings['notifications'] = val['notifications'];
+    }
+    if (val['announcements'] != null) {
+      orgSettings['announcements'] = val['announcements'];
+    }
+    if (val['requests'] != null && orgSettings['requests'] == null) {
+      orgSettings['requests'] = val['requests'];
+    }
+    if (val['secondments'] != null) {
+      orgSettings['secondments'] = val['secondments'];
+    }
     final Map<String, dynamic> rawBylaws = val['bylaws'] is Map
         ? Map<String, dynamic>.from(val['bylaws'] as Map)
         : {};
@@ -372,6 +674,42 @@ class EmployeeRepository {
         empJson['drivePhotoUrl']?.toString() ??
         empJson['avatar']?.toString() ??
         empJson['image']?.toString();
+    final parsedMonthlySalary =
+        double.tryParse(
+          empJson['monthlySalary']?.toString() ??
+              empJson['salary']?.toString() ??
+              '0',
+        ) ??
+        5200.0;
+    final parsedHourlyRate =
+        double.tryParse(empJson['hourlyRate']?.toString() ?? '0') ??
+        (parsedMonthlySalary > 0 ? parsedMonthlySalary / 208.0 : 25.0);
+    final parsedDayRate =
+        double.tryParse(empJson['dayRate']?.toString() ?? '0') ??
+        (parsedMonthlySalary > 0 ? parsedMonthlySalary / 26.0 : 200.0);
+    final parsedMgmtAllowance =
+        double.tryParse(
+          empJson['managementAllowance']?.toString() ??
+              empJson['managementBonus']?.toString() ??
+              '0',
+        ) ??
+        0.0;
+    final parsedTransAllowance =
+        double.tryParse(empJson['transportAllowance']?.toString() ?? '0') ??
+        0.0;
+    final parsedDailyAllowance =
+        double.tryParse(
+          empJson['dailyAttendanceAllowance']?.toString() ??
+              empJson['dailyAllowanceAmount']?.toString() ??
+              '0',
+        ) ??
+        0.0;
+    final parsedExtraAllowance =
+        double.tryParse(empJson['extraAllowance']?.toString() ?? '0') ?? 0.0;
+    final parsedExtraTitle = empJson['extraAllowanceTitle']?.toString();
+    final parsedFixedAllowances =
+        double.tryParse(empJson['fixedAllowances']?.toString() ?? '0') ?? 0.0;
+
     final user = UserModel(
       id: empId,
       code: empCode,
@@ -383,6 +721,15 @@ class EmployeeRepository {
       isMultiBranch: branchList.length > 1 || empJson['isMultiBranch'] == true,
       annualLeaveBalance: annualLeave,
       branches: branchList,
+      hourlyRate: parsedHourlyRate,
+      dayRate: parsedDayRate,
+      monthlySalary: parsedMonthlySalary,
+      managementAllowance: parsedMgmtAllowance,
+      transportAllowance: parsedTransAllowance,
+      dailyAttendanceAllowance: parsedDailyAllowance,
+      extraAllowance: parsedExtraAllowance,
+      extraAllowanceTitle: parsedExtraTitle,
+      fixedAllowances: parsedFixedAllowances,
       permissions: PermissionModel(
         canStartEnd: canStartEnd,
         canLivePunch: empJson['canLivePunch'] != false,
@@ -410,6 +757,7 @@ class EmployeeRepository {
     final perms = <PermissionRequest>[];
     final missed = <MissedPunchRequest>[];
     final resigns = <ResignationRequest>[];
+    final complaints = <Map<String, dynamic>>[];
 
     for (final req in rawRequests) {
       if (req == null) continue;
@@ -423,7 +771,11 @@ class EmployeeRepository {
       final type = req['type']?.toString().toLowerCase() ?? '';
       final statusStr = req['status']?.toString().toLowerCase() ?? 'pending';
       final isApproved =
-          statusStr == 'approved' || req['adminApproved'] == true;
+          statusStr == 'approved' ||
+          statusStr == 'active' ||
+          statusStr == 'partial' ||
+          statusStr == 'paid' ||
+          req['adminApproved'] == true;
       final isRejected =
           statusStr == 'rejected' ||
           statusStr == 'rejected_admin' ||
@@ -496,8 +848,17 @@ class EmployeeRepository {
       } else if (type == 'loan' ||
           type == 'credit_medicine' ||
           type == 'advance' ||
-          type == 'meds') {
-        final amount = double.tryParse(req['amount']?.toString() ?? '0') ?? 0.0;
+          type == 'meds' ||
+          req.containsKey('installmentsCount') ||
+          req.containsKey('monthlyDeduction') ||
+          req['loanType'] != null) {
+        final amount =
+            double.tryParse(
+              req['amount']?.toString() ??
+                  req['totalAmount']?.toString() ??
+                  '0',
+            ) ??
+            0.0;
         final months =
             int.tryParse(
               req['monthsCount']?.toString() ??
@@ -506,12 +867,28 @@ class EmployeeRepository {
             ) ??
             1;
         final monthlyDed =
-            double.tryParse(req['monthlyDeduction']?.toString() ?? '0') ??
+            double.tryParse(
+              req['monthlyDeduction']?.toString() ??
+                  req['installmentAmount']?.toString() ??
+                  '0',
+            ) ??
             (months > 0 ? (amount / months) : amount);
         final isMed =
             type == 'credit_medicine' ||
             type == 'meds' ||
-            req['loanType'] == 'medicine';
+            req['loanType']?.toString().toLowerCase() == 'medicine';
+        final paid =
+            double.tryParse(req['paidAmount']?.toString() ?? '0') ?? 0.0;
+        final remaining =
+            double.tryParse(req['remainingAmount']?.toString() ?? '') ??
+            (amount - paid);
+        final startMonth =
+            req['firstInstallmentMonth']?.toString() ??
+            req['startMonth']?.toString() ??
+            PeriodCycleService.getPayrollMonthForDate(
+              req['date']?.toString() ?? createdAt.toIso8601String(),
+              orgSettings,
+            );
 
         loans.add(
           LoanRequest(
@@ -521,6 +898,9 @@ class EmployeeRepository {
             loanType: isMed ? LoanType.medicine : LoanType.cash,
             installmentsCount: months,
             monthlyDeduction: monthlyDed,
+            paidAmount: paid,
+            remainingAmount: remaining,
+            startMonth: startMonth,
             reason: reason,
             status: status,
             adminNote: adminNote,
@@ -616,17 +996,43 @@ class EmployeeRepository {
             createdAt: createdAt,
           ),
         );
+      } else if (type == 'complaint' || type == 'grievance') {
+        complaints.add(Map<String, dynamic>.from(req));
       }
     }
 
     // 5. استخراج سجلات البصمات والورديات الفعلية من مصفوفة shifts
+    final cleanEmpId = empId.replaceAll('emp_', '').trim();
+    final cleanEmpCode = empCode.replaceAll('emp_', '').trim();
+    final matchEmpIds = <String>{
+      empId,
+      cleanEmpId,
+      'emp_$cleanEmpId',
+      empCode,
+      cleanEmpCode,
+      'emp_$cleanEmpCode',
+      if (int.tryParse(cleanEmpId) != null) int.parse(cleanEmpId).toString(),
+      if (int.tryParse(cleanEmpCode) != null)
+        int.parse(cleanEmpCode).toString(),
+    };
+
     final attendanceRecords = <AttendanceRecord>[];
     for (final s in rawShifts) {
       if (s == null) continue;
       final sEmpId = s['employeeId']?.toString().trim() ?? '';
+      final sCleanEmpId = sEmpId.replaceAll('emp_', '').trim();
       final sEmpCode = s['employeeCode']?.toString().trim() ?? '';
-      if ((sEmpId.isNotEmpty && sEmpId == empId) ||
-          (sEmpCode.isNotEmpty && sEmpCode == empCode)) {
+      final sCleanEmpCode = sEmpCode.replaceAll('emp_', '').trim();
+      final sName = s['employeeName']?.toString().trim() ?? '';
+
+      final isMatch =
+          matchEmpIds.contains(sEmpId) ||
+          matchEmpIds.contains(sCleanEmpId) ||
+          matchEmpIds.contains(sEmpCode) ||
+          matchEmpIds.contains(sCleanEmpCode) ||
+          (sName.isNotEmpty && empName.isNotEmpty && sName == empName);
+
+      if (isMatch) {
         attendanceRecords.add(
           AttendanceRecord.fromJson(Map<String, dynamic>.from(s as Map)),
         );
@@ -762,16 +1168,150 @@ class EmployeeRepository {
       );
     }
 
-    // 7. استخراج سجل الجزاءات الفعلي الموقعة على الموظف
+    // 7. استخراج سجل الجزاءات الفعلي الموقعة على الموظف (إدارية + تأخيرات)
     final penalties = <Map<String, dynamic>>[];
     for (final p in rawPenalties) {
-      if (p == null) continue;
+      if (p == null || p is! Map) continue;
       final pEmpId = p['employeeId']?.toString().trim() ?? '';
       final pEmpCode = p['employeeCode']?.toString().trim() ?? '';
       if ((pEmpId.isNotEmpty && pEmpId == empId) ||
           (pEmpCode.isNotEmpty && pEmpCode == empCode)) {
-        penalties.add(Map<String, dynamic>.from(p as Map));
+        final penMap = Map<String, dynamic>.from(p);
+        penMap['categoryType'] = 'admin'; // جزاء إداري رسمي
+        penalties.add(penMap);
       }
+    }
+
+    // إضافة طلبات الجزاءات والمخالفات والتأخيرات المسجلة في requests
+    for (final r in rawRequests) {
+      if (r == null || r is! Map) continue;
+      final rType = r['type']?.toString() ?? '';
+      final rSubType = r['subType']?.toString() ?? '';
+      final isDisciplinary =
+          rType == 'penalty' ||
+          rType == 'disciplinary_penalty' ||
+          rSubType == 'disciplinary_penalty';
+      final isLateness =
+          rSubType == 'lateness' ||
+          r['id']?.toString().startsWith('req_late_') == true;
+      if (isDisciplinary || isLateness) {
+        final rEmpId = r['employeeId']?.toString().trim() ?? '';
+        final rEmpCode = r['employeeCode']?.toString().trim() ?? '';
+        if ((rEmpId.isNotEmpty && rEmpId == empId) ||
+            (rEmpCode.isNotEmpty && rEmpCode == empCode)) {
+          if (!penalties.any(
+            (p) => p['id']?.toString() == r['id']?.toString(),
+          )) {
+            final penMap = Map<String, dynamic>.from(r);
+            penMap['categoryType'] = isLateness ? 'lateness' : 'admin';
+            penalties.add(penMap);
+          }
+        }
+      }
+    }
+
+    // إضافة وقائع وتأخيرات النظام التلقائية (lateIncidents)
+    final rawLateIncidents =
+        val['lateIncidents'] as List<dynamic>? ??
+        val['lateness'] as List<dynamic>? ??
+        [];
+    for (final li in rawLateIncidents) {
+      if (li == null || li is! Map) continue;
+      final liEmpId = li['employeeId']?.toString().trim() ?? '';
+      final liEmpCode = li['employeeCode']?.toString().trim() ?? '';
+      if ((liEmpId.isNotEmpty && liEmpId == empId) ||
+          (liEmpCode.isNotEmpty && liEmpCode == empCode)) {
+        final dedMins =
+            double.tryParse(li['deductionMinutes']?.toString() ?? '0') ?? 0;
+        final lateMins =
+            double.tryParse(li['lateMinutes']?.toString() ?? '0') ?? 0;
+        final amt =
+            double.tryParse(
+              li['penaltyAmount']?.toString() ??
+                  li['amount']?.toString() ??
+                  '0',
+            ) ??
+            0;
+        if (dedMins > 0 || lateMins > 0 || amt > 0) {
+          if (!penalties.any(
+            (p) => p['id']?.toString() == li['id']?.toString(),
+          )) {
+            final penMap = Map<String, dynamic>.from(li);
+            penMap['categoryType'] = 'lateness';
+            penMap['ruleTitle'] ??= 'تأخير عن الشيفت ($lateMins دقيقة)';
+            penMap['actionTitle'] ??=
+                'خصم $dedMins دقيقة (${amt.toStringAsFixed(1)} ج.م)';
+            penalties.add(penMap);
+          }
+        }
+      }
+    }
+
+    // 7.ب استخراج سجل المكافآت والخصومات الشهرية للموظف (Adjustments)
+    final List<dynamic> rawAdjustments =
+        val['adjustments'] as List<dynamic>? ?? [];
+    final employeeAdjustments = <Map<String, dynamic>>[];
+    for (final a in rawAdjustments) {
+      if (a == null || a is! Map) continue;
+      final aEmpId = a['employeeId']?.toString().trim() ?? '';
+      final aEmpCode = a['employeeCode']?.toString().trim() ?? '';
+      if ((aEmpId.isNotEmpty && aEmpId == empId) ||
+          (aEmpCode.isNotEmpty && aEmpCode == empCode)) {
+        employeeAdjustments.add(Map<String, dynamic>.from(a));
+      }
+    }
+    for (final r in rawRequests) {
+      if (r == null || r is! Map) continue;
+      final rType = r['type']?.toString() ?? '';
+      final rSubType = r['subType']?.toString() ?? '';
+      if (rType == 'adjustment' ||
+          rType == 'bonus' ||
+          rType == 'deduction' ||
+          rSubType == 'bonus') {
+        final rEmpId = r['employeeId']?.toString().trim() ?? '';
+        final rEmpCode = r['employeeCode']?.toString().trim() ?? '';
+        if ((rEmpId.isNotEmpty && rEmpId == empId) ||
+            (rEmpCode.isNotEmpty && rEmpCode == empCode)) {
+          if (!employeeAdjustments.any(
+            (ea) => ea['id']?.toString() == r['id']?.toString(),
+          )) {
+            employeeAdjustments.add(Map<String, dynamic>.from(r));
+          }
+        }
+      }
+    }
+
+    // 7.ج استخراج تقييمات الأداء الشهرية المعتمدة من مدير الفرع (Evaluations)
+    final List<dynamic> rawEvaluations =
+        val['evaluations'] as List<dynamic>? ?? [];
+    final employeeEvaluations = <Map<String, dynamic>>[];
+    for (final ev in rawEvaluations) {
+      if (ev == null || ev is! Map) continue;
+      final evEmpId = ev['employeeId']?.toString().trim() ?? '';
+      final evEmpCode = ev['employeeCode']?.toString().trim() ?? '';
+      if ((evEmpId.isNotEmpty && evEmpId == empId) ||
+          (evEmpCode.isNotEmpty && evEmpCode == empCode)) {
+        employeeEvaluations.add(Map<String, dynamic>.from(ev));
+      }
+    }
+
+    // 7.د استخراج شرائح التأخيرات والسياسة التأديبية
+    final List<Map<String, dynamic>> delayTiers = [];
+    final rawLatePolicy = val['latePenaltyPolicy'] is Map
+        ? val['latePenaltyPolicy'] as Map
+        : null;
+    final rawTiers =
+        rawLatePolicy?['tiers'] as List<dynamic>? ??
+        val['latePenaltyTiers'] as List<dynamic>? ??
+        [];
+    for (final t in rawTiers) {
+      if (t is Map) delayTiers.add(Map<String, dynamic>.from(t));
+    }
+
+    final List<Map<String, dynamic>> disciplinaryPolicy = [];
+    final rawDisc = val['disciplinaryPolicy'] as List<dynamic>? ?? [];
+    for (final d in rawDisc) {
+      if (d is Map) disciplinaryPolicy.add(Map<String, dynamic>.from(d));
     }
 
     // 8. استخراج اللائحة ومسيرات الرواتب
@@ -790,10 +1330,19 @@ class EmployeeRepository {
         .toList();
 
     // دالة تحليل ومحاذاة التواريخ الزمنية للطلبات بدقة
-    DateTime? extractRequestTimestamp(dynamic r, {bool preferApproval = false}) {
+    DateTime? extractRequestTimestamp(
+      dynamic r, {
+      bool preferApproval = false,
+    }) {
       if (r is! Map) return null;
       if (preferApproval) {
-        for (final key in ['approvedAt', 'decisionDate', 'actionDate', 'updatedAt', 'resolvedAt']) {
+        for (final key in [
+          'approvedAt',
+          'decisionDate',
+          'actionDate',
+          'updatedAt',
+          'resolvedAt',
+        ]) {
           final s = r[key]?.toString();
           if (s != null && s.isNotEmpty) {
             final dt = DateTime.tryParse(s);
@@ -801,7 +1350,13 @@ class EmployeeRepository {
           }
         }
       }
-      for (final key in ['createdAt', 'date', 'updatedAt', 'decisionDate', 'actionDate']) {
+      for (final key in [
+        'createdAt',
+        'date',
+        'updatedAt',
+        'decisionDate',
+        'actionDate',
+      ]) {
         final s = r[key]?.toString();
         if (s != null && s.isNotEmpty) {
           final dt = DateTime.tryParse(s);
@@ -838,20 +1393,29 @@ class EmployeeRepository {
         if (r is! Map) continue;
         final t = r['type']?.toString().toLowerCase() ?? '';
         final s = r['status']?.toString().toLowerCase() ?? '';
-        final rEmpId = r['employeeId']?.toString().trim() ?? '';
-        final rEmpCode = r['employeeCode']?.toString().trim() ?? '';
+        final rEmpId =
+            r['employeeId']?.toString().replaceAll('emp_', '').trim() ?? '';
+        final rEmpCode =
+            r['employeeCode']?.toString().replaceAll('emp_', '').trim() ?? '';
+        final cleanId = id.replaceAll('emp_', '').trim();
+        final cleanCode = code.replaceAll('emp_', '').trim();
         final isMine =
-            (rEmpId.isNotEmpty && (rEmpId == id || rEmpId == code)) ||
-            (rEmpCode.isNotEmpty && (rEmpCode == code || rEmpCode == id));
+            (rEmpId.isNotEmpty && (rEmpId == cleanId || rEmpId == cleanCode)) ||
+            (rEmpCode.isNotEmpty &&
+                (rEmpCode == cleanCode || rEmpCode == cleanId));
 
         if (!isMine) continue;
 
-        final isApproved = (s == 'approved' || s == 'completed' || r['adminApproved'] == true);
-        final isPending = (s == 'pending' || s == 'pending_admin' || s == 'pending_branch');
+        final isApproved =
+            (s == 'approved' || s == 'completed' || r['adminApproved'] == true);
+        final isPending =
+            (s == 'pending' || s == 'pending_admin' || s == 'pending_branch');
 
         if (t == 'biometric_reset') {
           if (isApproved) {
-            final tReset = extractRequestTimestamp(r, preferApproval: true) ?? DateTime.now();
+            final tReset =
+                extractRequestTimestamp(r, preferApproval: true) ??
+                DateTime.now();
             if (latestReset == null || tReset.isAfter(latestReset)) {
               latestReset = tReset;
             }
@@ -862,9 +1426,13 @@ class EmployeeRepository {
               pendingReq = Map<String, dynamic>.from(r);
             }
           }
-        } else if (t == 'biometric_registration' || t == 'biometric_self_registration' || t == 'تأكيد بصمة الوجه') {
+        } else if (t == 'biometric_registration' ||
+            t == 'biometric_self_registration' ||
+            t == 'تأكيد بصمة الوجه') {
           if (isApproved) {
-            final tReg = extractRequestTimestamp(r, preferApproval: true) ?? DateTime.now();
+            final tReg =
+                extractRequestTimestamp(r, preferApproval: true) ??
+                DateTime.now();
             if (latestReg == null || tReg.isAfter(latestReg)) {
               latestReg = tReg;
               latestRegReq = Map<String, dynamic>.from(r);
@@ -880,7 +1448,8 @@ class EmployeeRepository {
       }
 
       // حساب الحالة الحقيقية: هل إعادة التعيين ما زالت سارية أم جاء بعدها اعتماد تسجيل جديد؟
-      final bool isResetActive = latestReset != null &&
+      final bool isResetActive =
+          latestReset != null &&
           (latestReg == null || latestReset.isAfter(latestReg));
 
       return {
@@ -900,13 +1469,15 @@ class EmployeeRepository {
       final c = m['code']?.toString().trim() ?? '';
 
       // البحث عن بصمة الموظف في خريطة البصمات الموحدة أو كائن الموظف
-      final rawFace = allFaces[id] ??
+      final rawFace =
+          allFaces[id] ??
           allFaces[c] ??
           allFaces['emp_$c'] ??
           allFaces['emp_$id'] ??
           m['face_descriptor'];
 
-      final normFace = (rawFace != null &&
+      final normFace =
+          (rawFace != null &&
               rawFace.toString().trim().isNotEmpty &&
               rawFace.toString() != 'null' &&
               rawFace.toString() != '[]')
@@ -934,19 +1505,25 @@ class EmployeeRepository {
     }).toList();
 
     // فحص تاريخ إعادة تعيين البصمة للموظف الحالي (Biometric Reset Check)
-    final resetStr = empJson['biometricFaceResetAt']?.toString() ??
+    final resetStr =
+        empJson['biometricFaceResetAt']?.toString() ??
         empJson['biometricResetAt']?.toString();
-    final approvedStr = empJson['biometricFaceApprovedAt']?.toString() ??
+    final approvedStr =
+        empJson['biometricFaceApprovedAt']?.toString() ??
         empJson['biometricApprovedAt']?.toString() ??
         empJson['face_registered_at']?.toString();
 
     DateTime? resetTime;
     if (resetStr != null && resetStr.isNotEmpty) {
-      try { resetTime = DateTime.parse(resetStr); } catch (_) {}
+      try {
+        resetTime = DateTime.parse(resetStr);
+      } catch (_) {}
     }
     DateTime? approvedTime;
     if (approvedStr != null && approvedStr.isNotEmpty) {
-      try { approvedTime = DateTime.parse(approvedStr); } catch (_) {}
+      try {
+        approvedTime = DateTime.parse(approvedStr);
+      } catch (_) {}
     }
 
     final currentBioStatus = evaluateBiometricTimeline(
@@ -956,16 +1533,19 @@ class EmployeeRepository {
       initialAppTime: approvedTime,
     );
 
-    Map<String, dynamic>? pendingBioReq = currentBioStatus['pendingReq'] as Map<String, dynamic>?;
+    Map<String, dynamic>? pendingBioReq =
+        currentBioStatus['pendingReq'] as Map<String, dynamic>?;
 
     // استخراج معالم بصمة الوجه المسجلة للموظف من كافة المصادر الحية
-    final physicalDesc = allFaces[empId] ??
+    final physicalDesc =
+        allFaces[empId] ??
         allFaces[empCode] ??
         allFaces['emp_$empCode'] ??
         allFaces['emp_$empId'] ??
         empJson['face_descriptor'];
 
-    String? faceDescriptor = (physicalDesc != null &&
+    String? faceDescriptor =
+        (physicalDesc != null &&
             physicalDesc.toString().trim().isNotEmpty &&
             physicalDesc.toString() != 'null' &&
             physicalDesc.toString() != '[]')
@@ -974,9 +1554,11 @@ class EmployeeRepository {
 
     // فحص البصمة من الطلب المعتمد الأخير إذا لم تكن موجودة بالفعل
     if (faceDescriptor == null || faceDescriptor.isEmpty) {
-      final latestRegReq = currentBioStatus['latestRegReq'] as Map<String, dynamic>?;
+      final latestRegReq =
+          currentBioStatus['latestRegReq'] as Map<String, dynamic>?;
       if (latestRegReq != null) {
-        final reqDesc = latestRegReq['descriptors'] ??
+        final reqDesc =
+            latestRegReq['descriptors'] ??
             latestRegReq['descriptor'] ??
             latestRegReq['face_descriptor'] ??
             latestRegReq['extraPayload']?['face_descriptor'] ??
@@ -987,40 +1569,77 @@ class EmployeeRepository {
       }
     }
 
-    final bool hasFaceDescriptor = faceDescriptor != null && faceDescriptor.isNotEmpty;
+    // فحص ما إذا كانت إعادة التعيين سارية ومعتمدة حديثاً
+    final latestResetTime = currentBioStatus['latestResetTime'] as DateTime?;
+    final latestRegTime = currentBioStatus['latestRegTime'] as DateTime?;
+
+    // إعادة التعيين تكون سارية فقط إذا كان هناك تاريخ إعادة تعيين (سواء على كائن الموظف أو كطلب معتمد)
+    // وكان هذا التاريخ أحدث قطعاً من أي تسجيل/اعتماد لاحق
+    final bool isResetActive;
+    if (latestResetTime == null) {
+      isResetActive = false;
+    } else if (latestRegTime != null &&
+        !latestResetTime.isAfter(latestRegTime)) {
+      // هناك تسجيل معتمد أحدث من إعادة التعيين، إذن إعادة التعيين انتهت وتم اعتماد البصمة الجديدة
+      isResetActive = false;
+    } else {
+      // لا يوجد تسجيل معتمد أحدث
+      // إذا كان للموظف بصمة مسجلة في قاعدة البيانات ولا يوجد biometricFaceResetAt صريح على حسابه،
+      // فلا يتم مسح بصمته بمجرد وجود طلب قديم في الأرشيف
+      final bool hasExistingPhysicalFace =
+          physicalDesc != null &&
+          physicalDesc.toString().trim().isNotEmpty &&
+          physicalDesc.toString() != 'null' &&
+          physicalDesc.toString() != '[]';
+
+      if (hasExistingPhysicalFace &&
+          resetTime == null &&
+          approvedTime == null) {
+        // بصمة نشطة بدون طابع إعادة تعيين صريح على الموظف -> أولوية للبصمة النشطة
+        isResetActive = false;
+      } else {
+        isResetActive = true;
+      }
+    }
+
+    final bool hasFaceDescriptor;
     bool isFaceResetApproved = false;
 
-    if (hasFaceDescriptor) {
-      // الموظف لديه بصمة وجه مسجلة بالفعل في قاعدة البيانات ومحفوظة بنجاح
-      // يتم تثبيتها وتأكيد تواجدها في خريطة البصمات لكلا المعرفين
-      allFaces[empId] = faceDescriptor;
-      if (empCode.isNotEmpty) allFaces[empCode] = faceDescriptor;
-      if (empCode.isNotEmpty) allFaces['emp_$empCode'] = faceDescriptor;
-      if (empId.isNotEmpty) allFaces['emp_$empId'] = faceDescriptor;
+    if (isResetActive) {
+      // 🔄 إذا تمت الموافقة على إعادة التعيين وكانت أحدث من تسجيل البصمة:
+      // تصبح البصمة السابقة لاغية ومسحوبة حكماً (Revoked) وتفتح الشاشة لتسجيل بصمة جديدة
+      hasFaceDescriptor = false;
+      faceDescriptor = null;
+      isFaceResetApproved = true;
 
-      // البصمة مسجلة ونشطة، فلا مجال لاعتبار إعادة التعيين معلقة
-      isFaceResetApproved = false;
-
-      // إذا كان هناك طلب تسجيل تمت الموافقة عليه وانتهى، لا يظهر كطلب معلق
-      if (pendingBioReq != null &&
-          (pendingBioReq['status'] == 'approved' ||
-              pendingBioReq['status'] == 'completed')) {
-        pendingBioReq = null;
-      }
+      // مسح البصمة اللاغية من خريطة البصمات لكافة المعرفات منعاً لأي تعارض
+      allFaces.remove(empId);
+      allFaces.remove(cleanEmpId);
+      allFaces.remove('emp_$cleanEmpId');
+      allFaces.remove(empCode);
+      allFaces.remove(cleanEmpCode);
+      allFaces.remove('emp_$cleanEmpCode');
     } else {
-      // الموظف ليس لديه بصمة وجه مسجلة في قاعدة البيانات
-      final bool isResetActive = currentBioStatus['isResetActive'] as bool ||
-          empJson['biometricFaceResetAt'] != null ||
-          empJson['biometricResetAt'] != null;
+      hasFaceDescriptor = faceDescriptor != null && faceDescriptor.isNotEmpty;
 
-      if (pendingBioReq != null &&
-          (pendingBioReq['type'] == 'biometric_registration' ||
-              pendingBioReq['type'] == 'biometric_self_registration')) {
-        // هناك طلب تسجيل قيد مراجعة الإدارة
+      if (hasFaceDescriptor) {
+        // الموظف لديه بصمة وجه مسجلة بالفعل في قاعدة البيانات ومحفوظة بنجاح
+        // يتم تثبيتها وتأكيد تواجدها في خريطة البصمات لكلا المعرفين
+        allFaces[empId] = faceDescriptor;
+        if (empCode.isNotEmpty) allFaces[empCode] = faceDescriptor;
+        if (cleanEmpCode.isNotEmpty) {
+          allFaces['emp_$cleanEmpCode'] = faceDescriptor;
+        }
+        if (cleanEmpId.isNotEmpty) allFaces['emp_$cleanEmpId'] = faceDescriptor;
+
         isFaceResetApproved = false;
-      } else if (isResetActive) {
-        // تمت الموافقة على إعادة التعيين وبانتظار تسجيل بصمة جديدة
-        isFaceResetApproved = true;
+
+        // إذا كان هناك طلب تسجيل تمت الموافقة عليه وانتهى، لا يظهر كطلب معلق
+        if (pendingBioReq != null &&
+            (pendingBioReq['status'] == 'approved' ||
+                pendingBioReq['status'] == 'completed')) {
+          pendingBioReq = null;
+        }
       } else {
         // البصمة غير مسجلة حالياً لأول مرة
         isFaceResetApproved = false;
@@ -1032,30 +1651,39 @@ class EmployeeRepository {
         ? Map<String, dynamic>.from(val['activeShifts'] as Map)
         : {};
 
+    final nowTime = DateTime.now();
+    final todayStr =
+        '${nowTime.year}-${nowTime.month.toString().padLeft(2, '0')}-${nowTime.day.toString().padLeft(2, '0')}';
     Map<String, dynamic>? activeShiftData;
-    if (rawActiveShifts.containsKey(empId) && rawActiveShifts[empId] is Map) {
-      activeShiftData = Map<String, dynamic>.from(
-        rawActiveShifts[empId] as Map,
-      );
-    } else if (rawActiveShifts.containsKey(empCode) &&
-        rawActiveShifts[empCode] is Map) {
-      activeShiftData = Map<String, dynamic>.from(
-        rawActiveShifts[empCode] as Map,
-      );
+    final possibleActiveKeys = [
+      empId,
+      cleanEmpId,
+      'emp_$cleanEmpId',
+      empCode,
+      cleanEmpCode,
+      'emp_$cleanEmpCode',
+    ];
+
+    for (final k in possibleActiveKeys) {
+      if (rawActiveShifts.containsKey(k) && rawActiveShifts[k] is Map) {
+        activeShiftData = Map<String, dynamic>.from(rawActiveShifts[k] as Map);
+        break;
+      }
     }
 
     if (activeShiftData == null) {
-      final nowTime = DateTime.now();
-      final todayStr =
-          '${nowTime.year}-${nowTime.month.toString().padLeft(2, '0')}-${nowTime.day.toString().padLeft(2, '0')}';
       for (final s in rawShifts) {
         if (s is Map) {
-          final sEmpId = s['employeeId']?.toString().trim() ?? '';
-          final sEmpCode = s['employeeCode']?.toString().trim() ?? '';
+          final sEmpId =
+              s['employeeId']?.toString().replaceAll('emp_', '').trim() ?? '';
+          final sEmpCode =
+              s['employeeCode']?.toString().replaceAll('emp_', '').trim() ?? '';
           final sDate = s['date']?.toString().trim() ?? '';
           final isMine =
-              (sEmpId.isNotEmpty && sEmpId == empId) ||
-              (sEmpCode.isNotEmpty && sEmpCode == empCode);
+              (sEmpId.isNotEmpty &&
+                  (sEmpId == cleanEmpId || sEmpId == cleanEmpCode)) ||
+              (sEmpCode.isNotEmpty &&
+                  (sEmpCode == cleanEmpId || sEmpCode == cleanEmpCode));
           if (isMine && sDate == todayStr) {
             final tOut = s['timeOut'] ?? s['checkOut'] ?? '';
             final tIn = s['timeIn'] ?? s['checkIn'] ?? '';
@@ -1074,6 +1702,62 @@ class EmployeeRepository {
     }
 
     final bool isShiftActive = activeShiftData != null;
+    if (isShiftActive) {
+      final aId =
+          (activeShiftData['shiftId'] ??
+                  activeShiftData['id'] ??
+                  'active_shift_${DateTime.now().millisecondsSinceEpoch}')
+              .toString();
+      final hasOpenShift = attendanceRecords.any(
+        (r) =>
+            r.id == aId ||
+            (r.date == (activeShiftData?['date'] ?? todayStr) &&
+                (r.checkOut == '--:--' ||
+                    r.checkOut.isEmpty ||
+                    r.checkOut == '—' ||
+                    r.checkOut == 'قيد العمل الآن')),
+      );
+      if (!hasOpenShift) {
+        final openRecord = AttendanceRecord(
+          id: aId,
+          employeeId: empId,
+          date: activeShiftData['date']?.toString() ?? todayStr,
+          checkIn:
+              activeShiftData['timeIn']?.toString() ??
+              activeShiftData['checkIn']?.toString() ??
+              activeShiftData['time']?.toString() ??
+              '--:--',
+          checkOut: '--:--',
+          breakStart: activeShiftData['breakStart']?.toString(),
+          breakEnd: activeShiftData['breakEnd']?.toString(),
+          workedHours: 0.0,
+          requiredHours: 8.0,
+          delayMinutes: 0,
+          overtimeMinutes: 0,
+          status: AttendanceStatus.present,
+          branchId: activeShiftData['branchId']?.toString() ?? '',
+          branchName:
+              activeShiftData['branchName']?.toString() ?? 'الفرع المعتمد',
+          note: 'وردية جارية حالياً',
+        );
+        attendanceRecords.insert(0, openRecord);
+      }
+    }
+    final seenShiftKeys = <String>{};
+    final uniqueAttendanceRecords = <AttendanceRecord>[];
+    for (final r in attendanceRecords) {
+      final key = r.id.isNotEmpty
+          ? r.id
+          : '${r.date}_${r.checkIn}_${r.branchId}';
+      if (seenShiftKeys.add(key)) {
+        uniqueAttendanceRecords.add(r);
+      }
+    }
+    uniqueAttendanceRecords.sort((a, b) {
+      final cmp = b.date.compareTo(a.date);
+      if (cmp != 0) return cmp;
+      return b.checkIn.compareTo(a.checkIn);
+    });
     final bool isOnBreak =
         activeShiftData?['isPaused'] == true ||
         activeShiftData?['isOnBreak'] == true;
@@ -1095,9 +1779,14 @@ class EmployeeRepository {
       permissions: perms,
       missedPunches: missed,
       resignations: resigns,
-      attendanceRecords: attendanceRecords,
+      attendanceRecords: uniqueAttendanceRecords,
       rosterItems: rosterItems,
       penalties: penalties,
+      adjustments: employeeAdjustments,
+      evaluations: employeeEvaluations,
+      complaints: complaints,
+      delayTiers: delayTiers,
+      disciplinaryPolicy: disciplinaryPolicy,
       bylawsSections: bylawsSections,
       bylawsText: bylawsText,
       orgSettings: orgSettings,
@@ -1120,6 +1809,8 @@ class EmployeeRepository {
       allFaceDescriptors: allFaces,
       ipRestrictions: ipRestrictions,
       activePayrollCycle: cycleRange,
+      allActiveShifts: rawActiveShifts,
+      allShifts: rawShifts,
     );
   }
 
@@ -1153,7 +1844,8 @@ class EmployeeRepository {
           '/settings',
           queryParameters: {'key': _storageKey},
         );
-        if (existingSettings.statusCode == 200 && existingSettings.data is Map) {
+        if (existingSettings.statusCode == 200 &&
+            existingSettings.data is Map) {
           final stateData =
               existingSettings.data['data'] ?? existingSettings.data['value'];
           final Map<String, dynamic> valMap = stateData is String
@@ -1161,8 +1853,7 @@ class EmployeeRepository {
               : (stateData is Map ? Map<String, dynamic>.from(stateData) : {});
           if (valMap['employees'] is List) {
             final employeesList = List<Map<String, dynamic>>.from(
-              (valMap['employees'] as List)
-                  .whereType<Map<String, dynamic>>(),
+              (valMap['employees'] as List).whereType<Map<String, dynamic>>(),
             );
             bool found = false;
             final nowStr = DateTime.now().toIso8601String();
@@ -1323,7 +2014,7 @@ class EmployeeRepository {
     }
   }
 
-  /// ⏱️ تسجيل بصمة حية ذكية موثقة بالسيرفر (حضور، انصراف، بريك)
+  /// ⏱️ تسجيل بصمة حية ذكية موثقة بالسيرفر (حضور، انصراف، بريك) مع طابور أوفلاين فوري
   Future<bool> recordPunch({
     required UserModel user,
     required String
@@ -1339,29 +2030,123 @@ class EmployeeRepository {
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     final timeStr =
         '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    final resolvedBranchName = branchName ?? user.branchName ?? 'الفرع';
 
-    try {
-      final res = await _apiClient.post(
-        '/punches/record',
-        data: {
-          'employeeId': user.id,
-          'employeeCode': user.code,
-          'branchId': branchId,
-          'branchName': branchName ?? user.branchName,
-          'actionType': actionType,
-          'time': timeStr,
-          'date': dateStr,
-          'key': _storageKey,
-          if (punchType != null) 'punchType': punchType,
-          if (photoUrl != null) 'photoUrl': photoUrl,
-          if (requestId != null) 'requestId': requestId,
-        },
-      );
+    final isOnline = NetworkConnectivityService.instance.isOnline;
 
-      return res.statusCode == 200 && res.data?['success'] == true;
-    } catch (_) {
-      return false;
+    if (isOnline) {
+      try {
+        final res = await _apiClient.post(
+          '/punches/record',
+          data: {
+            'employeeId': user.id,
+            'employeeCode': user.code,
+            'branchId': branchId,
+            'branchName': resolvedBranchName,
+            'actionType': actionType,
+            'time': timeStr,
+            'date': dateStr,
+            'key': _storageKey,
+            'source': 'kiosk',
+            'verifyType': punchType == 'biometric_face' ? 'KIOSK_FACE' : 'KIOSK_PIN',
+            'kioskDeviceName': 'تطبيق هاتف الأندرويد 📱',
+            'deviceLocalEpoch': now.millisecondsSinceEpoch,
+            'punchType': ?punchType,
+            'photoUrl': ?photoUrl,
+            'requestId': ?requestId,
+          },
+        );
+
+        if (res.statusCode == 200 && res.data?['success'] == true) {
+          debugPrint('✅ [EmployeeRepo] تم تسجيل البصمة بالسيرفر مباشرة: $actionType');
+          // تحديث حالة الوردية المحلية المتطابقة مع السيرفر
+          if (actionType == 'start_shift') {
+            await ShiftPersistenceService.instance.recordLocalClockIn(
+              employeeId: user.id,
+              employeeCode: user.code,
+              branchId: branchId,
+              branchName: resolvedBranchName,
+              timeStr: timeStr,
+              dateStr: dateStr,
+              startEpoch: now.millisecondsSinceEpoch,
+              isPendingSync: false,
+            );
+          } else if (actionType == 'stop_shift') {
+            await ShiftPersistenceService.instance.recordLocalClockOut(
+              user.id,
+              employeeCode: user.code,
+            );
+          } else if (actionType == 'break_start') {
+            await ShiftPersistenceService.instance.recordLocalBreakToggle(
+              employeeId: user.id,
+              employeeCode: user.code,
+              isOnBreak: true,
+              timeStr: timeStr,
+            );
+          } else if (actionType == 'break_end') {
+            await ShiftPersistenceService.instance.recordLocalBreakToggle(
+              employeeId: user.id,
+              employeeCode: user.code,
+              isOnBreak: false,
+              timeStr: timeStr,
+            );
+          }
+          return true;
+        }
+      } catch (err) {
+        debugPrint('⚠️ [EmployeeRepo] تعذر إرسال البصمة أونلاين ($err) — سيتم حفظها في طابور الأوفلاين...');
+      }
     }
+
+    // 📥 إذا كنا في وضع الأوفلاين أو تعذر الاتصال، يتم الإدراج في طابور الأوفلاين فوراً!
+    await OfflineSyncEngine.instance.enqueuePunch(
+      employeeId: user.id,
+      employeeCode: user.code,
+      employeeName: user.name,
+      branchId: branchId,
+      branchName: resolvedBranchName,
+      actionType: actionType,
+      timeStr: timeStr,
+      dateStr: dateStr,
+      punchType: punchType,
+      photoUrl: photoUrl,
+      requestId: requestId,
+    );
+
+    // 💾 وحفظ الحالة محلياً في الـ Persistent State Machine
+    if (actionType == 'start_shift') {
+      await ShiftPersistenceService.instance.recordLocalClockIn(
+        employeeId: user.id,
+        employeeCode: user.code,
+        branchId: branchId,
+        branchName: resolvedBranchName,
+        timeStr: timeStr,
+        dateStr: dateStr,
+        startEpoch: now.millisecondsSinceEpoch,
+        isPendingSync: true,
+      );
+    } else if (actionType == 'stop_shift') {
+      await ShiftPersistenceService.instance.recordLocalClockOut(
+        user.id,
+        employeeCode: user.code,
+      );
+    } else if (actionType == 'break_start') {
+      await ShiftPersistenceService.instance.recordLocalBreakToggle(
+        employeeId: user.id,
+        employeeCode: user.code,
+        isOnBreak: true,
+        timeStr: timeStr,
+      );
+    } else if (actionType == 'break_end') {
+      await ShiftPersistenceService.instance.recordLocalBreakToggle(
+        employeeId: user.id,
+        employeeCode: user.code,
+        isOnBreak: false,
+        timeStr: timeStr,
+      );
+    }
+
+    return true;
   }
 
   /// ⚡ استعلام فوري ذري عن حالة وردية الموظف بالسيرفر
@@ -1423,12 +2208,27 @@ class EmployeeRepository {
       },
     };
 
-    try {
-      final res = await _apiClient.post('/requests/submit', data: requestBody);
-      return res.statusCode == 200 && res.data?['success'] == true;
-    } catch (_) {
-      return true;
+    final isOnline = NetworkConnectivityService.instance.isOnline;
+    if (isOnline) {
+      try {
+        final res = await _apiClient.post('/requests/submit', data: requestBody);
+        if (res.statusCode == 200 && res.data?['success'] == true) {
+          return true;
+        }
+      } catch (err) {
+        debugPrint('⚠️ [EmployeeRepo] فشل إرسال الطلب أونلاين: $err — جاري حفظه في طابور الأوفلاين...');
+      }
     }
+
+    // 📥 حفظ الطلب في طابور الأوفلاين للمزامنة الفورية عند عودة الإنترنت
+    await OfflineSyncEngine.instance.enqueueRequest(
+      requestType: requestType,
+      reqId: reqId,
+      requestPayload: requestBody,
+      title: 'طلب $requestType - ${user.name}',
+    );
+
+    return true;
   }
 }
 

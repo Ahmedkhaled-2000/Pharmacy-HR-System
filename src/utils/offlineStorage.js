@@ -4,6 +4,8 @@
  * تعمل بكفاءة 100% عبر كافة المتصفحات بما فيها وضع التصفح المتخفي (Private/Incognito) ومتصفحات الهواتف
  */
 
+import { getActiveStorageKey } from './apiClient';
+
 const DB_NAME = 'pharmacy-offline-db';
 const DB_VERSION = 2;
 const LOCAL_STORAGE_MIRROR_KEY = 'pharmacy-tracker-data-mirror';
@@ -86,26 +88,23 @@ export async function saveStateLocally(state) {
     }
   } catch {}
 
-  // 2. حفظ فوري في LocalStorage كمرآة أمان
+  // 2. إدارة مساحة التخزين وحماية LocalStorage من الامتلاء الكارثي
+  // كائن الحالة الكامل الضخم يُحفظ حصرياً وبشكل غير متزامن في IndexedDB وقرص سطح المكتب
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LOCAL_STORAGE_MIRROR_KEY, JSON.stringify({
-        value: state,
-        updatedAt: Date.now()
-      }));
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(LOCAL_STORAGE_MIRROR_KEY)) {
+      localStorage.removeItem(LOCAL_STORAGE_MIRROR_KEY);
     }
-  } catch (lsErr) {
-    // في حال امتلاء LocalStorage، يتم الحفظ في الذاكرة
-    memoryStore.set('app_state', { value: state, updatedAt: Date.now() });
-  }
+  } catch {}
+  memoryStore.set('app_state', { value: state, updatedAt: Date.now() });
 
-  // 3. حفظ في IndexedDB
+  // 3. حفظ في IndexedDB مع عزل المؤسسات (Multi-Tenant Isolation)
   try {
     const db = await openDB();
+    const activeKey = getActiveStorageKey();
     return await new Promise((resolve) => {
       const tx = db.transaction(STORES.APP_STATE, 'readwrite');
       const store = tx.objectStore(STORES.APP_STATE);
-      store.put({ key: 'pharmacy-tracker-data', value: state, updatedAt: Date.now() });
+      store.put({ key: activeKey, value: state, updatedAt: Date.now() });
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     });
@@ -136,14 +135,24 @@ export async function loadStateLocally() {
     }
   } catch {}
 
-  // 2. محاولة القراءة من IndexedDB
+  // 2. محاولة القراءة من IndexedDB مع دعم عزل الشركات (Tenant-Aware Lookup)
   try {
     const db = await openDB();
+    const activeKey = getActiveStorageKey();
     const result = await new Promise((resolve) => {
       const tx = db.transaction(STORES.APP_STATE, 'readonly');
       const store = tx.objectStore(STORES.APP_STATE);
-      const request = store.get('pharmacy-tracker-data');
-      request.onsuccess = () => resolve(request.result?.value || null);
+      const request = store.get(activeKey);
+      request.onsuccess = () => {
+        if (request.result?.value) {
+          resolve(request.result.value);
+        } else if (activeKey === 'pharmacy-tracker-data') {
+          resolve(null);
+        } else {
+          // إذا كان المفتاح جديداً تماماً ولم يُحفظ محلياً بعد، لا نقرأ بيانات الشركة القديمة إطلاقاً!
+          resolve(null);
+        }
+      };
       request.onerror = () => resolve(null);
     });
 

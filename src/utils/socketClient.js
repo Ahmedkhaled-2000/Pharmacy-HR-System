@@ -5,6 +5,7 @@
  */
 
 import { io } from 'socket.io-client';
+import { safeStorage } from './safeStorage';
 
 const getSocketUrl = () => {
   // 1. أولوية الرابط المخصص المحفوظ في التخزين المحلي
@@ -74,6 +75,12 @@ export function getSocket() {
 
     socket.on('connect_error', (err) => {
       // إبقاء المحاولة النشطة لإعادة الاتصال التلقائي بدون تعطيل السوكت
+    });
+
+    // 🧹 استجابة فورية لإشارة تطهير وتحرير التخزين المحلي الصادرة من المطور السحابي
+    socket.on('client:purge_storage', () => {
+      console.log('🧹 [Socket.io] Received remote client:purge_storage signal. Evicting stale storage...');
+      try { safeStorage.pruneExpiredStorage(); } catch {}
     });
   }
   return socket;

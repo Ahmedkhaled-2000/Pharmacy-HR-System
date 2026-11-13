@@ -1,17 +1,27 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense } from 'react';
 import { fetchCurrentIP, checkDeviceAuthorization } from '../../utils/deviceAuth';
-import FaceVerificationOverlay from '../attendance/FaceVerificationOverlay';
 import { isBranchMatch } from '../../utils/branchMatcher';
 
 import { useData } from '../../context/DataContext';
 import { useOptionalUI } from '../../context/UIContext';
 import { uploadBiometricAttendancePhoto, getAuthoritativeDriveConfig } from '../../utils/googleDriveService';
 import { sendBiometricAttendanceEmail, notifyAdminOnEarlyDepartureBeforeClosing, getAuthoritativeGmailConfig } from '../../utils/gmailService';
-import { preWarmFaceModels, initFaceRecognition, getFaceEmbedding, compareFaces } from '../../utils/faceApiHelper';
 import { normalizeDigits, getRealTodayStr } from '../../utils/formatters';
 import { getActiveShortcuts, matchesShortcutEvent } from '../../utils/shortcutsConfig';
-import { apiSubmitRequestAtomic, apiRecordPunch, apiFetchFaces } from '../../utils/apiClient';
+import { apiSubmitRequestAtomic, apiFetchFaces } from '../../utils/apiClient';
 import { enqueueNewRequest } from '../../utils/syncEngine';
+
+// ⚡ التحميل الكسول المعزول لواجهة التحقق الحيوي لتسريع تحميل شاشة الكشك الأولية لأقل من 0.1 ثانية
+const FaceVerificationOverlay = React.lazy(() => import('../attendance/FaceVerificationOverlay'));
+
+// 🚀 مرجع ديناميكي لمحرك الوجه لتفادي تضمين حزمة الذكاء الاصطناعي (558KB) في الحزمة الأولية للكشك
+let faceModulePromise = null;
+const getFaceEngineModule = () => {
+  if (!faceModulePromise) {
+    faceModulePromise = import('../../utils/faceApiHelper');
+  }
+  return faceModulePromise;
+};
 import {
   enqueueKioskPunch,
   flushKioskOutbox,
@@ -65,6 +75,45 @@ export default function ElectronicKioskView({
   const enrolledFaceDescriptorsRef = useRef([]);
   const isEvaluatingFaceRef = useRef(false);
   const idleTimerRef = useRef(null);
+  const [faceEngineState, setFaceEngineState] = useState('idle');
+
+  useEffect(() => {
+    // ⚡ الجدولة الذكية في وقت خمول المتصفح (Idle-Time AI Warmup):
+    // تسخين نماذج الوجه في الخلفية دون تجميد الخيط الرئيسي للمتصفح أثناء رسم الواجهة
+    let isCancelled = false;
+    let unsubStatus = null;
+
+    const scheduleIdle = typeof window !== 'undefined' && window.requestIdleCallback
+      ? window.requestIdleCallback
+      : ((cb) => setTimeout(cb, 1000));
+
+    const handle = scheduleIdle(async () => {
+      if (isCancelled) return;
+      try {
+        const { preWarmFaceModels, subscribeFaceEngineStatus, isFaceEngineReady } = await getFaceEngineModule();
+        if (isCancelled) return;
+        if (isFaceEngineReady()) {
+          setFaceEngineState('ready');
+        }
+        unsubStatus = subscribeFaceEngineStatus((st) => {
+          if (!isCancelled) setFaceEngineState(st);
+        });
+        preWarmFaceModels();
+      } catch (err) {
+        console.warn('[Kiosk] Background AI prewarm note:', err);
+      }
+    });
+
+    return () => {
+      isCancelled = true;
+      if (typeof window !== 'undefined' && window.cancelIdleCallback && typeof handle === 'number') {
+        window.cancelIdleCallback(handle);
+      }
+      if (typeof unsubStatus === 'function') {
+        unsubStatus();
+      }
+    };
+  }, []);
 
   // Auto-dismiss for Zero-Touch toast
   useEffect(() => {
@@ -409,8 +458,6 @@ export default function ElectronicKioskView({
   const activeShift = verifiedActiveShift || empOpenShift || null;
 
   useEffect(() => {
-    // التحميل الاستباقي لمحرك الوجه في الكشك ليعمل فورياً عند وقوف أي موظف
-    preWarmFaceModels();
     const timer = setInterval(() => setNow(getCalibratedNow().calibratedEpoch), 1000);
     return () => clearInterval(timer);
   }, []);
@@ -454,6 +501,7 @@ export default function ElectronicKioskView({
 
     const loadDescriptors = async () => {
       try {
+        const { initFaceRecognition } = await getFaceEngineModule();
         await initFaceRecognition();
         const apiFaces = await apiFetchFaces().catch(() => []);
         if (isCancelled) return;
@@ -564,6 +612,7 @@ export default function ElectronicKioskView({
 
       isEvaluatingFaceRef.current = true;
       try {
+        const { getFaceEmbedding, compareFaces } = await getFaceEngineModule();
         const result = await getFaceEmbedding(video);
         if (!result || result.error || !result.descriptor) {
           return;
@@ -720,7 +769,7 @@ export default function ElectronicKioskView({
   const [emergencyPinInput, setEmergencyPinInput] = useState('');
   const [emergencyPinError, setEmergencyPinError] = useState('');
 
-  const performDeviceCheck = async () => {
+  const performDeviceCheck = useCallback(async () => {
     const ip = await fetchCurrentIP();
     setCurrentIp(ip);
 
@@ -736,11 +785,11 @@ export default function ElectronicKioskView({
       state?.branches || []
     );
     setAuthStatus(auth);
-  };
+  }, [bypassedAuth, ipRestrictions, kioskBranchObj, state?.branches]);
 
   useEffect(() => {
     performDeviceCheck();
-  }, [ipRestrictions, kioskBranchObj, state?.branches, bypassedAuth]);
+  }, [performDeviceCheck]);
 
   const handleCodeSubmit = (e) => {
     e.preventDefault();
@@ -2176,6 +2225,31 @@ export default function ElectronicKioskView({
                 🏢 كشك فرع: {resolvedKioskBranchName}
               </span>
             )}
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                padding: '2px 10px',
+                borderRadius: '12px',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+                background: faceEngineState === 'ready' ? '#ecfdf5' : faceEngineState === 'loading' ? '#fef3c7' : '#f1f5f9',
+                color: faceEngineState === 'ready' ? '#059669' : faceEngineState === 'loading' ? '#b45309' : '#64748b',
+                border: `1px solid ${faceEngineState === 'ready' ? '#a7f3d0' : faceEngineState === 'loading' ? '#fde68a' : '#cbd5e1'}`
+              }}
+              title={faceEngineState === 'ready' ? 'محرك التعرف على الوجه جاهز للعمل الفوري بدون أي انتظار' : 'جاري تجهيز محرك الذكاء الاصطناعي في الخلفية'}
+            >
+              <span style={{
+                width: '7px',
+                height: '7px',
+                borderRadius: '50%',
+                backgroundColor: faceEngineState === 'ready' ? '#10b981' : faceEngineState === 'loading' ? '#f59e0b' : '#94a3b8',
+                display: 'inline-block',
+                boxShadow: faceEngineState === 'ready' ? '0 0 6px #10b981' : 'none'
+              }} />
+              {faceEngineState === 'ready' ? '⚡ المحرك: جاهز فورياً' : faceEngineState === 'loading' ? '⏳ جاري تجهيز المحرك...' : 'محرك البصمة'}
+            </span>
             <span>| IP: {currentIp}</span>
           </div>
         </div>
@@ -2665,14 +2739,23 @@ export default function ElectronicKioskView({
       </div>
 
       {activeAction && (
-        <FaceVerificationOverlay
-          employee={matchedEmp}
-          actionType={activeAction}
-          onVerifySuccess={onVerifySuccess}
-          onVerifyFailed={onVerifyFailed}
-          onCancel={() => setActiveAction(null)}
-          biometricType={matchedEmp?.preferred_biometric || orgSettings?.biometricType || 'face'}
-        />
+        <Suspense fallback={
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/80 backdrop-blur-md" style={{ position: 'fixed', inset: 0, zIndex: 1200, display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(15, 23, 42, 0.85)', backdropFilter: 'blur(8px)' }}>
+            <div style={{ background: '#fff', padding: '2rem', borderRadius: '24px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem' }}>
+              <div className="spinner" style={{ width: '40px', height: '40px', border: '4px solid #10b981', borderTopColor: 'transparent', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }}></div>
+              <p style={{ fontWeight: 800, color: '#0f172a', fontSize: '1rem', margin: 0, fontFamily: 'Cairo, sans-serif' }}>جارِ تجهيز التحقق الحيوي والكاميرا...</p>
+            </div>
+          </div>
+        }>
+          <FaceVerificationOverlay
+            employee={matchedEmp}
+            actionType={activeAction}
+            onVerifySuccess={onVerifySuccess}
+            onVerifyFailed={onVerifyFailed}
+            onCancel={() => setActiveAction(null)}
+            biometricType={matchedEmp?.preferred_biometric || orgSettings?.biometricType || 'face'}
+          />
+        </Suspense>
       )}
 
       {/* ── Blocked / Suspended / Resigned Employee Notification Modal ── */}

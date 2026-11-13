@@ -1,0 +1,701 @@
+import React, { useState, useRef } from 'react';
+import { AlertTriangle, ArrowRight, ArrowLeft, User, Clock } from 'lucide-react';
+import { minutesToTime } from '../../utils/branchTimelineEngine';
+
+/**
+ * ⏱️ BranchTimelineGantt
+ * المخطط الزمني الأفقي 24 ساعة بمطابقة تامة للمخطط المرجعي
+ * يدعم عكس خطوط الساعات (RTL) لتبدأ الساعة 00:00 من جهة اسم الموظف يميناً
+ * مع خط التتبع التفاعلي (Interactive Mouse Needle) والبطاقات العائمة الذكية (Floating Tooltips)
+ */
+export default function BranchTimelineGantt({
+  timelineRows = [],
+  branchOperatingHours = null,
+  selectedHour = null,
+  highlightSimultaneousOvertime = true,
+  liveMinute = null,
+  timeDirection = 'rtl',
+  onRowClick = () => {}
+}) {
+  const tableRef = useRef(null);
+  const isRTL = timeDirection === 'rtl';
+
+  // حالة مؤشر الماوس التفاعلي والوقت المقابل لموقع المؤشر
+  const [hoverPosition, setHoverPosition] = useState(null); // { xPercent: number, timeStr: string, clientX: number, clientY: number }
+  const [hoveredRowData, setHoveredRowData] = useState(null);
+
+  // معالجة حركة الماوس لحساب الوقت اللحظي عند موضع المؤشر بدقة مع دعم RTL و LTR
+  const handleTimelineMouseMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = isRTL
+      ? Math.max(0, Math.min(rect.width, rect.right - e.clientX))
+      : Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const percent = (x / rect.width) * 100;
+    const minute = Math.min(1439, Math.floor((percent / 100) * 1440));
+    setHoverPosition({
+      xPercent: percent,
+      minute,
+      timeStr: minutesToTime(minute),
+      clientX: e.clientX,
+      clientY: e.clientY
+    });
+  };
+
+  const handleTimelineMouseLeave = () => {
+    setHoverPosition(null);
+  };
+
+  return (
+    <div
+      style={{
+        background: '#ffffff',
+        border: '1px solid #cbd5e1',
+        borderRadius: '12px',
+        overflow: 'hidden',
+        boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05), 0 2px 4px -2px rgba(0,0,0,0.05)',
+        position: 'relative'
+      }}
+    >
+      <div style={{ overflowX: 'auto', width: '100%' }}>
+        {/* الجدول يتبع اتجاه RTL بحيث تكون أسماء الموظفين على اليمين والملخص على اليسار */}
+        <table
+          ref={tableRef}
+          style={{
+            width: '100%',
+            minWidth: '1250px',
+            borderCollapse: 'collapse',
+            fontSize: '13px',
+            direction: 'rtl'
+          }}
+        >
+          <thead>
+            <tr
+              style={{
+                background: '#f1f5f9',
+                borderBottom: '2px solid #cbd5e1',
+                color: '#1e293b',
+                fontWeight: 800
+              }}
+            >
+              <th style={{ padding: '12px 8px', textAlign: 'center', width: '45px', borderLeft: '1px solid #e2e8f0' }}>#</th>
+              <th style={{ padding: '12px 14px', textAlign: 'right', width: '190px', borderLeft: '1px solid #e2e8f0' }}>
+                اسم الموظف
+              </th>
+              
+              {/* شبكة رؤوس ساعات الـ 24 ساعة (00:00 -> 23:59) - تدعم RTL لتبدأ 00:00 من جهة اسم الموظف يميناً */}
+              <th
+                style={{
+                  padding: '0',
+                  textAlign: 'center',
+                  minWidth: '720px',
+                  borderLeft: '1px solid #e2e8f0',
+                  direction: isRTL ? 'rtl' : 'ltr'
+                }}
+              >
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(24, 1fr)',
+                    width: '100%',
+                    height: '100%',
+                    position: 'relative'
+                  }}
+                >
+                  {Array.from({ length: 24 }).map((_, h) => {
+                    const isSelected = selectedHour === h;
+                    const isInBranchHours = branchOperatingHours
+                      ? branchOperatingHours.isHourInOperatingWindow(h)
+                      : true;
+
+                    return (
+                      <div
+                        key={h}
+                        style={{
+                          fontSize: '11px',
+                          fontWeight: isSelected ? 900 : 700,
+                          color: isSelected ? '#0284c7' : isInBranchHours ? '#0f172a' : '#94a3b8',
+                          background: isSelected ? '#bae6fd' : isInBranchHours ? 'transparent' : '#e2e8f0',
+                          padding: '8px 0',
+                          borderLeft: isRTL ? '1px solid #cbd5e1' : 'none',
+                          borderRight: isRTL ? 'none' : '1px solid #cbd5e1',
+                          position: 'relative'
+                        }}
+                      >
+                        {String(h).padStart(2, '0')}:00
+                        {h === 23 && (
+                          <span
+                            style={{
+                              position: 'absolute',
+                              [isRTL ? 'left' : 'right']: '2px',
+                              top: '2px',
+                              fontSize: '9px',
+                              fontWeight: 800,
+                              color: '#dc2626',
+                              background: '#fee2e2',
+                              padding: '1px 3px',
+                              borderRadius: '4px'
+                            }}
+                            title="نهاية اليوم 23:59"
+                          >
+                            23:59
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </th>
+
+              {/* أعمدة الملخص يسار الجدول */}
+              <th style={{ padding: '12px 8px', textAlign: 'center', width: '85px', borderLeft: '1px solid #e2e8f0' }}>أول بصمة</th>
+              <th style={{ padding: '12px 8px', textAlign: 'center', width: '85px', borderLeft: '1px solid #e2e8f0' }}>آخر بصمة</th>
+              <th style={{ padding: '12px 8px', textAlign: 'center', width: '95px', borderLeft: '1px solid #e2e8f0' }}>إجمالي الساعات</th>
+              <th style={{ padding: '12px 10px', textAlign: 'center', width: '150px' }}>حالة اليوم</th>
+            </tr>
+          </thead>
+          <tbody>
+            {timelineRows.length === 0 ? (
+              <tr>
+                <td colSpan="7" style={{ textAlign: 'center', padding: '40px', color: '#64748b', direction: 'rtl' }}>
+                  لا يوجد موظفون أو بيانات مسجلة لهذا الفرع في هذا التاريخ.
+                </td>
+              </tr>
+            ) : (
+              timelineRows.map((row, idx) => {
+                const emp = row.employee;
+                const intervals = row.intervals || (row.interval ? [row.interval] : []);
+                const hasAttendance = row.hasAttendance;
+                const simOt = row.simultaneousOvertime;
+                const isActive = row.isActive;
+
+                return (
+                  <tr
+                    key={emp.id || idx}
+                    onClick={() => onRowClick(emp, row)}
+                    onMouseEnter={() => setHoveredRowData(row)}
+                    onMouseLeave={() => setHoveredRowData(null)}
+                    style={{
+                      borderBottom: '1px solid #e2e8f0',
+                      background: idx % 2 === 0 ? '#ffffff' : '#f8fafc',
+                      cursor: 'pointer',
+                      transition: 'background 0.15s ease'
+                    }}
+                  >
+                    {/* رقم السطر (يمين) */}
+                    <td style={{ textAlign: 'center', fontWeight: 800, color: '#475569', borderLeft: '1px solid #e2e8f0' }}>
+                      {idx + 1}
+                    </td>
+
+                    {/* اسم الموظف والمسمى الوظيفي (يمين) */}
+                    <td style={{ padding: '10px 14px', borderLeft: '1px solid #e2e8f0', textAlign: 'right' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <div
+                          style={{
+                            width: '32px',
+                            height: '32px',
+                            borderRadius: '50%',
+                            background: isActive ? '#e0f2fe' : '#e2e8f0',
+                            color: isActive ? '#0284c7' : '#475569',
+                            border: `1px solid ${isActive ? '#7dd3fc' : '#cbd5e1'}`,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontSize: '11px',
+                            fontWeight: 800,
+                            flexShrink: 0
+                          }}
+                        >
+                          {emp.name ? emp.name.slice(0, 2) : <User size={14} />}
+                        </div>
+                        <div>
+                          <div style={{ fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap', fontSize: '13px' }}>
+                            {emp.name || 'موظف'}
+                          </div>
+                          <div style={{ fontSize: '11px', color: '#64748b' }}>
+                            {emp.jobTitle || emp.role || 'صيدلي'}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+
+                    {/* منطقة المخطط الزمني 24 ساعة */}
+                    <td
+                      style={{
+                        padding: '4px 0',
+                        position: 'relative',
+                        borderLeft: '1px solid #e2e8f0',
+                        direction: isRTL ? 'rtl' : 'ltr',
+                        overflow: 'hidden',
+                        userSelect: 'none'
+                      }}
+                      onMouseMove={handleTimelineMouseMove}
+                      onMouseLeave={handleTimelineMouseLeave}
+                    >
+                      {/* شبكة الأعمدة الإرشادية */}
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(24, 1fr)',
+                          position: 'absolute',
+                          top: 0,
+                          bottom: 0,
+                          left: 0,
+                          right: 0,
+                          pointerEvents: 'none'
+                        }}
+                      >
+                        {Array.from({ length: 24 }).map((_, h) => {
+                          const isInBranchHours = branchOperatingHours
+                            ? branchOperatingHours.isHourInOperatingWindow(h)
+                            : true;
+                          return (
+                            <div
+                              key={h}
+                              style={{
+                                borderLeft: isRTL ? '1px solid #f1f5f9' : 'none',
+                                borderRight: isRTL ? 'none' : '1px solid #f1f5f9',
+                                background: selectedHour === h
+                                  ? 'rgba(2, 132, 199, 0.12)'
+                                  : isInBranchHours
+                                  ? 'transparent'
+                                  : 'rgba(226, 232, 240, 0.35)'
+                              }}
+                            />
+                          );
+                        })}
+                      </div>
+
+                      {/* مؤشر الوقت اللحظي الأحمر (Live Time Needle) */}
+                      {liveMinute !== null && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            bottom: 0,
+                            [isRTL ? 'right' : 'left']: `${(liveMinute / 1440) * 100}%`,
+                            width: '2px',
+                            background: '#ef4444',
+                            zIndex: 15,
+                            pointerEvents: 'none'
+                          }}
+                        >
+                          <div
+                            style={{
+                              position: 'absolute',
+                              top: '-3px',
+                              [isRTL ? 'right' : 'left']: '-4px',
+                              width: '10px',
+                              height: '10px',
+                              borderRadius: '50%',
+                              background: '#ef4444',
+                              boxShadow: '0 0 6px rgba(239, 68, 68, 0.8)'
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {/* خط مؤشر الماوس التفاعلي التتبعي (Interactive Mouse Guideline) */}
+                      {hoverPosition && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            bottom: 0,
+                            [isRTL ? 'right' : 'left']: `${hoverPosition.xPercent}%`,
+                            width: '1px',
+                            background: '#0284c7',
+                            borderLeft: '1px dashed #0284c7',
+                            zIndex: 20,
+                            pointerEvents: 'none'
+                          }}
+                        />
+                      )}
+
+                      {/* أشرطة الحضور الأفقية مع دعم الورديات الممتدة بنظام الالتفاف (Cyclic Wrap-Around) */}
+                      <div style={{ position: 'relative', height: '36px', width: '100%', overflow: 'hidden' }}>
+                        {hasAttendance ? (
+                          (() => {
+                            const segmentsToRender = row.segments && row.segments.length > 0
+                              ? row.segments
+                              : intervals.map((inv, idx) => ({
+                                  segmentId: `fallback_${idx}`,
+                                  startMin: inv.startMin,
+                                  endMin: inv.endMin,
+                                  firstPunch: inv.firstPunch,
+                                  lastPunch: inv.lastPunch,
+                                  isActive: inv.isActive,
+                                  isOvernight: inv.isOvernight
+                                }));
+
+                            return segmentsToRender.map((seg, segIdx) => {
+                              const startMin = Math.max(0, seg.startMin);
+                              const endMin = Math.min(1440, seg.endMin);
+                              const barPosPercent = (startMin / 1440) * 100;
+                              const rawWidth = ((endMin - startMin) / 1440) * 100;
+                              const barWidthPercent = Math.max(3.5, rawWidth);
+
+                              const isCompact = barWidthPercent < 9;
+                              const isTiny = barWidthPercent < 5;
+
+                              // تحديد ألوان وتدرج الشريط
+                              let pillBg = 'linear-gradient(135deg, #10b981 0%, #059669 100%)';
+                              let pillBorder = '#047857';
+                              let pillShadow = '0 2px 6px rgba(16, 185, 129, 0.3)';
+
+                              if (simOt && highlightSimultaneousOvertime) {
+                                pillBg = 'repeating-linear-gradient(45deg, #ea580c, #ea580c 8px, #c2410c 8px, #c2410c 16px)';
+                                pillBorder = '#9a3412';
+                                pillShadow = '0 2px 8px rgba(234, 88, 12, 0.4)';
+                              } else if (seg.isActive) {
+                                pillBg = 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)';
+                                pillBorder = '#0369a1';
+                                pillShadow = '0 2px 8px rgba(14, 165, 233, 0.4)';
+                              } else if (seg.isOvernight || seg.type?.startsWith('overnight')) {
+                                pillBg = 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)';
+                                pillBorder = '#b45309';
+                                pillShadow = '0 2px 6px rgba(245, 158, 11, 0.3)';
+                              } else if (row.status === 'late' || row.status === 'early_exit') {
+                                pillBg = 'linear-gradient(135deg, #f43f5e 0%, #e11d48 100%)';
+                                pillBorder = '#be123c';
+                                pillShadow = '0 2px 6px rgba(244, 63, 94, 0.3)';
+                              }
+
+                              // استدارة الحواف للورديات الممتدة
+                              let bRadius = '15px';
+                              if (seg.type === 'overnight_evening') {
+                                bRadius = isRTL ? '4px 15px 15px 4px' : '15px 4px 4px 15px';
+                              } else if (seg.type === 'overnight_morning') {
+                                bRadius = isRTL ? '15px 4px 4px 15px' : '4px 15px 15px 4px';
+                              }
+
+                              return (
+                                <div
+                                  key={seg.segmentId || segIdx}
+                                  style={{
+                                    position: 'absolute',
+                                    [isRTL ? 'right' : 'left']: `${barPosPercent}%`,
+                                    width: `${barWidthPercent}%`,
+                                    height: '30px',
+                                    top: '3px',
+                                    background: pillBg,
+                                    border: `1px solid ${pillBorder}`,
+                                    borderRadius: bRadius,
+                                    color: '#ffffff',
+                                    display: 'flex',
+                                    direction: isRTL ? 'rtl' : 'ltr',
+                                    alignItems: 'center',
+                                    justifyContent: isCompact ? 'center' : 'space-between',
+                                    padding: '0 6px',
+                                    boxShadow: pillShadow,
+                                    zIndex: 8,
+                                    overflow: 'hidden',
+                                    transition: 'transform 0.15s ease'
+                                  }}
+                                  title={seg.label || `${seg.firstPunch} - ${seg.lastPunch}`}
+                                >
+                                  {isTiny ? (
+                                    <span style={{ fontSize: '10px', fontWeight: 900 }}>•</span>
+                                  ) : isCompact ? (
+                                    <span style={{ fontSize: '10px', fontWeight: 900, direction: 'ltr' }}>
+                                      {seg.type === 'overnight_morning' ? (isRTL ? `${seg.lastPunch} ◀` : `◀ ${seg.lastPunch}`) : seg.firstPunch}
+                                    </span>
+                                  ) : (
+                                    <>
+                                      {/* شارة البداية */}
+                                      <span
+                                        style={{
+                                          background: 'rgba(0, 0, 0, 0.3)',
+                                          color: '#ffffff',
+                                          padding: '2px 6px',
+                                          borderRadius: '8px',
+                                          fontSize: '10.5px',
+                                          fontWeight: 900,
+                                          direction: 'ltr',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                          whiteSpace: 'nowrap'
+                                        }}
+                                      >
+                                        {seg.type === 'overnight_morning' ? (
+                                          <>
+                                            <span style={{ fontSize: '9px' }}>{isRTL ? 'الأمس ◀' : '◀ الأمس'}</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#4ade80' }} />
+                                            {seg.firstPunch}
+                                          </>
+                                        )}
+                                      </span>
+
+                                      {/* شارة الوسط (جاري أو إضافي متزامن) */}
+                                      {seg.isActive && (
+                                        <span
+                                          style={{
+                                            fontSize: '9.5px',
+                                            fontWeight: 800,
+                                            background: '#ffffff',
+                                            color: '#0284c7',
+                                            padding: '1px 5px',
+                                            borderRadius: '6px',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '3px',
+                                            whiteSpace: 'nowrap'
+                                          }}
+                                        >
+                                          <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#0284c7' }} />
+                                          جاري
+                                        </span>
+                                      )}
+
+                                      {simOt && highlightSimultaneousOvertime && !seg.isActive && barWidthPercent > 18 && (
+                                        <span
+                                          style={{
+                                            fontSize: '9.5px',
+                                            fontWeight: 800,
+                                            background: '#ffffff',
+                                            color: '#ea580c',
+                                            padding: '1px 5px',
+                                            borderRadius: '6px',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '3px',
+                                            whiteSpace: 'nowrap'
+                                          }}
+                                        >
+                                          <AlertTriangle size={10} />
+                                          إضافي
+                                        </span>
+                                      )}
+
+                                      {/* شارة النهاية */}
+                                      <span
+                                        style={{
+                                          background: 'rgba(0, 0, 0, 0.3)',
+                                          color: '#ffffff',
+                                          padding: '2px 6px',
+                                          borderRadius: '8px',
+                                          fontSize: '10.5px',
+                                          fontWeight: 900,
+                                          direction: 'ltr',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                          whiteSpace: 'nowrap'
+                                        }}
+                                      >
+                                        {seg.type === 'overnight_evening' ? (
+                                          <>
+                                            <span>{isRTL ? `${seg.nextDayExitTime || seg.lastPunch} غداً` : `غداً ${seg.nextDayExitTime || seg.lastPunch}`}</span>
+                                            {isRTL ? <ArrowLeft size={10} /> : <ArrowRight size={10} />}
+                                          </>
+                                        ) : (
+                                          <>
+                                            {seg.lastPunch}
+                                            {seg.isOvernight && (isRTL ? <ArrowLeft size={10} /> : <ArrowRight size={10} />)}
+                                          </>
+                                        )}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            });
+                          })()
+                        ) : (
+                          <div
+                            style={{
+                              height: '100%',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              color: '#94a3b8',
+                              fontSize: '11.5px',
+                              fontStyle: 'italic',
+                              direction: 'rtl'
+                            }}
+                          >
+                            لم تسجل بصمات لهذا اليوم
+                          </div>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* أول بصمة (يسار) */}
+                    <td style={{ textAlign: 'center', fontWeight: 800, color: hasAttendance ? '#0f172a' : '#94a3b8', borderLeft: '1px solid #e2e8f0', direction: 'ltr' }}>
+                      {row.firstPunch}
+                    </td>
+
+                    {/* آخر بصمة (يسار) */}
+                    <td style={{ textAlign: 'center', fontWeight: 800, color: hasAttendance ? '#0f172a' : '#94a3b8', borderLeft: '1px solid #e2e8f0', direction: 'ltr' }}>
+                      {row.lastPunch}
+                    </td>
+
+                    {/* إجمالي الساعات (يسار) */}
+                    <td style={{ textAlign: 'center', fontWeight: 800, color: '#0284c7', borderLeft: '1px solid #e2e8f0', direction: 'ltr' }}>
+                      {row.totalHoursFormatted}
+                    </td>
+
+                    {/* شارة حالة اليوم (أقصى اليسار مع حماية ضد الفيضان) */}
+                    <td style={{ textAlign: 'center', padding: '6px 8px', maxWidth: '150px', overflow: 'hidden' }}>
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          maxWidth: '100%',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          padding: '3px 8px',
+                          borderRadius: '12px',
+                          fontSize: '11px',
+                          fontWeight: 800,
+                          background:
+                            row.status === 'normal'
+                              ? '#dcfce7'
+                              : row.status === 'active'
+                              ? '#e0f2fe'
+                              : row.status === 'simultaneous_overtime'
+                              ? '#ffedd5'
+                              : row.status === 'overnight'
+                              ? '#fef3c7'
+                              : row.status === 'late' || row.status === 'early_exit'
+                              ? '#ffe4e6'
+                              : '#f1f5f9',
+                          color:
+                            row.status === 'normal'
+                              ? '#15803d'
+                              : row.status === 'active'
+                              ? '#0284c7'
+                              : row.status === 'simultaneous_overtime'
+                              ? '#c2410c'
+                              : row.status === 'overnight'
+                              ? '#b45309'
+                              : row.status === 'late' || row.status === 'early_exit'
+                              ? '#be123c'
+                              : '#64748b',
+                          border: `1px solid ${
+                            row.status === 'normal'
+                              ? '#86efac'
+                              : row.status === 'active'
+                              ? '#bae6fd'
+                              : row.status === 'simultaneous_overtime'
+                              ? '#fdba74'
+                              : row.status === 'overnight'
+                              ? '#fde68a'
+                              : row.status === 'late' || row.status === 'early_exit'
+                              ? '#fecdd3'
+                              : '#cbd5e1'
+                          }`
+                        }}
+                        title={row.statusLabel}
+                      >
+                        {row.statusLabel}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* ── شارة الوقت العائمة عند حركة الماوس (Floating Time Badge) ── */}
+      {hoverPosition && (
+        <div
+          style={{
+            position: 'fixed',
+            top: `${hoverPosition.clientY - 35}px`,
+            left: `${hoverPosition.clientX}px`,
+            transform: 'translateX(-50%)',
+            background: '#0f172a',
+            color: '#ffffff',
+            padding: '3px 8px',
+            borderRadius: '6px',
+            fontSize: '11px',
+            fontWeight: 800,
+            pointerEvents: 'none',
+            zIndex: 9999,
+            boxShadow: '0 4px 10px rgba(0,0,0,0.25)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '4px'
+          }}
+        >
+          <Clock size={12} color="#38bdf8" />
+          <span>{hoverPosition.timeStr}</span>
+        </div>
+      )}
+
+      {/* ── بطاقة معلومات الموظف العائمة التفصيلية (Floating Employee Presence Card) ── */}
+      {hoveredRowData && hoveredRowData.hasAttendance && hoverPosition && (
+        <div
+          style={{
+            position: 'fixed',
+            top: `${Math.min(window.innerHeight - 240, hoverPosition.clientY + 15)}px`,
+            left: `${Math.min(window.innerWidth - 300, Math.max(10, hoverPosition.clientX - 140))}px`,
+            background: '#ffffff',
+            color: '#0f172a',
+            border: '1px solid #cbd5e1',
+            borderRadius: '12px',
+            padding: '12px 16px',
+            fontSize: '12px',
+            boxShadow: '0 10px 25px -5px rgba(0,0,0,0.2)',
+            pointerEvents: 'none',
+            zIndex: 9998,
+            width: '280px',
+            direction: 'rtl',
+            textAlign: 'right'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '6px', marginBottom: '8px' }}>
+            <div>
+              <strong style={{ fontSize: '13px', color: '#0284c7' }}>{hoveredRowData.employee?.name}</strong>
+              <div style={{ fontSize: '11px', color: '#64748b' }}>{hoveredRowData.employee?.jobTitle || hoveredRowData.employee?.role || 'صيدلي'}</div>
+            </div>
+            <span
+              style={{
+                fontSize: '10.5px',
+                fontWeight: 800,
+                padding: '2px 6px',
+                borderRadius: '6px',
+                background: hoveredRowData.isActive ? '#e0f2fe' : '#dcfce7',
+                color: hoveredRowData.isActive ? '#0284c7' : '#15803d'
+              }}
+            >
+              {hoveredRowData.statusLabel}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#64748b' }}>أول بصمة حضور:</span>
+              <strong style={{ direction: 'ltr' }}>{hoveredRowData.firstPunch}</strong>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#64748b' }}>آخر بصمة انصراف:</span>
+              <strong style={{ direction: 'ltr' }}>{hoveredRowData.lastPunch}</strong>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#64748b' }}>إجمالي الساعات الفعلية:</span>
+              <strong style={{ color: '#0284c7', direction: 'ltr' }}>{hoveredRowData.totalHoursFormatted} س</strong>
+            </div>
+
+            {/* تفاصيل الإضافي المتزامن */}
+            {hoveredRowData.simultaneousOvertime && (
+              <div style={{ marginTop: '6px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '6px 8px', fontSize: '11px', color: '#b45309' }}>
+                <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: '3px' }}>
+                  <AlertTriangle size={12} />
+                  <span>إضافي متزامن: {hoveredRowData.simultaneousOvertime.overtimeHours} س</span>
+                </div>
+                <div>الزملاء الحاضرون: {hoveredRowData.simultaneousOvertime.simultaneousColleagues.map(c => c.name).join(', ')}</div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

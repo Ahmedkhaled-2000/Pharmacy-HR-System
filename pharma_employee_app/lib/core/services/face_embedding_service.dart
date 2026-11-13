@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:onnxruntime/onnxruntime.dart';
+
 import 'face_alignment_service.dart';
 
 /// متتبع ومحلل حيوية الوجه ورمش العين الطبيعي (Blink Liveness Tracker)
@@ -45,7 +47,8 @@ class BlinkTracker {
     }
 
     if (_sawOpenFirst && _sawClosed) {
-      if (_closedTime != null && now.difference(_closedTime!).inMilliseconds > 2500) {
+      if (_closedTime != null &&
+          now.difference(_closedTime!).inMilliseconds > 2500) {
         reset();
         return false;
       }
@@ -122,7 +125,9 @@ class FaceEmbeddingService {
     if (_isInitFailed) return false;
 
     try {
-      debugPrint('⚡ [FaceAI] جاري تحميل نموذج ArcFace 512D (w600k_mbf.onnx)...');
+      debugPrint(
+        '⚡ [FaceAI] جاري تحميل نموذج ArcFace 512D (w600k_mbf.onnx)...',
+      );
 
       // 1. تهيئة بيئة ONNX Runtime
       try {
@@ -143,7 +148,9 @@ class FaceEmbeddingService {
 
       _isInitialized = true;
       _isInitFailed = false;
-      debugPrint('✅ [FaceAI] تم تحميل محرك ArcFace 512D بنجاح وجاهز للاستنتاج.');
+      debugPrint(
+        '✅ [FaceAI] تم تحميل محرك ArcFace 512D بنجاح وجاهز للاستنتاج.',
+      );
       return true;
     } catch (e, stack) {
       _isInitFailed = true;
@@ -162,11 +169,12 @@ class FaceEmbeddingService {
     double marginFactor = 0.15,
   }) {
     try {
-      final original = img.decodeImage(imageBytes);
-      if (original == null) return null;
+      final decoded = img.decodeImage(imageBytes);
+      if (decoded == null) return null;
+      final original = img.bakeOrientation(decoded);
 
-      // 1. محاولة المحاذاة الخماسية المعيارية (نفس كشك الويب بالضبط)
-      if (landmarks5 != null && landmarks5.length == 5) {
+      // 1. محاولة المحاذاة الهندسية المعيارية للعينين (2-Eye Rigid Similarity Transform مطابقة لكشك الويب)
+      if (landmarks5 != null && landmarks5.length >= 2) {
         final aligned = FaceAlignmentService.instance.alignFace(
           sourceImage: original,
           srcPoints: landmarks5,
@@ -187,11 +195,23 @@ class FaceEmbeddingService {
   }
 
   /// استخراج متجهات الوجه مع الدعم المزدوج للإضاءة الضعيفة (Dual-Pass CLAHE)
-  Future<List<List<double>>> getMultiEmbeddings(img.Image face112, {double? luminance}) async {
+  Future<List<List<double>>> getMultiEmbeddings(
+    img.Image face112, {
+    double? luminance,
+  }) async {
     final primary = await getEmbeddingFromFaceImage(face112);
     if (primary == null) return [];
 
     final list = <List<double>>[primary];
+
+    // إضافة متجه الوجه المنعكس أفقياً لمقاومة أي كاميرا هاتف تعكس الصورة تلقائياً
+    try {
+      final flipped = img.flipHorizontal(img.Image.from(face112));
+      final flippedDesc = await getEmbeddingFromFaceImage(flipped);
+      if (flippedDesc != null && flippedDesc.isNotEmpty) {
+        list.add(flippedDesc);
+      }
+    } catch (_) {}
 
     // في ظروف الإضاءة الضعيفة أو لزيادة المرونة لأقصى حد: توليد متجه محسن بـ Gamma
     try {
@@ -216,8 +236,9 @@ class FaceEmbeddingService {
     double marginFactor = 0.15,
   }) {
     try {
-      final original = img.decodeImage(imageBytes);
-      if (original == null) return null;
+      final decoded = img.decodeImage(imageBytes);
+      if (decoded == null) return null;
+      final original = img.bakeOrientation(decoded);
 
       // حساب أبعاد الصندوق مع الهامش
       final marginX = (boundingBox.width * marginFactor).round();
@@ -225,8 +246,14 @@ class FaceEmbeddingService {
 
       final left = math.max(0, (boundingBox.left - marginX).round());
       final top = math.max(0, (boundingBox.top - marginY).round());
-      final right = math.min(original.width, (boundingBox.left + boundingBox.width + marginX).round());
-      final bottom = math.min(original.height, (boundingBox.top + boundingBox.height + marginY).round());
+      final right = math.min(
+        original.width,
+        (boundingBox.left + boundingBox.width + marginX).round(),
+      );
+      final bottom = math.min(
+        original.height,
+        (boundingBox.top + boundingBox.height + marginY).round(),
+      );
 
       final width = right - left;
       final height = bottom - top;
@@ -289,13 +316,17 @@ class FaceEmbeddingService {
 
     try {
       final inputData = preprocessFaceImageToBgrPlanar(face112);
-      inputTensor = OrtValueTensor.createTensorWithDataList(
-        inputData,
-        [1, 3, inputSize, inputSize],
-      );
+      inputTensor = OrtValueTensor.createTensorWithDataList(inputData, [
+        1,
+        3,
+        inputSize,
+        inputSize,
+      ]);
 
       runOptions = OrtRunOptions();
-      final inputName = _session!.inputNames.isNotEmpty ? _session!.inputNames[0] : 'data';
+      final inputName = _session!.inputNames.isNotEmpty
+          ? _session!.inputNames[0]
+          : 'data';
       final inputs = {inputName: inputTensor};
 
       final outputs = _session!.run(runOptions, inputs);
@@ -306,7 +337,9 @@ class FaceEmbeddingService {
 
       if (outputVal is List) {
         if (outputVal.isNotEmpty && outputVal[0] is List) {
-          rawDoubles = (outputVal[0] as List).map((e) => (e as num).toDouble()).toList();
+          rawDoubles = (outputVal[0] as List)
+              .map((e) => (e as num).toDouble())
+              .toList();
         } else {
           rawDoubles = outputVal.map((e) => (e as num).toDouble()).toList();
         }
@@ -324,7 +357,9 @@ class FaceEmbeddingService {
       final norm = math.sqrt(sumSq);
       if (norm < 1e-6) return null;
 
-      final normalizedEmbedding = rawDoubles.map((v) => double.parse((v / norm).toStringAsFixed(6))).toList();
+      final normalizedEmbedding = rawDoubles
+          .map((v) => double.parse((v / norm).toStringAsFixed(6)))
+          .toList();
       return normalizedEmbedding;
     } catch (e) {
       debugPrint('[FaceAI] خطأ أثناء استنتاج بصمة الوجه: $e');
@@ -365,18 +400,24 @@ class FaceEmbeddingService {
 
     try {
       dynamic data = raw;
-      if (data is String) {
+      while (data is String) {
         final trimmed = data.trim();
         if (trimmed.isEmpty) return [];
-        if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        if (trimmed.startsWith('[') ||
+            trimmed.startsWith('{') ||
+            (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
           data = jsonDecode(trimmed);
         } else {
-          return [];
+          break;
         }
       }
 
-      if (data is Map && data['descriptor'] != null) {
-        data = data['descriptor'];
+      if (data is Map) {
+        data =
+            data['descriptor'] ??
+            data['face_descriptor'] ??
+            data['descriptors'] ??
+            data;
       }
 
       if (data is List) {
@@ -386,9 +427,9 @@ class FaceEmbeddingService {
         if (data[0] is List) {
           final result = <List<double>>[];
           for (final item in data) {
-            if (item is List) {
+            if (item is List && item.isNotEmpty) {
               final vec = item.map((e) => (e as num).toDouble()).toList();
-              if (vec.length == embeddingDimension) {
+              if (vec.length == embeddingDimension || vec.length == 128) {
                 result.add(vec);
               }
             }
@@ -399,7 +440,7 @@ class FaceEmbeddingService {
         // حالة متجه مفرد: [0.1, 0.2, ...]
         if (data[0] is num) {
           final vec = data.map((e) => (e as num).toDouble()).toList();
-          if (vec.length == embeddingDimension) {
+          if (vec.length == embeddingDimension || vec.length == 128) {
             return [vec];
           }
         }
@@ -426,7 +467,9 @@ class FaceEmbeddingService {
     final liveList = parseDescriptors(liveDescriptor);
 
     if (savedList.isEmpty) {
-      return FaceMatchResult.noMatch('لا توجد بصمات حديثة مسجلة في قاعدة البيانات (ArcFace 512D)');
+      return FaceMatchResult.noMatch(
+        'لا توجد بصمات حديثة مسجلة في قاعدة البيانات (ArcFace 512D)',
+      );
     }
     if (liveList.isEmpty) {
       return FaceMatchResult.noMatch('تعذر استخراج بصمة حية صالحة من الكاميرا');
@@ -456,9 +499,13 @@ class FaceEmbeddingService {
     if (bestSimilarity <= 0.20) {
       matchPercentage = math.max(0.0, (bestSimilarity * 50.0).roundToDouble());
     } else if (bestSimilarity < 0.50) {
-      matchPercentage = (10.0 + ((bestSimilarity - 0.20) / 0.30) * 50.0).roundToDouble();
+      matchPercentage = (10.0 + ((bestSimilarity - 0.20) / 0.30) * 50.0)
+          .roundToDouble();
     } else {
-      matchPercentage = math.min(100.0, (60.0 + ((bestSimilarity - 0.50) / 0.30) * 40.0).roundToDouble());
+      matchPercentage = math.min(
+        100.0,
+        (60.0 + ((bestSimilarity - 0.50) / 0.30) * 40.0).roundToDouble(),
+      );
     }
 
     final isMatch = matchPercentage >= threshold;

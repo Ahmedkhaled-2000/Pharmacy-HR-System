@@ -42,8 +42,10 @@ import {
   Check
 } from 'lucide-react';
 
-export default function PosOwnerMultiBranchHub() {
+export default function PosOwnerMultiBranchHub({ isOpen: propIsOpen, onClose: propOnClose } = {}) {
   const { isOwnerHubOpen, setIsOwnerHubOpen, setIsReportsModalOpen } = usePOS();
+  const isEffectiveOpen = propIsOpen !== undefined ? propIsOpen : isOwnerHubOpen;
+  const handleClose = propOnClose || (() => setIsOwnerHubOpen(false));
   const { authRole } = useAuth?.() || {};
   const { state } = useData?.() || {};
   const { showToast } = useUI?.() || {};
@@ -101,7 +103,7 @@ export default function PosOwnerMultiBranchHub() {
 
   // مزامنة إعدادات الخصم مع السيرفر
   useEffect(() => {
-    if (isOwnerHubOpen && isOwnerAuthenticated) {
+    if (isEffectiveOpen && isOwnerAuthenticated) {
       fetch('/api/pos/discounts/config')
         .then((res) => res.json())
         .then((data) => {
@@ -111,7 +113,7 @@ export default function PosOwnerMultiBranchHub() {
         })
         .catch(() => null);
     }
-  }, [isOwnerHubOpen, isOwnerAuthenticated]);
+  }, [isEffectiveOpen, isOwnerAuthenticated]);
 
   // معالجة التحقق والدخول لصفحة المالك
   const handleVerifyOwner = (e) => {
@@ -191,24 +193,24 @@ export default function PosOwnerMultiBranchHub() {
   };
 
   useEffect(() => {
-    if (isOwnerHubOpen && isOwnerAuthenticated && activeOwnerTab === 'radar') {
+    if (isEffectiveOpen && isOwnerAuthenticated && activeOwnerTab === 'radar') {
       fetchNetworkSummary();
     }
-  }, [isOwnerHubOpen, isOwnerAuthenticated, dateFilter, activeOwnerTab]);
+  }, [isEffectiveOpen, isOwnerAuthenticated, dateFilter, activeOwnerTab]);
 
   // إغلاق المودال بزر Esc
   useEffect(() => {
-    if (!isOwnerHubOpen) return;
+    if (!isEffectiveOpen) return;
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setIsOwnerHubOpen(false);
+        handleClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOwnerHubOpen, setIsOwnerHubOpen]);
+  }, [isEffectiveOpen, handleClose]);
 
   // حساب مبيعات الفروع المحلية
   const localSales = useMemo(() => {
@@ -218,7 +220,7 @@ export default function PosOwnerMultiBranchHub() {
     } catch {
       return [];
     }
-  }, [isOwnerHubOpen]);
+  }, [isEffectiveOpen]);
 
   const totalRevenue = networkSummary?.total_revenue
     ? parseFloat(networkSummary.total_revenue)
@@ -360,7 +362,7 @@ export default function PosOwnerMultiBranchHub() {
     handleSaveDiscountConfig(updated);
   };
 
-  if (!isOwnerHubOpen) return null;
+  if (!isEffectiveOpen) return null;
 
   return (
     <div
@@ -378,7 +380,7 @@ export default function PosOwnerMultiBranchHub() {
         direction: 'rtl',
         fontFamily: "'Cairo', 'Segoe UI', system-ui, sans-serif"
       }}
-      onClick={() => setIsOwnerHubOpen(false)}
+      onClick={handleClose}
     >
       <div
         style={{
@@ -480,7 +482,7 @@ export default function PosOwnerMultiBranchHub() {
 
             <button
               type="button"
-              onClick={() => setIsOwnerHubOpen(false)}
+              onClick={handleClose}
               style={{
                 width: '36px',
                 height: '36px',

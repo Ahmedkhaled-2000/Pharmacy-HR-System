@@ -240,14 +240,35 @@ export function resolveEmployeeUnifiedAccess(user, orgSettings = {}) {
  * فحص استحقاق المستخدم لزر تبديل مسارات العمل / صفحتي
  */
 export function isUserEligibleForSwitcher(user, orgSettings = {}, currentRole = '') {
-  if (currentRole === 'owner' || user?.isOwner) return true;
+  const normRole = String(currentRole || '').trim().toLowerCase();
+  if (normRole === 'owner' || user?.isOwner || user?.isPrimaryOwner) return true;
 
-  const uAccess = resolveEmployeeUnifiedAccess(user, orgSettings);
+  // فحص مباشر إذا كان المستخدم يحمل كائن مساحات العمل أو راية التبديل المباشرة
+  if (user?.hasMultiWorkspaces || user?.workspaces?.length > 1 || user?.unifiedAccess?.hasMultiWorkspaces || user?.unifiedAccess?.workspaces?.length > 1) {
+    return true;
+  }
+
+  // استخراج الصلاحيات الموحدة
+  let uAccess = resolveEmployeeUnifiedAccess(user, orgSettings) || user?.unifiedAccess;
+  if (!uAccess) {
+    try {
+      const storedRaw = typeof localStorage !== 'undefined' ? (localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user')) : null;
+      if (storedRaw) {
+        const storedUser = JSON.parse(storedRaw);
+        if (storedUser && (storedUser.id === user?.id || storedUser.code === user?.code || !user)) {
+          uAccess = resolveEmployeeUnifiedAccess(storedUser, orgSettings) || storedUser.unifiedAccess;
+        }
+      }
+    } catch { }
+  }
+
   if (!uAccess) return false;
-
   if (uAccess.isEnabled === false && !uAccess.permissions) return false;
+  if (uAccess.hasMultiWorkspaces || (Array.isArray(uAccess.workspaces) && uAccess.workspaces.length > 1)) {
+    return true;
+  }
 
-  const perms = uAccess.permissions || {};
+  const perms = uAccess.permissions || uAccess || {};
   let enabledCount = 0;
 
   if (perms.hrPersonalPortal?.enabled !== false) enabledCount++;
@@ -255,8 +276,9 @@ export function isUserEligibleForSwitcher(user, orgSettings = {}, currentRole = 
   if (perms.topManagement?.enabled) enabledCount++;
   if (perms.outstockHandling?.enabled) enabledCount++;
   if (perms.accountsSystem?.enabled) enabledCount++;
+  if (perms.stockManagement?.enabled !== false && (perms.topManagement?.enabled || perms.outstockHandling?.enabled || perms.stockManagement?.enabled)) enabledCount++;
 
-  return enabledCount > 1 || uAccess.isEnabled === true;
+  return enabledCount > 1 || uAccess.isEnabled === true || uAccess.hasMultiWorkspaces === true;
 }
 
 /**
@@ -267,7 +289,7 @@ export function isUserEligibleForSwitcher(user, orgSettings = {}, currentRole = 
  */
 export function canUserModifyOrExemptPenalties(user = null, orgSettings = {}, currentRole = '') {
   const normRole = String(currentRole || '').trim().toLowerCase();
-  
+
   // 1. المالك السيادي يمتلك الصلاحية دائماً
   if (normRole === 'owner' || user?.isOwner || user?.isPrimaryOwner) {
     return true;

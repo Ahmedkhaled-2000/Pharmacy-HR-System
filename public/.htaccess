@@ -59,6 +59,20 @@ DirectoryIndex index.html index.php
   <FilesMatch "\.(js|css)$">
     Header set Cache-Control "no-cache, must-revalidate"
   </FilesMatch>
+
+  # 5. ملفات نماذج الذكاء الاصطناعي الثابتة (ONNX, MediaPipe Tasks & WebAssembly)
+  <FilesMatch "\.(wasm|onnx|task)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+    Header set Access-Control-Allow-Origin "*"
+  </FilesMatch>
+</IfModule>
+
+# ------------------------------------------------------------------------------
+# أنواع الوسائط (MIME Types) لنماذج الذكاء الاصطناعي و WebAssembly
+# ------------------------------------------------------------------------------
+<IfModule mod_mime.c>
+  AddType application/wasm .wasm
+  AddType application/octet-stream .onnx .task
 </IfModule>
 
 # ------------------------------------------------------------------------------

@@ -54,31 +54,50 @@ export function getBranchIdentifiers(branch) {
 export function isBranchMatch(candidate, branch) {
   if (!candidate || !branch) return false;
 
-  // إذا كان المرشح كائناً
-  const candId = typeof candidate === 'object' ? (candidate.branchId || candidate.id || candidate.code || candidate.name) : candidate;
-  if (!candId && typeof candId !== 'number') return false;
+  const getBranchFields = (val) => {
+    if (typeof val === 'object' && val !== null) {
+      return {
+        id: String(val.id || val.branchId || '').trim(),
+        code: String(val.branchCode || val.code || '').trim(),
+        name: String(val.name || val.branchName || '').trim()
+      };
+    }
+    const s = String(val).trim();
+    return { id: s, code: s, name: s };
+  };
 
-  const candStr = String(candId).trim();
+  const cand = getBranchFields(candidate);
+  const target = getBranchFields(branch);
+
+  const candStr = cand.id || cand.code || cand.name;
+  if (!candStr) return false;
+
   const candLower = candStr.toLowerCase();
   const candClean = cleanBranchKey(candStr);
 
-  const bId = String(branch.id || '').trim();
-  const bCode = String(branch.branchCode || branch.code || '').trim();
-  const bName = String(branch.name || branch.branchName || '').trim();
+  const bId = target.id;
+  const bCode = target.code;
+  const bName = target.name;
 
   // 1. مطابقة مباشرة للمعّرف أو الكود
-  if (candStr === bId || candLower === bId.toLowerCase()) return true;
+  if (bId && (candStr === bId || candLower === bId.toLowerCase())) return true;
   if (bCode && (candStr === bCode || candLower === bCode.toLowerCase())) return true;
+  if (cand.code && bId && (cand.code.toLowerCase() === bId.toLowerCase())) return true;
+  if (cand.id && bCode && (cand.id.toLowerCase() === bCode.toLowerCase())) return true;
 
   // 2. مطابقة المفتاح المنظف (مثل 101 يطابق BR-101 و branch_101)
   if (candClean) {
-    if (cleanBranchKey(bId) === candClean) return true;
+    if (bId && cleanBranchKey(bId) === candClean) return true;
     if (bCode && cleanBranchKey(bCode) === candClean) return true;
   }
 
   // 3. مطابقة الاسم
-  if (bName && (candLower === bName.toLowerCase() || (candLower.length >= 4 && bName.toLowerCase().includes(candLower)))) {
-    return true;
+  if (bName && cand.name) {
+    const cNameLower = cand.name.toLowerCase();
+    const bNameLower = bName.toLowerCase();
+    if (cNameLower === bNameLower) return true;
+    if (cNameLower.length >= 4 && bNameLower.includes(cNameLower)) return true;
+    if (bNameLower.length >= 4 && cNameLower.includes(bNameLower)) return true;
   }
 
   return false;

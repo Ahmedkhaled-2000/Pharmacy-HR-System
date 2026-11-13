@@ -5,6 +5,7 @@
  */
 
 import { getEgyptDate, getEgyptDateTime } from './egypt-time.js';
+import falconSentinel from './error-sentinel.js';
 
 export function getDaysInMonth(year, month) {
   const y = parseInt(year, 10);
@@ -567,10 +568,18 @@ export function checkAndAutoSettleExpiredPayrollLoans(state = {}) {
  * بدء تشغيل خدمة الشيطان الآلي لتسوية السلف والأقساط دورياً في السيرفر
  */
 export function startPayrollLoansSettlementDaemon(STORAGE_KEY, getSettingsFromStorage, saveSettingsToStorage, io) {
+  const DAEMON_INTERVAL_MS = 15 * 60 * 1000;
   console.log('⏰ [Payroll Loans Daemon] تم تفعيل شيطان فحص وتسوية السلف والأقساط التلقائي 24/7');
+  falconSentinel.registerDaemon('payroll-loans-daemon', DAEMON_INTERVAL_MS);
+
+  // نبض حياة دوري كل 45 ثانية لتأكيد حيوية ونشاط الشيطان لحارس المنظومة (Falcon Sentinel)
+  setInterval(() => {
+    falconSentinel.daemonHeartbeat('payroll-loans-daemon', DAEMON_INTERVAL_MS);
+  }, 45000);
 
   async function runDaemonCheck() {
     try {
+      falconSentinel.daemonHeartbeat('payroll-loans-daemon', DAEMON_INTERVAL_MS);
       const state = await getSettingsFromStorage(STORAGE_KEY);
       if (!state || typeof state !== 'object') return;
 
@@ -599,7 +608,6 @@ export function startPayrollLoansSettlementDaemon(STORAGE_KEY, getSettingsFromSt
   }, 8000);
 
   // 2. تكرار الفحص التلقائي كل 15 دقيقة بشكل دائم
-  const DAEMON_INTERVAL_MS = 15 * 60 * 1000;
   setInterval(() => {
     runDaemonCheck();
   }, DAEMON_INTERVAL_MS);

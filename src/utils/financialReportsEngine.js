@@ -4,9 +4,10 @@ import {
   getEmployeeBranchAssignment,
   calculateRatesAndSalaries
 } from './branchMatcher.js';
-import { isEmployeeActive } from './formatters.js';
+import { isEmployeeActive, getEmployeeApprovedLeaves } from './formatters.js';
 import { getEffectiveShiftHours } from './latePenaltyEngine.js';
 import { computeEmployeeLoanDeductionsForPeriod } from './loansEngine.js';
+import { calculateAuthoritativeCycleSummary } from './unifiedPayrollEngine.js';
 
 /**
  * احتساب ملخص الراتب الفعلي للموظف من واقع الورديات وساعات البصمة والبدلات والخصومات
@@ -22,6 +23,7 @@ export function calculateEmployeeActualSummary({
   if (!emp) {
     return {
       hours: 0,
+      totalHours: 0,
       hourlyRate: 0,
       baseEarnings: 0,
       approvedOvertimeHours: 0,
@@ -31,267 +33,55 @@ export function calculateEmployeeActualSummary({
       totalDeduction: 0,
       absenceDeduction: 0,
       netSalary: 0,
-      contractualMonthlySalary: 0
+      contractualMonthlySalary: 0,
+      perBranch: {}
     };
   }
 
-  const allBranchesList = state?.branches || [];
-  const targetBranchObj = targetBranchId
-    ? allBranchesList.find(b => isBranchMatch(targetBranchId, b)) || { id: targetBranchId }
-    : null;
+  const auth = calculateAuthoritativeCycleSummary({
+    employeeId: emp.id,
+    dateFilterFn,
+    monthStr: targetMonthStr,
+    targetBranchId,
+    state
+  });
 
-  let branches = [];
-  if (emp.branchesDetails && emp.branchesDetails.length > 0) {
-    branches = emp.branchesDetails;
-  } else {
-    branches = [{
-      branchId: emp.branchId || 'main',
-      salary: emp.salary || 0,
-      workHoursPerDay: emp.workHoursPerDay || emp.workHours || 8,
-      workDaysPerMonth: emp.workDaysPerMonth || emp.workDays || 26,
-      breakHours: emp.breakHours || emp.defaultBreakHours || 0
-    }];
+  if (!auth) {
+    return {
+      hours: 0,
+      totalHours: 0,
+      hourlyRate: 0,
+      baseEarnings: 0,
+      approvedOvertimeHours: 0,
+      overtimeEarnings: 0,
+      totalAllowances: 0,
+      totalBonus: 0,
+      totalDeduction: 0,
+      absenceDeduction: 0,
+      netSalary: 0,
+      contractualMonthlySalary: 0,
+      perBranch: {}
+    };
   }
 
-  const isTargetFilterActive = Boolean(targetBranchId);
-  if (isTargetFilterActive) {
-    const matchingBranches = branches.filter(b => isBranchMatch(b.branchId, targetBranchObj));
-    if (matchingBranches.length > 0) {
-      branches = matchingBranches;
-    } else {
-      const isPrimary = isBranchMatch(emp.branchId || emp.branchCode || emp.branchName, targetBranchObj);
-      if (isPrimary) {
-        branches = [{
-          branchId: targetBranchId,
-          salary: emp.salary || 0,
-          workHoursPerDay: emp.workHoursPerDay || emp.workHours || 8,
-          workDaysPerMonth: emp.workDaysPerMonth || emp.workDays || 26,
-          breakHours: emp.breakHours || emp.defaultBreakHours || 0
-        }];
-      } else {
-        const defaultDetail = branches[0] || {};
-        branches = [{
-          branchId: targetBranchId,
-          salary: defaultDetail.salary || emp.salary || 0,
-          workHoursPerDay: defaultDetail.workHoursPerDay || defaultDetail.workHours || 8,
-          workDaysPerMonth: defaultDetail.workDaysPerMonth || defaultDetail.workDays || 26,
-          breakHours: defaultDetail.breakHours || 0,
-          isRoaming: true
-        }];
-      }
-    }
-  }
-
-  let totalHours = 0;
-  let totalBaseEarnings = 0;
-  let totalApprovedOvertimeHours = 0;
-  let totalOvertimeEarnings = 0;
-  let mainHourlyRate = 0;
-  let contractualMonthlySalary = 0;
-
-  branches.forEach(b => {
-    const rates = calculateRatesAndSalaries({
-      salaryInput: b.salary,
-      workHoursPerDay: b.workHoursPerDay || b.workHours || 8,
-      workDaysPerMonth: b.workDaysPerMonth || b.workDays || 26,
-      breakHours: b.breakHours || 0
-    });
-
-    const rate = rates.hourlyRate || 0;
-    if (!mainHourlyRate) mainHourlyRate = rate;
-    if (!b.isRoaming) {
-      contractualMonthlySalary += (rates.monthlySalary || 0);
-    }
-
-    const bShifts = (state?.shifts || []).filter(s => {
-      if (String(s.employeeId) !== String(emp.id)) return false;
-      if (dateFilterFn && !dateFilterFn(s.date)) return false;
-      if (s.branchId) {
-        return isBranchMatch(s.branchId, targetBranchObj || b.branchId);
-      }
-      const primaryBId = emp.branchId || branches[0]?.branchId;
-      return isBranchMatch(primaryBId, targetBranchObj || b.branchId);
-    });
-
-    const hours = bShifts.reduce((acc, s) => acc + (getEffectiveShiftHours ? getEffectiveShiftHours(s, state) : (parseFloat(s.hours) || 0)), 0);
-    const baseEarnings = hours * rate;
-
-    const approvedOtHours = bShifts
-      .filter(s => s.overtimeStatus === 'approved' || (parseFloat(s.overtimeHours) > 0 && (s.adminApproved || s.isAdminCreated)))
-      .reduce((acc, s) => acc + (parseFloat(s.overtimeHours) || 0), 0);
-
-    const otEarnings = Math.round(approvedOtHours * rate * 100) / 100;
-
-    totalHours += hours;
-    totalBaseEarnings += baseEarnings;
-    totalApprovedOvertimeHours += approvedOtHours;
-    totalOvertimeEarnings += otEarnings;
-  });
-
-  const isPrimaryForAdjustments = !isTargetFilterActive || isBranchMatch(emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId), targetBranchObj);
-
-  // المكافآت والخصومات
-  const empAdjs = (state?.adjustments || []).filter(a => {
-    if (String(a.employeeId) !== String(emp.id)) return false;
-    if (dateFilterFn && !dateFilterFn(a.date)) return false;
-    if (isTargetFilterActive) {
-      if (a.branchId) return isBranchMatch(a.branchId, targetBranchObj);
-      return isPrimaryForAdjustments;
-    }
-    return true;
-  });
-
-  // Also include any approved penalty requests that might not be mirrored in state.adjustments yet
-  const existingAdjReqIds = new Set(
-    empAdjs.map(a => a.requestId || a.id).filter(Boolean)
-  );
-
-  const unmappedPenaltyRequests = (state?.requests || []).filter(r => {
-    if (!r) return false;
-    if (String(r.employeeId) !== String(emp.id)) return false;
-    const isApproved = (r.status === 'approved' || r.adminApproved === true) && !r.isCancelled && r.status !== 'cancelled' && r.status !== 'rejected';
-    if (!isApproved) return false;
-    const idStr = String(r.id || '');
-    const isAttendanceOrLate = (
-      idStr.startsWith('req_late_inc_') ||
-      idStr.startsWith('req_late_') ||
-      idStr.startsWith('late_inc_') ||
-      idStr.startsWith('req_early_') ||
-      r.type === 'lateness' ||
-      r.type === 'late_penalty' ||
-      r.type === 'early_exit' ||
-      r.subType === 'lateness' ||
-      r.subType === 'early_exit' ||
-      r.source === 'late_penalty_engine' ||
-      r.source === 'system_lateness' ||
-      (typeof r.ruleTitle === 'string' && r.ruleTitle.includes('تأخير')) ||
-      (typeof r.reason === 'string' && (r.reason.includes('تأخر الموظف') || r.reason.includes('جزاء تأخير')))
-    );
-    if (isAttendanceOrLate) return false;
-
-    const isPen = r.type === 'penalty' || r.type === 'disciplinary_penalty' || r.subType === 'disciplinary_penalty' || r.type === 'violation' || r.type === 'deduction' || idStr.startsWith('disc_');
-    if (!isPen) return false;
-    if (existingAdjReqIds.has(r.id) || existingAdjReqIds.has(`adj_pen_${r.id}`) || existingAdjReqIds.has(`adj_disc_${r.id}`)) return false;
-    const rDate = r.date || r.startDate || (r.createdAt ? r.createdAt.slice(0, 10) : '');
-    if (!rDate || (dateFilterFn && !dateFilterFn(rDate))) return false;
-    if (isTargetFilterActive) {
-      if (r.branchId) return isBranchMatch(r.branchId, targetBranchObj);
-      return isPrimaryForAdjustments;
-    }
-    return true;
-  });
-
-  const unmappedPenaltyTotal = unmappedPenaltyRequests.reduce((acc, r) => {
-    let amt = parseFloat(r.amount || r.penaltyAmount || r.deductionFixedAmount) || 0;
-    if (!amt && (r.deductionDays || r.penaltyDays || r.impactType === 'deduction_days')) {
-      const days = parseFloat(r.deductionDays || r.penaltyDays || r.impactVal || 1);
-      const workDays = parseFloat(emp.workDaysPerMonth || emp.workDays) || 26;
-      const salary = parseFloat(emp.salary) || 0;
-      const dRate = r.dailyRate ? parseFloat(r.dailyRate) : (workDays > 0 ? salary / workDays : salary / 30);
-      amt = Math.round(dRate * days * 100) / 100;
-    }
-    return acc + amt;
-  }, 0);
-
-  const unmappedBonusRequests = (state?.requests || []).filter(r => {
-    if (!r) return false;
-    if (String(r.employeeId) !== String(emp.id)) return false;
-    const isApproved = (r.status === 'approved' || r.adminApproved === true) && !r.isCancelled && r.status !== 'cancelled';
-    if (!isApproved) return false;
-    if (r.type !== 'bonus') return false;
-    if (existingAdjReqIds.has(r.id) || existingAdjReqIds.has(`adj_bonus_${r.id}`)) return false;
-    const rDate = r.date || r.startDate || (r.createdAt ? r.createdAt.slice(0, 10) : '');
-    if (!rDate || (dateFilterFn && !dateFilterFn(rDate))) return false;
-    if (isTargetFilterActive) {
-      if (r.branchId) return isBranchMatch(r.branchId, targetBranchObj);
-      return isPrimaryForAdjustments;
-    }
-    return true;
-  });
-  const unmappedBonusTotal = unmappedBonusRequests.reduce((acc, r) => acc + (parseFloat(r.amount) || 0), 0);
-
-  const totalBonus = empAdjs.filter(a => a.type === 'bonus' || a.type === 'مكافأة').reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0) + unmappedBonusTotal;
-  const manualDeduction = empAdjs.filter(a => a.type === 'deduction' || a.type === 'penalty' || a.type === 'خصم').reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0) + unmappedPenaltyTotal;
-
-  // الجزاءات والتأخيرات
-  const empLateIncidents = (state?.lateIncidents || []).filter(i => {
-    if (String(i.employeeId) !== String(emp.id)) return false;
-    if (dateFilterFn && !dateFilterFn(i.date)) return false;
-    if (i.status === 'cancelled') return false;
-    if (isTargetFilterActive) {
-      if (i.branchId) return isBranchMatch(i.branchId, targetBranchObj);
-      return isPrimaryForAdjustments;
-    }
-    return true;
-  });
-  const lateDeduction = empLateIncidents.reduce((acc, i) => acc + (parseFloat(i.penaltyAmount) || 0), 0);
-
-  // السلف والأقساط الشهرية عبر محرك السلف المركزي
-  const loanCalc = computeEmployeeLoanDeductionsForPeriod(
-    emp.id,
-    targetMonthStr || null,
-    state,
-    targetBranchId || null
-  );
-  const loanDeduction = loanCalc.totalDeduction;
-
-  // البدلات (تُحتسب إذا كان الفرع هو الأساسي أو بدون فلترة فرع)
-  let managementAllowance = parseFloat(emp.managementAllowance) || 0;
-  let transportAllowance = parseFloat(emp.transportAllowance) || 0;
-  let extraAllowance = parseFloat(emp.extraAllowance) || 0;
-  if (Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0) {
-    const sumList = emp.extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
-    if (sumList > 0 || extraAllowance === 0) extraAllowance = sumList;
-  }
-  if (isTargetFilterActive && !isPrimaryForAdjustments) {
-    managementAllowance = 0;
-    transportAllowance = 0;
-    extraAllowance = 0;
-  }
-
-  // بدل الحضور اليومي
-  const allEmployeeShifts = (state?.shifts || []).filter(s =>
-    String(s.employeeId) === String(emp.id) &&
-    (dateFilterFn ? dateFilterFn(s.date) : true) &&
-    (s.timeIn || s.checkIn || (getEffectiveShiftHours ? getEffectiveShiftHours(s, state) > 0 : (parseFloat(s.hours) || 0) > 0))
-  );
-  const attendedDates = new Set();
-  allEmployeeShifts.forEach(s => {
-    if (!s.date || s.excludeDailyAllowance) return;
-    const sBranchId = s.branchId || branches[0]?.branchId;
-    if (isTargetFilterActive) {
-      if (isBranchMatch(sBranchId, targetBranchObj)) attendedDates.add(s.date);
-    } else {
-      attendedDates.add(s.date);
-    }
-  });
-  const attendedDaysCount = attendedDates.size;
-  const baseDailyAllowanceAmount = parseFloat(emp.dailyAllowanceAmount) || 0;
-  let dailyAllowancesList = Array.isArray(emp.dailyAllowances) && emp.dailyAllowances.length > 0
-    ? emp.dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0)
-    : [];
-  if (dailyAllowancesList.length === 0 && baseDailyAllowanceAmount > 0) {
-    dailyAllowancesList = [{ id: 'default', amount: baseDailyAllowanceAmount }];
-  }
-  const totalDailyAllowanceRate = dailyAllowancesList.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0) || baseDailyAllowanceAmount;
-  const dailyAllowanceTotal = attendedDaysCount * totalDailyAllowanceRate;
-
-  const totalAllowances = managementAllowance + transportAllowance + extraAllowance + dailyAllowanceTotal;
-  const totalDeduction = manualDeduction + loanDeduction + lateDeduction;
-  const netSalary = Math.max(0, totalBaseEarnings + totalOvertimeEarnings + totalBonus + totalAllowances - totalDeduction);
+  const rates = calculateRatesAndSalaries(emp);
+  const contractualMonthlySalary = rates.monthlySalary || 0;
+  const hourlyRate = rates.hourlyRate || (auth.regularHours > 0 ? Math.round((auth.baseEarnings / auth.regularHours) * 100) / 100 : 0);
 
   return {
-    hours: totalHours,
-    hourlyRate: mainHourlyRate,
-    baseEarnings: totalBaseEarnings,
-    approvedOvertimeHours: totalApprovedOvertimeHours,
-    overtimeEarnings: totalOvertimeEarnings,
-    totalAllowances,
-    totalBonus,
-    totalDeduction,
+    hours: auth.regularHours || 0,
+    totalHours: auth.totalHours || 0,
+    hourlyRate,
+    baseEarnings: auth.baseEarnings || 0,
+    approvedOvertimeHours: auth.approvedOvertimeHours || 0,
+    overtimeEarnings: auth.overtimeEarnings || 0,
+    totalAllowances: auth.allowancesTotal || 0,
+    totalBonus: auth.bonusTotal || 0,
+    totalDeduction: auth.totalDeductions || 0,
     absenceDeduction: 0,
-    netSalary,
-    contractualMonthlySalary
+    netSalary: auth.netSalary || 0,
+    contractualMonthlySalary,
+    perBranch: auth.perBranch || {}
   };
 }
 

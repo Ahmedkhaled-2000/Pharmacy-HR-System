@@ -39,7 +39,8 @@ import {
   PackageCheck,
   Server,
   ArrowRightLeft,
-  RotateCcw
+  RotateCcw,
+  FileSpreadsheet
 } from 'lucide-react';
 import OutstockNotificationModal from './common/OutstockNotificationModal';
 import OutstockCommandPalette from './common/OutstockCommandPalette';
@@ -54,6 +55,7 @@ import {
   matchesShortcutEvent
 } from '../../utils/shortcutsConfig';
 import { getSocket } from '../../utils/socketClient';
+import { isUserEligibleForSwitcher } from '../../utils/permissionUtils';
 
 // بوابات الصيدلية
 import PharmacyOrdersTab from './pharmacy/PharmacyOrdersTab';
@@ -105,6 +107,8 @@ export default function OutstockSystemView({
   initialRole = 'owner', // 'owner' | 'procurement' | 'branch'
   currentBranch = null,
   currentUser = null,
+  orgSettings = null,
+  onOpenWorkspaceSwitcher = null,
   isOwnerSimulating = false,
   onLogout,
   themeMode = 'light',
@@ -199,6 +203,47 @@ export default function OutstockSystemView({
     currentUser?.username === 'admin-stock'
   );
 
+  // ── التحقق من استحقاق الموظف أو المالك لزر تبديل مسارات العمل والأنظمة ──
+  const effectiveOrgSettings = useMemo(() => {
+    if (orgSettings && typeof orgSettings === 'object' && Object.keys(orgSettings).length > 0) return orgSettings;
+    try {
+      const raw = localStorage.getItem('pharmacy_org_settings');
+      if (raw) return JSON.parse(raw);
+      const trackerRaw = localStorage.getItem('pharmacy-tracker-data');
+      if (trackerRaw) {
+        const parsed = JSON.parse(trackerRaw);
+        if (parsed?.orgSettings) return parsed.orgSettings;
+      }
+      return null;
+    } catch { return null; }
+  }, [orgSettings]);
+
+  const effectiveEmpUser = useMemo(() => {
+    if (currentUser) return currentUser;
+    try {
+      const raw = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }, [currentUser]);
+
+  const canSwitchWorkspaces = useMemo(() => {
+    return isUserEligibleForSwitcher(effectiveEmpUser || currentUser, effectiveOrgSettings, userRole);
+  }, [effectiveEmpUser, currentUser, effectiveOrgSettings, userRole]);
+
+  const handleTriggerWorkspaceSwitcher = useCallback(() => {
+    if (onOpenWorkspaceSwitcher) {
+      onOpenWorkspaceSwitcher();
+      return;
+    }
+    const targetUser = effectiveEmpUser || currentUser || (() => {
+      try {
+        const raw = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+        return raw ? JSON.parse(raw) : null;
+      } catch { return null; }
+    })();
+    window.dispatchEvent(new CustomEvent('app:open-workspace-switcher', { detail: { user: targetUser } }));
+  }, [onOpenWorkspaceSwitcher, effectiveEmpUser, currentUser]);
+
   // حالات الصلاحيات والفروع الحية المستلمة عبر السوكت فور قيام المدير بالتعديل
   const [livePermissions, setLivePermissions] = useState(null);
   const [liveAllowedBranches, setLiveAllowedBranches] = useState(null);
@@ -274,7 +319,7 @@ export default function OutstockSystemView({
       const targetUser = String(data.username || '').trim().toLowerCase();
 
       const isMatch = (myId && targetId && (myId === targetId || myId.includes(targetId) || targetId.includes(myId))) ||
-                      (myUser && targetUser && myUser === targetUser);
+        (myUser && targetUser && myUser === targetUser);
 
       if (isMatch) {
         if (data.permissions && typeof data.permissions === 'object') {
@@ -369,6 +414,20 @@ export default function OutstockSystemView({
     return 'owner_branches';
   });
 
+  // التبويبات التي تمت زيارتها للإبقاء عليها حية في الذاكرة لتسريع التنقل الفوري (0ms Tab Keep-Alive)
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set([
+    (isOwner || userRole === 'owner') ? 'owner_branches' : (userRole === 'branch' ? 'orders' : 'branch_orders')
+  ]));
+
+  useEffect(() => {
+    setVisitedTabs(prev => {
+      if (prev.has(activeTab)) return prev;
+      const next = new Set(prev);
+      next.add(activeTab);
+      return next;
+    });
+  }, [activeTab]);
+
   // قائمة أقسام طلبات الصيدلية المنسدلة (طلبات 📦)
   const PHARMACY_ORDERS_SUBSECTIONS = [
     {
@@ -440,12 +499,28 @@ export default function OutstockSystemView({
       title: 'متابعة تسليم الأصناف',
       desc: 'تتبع خط سير تسليم الأدوية والشحن والتسليم الميداني للفروع',
       icon: Activity
-    },
+    }
+  ];
+
+  // قائمة أقسام تقارير الأصناف المنسدلة
+  const PROCUREMENT_REPORTS_SUBSECTIONS = [
     {
       id: 'unavailable_items',
       title: 'أصناف غير متوفرة بالسوق',
       desc: 'إدارة نواقص السوق وحصر الأدوية الشحيحة والبدائل الدوائية',
       icon: AlertTriangle
+    },
+    {
+      id: 'procurement_responded_archive',
+      title: 'سجل وأرشيف الأصناف التي تم حسمها والرد عليها',
+      desc: 'كشف شامل لجميع الأصناف التي تم توفيرها، قيد الانتظار، عجز سوقي، أو أُعيد توافرها',
+      icon: FileSpreadsheet
+    },
+    {
+      id: 'procurement_restocked_items',
+      title: 'أصناف تم إعادة توافرها من قبل المشتريات',
+      desc: 'الأصناف التي كانت مسجلة كعجز سوقي وقامت إدارة المشتريات بإعادة توفيرها',
+      icon: RefreshCw
     }
   ];
 
@@ -646,6 +721,12 @@ export default function OutstockSystemView({
   const branchOrdersMenuRef = useRef(null);
   const [branchOrdersMenuCoords, setBranchOrdersMenuCoords] = useState(null);
 
+  // ── قائمة تقارير الأصناف المنسدلة الذكية ──
+  const [isReportsMenuOpen, setIsReportsMenuOpen] = useState(false);
+  const reportsButtonRef = useRef(null);
+  const reportsMenuRef = useRef(null);
+  const [reportsMenuCoords, setReportsMenuCoords] = useState(null);
+
   // ── قائمة الموردين وفواتير الشراء المنسدلة الذكية ──
   const [isSuppliersMenuOpen, setIsSuppliersMenuOpen] = useState(false);
   const suppliersButtonRef = useRef(null);
@@ -736,7 +817,6 @@ export default function OutstockSystemView({
       }
       if (sub.id === 'procurement_inquiries') return effectivePermissions.can_view_orders !== false || effectivePermissions.can_edit_items === true;
       if (sub.id === 'delivery_tracking') return effectivePermissions.can_delivery_tracking !== false && effectivePermissions.can_view_orders !== false;
-      if (sub.id === 'unavailable_items') return effectivePermissions.can_unavailable_items !== false && effectivePermissions.can_view_orders !== false;
       return true;
     }).map(sub => {
       if (isCosmeticsOfficer) {
@@ -749,13 +829,33 @@ export default function OutstockSystemView({
         if (sub.id === 'delivery_tracking') {
           return { ...sub, title: 'متابعة تسليم المستحضرات 💄', desc: 'تتبع خط سير تسليم مستحضرات التجميل والشحن الميداني للفروع' };
         }
+      }
+      return sub;
+    });
+  }, [userRole, currentUser, effectivePermissions, isCosmeticsOfficer, isProcurementManager]);
+
+  // قائمة أقسام تقارير الأصناف المفلترة
+  const filteredReportsSubsections = useMemo(() => {
+    return PROCUREMENT_REPORTS_SUBSECTIONS.filter(sub => {
+      if (sub.id === 'unavailable_items') {
+        return (effectivePermissions.can_unavailable_items !== false && effectivePermissions.can_view_orders !== false) || isProcurementManager;
+      }
+      return true;
+    }).map(sub => {
+      if (isCosmeticsOfficer) {
         if (sub.id === 'unavailable_items') {
           return { ...sub, title: 'مستحضرات غير متوفرة بالسوق 💄', desc: 'إدارة نواقص مستحضرات التجميل والبدائل المتاحة' };
+        }
+        if (sub.id === 'procurement_responded_archive') {
+          return { ...sub, title: 'أرشيف المستحضرات التي تم حسمها والرد عليها 💄', desc: 'كشف شامل لكافة مستحضرات التجميل التي تم اتخاذ قرار بشأنها' };
+        }
+        if (sub.id === 'procurement_restocked_items') {
+          return { ...sub, title: 'مستحضرات تم إعادة توافرها 💄', desc: 'مستحضرات التجميل التي تم إعادة توفيرها للتواصل والتوزيع' };
         }
       }
       return sub;
     });
-  }, [userRole, currentUser, effectivePermissions, isCosmeticsOfficer]);
+  }, [effectivePermissions, isCosmeticsOfficer, isProcurementManager]);
 
   // قائمة التبويبات المسموح بها للمشتريات
   const allowedProcurementTabs = useMemo(() => {
@@ -769,7 +869,11 @@ export default function OutstockSystemView({
     }
     if (effectivePermissions.can_view_orders !== false || effectivePermissions.can_edit_items === true || isProcurementManager) tabs.push('procurement_inquiries');
     if (canAccessBranchOrders && effectivePermissions.can_delivery_tracking !== false) tabs.push('delivery_tracking');
-    if ((effectivePermissions.can_unavailable_items !== false && effectivePermissions.can_view_orders !== false) || isProcurementManager) tabs.push('unavailable_items');
+    if ((effectivePermissions.can_unavailable_items !== false && effectivePermissions.can_view_orders !== false) || isProcurementManager) {
+      tabs.push('unavailable_items');
+      tabs.push('procurement_responded_archive');
+      tabs.push('procurement_restocked_items');
+    }
     if (canAccessSuppliersTab) tabs.push('procurement_suppliers');
     if (canManageTeam) tabs.push('procurement_team');
     if (canAccessProcurementWhatsApp) tabs.push('procurement_whatsapp');
@@ -889,6 +993,7 @@ export default function OutstockSystemView({
     if (
       !isSettingsMenuOpen &&
       !isBranchOrdersMenuOpen &&
+      !isReportsMenuOpen &&
       !isSuppliersMenuOpen &&
       !isPharmacyOrdersMenuOpen &&
       !isOwnerBranchOrdersMenuOpen &&
@@ -900,6 +1005,7 @@ export default function OutstockSystemView({
       if (isSettingsMenuOpen) setMenuCoords(calculateMenuCoords(settingsButtonRef));
       if (isPharmacyOrdersMenuOpen) setPharmacyOrdersMenuCoords(calculateMenuCoords(pharmacyOrdersButtonRef));
       if (isBranchOrdersMenuOpen) setBranchOrdersMenuCoords(calculateMenuCoords(branchOrdersButtonRef));
+      if (isReportsMenuOpen) setReportsMenuCoords(calculateMenuCoords(reportsButtonRef));
       if (isSuppliersMenuOpen) setSuppliersMenuCoords(calculateMenuCoords(suppliersButtonRef));
       if (isOwnerBranchOrdersMenuOpen) setOwnerBranchOrdersMenuCoords(calculateMenuCoords(ownerBranchOrdersButtonRef));
       if (isOwnerProcurementMenuOpen) setOwnerProcurementMenuCoords(calculateMenuCoords(ownerProcurementButtonRef));
@@ -920,6 +1026,11 @@ export default function OutstockSystemView({
       if (isBranchOrdersMenuOpen) {
         if (!branchOrdersButtonRef.current?.contains(e.target) && !branchOrdersMenuRef.current?.contains(e.target)) {
           setIsBranchOrdersMenuOpen(false);
+        }
+      }
+      if (isReportsMenuOpen) {
+        if (!reportsButtonRef.current?.contains(e.target) && !reportsMenuRef.current?.contains(e.target)) {
+          setIsReportsMenuOpen(false);
         }
       }
       if (isSuppliersMenuOpen) {
@@ -949,6 +1060,7 @@ export default function OutstockSystemView({
         setIsSettingsMenuOpen(false);
         setIsPharmacyOrdersMenuOpen(false);
         setIsBranchOrdersMenuOpen(false);
+        setIsReportsMenuOpen(false);
         setIsSuppliersMenuOpen(false);
         setIsOwnerBranchOrdersMenuOpen(false);
         setIsOwnerProcurementMenuOpen(false);
@@ -1128,7 +1240,7 @@ export default function OutstockSystemView({
           }
         }
       }
-    }).catch(() => {});
+    }).catch(() => { });
   }, [currentBranch, currentUser?.isOwnerSimulating, isOwnerSimulating, userRole]);
 
   // ── 4. حالة المزامنة اللحظية والعمل في وضع عدم الاتصال (Offline & Sync) ────
@@ -1341,10 +1453,10 @@ export default function OutstockSystemView({
               {userRole === 'owner'
                 ? 'بوابة المالك والمشرف العام'
                 : isProcurementManager
-                ? 'بوابة مدير المشتريات (كافة الفروع 🌐)'
-                : userRole === 'procurement'
-                ? 'بوابة إدارة المشتريات والتوريدات'
-                : `بوابة الصيدلية: ${activeBranch?.name || 'الفرع'}`}
+                  ? 'بوابة مدير المشتريات (كافة الفروع 🌐)'
+                  : userRole === 'procurement'
+                    ? 'بوابة إدارة المشتريات والتوريدات'
+                    : `بوابة الصيدلية: ${activeBranch?.name || 'الفرع'}`}
             </p>
           </div>
         </div>
@@ -1371,7 +1483,7 @@ export default function OutstockSystemView({
             onClick={() => {
               setIsCompactDensity(prev => {
                 const next = !prev;
-                try { localStorage.setItem('outstock_density', next ? 'compact' : 'comfortable'); } catch {}
+                try { localStorage.setItem('outstock_density', next ? 'compact' : 'comfortable'); } catch { }
                 return next;
               });
             }}
@@ -1389,10 +1501,10 @@ export default function OutstockSystemView({
               !syncState.isOnline
                 ? `وضع العمل دون اتصال (أوفلاين) - ${syncState.pendingCount} طلب محفوظ محلياً. اضغط لإعادة المحاولة`
                 : syncState.isSyncing
-                ? 'جاري ترحيل ومزامنة الطلبات السحابية...'
-                : syncState.pendingCount > 0
-                ? `${syncState.pendingCount} طلب محلي بانتظار الترحيل. اضغط للمزامنة الفورية`
-                : 'متصل لحظياً بخادم المنظومة - المزامنة فورية'
+                  ? 'جاري ترحيل ومزامنة الطلبات السحابية...'
+                  : syncState.pendingCount > 0
+                    ? `${syncState.pendingCount} طلب محلي بانتظار الترحيل. اضغط للمزامنة الفورية`
+                    : 'متصل لحظياً بخادم المنظومة - المزامنة فورية'
             }
             style={{
               cursor: 'pointer',
@@ -1469,46 +1581,74 @@ export default function OutstockSystemView({
               {userRole === 'owner'
                 ? 'المالك'
                 : isProcurementManager
-                ? 'مدير مشتريات (كافة الفروع)'
-                : userRole === 'procurement'
-                ? 'المشتريات'
-                : 'الفرع'}
+                  ? 'مدير مشتريات (كافة الفروع)'
+                  : userRole === 'procurement'
+                    ? 'المشتريات'
+                    : 'الفرع'}
             </span>
           </div>
+
+          {/* 🌟 زر تبديل المنظومة والصفحات المصرح بها للموظف الموحد والمالك */}
+          {canSwitchWorkspaces && (
+            <button
+              type="button"
+              className="outstock-btn"
+              onClick={handleTriggerWorkspaceSwitcher}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 14px',
+                borderRadius: '10px',
+                background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
+                color: '#ffffff',
+                border: 'none',
+                fontSize: '12px',
+                fontWeight: 800,
+                cursor: 'pointer',
+                boxShadow: '0 2px 6px rgba(13, 148, 136, 0.3)',
+                transition: 'all 0.2s ease'
+              }}
+              title="التبديل بين الأنظمة والصفحات المعتمدة للموظف الموحد"
+            >
+              <ArrowRightLeft size={14} style={{ strokeWidth: 2.2 }} />
+              <span className="outstock-btn-text-desktop">تبديل المنظومة</span>
+            </button>
+          )}
 
           {(() => {
             try {
               return sessionStorage.getItem('app_outstock_owner_unlocked') === 'true';
             } catch { return false; }
           })() && (
-            <button
-              type="button"
-              className="outstock-btn"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '5px 10px',
-                borderRadius: '8px',
-                background: '#fef2f2',
-                color: '#b91c1c',
-                border: '1px solid #fecdd3',
-                fontSize: '11px',
-                fontWeight: 800,
-                cursor: 'pointer'
-              }}
-              onClick={() => {
-                try {
-                  sessionStorage.removeItem('app_outstock_owner_unlocked');
-                } catch {}
-                window.location.reload();
-              }}
-              title="قفل شاشة النواقص وإعادة طلب تصريح المالك فوراً"
-            >
-              <Lock size={12} />
-              <span>قفل الجلسة</span>
-            </button>
-          )}
+              <button
+                type="button"
+                className="outstock-btn"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '5px 10px',
+                  borderRadius: '8px',
+                  background: '#fef2f2',
+                  color: '#b91c1c',
+                  border: '1px solid #fecdd3',
+                  fontSize: '11px',
+                  fontWeight: 800,
+                  cursor: 'pointer'
+                }}
+                onClick={() => {
+                  try {
+                    sessionStorage.removeItem('app_outstock_owner_unlocked');
+                  } catch { }
+                  window.location.reload();
+                }}
+                title="قفل شاشة النواقص وإعادة طلب تصريح المالك فوراً"
+              >
+                <Lock size={12} />
+                <span>قفل الجلسة</span>
+              </button>
+            )}
 
           {toggleTheme && (
             <button
@@ -1656,14 +1796,15 @@ export default function OutstockSystemView({
                 <button
                   ref={branchOrdersButtonRef}
                   type="button"
-                  className={`outstock-subnav-btn ${['branch_orders', 'procurement_inquiries', 'delivery_tracking', 'unavailable_items'].includes(activeTab) ? 'is-active' : ''}`}
+                  className={`outstock-subnav-btn ${['branch_orders', 'customer_returns', 'procurement_inquiries', 'delivery_tracking'].includes(activeTab) ? 'is-active' : ''}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     setBranchOrdersMenuCoords(calculateMenuCoords(branchOrdersButtonRef));
                     setIsBranchOrdersMenuOpen(prev => !prev);
+                    if (isReportsMenuOpen) setIsReportsMenuOpen(false);
                     if (isSuppliersMenuOpen) setIsSuppliersMenuOpen(false);
                   }}
-                  title={isCosmeticsOfficer ? "طلبات مستحضرات التجميل المجمعة، الاستعلام وتصحيح الأصناف، متابعة التسليم، والأصناف غير المتوفرة بالسوق" : "طلبات الفروع المجمعة، الاستعلام وتصحيح الأصناف، متابعة التسليم، والأصناف غير المتوفرة بالسوق"}
+                  title={isCosmeticsOfficer ? "طلبات مستحضرات التجميل المجمعة، الاستعلام وتصحيح الأصناف، ومتابعة التسليم" : "طلبات الفروع المجمعة، الاستعلام وتصحيح الأصناف، ومتابعة التسليم"}
                   aria-haspopup="true"
                   aria-expanded={isBranchOrdersMenuOpen}
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
@@ -1679,6 +1820,42 @@ export default function OutstockSystemView({
                     size={14}
                     style={{
                       transform: isBranchOrdersMenuOpen ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
+                      opacity: 0.85
+                    }}
+                  />
+                </button>
+              )}
+
+              {/* قائمة تقارير الأصناف المنسدلة الذكية */}
+              {filteredReportsSubsections.length > 0 && (
+                <button
+                  ref={reportsButtonRef}
+                  type="button"
+                  className={`outstock-subnav-btn ${['unavailable_items', 'procurement_responded_archive', 'procurement_restocked_items'].includes(activeTab) ? 'is-active' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setReportsMenuCoords(calculateMenuCoords(reportsButtonRef));
+                    setIsReportsMenuOpen(prev => !prev);
+                    if (isBranchOrdersMenuOpen) setIsBranchOrdersMenuOpen(false);
+                    if (isSuppliersMenuOpen) setIsSuppliersMenuOpen(false);
+                  }}
+                  title={isCosmeticsOfficer ? "تقارير الأصناف: مستحضرات غير متوفرة بالسوق، أرشيف المستحضرات، ومستحضرات تم إعادة توافرها" : "تقارير الأصناف: أصناف غير متوفرة بالسوق، أرشيف الأصناف، وأصناف تم إعادة توافرها"}
+                  aria-haspopup="true"
+                  aria-expanded={isReportsMenuOpen}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <FileSpreadsheet size={16} />
+                  <span>تقارير الأصناف</span>
+                  {(notificationsSummary.marketUnavailableItemsCount || 0) > 0 && (
+                    <span className="outstock-nav-badge danger" title={`${notificationsSummary.marketUnavailableItemsCount} صنف غير متوفر بالسوق`}>
+                      {notificationsSummary.marketUnavailableItemsCount}
+                    </span>
+                  )}
+                  <ChevronDown
+                    size={14}
+                    style={{
+                      transform: isReportsMenuOpen ? 'rotate(180deg)' : 'none',
                       transition: 'transform 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
                       opacity: 0.85
                     }}
@@ -1984,117 +2161,142 @@ export default function OutstockSystemView({
         </div>
       </nav>
 
-      {/* ── جسم الشاشة ومحتوى التبويبات ── */}
+      {/* ── جسم الشاشة ومحتوى التبويبات (مع الاحتفاظ بالحالة في الذاكرة لتسريع التنقل الفوري 0ms) ── */}
       <main className="outstock-content-body">
         {/* ── أ) تبويبات الصيدلية ── */}
         {userRole === 'branch' && (
           <>
-            {activeTab === 'orders' && (
-              <PharmacyOrdersTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('orders') && (
+              <div style={{ display: activeTab === 'orders' ? 'block' : 'none' }}>
+                <PharmacyOrdersTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                  initialInnerTab="active"
+                />
+              </div>
             )}
 
-            {activeTab === 'branch_orders' && (
-              <BranchStockOrdersTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('branch_orders') && (
+              <div style={{ display: activeTab === 'branch_orders' ? 'block' : 'none' }}>
+                <BranchStockOrdersTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'customers' && (
-              <PharmacyCustomersTab
-                branchId={effectiveBranchId}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('customers') && (
+              <div style={{ display: activeTab === 'customers' ? 'block' : 'none' }}>
+                <PharmacyCustomersTab
+                  branchId={effectiveBranchId}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'procurement_tracking' && (
-              <PharmacyProcurementTrackingTab
-                branchId={effectiveBranchId}
-                initialFilter="available"
-              />
+            {visitedTabs.has('procurement_tracking') && (
+              <div style={{ display: activeTab === 'procurement_tracking' ? 'block' : 'none' }}>
+                <PharmacyProcurementTrackingTab
+                  branchId={effectiveBranchId}
+                  initialFilter="available"
+                />
+              </div>
             )}
 
-            {activeTab === 'deficiencies' && (
-              <PharmacyDeficienciesTab
-                branchId={effectiveBranchId}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('deficiencies') && (
+              <div style={{ display: activeTab === 'deficiencies' ? 'block' : 'none' }}>
+                <PharmacyDeficienciesTab
+                  branchId={effectiveBranchId}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'branch_medication_search' && (
-              <PharmacyMedicationSearchTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('branch_medication_search') && (
+              <div style={{ display: activeTab === 'branch_medication_search' ? 'block' : 'none' }}>
+                <PharmacyMedicationSearchTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'inquiries' && (
-              <ItemInquiryAndCorrectionTab
-                userRole="branch"
-                branchId={effectiveBranchId}
-                currentBranch={activeBranch}
-                currentUser={currentUser}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('inquiries') && (
+              <div style={{ display: activeTab === 'inquiries' ? 'block' : 'none' }}>
+                <ItemInquiryAndCorrectionTab
+                  userRole="branch"
+                  branchId={effectiveBranchId}
+                  currentBranch={activeBranch}
+                  currentUser={currentUser}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'restocked_items' && (
-              <PharmacyRestockedItemsTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('restocked_items') && (
+              <div style={{ display: activeTab === 'restocked_items' ? 'block' : 'none' }}>
+                <PharmacyRestockedItemsTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'transferred_orders' && (
-              <PharmacyOrdersTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-                initialInnerTab="transferred"
-              />
+            {visitedTabs.has('transferred_orders') && (
+              <div style={{ display: activeTab === 'transferred_orders' ? 'block' : 'none' }}>
+                <PharmacyOrdersTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                  initialInnerTab="transferred"
+                />
+              </div>
             )}
 
-            {activeTab === 'order_returns' && (
-              <PharmacyOrdersTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-                initialInnerTab="returns"
-              />
+            {visitedTabs.has('order_returns') && (
+              <div style={{ display: activeTab === 'order_returns' ? 'block' : 'none' }}>
+                <PharmacyOrdersTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                  initialInnerTab="returns"
+                />
+              </div>
             )}
 
-            {activeTab === 'pharmacy_complaints' && (
-              <PharmacyComplaintsTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('pharmacy_complaints') && (
+              <div style={{ display: activeTab === 'pharmacy_complaints' ? 'block' : 'none' }}>
+                <PharmacyComplaintsTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'whatsapp' && (
-              <OutstockWhatsAppCenterTab
-                branchId={effectiveBranchId}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
-                showToast={triggerNotification}
-                userRole={userRole}
-                currentUser={currentUser}
-              />
+            {visitedTabs.has('whatsapp') && (
+              <div style={{ display: activeTab === 'whatsapp' ? 'block' : 'none' }}>
+                <OutstockWhatsAppCenterTab
+                  branchId={effectiveBranchId}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'د. الصيدلي'}
+                  showToast={triggerNotification}
+                  userRole={userRole}
+                  currentUser={currentUser}
+                />
+              </div>
             )}
           </>
         )}
@@ -2102,100 +2304,145 @@ export default function OutstockSystemView({
         {/* ── ب) تبويبات إدارة المشتريات ── */}
         {(userRole === 'procurement' || isProcurementRole) && (
           <>
-            {activeTab === 'branch_orders' && (
-              <ProcurementOrdersTab
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-                currentUser={effectiveCurrentUser}
-              />
-            )}
-
-            {activeTab === 'customer_returns' && (
-              <ProcurementReturnsTab
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-              />
-            )}
-
-            {activeTab === 'procurement_suppliers' && canAccessSuppliersTab && (
-              <ProcurementSuppliersTab
-                initialSubTab={suppliersActiveSubTab}
-                currentUser={effectiveCurrentUser}
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-              />
-            )}
-
-            {activeTab === 'procurement_inquiries' && (
-              <ItemInquiryAndCorrectionTab
-                userRole={currentUser?.role === 'procurement_manager' || currentUser?.username === 'admin-stock' ? 'procurement_manager' : 'procurement_officer'}
-                branchId={effectiveBranchId}
-                currentBranch={activeBranch}
-                currentUser={effectiveCurrentUser}
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-              />
-            )}
-
-            {activeTab === 'delivery_tracking' && (
-              <ProcurementDeliveryTrackingTab
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-              />
-            )}
-
-            {activeTab === 'unavailable_items' && (
-              <ProcurementUnavailableTab
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-              />
-            )}
-
-            {activeTab === 'procurement_team' && canManageTeam && (
-              <ProcurementTeamTab
-                showToast={triggerNotification}
-                currentUser={effectiveCurrentUser}
-              />
-            )}
-
-            {activeTab === 'procurement_whatsapp' && canAccessProcurementWhatsApp && (
-              isCosmeticsOfficer ? (
-                <OutstockWhatsAppCenterTab
-                  branchId="all"
-                  branch={{ name: 'إدارة تسويق مستحضرات التجميل' }}
-                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'مسؤول تسويق المستحضرات'}
+            {visitedTabs.has('branch_orders') && (
+              <div style={{ display: activeTab === 'branch_orders' ? 'block' : 'none' }}>
+                <ProcurementOrdersTab
                   showToast={triggerNotification}
-                  userRole="cosmetics_officer"
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
                   currentUser={effectiveCurrentUser}
                 />
-              ) : (
-                <ProcurementWhatsAppCenterTab
-                  currentOfficer={currentUser?.fullName || currentUser?.name || 'مسؤول المشتريات'}
+              </div>
+            )}
+
+            {visitedTabs.has('customer_returns') && (
+              <div style={{ display: activeTab === 'customer_returns' ? 'block' : 'none' }}>
+                <ProcurementReturnsTab
                   showToast={triggerNotification}
-                  categoryScope={null}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
                 />
-              )
+              </div>
             )}
 
-            {activeTab === 'procurement_medications' && canAccessMedicationsCatalog && (
-              <OwnerMedicationsPricingTab
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-                currentUser={effectiveCurrentUser}
-              />
+            {visitedTabs.has('procurement_suppliers') && canAccessSuppliersTab && (
+              <div style={{ display: activeTab === 'procurement_suppliers' ? 'block' : 'none' }}>
+                <ProcurementSuppliersTab
+                  initialSubTab={suppliersActiveSubTab}
+                  currentUser={effectiveCurrentUser}
+                  showToast={triggerNotification}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                />
+              </div>
             )}
 
-            {activeTab === 'procurement_complaints' && (
-              <ProcurementComplaintsTab
-                currentUser={effectiveCurrentUser}
-                showToast={triggerNotification}
-                categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
-              />
+            {visitedTabs.has('procurement_inquiries') && (
+              <div style={{ display: activeTab === 'procurement_inquiries' ? 'block' : 'none' }}>
+                <ItemInquiryAndCorrectionTab
+                  userRole={currentUser?.role === 'procurement_manager' || currentUser?.username === 'admin-stock' ? 'procurement_manager' : 'procurement_officer'}
+                  branchId={effectiveBranchId}
+                  currentBranch={activeBranch}
+                  currentUser={effectiveCurrentUser}
+                  showToast={triggerNotification}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                />
+              </div>
             )}
 
-            {activeTab === 'cosmetics_customers' && isCosmeticsOfficer && (
-              <CosmeticsCustomersTab
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('delivery_tracking') && (
+              <div style={{ display: activeTab === 'delivery_tracking' ? 'block' : 'none' }}>
+                <ProcurementDeliveryTrackingTab
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('unavailable_items') && (
+              <div style={{ display: activeTab === 'unavailable_items' ? 'block' : 'none' }}>
+                <ProcurementUnavailableTab
+                  showToast={triggerNotification}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('procurement_responded_archive') && (
+              <div style={{ display: activeTab === 'procurement_responded_archive' ? 'block' : 'none' }}>
+                <OwnerProcurementRespondedOrdersTab
+                  showOrderNumber={false}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                  pageTitle={isCosmeticsOfficer ? 'أرشيف المستحضرات التي تم حسمها والرد عليها' : 'سجل وأرشيف الأصناف التي تم حسمها والرد عليها'}
+                  showToast={triggerNotification}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('procurement_restocked_items') && (
+              <div style={{ display: activeTab === 'procurement_restocked_items' ? 'block' : 'none' }}>
+                <OwnerProcurementRespondedOrdersTab
+                  showOrderNumber={false}
+                  initialDecision="restocked"
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                  pageTitle={isCosmeticsOfficer ? 'مستحضرات تم إعادة توافرها من قبل المشتريات' : 'أصناف تم إعادة توافرها من قبل المشتريات'}
+                  showToast={triggerNotification}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('procurement_team') && canManageTeam && (
+              <div style={{ display: activeTab === 'procurement_team' ? 'block' : 'none' }}>
+                <ProcurementTeamTab
+                  showToast={triggerNotification}
+                  currentUser={effectiveCurrentUser}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('procurement_whatsapp') && canAccessProcurementWhatsApp && (
+              <div style={{ display: activeTab === 'procurement_whatsapp' ? 'block' : 'none' }}>
+                {isCosmeticsOfficer ? (
+                  <OutstockWhatsAppCenterTab
+                    branchId="all"
+                    branch={{ name: 'إدارة تسويق مستحضرات التجميل' }}
+                    currentPharmacist={currentUser?.fullName || currentUser?.name || 'مسؤول تسويق المستحضرات'}
+                    showToast={triggerNotification}
+                    userRole="cosmetics_officer"
+                    currentUser={effectiveCurrentUser}
+                  />
+                ) : (
+                  <ProcurementWhatsAppCenterTab
+                    currentOfficer={currentUser?.fullName || currentUser?.name || 'مسؤول المشتريات'}
+                    showToast={triggerNotification}
+                    categoryScope={null}
+                  />
+                )}
+              </div>
+            )}
+
+            {visitedTabs.has('procurement_medications') && canAccessMedicationsCatalog && (
+              <div style={{ display: activeTab === 'procurement_medications' ? 'block' : 'none' }}>
+                <OwnerMedicationsPricingTab
+                  showToast={triggerNotification}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                  currentUser={effectiveCurrentUser}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('procurement_complaints') && (
+              <div style={{ display: activeTab === 'procurement_complaints' ? 'block' : 'none' }}>
+                <ProcurementComplaintsTab
+                  currentUser={effectiveCurrentUser}
+                  showToast={triggerNotification}
+                  categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has('cosmetics_customers') && isCosmeticsOfficer && (
+              <div style={{ display: activeTab === 'cosmetics_customers' ? 'block' : 'none' }}>
+                <CosmeticsCustomersTab
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
             {/* حالة عدم وجود أي صفحات مصرح بها للمستخدم */}
@@ -2237,94 +2484,126 @@ export default function OutstockSystemView({
         {/* ── ج) تبويبات المالك لكافة الفروع ── */}
         {userRole === 'owner' && (
           <>
-            {activeTab === 'owner_financial_reports' && (
-              <OwnerFinancialReportsTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_branches') && (
+              <div style={{ display: activeTab === 'owner_branches' ? 'block' : 'none' }}>
+                <OwnerBranchOrdersTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_employee_sales' && (
-              <OwnerEmployeeSalesReportTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_financial_reports') && (
+              <div style={{ display: activeTab === 'owner_financial_reports' ? 'block' : 'none' }}>
+                <OwnerFinancialReportsTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_complaints' && (
-              <OwnerComplaintsTab
-                currentUser={currentUser}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('owner_employee_sales') && (
+              <div style={{ display: activeTab === 'owner_employee_sales' ? 'block' : 'none' }}>
+                <OwnerEmployeeSalesReportTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_branches' && (
-              <OwnerBranchOrdersTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_complaints') && (
+              <div style={{ display: activeTab === 'owner_complaints' ? 'block' : 'none' }}>
+                <OwnerComplaintsTab
+                  currentUser={currentUser}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'owner_returns' && (
-              <ProcurementReturnsTab
-                showToast={triggerNotification}
-                categoryScope={null}
-              />
+            {visitedTabs.has('owner_returns') && (
+              <div style={{ display: activeTab === 'owner_returns' ? 'block' : 'none' }}>
+                <ProcurementReturnsTab
+                  showToast={triggerNotification}
+                  categoryScope={null}
+                />
+              </div>
             )}
 
-            {activeTab === 'owner_procurement' && (
-              <OwnerProcurementMonitoringTab />
+            {visitedTabs.has('owner_procurement') && (
+              <div style={{ display: activeTab === 'owner_procurement' ? 'block' : 'none' }}>
+                <OwnerProcurementMonitoringTab />
+              </div>
             )}
 
-            {activeTab === 'owner_procurement_team_kpi' && (
-              <OwnerProcurementTeamKpiTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_procurement_team_kpi') && (
+              <div style={{ display: activeTab === 'owner_procurement_team_kpi' ? 'block' : 'none' }}>
+                <OwnerProcurementTeamKpiTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_procurement_responded' && (
-              <OwnerProcurementRespondedOrdersTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_procurement_responded') && (
+              <div style={{ display: activeTab === 'owner_procurement_responded' ? 'block' : 'none' }}>
+                <OwnerProcurementRespondedOrdersTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_procurement_speed' && (
-              <OwnerProcurementResponseSpeedTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_procurement_speed') && (
+              <div style={{ display: activeTab === 'owner_procurement_speed' ? 'block' : 'none' }}>
+                <OwnerProcurementResponseSpeedTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_suppliers' && (
-              <ProcurementSuppliersTab initialSubTab={suppliersActiveSubTab} currentUser={currentUser} showToast={triggerNotification} />
+            {visitedTabs.has('owner_suppliers') && (
+              <div style={{ display: activeTab === 'owner_suppliers' ? 'block' : 'none' }}>
+                <ProcurementSuppliersTab initialSubTab={suppliersActiveSubTab} currentUser={currentUser} showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_inquiries' && (
-              <ItemInquiryAndCorrectionTab
-                userRole="owner"
-                branchId={effectiveBranchId}
-                currentBranch={activeBranch}
-                currentUser={currentUser}
-                showToast={triggerNotification}
-              />
+            {visitedTabs.has('owner_inquiries') && (
+              <div style={{ display: activeTab === 'owner_inquiries' ? 'block' : 'none' }}>
+                <ItemInquiryAndCorrectionTab
+                  userRole="owner"
+                  branchId={effectiveBranchId}
+                  currentBranch={activeBranch}
+                  currentUser={currentUser}
+                  showToast={triggerNotification}
+                />
+              </div>
             )}
 
-            {activeTab === 'owner_team' && (
-              <ProcurementTeamTab
-                showToast={triggerNotification}
-                currentUser={currentUser}
-              />
+            {visitedTabs.has('owner_team') && (
+              <div style={{ display: activeTab === 'owner_team' ? 'block' : 'none' }}>
+                <ProcurementTeamTab
+                  showToast={triggerNotification}
+                  currentUser={currentUser}
+                />
+              </div>
             )}
 
-            {activeTab === 'owner_medications' && (
-              <OwnerMedicationsPricingTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_medications') && (
+              <div style={{ display: activeTab === 'owner_medications' ? 'block' : 'none' }}>
+                <OwnerMedicationsPricingTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_customers' && (
-              <OwnerCustomersDirectoryTab showToast={triggerNotification} />
+            {visitedTabs.has('owner_customers') && (
+              <div style={{ display: activeTab === 'owner_customers' ? 'block' : 'none' }}>
+                <OwnerCustomersDirectoryTab showToast={triggerNotification} />
+              </div>
             )}
 
-            {activeTab === 'owner_whatsapp' && (
-              <OutstockWhatsAppCenterTab
-                branchId={activeBranch?.id || 'main'}
-                branch={activeBranch}
-                currentPharmacist={currentUser?.fullName || currentUser?.name || 'المالك / المدير'}
-                showToast={triggerNotification}
-                userRole="owner"
-                currentUser={currentUser}
-              />
+            {visitedTabs.has('owner_whatsapp') && (
+              <div style={{ display: activeTab === 'owner_whatsapp' ? 'block' : 'none' }}>
+                <OutstockWhatsAppCenterTab
+                  branchId={activeBranch?.id || 'main'}
+                  branch={activeBranch}
+                  currentPharmacist={currentUser?.fullName || currentUser?.name || 'المالك / المدير'}
+                  showToast={triggerNotification}
+                  userRole="owner"
+                  currentUser={currentUser}
+                />
+              </div>
             )}
 
-            {activeTab === 'owner_settings' && (
-              <OwnerSettingsTab
-                showToast={triggerNotification}
-                activeSubSectionProp={ownerSettingsSection}
-                onSubSectionChange={setOwnerSettingsSection}
-              />
+            {visitedTabs.has('owner_settings') && (
+              <div style={{ display: activeTab === 'owner_settings' ? 'block' : 'none' }}>
+                <OwnerSettingsTab
+                  showToast={triggerNotification}
+                  activeSubSectionProp={ownerSettingsSection}
+                  onSubSectionChange={setOwnerSettingsSection}
+                />
+              </div>
             )}
           </>
         )}
@@ -2444,21 +2723,21 @@ export default function OutstockSystemView({
                 const badgeCount = sub.id === 'procurement_tracking'
                   ? notificationsSummary.branchReadyOrdersCount
                   : sub.id === 'inquiries'
-                  ? notificationsSummary.branchRepliedInquiriesCount
-                  : sub.id === 'restocked_items'
-                  ? (notificationsSummary.branchRestockedItemsCount || 0)
-                  : sub.id === 'order_returns'
-                  ? (notificationsSummary.branchPendingReturnsCount ?? (userRole === 'branch' ? 0 : notificationsSummary.pendingReturnsCount) ?? 0)
-                  : 0;
+                    ? notificationsSummary.branchRepliedInquiriesCount
+                    : sub.id === 'restocked_items'
+                      ? (notificationsSummary.branchRestockedItemsCount || 0)
+                      : sub.id === 'order_returns'
+                        ? (notificationsSummary.branchPendingReturnsCount ?? (userRole === 'branch' ? 0 : notificationsSummary.pendingReturnsCount) ?? 0)
+                        : 0;
 
                 const badgeType = sub.id === 'inquiries' ? 'info' : (sub.id === 'order_returns' ? 'warning' : 'success');
                 const badgeSuffix = sub.id === 'procurement_tracking'
                   ? 'جاهز'
                   : sub.id === 'inquiries'
-                  ? 'رد جديد'
-                  : sub.id === 'order_returns'
-                  ? 'معلق'
-                  : 'متوفر';
+                    ? 'رد جديد'
+                    : sub.id === 'order_returns'
+                      ? 'معلق'
+                      : 'متوفر';
 
                 return (
                   <button
@@ -2535,10 +2814,10 @@ export default function OutstockSystemView({
                 const badgeCount = sub.id === 'branch_orders'
                   ? notificationsSummary.pendingBranchOrdersCount
                   : sub.id === 'procurement_inquiries'
-                  ? notificationsSummary.pendingInquiriesCount
-                  : sub.id === 'customer_returns'
-                  ? (notificationsSummary.pendingReturnsCount || 0)
-                  : 0;
+                    ? notificationsSummary.pendingInquiriesCount
+                    : sub.id === 'customer_returns'
+                      ? (notificationsSummary.pendingReturnsCount || 0)
+                      : 0;
 
                 return (
                   <button
@@ -2560,6 +2839,82 @@ export default function OutstockSystemView({
                     {badgeCount > 0 && (
                       <span className={`outstock-dropdown-item-badge ${sub.id === 'procurement_inquiries' || sub.id === 'customer_returns' ? 'warning' : ''}`}>
                         {badgeCount} {sub.id === 'customer_returns' ? 'معلق' : 'جديد'}
+                      </span>
+                    )}
+                    {isCurrent && (
+                      <div className="outstock-dropdown-item-check" title="القسم المعروض حالياً">
+                        <Check size={14} />
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
+
+      {/* ── قائمة الانتقال لأقسام تقارير الأصناف المنسدلة (Portal) ── */}
+      {isReportsMenuOpen && (() => {
+        const coords = reportsMenuCoords || calculateMenuCoords(reportsButtonRef);
+        if (!coords) return null;
+        return createPortal(
+          <div
+            ref={reportsMenuRef}
+            className="outstock-settings-dropdown-portal outstock-dropdown-portal"
+            style={{
+              position: 'fixed',
+              top: `${coords.top}px`,
+              left: `${coords.left}px`,
+              width: `${coords.width}px`,
+              maxHeight: `${coords.maxHeight}px`,
+              zIndex: 99999
+            }}
+          >
+            <div
+              className="outstock-dropdown-arrow"
+              style={{
+                left: `${coords.arrowOffset}px`
+              }}
+            />
+            <div className="outstock-dropdown-header">
+              <div className="outstock-dropdown-header-title">
+                <FileSpreadsheet size={15} className="outstock-dropdown-header-icon" />
+                <span>تقارير وحصر الأصناف والنواقص</span>
+              </div>
+              <span className="outstock-dropdown-header-badge">
+                {filteredReportsSubsections.length} تقارير
+              </span>
+            </div>
+            <div className="outstock-dropdown-list">
+              {filteredReportsSubsections.map((sub) => {
+                const isCurrent = activeTab === sub.id;
+                const IconComp = sub.icon;
+                const badgeCount = sub.id === 'unavailable_items'
+                  ? (notificationsSummary.marketUnavailableItemsCount || 0)
+                  : 0;
+
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    className={`outstock-dropdown-item ${isCurrent ? 'is-active' : ''}`}
+                    onClick={() => {
+                      setActiveTab(sub.id);
+                      setIsReportsMenuOpen(false);
+                    }}
+                  >
+                    <div className={`outstock-dropdown-item-icon ${isCurrent ? 'is-active' : ''}`}>
+                      <IconComp size={18} />
+                    </div>
+                    <div className="outstock-dropdown-item-text">
+                      <span className="outstock-dropdown-item-title">{sub.title}</span>
+                      <span className="outstock-dropdown-item-desc">{sub.desc}</span>
+                    </div>
+                    {badgeCount > 0 && (
+                      <span className="outstock-dropdown-item-badge danger">
+                        {badgeCount} غير متوفر
                       </span>
                     )}
                     {isCurrent && (
@@ -2689,12 +3044,12 @@ export default function OutstockSystemView({
                 const badgeCount = sub.id === 'owner_branches'
                   ? notificationsSummary.pendingBranchOrdersCount
                   : sub.id === 'owner_returns'
-                  ? (notificationsSummary.pendingReturnsCount || 0)
-                  : sub.id === 'owner_complaints'
-                  ? notificationsSummary.ownerPendingComplaintsCount
-                  : sub.id === 'owner_inquiries'
-                  ? notificationsSummary.pendingInquiriesCount
-                  : 0;
+                    ? (notificationsSummary.pendingReturnsCount || 0)
+                    : sub.id === 'owner_complaints'
+                      ? notificationsSummary.ownerPendingComplaintsCount
+                      : sub.id === 'owner_inquiries'
+                        ? notificationsSummary.pendingInquiriesCount
+                        : 0;
 
                 const badgeType = sub.id === 'owner_complaints' ? 'warning' : (sub.id === 'owner_returns' ? 'warning' : 'info');
                 const badgeSuffix = sub.id === 'owner_complaints' ? 'شكوى' : (sub.id === 'owner_inquiries' ? 'استعلام' : (sub.id === 'owner_returns' ? 'مرتجع' : 'جديد'));

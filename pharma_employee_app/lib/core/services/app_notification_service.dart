@@ -10,6 +10,10 @@ class AppNotificationService {
 
   static bool _isInitialized = false;
 
+  /// موجه التفاعل عند النقر على إشعار في شريط إشعارات الهاتف
+  static final ValueNotifier<String?> onNotificationPayloadClicked =
+      ValueNotifier<String?>(null);
+
   static const String channelId = 'pharma_employee_channel';
   static const String channelName = 'إشعارات بوابة الموظف';
   static const String channelDescription =
@@ -33,6 +37,9 @@ class AppNotificationService {
         settings: initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse details) {
           debugPrint('Notification clicked with payload: ${details.payload}');
+          if (details.payload != null && details.payload!.isNotEmpty) {
+            onNotificationPayloadClicked.value = details.payload;
+          }
         },
       );
 

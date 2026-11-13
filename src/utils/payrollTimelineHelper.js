@@ -12,10 +12,12 @@
  */
 
 import { arabicWeekday, fmt, getEmployeeApprovedLeaves, getRealTodayStr } from './formatters.js';
+import { getResolvedEmployeeRoster } from './rosterEngine.js';
 import { getCycleDateRange } from './periodEngine.js';
 import { getEmployeeDaySchedule } from './rosterEngine.js';
 import { getShiftHoursMetrics, isApprovedPermissionForDate } from './latePenaltyEngine.js';
-import { calculateRatesAndSalaries } from './branchMatcher.js';
+import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
+import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
 
 export function buildEmployeeMonthTimeline({
   emp,
@@ -38,6 +40,8 @@ export function buildEmployeeMonthTimeline({
         leavesCount: 0,
         unpaidLeavesCount: 0,
         paidLeavesCount: 0,
+        paidLeavesHours: 0,
+        paidLeavesEarnings: 0,
         absenceDaysCount: 0,
         pendingDaysCount: 0,
         totalRegularHours: 0,
@@ -105,16 +109,34 @@ export function buildEmployeeMonthTimeline({
   };
   const empApprovedLeaves = getEmployeeApprovedLeaves(emp, state, cycleFilterFn);
 
-  // فهرسة الإجازات حسب كل تاريخ يقع ضمن فترة الإجازة
+  // فهرسة الإجازات حسب كل تاريخ يقع ضمن فترة الإجازة مع إعطاء الأولوية المطلقة لإجازات الإدارة العليا والأحدث تاريخاً
+  const sortedLeaves = [...empApprovedLeaves].sort((a, b) => {
+    const aAdmin = Boolean(a.grantedByAdmin || a.adminApproved);
+    const bAdmin = Boolean(b.grantedByAdmin || b.adminApproved);
+    if (aAdmin !== bAdmin) return aAdmin ? -1 : 1;
+    const aT = new Date(a.createdAt || a.startDate || 0).getTime();
+    const bT = new Date(b.createdAt || b.startDate || 0).getTime();
+    return bT - aT;
+  });
+
   const leavesByDate = new Map();
-  empApprovedLeaves.forEach((l) => {
+  sortedLeaves.forEach((l) => {
+    // 🛡️ تصفية الإجازات حسب الفرع المحدد إذا كان الموظف متعدد الفروع ومحدد فرع بعينه
+    if (selectedBranchId && selectedBranchId !== 'all') {
+      const lBranch = l.branchId || emp.branchId;
+      if (l.cancelledBranchIds && l.cancelledBranchIds.includes(String(selectedBranchId))) return;
+      if (lBranch && lBranch !== 'all' && String(lBranch) !== String(selectedBranchId)) {
+        return;
+      }
+    }
+
     const lStart = l.startDate || l.date;
     const lEnd = l.endDate || l.date || lStart;
     if (!lStart || !lEnd) return;
     let cur = new Date(lStart + 'T00:00:00');
     const endD = new Date(lEnd + 'T00:00:00');
     if (isNaN(cur.getTime()) || isNaN(endD.getTime())) {
-      if (cycleFilterFn(lStart)) leavesByDate.set(lStart, l);
+      if (cycleFilterFn(lStart) && !leavesByDate.has(lStart)) leavesByDate.set(lStart, l);
       return;
     }
     while (cur <= endD) {
@@ -123,7 +145,10 @@ export function buildEmployeeMonthTimeline({
       const cd = String(cur.getDate()).padStart(2, '0');
       const dateStr = `${cy}-${cm}-${cd}`;
       if (cycleFilterFn(dateStr)) {
-        leavesByDate.set(dateStr, l);
+        // الأولوية للأحدث أو الممنوح إدارياً: لا نكتب فوق الإجازة الأحدث/المعتمدة إدارياً
+        if (!leavesByDate.has(dateStr)) {
+          leavesByDate.set(dateStr, l);
+        }
       }
       cur.setDate(cur.getDate() + 1);
     }
@@ -166,16 +191,25 @@ export function buildEmployeeMonthTimeline({
     pendingDaysCount: 0,
     totalRegularHours: 0,
     totalOvertimeHours: 0,
-    totalPayableHours: 0
+    totalPayableHours: 0,
+    homeBranchRegularHours: 0,
+    homeBranchOvertimeHours: 0,
+    secondmentRegularHours: 0,
+    secondmentOvertimeHours: 0,
+    secondmentShiftsCount: 0,
+    totalSecondmentAllowance: 0
   };
 
   const timelineRows = [];
+
+  // تسريع فائق: جلب الجدول الشهري المعتمد للموظف مسبقاً لمنع البحث المتكرر O(30 * N)
+  const preResolvedRoster = getResolvedEmployeeRoster(emp, selectedBranchId, month, state);
 
   // 4. البناء المتسلسل الدقيق لكل يوم من اليوم #1 حتى نهاية الدورة
   cycleDates.forEach((dateStr, index) => {
     const seq = index + 1;
     const dayName = arabicWeekday(dateStr);
-    const daySched = getEmployeeDaySchedule(emp.id, dateStr, state, selectedBranchId);
+    const daySched = preResolvedRoster?.schedule?.[dateStr] || getEmployeeDaySchedule(emp.id, dateStr, state, selectedBranchId);
 
     // فحص الراحة المجدولة (من الجدول أو الإعدادات أو أيام الراحة المحددة)
     const isScheduledOff = Boolean(
@@ -195,12 +229,32 @@ export function buildEmployeeMonthTimeline({
         const isRejectedPhoto = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
         const hasPerm = isApprovedPermissionForDate(emp.id, s.date, state);
         const shiftMetrics = getShiftHoursMetrics(s, state);
-        const effHours = isRejectedPhoto ? 0 : shiftMetrics.regularHours;
+        const effHours = isRejectedPhoto ? 0 : Math.round(((shiftMetrics.regularHours || 0) + (shiftMetrics.permissionHours || 0)) * 100) / 100;
         const otHours = shiftMetrics.overtimeHours;
         const isOtApproved = shiftMetrics.isOvertimeApproved;
         const otStatus = shiftMetrics.overtimeStatus;
         const totalShiftHours = isRejectedPhoto ? 0 : shiftMetrics.payableHours;
-        const shiftRate = hourlyRate;
+
+        // 🛡️ احتساب سعر الساعة الفعلي الدقيق للوردية وفق فرعها الفعلي وتاريخها
+        const bId = s.branchId || selectedBranchId || emp.branchId;
+        const bRates = getAuthoritativeEmployeeRates(emp, bId, state, s.date);
+
+        // فحص ما إذا كانت الوردية تمت خلال فترة انتداب
+        const matchingSec = (state?.secondments || []).find(sec => {
+          if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
+          const matchEmp = (String(sec.employeeId) === String(emp.id) || (emp.code && String(sec.employeeCode) === String(emp.code)));
+          if (!matchEmp) return false;
+          if (!isBranchMatch(sec.targetBranchId, { id: bId, branchId: bId })) return false;
+          const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
+          const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : null);
+          if (sDate && dateStr < sDate) return false;
+          if (effEnd && dateStr > effEnd) return false;
+          return sec.status === 'ACTIVE' || sec.status === 'RECALLED' || sec.status === 'EXPIRED';
+        });
+
+        const isSecondment = Boolean(bRates.isSecondment || matchingSec);
+        const secondmentBranchName = matchingSec?.targetBranchName || (isSecondment ? bRates.branchName : '');
+        const shiftRate = bRates.hourlyRate > 0 ? bRates.hourlyRate : hourlyRate;
         const shiftEarnings = Math.round(totalShiftHours * shiftRate * 100) / 100;
         const isSwapped = Boolean(daySched && daySched.isSwapped);
 
@@ -214,8 +268,20 @@ export function buildEmployeeMonthTimeline({
         }
         stats.totalPayableHours += totalShiftHours;
 
+        if (isSecondment) {
+          stats.secondmentShiftsCount += 1;
+          stats.secondmentRegularHours += effHours;
+          if (isOtApproved) stats.secondmentOvertimeHours += otHours;
+        } else {
+          stats.homeBranchRegularHours += effHours;
+          if (isOtApproved) stats.homeBranchOvertimeHours += otHours;
+        }
+
         let typeLabel = 'وردية عمل عادية';
-        if (isScheduledOff) {
+        if (isSecondment) {
+          const bName = secondmentBranchName || s.branchName || bRates.branchName || 'فرع الانتداب';
+          typeLabel = isScheduledOff ? `🔄 وردية انتداب في يوم راحة (فرع ${bName})` : `🔄 وردية انتداب (فرع ${bName})`;
+        } else if (isScheduledOff) {
           typeLabel = 'وردية في يوم راحة أسبوعية (إضافي معتمد)';
         } else if (isSwapped) {
           typeLabel = `وردية متبدلة ${daySched?.swappedWithName ? `(مع ${daySched.swappedWithName})` : ''}`;
@@ -232,6 +298,14 @@ export function buildEmployeeMonthTimeline({
           swappedWithName: daySched?.swappedWithName || null,
           hasPerm,
           isRejectedPhoto,
+          isSecondment,
+          targetBranchName: secondmentBranchName || s.branchName || bRates.branchName || null,
+          branchName: s.branchName || bRates.branchName || null,
+          branchId: bId,
+          shiftRate,
+          hourlyRate: shiftRate,
+          secondmentHourlyRate: isSecondment ? shiftRate : null,
+          secondmentAllowance: matchingSec ? (parseFloat(matchingSec.secondmentAllowance || matchingSec.allowance) || 0) : 0,
           timeIn: s.timeIn || '—',
           timeOut: s.timeOut || '—',
           breakHours: parseFloat(s.breakHours) || 0,
@@ -249,7 +323,7 @@ export function buildEmployeeMonthTimeline({
           statusLabel: typeLabel,
           financialStatus: isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`,
           effectLabel: isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`,
-          effectColor: isRejectedPhoto ? '#dc2626' : '#0f766e',
+          effectColor: isRejectedPhoto ? '#dc2626' : (isSecondment ? '#1d4ed8' : '#0f766e'),
           reason: isScheduledOff ? 'عمل خلال يوم راحة أسبوعية مجدولة - احتساب الساعات كإضافي معتمد' : (s.notes || s.details || ''),
           shiftObj: s,
           daySched
@@ -272,10 +346,20 @@ export function buildEmployeeMonthTimeline({
         stats.paidLeavesCount += 1;
       }
 
-      const singleDayDeduction = 0;
+      const dayHours = isUnpaid ? 0 : (parseFloat(workHoursPerDay || daySched?.hours || daySched?.netHours) || 8);
+      const dayEarnings = isUnpaid ? 0 : (dailyRate > 0 ? dailyRate : Math.round(dayHours * hourlyRate * 100) / 100);
+
+      if (!isUnpaid) {
+        stats.totalRegularHours += dayHours;
+        stats.totalPayableHours += dayHours;
+        stats.paidLeavesHours = (stats.paidLeavesHours || 0) + dayHours;
+        stats.paidLeavesEarnings = Math.round(((stats.paidLeavesEarnings || 0) + dayEarnings) * 100) / 100;
+      }
+
       let typeLabel = isUnpaid ? 'إجازة بدون أجر' : (isSick ? 'إجازة مرضية معتمدة' : (isWeeklyRest ? 'راحة أسبوعية معتمدة' : 'إجازة سنوية اعتيادية'));
-      let financialStatus = isUnpaid ? 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)' : 'مدفوعة الأجر بالكامل';
+      let financialStatus = isUnpaid ? 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)' : `مدفوعة الأجر بالكامل (+${fmt(dayEarnings)} ج.م)`;
       let effectColor = isUnpaid ? '#64748b' : (isSick ? '#b45309' : (isWeeklyRest ? '#0284c7' : '#15803d'));
+      let effectLabel = isUnpaid ? 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)' : `+${fmt(dayEarnings)} ج.م (مدفوعة)`;
       let reasonText = dayLeave.reason || dayLeave.details || dayLeave.notes || (isAnnual ? 'إجازة سنوية اعتيادية معتمدة' : (isUnpaid ? 'إجازة بدون أجر معتمدة' : 'إجازة مرضية'));
 
       timelineRows.push({
@@ -289,19 +373,19 @@ export function buildEmployeeMonthTimeline({
         timeIn: '—',
         timeOut: '—',
         breakHours: 0,
-        regularHours: 0,
-        effHours: 0,
+        regularHours: dayHours,
+        effHours: dayHours,
         overtimeHours: 0,
         otHours: 0,
         isOtApproved: false,
         otStatus: 'none',
-        totalHours: 0,
-        totalShiftHours: 0,
-        earnings: 0,
+        totalHours: dayHours,
+        totalShiftHours: dayHours,
+        earnings: dayEarnings,
         typeLabel,
         statusLabel: typeLabel,
         financialStatus,
-        effectLabel: financialStatus,
+        effectLabel,
         effectColor,
         reason: reasonText,
         leaveObj: dayLeave,
@@ -445,6 +529,21 @@ export function buildEmployeeMonthTimeline({
       daySched
     });
   });
+
+  // حصر بدل الانتداب الإجمالي المستحق للدورة
+  if (state?.secondments && Array.isArray(state.secondments)) {
+    const activeSecs = state.secondments.filter(sec => {
+      if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
+      const matchEmp = (String(sec.employeeId) === String(emp.id) || (emp.code && String(sec.employeeCode) === String(emp.code)));
+      if (!matchEmp) return false;
+      if (selectedBranchId && !isBranchMatch(sec.targetBranchId, { id: selectedBranchId, branchId: selectedBranchId })) return false;
+      const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
+      const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+      const overlaps = (!startCutoff || effEnd >= startCutoff) && (!endCutoff || sDate <= endCutoff);
+      return overlaps && (sec.status === 'ACTIVE' || sec.status === 'RECALLED' || sec.status === 'EXPIRED');
+    });
+    stats.totalSecondmentAllowance = activeSecs.reduce((sum, sec) => sum + (parseFloat(sec.secondmentAllowance || sec.allowance) || 0), 0);
+  }
 
   return {
     rows: timelineRows,

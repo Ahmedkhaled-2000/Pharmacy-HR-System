@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PharmaSystem - كتيب الإرشادات والتشغيل الموحد لإعداد المنظومة وأجهزة البصمة</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --primary: #059669;
+      --primary-dark: #047857;
+      --cyber: #0284c7;
+      --cyber-dark: #0369a1;
+      --slate-900: #0f172a;
+      --slate-800: #1e293b;
+      --slate-700: #334155;
+      --slate-600: #475569;
+      --slate-100: #f1f5f9;
+      --slate-50: #f8fafc;
+      --amber: #d97706;
+      --rose: #e11d48;
+      --border: #e2e8f0;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: 'Cairo', 'Tajawal', sans-serif;
+      background: #f8fafc;
+      color: var(--slate-900);
+      line-height: 1.6;
+      direction: rtl;
+      text-align: right;
+      font-size: 14px;
+    }
+
+    @page {
+      size: A4;
+      margin: 14mm 12mm 14mm 12mm;
+    }
+
+    @media print {
+      body {
+        background: #fff;
+        font-size: 13px;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .page-break {
+        page-break-before: always;
+        break-before: page;
+      }
+      .card, .step-box, .diagram-container {
+        break-inside: avoid;
+      }
+      .floating-print-btn {
+        display: none;
+      }
+    }
+
+    .container {
+      max-width: 1000px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    /* ── Floating Print Button ── */
+    .floating-print-btn {
+      position: fixed;
+      bottom: 24px;
+      left: 24px;
+      background: linear-gradient(135deg, #059669 0%, #0284c7 100%);
+      color: #fff;
+      border: none;
+      padding: 14px 24px;
+      border-radius: 30px;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 800;
+      box-shadow: 0 10px 25px rgba(2, 132, 199, 0.4);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 9999;
+      transition: all 0.2s ease;
+    }
+    .floating-print-btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 14px 30px rgba(2, 132, 199, 0.5);
+    }
+
+    /* ── Cover Page ── */
+    .cover-page {
+      min-height: 90vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background: linear-gradient(145deg, #ffffff 0%, #f0fdf4 40%, #e0f2fe 100%);
+      border: 2px solid var(--border);
+      border-radius: 24px;
+      padding: 60px 50px;
+      box-shadow: 0 20px 40px -15px rgba(15, 23, 42, 0.08);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .cover-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(5, 150, 105, 0.12);
+      color: var(--primary-dark);
+      border: 1.5px solid rgba(5, 150, 105, 0.3);
+      padding: 6px 16px;
+      border-radius: 30px;
+      font-weight: 800;
+      font-size: 13px;
+    }
+
+    .cover-title {
+      font-size: 38px;
+      font-weight: 900;
+      color: var(--slate-900);
+      margin: 20px 0 10px;
+      line-height: 1.25;
+    }
+
+    .cover-title span {
+      background: linear-gradient(135deg, var(--primary) 0%, var(--cyber) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .cover-subtitle {
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--slate-600);
+      line-height: 1.6;
+      max-width: 720px;
+      margin-bottom: 30px;
+    }
+
+    .cover-features-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 16px;
+      margin: 30px 0;
+    }
+
+    .cover-feature-pill {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+    }
+
+    .cover-feature-pill strong {
+      display: block;
+      color: var(--slate-900);
+      font-size: 14px;
+    }
+
+    .cover-feature-pill span {
+      font-size: 12px;
+      color: var(--slate-600);
+    }
+
+    .cover-footer {
+      border-top: 1.5px solid var(--border);
+      padding-top: 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      font-size: 12.5px;
+      color: var(--slate-600);
+    }
+
+    /* ── Chapter Headers ── */
+    .chapter-header {
+      background: linear-gradient(135deg, rgba(5, 150, 105, 0.08) 0%, rgba(2, 132, 199, 0.08) 100%);
+      border: 1.5px solid rgba(2, 132, 199, 0.2);
+      border-radius: 18px;
+      padding: 22px 28px;
+      margin-bottom: 24px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .chapter-number {
+      width: 52px;
+      height: 52px;
+      border-radius: 14px;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--cyber) 100%);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+      font-weight: 900;
+      flex-shrink: 0;
+      box-shadow: 0 4px 14px rgba(2, 132, 199, 0.25);
+    }
+
+    .chapter-title {
+      font-size: 22px;
+      font-weight: 900;
+      color: var(--slate-900);
+      margin-bottom: 4px;
+    }
+
+    .chapter-desc {
+      font-size: 13.5px;
+      color: var(--slate-600);
+    }
+
+    /* ── Standard Cards & Panels ── */
+    .card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      margin-bottom: 20px;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+    }
+
+    .card-title {
+      font-size: 16.5px;
+      font-weight: 800;
+      color: var(--slate-900);
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* ── Step by Step Boxes ── */
+    .step-box {
+      background: #ffffff;
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      margin-bottom: 14px;
+      position: relative;
+    }
+
+    .step-badge {
+      display: inline-block;
+      background: var(--cyber);
+      color: #ffffff;
+      font-size: 11.5px;
+      font-weight: 900;
+      padding: 2px 10px;
+      border-radius: 20px;
+      margin-bottom: 8px;
+    }
+
+    .step-title {
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--slate-900);
+      margin-bottom: 6px;
+    }
+
+    .step-desc {
+      font-size: 13px;
+      color: var(--slate-600);
+      line-height: 1.6;
+    }
+
+    /* ── Alert Callouts ── */
+    .callout-info {
+      background: #f0f9ff;
+      border-right: 4px solid var(--cyber);
+      border-radius: 8px;
+      padding: 14px 18px;
+      font-size: 13px;
+      color: #0369a1;
+      margin: 14px 0;
+      line-height: 1.6;
+    }
+
+    .callout-success {
+      background: #f0fdf4;
+      border-right: 4px solid var(--primary);
+      border-radius: 8px;
+      padding: 14px 18px;
+      font-size: 13px;
+      color: #15803d;
+      margin: 14px 0;
+      line-height: 1.6;
+    }
+
+    .callout-warning {
+      background: #fffbeb;
+      border-right: 4px solid var(--amber);
+      border-radius: 8px;
+      padding: 14px 18px;
+      font-size: 13px;
+      color: #b45309;
+      margin: 14px 0;
+      line-height: 1.6;
+    }
+
+    /* ── Tables ── */
+    table.guide-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 16px 0;
+      font-size: 13px;
+    }
+
+    table.guide-table th {
+      background: #f1f5f9;
+      color: var(--slate-800);
+      font-weight: 800;
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      text-align: right;
+    }
+
+    table.guide-table td {
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      color: var(--slate-700);
+    }
+
+    table.guide-table tr:nth-child(even) {
+      background: #f8fafc;
+    }
+
+    /* ── SVG Diagrams ── */
+    .diagram-container {
+      background: #ffffff;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 16px;
+      padding: 24px;
+      margin: 20px 0;
+      text-align: center;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+    }
+
+    .diagram-caption {
+      font-size: 12px;
+      color: var(--slate-600);
+      font-weight: 700;
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Floating Print/PDF Button -->
+  <button class="floating-print-btn no-print" onclick="window.print()">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+    <span>طباعة / تصدير PDF للكتيب</span>
+  </button>
+
+  <div class="container">
+
+    <!-- ════════════════════════════════════════════════════════════════════════════════════════
+         الغلاف الرسمي: PHARMASYSTEM ONE SETUP GUIDE
+         ════════════════════════════════════════════════════════════════════════════════════════ -->
+    <div class="cover-page">
+      <div>
+        <div class="cover-badge">
+          🛡️ وثيقة الاعتماد الفني والتشغيلي الموحدة
+        </div>
+
+        <h1 class="cover-title">
+          <span>PharmaSystem</span><br>
+          كتيب الإرشادات الموحد لإعداد المنظومة وأجهزة البصمة
+        </h1>
+
+        <p class="cover-subtitle">
+          الدليل الهندسي الشامل والخطوات العملية لإعداد ماكينات وكشك البصمة البيومترية، تهيئة تطبيق الهاتف المحمول للأندرويد لمرة واحدة، إدارة التوجيه السحابي وتعدد الشركات، ومسير الرواتب الموحد ونقاط البيع.
+        </p>
+
+        <div class="cover-features-grid">
+          <div class="cover-feature-pill">
+            <span style="font-size: 26px;">⚡</span>
+            <div>
+              <strong>كشك البصمة الحيوية (Zero-Touch AI)</strong>
+              <span>تعرف ثلاثي الأبعاد بالوجه يعمل حتى بدون اتصال بالإنترنت</span>
+            </div>
+          </div>
+          <div class="cover-feature-pill">
+            <span style="font-size: 26px;">📱</span>
+            <div>
+              <strong>تهيئة الأندرويد لمرة واحدة (1-Shot Provisioning)</strong>
+              <span>ربط عتاد الهواتف المشفر برمز QR أو كود PIN بدون تكرار</span>
+            </div>
+          </div>
+          <div class="cover-feature-pill">
+            <span style="font-size: 26px;">🌐</span>
+            <div>
+              <strong>عزل الشركات المتعددة (Multi-Tenant Sovereign)</strong>
+              <span>منع تداخل أكواد الموظفين بين الصيدليات بالدومينات الفرعية</span>
+            </div>
+          </div>
+          <div class="cover-feature-pill">
+            <span style="font-size: 26px;">📑</span>
+            <div>
+              <strong>كشف المرتبات الرسمي الموحد (Universal A4 Payslip)</strong>
+              <span>مطابقة حسابية 100% وحساب تلقائي للبدلات والسلف والغيابات</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cover-footer">
+        <div>
+          <strong>المنظومة:</strong> PharmaSystem Enterprise Cloud Edition<br>
+          <strong>الإصدار البرمجي:</strong> v3.2.0 (Sovereign Architecture)<br>
+          <strong>تاريخ الاعتماد:</strong> نوفمبر 2026
+        </div>
+        <div style="text-align: left; direction: ltr;">
+          <strong>Powered by:</strong> PharmaSystem Core<br>
+          <strong>Target:</strong> Web, Windows Desktop, Android & Biometric Kiosks
+        </div>
+      </div>
+    </div>
+
+    <div class="page-break"></div>
+
+    <!-- ════════════════════════════════════════════════════════════════════════════════════════
+         الباب الأول: كشك وماكينات البصمة الحيوية (BIOMETRIC ATTENDANCE KIOSK)
+         ════════════════════════════════════════════════════════════════════════════════════════ -->
+    <div class="chapter-header">
+      <div class="chapter-number">1</div>
+      <div>
+        <h2 class="chapter-title">كشك وماكينات البصمة الحيوية بالفروع (Biometric Kiosk)</h2>
+        <div class="chapter-desc">مخططات العتاد، كاميرات الاستشعار، التسجيل الأولي للوجه، والتشغيل غير المتصل بالإنترنت (Offline Mode).</div>
+      </div>
+    </div>
+
+    <!-- رسم تخطيطي لجهاز الكشك البيومتري -->
+    <div class="diagram-container">
+      <svg width="680" height="280" viewBox="0 0 680 280" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Tablet Frame -->
+        <rect x="180" y="20" width="320" height="230" rx="20" fill="#1e293b" stroke="#0284c7" stroke-width="4"/>
+        <!-- Screen Inner -->
+        <rect x="198" y="45" width="284" height="180" rx="10" fill="#f8fafc"/>
+        <!-- Camera Lens Top -->
+        <circle cx="340" cy="32" r="5" fill="#38bdf8"/>
+        <!-- Speaker Grille -->
+        <line x1="320" y1="24" x2="360" y2="24" stroke="#64748b" stroke-width="2" stroke-linecap="round"/>
+        <!-- Face Outline on Screen -->
+        <circle cx="340" cy="115" r="38" fill="none" stroke="#059669" stroke-width="3" stroke-dasharray="4 4"/>
+        <path d="M330 110 A 3 3 0 0 1 336 110" stroke="#059669" stroke-width="2" stroke-linecap="round"/>
+        <path d="M344 110 A 3 3 0 0 1 350 110" stroke="#059669" stroke-width="2" stroke-linecap="round"/>
+        <path d="M334 130 Q 340 136 346 130" stroke="#059669" stroke-width="2" fill="none"/>
+        <text x="340" y="175" font-family="Cairo" font-size="12" font-weight="800" fill="#0f172a" text-anchor="middle">⚡ المحرك الحيوي: جاهز فورياً (0ms)</text>
+        <rect x="260" y="190" width="160" height="24" rx="6" fill="#059669"/>
+        <text x="340" y="206" font-family="Cairo" font-size="11" font-weight="800" fill="#ffffff" text-anchor="middle">تسجيل حضور وانصراف</text>
+
+        <!-- Connectivity Lines & Annotations -->
+        <!-- Left: Power & Mount -->
+        <path d="M80 70 L 176 70" stroke="#059669" stroke-width="2" stroke-dasharray="4 2"/>
+        <circle cx="75" cy="70" r="4" fill="#059669"/>
+        <text x="65" y="74" font-family="Cairo" font-size="11" font-weight="700" fill="#334155" text-anchor="end">🔌 التغذية الكهربائية المستمرة (5V/12V DC)</text>
+
+        <path d="M80 140 L 176 140" stroke="#0284c7" stroke-width="2" stroke-dasharray="4 2"/>
+        <circle cx="75" cy="140" r="4" fill="#0284c7"/>
+        <text x="65" y="144" font-family="Cairo" font-size="11" font-weight="700" fill="#334155" text-anchor="end">📶 شبكة Wi-Fi / LAN للفرع</text>
+
+        <path d="M80 200 L 176 200" stroke="#d97706" stroke-width="2" stroke-dasharray="4 2"/>
+        <circle cx="75" cy="200" r="4" fill="#d97706"/>
+        <text x="65" y="204" font-family="Cairo" font-size="11" font-weight="700" fill="#334155" text-anchor="end">🛡️ حامل جداري قفل أمان (Kiosk Enclosure)</text>
+
+        <!-- Right: AI Vision & Storage -->
+        <path d="M504 70 L 600 70" stroke="#0284c7" stroke-width="2" stroke-dasharray="4 2"/>
+        <circle cx="605" cy="70" r="4" fill="#0284c7"/>
+        <text x="615" y="74" font-family="Cairo" font-size="11" font-weight="700" fill="#334155" text-anchor="start">📷 كاميرا فائقة السرعة مع استشعار حيوي</text>
+
+        <path d="M504 140 L 600 140" stroke="#059669" stroke-width="2" stroke-dasharray="4 2"/>
+        <circle cx="605" cy="140" r="4" fill="#059669"/>
+        <text x="615" y="144" font-family="Cairo" font-size="11" font-weight="700" fill="#334155" text-anchor="start">🧠 معالج ذكاء اصطناعي محلي (ArcFace ONNX)</text>
+
+        <path d="M504 200 L 600 200" stroke="#9333ea" stroke-width="2" stroke-dasharray="4 2"/>
+        <circle cx="605" cy="200" r="4" fill="#9333ea"/>
+        <text x="615" y="204" font-family="Cairo" font-size="11" font-weight="700" fill="#334155" text-anchor="start">💾 كاش IndexedDB يعمل بدون إنترنت (0ms)</text>
+      </svg>
+      <div class="diagram-caption">مخطط 1.1: التركيب العتادي والتقني لكشك البصمة اللوحي (Tablet Kiosk Setup) بفروع الصيدلية</div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">📌 المتطلبات العتادية والبيئة الموصى بها</h3>
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>المكون العتادي</th>
+            <th>المواصفات المعتمدة (Certified Specs)</th>
+            <th>الملاحظات التشغيلية</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>الجهاز اللوحي (Tablet / PC)</strong></td>
+            <td>شاشة لمس 10 بوصة أو أكثر، أندرويد 10+ أو ويندوز 10/11، ذاكرة RAM 4GB+</td>
+            <td>يفضل تثبيته على حامل جداري معدني بقفل حماية أمام مدخل الفرع.</td>
+          </tr>
+          <tr>
+            <td><strong>كاميرا التعرف (Face Camera)</strong></td>
+            <td>كاميرا أمامية بدقة 1080p بمعدل 30 إطار/ثانية وزاوية رؤية واسعة</td>
+            <td>تدعم استشعار الحيوية والإضاءة المنخفضة مع منع استخدام الصور الثابتة.</td>
+          </tr>
+          <tr>
+            <td><strong>مصدر الطاقة</strong></td>
+            <td>شاحن أصلي مستمر مع كابل مؤمّن داخل ممر الحامل الجداري</td>
+            <td>يمنع فصل الجهاز اللوحي عن الشاحن لضمان استمرار عمل الكشك طوال الـ 24 ساعة.</td>
+          </tr>
+          <tr>
+            <td><strong>الاتصال بالشبكة</strong></td>
+            <td>اتصال Wi-Fi مستقر أو كابل LAN عبر محول USB-Ethernet</td>
+            <td>حتى في حال انقطاع الإنترنت، يعمل الكشك محلياً بالكامل بفضل كاش IndexedDB.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">🚀 خطوات تشغيل الكشك البيومتري وتسجيل وجه الموظف لأول مرة</h3>
+
+      <div class="step-box">
+        <span class="step-badge">الخطوة الأولى: فتح الكشك وضبط الفرع</span>
+        <div class="step-title">1. تشغيل المتصفح أو تطبيق الكشك الرسمي</div>
+        <div class="step-desc">
+          افتح شاشة الكشك عبر رابط فرعك (مثل <code>https://alamal.pharmacore.site/kiosk</code> أو التطبيق المكتبي). سيظهر مؤشر الحالة <strong>⚡ المحرك: جاهز فورياً</strong> خلال ثوانٍ معدودة ويتم تحميل نماذج الذكاء الاصطناعي في ذاكرة التخزين الدائمة.
+        </div>
+      </div>
+
+      <div class="step-box">
+        <span class="step-badge">الخطوة الثانية: تسجيل وجه الموظف لأول مرة (Enrollment)</span>
+        <div class="step-title">2. تسجيل البصمة الحيوية ثلاثية الأبعاد</div>
+        <div class="step-desc">
+          من لوحة الإدارة أو من الكشك عبر صلاحية المدير: اختر الموظف، وانقر على <strong>"تسجيل بصمة الوجه الذكية"</strong>. يُطلب من الموظف النظر للكاميرا والالتفات الخفيف بزوايا الوجه الثلاث (مباشر، يمين خفيف، يسار خفيف) لإنشاء التضمين الرقمي (Embedding Vector) وتشفيره وتخزينه.
+        </div>
+      </div>
+
+      <div class="step-box">
+        <span class="step-badge">الخطوة الثالثة: البصمة اليومية التلقائية (Zero-Touch)</span>
+        <div class="step-title">3. تسجيل الحضور والانصراف بلقطة واحدة (1-Shot)</div>
+        <div class="step-desc">
+          يقف الموظف أمام الشاشة على بعد 50 إلى 70 سم، يتعرف المحرك على ملامحه في أقل من <strong>0.3 ثانية</strong> ويُظهر بطاقة الموظف وصورته واسم الوردية وزر تأكيد الحضور فورياً، مع إصدار تنبيه صوتي للتأكيد.
+        </div>
+      </div>
+
+      <div class="callout-info">
+        <strong>💡 حماية سيادية للفروع (Branch Containment):</strong> لا يمكن لأي موظف من فرع آخر تسجيل الحضور من كشك فرع غير مصرح له به؛ سيقوم الكشك بإظهار تنبيه أحمر وحجب أزرار البصمة تلقائياً.
+      </div>
+    </div>
+
+    <div class="page-break"></div>
+
+    <!-- ════════════════════════════════════════════════════════════════════════════════════════
+         الباب الثاني: تطبيق الهاتف المحمول للأندرويد (PHARMASYSTEM MOBILE APP)
+         ════════════════════════════════════════════════════════════════════════════════════════ -->
+    <div class="chapter-header">
+      <div class="chapter-number">2</div>
+      <div>
+        <h2 class="chapter-title">تطبيق الهاتف المحمول للأندرويد (PharmaSystem Employee App)</h2>
+        <div class="chapter-desc">التهيئة لمرة واحدة (1-Shot Setup)، الربط السريع، البصمة بالـ GPS، وتوليد كشف المرتبات الرسمي A4.</div>
+      </div>
+    </div>
+
+    <!-- رسم تخطيطي لتطبيق الأندرويد والاقتران -->
+    <div class="diagram-container">
+      <svg width="680" height="260" viewBox="0 0 680 260" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Phone 1: QR Scan -->
+        <rect x="80" y="20" width="140" height="220" rx="18" fill="#1e293b" stroke="#cbd5e1" stroke-width="3"/>
+        <rect x="90" y="38" width="120" height="184" rx="8" fill="#f8fafc"/>
+        <rect x="110" y="70" width="80" height="80" rx="6" fill="#ffffff" stroke="#0284c7" stroke-width="2"/>
+        <!-- QR representation -->
+        <rect x="118" y="78" width="20" height="20" fill="#0f172a"/>
+        <rect x="162" y="78" width="20" height="20" fill="#0f172a"/>
+        <rect x="118" y="122" width="20" height="20" fill="#0f172a"/>
+        <rect x="145" y="105" width="12" height="12" fill="#0284c7"/>
+        <text x="150" y="175" font-family="Cairo" font-size="10" font-weight="800" fill="#0f172a" text-anchor="middle">مسح رمز الـ QR</text>
+        <text x="150" y="190" font-family="Cairo" font-size="8" font-weight="600" fill="#64748b" text-anchor="middle">مرة واحدة فقط</text>
+
+        <!-- Arrow 1 to 2 -->
+        <path d="M240 130 L 290 130" stroke="#059669" stroke-width="3" stroke-linecap="round"/>
+        <polyline points="280,123 290,130 280,137" stroke="#059669" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+        <!-- Phone 2: Secure Enclave -->
+        <rect x="310" y="20" width="140" height="220" rx="18" fill="#1e293b" stroke="#059669" stroke-width="3"/>
+        <rect x="320" y="38" width="120" height="184" rx="8" fill="#f8fafc"/>
+        <circle cx="380" cy="80" r="22" fill="rgba(5, 150, 105, 0.15)"/>
+        <path d="M372 80 L 378 86 L 388 74" stroke="#059669" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="380" y="120" font-family="Cairo" font-size="11" font-weight="900" fill="#0f172a" text-anchor="middle">تم ربط الهاتف بنجاح</text>
+        <rect x="335" y="135" width="90" height="18" rx="4" fill="#e0f2fe"/>
+        <text x="380" y="148" font-family="monospace" font-size="9" font-weight="800" fill="#0284c7" text-anchor="middle">AMAL-9421</text>
+        <text x="380" y="175" font-family="Cairo" font-size="9" font-weight="700" fill="#64748b" text-anchor="middle">مشفر في عتاد الجهاز</text>
+        <text x="380" y="190" font-family="Cairo" font-size="8" font-weight="600" fill="#10b981" text-anchor="middle">لا يطلب التهيئة مجدداً</text>
+
+        <!-- Arrow 2 to 3 -->
+        <path d="M470 130 L 520 130" stroke="#0284c7" stroke-width="3" stroke-linecap="round"/>
+        <polyline points="510,123 520,130 510,137" stroke="#0284c7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+        <!-- Phone 3: Daily Employee Operations -->
+        <rect x="540" y="20" width="140" height="220" rx="18" fill="#1e293b" stroke="#0284c7" stroke-width="3"/>
+        <rect x="550" y="38" width="120" height="184" rx="8" fill="#f8fafc"/>
+        <rect x="560" y="55" width="100" height="26" rx="6" fill="#0284c7"/>
+        <text x="610" y="72" font-family="Cairo" font-size="10" font-weight="800" fill="#ffffff" text-anchor="middle">📍 بصمة GPS معتمدة</text>
+        <rect x="560" y="90" width="100" height="32" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+        <text x="610" y="105" font-family="Cairo" font-size="9" font-weight="700" fill="#0f172a" text-anchor="middle">طلب سلفة / إجازة</text>
+        <text x="610" y="116" font-family="Cairo" font-size="8" font-weight="600" fill="#059669" text-anchor="middle">اعتماد فوري بالواتساب</text>
+        <rect x="560" y="130" width="100" height="24" rx="6" fill="#d97706"/>
+        <text x="610" y="146" font-family="Cairo" font-size="9" font-weight="800" fill="#ffffff" text-anchor="middle">📑 كشف المرتبات A4</text>
+        <text x="610" y="185" font-family="Cairo" font-size="8" font-weight="600" fill="#64748b" text-anchor="middle">تحديث لحظي عبر السوكيت</text>
+      </svg>
+      <div class="diagram-caption">مخطط 2.1: دورة حياة تهيئة وتشغيل تطبيق الأندرويد للموظفين (1-Shot Android Provisioning Flow)</div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">📱 كيفية تهيئة تطبيق الموظف لأول مرة (One-Time Pairing)</h3>
+
+      <div class="step-box">
+        <span class="step-badge">الطريقة الأولى: المسح بالكاميرا (مستحسن 🌟)</span>
+        <div class="step-title">1. مسح رمز الـ QR من شاشة لوحة المطور أو الإدارة</div>
+        <div class="step-desc">
+          عند فتح التطبيق لأول مرة بعد تثبيت ملف <code>app-release.apk</code>، تظهر شاشة التهيئة. افتح كاميرا الهاتف وامسح رمز الـ QR الخاص بصيدليتك الموجود في نافذة أسطول الأندرويد أو أرسله للموظف عبر الواتساب. يتم الربط وحفظ هوية الشركة فورياً في عتاد الهاتف المشفر.
+        </div>
+      </div>
+
+      <div class="step-box">
+        <span class="step-badge">الطريقة الثانية: الإدخال اليدوي للكود القصير (Manual PIN)</span>
+        <div class="step-title">2. كتابة كود التهيئة السريع (Pairing PIN)</div>
+        <div class="step-desc">
+          في حال تعذر استخدام الكاميرا، اختر تبويب <strong>"الإدخال اليدوي"</strong> في التطبيق، واكتب كود التهيئة القصير المكون من كود الشركة وحروف سداسية عشرية (مثل <code>AMAL-9421</code> أو <code>MAIN-4A2B</code>) وانقر <strong>"تحقق وربط"</strong>.
+        </div>
+      </div>
+
+      <div class="callout-success">
+        <strong>🔒 أمان عتادي فائق:</strong> يتم تخزين معرف الشركة وبصمة الجهاز في عتاد أندرويد المشفر <code>FlutterSecureStorage</code>، ولن تظهر شاشة التهيئة أو مسح الـ QR للموظف ثانية طالما لم يقم بمسح بيانات التطبيق أو إعادة التهيئة من لوحة الإدارة.
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">📑 استخراج كشف المرتبات الرسمي A4 بنقرة واحدة (Universal 1-Page Payslip)</h3>
+      <p style="font-size: 13.5px; color: var(--slate-600); margin-bottom: 14px;">
+        يتيح التطبيق للموظف استخراج وطباعة كشف حسابه المالي المعتمد بصفحة واحدة صارمة تطابق مسير الرواتب المعتمد من الإدارة:
+      </p>
+
+      <ul style="padding-right: 20px; font-size: 13px; color: var(--slate-700); line-height: 1.8;">
+        <li><strong>ترويسة رسمية:</strong> شعار المنظومة، كود واسم الموظف، الفرع، والدورة الشهرية المحددة.</li>
+        <li><strong>جدول البصمات وساعات العمل:</strong> تفصيل دقيق لساعات العمل الأساسية، الساعات الإضافية المعتمدة، ووقت فترات الراحة (البريك).</li>
+        <li><strong>جدول الأقساط والسلف النشطة:</strong> أصل السلفة، إجمالي المسدد، القسط المخصوم من الدورة، والمتبقي بدقة.</li>
+        <li><strong>شريط الملخص المالي:</strong> إجمالي المستحق، إجمالي الخصومات، وصافي المرتب القابل للصرف.</li>
+        <li><strong>مربعات التوقيعات الثلاثية:</strong> توقيع الموظف المستلم، توقيع الإدارة المالية، وتوقيع واعتماد المدير العام.</li>
+      </ul>
+    </div>
+
+    <div class="page-break"></div>
+
+    <!-- ════════════════════════════════════════════════════════════════════════════════════════
+         الباب الثالث: إدارة التوجيه السحابي وتعدد المؤسسات (MULTI-TENANT ARCHITECTURE)
+         ════════════════════════════════════════════════════════════════════════════════════════ -->
+    <div class="chapter-header">
+      <div class="chapter-number">3</div>
+      <div>
+        <h2 class="chapter-title">إدارة التوجيه السحابي وتعدد الشركات (Multi-Tenant Sovereign)</h2>
+        <div class="chapter-desc">كيف يمنع النظام التداخل بين الموظفين المتشابهين في الأكواد والباسوردات عبر آليات العزل الأربع.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">🛡️ حل معضلة تطابق كود الموظف والباسورد في شركات مختلفة</h3>
+      <p style="font-size: 13.5px; color: var(--slate-600); margin-bottom: 16px;">
+        عند تشغيل النظام لمجموعة من الصيدليات والشركات المستقلة على نفس السيرفر و IP مشترك، قد يتصادف وجود موظف يحمل الكود <code>105</code> وكلمة المرور <code>123</code> في شركة "صيدليات الأمل"، وموظف آخر بنفس الكود <code>105</code> والباسورد <code>123</code> في شركة "صيدليات الحياة". محرك <strong>PharmaSystem</strong> يعزل السياق فورياً عبر 4 بوابات ذكية:
+      </p>
+
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>الآلية الهندسية</th>
+            <th>طريقة العمل والعزل</th>
+            <th>مستوى الأمان والسرعة</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. التوجيه بالدومين الفرعي (Subdomain Routing)</strong></td>
+            <td>كل صيدلية تملك رابطاً مخصصاً (مثل <code>alamal.pharmacore.site</code>). بمجرد دخول الموظف من هذا الرابط، يُرسل هيدر <code>X-Subdomain</code> ويتم توجيهه لقاعدة بيانات صيدليته فورياً (0ms).</td>
+            <td>عزل تام بنسبة 100% بدون أي طلب لمعلومات إضافية.</td>
+          </tr>
+          <tr>
+            <td><strong>2. كود المؤسسة (Company Code)</strong></td>
+            <td>في صفحة تسجيل الدخول المركزية الموحدة، يمكن كتابة كود الشركة (مثل <code>AMAL-01</code>) لعزل سياق البحث في تلك الشركة وحدها.</td>
+            <td>محدد وخاص بكل شركة ويمكن ضبطه كـ (إجباري / ذكي / مخفي) من لوحة المطور.</td>
+          </tr>
+          <tr>
+            <td><strong>3. الدخول برقم الهاتف ومبدل مساحات العمل (Workspace Switcher)</strong></td>
+            <td>يدخل الموظف برقم هاتفه المحمول الفريد. إذا كان مسجلاً في صيدليتين مختلفتين، تظهر له نافذة منبثقة أنيقة تطلب منه اختيار الصيدلية التي يريد تسجيل الدخول إليها بنقرة واحدة.</td>
+            <td>حل شامل عالمي يمنع أي حيرة ويوفر تجربة استخدام فائقة السلاسة.</td>
+          </tr>
+          <tr>
+            <td><strong>4. ربط عتاد الأندرويد لمرة واحدة (Device Hardware Binding)</strong></td>
+            <td>تطبيق الهاتف وكشك البصمة يتم تهيئتهما لمرة واحدة فقط بمسح QR أو PIN، ويتم تخزين كود الشركة وبصمة الجهاز في عتاد الهاتف، وتمريره في ترويسات كل طلب HTTP تلقائياً.</td>
+            <td>حماية عتادية بنسبة 100% ولا يطلب التطبيق أي كود شركة إطلاقاً بعد أول ربط.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">🏢 لوحة تحكم أسطول الأندرويد والدومين في بوابة المطور</h3>
+      <p style="font-size: 13.5px; color: var(--slate-600); margin-bottom: 14px;">
+        من تبويب <strong>"المصادقة وتوجيه المؤسسات"</strong> في بوابة المطور، يمتلك المطور السيادة الكاملة على:
+      </p>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px;">
+        <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 14px;">
+          <strong style="color: var(--slate-900); display: block; margin-bottom: 4px;">⚡ توليد الـ QR وكود التهيئة</strong>
+          <span style="font-size: 12px; color: var(--slate-600);">توليد كود الـ PIN السريع ورابط التهيئة السحري مع زر إعادة التوليد الفوري في 0ms.</span>
+        </div>
+        <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 14px;">
+          <strong style="color: var(--slate-900); display: block; margin-bottom: 4px;">🌐 تخصيص الدومين الفرعي</strong>
+          <span style="font-size: 12px; color: var(--slate-600);">تحديد رابط الدومين الفرعي (Subdomain) وربط الدومينات الخارجية المخصصة CNAME ولون الهوية.</span>
+        </div>
+        <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 14px;">
+          <strong style="color: var(--slate-900); display: block; margin-bottom: 4px;">🛡️ سياسات أجهزة الأسطول</strong>
+          <span style="font-size: 12px; color: var(--slate-600);">قفل الكشك (Kiosk Lock)، إلزام النطاق الجغرافي GPS، والحد الأدنى لرقم إصدار التطبيق.</span>
+        </div>
+        <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 14px;">
+          <strong style="color: var(--slate-900); display: block; margin-bottom: 4px;">📱 التحكم عن بُعد في الأجهزة</strong>
+          <span style="font-size: 12px; color: var(--slate-600);">عرض قائمة الهواتف المتصلة، وتفعيل حظر الجهاز أو مسح البيانات عن بُعد (Remote Wipe).</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="page-break"></div>
+
+    <!-- ════════════════════════════════════════════════════════════════════════════════════════
+         الباب الرابع: دليل الإدارة ونقاط البيع والمخازن والرواتب (ADMIN, POS & STOCK)
+         ════════════════════════════════════════════════════════════════════════════════════════ -->
+    <div class="chapter-header">
+      <div class="chapter-number">4</div>
+      <div>
+        <h2 class="chapter-title">دليل الإدارة، نقاط البيع، المخازن، والرواتب</h2>
+        <div class="chapter-desc">المسير الموحد لحساب الأجور، إدارة الشيفتات والورديات، شاشة نقاط البيع السريعة، وجرد المخزون.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">💰 معادلة مسير الرواتب الموحد (Unified Payroll Engine Formula)</h3>
+      <p style="font-size: 13.5px; color: var(--slate-600); margin-bottom: 12px;">
+        تعتمد منظومة <strong>PharmaSystem</strong> معادلة حسابية موحدة وصارمة تضمن تطابقاً بنسبة 100% بين شاشة كشف الحساب وشاشة تفاصيل الراتب وتطبيق الموظف وملفات الـ PDF:
+      </p>
+
+      <div style="background: #f8fafc; border: 1.5px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 16px;">
+        <div style="font-size: 14px; font-weight: 800; color: var(--primary-dark); margin-bottom: 8px;">
+          معادلة احتساب سعر الساعة والأجر الفعلي:
+        </div>
+        <div style="background: #ffffff; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-family: monospace; font-size: 14px; font-weight: 800; color: var(--slate-900); direction: ltr; text-align: center;">
+          Hourly Rate = Monthly Base Salary ÷ (26 Days × 8 Hours)
+        </div>
+        <div style="margin-top: 10px; font-size: 12.5px; color: var(--slate-600); line-height: 1.6;">
+          • يتم احتساب الراتب الأساسي عن الساعات الأساسية الفعلية.<br>
+          • الساعات الإضافية (Overtime) تُحسب فقط في حال اعتمادها رسمياً من الإدارة، وتُعزل إذا كانت قيد المراجعة.<br>
+          • يتم توزيع الساعات بحسب معدلات الفروع المختلفة في حال عمل الموظف بأكثر من فرع خلال الشهر.
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">📦 إدارة المخزون ونقاط البيع (Stock & POS Essentials)</h3>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px;">
+        <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 16px;">
+          <strong style="color: var(--slate-900); font-size: 14px; display: block; margin-bottom: 6px;">🛒 نقاط البيع السريعة (POS)</strong>
+          <p style="font-size: 12.5px; color: var(--slate-600); line-height: 1.6;">
+            واجهة بيع سريعة تعمل بالباركود، إدارة الشيفتات النقدية، دعم العملاء والشركات وخصومات الروشتات، والطباعة الحرارية الفورية للإيصالات.
+          </p>
+        </div>
+        <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 16px;">
+          <strong style="color: var(--slate-900); font-size: 14px; display: block; margin-bottom: 6px;">📦 المستودعات وتواريخ الصلاحية</strong>
+          <p style="font-size: 12.5px; color: var(--slate-600); line-height: 1.6;">
+            تتبع حركات الأصناف والتشغيلات (Batch Numbers)، تنبيهات تواريخ الصلاحية الوشيكة، وأذونات التحويل بين الفروع بترحيل ذري آمن.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- الخاتمة وبيانات التواصل والدعم الفني -->
+    <div style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); color: #ffffff; border-radius: 20px; padding: 30px; margin-top: 30px; text-align: center;">
+      <h3 style="font-size: 20px; font-weight: 900; margin-bottom: 8px;">PharmaSystem Enterprise Ecosystem</h3>
+      <p style="font-size: 13.5px; color: #94a3b8; max-width: 650px; margin: 0 auto 20px auto; line-height: 1.6;">
+        منظومة متكاملة لإدارة الصيدليات ومجموعات الفروع الكبرى. تم تصميم هذا الكتيب ليكون المرجع الفني والتشغيلي المعتمد لجميع مديري الفروع والمهندسين ومسؤولي الموارد البشرية.
+      </p>
+      <div style="display: inline-flex; gap: 20px; font-size: 12px; color: #38bdf8; font-weight: 700; flex-wrap: wrap; justify-content: center;">
+        <span>🌐 https://169-58-214-20.sslip.io</span>
+        <span>📧 support@pharmacore.site</span>
+        <span>🛡️ إصدار الإنتاج السيادي الموحد v3.2</span>
+      </div>
+    </div>
+
+  </div>
+
+</body>
+</html>
+
