@@ -40,6 +40,14 @@ import { startPayrollLoansSettlementDaemon } from './payroll-loans-daemon.js';
 import falconSentinel from './error-sentinel.js';
 import falconHealthAuditor from './code-server-auditor.js';
 
+// 🛡️ [Enterprise Additions 1-6] استيراد محركات التحول المؤسسي
+import { executeAtomicTransaction, lockRowForUpdate, updateWithVersionCheck, tombstoneDeleteEntity } from './transaction-manager.js';
+import { IdempotencyShield } from './idempotency-shield.js';
+import { TransactionalOutboxManager } from './transactional-outbox.js';
+import { DataReconciliationEngine } from './data-reconciliation-engine.js';
+import { PerformanceProfiler } from './performance-profiler.js';
+import { UnifiedIntegrationEngine } from './unified-integration-engine.js';
+
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -77,37 +85,8 @@ async function syncBranchesToOutstock(branches, dbInstance) {
     return;
   }
 
-  const upsertPromises = branches.filter(b => b && b.id && b.name).map(async (b) => {
-    try {
-      const bPhone = b.phone || (Array.isArray(b.phones) && b.phones[0]?.number) || null;
-      let bWhatsapp = b.whatsappPhone || b.whatsapp_phone || null;
-      if (!bWhatsapp && Array.isArray(b.phones)) {
-        const foundWa = b.phones.find(p => p.type === 'whatsapp' || (p.number && p.number.replace(/\D/g, '').startsWith('01') && p.number.replace(/\D/g, '').length === 11));
-        if (foundWa) bWhatsapp = foundWa.number;
-      }
-      if (!bWhatsapp && bPhone && String(bPhone).replace(/\D/g, '').startsWith('01') && String(bPhone).replace(/\D/g, '').length === 11) {
-        bWhatsapp = bPhone;
-      }
-      const bCode = b.branchCode || b.code || b.id;
-
-      // مزامنة الدليل فقط (الاسم، الكود، الهاتف، رقم الواتساب المعتمد، العنوان)
-      await dbInstance.query(`
-        INSERT INTO public.outstock_branches (id, name, code, phone, whatsapp_phone, address, is_active, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, true, CURRENT_TIMESTAMP)
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name,
-          code = EXCLUDED.code,
-          phone = CASE WHEN public.outstock_branches.phone IS NOT NULL AND public.outstock_branches.phone <> '' THEN public.outstock_branches.phone ELSE EXCLUDED.phone END,
-          whatsapp_phone = CASE WHEN public.outstock_branches.whatsapp_phone IS NOT NULL AND public.outstock_branches.whatsapp_phone <> '' THEN public.outstock_branches.whatsapp_phone ELSE EXCLUDED.whatsapp_phone END,
-          address = CASE WHEN public.outstock_branches.address IS NOT NULL AND public.outstock_branches.address <> '' THEN public.outstock_branches.address ELSE EXCLUDED.address END,
-          updated_at = CURRENT_TIMESTAMP
-      `, [String(b.id), String(b.name), bCode, bPhone, bWhatsapp, b.address || null]);
-    } catch (err) {
-      console.warn(`[Sync Branch to Outstock Warn] Branch ${b.name}:`, err.message);
-    }
-  });
-
-  await Promise.all(upsertPromises);
+  // 🚀 [Enterprise Performance] تحويل المزامنة الفردية إلى استعلام تجميعي واحد دفعة واحدة (Batch Multi-Row Upsert)
+  await PerformanceProfiler.batchUpsertBranches(dbInstance, branches);
   lastSyncedBranchesFingerprint = currentFingerprint;
 }
 
@@ -491,6 +470,16 @@ falconSentinel.init({ app, db, io, redis, server });
 // 🦅 [Falcon Auditor] تهيئة محرك الفحص الساعي الاستباقي للأكواد والمخططات
 falconHealthAuditor.init({ app, db, io, redis, server, falconSentinel });
 
+// 🏛️ [Enterprise Reliability Engines] تهيئة حزم ومحركات الاستقرار والمعاملات الذرية
+const performanceProfiler = new PerformanceProfiler({ db });
+const idempotencyShield = new IdempotencyShield(db);
+const outboxManager = new TransactionalOutboxManager({ db, io, falconSentinel });
+const unifiedIntegrationEngine = new UnifiedIntegrationEngine({ outboxManager, io, db, falconSentinel });
+const reconciliationEngine = new DataReconciliationEngine({ db, io, redis, falconSentinel });
+
+app.use(performanceProfiler.middleware());
+app.use(idempotencyShield.middleware());
+
 // ── 4. تهيئة الجداول تلقائياً في PostgreSQL ─────────────────────────────────
 async function initDatabaseTables() {
   try {
@@ -734,6 +723,13 @@ async function initDatabaseTables() {
     await initStockTables(db);
     await initBiometricTables(db);
     await backupEngine.initDatabase();
+    await idempotencyShield.initDatabase();
+    await outboxManager.initDatabase();
+    await reconciliationEngine.initDatabase();
+    await performanceProfiler.initDatabase();
+    outboxManager.startWorker();
+    reconciliationEngine.startDaemon();
+    console.log('🏛️ [Enterprise Core] محركات الاستقرار الذرية وطابور الأحداث والمصالحة تعمل بنجاح.');
   } catch (err) {
     console.error('❌ [PostgreSQL Init Error]:', err.message);
   }
@@ -3291,12 +3287,12 @@ app.post(['/api/requests/decide', '/api/request/decide'], async (req, res) => {
       }
     }
 
-    // 2. تحديث فوري مباشر في جدول public.requests (< 3ms)
+    // 2. تحديث فوري مباشر في جدول public.requests (< 3ms) مع تسجيل في طابور المعاملات Outbox
     try {
+      const lookupIds = Array.from(idVariations);
       const curReq = await db.query(
-        'SELECT id, status, branch_id, payload FROM public.requests WHERE id =  OR id =  OR id =  OR id =  LIMIT 1',
-        [targetId, rawId, 
-eq_, leave_]
+        'SELECT id, status, branch_id, payload FROM public.requests WHERE id = ANY($1::text[]) LIMIT 1',
+        [lookupIds]
       );
       if (curReq.rows.length > 0) {
         const existingRow = curReq.rows[0];
@@ -3336,6 +3332,34 @@ eq_, leave_]
           [finalStatus.toUpperCase(), JSON.stringify(curPayload), existingRow.id]
         );
       }
+
+      // 🏛️ تسجيل الحدث في طابور المعاملات Transactional Outbox لضمان الموثوقية وعدم فقدان التحديث
+      await outboxManager.enqueueEvent(
+        db,
+        'REQUEST_DECISION_UPDATED',
+        'REQUEST',
+        targetId,
+        {
+          targetId,
+          finalStatus,
+          finalAdminApproved,
+          finalBranchApproved,
+          finalBranchDecision,
+          actorName,
+          actorRole: effectiveRole,
+          timestamp: nowIso
+        }
+      );
+
+      unifiedIntegrationEngine.publishEvent('REQUEST_DECIDED', {
+        requestId: targetId,
+        finalStatus,
+        finalAdminApproved,
+        finalBranchApproved,
+        actorName,
+        actorRole: effectiveRole,
+        timestamp: nowIso
+      });
     } catch (dbReqErr) {
       console.warn('[requests/decide] DB public.requests update error:', dbReqErr.message);
     }
@@ -6979,6 +7003,66 @@ startPayrollLoansSettlementDaemon(STORAGE_KEY, getSettingsFromStorage, saveSetti
 falconSentinel.registerDaemon('payroll-loans-daemon', 5 * 60 * 1000);
 falconSentinel.registerDaemon('biometric-watchdog', 60 * 1000);
 
+// 🏛️ [Enterprise Reliability & APM Routes] مسارات مراقبة صحة النظام والمصالحة الذرية للمطور
+app.get('/api/developer/health/telemetry', async (req, res) => {
+  try {
+    const profilerStats = performanceProfiler.getStats();
+    const slowQueries = await performanceProfiler.getSlowQueries(db, 20);
+    const outboxStats = await outboxManager.getStats();
+    const recentReconciliation = await reconciliationEngine.getRecentLogs(10);
+
+    const poolStats = {
+      totalCount: db.totalCount || 0,
+      idleCount: db.idleCount || 0,
+      waitingCount: db.waitingCount || 0,
+    };
+
+    const memoryUsage = process.memoryUsage();
+
+    return res.json({
+      success: true,
+      timestamp: new Date().toISOString(),
+      performance: profilerStats,
+      slowQueries,
+      outbox: outboxStats,
+      reconciliation: {
+        recentLogs: recentReconciliation,
+        isDaemonRunning: Boolean(reconciliationEngine.timerId)
+      },
+      infrastructure: {
+        uptimeSeconds: Math.floor(process.uptime()),
+        memory: {
+          rssMb: Math.round(memoryUsage.rss / 1024 / 1024),
+          heapTotalMb: Math.round(memoryUsage.heapTotal / 1024 / 1024),
+          heapUsedMb: Math.round(memoryUsage.heapUsed / 1024 / 1024)
+        },
+        dbPool: poolStats,
+        redisConnected: isRedisConnected
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/developer/reconcile/run', async (req, res) => {
+  try {
+    const result = await reconciliationEngine.runFullReconciliation('MANUAL_PORTAL');
+    return res.json({ success: true, message: 'تم إكمال فحص ومصالحة البيانات بنجاح', result });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/developer/outbox/flush', async (req, res) => {
+  try {
+    const processed = await outboxManager.processPendingEvents();
+    return res.json({ success: true, message: 'تمت معالجة طابور المعاملات بنجاح', processedCount: processed });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 🦅 [Falcon Sentinel] الحارس النهائي لمسارات Express واعتراض كافة الأخطاء والـ 5xx
 app.use(falconSentinel.expressSentinelErrorHandler());
 
@@ -6999,8 +7083,10 @@ async function gracefulShutdown(signal) {
     requestFlushTimer = null;
   }
   try {
+    outboxManager.stopWorker();
+    reconciliationEngine.stopDaemon();
     await flushRequestBatch();
-    console.log('✅ [Shutdown] تم حفظ كافة الطلبات المعلقة بنجاح.');
+    console.log('✅ [Shutdown] تم حفظ كافة الطلبات المعلقة وتوقيف المحركات بنجاح.');
   } catch (err) {
     console.error('❌ [Shutdown Flush Error]:', err.message);
   }

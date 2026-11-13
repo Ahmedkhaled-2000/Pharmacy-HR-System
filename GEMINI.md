@@ -33,6 +33,35 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(EnterpriseArchitecture/MasterReliabilityTransformationAndSixMajorAdditions): Complete System Audit, Central ACID Transaction Protection Layer, Idempotency Shield, Transactional Outbox, Data Reconciliation Engine, Performance Profiler & Batch N+1 Eliminator, Unified Integration Bus, & Developer APM Hub:`
+    - **1. التدقيق المؤسسي الشامل وإصدار 22 تقريراً معمارياً تفصيلياً (`PharmaSystem_HR_Enterprise_Audit/`):**
+      - إنتاج حزمة تقارير تدقيق هندسية متكاملة (من `00_EXECUTIVE_SUMMARY.md` حتى `21_RISK_AND_ROLLBACK_PLAN.md`) تغطي: المعمارية، قواعد البيانات، أمن المعلومات، الشبكات، محركات الحضور والانصراف، الورديات، والرواتب.
+      - إنشاء نسخة احتياطية متكاملة لكافة ملفات وقواعد بيانات المشروع ووسمها في Git (`backup-pre-transformation-20261114`).
+    - **2. نظام حماية المعاملات المركزي والتحكم التفاؤلي بالتزامن (`server/transaction-manager.js`):**
+      - تدشين `executeAtomicTransaction`: تنفيذ المعاملات الذرية الحساسة بمستوى عزل `READ COMMITTED` مع ضمان التراجع التام (Atomic Rollback) عند حدوث أي استثناء.
+      - حظر التعديل المتزامن على مستوى الصفوف `lockRowForUpdate` باستخدام `SELECT ... FOR UPDATE`.
+      - محرك التزامن التفاؤلي `updateWithVersionCheck`: التحقق من إصدار السجل (`version`) ورفض الكتابة العمياء بخطأ 409 لمنع ارتداد الموافقات وتضارب الحالات القديمة.
+      - محرك شواهد الحذف `tombstoneDeleteEntity`: توثيق بصمة شاهد القبر (Tombstone Hash SHA-256) لمنع انبعاث السجلات المحذوفة بعد المزامنة.
+    - **3. درع منع تكرار العمليات والازدواجية (`server/idempotency-shield.js`):**
+      - إنشاء جدول `public.idempotency_keys` وحماية ثنائية الطبقات: قفل الذاكرة فائق السرعة (< 0.1ms) لرفض النقرات المزدوجة المتزامنة فورياً، وكاش قاعدة البيانات لإرجاع النتيجة السابقة مباشرة للطلبات المعاد إرسالها دون تكرار التنفيذ.
+      - تطبيق الحماية كـ Middleware على كافة عمليات التعديل والكتابة (`POST`, `PUT`, `DELETE`, `PATCH`).
+    - **4. محرك صندوق الإرسال للمعاملات المنضبطة (`server/transactional-outbox.js`):**
+      - إنشاء جدول `public.transactional_outbox` وتطبيق نمط Transactional Outbox لفصل المعاملات في قاعدة البيانات عن الآثار الجانبية (Sockets, WhatsApp, Push Notifications).
+      - شيطان معالجة خلفي يعمل كل 2.5 ثانية باستخدام `SELECT ... FOR UPDATE SKIP LOCKED` مع إعادة المحاولة التنازلية (Exponential Backoff) وتوجيه الرسائل المتعثرة لـ Dead Letter Queue.
+    - **5. محرك الأداء والاستجابة والقضاء على اختناقات N+1 (`server/performance-profiler.js`):**
+      - إنشاء جدول `public.system_slow_queries` وميدلوير حساب أزمنة الاستجابة (P50, P95, P99).
+      - استبدال حلقة استعلامات الفروع الفردية في `syncBranchesToOutstock` باستعلام تجميعي واحد دفعة واحدة (`batchUpsertBranches`).
+    - **6. محرك استعادة ومصالحة البيانات السحابية (`server/data-reconciliation-engine.js`):**
+      - إنشاء جدول `public.data_reconciliation_logs` وشيطان مصالحة يعمل دورياً كل ساعتين لمعالجة الورديات العالقة لأكثر من 20 ساعة، ومطابقة حالات الطلبات بين `public.requests` و `app_settings`، وإزالة بصمات الحضور المكررة في نفس الثانية.
+    - **7. معالجة الثغرة البرمجية في اعتماد الطلبات (`server/hr-backend.js:3292`):**
+      - تصحيح استعلام SQL غير الصالح في `/api/requests/decide` واستبداله بـ `WHERE id = ANY($1::text[])`، وربط القرار بمحرك الـ Outbox وناقل الأحداث الموحد `UnifiedIntegrationEngine`.
+    - **8. مركز مراقبة صحة النظام والمعاملات الذرية APM Hub (`EnterpriseApmModule.jsx`):**
+      - إضافة شاشة وموديول APM تفاعلي في بوابة المطور تحت قسم الرقابة والتواصل، يعرض مقاييس Latency P50/P95/P99، مجمع اتصالات Postgres Pool، ذاكرة Node.js، طابور الـ Outbox، سجل الاستعلامات البطيئة، وأزرار تشغيل المصالحة وتفريغ الطابور لحظياً.
+    - **9. التحقق السيادي واكتمال الاختبارات بنسبة 100%:**
+      - اجتياز اختبارات الحماية الذرية والاستقرار `scripts/test_enterprise_integrity_guards.mjs` بنسبة 100% (17 / 17 PASSED).
+      - اجتياز اختبار مطابقة الشاشات لجميع الـ 31 موظفاً بنسبة 100%: `scripts/verify_all_screens_complete.mjs` (31 / 31 EMPLOYEES HAVE 100% PARITY ACROSS ALL 4 SCREENS!).
+      - نجاح بناء حزمة الإنتاج Vite بالكامل (`dist/assets/index-6BatDwH9.js`).
+      - تحديث شجرة المعرفة المعمارية `graphify update .` (30633 عقدة، 62111 رابط، 1200 مجتمع).
   - `Feat(SecondmentsAndPayroll/PunchesModalAndUniversalTimelineParity): Complete Visibility of Seconded Punches in Attendance Modal, Standard Pharmacy Hourly Wage (/26) Calculation, Unified Timeline Secondment Badges, Executive Transfer Decision Print, & 100% Screen Parity:`
     - **1. الظهور الكامل لبصمات وورديات الفرع المنتدب إليه في سجل البصمات (`AttendancePunchesModal.jsx`):**
       - **إدراج فرع الانتداب في تبويبات الفروع:** قراءة قرارات الانتداب التاريخية والنشطة من `state.secondments` وإدراج الفرع المنتدب إليه كفرع مستقل مع شارة رسمية `[اسم الفرع] (🔄 فرع انتداب)`.

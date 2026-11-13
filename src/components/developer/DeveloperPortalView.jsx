@@ -58,6 +58,7 @@ import TenantAuthSettingsModule from './TenantAuthSettingsModule';
 import AndroidFleetControlModal from './AndroidFleetControlModal';
 import ChangeCompanyPlanModal from './ChangeCompanyPlanModal';
 import CompanySubscriptionsModule from './CompanySubscriptionsModule';
+import EnterpriseApmModule from './EnterpriseApmModule';
 
 export default function DeveloperPortalView({ onLogout, showToast }) {
   const [activeTab, setActiveTab] = useState('overview');
@@ -1839,7 +1840,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
         <div className="dev-nav-group">
           <button
             type="button"
-            className={`dev-nav-group-btn ${['announcements', 'telemetry', 'tickets'].includes(activeTab) ? 'is-active-group is-current-active' : ''}`}
+            className={`dev-nav-group-btn ${['announcements', 'enterprise_apm', 'telemetry', 'tickets'].includes(activeTab) ? 'is-active-group is-current-active' : ''}`}
             onClick={(e) => {
               e.stopPropagation();
               setOpenDropdown(openDropdown === 'control_group' ? null : 'control_group');
@@ -1856,6 +1857,17 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
           </button>
           {openDropdown === 'control_group' && (
             <div className="dev-nav-dropdown">
+              <button
+                type="button"
+                className={`dev-dropdown-item ${activeTab === 'enterprise_apm' ? 'is-selected' : ''}`}
+                onClick={() => { setActiveTab('enterprise_apm'); setOpenDropdown(null); }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <ShieldCheck size={15} color="#059669" />
+                  <span>مركز صحة النظام والمعاملات الذرية (APM)</span>
+                </div>
+                <span className="dev-dropdown-item-badge" style={{ background: 'rgba(5, 150, 105, 0.15)', color: '#059669' }}>Enterprise</span>
+              </button>
               <button
                 type="button"
                 className={`dev-dropdown-item ${activeTab === 'announcements' ? 'is-selected' : ''}`}
@@ -4020,6 +4032,11 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </div>
               </div>
             </div>
+          )}
+
+          {/* TAB: ENTERPRISE APM & RELIABILITY HUB */}
+          {activeTab === 'enterprise_apm' && (
+            <EnterpriseApmModule showToast={showToast} />
           )}
 
           {/* TAB 8: LIVE TELEMETRY & BUG SENTRY HUB */}

@@ -4266,15 +4266,15 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/data/repositories/auth_repository.dart": {
-    "mtime": 1794556614.955553,
-    "seen": 1794557801.633974,
+    "mtime": 1794564186.8023403,
+    "seen": 1794611742.9533777,
     "ast_hash": "9f656e14949b86e9604be52a2968b2a2",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/data/repositories/employee_repository.dart": {
-    "mtime": 1794555720.1948793,
-    "seen": 1794557801.6339786,
-    "ast_hash": "e4306b99152f7d3ab360d8a56f9976e1",
+    "mtime": 1794564160.7764623,
+    "seen": 1794611742.9533823,
+    "ast_hash": "8ef45cacca9ad671cf001ffb0bd8d8df",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/main.dart": {
@@ -4290,15 +4290,15 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/providers/employee_data_provider.dart": {
-    "mtime": 1794556641.116779,
-    "seen": 1794557801.634173,
+    "mtime": 1794564166.8292122,
+    "seen": 1794611742.953751,
     "ast_hash": "514e96fc9d97e116a8f87c81f2893540",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/providers/requests_provider.dart": {
-    "mtime": 1794555691.1289299,
-    "seen": 1794557801.6341777,
-    "ast_hash": "a4a8c3cfba749e699b1e6dbd5759aa02",
+    "mtime": 1794608796.295619,
+    "seen": 1794611742.9537559,
+    "ast_hash": "598923082c40cf873e1d9d741ce2c714",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/screens/auth/login_screen.dart": {
@@ -4308,9 +4308,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/screens/dashboard_screen.dart": {
-    "mtime": 1794557030.7640553,
-    "seen": 1794557801.634599,
-    "ast_hash": "4eb19bb86bfcedb69fc2b517baa9af7a",
+    "mtime": 1794564173.5062475,
+    "seen": 1794611742.954136,
+    "ast_hash": "c9cd6320c5f5182877759fa64c95cc67",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/screens/governance/branch_directory_screen.dart": {
@@ -4428,9 +4428,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/screens/settings/app_settings_screen.dart": {
-    "mtime": 1794311082.9753778,
-    "seen": 1794311165.7954943,
-    "ast_hash": "b925e7cf460430b5abebb9b35ab59bb5",
+    "mtime": 1794606301.66784,
+    "seen": 1794611742.9576523,
+    "ast_hash": "afbe48d2547ad258f750c20de6b452da",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/bento_action_grid.dart": {
@@ -4452,9 +4452,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/hero_clock_in_card.dart": {
-    "mtime": 1794555847.7869086,
-    "seen": 1794557801.639072,
-    "ast_hash": "7b7766cb164b355034161d7af0a59314",
+    "mtime": 1794564173.5042422,
+    "seen": 1794611742.958391,
+    "ast_hash": "4c5aa3dbe3b2943fc4c709506786ef0e",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/horizontal_shift_strip.dart": {
@@ -4476,9 +4476,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/navigation/notification_sheet.dart": {
-    "mtime": 1794555545.617423,
-    "seen": 1794557801.639636,
-    "ast_hash": "fe974acfbd8ac11becf3dded5feac019",
+    "mtime": 1794564178.8617923,
+    "seen": 1794611742.9589508,
+    "ast_hash": "38cfae882e6c658fdcf34ffb6b309d8f",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/permission_gate.dart": {
@@ -6882,9 +6882,9 @@
     "semantic_hash": ""
   },
   "server/hr-backend.js": {
-    "mtime": 1794554788.8882866,
-    "seen": 1794557801.731796,
-    "ast_hash": "3235b0fe6626f534ac9d059c02949138",
+    "mtime": 1794610932.189,
+    "seen": 1794611743.051738,
+    "ast_hash": "981e39b7ee6472f5468ff0538ff58c13",
     "semantic_hash": ""
   },
   "server/outstock-manager.js": {
@@ -7194,8 +7194,8 @@
     "semantic_hash": ""
   },
   "src/components/attendance/AttendancePunchesModal.jsx": {
-    "mtime": 1794556704.47659,
-    "seen": 1794557801.7429001,
+    "mtime": 1794564191.8677053,
+    "seen": 1794611743.061931,
     "ast_hash": "b9018015a399e1fd056ddbc7d2c7fb21",
     "semantic_hash": ""
   },
@@ -7470,9 +7470,9 @@
     "semantic_hash": ""
   },
   "src/components/developer/DeveloperPortalView.jsx": {
-    "mtime": 1794375513.8388603,
-    "seen": 1794378167.72921,
-    "ast_hash": "ef8a60fa3acc2f03ee30d7b79383e1c7",
+    "mtime": 1794611072.926059,
+    "seen": 1794611743.071994,
+    "ast_hash": "248b206045a777491943dc7d92cf1052",
     "semantic_hash": ""
   },
   "src/components/directives/AdminDirectivesModule.jsx": {
@@ -8094,15 +8094,15 @@
     "semantic_hash": ""
   },
   "src/components/payroll/PayrollModule.jsx": {
-    "mtime": 1794557159.22473,
-    "seen": 1794557801.7739239,
-    "ast_hash": "5419d5b9bf09bf7d42608366d192ddf7",
+    "mtime": 1794608793.205823,
+    "seen": 1794611743.0923893,
+    "ast_hash": "0386ddfeaa325359a74306d81f846cf6",
     "semantic_hash": ""
   },
   "src/components/payroll/PayslipPrintModal.jsx": {
-    "mtime": 1794557652.5857713,
-    "seen": 1794557801.7739284,
-    "ast_hash": "f71352b799d6c98fd4be70f42d1c832c",
+    "mtime": 1794608794.280987,
+    "seen": 1794611743.0923934,
+    "ast_hash": "1da75d80b85b46dd27d19029f2118a37",
     "semantic_hash": ""
   },
   "src/components/permissions/EmployeePermissionsManagementModule.jsx": {
@@ -8988,8 +8988,8 @@
     "semantic_hash": ""
   },
   "src/utils/payrollTimelineHelper.js": {
-    "mtime": 1794556974.6167867,
-    "seen": 1794557801.8032987,
+    "mtime": 1794564198.3531744,
+    "seen": 1794611743.1205876,
     "ast_hash": "a9678e6a2e712b498c337a4cc5152c88",
     "semantic_hash": ""
   },
@@ -9060,9 +9060,9 @@
     "semantic_hash": ""
   },
   "src/utils/printHelper.js": {
-    "mtime": 1794557379.1572976,
-    "seen": 1794557801.805524,
-    "ast_hash": "ecfd16653db4d087b0745312d585b9cb",
+    "mtime": 1794607003.8419137,
+    "seen": 1794611743.122529,
+    "ast_hash": "3bdab56bbfdb4a78db4b69d091e48fe2",
     "semantic_hash": ""
   },
   "src/utils/printInquiryReceipt.js": {
@@ -9192,8 +9192,8 @@
     "semantic_hash": ""
   },
   "src/utils/unifiedPayrollEngine.js": {
-    "mtime": 1794556823.3346634,
-    "seen": 1794557801.8092535,
+    "mtime": 1794564203.0239353,
+    "seen": 1794611743.1262772,
     "ast_hash": "7a428a0063bec6298df047e1ea921904",
     "semantic_hash": ""
   },
@@ -12162,9 +12162,9 @@
     "semantic_hash": ""
   },
   "GEMINI.md": {
-    "mtime": 1794557351.4148643,
-    "seen": 1794557801.9234402,
-    "ast_hash": "add52c68236aa5667d6f192be4855cea",
+    "mtime": 1794558315.8288522,
+    "seen": 1794611743.2243273,
+    "ast_hash": "899fbcd05210753522d035933006d9bb",
     "semantic_hash": ""
   },
   "README.md": {
@@ -26376,8 +26376,8 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/core/services/notification_persistence_service.dart": {
-    "mtime": 1794555511.4714808,
-    "seen": 1794557801.6309643,
+    "mtime": 1794564153.167928,
+    "seen": 1794611742.9504619,
     "ast_hash": "2614100f581d45d2682886fa44fbc73a",
     "semantic_hash": ""
   },
@@ -26898,8 +26898,8 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/core/services/shift_persistence_service.dart": {
-    "mtime": 1794556554.5054998,
-    "seen": 1794557801.6317291,
+    "mtime": 1794564156.934886,
+    "seen": 1794611742.9511948,
     "ast_hash": "9cae2924545f5d594a4d1adcadfd88df",
     "semantic_hash": ""
   },
@@ -27027,6 +27027,186 @@
     "mtime": 1794551225.710507,
     "seen": 1794554174.3439293,
     "ast_hash": "cd8118d21ad297d5545c12c6d35fc17d",
+    "semantic_hash": ""
+  },
+  "scripts/test_enterprise_integrity_guards.mjs": {
+    "mtime": 1794611234.703611,
+    "seen": 1794611743.0420334,
+    "ast_hash": "17aa1501738c7038b6b6a6df583cd9ee",
+    "semantic_hash": ""
+  },
+  "server/data-reconciliation-engine.js": {
+    "mtime": 1794610896.1860952,
+    "seen": 1794611743.0512018,
+    "ast_hash": "5ed683eace7fa95495f96a67e0f46b76",
+    "semantic_hash": ""
+  },
+  "server/idempotency-shield.js": {
+    "mtime": 1794610110.4914258,
+    "seen": 1794611743.0517426,
+    "ast_hash": "482bd97e35d1070067ab53c23d03ba85",
+    "semantic_hash": ""
+  },
+  "server/performance-profiler.js": {
+    "mtime": 1794611226.943239,
+    "seen": 1794611743.052097,
+    "ast_hash": "7df7c0572f5274b6c86e096c2a8f9cad",
+    "semantic_hash": ""
+  },
+  "server/transaction-manager.js": {
+    "mtime": 1794610089.8771694,
+    "seen": 1794611743.0544252,
+    "ast_hash": "8b4cd9d0e0f9e34ae9760dd3f4b2db36",
+    "semantic_hash": ""
+  },
+  "server/transactional-outbox.js": {
+    "mtime": 1794610911.6247091,
+    "seen": 1794611743.0544298,
+    "ast_hash": "16d6e51d8dcad4570dda1691c5846082",
+    "semantic_hash": ""
+  },
+  "server/unified-integration-engine.js": {
+    "mtime": 1794611251.852317,
+    "seen": 1794611743.054433,
+    "ast_hash": "2192e158807a9c74844b555aec836422",
+    "semantic_hash": ""
+  },
+  "src/components/developer/EnterpriseApmModule.jsx": {
+    "mtime": 1794611031.9799058,
+    "seen": 1794611743.0719984,
+    "ast_hash": "80b4b2b017906ef73065113e6163ef07",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/00_EXECUTIVE_SUMMARY.md": {
+    "mtime": 1794608080.9483235,
+    "seen": 1794611743.224333,
+    "ast_hash": "7351fc8f884f67ce8e903f27dfefb29c",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/01_CURRENT_ARCHITECTURE_MAP.md": {
+    "mtime": 1794608108.6934671,
+    "seen": 1794611743.2243373,
+    "ast_hash": "6a01a696a602cb8bbe04248b5ea99aa4",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/02_TARGET_ARCHITECTURE.md": {
+    "mtime": 1794608135.2968192,
+    "seen": 1794611743.224341,
+    "ast_hash": "7840a2253010c6c36500254278648a52",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/03_SYSTEM_AND_ENGINES_INVENTORY.md": {
+    "mtime": 1794608166.4370391,
+    "seen": 1794611743.2243447,
+    "ast_hash": "87a611d0ff16151f77ad065ad87c4f7d",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/04_DATABASE_AUDIT.md": {
+    "mtime": 1794608192.159818,
+    "seen": 1794611743.2243483,
+    "ast_hash": "a6d2e350c98a3134cae17d750d517200",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/05_ATOMIC_TRANSACTIONS_AUDIT.md": {
+    "mtime": 1794608216.3901806,
+    "seen": 1794611743.224352,
+    "ast_hash": "f4dcfaaeb12adb7481fb6bd287353b3d",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/06_API_PERFORMANCE_AUDIT.md": {
+    "mtime": 1794608237.437815,
+    "seen": 1794611743.2243552,
+    "ast_hash": "593c0477fb723e9627a94014515be65a",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/07_VPS_INFRASTRUCTURE_AUDIT.md": {
+    "mtime": 1794608256.3197012,
+    "seen": 1794611743.2243583,
+    "ast_hash": "71ddec6c3778122e3b6f4592347d8460",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/08_SYNCHRONIZATION_ENGINE_AUDIT.md": {
+    "mtime": 1794608275.9694674,
+    "seen": 1794611743.224362,
+    "ast_hash": "270715d7dd8108fd6d3b58a1c91ddc56",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/09_FULL_INTEGRATION_MAP.md": {
+    "mtime": 1794608298.8901677,
+    "seen": 1794611743.2243652,
+    "ast_hash": "72ae051d964f86e04f860e6a3fbcf0fd",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/10_FUNCTION_DEPENDENCY_MAP.md": {
+    "mtime": 1794608318.2524486,
+    "seen": 1794611743.2243686,
+    "ast_hash": "0ad8525929ffd7fcb2444a1d75cf8d05",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/11_UI_BUTTONS_AND_WORKFLOWS_AUDIT.md": {
+    "mtime": 1794608337.1683652,
+    "seen": 1794611743.2243721,
+    "ast_hash": "63240c7325dd12d235b34e49cf694662",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/12_SECURITY_AUDIT.md": {
+    "mtime": 1794608356.4758503,
+    "seen": 1794611743.224376,
+    "ast_hash": "cb663dca99d3a7c4bd9bf6e3ea4986dc",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/13_PERFORMANCE_BENCHMARK.md": {
+    "mtime": 1794608373.4678946,
+    "seen": 1794611743.22438,
+    "ast_hash": "f8f4a4b6dface62b6f74c7df7f8666b2",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/14_NETWORK_RESILIENCE_AUDIT.md": {
+    "mtime": 1794608388.3659258,
+    "seen": 1794611743.224383,
+    "ast_hash": "dcb25550e689c0e4e52e0eff288096ae",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/15_CODE_QUALITY_AND_DEAD_CODE.md": {
+    "mtime": 1794608404.3647995,
+    "seen": 1794611743.2243874,
+    "ast_hash": "77ebca2b4b25218b3905fe2682d86e72",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/16_SKILLS_AND_TOOLS_INVENTORY.md": {
+    "mtime": 1794608420.7429025,
+    "seen": 1794611743.2243907,
+    "ast_hash": "79b2318204133a31fce63212cf4418c5",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/17_TESTING_STRATEGY.md": {
+    "mtime": 1794608438.2574697,
+    "seen": 1794611743.224394,
+    "ast_hash": "eeff76f2f3f2a1ebf925e98ecf096c9f",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/18_MONITORING_AND_OBSERVABILITY.md": {
+    "mtime": 1794608454.2445648,
+    "seen": 1794611743.2243974,
+    "ast_hash": "b1323531ad57b3dde58a285531a9092e",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/19_ADVANCED_IMPROVEMENT_PROPOSALS.md": {
+    "mtime": 1794608472.375981,
+    "seen": 1794611743.2244003,
+    "ast_hash": "9950fd007c62b09fae10f20a885502a3",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/20_IMPLEMENTATION_ROADMAP.md": {
+    "mtime": 1794608491.795737,
+    "seen": 1794611743.2244043,
+    "ast_hash": "60bbeb471d0498988d63820f9adb576d",
+    "semantic_hash": ""
+  },
+  "PharmaSystem_HR_Enterprise_Audit/21_RISK_AND_ROLLBACK_PLAN.md": {
+    "mtime": 1794608509.2912145,
+    "seen": 1794611743.2244074,
+    "ast_hash": "2f0a493cbebd0b81b75591a155566cc1",
     "semantic_hash": ""
   },
   "package-lock.json": {
