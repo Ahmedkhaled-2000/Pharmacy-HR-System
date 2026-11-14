@@ -33,6 +33,40 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(BiometricSentinel/DesktopGUI-SystemTray-ZeroConsole-AutoStartup-ZkSoftReboot): Build Dedicated Professional Desktop Application (Pharma Sentinel Pro) with System Tray, Windows Auto-Startup, Zero Black Windows, and Automated Biometric Recovery Protocol:`
+    - **1. بناء تطبيق سطح مكتب رسومي فائق الأناقة (Pharma Sentinel Pro Desktop App):**
+      - إنشاء تطبيق سطح مكتب مخصص في [tools/biometric-sentinel](file:///i:/Project/HR%20last/HR%20New/tools/biometric-sentinel/) مبني على Electron و HTML5 بتصميم عصري (Dark Glassmorphism) يدعم الخطوط العربية الصريحة.
+      - واجهة رسومية تحتوي على 3 بطاقات حالة ذكية بإضاءة ديناميكية (الإنترنت الخارجي WAN، ماكينة البصمة على الشبكة المحلية LAN، والخادم السحابي ADMS).
+      - شريط مقاييس لحظية لعدد مرات الإنعاش الناجحة ومؤقت الفحص الدوري كل 30 ثانية.
+      - سجل أحداث حي (Diagnostic Feed) ملون وفوري يعرض كل فحص وحركة شبكية بدقة.
+    - **2. انعدام الشاشات السوداء تماماً (Zero Black Window Architecture):**
+      - إطلاق التطبيق بنظام النوافذ الصامت بدون فتح أي موجه أوامر أو شاشة سوداء CMD إطلاقاً عبر [launch-silent.vbs](file:///i:/Project/HR%20last/HR%20New/tools/biometric-sentinel/launch-silent.vbs) و [run_biometric_sentinel.vbs](file:///i:/Project/HR%20last/HR%20New/run_biometric_sentinel.vbs).
+      - إنشاء اختصار رسمي على سطح المكتب للمستخدم: `C:\Users\Ahmed Khaled\Desktop\Pharma_Sentinel.lnk`.
+    - **3. التشغيل في الخلفية والتصغير بجوار الساعة (Windows System Tray & Notifications):**
+      - دعم كامل لشريط المهام (System Tray) بأيقونة حية وقائمة كليك يمين متكاملة (فتح لوحة التحكم، إنعاش فوري، فحص شامل، إغلاق).
+      - التصغير الصامت بجوار الساعة عند النقر على زر الإغلاق مع تفعيل إشعارات الويندوز الرسمية (Windows Toast Notifications).
+    - **4. الإقلاع التلقائي مع فتح الويندوز (Windows Auto-Startup on Reboot):**
+      - تسجيل البرنامج رسمياً في سجل ويندوز `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` تحت اسم `PharmaBiometricSentinel` مع بارامتر `--hidden` ليعمل في الخلفية تلقائياً عند فتح الكمبيوتر.
+      - إضافة اختصار احتياطي في مجلد بدء تشغيل المستخدم (`Startup Folder`).
+    - **5. محرك الإنعاش الآلي لماكينات ZKTeco MB20 (UDP/TCP Port 4370):**
+      - بناء محرك بروتوكول ZKTeco Standalone في [engine/zk-protocol.cjs](file:///i:/Project/HR%20last/HR%20New/tools/biometric-sentinel/engine/zk-protocol.cjs) يقوم بإرسال أوامر `CMD_CONNECT` و `CMD_RESTART` برمجياً.
+      - عند عودة الإنترنت وتجمد الماكينة على السيرفر، يرسل الحارس نبضة إنعاش وإعادة تشغيل برمجية للماكينة في 10 ثوانٍ فتعود للاتصال بالسيرفر فوراً دون لمس الراوتر!
+  - `Fix(PharmaEmployeeApp/OfflineSyncDioUriResolutionAndBranchPrivilegeGuard): Full-Stack Master Fix for App Sync Outbox Freezing, Dio URL Dropping, 405 Method Not Allowed Resolution, Server Branch Privilege Guard for Admins, 409 State Reconciliation, and Multi-Target Release APK Deployment:`
+    - **1. تشخيص واستئصال أسباب فشل المزامنة الأربعة من الجذور (Root Causes Diagnosed & Resolved):**
+      - **أ. مشكلة إسقاط مسار `/api` في مكتبة Dio (Dio URI Path Drop Bug):** في Dart/Dio، عند وجود `baseUrl = 'https://.../api'` بدون شرطة مائلة نهائية واستدعاء أي مسار يبدأ بشرطة مائلة (`/punches/record` أو `/settings`)، يتم حل الرابط وفق معيار RFC 3986 على جذر النطاق `https://.../punches/record` مما يسقط جزء `/api` تماماً. خادم Nginx يوجه المسارات غير البادئة بـ `/api/` إلى ملفات الواجهة الساكنة ويرجع `405 Not Allowed` لطلبات الـ POST.
+      - **ب. الإصلاح الجذري في [api_client.dart](file:///i:/Project/HR%20last/HR%20New/pharma_employee_app/lib/core/network/api_client.dart):** ضبط `defaultBaseUrl` ليتنهي حتماً بـ `api/`، ودالة `sanitizePath` الذكية التي تنقي المسارات من أي شرطات مائلة مكررة أو بادئة لضمان عدم استبدال `/api/` مطلقاً، وتثبيت الرابط في الـ Interceptor قبل إرسال أي طلب شبكي.
+      - **ج. تدريع حارس صلاحيات الفروع بالسيرفر [server/hr-backend.js](file:///i:/Project/HR%20last/HR%20New/server/hr-backend.js) (Branch Access Guard Exemption):** الموظف أحمد خالد (كود 00) هو المدير العام والمالك (Owner)، وكان الحارس يرفض تسجيل البصمة بفرع الكشك بكود `403 Forbidden` لعدم وجود الفرع ببروفايله. تم تزويد السيرفر بحصانة المستخدمين المتميزين `isPrivilegedBranchUser` (كود 00، المالك، الإدارة، أو صلاحية جميع الفروع) للسماح بتسجيل الحضور في كافة الفروع دون حظر.
+      - **د. التثبيت المزدوج لمسارات Express (Dual-Mount Architecture):** تسجيل مسارات الـ API الحساسة (`/api/punches/record` و `/punches/record`، و `/api/settings` و `/settings`، و `/api/faces` و `/faces`) بالباك إند كخط دفاع إضافي يمنع أي رفض حتى لو أرسل عميل قديم طلباً دون بادئة `/api/`.
+      - **هـ. معالجة طابور المزامنة التلقائي [offline_sync_engine.dart](file:///i:/Project/HR%20last/HR%20New/pharma_employee_app/lib/core/services/offline_sync_engine.dart):** التمييز الدقيق بين انقطاع الإنترنت الفعلي (Timeouts / ConnectionError) وبين استجابات السيرفر المنطقية (4xx/5xx). والتعامل الذكي مع كود 409 (الحركات المسجلة أو المنتهية مسبقاً) باعتبارها منجزة وحذفها من الطابور فوراً، ومنع تجمد الطابور عند حدوث خطأ دائم لعنصر واحد.
+      - **و. تحسين واجهة الطابور [offline_outbox_sheet.dart](file:///i:/Project/HR%20last/HR%20New/pharma_employee_app/lib/presentation/widgets/offline_outbox_sheet.dart):** إبراز رسائل أخطاء السيرفر العربية بدقة دون اقتصارها على وسم "انقطاع الشبكة" وتوسيع مساحة عرض الخطأ لسطرين واضحين.
+    - **2. التحقق والاختبارات الشاملة (100% Verification):**
+      - اجتياز اختبارات مطابقة المسارات الجديدة: `test/api_sync_test.dart` (3 / 3 PASSED).
+      - اجتياز اختبارات محرك الأوفلاين: `test/offline_sync_and_persistence_test.dart` (6 / 6 PASSED).
+      - اجتياز اختبارات المصادقة: `test/auth_repository_test.dart` (2 / 2 PASSED).
+      - اجتياز اختبارات الرصانة الحسابية الـ 41 كاملة: `scripts/test_calculation_engines_rigor.mjs` (41 / 41 PASSED).
+      - اجتياز اختبار مطابقة الشاشات الأربعة لجميع الـ 31 موظفاً بنسبة 100%: `scripts/verify_all_screens_complete.mjs` (31 / 31 EMPLOYEES HAVE 100% PARITY ACROSS ALL 4 SCREENS!).
+    - **3. بناء وتوزيع حزمة الـ APK المحدثة (Flutter 3.47.8 Release):**
+      - بناء ملف `app-release.apk` (146.3 MB) بنجاح وتوزيعه فورياً إلى سطح المكتب ومجلد المشروع ومجلدات التنزيل `public/downloads` و `dist/downloads`.
   - `Perf(MasterSuite/ZeroLagFullStackOptimization-MicrosecondCache-CSSDeBloat-ProgressiveHydration-Parity100): Comprehensive Master UI Performance Optimization, Eradication of Freezing on Clicks & Modals, Microsecond Payroll Cache, Stable AppRoutes Methods, Progressive Modal Hydration, and Live VPS Production Deployment:`
     - **1. تشخيص واقتلاع أسباب تجمد الواجهة من الجذور (6 Root Causes Eradicated):**
       - **أ. كاش ذري لحظي لحسابات الرواتب (`computeEmpSummary Fast Cache`):** إضافة `empSummaryFastCacheRef` في [DataContext.jsx](file:///i:/Project/HR%20last/HR%20New/src/context/DataContext.jsx) بمفتاح تركيبي سريع (`${empId}_${month}_${branch}_${dataVersion}`). يتحقق الكاش في **0.001ms** من وجود النتيجة قبل الدخول في محرك الحسابات الثقيل (1,000 سطر)، مما خفض زمن حساب رواتب الـ 31 موظفاً من ~650ms إلى أقل من **1ms**!
