@@ -1624,7 +1624,12 @@ export function DataProvider({ children, showToast = () => { } }) {
       const hasShift = (state.shifts || []).some(s => {
         if (!s || s.date !== dateStr) return false;
         if (s.isCancelled || s.status === 'cancelled' || s.isRejectedPhoto || s.status === 'rejected_photo') return false;
-        if (typeof s.statusLabel === 'string' && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('مرفوض'))) return false;
+        if (typeof s.statusLabel === 'string') {
+          const isOvertimeOnlyRejection = s.rejectedOvertime === true || s.statusLabel.includes('إضافي مرفوض') || s.statusLabel.includes('حضور معتمد');
+          if (!isOvertimeOnlyRejection && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('رفض الصورة') || s.statusLabel.includes('بصمة ملغاة') || s.statusLabel === 'مرفوض' || s.status === 'rejected')) {
+            return false;
+          }
+        }
         const matchEmp = String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode || s.employeeId) === empCodeStr);
         if (!matchEmp) return false;
         const effHours = getEffectiveShiftHours(s, state);
@@ -2061,7 +2066,12 @@ export function DataProvider({ children, showToast = () => { } }) {
       const bShiftsRaw = empShiftsPool.filter(s => {
         if (!s) return false;
         if (s.status === 'cancelled' || s.status === 'rejected' || s.status === 'rejected_photo' || s.isRejectedPhoto || s.isCancelled || s.rejected) return false;
-        if (typeof s.statusLabel === 'string' && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('مرفوض'))) return false;
+        if (typeof s.statusLabel === 'string') {
+          const isOvertimeOnlyRejection = s.rejectedOvertime === true || s.statusLabel.includes('إضافي مرفوض') || s.statusLabel.includes('حضور معتمد');
+          if (!isOvertimeOnlyRejection && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('رفض الصورة') || s.statusLabel.includes('بصمة ملغاة') || s.statusLabel === 'مرفوض')) {
+            return false;
+          }
+        }
         if (!isEmpMatch(s.employeeId, s.employeeCode)) return false;
         if (!effectiveFilterFn(s.date)) return false;
         if (s.branchId) {
@@ -2554,7 +2564,12 @@ export function DataProvider({ children, showToast = () => { } }) {
         .filter(s => {
           if (!s || !s.date) return false;
           if (s.status === 'cancelled' || s.status === 'rejected' || s.status === 'rejected_photo' || s.isCancelled || s.rejected || s.isRejectedPhoto) return false;
-          if (typeof s.statusLabel === 'string' && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('مرفوض'))) return false;
+          if (typeof s.statusLabel === 'string') {
+            const isOvertimeOnlyRejection = s.rejectedOvertime === true || s.statusLabel.includes('إضافي مرفوض') || s.statusLabel.includes('حضور معتمد');
+            if (!isOvertimeOnlyRejection && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('رفض الصورة') || s.statusLabel.includes('بصمة ملغاة') || s.statusLabel === 'مرفوض')) {
+              return false;
+            }
+          }
           if (!isEmpMatch(s.employeeId, s.employeeCode)) return false;
           if (!effectiveFilterFn(s.date)) return false;
           return getEffectiveShiftHours(s, state) > 0 || (s.timeIn && s.timeOut);
@@ -2635,19 +2650,18 @@ export function DataProvider({ children, showToast = () => { } }) {
     }
 
     // بدل الحضور اليومي (مع استبعاد أي ورديات ملغاة أو مرفوضة من احتساب الحضور)
-    const allEmployeeShifts = empShiftsPool.filter(s =>
-      s &&
-      s.status !== 'cancelled' &&
-      s.status !== 'rejected' &&
-      s.status !== 'rejected_photo' &&
-      !s.isRejectedPhoto &&
-      !s.isCancelled &&
-      !s.rejected &&
-      !(typeof s.statusLabel === 'string' && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('مرفوض'))) &&
-      (String(s.employeeId) === String(empId) || (emp.code && String(s.employeeCode || s.employeeId) === String(emp.code))) &&
-      effectiveFilterFn(s.date) &&
-      (s.timeIn || s.checkIn || getEffectiveShiftHours(s, state) > 0)
-    );
+    const allEmployeeShifts = empShiftsPool.filter(s => {
+      if (!s || s.status === 'cancelled' || s.status === 'rejected' || s.status === 'rejected_photo' || s.isRejectedPhoto || s.isCancelled || s.rejected) return false;
+      if (typeof s.statusLabel === 'string') {
+        const isOvertimeOnlyRejection = s.rejectedOvertime === true || s.statusLabel.includes('إضافي مرفوض') || s.statusLabel.includes('حضور معتمد');
+        if (!isOvertimeOnlyRejection && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('رفض الصورة') || s.statusLabel.includes('بصمة ملغاة') || s.statusLabel === 'مرفوض')) {
+          return false;
+        }
+      }
+      return (String(s.employeeId) === String(empId) || (emp.code && String(s.employeeCode || s.employeeId) === String(emp.code))) &&
+        effectiveFilterFn(s.date) &&
+        (s.timeIn || s.checkIn || getEffectiveShiftHours(s, state) > 0);
+    });
 
     const firstBranchByDate = {};
     allEmployeeShifts.forEach(s => {

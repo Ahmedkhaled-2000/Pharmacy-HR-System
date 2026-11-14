@@ -1477,7 +1477,8 @@ export default function EmployeePortalView({
       if (!s) return false;
       if (s.status === 'cancelled' || s.isCancelled) return false;
       const isRejectedPhoto = s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة'));
-      if (!isRejectedPhoto && (s.status === 'rejected' || s.rejected || (typeof s.statusLabel === 'string' && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('مرفوض'))))) {
+      const isOvertimeOnlyRejection = s.rejectedOvertime === true || (typeof s.statusLabel === 'string' && (s.statusLabel.includes('إضافي مرفوض') || s.statusLabel.includes('حضور معتمد')));
+      if (!isRejectedPhoto && !isOvertimeOnlyRejection && (s.status === 'rejected' || s.rejected || (typeof s.statusLabel === 'string' && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('بصمة ملغاة') || s.statusLabel === 'مرفوض')))) {
         return false;
       }
       const sEmpId = String(s.employeeId || '');

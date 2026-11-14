@@ -2,3 +2,4 @@
 Pre-flight: no shared interfaces
 
 Task 1: complete (Roster SSOT Sovereignty: periodEngine, payrollTimelineHelper, DataContext -> scripts/test_roster_ssot_sovereignty.mjs PASSED)
+Task 2: complete (Shift Status Immunity: DataContext, AttendancePunchesModal, EmployeePortalView -> scripts/test_shift_status_immunity.mjs PASSED)
