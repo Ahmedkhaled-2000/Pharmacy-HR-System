@@ -358,6 +358,7 @@ export function useRealtimeSync(props = {}) {
 
         const remoteMap = new Map((remoteList || []).map(r => [String(r?.[idField] || ''), r]));
         const res = [...(remoteList || [])];
+        const resIndexMap = new Map(res.map((r, i) => [String(r?.[idField] || ''), i]));
 
         const TERMINAL_STATUSES = new Set(['approved', 'rejected', 'paid', 'partial', 'cancelled', 'completed', 'waived']);
 
@@ -383,8 +384,8 @@ export function useRealtimeSync(props = {}) {
               (hasLocBranch && !hasRemBranch && !isRemTerminal) ||
               (locTime > remTime);
             if (shouldLocalWin) {
-              const idx = res.findIndex(r => String(r?.[idField] || '') === locId);
-              if (idx >= 0) res[idx] = loc;
+              const idx = resIndexMap.get(locId);
+              if (idx !== undefined && idx >= 0) res[idx] = loc;
             }
           }
         }
@@ -509,7 +510,7 @@ export function useRealtimeSync(props = {}) {
       const isVisible = typeof document !== 'undefined' ? document.visibilityState === 'visible' : true;
       const isSocketLive = Boolean(getSocket?.()?.connected);
       // ⚡ تجميد الاستقصاء المتكرر (Dormant Polling) أثناء استقرار اتصال الـ WebSocket لخفض استهلاك السيرفر بنسبة 90%
-      let delay = customDelay !== null ? customDelay : (isSocketLive ? 45000 : (isVisible ? 3500 : 25000));
+      let delay = customDelay !== null ? customDelay : (isSocketLive ? 45000 : (isVisible ? 15000 : 30000));
 
       if (customDelay === null && pollFailures > 0) {
         delay = Math.min(30000, 4000 * Math.pow(1.3, Math.min(pollFailures, 4)));

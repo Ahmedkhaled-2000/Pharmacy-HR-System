@@ -258,6 +258,12 @@ function RequestsModule({
   const [filterBranch, setFilterBranch] = useState('all');
   const [filterDate, setFilterDate] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const PAGE_SIZE = 50;
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [inboxTab, filterType, filterStatus, filterEmp, filterBranch, searchQuery]);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [previewModalReq, setPreviewModalReq] = useState(null);
 
@@ -954,6 +960,10 @@ function RequestsModule({
   const filteredRequests = useMemo(() => {
     return requests.filter((r) => {
       if (!r) return false;
+      // استبعاد طلبات تعديل بصمة جهاز البصمة (الكشف الذكي) نهائياً
+      if (r.type === 'device_punch_mapping' || r.type === 'تعديل بصمه جهاز البصمه' || r.type === 'تعديل بصمة جهاز البصمة' || (r.id && String(r.id).startsWith('req_dev_punch_'))) {
+        return false;
+      }
 
       // Filter by Modern Inbox Tab (All, Pending, Approved, Rejected, Outbox)
       if (inboxTab !== 'all') {
@@ -1134,6 +1144,13 @@ function RequestsModule({
       totalCount: scopedTotal
     };
   }, [requests, filterType, filterEmp, filterBranch, searchQuery, state.employees, filterDate, filterMode, customFrom, customTo, filterFn]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRequests.length / PAGE_SIZE));
+  const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
+  const paginatedRequests = useMemo(() => {
+    const start = (safeCurrentPage - 1) * PAGE_SIZE;
+    return filteredRequests.slice(start, start + PAGE_SIZE);
+  }, [filteredRequests, safeCurrentPage, PAGE_SIZE]);
 
   // Bulk Selection Handlers
   const handleToggleSelectAll = () => {
@@ -4707,7 +4724,7 @@ function RequestsModule({
             <option value="shift_adjustment">⏱️ تعديلات الشفتات والمواعيد</option>
             <option value="roster_edit">📅 تعديلات الجداول الشهرية</option>
             <option value="biometric">📸 اعتمادات البصمة والكشك (AI)</option>
-            <option value="device_punch_mapping">📟 تعديل بصمه جهاز البصمه (كشف ذكي)</option>
+            
             <option value="expense">📑 فواتير ومصروفات الفروع</option>
             <option value="recruitment_need">👥 طلبات احتياج توظيف للفروع</option>
             <option value="comp_off">🛋️ إجازات بدل الراحة والتشغيل</option>
@@ -4813,7 +4830,7 @@ function RequestsModule({
             {filteredRequests.length === 0 ? (
               <tr><td colSpan="7" style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>لا توجد طلبات تطابق خيارات التصفية.</td></tr>
             ) : (
-              filteredRequests.map((req) => {
+              paginatedRequests.map((req) => {
                 const isOldProcessed = req.status === 'approved' || req.status === 'rejected';
 
                 return (
@@ -5095,6 +5112,49 @@ function RequestsModule({
         </table>
       </div>
 
+      {/* ── شريط التنقل بين الصفحات لمنع تجمد الواجهة (Pagination Bar) ── */}
+      {filteredRequests.length > PAGE_SIZE && (
+        <div style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          padding: '12px 18px',
+          background: 'var(--surface, #ffffff)',
+          borderTop: '1px solid var(--border, #e2e8f0)',
+          borderRadius: '0 0 12px 12px',
+          flexWrap: 'wrap',
+          gap: '12px',
+          marginTop: '4px'
+        }}>
+          <div style={{ fontSize: '13px', color: 'var(--text-secondary, #64748b)', fontWeight: 600 }}>
+            عرض {((safeCurrentPage - 1) * PAGE_SIZE) + 1} إلى {Math.min(safeCurrentPage * PAGE_SIZE, filteredRequests.length)} من إجمالي {filteredRequests.length} طلب
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={safeCurrentPage <= 1}
+              onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
+              style={{ padding: '6px 14px', fontSize: '13px', fontWeight: 700, cursor: safeCurrentPage <= 1 ? 'not-allowed' : 'pointer' }}
+            >
+              ◀ السابق
+            </button>
+            <span style={{ fontSize: '13px', fontWeight: 800, color: 'var(--text, #0f172a)', padding: '0 8px' }}>
+              صفحة {safeCurrentPage} من {totalPages}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={safeCurrentPage >= totalPages}
+              onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
+              style={{ padding: '6px 14px', fontSize: '13px', fontWeight: 700, cursor: safeCurrentPage >= totalPages ? 'not-allowed' : 'pointer' }}
+            >
+              التالي ▶
+            </button>
+          </div>
+        </div>
+      )}
+
       {previewModalReq && (() => {
         const empObj = employees.find(e => String(e.id) === String(previewModalReq.employeeId) || (previewModalReq.employeeCode && String(e.code) === String(previewModalReq.employeeCode)));
         const branches = state.branches || [];
@@ -5104,11 +5164,11 @@ function RequestsModule({
 
         // Calculate leave days count accurately (Universal SSOT Kernel)
         const calculateLeaveDays = () => {
-          if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
-          if (previewModalReq.days) return parseFloat(previewModalReq.days);
           if (previewModalReq.startDate && previewModalReq.endDate) {
             return calculateInclusiveLeaveDays(previewModalReq.startDate, previewModalReq.endDate);
           }
+          if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
+          if (previewModalReq.days) return parseFloat(previewModalReq.days);
           return 1;
         };
 

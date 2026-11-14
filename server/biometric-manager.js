@@ -3163,62 +3163,13 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             }
           }
 
-          // 📋 إدراج أو تحديث طلب "تعديل بصمه جهاز البصمه" في قائمة الطلبات (Requests)
-          const existingPendingReqIdx = currentRequests.findIndex(r => 
-            r && (r.type === 'device_punch_mapping' || r.type === 'تعديل بصمه جهاز البصمه') && 
-            r.status === 'pending' && 
-            String(r.pin) === String(pin) && 
-            r.deviceSerial === sn && 
-            r.date === datePart
-          );
-
-          const reqData = {
-            id: existingPendingReqIdx >= 0 ? currentRequests[existingPendingReqIdx].id : `req_dev_punch_${sn}_${pin}_${punchEpoch || Date.now()}`,
-            type: 'device_punch_mapping',
-            title: 'تعديل بصمه جهاز البصمه',
-            subTitle: `بصمة جهاز غير معرفة: PIN ${pin} - جهاز ${devObj?.device_name || sn}`,
-            employeeId: candidateEmp?.id || null,
-            employeeName: candidateEmp?.name || 'موظف غير محدد (كشف ذكي)',
-            employeeCode: candidateEmp?.code || null,
-            branchId: physicalBranchId || devObj?.branch_id || null,
-            branchName: physicalBranchName || devObj?.branch_name || 'فرع غير محدد',
-            deviceSerial: sn,
-            deviceName: devObj?.device_name || sn,
-            pin: String(pin),
-            punchTime: `${datePart} ${timePart}`,
-            date: datePart,
-            time: timePart,
-            verifyType,
-            candidateEmployee: candidateEmp ? {
-              id: candidateEmp.id,
-              name: candidateEmp.name,
-              code: candidateEmp.code,
-              branchId: candidateEmp.branchId,
-              confidence: candidateConfidence,
-              reason: candidateReason,
-              suggestedAction: candidateAction
-            } : null,
-            status: 'pending',
-            createdAt: existingPendingReqIdx >= 0 ? currentRequests[existingPendingReqIdx].createdAt : new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          };
-
-          if (existingPendingReqIdx >= 0) {
-            currentRequests[existingPendingReqIdx] = reqData;
-          } else {
-            currentRequests.unshift(reqData);
-          }
-
-          // بث تنبيه فوري للإدارة لربط الـ PIN بالموظف
-          io.emit('request:created', reqData);
-          io.emit('requests:updated', currentRequests);
+          // تم إيقاف توليد طلبات "تعديل بصمة جهاز البصمة" تلقائياً
           io.emit('biometric:unmapped_punch', {
             serialNumber: sn,
             pin,
             dateTime: `${datePart} ${timePart}`,
             verifyType,
-            deviceName: devObj?.device_name || sn,
-            candidateEmployee: reqData.candidateEmployee
+            deviceName: devObj?.device_name || sn
           });
 
           processedCount++;
@@ -8564,89 +8515,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         const branchId = row.branch_id || row.dev_branch_id;
         const branchName = row.dev_branch_name || 'فرع غير محدد';
 
-        // تحقق من عدم وجود طلب مسبق لهذا الـ PIN والجهاز والتاريخ
-        const exists = currentRequests.some(r =>
-          r && (r.type === 'device_punch_mapping' || r.type === 'تعديل بصمه جهاز البصمه') &&
-          String(r.pin) === pin &&
-          r.deviceSerial === sn &&
-          r.date === punchDate
-        );
-        if (exists) continue;
-
-        // Auto-Heuristic
-        const branchEmployees = employees.filter(e =>
-          e && (
-            String(e.branchId) === String(branchId) ||
-            (Array.isArray(e.branches) && e.branches.some(b => String(b) === String(branchId))) ||
-            e.isFloating ||
-            String(e.branchId) === 'floating' ||
-            String(e.branchId) === 'all'
-          )
-        );
-
-        let candidateEmp = null;
-        let candidateConfidence = 'low';
-        let candidateReason = 'لا يوجد موظف متطابق تلقائياً في الفرع';
-        let candidateAction = 'check_out';
-
-        // 1. هل الموظف نشط حالياً بالفرع بدون انصراف؟ (أعلى ثقة)
-        const activeCand = branchEmployees.find(e => {
-          const keys = [e.id, String(e.id), e.code ? String(e.code) : null].filter(Boolean);
-          return keys.some(k => currentActiveShifts[k]);
-        });
-
-        if (activeCand) {
-          const actKey = [activeCand.id, String(activeCand.id), activeCand.code ? String(activeCand.code) : null].find(k => currentActiveShifts[k]);
-          const actShift = currentActiveShifts[actKey];
-          candidateEmp = activeCand;
-          candidateConfidence = 'high';
-          candidateReason = `الموظف لديه وردية عمل نشطة حالياً في نفس الفرع بدأت الساعة ${actShift?.timeIn || '—'} بدون تسجيل انصراف`;
-          candidateAction = 'check_out';
-        } else {
-          // 2. فحص كود الموظف
-          const codeCand = branchEmployees.find(e => String(e.code) === pin || String(e.code).endsWith(pin));
-          if (codeCand) {
-            candidateEmp = codeCand;
-            candidateConfidence = 'high';
-            candidateReason = `تطابق رقم PIN الماكينة (${pin}) مع كود الموظف (${codeCand.code})`;
-            candidateAction = 'check_in';
-          }
-        }
-
-        const newReq = {
-          id: `req_dev_punch_${sn}_${pin}_${pDate.getTime()}_${Math.random().toString(36).slice(2, 6)}`,
-          type: 'device_punch_mapping',
-          title: 'تعديل بصمه جهاز البصمه',
-          subTitle: `بصمة جهاز غير معرفة: PIN ${pin} - جهاز ${row.device_name || sn}`,
-          employeeId: candidateEmp?.id || null,
-          employeeName: candidateEmp?.name || 'موظف غير محدد (كشف ذكي)',
-          employeeCode: candidateEmp?.code || null,
-          branchId: branchId || null,
-          branchName: branchName,
-          deviceSerial: sn,
-          deviceName: row.device_name || sn,
-          pin: pin,
-          punchTime: `${punchDate} ${punchTime}`,
-          date: punchDate,
-          time: punchTime,
-          verifyType: row.verify_type || 'FINGERPRINT',
-          candidateEmployee: candidateEmp ? {
-            id: candidateEmp.id,
-            name: candidateEmp.name,
-            code: candidateEmp.code,
-            branchId: candidateEmp.branchId,
-            confidence: candidateConfidence,
-            reason: candidateReason,
-            suggestedAction: candidateAction
-          } : null,
-          status: 'pending',
-          createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        };
-
-        currentRequests.unshift(newReq);
-        stateChanged = true;
-        createdCount++;
+        // تم إيقاف توليد طلبات تعديل بصمة جهاز البصمة (الكشف الذكي) نهائياً
+        continue;
       }
 
       if (stateChanged) {
