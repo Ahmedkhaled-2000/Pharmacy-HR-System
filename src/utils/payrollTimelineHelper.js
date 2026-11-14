@@ -490,11 +490,11 @@ export function buildEmployeeMonthTimeline({
         otStatus: 'none',
         totalHours: 0,
         totalShiftHours: 0,
-        earnings: -dailyRate,
+        earnings: 0,
         typeLabel: '🚫 غياب بدون إذن رسمي',
         statusLabel: '🚫 غياب بدون إذن رسمي',
-        financialStatus: `مخصوم (-${fmt(dailyRate)} ج.م)`,
-        effectLabel: `مخصوم (-${fmt(dailyRate)} ج.م)`,
+        financialStatus: 'غير مدفوع (0 س / 0.00 ج.م)',
+        effectLabel: 'غير مدفوع (0 س / 0.00 ج.م)',
         effectColor: '#dc2626',
         reason: daySched?.isSwapped
           ? `غياب عن وردية متبدلة معتمدة (${shiftTime}) لتغطية ${daySched.swappedWithName || 'الزميل'}`

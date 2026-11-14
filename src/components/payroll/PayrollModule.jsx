@@ -882,14 +882,14 @@ function PayrollModule({
                   </div>
                 )}
 
-                {empSum.absenceDeduction > 0 && (
+                {(empSum.absenceDaysCount > 0 || empSum.absenceDeduction > 0) && (
                   <div style={{ background: '#fef2f2', padding: '14px', borderRadius: '10px', border: '1px solid #fecaca' }}>
-                    <span style={{ fontSize: '12px', color: '#991b1b' }}>🚫 خصومات الغياب بدون إذن</span>
+                    <span style={{ fontSize: '12px', color: '#991b1b' }}>🚫 الغياب بدون إذن (غير مدفوع)</span>
                     <h4 style={{ margin: '4px 0 0 0', color: '#dc2626' }}>
-                      -{fmt(empSum.absenceDeduction)} ج.م
+                      عدد {empSum.absenceDaysCount} يوم غياب
                     </h4>
                     <div style={{ fontSize: '11px', color: '#7f1d1d', marginTop: '2px' }}>
-                      عدد {empSum.absenceDaysCount} يوم غياب
+                      غير مدفوع (0 ساعة عمل / 0.00 ج.م خصم إضافي)
                     </div>
                   </div>
                 )}

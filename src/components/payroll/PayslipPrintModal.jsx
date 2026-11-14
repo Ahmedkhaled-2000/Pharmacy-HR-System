@@ -427,10 +427,10 @@ export default function PayslipPrintModal({
   const absenceItem = absenceDaysCount > 0 ? [{
     id: 'absence_summary',
     date: `${month} (غيابات الشهر)`,
-    typeLabel: '🚫 غياب بدون إذن رسمي',
+    typeLabel: '🚫 غياب بدون إذن رسمي (غير مدفوع)',
     amount: absenceDeductionTotal,
     isPositive: false,
-    details: `خصم عدد (${absenceDaysCount}) يوم غياب بدون إذن عن الورديات بسعر اليوم (${fmt(dailyRate)} ج.م)`,
+    details: `عدد (${absenceDaysCount}) يوم غياب بدون إذن عن الورديات (غير مدفوع الأجر - 0 س)`,
     color: '#b91c1c'
   }] : [];
 
@@ -789,8 +789,8 @@ export default function PayslipPrintModal({
           dateRangeLabel: `${arabicWeekday(dateStr)} ${dateStr}`,
           dayName: arabicWeekday(dateStr),
           scheduledShift: `${shiftTime}${daySched.isSwapped ? ` (بديل عن ${daySched.swappedWithName || 'الزميل'})` : ''}${shiftBranch ? ` (${shiftBranch})` : ''}`,
-          deductionAmt: dailyRate,
-          effectLabel: `🔴 مخصوم (-${fmt(dailyRate)} ج.م)`,
+          deductionAmt: 0,
+          effectLabel: 'غير مدفوع (0 س / 0.00 ج.م)',
           effectColor: '#dc2626',
           reason: daySched.isSwapped ? `غياب عن وردية متبدلة معتمدة لتغطية ${daySched.swappedWithName || 'الزميل'}` : 'غياب بدون إذن رسمي / عدم تسجيل بصمة حضور أو تقديم طلب إجازة'
         });
@@ -799,7 +799,7 @@ export default function PayslipPrintModal({
   }
 
   const totalAbsenceDaysCount = isFlexibleEmp ? 0 : (summary.absenceDaysCount !== undefined ? summary.absenceDaysCount : absenceDayItems.length);
-  const totalAbsenceDeductionAmt = isFlexibleEmp ? 0 : (summary.absenceDeduction !== undefined ? summary.absenceDeduction : Math.round(totalAbsenceDaysCount * dailyRate * 100) / 100);
+  const totalAbsenceDeductionAmt = 0;
 
   if (!isFlexibleEmp && absenceDayItems.length === 0 && totalAbsenceDaysCount > 0) {
     for (let i = 0; i < totalAbsenceDaysCount; i++) {
@@ -809,8 +809,8 @@ export default function PayslipPrintModal({
         dateRangeLabel: `يوم غياب مسجل بالشهر (#${i + 1})`,
         dayName: 'غياب',
         scheduledShift: 'وردية عمل مجدولة',
-        deductionAmt: dailyRate,
-        effectLabel: `🔴 مخصوم (-${fmt(dailyRate)} ج.م)`,
+        deductionAmt: 0,
+        effectLabel: 'غير مدفوع (0 س / 0.00 ج.م)',
         effectColor: '#dc2626',
         reason: 'غياب بدون إذن رسمي مسجل في نظام المرتبات'
       });
@@ -1742,7 +1742,7 @@ export default function PayslipPrintModal({
                     🚫 رابعاً: سجل أيام الغياب غير المبرر عن العمل ({absenceDayItems.length} يوم)
                   </h4>
                   <span style={{ fontSize: '10.5px', color: '#b91c1c', fontWeight: 'bold', background: '#fee2e2', padding: '2px 8px', borderRadius: '4px' }}>
-                    إجمالي خصم الغياب: -{fmt(totalAbsenceDeductionAmt)} ج.م ({totalAbsenceDaysCount} يوم)
+                    إجمالي الغياب: {totalAbsenceDaysCount} يوم (غير مدفوع - 0 س / 0.00 ج.م)
                   </span>
                 </div>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', textAlign: 'center' }}>

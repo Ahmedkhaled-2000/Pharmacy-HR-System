@@ -2189,7 +2189,8 @@ export function DataProvider({ children, showToast = () => { } }) {
       const isPrimaryBranch = isBranchMatch(emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId), bObj);
       if (!isFlexibleSchedule && (isPrimaryBranch || (!isTargetFilterActive && bId === branches[0]?.branchId))) {
         absenceDaysCount = getAbsenceDaysCount(empId, monthStr);
-        absenceDeduction = absenceDaysCount * dailyRate;
+        // 🛡️ سياسة الغياب بدون إذن: يُسجل اليوم 0 ساعة عمل مدفوعة و 0 خصم مالي بالسالب
+        absenceDeduction = 0;
         totalAbsenceDaysCount += absenceDaysCount;
         totalAbsenceDeduction += absenceDeduction;
       }
