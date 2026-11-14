@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, getEmpDisplayName, isEmployeeActive, parseAnnualLeaveBalance, normalizeState } from '../../utils/formatters';
 import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 import { loadExcelJS, mergedTitle, tableHeaderRow, dataRow } from '../../utils/excelExport';
-import { apiSubmitRequestAtomic } from '../../utils/apiClient';
+import { apiSubmitRequestAtomic, apiHardDeleteEntity } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
 
 const LEAVE_TYPES = [
@@ -247,99 +247,157 @@ export default function LeavesTrackingModule({
       : '';
     const confirmPrompt = isSpecificBranchCancel
       ? `⚠️ هل أنت متأكد من رغبتك في إلغاء هذه الإجازة المعتمدة (${leaveLabel}) من فرع (${cancelBranchName}) فقط للفترة (${datesStr}) للموظف (${getEmpDisplayName(targetEmp)})؟\nستظل الإجازة سارية في الفروع الأخرى إن وجدت.`
-      : `⚠️ هل أنت متأكد من رغبتك في إلغاء هذه الإجازة المعتمدة (${leaveLabel}) للفترة (${datesStr}) للموظف (${getEmpDisplayName(targetEmp)})؟\nسيتم إلغاؤها فورياً وتحديث محرك الرواتب وساعات العمل.`;
+      : `⚠️ هل أنت متأكد من رغبتك في إلغاء وحذف هذه الإجازة المعتمدة (${leaveLabel}) للفترة (${datesStr}) للموظف (${getEmpDisplayName(targetEmp)})؟\nسيتم حذفها وإلغاؤها فورياً وتحديث محرك الرواتب وساعات العمل.`;
 
     if (!window.confirm(confirmPrompt)) {
       return;
     }
 
     const nowIso = new Date().toISOString();
-    const leaveId = String(leaveItem.id);
-    const empIdStr = String(targetEmp.id);
-    const daysCount = parseFloat(leaveItem.daysCount || leaveItem.days || 1) || 1;
+    const leaveId = String(leaveItem.id || '');
+    const rawId = leaveId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+    const empIdStr = String(targetEmp.id || '').trim();
+    const empCodeStr = String(targetEmp.code || '').trim();
+    const daysCount = calculateInclusiveLeaveDays(leaveItem.startDate, leaveItem.endDate || leaveItem.startDate);
 
-    // 1. تحديث جدول الطلبات requests
-    const updatedRequests = (state.requests || []).map((r) => {
-      if (String(r.id) === leaveId || (r.startDate === leaveItem.startDate && r.endDate === leaveItem.endDate && String(r.employeeId) === empIdStr && (r.type === 'leave' || r.type === 'leave_request' || r.type === 'unpaid_leave' || r.type === 'sick_leave'))) {
-        if (isSpecificBranchCancel) {
-          const prevCancelled = Array.isArray(r.cancelledBranchIds) ? r.cancelledBranchIds : [];
-          return {
-            ...r,
-            cancelledBranchIds: [...new Set([...prevCancelled, String(branchIdToCancel)])],
-            updatedAt: nowIso
-          };
-        }
-        return {
-          ...r,
-          status: 'cancelled',
-          isCancelled: true,
-          cancelledBy: 'الإدارة العليا',
-          cancelledAt: nowIso,
-          cancellationReason: 'تم إلغاء الإجازة بقرار الإدارة العليا وتحديث الرواتب'
-        };
-      }
-      return r;
-    });
+    const matchesLeave = (r) => {
+      if (!r) return false;
+      const rId = String(r.id || '');
+      const rRaw = rId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+      const idMatch = (leaveId && (rId === leaveId || rId === rawId || rRaw === rawId || rRaw === leaveId)) ||
+        (r.originalRequestId && (String(r.originalRequestId) === leaveId || String(r.originalRequestId) === rawId));
+      const empMatch = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
+      const dateMatch = r.startDate === leaveItem.startDate && (r.endDate === leaveItem.endDate || (!r.endDate && leaveItem.startDate === leaveItem.endDate));
+      return idMatch || (empMatch && dateMatch);
+    };
 
-    // 2. تحديث جدول طلبات الإجازات leaveRequests
-    const updatedLeaveRequests = (state.leaveRequests || []).map((r) => {
-      if (String(r.id) === leaveId || (r.startDate === leaveItem.startDate && r.endDate === leaveItem.endDate && String(r.employeeId) === empIdStr)) {
-        if (isSpecificBranchCancel) {
-          const prevCancelled = Array.isArray(r.cancelledBranchIds) ? r.cancelledBranchIds : [];
-          return {
-            ...r,
-            cancelledBranchIds: [...new Set([...prevCancelled, String(branchIdToCancel)])],
-            updatedAt: nowIso
-          };
-        }
-        return {
-          ...r,
-          status: 'cancelled',
-          isCancelled: true,
-          cancelledBy: 'الإدارة العليا',
-          cancelledAt: nowIso,
-          cancellationReason: 'تم إلغاء الإجازة بقرار الإدارة العليا'
-        };
-      }
-      return r;
-    });
-
-    // 3. إعادة رصيد بدل الراحة إذا كانت الإجازة بدل راحة comp_off (عند الإلغاء الكلي فقط)
+    let updatedRequests = [];
+    let updatedLeaveRequests = [];
+    let updatedLeaveHistory = [];
     let updatedEmployees = state.employees || [];
-    if (!isSpecificBranchCancel) {
+    let updatedDeleted = state._deletedIds || [];
+
+    if (isSpecificBranchCancel) {
+      // 1. إلغاء من فرع محدد فقط
+      updatedRequests = (state.requests || []).map((r) => {
+        if (matchesLeave(r)) {
+          const prevCancelled = Array.isArray(r.cancelledBranchIds) ? r.cancelledBranchIds : [];
+          return {
+            ...r,
+            cancelledBranchIds: [...new Set([...prevCancelled, String(branchIdToCancel)])],
+            updatedAt: nowIso
+          };
+        }
+        return r;
+      });
+
+      updatedLeaveRequests = (state.leaveRequests || []).map((r) => {
+        if (matchesLeave(r)) {
+          const prevCancelled = Array.isArray(r.cancelledBranchIds) ? r.cancelledBranchIds : [];
+          return {
+            ...r,
+            cancelledBranchIds: [...new Set([...prevCancelled, String(branchIdToCancel)])],
+            updatedAt: nowIso
+          };
+        }
+        return r;
+      });
+
+      updatedLeaveHistory = (state.leaveHistory || []).map((lh) => {
+        if (matchesLeave(lh)) {
+          const prevCancelled = Array.isArray(lh.cancelledBranchIds) ? lh.cancelledBranchIds : [];
+          return {
+            ...lh,
+            cancelledBranchIds: [...new Set([...prevCancelled, String(branchIdToCancel)])],
+            updatedAt: nowIso
+          };
+        }
+        return lh;
+      });
+    } else {
+      // 2. إلغاء كلي وحذف نهائي للإجازة
+      updatedRequests = (state.requests || []).map((r) => {
+        if (matchesLeave(r)) {
+          return {
+            ...r,
+            status: 'cancelled',
+            isCancelled: true,
+            adminApproved: false,
+            branchApproved: false,
+            cancelledBy: 'الإدارة العليا',
+            cancelledAt: nowIso,
+            cancellationReason: 'تم إلغاء وحذف الإجازة بقرار الإدارة العليا وتحديث الرواتب'
+          };
+        }
+        return r;
+      });
+
+      updatedLeaveRequests = (state.leaveRequests || []).filter((r) => !matchesLeave(r));
+      updatedLeaveHistory = (state.leaveHistory || []).filter((lh) => !matchesLeave(lh));
+
       updatedEmployees = (state.employees || []).map((e) => {
-        if (String(e.id) === empIdStr) {
+        if (String(e.id) === empIdStr || (empCodeStr && String(e.code) === empCodeStr)) {
           let newComp = parseFloat(e.compOffBalance || 0) || 0;
           if (leaveItem.leaveType === 'comp_off' || leaveItem.type === 'comp_off' || leaveItem.type === 'leave_comp_off') {
             newComp += daysCount;
           }
+          const cleanHistory = Array.isArray(e.leaveHistory) ? e.leaveHistory.filter((r) => !matchesLeave(r)) : [];
+          const cleanApproved = Array.isArray(e.approvedLeaves) ? e.approvedLeaves.filter((r) => !matchesLeave(r)) : [];
           return {
             ...e,
             compOffBalance: newComp,
+            leaveHistory: cleanHistory,
+            approvedLeaves: cleanApproved,
             updatedAt: nowIso
           };
         }
         return e;
       });
+
+      updatedDeleted = Array.from(new Set([
+        ...(state._deletedIds || []),
+        leaveId,
+        rawId,
+        `leave_${rawId}`,
+        `req_${rawId}`,
+        `lhist_${rawId}`
+      ])).filter(Boolean).slice(-25000);
     }
 
     const nextState = normalizeState({
       ...state,
       employees: updatedEmployees,
       requests: updatedRequests,
-      leaveRequests: updatedLeaveRequests
+      leaveRequests: updatedLeaveRequests,
+      leaveHistory: updatedLeaveHistory,
+      _deletedIds: updatedDeleted
     });
 
     if (setState) setState(nextState);
+    setSelectedEmpModal((prev) => {
+      if (!prev) return null;
+      const updated = updatedEmployees.find((e) => String(e.id) === String(prev.id));
+      return updated || prev;
+    });
+
     try {
       await saveStateLocally(nextState);
       broadcastStateChange(nextState);
     } catch {}
 
+    if (!isSpecificBranchCancel && leaveId) {
+      apiHardDeleteEntity('leave', leaveId).catch((err) => {
+        console.warn('[CancelLeave] apiHardDeleteEntity error:', err);
+      });
+      if (rawId && rawId !== leaveId) {
+        apiHardDeleteEntity('request', rawId).catch(() => {});
+      }
+    }
+
     if (showToast) {
       const msg = isSpecificBranchCancel
         ? `✅ تم إلغاء الإجازة من فرع (${cancelBranchName}) بنجاح وتحديث الرواتب!`
-        : `✅ تم إلغاء الإجازة بنجاح وتحديث محرك الرواتب للموظف (${getEmpDisplayName(targetEmp)})!`;
+        : `✅ تم إلغاء وحذف الإجازة بنجاح وتحديث محرك الرواتب للموظف (${getEmpDisplayName(targetEmp)})!`;
       showToast(msg, 'success');
     }
 
@@ -350,14 +408,38 @@ export default function LeavesTrackingModule({
     }
   };
 
-  // ── تعديل نوع إجازة معتمدة مسبقاً والفرع المطبق عليه ──
+  // ── تعديل نوع إجازة معتمدة مسبقاً وتواريخها والفرع المطبق عليه ──
   const handleSaveEditLeaveType = async (e) => {
     if (e) e.preventDefault();
     if (!editingLeaveModal) return;
 
-    const { leave: leaveItem, emp: targetEmp, newType, newReason, newBranchId } = editingLeaveModal;
-    const leaveId = String(leaveItem.id);
-    const empIdStr = String(targetEmp.id);
+    const {
+      leave: leaveItem,
+      emp: targetEmp,
+      newType,
+      newReason,
+      newBranchId,
+      newStartDate,
+      newEndDate
+    } = editingLeaveModal;
+
+    if (!newStartDate) {
+      showToast?.('⚠️ يرجى تحديد تاريخ بداية الإجازة');
+      return;
+    }
+    const effectiveEnd = newEndDate || newStartDate;
+    if (effectiveEnd < newStartDate) {
+      showToast?.('⚠️ تاريخ النهاية يجب أن يكون مساوياً أو بعد تاريخ البداية');
+      return;
+    }
+
+    const effectiveDaysCount = calculateInclusiveLeaveDays(newStartDate, effectiveEnd);
+    const oldDaysCount = calculateInclusiveLeaveDays(leaveItem.startDate, leaveItem.endDate || leaveItem.startDate);
+
+    const leaveId = String(leaveItem.id || '');
+    const rawId = leaveId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+    const empIdStr = String(targetEmp.id || '').trim();
+    const empCodeStr = String(targetEmp.code || '').trim();
     const nowIso = new Date().toISOString();
     const leaveTypeInfo = LEAVE_TYPES.find((t) => t.key === newType);
     const newTypeLabel = `إجازة ${leaveTypeInfo?.label || newType}`;
@@ -368,19 +450,35 @@ export default function LeavesTrackingModule({
       ? 'كافة الفروع المخصص لها الموظف'
       : (branchObj?.name || leaveItem.branchName || 'الفرع الرئيسي');
 
+    const matchesLeave = (r) => {
+      if (!r) return false;
+      const rId = String(r.id || '');
+      const rRaw = rId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+      const idMatch = (leaveId && (rId === leaveId || rId === rawId || rRaw === rawId || rRaw === leaveId)) ||
+        (r.originalRequestId && (String(r.originalRequestId) === leaveId || String(r.originalRequestId) === rawId));
+      const empMatch = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
+      const dateMatch = r.startDate === leaveItem.startDate && (r.endDate === leaveItem.endDate || (!r.endDate && leaveItem.startDate === leaveItem.endDate));
+      return idMatch || (empMatch && dateMatch);
+    };
+
     // 1. تحديث الطلب في requests
     const updatedRequests = (state.requests || []).map((r) => {
-      if (String(r.id) === leaveId || (r.startDate === leaveItem.startDate && r.endDate === leaveItem.endDate && String(r.employeeId) === empIdStr && (r.type === 'leave' || r.type === 'leave_request' || r.type === 'unpaid_leave' || r.type === 'sick_leave'))) {
+      if (matchesLeave(r)) {
         return {
           ...r,
           leaveType: newType,
           type: newType === 'unpaid' ? 'unpaid_leave' : (newType === 'sick' ? 'sick_leave' : (newType === 'comp_off' ? 'comp_off' : 'leave')),
           typeLabel: newTypeLabel,
           isUnpaid: newType === 'unpaid',
+          startDate: newStartDate,
+          endDate: effectiveEnd,
+          date: newStartDate,
+          daysCount: effectiveDaysCount,
+          days: effectiveDaysCount,
           branchId: effectiveBranchId,
           branchName: effectiveBranchName,
-          reason: newReason.trim() || r.reason,
-          details: newReason.trim() || r.details,
+          reason: newReason.trim() || r.reason || '',
+          details: newReason.trim() || r.details || '',
           status: 'approved',
           adminApproved: true,
           grantedByAdmin: true,
@@ -392,17 +490,22 @@ export default function LeavesTrackingModule({
 
     // 2. تحديث الطلب في leaveRequests
     const updatedLeaveRequests = (state.leaveRequests || []).map((r) => {
-      if (String(r.id) === leaveId || (r.startDate === leaveItem.startDate && r.endDate === leaveItem.endDate && String(r.employeeId) === empIdStr)) {
+      if (matchesLeave(r)) {
         return {
           ...r,
           leaveType: newType,
           type: newType === 'unpaid' ? 'unpaid_leave' : (newType === 'sick' ? 'sick_leave' : (newType === 'comp_off' ? 'comp_off' : 'leave')),
           typeLabel: newTypeLabel,
           isUnpaid: newType === 'unpaid',
+          startDate: newStartDate,
+          endDate: effectiveEnd,
+          date: newStartDate,
+          daysCount: effectiveDaysCount,
+          days: effectiveDaysCount,
           branchId: effectiveBranchId,
           branchName: effectiveBranchName,
-          reason: newReason.trim() || r.reason,
-          details: newReason.trim() || r.details,
+          reason: newReason.trim() || r.reason || '',
+          details: newReason.trim() || r.details || '',
           status: 'approved',
           adminApproved: true,
           grantedByAdmin: true,
@@ -414,21 +517,74 @@ export default function LeavesTrackingModule({
 
     // 3. تحديث الطلب في leaveHistory
     const updatedLeaveHistory = (state.leaveHistory || []).map((lh) => {
-      if (String(lh.id) === leaveId || (lh.startDate === leaveItem.startDate && lh.endDate === leaveItem.endDate && String(lh.employeeId) === empIdStr)) {
+      if (matchesLeave(lh)) {
         return {
           ...lh,
           leaveType: newType,
+          startDate: newStartDate,
+          endDate: effectiveEnd,
+          date: newStartDate,
+          daysCount: effectiveDaysCount,
+          days: effectiveDaysCount,
           branchId: effectiveBranchId,
           branchName: effectiveBranchName,
-          reason: newReason.trim() || lh.reason,
+          reason: newReason.trim() || lh.reason || '',
           updatedAt: nowIso
         };
       }
       return lh;
     });
 
+    // 4. تسوية رصيد بدل الراحة (comp-off) وتحديث سجلات الموظف
+    const wasCompOff = leaveItem.leaveType === 'comp_off' || leaveItem.type === 'comp_off' || leaveItem.type === 'leave_comp_off';
+    const isNowCompOff = newType === 'comp_off';
+
+    const updatedEmployees = (state.employees || []).map((e) => {
+      if (String(e.id) === empIdStr || (empCodeStr && String(e.code) === empCodeStr)) {
+        let curComp = parseFloat(e.compOffBalance || 0) || 0;
+        if (wasCompOff && isNowCompOff) {
+          curComp = Math.max(0, curComp + oldDaysCount - effectiveDaysCount);
+        } else if (wasCompOff && !isNowCompOff) {
+          curComp = curComp + oldDaysCount;
+        } else if (!wasCompOff && isNowCompOff) {
+          curComp = Math.max(0, curComp - effectiveDaysCount);
+        }
+
+        const updateArr = (arr) => Array.isArray(arr) ? arr.map((item) => {
+          if (matchesLeave(item)) {
+            return {
+              ...item,
+              leaveType: newType,
+              startDate: newStartDate,
+              endDate: effectiveEnd,
+              date: newStartDate,
+              daysCount: effectiveDaysCount,
+              days: effectiveDaysCount,
+              branchId: effectiveBranchId,
+              branchName: effectiveBranchName,
+              reason: newReason.trim() || item.reason || '',
+              status: 'approved',
+              adminApproved: true,
+              updatedAt: nowIso
+            };
+          }
+          return item;
+        }) : [];
+
+        return {
+          ...e,
+          compOffBalance: curComp,
+          leaveHistory: updateArr(e.leaveHistory),
+          approvedLeaves: updateArr(e.approvedLeaves),
+          updatedAt: nowIso
+        };
+      }
+      return e;
+    });
+
     const nextState = normalizeState({
       ...state,
+      employees: updatedEmployees,
       requests: updatedRequests,
       leaveRequests: updatedLeaveRequests,
       leaveHistory: updatedLeaveHistory
@@ -436,13 +592,19 @@ export default function LeavesTrackingModule({
 
     setEditingLeaveModal(null);
     if (setState) setState(nextState);
+    setSelectedEmpModal((prev) => {
+      if (!prev) return null;
+      const updated = updatedEmployees.find((e) => String(e.id) === String(prev.id));
+      return updated || prev;
+    });
+
     try {
       await saveStateLocally(nextState);
       broadcastStateChange(nextState);
     } catch {}
 
     if (showToast) {
-      showToast(`✅ تم تعديل بيانات الإجازة والفرع بنجاح وتحديث محرك الرواتب فوراً!`, 'success');
+      showToast(`✅ تم تعديل بيانات الإجازة والتواريخ والفرع بنجاح وتحديث محرك الرواتب فوراً!`, 'success');
     }
 
     if (saveState) {
@@ -1570,7 +1732,7 @@ export default function LeavesTrackingModule({
                             })()}
                           </td>
                           <td style={{ fontWeight: '700' }}>{r.startDate} إلى {r.endDate || r.startDate}</td>
-                          <td style={{ fontWeight: '800', color: '#d97706' }}>{r.daysCount || r.days || 1} يوم</td>
+                          <td style={{ fontWeight: '800', color: '#d97706' }}>{calculateInclusiveLeaveDays(r.startDate, r.endDate || r.startDate)} يوم</td>
                           <td style={{ fontSize: '12px' }}>{r.reason || r.details || '—'}</td>
                           <td>
                             <span className="approval-status-badge approved">🟢 معتمد ومسجل</span>
@@ -1580,14 +1742,22 @@ export default function LeavesTrackingModule({
                               <button
                                 type="button"
                                 className="btn btn-ghost"
-                                onClick={() => setEditingLeaveModal({
-                                  leave: r,
-                                  emp: selectedEmpModal,
-                                  newType: r.leaveType || 'annual',
-                                  newReason: r.reason || '',
-                                  newBranchId: r.branchId || selectedEmpModal.branchId || ''
-                                })}
-                                title="تعديل نوع الإجازة أو نقلها لفرع آخر"
+                                onClick={() => {
+                                  const curStart = r.startDate || r.date || '';
+                                  const curEnd = r.endDate || r.startDate || r.date || '';
+                                  const curDays = calculateInclusiveLeaveDays(curStart, curEnd);
+                                  setEditingLeaveModal({
+                                    leave: r,
+                                    emp: selectedEmpModal,
+                                    newType: r.leaveType || 'annual',
+                                    newReason: r.reason || r.details || '',
+                                    newBranchId: r.branchId || selectedEmpModal.branchId || '',
+                                    newStartDate: curStart,
+                                    newEndDate: curEnd,
+                                    newDaysCount: curDays
+                                  });
+                                }}
+                                title="تعديل نوع الإجازة وتواريخها أو نقلها لفرع آخر"
                                 style={{ padding: '3px 8px', fontSize: '11px', color: '#0f766e', border: '1px solid #ccfbf1', background: '#f0fdfa', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' }}
                               >
                                 ✏️ تعديل
@@ -1625,114 +1795,186 @@ export default function LeavesTrackingModule({
         );
       })()}
 
-      {/* Edit Leave Type Modal (نافذة تعديل نوع الإجازة المعتمدة) */}
-      {editingLeaveModal && (
-        <div className="modal-backdrop" style={{ zIndex: 1250, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div className="modal-content card" style={{ maxWidth: '440px', width: '92%', padding: '22px', borderRadius: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', borderBottom: '1px solid var(--border)', paddingBottom: '10px' }}>
-              <h3 style={{ margin: 0, color: '#0d9488', fontSize: '17px', display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'Cairo' }}>
-                ✏️ تعديل نوع الإجازة المعتمدة
-              </h3>
-              <button className="btn btn-ghost" onClick={() => setEditingLeaveModal(null)} style={{ padding: '2px 8px' }}>✕</button>
-            </div>
+      {/* Edit Leave Type Modal (نافذة تعديل نوع الإجازة المعتمدة وتواريخها) */}
+      {editingLeaveModal && (() => {
+        const calculatedDays = calculateInclusiveLeaveDays(
+          editingLeaveModal.newStartDate,
+          editingLeaveModal.newEndDate || editingLeaveModal.newStartDate
+        );
 
-            <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: 'var(--text)' }}>
-              الموظف: <strong>{getEmpDisplayName(editingLeaveModal.emp)}</strong> | الفترة: <strong>{editingLeaveModal.leave.startDate} إلى {editingLeaveModal.leave.endDate || editingLeaveModal.leave.startDate}</strong>
-            </p>
-
-            <form onSubmit={handleSaveEditLeaveType} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div>
-                <label style={{ display: 'block', marginBottom: '6px', fontWeight: 'bold', fontSize: '13px' }}>
-                  نوع الإجازة الجديد:
-                </label>
-                <select
-                  value={editingLeaveModal.newType}
-                  onChange={(e) => setEditingLeaveModal({ ...editingLeaveModal, newType: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1.5px solid var(--primary)', fontSize: '13px', fontWeight: 'bold' }}
-                >
-                  <option value="annual">🏖️ سنوية اعتيادية (مدفوعة الأجر)</option>
-                  <option value="unpaid">⏱️ غير مدفوعة الأجر (بدون راتب)</option>
-                  <option value="sick">🏥 إجازة مرضية بتقرير طبي (مدفوعة الأجر)</option>
-                  <option value="comp_off">🛋️ بدل راحة (مدفوعة مخصومة من الرصيد)</option>
-                  <option value="casual">🎈 إجازة عارضة (مدفوعة الأجر)</option>
-                  <option value="official">🏛️ إجازة رسمية / عطلة دولة (مدفوعة الأجر)</option>
-                </select>
+        return (
+          <div className="modal-backdrop" style={{ zIndex: 1250, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <div className="modal-content card" style={{ maxWidth: '480px', width: '92%', padding: '22px', borderRadius: '16px', boxShadow: '0 20px 50px rgba(0,0,0,0.3)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', borderBottom: '1px solid var(--border)', paddingBottom: '10px' }}>
+                <h3 style={{ margin: 0, color: '#0d9488', fontSize: '17px', display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'Cairo' }}>
+                  ✏️ تعديل بيانات وتواريخ الإجازة المعتمدة
+                </h3>
+                <button className="btn btn-ghost" onClick={() => setEditingLeaveModal(null)} style={{ padding: '2px 8px' }}>✕</button>
               </div>
 
-              <div>
-                <label style={{ display: 'block', marginBottom: '6px', fontWeight: 'bold', fontSize: '13px' }}>
-                  🏢 الفرع المطبق عليه الإجازة:
-                </label>
-                <select
-                  value={editingLeaveModal.newBranchId ?? (editingLeaveModal.leave.branchId || '')}
-                  onChange={(e) => setEditingLeaveModal({ ...editingLeaveModal, newBranchId: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1.5px solid var(--border)', fontSize: '13px', fontWeight: 'bold' }}
-                >
-                  {(() => {
-                    const empBranches = [];
-                    const allBranches = state.branches || [];
-                    if (editingLeaveModal.emp.branchesDetails?.length > 0) {
-                      editingLeaveModal.emp.branchesDetails.forEach(bd => {
-                        const found = allBranches.find(b => String(b.id) === String(bd.branchId));
-                        empBranches.push(found || { id: bd.branchId, name: bd.branchName || `فرع ${bd.branchId}` });
-                      });
-                    } else if (editingLeaveModal.emp.assignedBranches?.length > 0) {
-                      editingLeaveModal.emp.assignedBranches.forEach(bd => {
-                        const found = allBranches.find(b => String(b.id) === String(bd.branchId));
-                        empBranches.push(found || { id: bd.branchId, name: bd.name || `فرع ${bd.branchId}` });
-                      });
-                    }
-                    if (empBranches.length === 0 && editingLeaveModal.emp.branchId) {
-                      const found = allBranches.find(b => String(b.id) === String(editingLeaveModal.emp.branchId));
-                      if (found) empBranches.push(found);
-                    }
-                    const shiftBIds = [...new Set((state.shifts || []).filter(s => String(s.employeeId) === String(editingLeaveModal.emp.id)).map(s => s.branchId).filter(Boolean))];
-                    shiftBIds.forEach(sbId => {
-                      if (!empBranches.some(b => String(b.id) === String(sbId))) {
-                        const found = allBranches.find(b => String(b.id) === String(sbId));
+              <div style={{ background: 'var(--surface-muted, #f8fafc)', border: '1px solid var(--border)', borderRadius: '8px', padding: '10px 12px', marginBottom: '14px', fontSize: '13px' }}>
+                <div>الموظف: <strong>{getEmpDisplayName(editingLeaveModal.emp)}</strong> (كود: {editingLeaveModal.emp.code})</div>
+                <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '2px' }}>
+                  الفترة الأصلية: <strong>{editingLeaveModal.leave.startDate} إلى {editingLeaveModal.leave.endDate || editingLeaveModal.leave.startDate}</strong>
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveEditLeaveType} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '6px', fontWeight: 'bold', fontSize: '13px' }}>
+                    🏷️ نوع الإجازة الجديد:
+                  </label>
+                  <select
+                    value={editingLeaveModal.newType}
+                    onChange={(e) => setEditingLeaveModal({ ...editingLeaveModal, newType: e.target.value })}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1.5px solid var(--primary, #0d9488)', fontSize: '13px', fontWeight: 'bold', background: 'var(--surface, #fff)', color: 'var(--text)' }}
+                  >
+                    <option value="annual">🏖️ سنوية اعتيادية (مدفوعة الأجر)</option>
+                    <option value="unpaid">⏱️ غير مدفوعة الأجر (بدون راتب)</option>
+                    <option value="sick">🏥 إجازة مرضية بتقرير طبي (مدفوعة الأجر)</option>
+                    <option value="comp_off">🛋️ بدل راحة (مدفوعة مخصومة من الرصيد)</option>
+                    <option value="casual">🎈 إجازة عارضة (مدفوعة الأجر)</option>
+                    <option value="official">🏛️ إجازة رسمية / عطلة دولة (مدفوعة الأجر)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', marginBottom: '6px', fontWeight: 'bold', fontSize: '13px' }}>
+                    🏢 الفرع المطبق عليه الإجازة:
+                  </label>
+                  <select
+                    value={editingLeaveModal.newBranchId ?? (editingLeaveModal.leave.branchId || '')}
+                    onChange={(e) => setEditingLeaveModal({ ...editingLeaveModal, newBranchId: e.target.value })}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1.5px solid var(--border)', fontSize: '13px', fontWeight: 'bold', background: 'var(--surface, #fff)', color: 'var(--text)' }}
+                  >
+                    {(() => {
+                      const empBranches = [];
+                      const allBranches = state.branches || [];
+                      if (editingLeaveModal.emp.branchesDetails?.length > 0) {
+                        editingLeaveModal.emp.branchesDetails.forEach(bd => {
+                          const found = allBranches.find(b => String(b.id) === String(bd.branchId));
+                          empBranches.push(found || { id: bd.branchId, name: bd.branchName || `فرع ${bd.branchId}` });
+                        });
+                      } else if (editingLeaveModal.emp.assignedBranches?.length > 0) {
+                        editingLeaveModal.emp.assignedBranches.forEach(bd => {
+                          const found = allBranches.find(b => String(b.id) === String(bd.branchId));
+                          empBranches.push(found || { id: bd.branchId, name: bd.name || `فرع ${bd.branchId}` });
+                        });
+                      }
+                      if (empBranches.length === 0 && editingLeaveModal.emp.branchId) {
+                        const found = allBranches.find(b => String(b.id) === String(editingLeaveModal.emp.branchId));
                         if (found) empBranches.push(found);
                       }
-                    });
-                    const finalBranches = empBranches.length > 0 ? empBranches : allBranches;
-                    return (
-                      <>
-                        {finalBranches.map(b => (
-                          <option key={b.id} value={b.id}>
-                            📍 {b.name} {String(b.id) === String(editingLeaveModal.emp.branchId) ? ' (الفرع الأساسي)' : ''}
-                          </option>
-                        ))}
-                        {finalBranches.length > 1 && (
-                          <option value="all">🌐 تطبيق على كافة فروع الموظف بالتساوي</option>
-                        )}
-                      </>
-                    );
-                  })()}
-                </select>
-              </div>
+                      const shiftBIds = [...new Set((state.shifts || []).filter(s => String(s.employeeId) === String(editingLeaveModal.emp.id)).map(s => s.branchId).filter(Boolean))];
+                      shiftBIds.forEach(sbId => {
+                        if (!empBranches.some(b => String(b.id) === String(sbId))) {
+                          const found = allBranches.find(b => String(b.id) === String(sbId));
+                          if (found) empBranches.push(found);
+                        }
+                      });
+                      const finalBranches = empBranches.length > 0 ? empBranches : allBranches;
+                      return (
+                        <>
+                          {finalBranches.map(b => (
+                            <option key={b.id} value={b.id}>
+                              📍 {b.name} {String(b.id) === String(editingLeaveModal.emp.branchId) ? ' (الفرع الأساسي)' : ''}
+                            </option>
+                          ))}
+                          {finalBranches.length > 1 && (
+                            <option value="all">🌐 تطبيق على كافة فروع الموظف بالتساوي</option>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </select>
+                </div>
 
-              <div>
-                <label style={{ display: 'block', marginBottom: '6px', fontWeight: 'bold', fontSize: '13px' }}>
-                  السبب وملاحظات التعديل:
-                </label>
-                <input
-                  type="text"
-                  placeholder="سبب تعديل نوع الإجازة أو قرار الإدارة..."
-                  value={editingLeaveModal.newReason}
-                  onChange={(e) => setEditingLeaveModal({ ...editingLeaveModal, newReason: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px' }}
-                />
-              </div>
+                {/* حقول تعديل تواريخ الإجازة */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '12.5px' }}>
+                      📅 تاريخ بدء الإجازة:
+                    </label>
+                    <input
+                      type="date"
+                      value={editingLeaveModal.newStartDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        let endVal = editingLeaveModal.newEndDate;
+                        if (!endVal || endVal < val) endVal = val;
+                        setEditingLeaveModal({
+                          ...editingLeaveModal,
+                          newStartDate: val,
+                          newEndDate: endVal
+                        });
+                      }}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1.5px solid var(--border)', fontSize: '13px', background: 'var(--surface, #fff)', color: 'var(--text)', boxSizing: 'border-box' }}
+                      required
+                    />
+                  </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '10px' }}>
-                <button type="button" className="btn btn-ghost" onClick={() => setEditingLeaveModal(null)}>إلغاء</button>
-                <button type="submit" className="btn btn-primary" style={{ fontWeight: 'bold', padding: '8px 20px' }}>
-                  حفظ وتطبيق على الرواتب
-                </button>
-              </div>
-            </form>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '12.5px' }}>
+                      📅 تاريخ انتهاء الإجازة:
+                    </label>
+                    <input
+                      type="date"
+                      value={editingLeaveModal.newEndDate}
+                      min={editingLeaveModal.newStartDate}
+                      onChange={(e) => {
+                        setEditingLeaveModal({
+                          ...editingLeaveModal,
+                          newEndDate: e.target.value
+                        });
+                      }}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1.5px solid var(--border)', fontSize: '13px', background: 'var(--surface, #fff)', color: 'var(--text)', boxSizing: 'border-box' }}
+                      required
+                    />
+                  </div>
+                </div>
+
+                {/* صندوق إبراز عدد الأيام المحسوبة شاملاً */}
+                <div style={{
+                  background: '#f0fdfa',
+                  border: '1px solid #ccfbf1',
+                  borderRadius: '8px',
+                  padding: '9px 12px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between'
+                }}>
+                  <div style={{ fontSize: '12.5px', color: '#0f766e', fontWeight: 700 }}>
+                    ⏱️ عدد أيام الإجازة المحسوبة:
+                  </div>
+                  <span style={{ fontSize: '14px', fontWeight: 900, color: '#0d9488', background: '#fff', border: '1.5px solid #0d9488', padding: '2px 10px', borderRadius: '6px' }}>
+                    {calculatedDays} {calculatedDays === 1 ? 'يوم واحد' : calculatedDays === 2 ? 'يومان' : 'أيام'}
+                  </span>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', marginBottom: '6px', fontWeight: 'bold', fontSize: '13px' }}>
+                    📝 السبب وملاحظات التعديل:
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="سبب تعديل نوع الإجازة أو التواريخ أو قرار الإدارة..."
+                    value={editingLeaveModal.newReason}
+                    onChange={(e) => setEditingLeaveModal({ ...editingLeaveModal, newReason: e.target.value })}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px', background: 'var(--surface, #fff)', color: 'var(--text)', boxSizing: 'border-box' }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' }}>
+                  <button type="button" className="btn btn-ghost" onClick={() => setEditingLeaveModal(null)}>إلغاء</button>
+                  <button type="submit" className="btn btn-primary" style={{ fontWeight: 'bold', padding: '8px 20px', background: 'linear-gradient(135deg, #0d9488, #0f766e)', color: '#fff', border: 'none', borderRadius: '8px', cursor: 'pointer' }}>
+                    💾 حفظ وتطبيق على الرواتب
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Quick Edit Leave Balance Modal */}
       {editingLeaveBalanceEmp && (

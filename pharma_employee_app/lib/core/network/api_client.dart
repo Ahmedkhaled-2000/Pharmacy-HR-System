@@ -20,6 +20,18 @@ class ApiClient {
     if (clean.endsWith('/')) {
       clean = clean.substring(0, clean.length - 1);
     }
+
+    // 🛡️ ترقية الروابط العامة إلى HTTPS تلقائياً لمنع حظر ClearText في بيئة أندرويد
+    if (clean.startsWith('http://') &&
+        !clean.contains('localhost') &&
+        !clean.contains('127.0.0.1') &&
+        !clean.contains('192.168.') &&
+        !clean.contains('10.')) {
+      clean = 'https://${clean.substring(7)}';
+    } else if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
+      clean = 'https://$clean';
+    }
+
     if (clean.endsWith('/api')) {
       _activeBaseUrl = clean;
       _activeOrigin = clean.substring(0, clean.length - 4);
@@ -38,8 +50,8 @@ class ApiClient {
           Dio(
             BaseOptions(
               baseUrl: _activeBaseUrl,
-              connectTimeout: const Duration(seconds: 8),
-              receiveTimeout: const Duration(seconds: 8),
+              connectTimeout: const Duration(seconds: 15),
+              receiveTimeout: const Duration(seconds: 30),
               headers: {
                 'Content-Type': 'application/json',
                 'x-app-version': '2.5.0',
@@ -51,11 +63,23 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          // 🌐 التوجيه الديناميكي للـ VPS الخاص بالمؤسسة المربوطة في كل طلب
+          // 🌐 التوجيه الديناميكي للـ VPS الخاص بالمؤسسة المربوطة في كل طلب مع الشفاء الذاتي والترقية لـ HTTPS
           try {
             final savedApiUrl = await storage.read(key: 'provisioned_api_base_url');
             if (savedApiUrl != null && savedApiUrl.trim().isNotEmpty) {
-              updateBaseUrl(savedApiUrl);
+              var sanitized = savedApiUrl.trim();
+              if (sanitized.startsWith('http://') &&
+                  !sanitized.contains('localhost') &&
+                  !sanitized.contains('127.0.0.1') &&
+                  !sanitized.contains('192.168.') &&
+                  !sanitized.contains('10.')) {
+                sanitized = 'https://${sanitized.substring(7)}';
+                // تحديث الـ Storage أيضاً حتى يتم تصحيح القيمة المحفوظة في الجهاز بشكل دائم وتلقائي
+                try {
+                  await storage.write(key: 'provisioned_api_base_url', value: sanitized);
+                } catch (_) {}
+              }
+              updateBaseUrl(sanitized);
               options.baseUrl = _activeBaseUrl;
             } else {
               options.baseUrl = _activeBaseUrl;

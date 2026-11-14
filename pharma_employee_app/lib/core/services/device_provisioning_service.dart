@@ -246,7 +246,19 @@ class DeviceProvisioningService {
         throw Exception('استجابة غير صالحة من خادم الربط');
       }
 
-      String finalApiBaseUrl = data['api_base_url']?.toString() ?? targetApiBaseUrl;
+      String finalApiBaseUrl = data['api_base_url']?.toString() ??
+          data['company']?['vps_server_url']?.toString() ??
+          targetApiBaseUrl;
+
+      // 🛡️ ترقية الروابط العامة إلى HTTPS تلقائياً لمنع مشاكل ClearText في أندرويد
+      if (finalApiBaseUrl.startsWith('http://') &&
+          !finalApiBaseUrl.contains('localhost') &&
+          !finalApiBaseUrl.contains('127.0.0.1') &&
+          !finalApiBaseUrl.contains('192.168.') &&
+          !finalApiBaseUrl.contains('10.')) {
+        finalApiBaseUrl = 'https://${finalApiBaseUrl.substring(7)}';
+      }
+
       if (!finalApiBaseUrl.endsWith('/api')) {
         finalApiBaseUrl = '$finalApiBaseUrl/api';
       }

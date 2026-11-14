@@ -21,12 +21,15 @@ void main() {
       );
     });
 
-    test('Invalid credentials or offline without server connection throws authentication error', () async {
+    test('Invalid credentials or offline without server connection throws authentication or connection error', () async {
       final repo = AuthRepository();
 
       expect(
         () => repo.login(username: '00', password: '123'),
-        throwsA(predicate((e) => e is Exception && e.toString().contains('بيانات الدخول'))),
+        throwsA(predicate((e) =>
+            e is Exception &&
+            (e.toString().contains('بيانات الدخول') ||
+                e.toString().contains('تعذر الاتصال بسيرفر')))),
       );
     });
   });

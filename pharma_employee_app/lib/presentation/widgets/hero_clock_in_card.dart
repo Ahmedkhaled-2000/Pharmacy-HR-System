@@ -44,7 +44,8 @@ class HeroClockInCard extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardTheme.color ??
+        color:
+            Theme.of(context).cardTheme.color ??
             (isDark ? AppColors.darkSurface : Colors.white),
         borderRadius: BorderRadius.circular(24),
         border: Border.all(
@@ -58,8 +59,8 @@ class HeroClockInCard extends StatelessWidget {
             color: isShiftActive
                 ? AppColors.primary.withValues(alpha: 0.12)
                 : (isDark
-                    ? Colors.black.withValues(alpha: 0.15)
-                    : const Color(0xFF0F172A).withValues(alpha: 0.04)),
+                      ? Colors.black.withValues(alpha: 0.15)
+                      : const Color(0xFF0F172A).withValues(alpha: 0.04)),
             blurRadius: 18,
             offset: const Offset(0, 8),
           ),
@@ -78,7 +79,9 @@ class HeroClockInCard extends StatelessWidget {
                     Icon(
                       Icons.access_time_filled,
                       size: 19,
-                      color: isShiftActive ? AppColors.primary : AppColors.warning,
+                      color: isShiftActive
+                          ? AppColors.primary
+                          : AppColors.warning,
                     ),
                     const SizedBox(width: 8),
                     Flexible(
@@ -87,7 +90,9 @@ class HeroClockInCard extends StatelessWidget {
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 13.5,
-                          color: isDark ? Colors.white : const Color(0xFF0F172A),
+                          color: isDark
+                              ? Colors.white
+                              : const Color(0xFF0F172A),
                         ),
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -101,7 +106,10 @@ class HeroClockInCard extends StatelessWidget {
                   if (isShiftActive && isOffline) ...[
                     Container(
                       margin: const EdgeInsets.only(left: 6),
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
                       decoration: BoxDecoration(
                         color: const Color(0xFFFEF3C7),
                         borderRadius: BorderRadius.circular(12),
@@ -110,7 +118,11 @@ class HeroClockInCard extends StatelessWidget {
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.shield_outlined, size: 12, color: Color(0xFFD97706)),
+                          Icon(
+                            Icons.shield_outlined,
+                            size: 12,
+                            color: Color(0xFFD97706),
+                          ),
                           SizedBox(width: 4),
                           Text(
                             'حفظ محلي مؤمن',
@@ -133,13 +145,15 @@ class HeroClockInCard extends StatelessWidget {
                       color: isShiftActive
                           ? AppColors.primary.withValues(alpha: 0.15)
                           : (isDark
-                              ? Colors.grey.withValues(alpha: 0.15)
-                              : const Color(0xFFF1F5F9)),
+                                ? Colors.grey.withValues(alpha: 0.15)
+                                : const Color(0xFFF1F5F9)),
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
                         color: isShiftActive
                             ? AppColors.primary.withValues(alpha: 0.3)
-                            : (isDark ? Colors.transparent : const Color(0xFFE2E8F0)),
+                            : (isDark
+                                  ? Colors.transparent
+                                  : const Color(0xFFE2E8F0)),
                       ),
                     ),
                     child: Text(
@@ -150,7 +164,9 @@ class HeroClockInCard extends StatelessWidget {
                         fontSize: 11,
                         fontWeight: FontWeight.bold,
                         color: isShiftActive
-                            ? (isOnBreak ? AppColors.warning : AppColors.primary)
+                            ? (isOnBreak
+                                  ? AppColors.warning
+                                  : AppColors.primary)
                             : (isDark ? Colors.grey : const Color(0xFF64748B)),
                       ),
                     ),
@@ -166,8 +182,8 @@ class HeroClockInCard extends StatelessWidget {
           Text(
             isShiftActive
                 ? (isOnBreak
-                    ? 'أنت الآن في فترة استراحة (بريك) مؤقتة — الوقت المنقضي: $activeElapsedStr'
-                    : 'مدة الوردية الحالية: $activeElapsedStr')
+                      ? 'أنت الآن في فترة استراحة (بريك) مؤقتة — الوقت المنقضي: $activeElapsedStr'
+                      : 'مدة الوردية الحالية: $activeElapsedStr')
                 : 'لبدء وردية عملك وتوثيق الحضور، يرجى التوجه لمنظومة البصمة الإلكترونية الذكية للوجه.',
             style: TextStyle(
               fontSize: 12.5,
@@ -232,7 +248,9 @@ class HeroClockInCard extends StatelessWidget {
                       ),
                     ),
                     icon: Icon(
-                      isOnBreak ? Icons.play_arrow_rounded : Icons.coffee_rounded,
+                      isOnBreak
+                          ? Icons.play_arrow_rounded
+                          : Icons.coffee_rounded,
                       size: 16,
                       color: isOnBreak ? AppColors.primary : AppColors.warning,
                     ),
@@ -265,7 +283,9 @@ class HeroClockInCard extends StatelessWidget {
                       ),
                     ),
                     icon: Icon(
-                      isOnBreak ? Icons.lock_outline_rounded : Icons.stop_rounded,
+                      isOnBreak
+                          ? Icons.lock_outline_rounded
+                          : Icons.stop_rounded,
                       size: 16,
                     ),
                     label: Text(
@@ -283,9 +303,14 @@ class HeroClockInCard extends StatelessWidget {
               const SizedBox(height: 8),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
                 decoration: BoxDecoration(
-                  color: AppColors.warning.withValues(alpha: isDark ? 0.15 : 0.08),
+                  color: AppColors.warning.withValues(
+                    alpha: isDark ? 0.15 : 0.08,
+                  ),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: AppColors.warning.withValues(alpha: 0.3),
@@ -295,7 +320,11 @@ class HeroClockInCard extends StatelessWidget {
                 child: const Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(Icons.info_outline_rounded, size: 14, color: AppColors.warning),
+                    Icon(
+                      Icons.info_outline_rounded,
+                      size: 14,
+                      color: AppColors.warning,
+                    ),
                     SizedBox(width: 6),
                     Text(
                       'يرجى استئناف العمل أولاً قبل تسجيل الانصراف ☕🔒',
@@ -312,6 +341,6 @@ class HeroClockInCard extends StatelessWidget {
           ],
         ],
       ),
-    )
+    );
   }
 }

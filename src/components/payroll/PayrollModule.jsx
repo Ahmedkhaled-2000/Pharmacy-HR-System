@@ -79,15 +79,15 @@ function PayrollModule({
   useEffect(() => {
     const sDay = state.orgSettings?.payrollPayoutStartDay !== undefined
       ? state.orgSettings.payrollPayoutStartDay
-      : (() => { try { const v = localStorage.getItem('payroll_payout_start_day'); return v !== null && v !== '' ? parseInt(v, 10) : 21; } catch { return 21; } })();
+      : 21;
     const eDay = state.orgSettings?.payrollPayoutEndDay !== undefined
       ? state.orgSettings.payrollPayoutEndDay
-      : (() => { try { const v = localStorage.getItem('payroll_payout_end_day'); return v !== null && v !== '' ? parseInt(v, 10) : 20; } catch { return 20; } })();
-    const sTime = state.orgSettings?.payrollPayoutStartTime || (() => { try { return localStorage.getItem('payroll_payout_start_time') || '00:00'; } catch { return '00:00'; } })();
-    const eTime = state.orgSettings?.payrollPayoutEndTime || (() => { try { return localStorage.getItem('payroll_payout_end_time') || '03:00'; } catch { return '03:00'; } })();
-    const pType = state.orgSettings?.payrollPeriodType || (() => { try { return localStorage.getItem('payroll_period_type') || 'cycle'; } catch { return 'cycle'; } })();
-    const cFrom = state.orgSettings?.payrollCustomFrom || (() => { try { return localStorage.getItem('payroll_custom_from') || ''; } catch { return ''; } })();
-    const cTo = state.orgSettings?.payrollCustomTo || (() => { try { return localStorage.getItem('payroll_custom_to') || ''; } catch { return ''; } })();
+      : 20;
+    const sTime = state.orgSettings?.payrollPayoutStartTime || '00:00';
+    const eTime = state.orgSettings?.payrollPayoutEndTime || '03:00';
+    const pType = state.orgSettings?.payrollPeriodType || 'cycle';
+    const cFrom = state.orgSettings?.payrollCustomFrom || '';
+    const cTo = state.orgSettings?.payrollCustomTo || '';
 
     setPayoutStartDay(sDay);
     setPayoutEndDay(eDay);
@@ -96,7 +96,15 @@ function PayrollModule({
     setPeriodType(pType);
     setCustomFrom(cFrom);
     setCustomTo(cTo);
-  }, [state.orgSettings?.payrollPayoutStartDay, state.orgSettings?.payrollPayoutEndDay, state.orgSettings?.payrollPayoutStartTime, state.orgSettings?.payrollPayoutEndTime, state.orgSettings?.payrollPeriodType, state.orgSettings?.payrollCustomFrom, state.orgSettings?.payrollCustomTo]);
+  }, [
+    state.orgSettings?.payrollPayoutStartDay,
+    state.orgSettings?.payrollPayoutEndDay,
+    state.orgSettings?.payrollPayoutStartTime,
+    state.orgSettings?.payrollPayoutEndTime,
+    state.orgSettings?.payrollPeriodType,
+    state.orgSettings?.payrollCustomFrom,
+    state.orgSettings?.payrollCustomTo
+  ]);
 
   // Helper to compute date range description for active settings via Period Engine
   const getPeriodDesc = useCallback(() => {

@@ -4,7 +4,6 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:intl/intl.dart';
 import '../../core/network/api_client.dart';
 import '../models/user_model.dart';
 import '../models/branch_model.dart';

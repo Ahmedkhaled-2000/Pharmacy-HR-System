@@ -3987,11 +3987,11 @@ export default function BranchManagerView({
         const targetEmpObj = (state.employees || []).find(e => e && String(e.id) === String(previewModalReq.targetEmpId || previewModalReq.targetEmployeeId || previewModalReq.peerEmployeeId));
 
         const calculateLeaveDays = () => {
-          if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
-          if (previewModalReq.days) return parseFloat(previewModalReq.days);
           if (previewModalReq.startDate && previewModalReq.endDate) {
             return calculateInclusiveLeaveDays(previewModalReq.startDate, previewModalReq.endDate);
           }
+          if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
+          if (previewModalReq.days) return parseFloat(previewModalReq.days);
           return 1;
         };
 

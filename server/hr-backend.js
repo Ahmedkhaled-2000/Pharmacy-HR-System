@@ -246,6 +246,7 @@ async function resolveRequestTenantContext(req) {
 
 // ── 1. إعداد تطبيق Express وخادم الـ WebSockets (Socket.io) ─────────────────
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
 app.use(cors({
@@ -3995,14 +3996,34 @@ app.post(['/api/entity/delete', '/api/entity/hard-delete'], async (req, res) => 
           return targetIds.has(rId) || targetIds.has(cleanRId) || (r.requestId && targetIds.has(String(r.requestId)));
         };
 
-        // حذف الطلب من كافة مصفوفات الطلبات بدون استثناء
+        // حذف الطلب من كافة مصفوفات الطلبات وسجلات الإجازات بدون استثناء
         settings.requests = (settings.requests || []).filter(r => !matchesTarget(r));
         settings.leaveRequests = (settings.leaveRequests || []).filter(r => !matchesTarget(r));
+        settings.leaveHistory = (settings.leaveHistory || []).filter(r => !matchesTarget(r));
         settings.shiftSwaps = (settings.shiftSwaps || []).filter(r => !matchesTarget(r));
         settings.loans = (settings.loans || []).filter(r => !matchesTarget(r));
         settings.resignationRequests = (settings.resignationRequests || []).filter(r => !matchesTarget(r));
         if (Array.isArray(settings.permissionRequests)) {
           settings.permissionRequests = settings.permissionRequests.filter(r => !matchesTarget(r));
+        }
+
+        // تنظيف سجلات الإجازات داخل كائنات الموظفين لمنع ارتداد الإجازات المحذوفة
+        if (Array.isArray(settings.employees)) {
+          settings.employees = settings.employees.map(emp => {
+            if (!emp) return emp;
+            let modified = false;
+            let cleanHist = emp.leaveHistory;
+            let cleanAppr = emp.approvedLeaves;
+            if (Array.isArray(cleanHist)) {
+              cleanHist = cleanHist.filter(r => !matchesTarget(r));
+              modified = true;
+            }
+            if (Array.isArray(cleanAppr)) {
+              cleanAppr = cleanAppr.filter(r => !matchesTarget(r));
+              modified = true;
+            }
+            return modified ? { ...emp, leaveHistory: cleanHist, approvedLeaves: cleanAppr } : emp;
+          });
         }
 
         // مسح أي إشعار مرتبط بهذا الطلب

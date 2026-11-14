@@ -25,6 +25,15 @@ export default function PayslipPrintModal({
   const [printFitMode, setPrintFitMode] = useState('single_page');
   const scrollRef = useRef(null);
 
+  // ⚡ تسريع فوري: ترطيب متدرج للنافذة لمنع تجميد الواجهة عند النقر
+  const [isHydrated, setIsHydrated] = useState(false);
+  useEffect(() => {
+    let animId = requestAnimationFrame(() => {
+      setIsHydrated(true);
+    });
+    return () => cancelAnimationFrame(animId);
+  }, [isOpen, emp?.id]);
+
   useEffect(() => {
     setActiveBranchFilter(selectedBranchId || 'all');
   }, [selectedBranchId, isOpen, emp?.id]);
@@ -1010,8 +1019,14 @@ export default function PayslipPrintModal({
             scrollBehavior: 'smooth'
           }}
         >
-          <div
-            id="printable-payslip"
+          {!isHydrated ? (
+            <div style={{ textAlign: 'center', padding: '60px 20px', color: '#0f766e', fontWeight: 600 }}>
+              <div className="spinner" style={{ margin: '0 auto 12px auto' }}></div>
+              <span>جاري تجهيز كشف مفردات المرتب والبيانات الحسابية...</span>
+            </div>
+          ) : (
+            <div
+              id="printable-payslip"
             style={{
               maxWidth: '820px',
               width: '100%',
@@ -1850,6 +1865,7 @@ export default function PayslipPrintModal({
             </div>
 
           </div>
+          )}
         </div>
       </div>
     </div>

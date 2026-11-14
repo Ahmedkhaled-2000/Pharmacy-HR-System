@@ -1436,6 +1436,20 @@ export function shouldShowRequestToBranch(req, state) {
 }
 
 /**
+ * حساب عدد أيام الإجازة الشاملة لطرفي المدة بدقة حتمية (اليوم الأول واليوم الأخير)
+ * مثال: من 2026-11-05 إلى 2026-11-06 = يومان كاملان
+ */
+export function calculateInclusiveLeaveDays(startDate, endDate) {
+  if (!startDate) return 1;
+  const effectiveEnd = endDate || startDate;
+  if (effectiveEnd < startDate) return 1;
+  const [y1, m1, d1] = String(startDate).split('-').map(Number);
+  const [y2, m2, d2] = String(effectiveEnd).split('-').map(Number);
+  if (isNaN(y1) || isNaN(m1) || isNaN(d1) || isNaN(y2) || isNaN(m2) || isNaN(d2)) return 1;
+  return Math.max(1, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1);
+}
+
+/**
  * Returns all approved leaves for an employee from all historical and active sources
  * Strictly deduplicates duplicate entries created across state.leaveRequests, state.requests, and state.leaveHistory
  */
@@ -1443,6 +1457,41 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
   if (!emp) return [];
   const empIdStr = String(emp.id || '').trim();
   const empCodeStr = String(emp.code || '').trim();
+
+  // تجميع قائمة بالمعرفات والتوقيعات المحذوفة أو الملغاة لمنع انبعاثها مجدداً
+  const cancelledIds = new Set();
+  const cancelledSignatures = new Set();
+  const allReqs = [...(state?.requests || []), ...(state?.leaveRequests || [])];
+  allReqs.forEach(req => {
+    if (!req) return;
+    const isReqCancelled = req.isCancelled === true || req.status === 'cancelled' || req.status === 'rejected' || req.isRejected === true;
+    if (isReqCancelled) {
+      if (req.id) {
+        const idStr = String(req.id);
+        const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+        cancelledIds.add(idStr);
+        if (rawId) cancelledIds.add(rawId);
+      }
+      const s = req.startDate || req.date;
+      const e = req.endDate || req.date || s;
+      const rEmpId = String(req.employeeId || '');
+      const rEmpCode = String(req.employeeCode || '');
+      if (s && (rEmpId === empIdStr || (empCodeStr && rEmpCode === empCodeStr))) {
+        cancelledSignatures.add(`${s}_${e}`);
+      }
+    }
+  });
+
+  if (Array.isArray(state?._deletedIds)) {
+    state._deletedIds.forEach(id => {
+      if (id) {
+        const idStr = String(id);
+        const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+        cancelledIds.add(idStr);
+        if (rawId) cancelledIds.add(rawId);
+      }
+    });
+  }
 
   const fromRequests = (state?.requests || []).filter(
     (r) =>
@@ -1469,11 +1518,21 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
 
   candidateList.forEach((r) => {
     if (!r) return;
-    const isApproved = r.status === 'approved' || r.adminApproved === true || (!r.status && !r.isCancelled);
-    if (!isApproved) return;
+    const rId = String(r.id || '');
+    const rawId = rId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+    if (rId && cancelledIds.has(rId)) return;
+    if (rawId && cancelledIds.has(rawId)) return;
+    if (r.originalRequestId && (cancelledIds.has(String(r.originalRequestId)) || cancelledIds.has(String(r.originalRequestId).replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '')))) return;
+
+    if (r.isCancelled === true || r.status === 'cancelled' || r.status === 'rejected' || r.isRejected === true) return;
 
     const sDate = r.startDate || r.date || (r.createdAt ? r.createdAt.slice(0, 10) : '');
     const eDate = r.endDate || r.date || sDate;
+    if (sDate && cancelledSignatures.has(`${sDate}_${eDate}`)) return;
+
+    const isApproved = (r.status === 'approved' || r.adminApproved === true || (!r.status && !r.isCancelled)) && !r.isCancelled && r.status !== 'cancelled' && r.status !== 'rejected';
+    if (!isApproved) return;
+
     if (periodFilterFn && sDate) {
       const startMatches = periodFilterFn(sDate);
       const endMatches = eDate ? periodFilterFn(eDate) : false;
@@ -1541,25 +1600,23 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
       bId = emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId) || '';
     }
 
-    let resolvedDays = parseFloat(r.daysCount || r.days || 0) || 0;
-    if (resolvedDays <= 0 && sDate && eDate) {
-      const [y1, m1, d1] = sDate.split('-').map(Number);
-      const [y2, m2, d2] = eDate.split('-').map(Number);
-      if (!isNaN(y1) && !isNaN(m1) && !isNaN(d1) && !isNaN(y2) && !isNaN(m2) && !isNaN(d2)) {
-        resolvedDays = Math.max(1, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1);
-      }
-    }
+    let resolvedDays = (sDate && eDate)
+      ? calculateInclusiveLeaveDays(sDate, eDate)
+      : (parseFloat(r.daysCount || r.days || 1) || 1);
     if (resolvedDays <= 0) resolvedDays = 1;
 
-    const rId = String(r.id || sigKey);
-    uniqueMap.set(rId, {
+    const rIdResolved = String(r.id || sigKey);
+    uniqueMap.set(rIdResolved, {
       ...r,
+      id: r.id || sigKey,
       branchId: bId,
       branchName: r.branchName || (state?.branches || []).find(b => String(b.id) === String(bId))?.name || '',
       leaveType: cleanLeaveType,
       startDate: sDate,
       endDate: eDate,
+      date: sDate,
       daysCount: resolvedDays,
+      days: resolvedDays,
       status: 'approved'
     });
   });

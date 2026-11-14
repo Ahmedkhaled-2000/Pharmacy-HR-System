@@ -4567,8 +4567,11 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
       const rootDomain = authSettingsQ.rows[0]?.root_domain || 'pharmacore.site';
 
       // 🌐 تحديد عنوان الخادم والـ VPS المستهدف للمؤسسة (Server IP / API Host)
-      let effectiveServerUrl = (req.query.vps_url || comp.vps_server_url || `${req.protocol}://${req.get('host')}`).trim().replace(/\/+$/, '');
-      if (!effectiveServerUrl.startsWith('http://') && !effectiveServerUrl.startsWith('https://')) {
+      const detectedProto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      let effectiveServerUrl = (req.query.vps_url || comp.vps_server_url || `${detectedProto}://${req.get('host')}`).trim().replace(/\/+$/, '');
+      if (effectiveServerUrl.startsWith('http://') && !effectiveServerUrl.includes('localhost') && !effectiveServerUrl.includes('127.0.0.1')) {
+        effectiveServerUrl = `https://${effectiveServerUrl.substring(7)}`;
+      } else if (!effectiveServerUrl.startsWith('http://') && !effectiveServerUrl.startsWith('https://')) {
         effectiveServerUrl = `https://${effectiveServerUrl}`;
       }
 
@@ -4743,7 +4746,13 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         console.warn('⚠️ [Company Branches Fetch Warn]:', stgErr.message); // intentional: default empty branches
       }
 
-      const compVpsUrl = (targetComp.vps_server_url || `${req.protocol}://${req.get('host')}`).trim().replace(/\/+$/, '');
+      const detectedProto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      let compVpsUrl = (targetComp.vps_server_url || `${detectedProto}://${req.get('host')}`).trim().replace(/\/+$/, '');
+      if (compVpsUrl.startsWith('http://') && !compVpsUrl.includes('localhost') && !compVpsUrl.includes('127.0.0.1')) {
+        compVpsUrl = `https://${compVpsUrl.substring(7)}`;
+      } else if (!compVpsUrl.startsWith('http://') && !compVpsUrl.startsWith('https://')) {
+        compVpsUrl = `https://${compVpsUrl}`;
+      }
 
       res.json({
         success: true,

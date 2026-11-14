@@ -10,7 +10,7 @@ import { getEmployeeApprovedLeaves } from '../src/utils/formatters.js';
 async function main() {
   let state;
   try {
-    const res = await fetch('http://169.58.214.20:5000/api/settings?key=pharmacy-tracker-data');
+    const res = await fetch('https://169-58-214-20.sslip.io/api/settings?key=pharmacy-tracker-data');
     const json = await res.json();
     state = typeof json.value === 'string' ? JSON.parse(json.value) : json.value;
   } catch (e) {

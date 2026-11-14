@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../data/models/notification_model.dart';
 
-class NotificationSheet extends void StatefulWidget {
+class NotificationSheet extends StatefulWidget {
   final List<InAppNotificationModel> notifications;
   final ValueChanged<InAppNotificationModel>? onNotificationTap;
   final ValueChanged<String>? onNotificationDelete;
@@ -23,7 +23,7 @@ class NotificationSheet extends void StatefulWidget {
   State<NotificationSheet> createState() => _NotificationSheetState();
 }
 
-class _NotificationSheetState extends void State<NotificationSheet> {
+class _NotificationSheetState extends State<NotificationSheet> {
   String filter = 'all'; // 'all' | 'unread' | 'decisions'
 
   @override
@@ -417,7 +417,7 @@ class _NotificationSheetState extends void State<NotificationSheet> {
     );
   }
 
-  String formatTimestamp(DateTime dt) {
+  String _formatTimestamp(DateTime dt) {
     final now = DateTime.now();
     final diff = now.difference(dt);
     if (diff.inMinutes < 1) return 'الآن';
@@ -427,7 +427,7 @@ class _NotificationSheetState extends void State<NotificationSheet> {
     return '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
   }
 
-  Color getColorForType(NotificationType type) {
+  Color _getColorForType(NotificationType type) {
     switch (type) {
       case NotificationType.approval:
         return AppColors.primary;
@@ -442,7 +442,7 @@ class _NotificationSheetState extends void State<NotificationSheet> {
     }
   }
 
-  IconData getIconForType(NotificationType type) {
+  IconData _getIconForType(NotificationType type) {
     switch (type) {
       case NotificationType.approval:
         return Icons.check_circle_rounded;

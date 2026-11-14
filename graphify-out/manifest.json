@@ -4152,9 +4152,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/core/network/api_client.dart": {
-    "mtime": 1794311069.7805188,
-    "seen": 1794311165.7833788,
-    "ast_hash": "9355e73a7396e9eae50f7b6fe7a4cd59",
+    "mtime": 1794659513.845479,
+    "seen": 1794660276.3310602,
+    "ast_hash": "75b6c40a694875f55f297e5ffb40b70c",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/core/services/app_notification_service.dart": {
@@ -4266,15 +4266,15 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/data/repositories/auth_repository.dart": {
-    "mtime": 1794564186.8023403,
-    "seen": 1794611742.9533777,
-    "ast_hash": "9f656e14949b86e9604be52a2968b2a2",
+    "mtime": 1794659559.1195865,
+    "seen": 1794660276.3381689,
+    "ast_hash": "d63fd10fc2e1b453b716bf5e30b4f585",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/data/repositories/employee_repository.dart": {
-    "mtime": 1794564160.7764623,
-    "seen": 1794611742.9533823,
-    "ast_hash": "8ef45cacca9ad671cf001ffb0bd8d8df",
+    "mtime": 1794663580.721733,
+    "seen": 1794665827.8456442,
+    "ast_hash": "a0b8aee2b30ee363b751065416d01efb",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/main.dart": {
@@ -4452,9 +4452,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/hero_clock_in_card.dart": {
-    "mtime": 1794564173.5042422,
-    "seen": 1794611742.958391,
-    "ast_hash": "4c5aa3dbe3b2943fc4c709506786ef0e",
+    "mtime": 1794663583.3297453,
+    "seen": 1794665827.8517303,
+    "ast_hash": "1fff405f9e8d6d97c60476963f5f5e9f",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/horizontal_shift_strip.dart": {
@@ -4476,9 +4476,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/navigation/notification_sheet.dart": {
-    "mtime": 1794564178.8617923,
-    "seen": 1794611742.9589508,
-    "ast_hash": "38cfae882e6c658fdcf34ffb6b309d8f",
+    "mtime": 1794662299.1535995,
+    "seen": 1794665827.8522966,
+    "ast_hash": "9db1cf822bc079692b704d9c2a8f94c2",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/widgets/permission_gate.dart": {
@@ -4518,9 +4518,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/test/auth_repository_test.dart": {
-    "mtime": 1793347246.8278248,
-    "seen": 1793950195.5550249,
-    "ast_hash": "c78396e4698ae32cb09a79e08d1528ef",
+    "mtime": 1794659804.503405,
+    "seen": 1794660276.3525262,
+    "ast_hash": "2986696281dcf875e0ef88a3190d3fb1",
     "semantic_hash": ""
   },
   "pharma_employee_app/test/biometric_reset_state_test.dart": {
@@ -5724,9 +5724,9 @@
     "semantic_hash": ""
   },
   "scripts/deploy_apk.cjs": {
-    "mtime": 1794278546.7589645,
-    "seen": 1794311165.8453898,
-    "ast_hash": "c40b972e959f367bcba41dae45594669",
+    "mtime": 1794663054.947955,
+    "seen": 1794665827.9008005,
+    "ast_hash": "9ad2f12f1cfe2c2cdb33af292c1df98b",
     "semantic_hash": ""
   },
   "scripts/deploy_backend.cjs": {
@@ -6798,9 +6798,9 @@
     "semantic_hash": ""
   },
   "scripts/verify_all_screens_complete.mjs": {
-    "mtime": 1793740170.0043082,
-    "seen": 1793950195.5565233,
-    "ast_hash": "530a572b7eee5ef78ffc8ab46e11e0fa",
+    "mtime": 1794659874.2554173,
+    "seen": 1794660276.5051765,
+    "ast_hash": "c057741d6787207d7e0d467b49beb8ad",
     "semantic_hash": ""
   },
   "scripts/verify_all_unpaid_employees.cjs": {
@@ -6864,9 +6864,9 @@
     "semantic_hash": ""
   },
   "server/biometric-manager.js": {
-    "mtime": 1794657400.6162763,
-    "seen": 1794658211.384608,
-    "ast_hash": "35c958c7438931dfd84ead1b612c0b03",
+    "mtime": 1794666025.1877642,
+    "seen": 1794666280.7320504,
+    "ast_hash": "866a62dca2d9ae73d67a8911c87b3d2d",
     "semantic_hash": ""
   },
   "server/eda-drugeye-catalog.js": {
@@ -6882,9 +6882,9 @@
     "semantic_hash": ""
   },
   "server/hr-backend.js": {
-    "mtime": 1794612461.6066053,
-    "seen": 1794651493.6302905,
-    "ast_hash": "981e39b7ee6472f5468ff0538ff58c13",
+    "mtime": 1794659791.6789062,
+    "seen": 1794660276.5159206,
+    "ast_hash": "e44d69570f6f5aa2edf04631ee4bff5d",
     "semantic_hash": ""
   },
   "server/outstock-manager.js": {
@@ -6900,9 +6900,9 @@
     "semantic_hash": ""
   },
   "server/saas-manager.js": {
-    "mtime": 1794399435.6010866,
-    "seen": 1794410971.083297,
-    "ast_hash": "d1ec678da982ab3d0ca6a9c38568bea1",
+    "mtime": 1794659478.7324283,
+    "seen": 1794660276.5172734,
+    "ast_hash": "c3d91e8c988db304256c873c0ba36e14",
     "semantic_hash": ""
   },
   "server/scripts/build_updated_drug_catalog.js": {
@@ -7194,9 +7194,9 @@
     "semantic_hash": ""
   },
   "src/components/attendance/AttendancePunchesModal.jsx": {
-    "mtime": 1794657799.207868,
-    "seen": 1794658211.397437,
-    "ast_hash": "f737559efb827e78d0adca48828e8736",
+    "mtime": 1794675373.40335,
+    "seen": 1794675765.2763276,
+    "ast_hash": "bb336466d69d0ff29a7eb61fcc21a7bd",
     "semantic_hash": ""
   },
   "src/components/attendance/DayDetailsModal.jsx": {
@@ -7272,9 +7272,9 @@
     "semantic_hash": ""
   },
   "src/components/branch-manager/BranchManagerView.jsx": {
-    "mtime": 1794655790.8752294,
-    "seen": 1794657181.6255503,
-    "ast_hash": "7ecd75e0cd00d7af920d21a7802f1025",
+    "mtime": 1794659542.1878722,
+    "seen": 1794660276.5443904,
+    "ast_hash": "13f396f2a475a24dc17784df2c58a9d1",
     "semantic_hash": ""
   },
   "src/components/branch-manager/BranchRecruitmentNeedModal.jsx": {
@@ -7386,9 +7386,9 @@
     "semantic_hash": ""
   },
   "src/components/common/ConfirmDialogModal.jsx": {
-    "mtime": 1788803050.3267627,
-    "seen": 1793950195.5569127,
-    "ast_hash": "9b80dc0473d6452f25fd77ad2a4a5fea",
+    "mtime": 1794665647.2963333,
+    "seen": 1794665827.9720469,
+    "ast_hash": "2ea56f420303fbe4b877f27a79751de6",
     "semantic_hash": ""
   },
   "src/components/common/DesktopUpdateModal.jsx": {
@@ -7422,9 +7422,9 @@
     "semantic_hash": ""
   },
   "src/components/common/OwnerOverrideModal.jsx": {
-    "mtime": 1791756213.6722748,
-    "seen": 1793950195.5569372,
-    "ast_hash": "3fa2bfd2814376fed4ee19a19ba7e4b0",
+    "mtime": 1794665647.329854,
+    "seen": 1794665827.973134,
+    "ast_hash": "8a65164d6c55c6eedba78b6bcdc1e346",
     "semantic_hash": ""
   },
   "src/components/common/ScreenMaintenanceView.jsx": {
@@ -7518,9 +7518,9 @@
     "semantic_hash": ""
   },
   "src/components/employee-portal/EmployeePortalView.jsx": {
-    "mtime": 1793645798.3503778,
-    "seen": 1793950195.557001,
-    "ast_hash": "5abfc3225ef851eec643584f6bcf4c41",
+    "mtime": 1794674022.2870314,
+    "seen": 1794675765.2913582,
+    "ast_hash": "40589111c16020eb9435a42ad5428682",
     "semantic_hash": ""
   },
   "src/components/employee-portal/EmployeeProfileModule.jsx": {
@@ -7692,9 +7692,9 @@
     "semantic_hash": ""
   },
   "src/components/leaves/LeavesTrackingModule.jsx": {
-    "mtime": 1794655797.0378623,
-    "seen": 1794657181.6399744,
-    "ast_hash": "56846c82cae3dad994d1f2a371d77c3e",
+    "mtime": 1794659760.6378002,
+    "seen": 1794660276.5954325,
+    "ast_hash": "46742ffdd0da10461b3aed4c760a0ce5",
     "semantic_hash": ""
   },
   "src/components/loans/LoansMedsModule.jsx": {
@@ -8094,15 +8094,15 @@
     "semantic_hash": ""
   },
   "src/components/payroll/PayrollModule.jsx": {
-    "mtime": 1794657775.3319838,
-    "seen": 1794658211.428118,
-    "ast_hash": "7bca770b16aa8c4da40ece5258913223",
+    "mtime": 1794675311.492528,
+    "seen": 1794675765.314329,
+    "ast_hash": "5f5fa8741591f4c757130ca5fb911962",
     "semantic_hash": ""
   },
   "src/components/payroll/PayslipPrintModal.jsx": {
-    "mtime": 1794657787.3229277,
-    "seen": 1794658211.4281275,
-    "ast_hash": "075bbffcc91d78bc75748061e962d06a",
+    "mtime": 1794675444.2758288,
+    "seen": 1794675765.3143334,
+    "ast_hash": "6728eb1a72cae95de8190ddaef3cf08e",
     "semantic_hash": ""
   },
   "src/components/permissions/EmployeePermissionsManagementModule.jsx": {
@@ -8346,9 +8346,9 @@
     "semantic_hash": ""
   },
   "src/components/requests/RequestsModule.jsx": {
-    "mtime": 1794655802.1265266,
-    "seen": 1794657181.661164,
-    "ast_hash": "8fc66709179d0996c11fa6c88920f921",
+    "mtime": 1794666025.22766,
+    "seen": 1794666280.7821696,
+    "ast_hash": "0c0d5aad9a7b7a785d747e69d95802b6",
     "semantic_hash": ""
   },
   "src/components/resignation/AdminResignationModule.jsx": {
@@ -8562,9 +8562,9 @@
     "semantic_hash": ""
   },
   "src/context/DataContext.jsx": {
-    "mtime": 1794657763.5078342,
-    "seen": 1794658211.443327,
-    "ast_hash": "04cb993a39e4eb7015f17cc94ab50d44",
+    "mtime": 1794674995.1521878,
+    "seen": 1794675765.3305771,
+    "ast_hash": "00014aa5bf92f564330d5ff74e2b5f41",
     "semantic_hash": ""
   },
   "src/context/NotificationContext.jsx": {
@@ -8622,9 +8622,9 @@
     "semantic_hash": ""
   },
   "src/hooks/useRealtimeSync.js": {
-    "mtime": 1794385658.3203678,
-    "seen": 1794387886.877056,
-    "ast_hash": "ea11106fb28fb4cdcec4e54c4d8dba55",
+    "mtime": 1794666025.2052424,
+    "seen": 1794666280.790799,
+    "ast_hash": "b11ac1251b3f9c83e5f0d3dab9595c9a",
     "semantic_hash": ""
   },
   "src/hooks/useRequestsManager.js": {
@@ -8640,9 +8640,9 @@
     "semantic_hash": ""
   },
   "src/routes/AppRoutes.jsx": {
-    "mtime": 1794270039.464563,
-    "seen": 1794311165.9823134,
-    "ast_hash": "8bf9edb266027ab38e5e44731dca53e0",
+    "mtime": 1794674995.1707506,
+    "seen": 1794675765.3326955,
+    "ast_hash": "940609848bc0476bf02ea129582f76f9",
     "semantic_hash": ""
   },
   "src/services/posCustomerService.js": {
@@ -8682,8 +8682,8 @@
     "semantic_hash": ""
   },
   "src/utils/apiClient.js": {
-    "mtime": 1794657811.2102003,
-    "seen": 1794658211.4469197,
+    "mtime": 1794658349.962503,
+    "seen": 1794660276.648857,
     "ast_hash": "e3cffa25e6d109a9dda7b31084a3d94f",
     "semantic_hash": ""
   },
@@ -8820,9 +8820,9 @@
     "semantic_hash": ""
   },
   "src/utils/formatters.js": {
-    "mtime": 1794653079.1398892,
-    "seen": 1794654337.7664022,
-    "ast_hash": "d2a3e448b8c043408617185f6ac287cc",
+    "mtime": 1794659515.579082,
+    "seen": 1794660276.6561003,
+    "ast_hash": "ed9ec58db21853cc6738b12538fc3f7f",
     "semantic_hash": ""
   },
   "src/utils/gmailService.js": {
@@ -8988,9 +8988,9 @@
     "semantic_hash": ""
   },
   "src/utils/payrollTimelineHelper.js": {
-    "mtime": 1794564198.3531744,
-    "seen": 1794611743.1205876,
-    "ast_hash": "a9678e6a2e712b498c337a4cc5152c88",
+    "mtime": 1794674034.5456297,
+    "seen": 1794675765.3458235,
+    "ast_hash": "7918a34911cb09e2c8a48cfaed32b1b1",
     "semantic_hash": ""
   },
   "src/utils/payrollWatchdog.js": {
@@ -9000,9 +9000,9 @@
     "semantic_hash": ""
   },
   "src/utils/periodEngine.js": {
-    "mtime": 1793768180.668292,
-    "seen": 1793950195.5579963,
-    "ast_hash": "422fdb323bb23e3dd01a419417c291ad",
+    "mtime": 1794674037.1445048,
+    "seen": 1794675765.3460073,
+    "ast_hash": "5192bf87fa8c0c4c78c67d45ad9c6dc2",
     "semantic_hash": ""
   },
   "src/utils/permissionUtils.js": {
@@ -12162,9 +12162,9 @@
     "semantic_hash": ""
   },
   "GEMINI.md": {
-    "mtime": 1794657012.3423543,
-    "seen": 1794657181.78276,
-    "ast_hash": "5849d8385af55591460e9a785ef17500",
+    "mtime": 1794666490.429866,
+    "seen": 1794675765.4722805,
+    "ast_hash": "1915bd94502c905c3d9d1830c5c177d4",
     "semantic_hash": ""
   },
   "README.md": {
@@ -26400,9 +26400,9 @@
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/core/services/device_provisioning_service.dart": {
-    "mtime": 1794311074.820218,
-    "seen": 1794311165.784154,
-    "ast_hash": "454d366d1526347f84c01473ea4949ff",
+    "mtime": 1794659531.1164894,
+    "seen": 1794660276.3322194,
+    "ast_hash": "bfa09331b512116ea492f9c3eebb5300",
     "semantic_hash": ""
   },
   "pharma_employee_app/lib/presentation/screens/auth/device_provisioning_screen.dart": {
@@ -27225,6 +27225,84 @@
     "mtime": 1794653441.025249,
     "seen": 1794654337.7840297,
     "ast_hash": "61a2f892c650d599384982b3f6b59f2d",
+    "semantic_hash": ""
+  },
+  "scripts/test_leave_cancellation_and_dates.mjs": {
+    "mtime": 1794659821.7318854,
+    "seen": 1794660276.4885447,
+    "ast_hash": "bcde6f7bd5cfc906ce96495d2e994bfa",
+    "semantic_hash": ""
+  },
+  "scripts/test_emp121_absences.mjs": {
+    "mtime": 1794662430.794353,
+    "seen": 1794665827.941134,
+    "ast_hash": "8e7e95fd46a591300d3ffcb88bf769b3",
+    "semantic_hash": ""
+  },
+  "scripts/test_roster_ssot_sovereignty.mjs": {
+    "mtime": 1794664039.3781395,
+    "seen": 1794665827.945415,
+    "ast_hash": "7884e8520605806eb1cd4daff3cf4219",
+    "semantic_hash": ""
+  },
+  "scripts/test_shift_status_immunity.mjs": {
+    "mtime": 1794664372.0132587,
+    "seen": 1794665827.9459503,
+    "ast_hash": "4612c5f65d4036f5d3e0ff4350b156ef",
+    "semantic_hash": ""
+  },
+  "scripts/test_unexcused_absence_policy.mjs": {
+    "mtime": 1794664470.6499832,
+    "seen": 1794665827.9468298,
+    "ast_hash": "c8fbde3dff699e08e39b2c15d59125be",
+    "semantic_hash": ""
+  },
+  ".superpowers/sdd/2026-11-14-hr-attendance-payroll-fixes/progress.md": {
+    "mtime": 1794664859.9025788,
+    "seen": 1794665828.1568496,
+    "ast_hash": "a86bc2d41c4b79d5ab8dd3a787d293b5",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/plans/2026-11-14-hr-attendance-payroll-fixes.md": {
+    "mtime": 1794663701.462622,
+    "seen": 1794665828.163731,
+    "ast_hash": "2fb262a2674717c0ffef9218604d81b0",
+    "semantic_hash": ""
+  },
+  "scripts/apply_modal_portal_elevation.mjs": {
+    "mtime": 1794665635.9090173,
+    "seen": 1794666280.6592646,
+    "ast_hash": "6d092ffee034fed990da309b507bcdd0",
+    "semantic_hash": ""
+  },
+  "scripts/apply_task5_and_task6.mjs": {
+    "mtime": 1794666018.0455618,
+    "seen": 1794666280.6592703,
+    "ast_hash": "ada334b33a22e0057f107c81a6883fa6",
+    "semantic_hash": ""
+  },
+  "scripts/purge_auto_heuristic_requests.mjs": {
+    "mtime": 1794666033.0029902,
+    "seen": 1794666280.71146,
+    "ast_hash": "56178a6ffbf4d77bac22f9def74b17e7",
+    "semantic_hash": ""
+  },
+  "scripts/apply_performance_master_fixes.mjs": {
+    "mtime": 1794674984.9505265,
+    "seen": 1794675765.1712303,
+    "ast_hash": "6d54f709284d9f189bce9530db31b247",
+    "semantic_hash": ""
+  },
+  "scripts/find_heavy_computations.mjs": {
+    "mtime": 1794674100.119748,
+    "seen": 1794675765.2073803,
+    "ast_hash": "6fa6b7e36d3aa6837b88385957b4ac23",
+    "semantic_hash": ""
+  },
+  "scripts/update_gemini_changelog.mjs": {
+    "mtime": 1794666484.3406065,
+    "seen": 1794675765.256524,
+    "ast_hash": "2ec9bc19229abd542e64644330266e0a",
     "semantic_hash": ""
   },
   "package-lock.json": {

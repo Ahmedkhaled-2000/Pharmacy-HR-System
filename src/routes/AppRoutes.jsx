@@ -964,17 +964,24 @@ export default function AppRoutes() {
   const sanitizedEvaluations = useMemo(() => (state?.evaluations || []).filter((e) => e && typeof e === 'object' && e.id), [state?.evaluations]);
   const sanitizedRosters = useMemo(() => (state?.rosters || []).filter((r) => r && typeof r === 'object' && r.id), [state?.rosters]);
 
+  const getAuthRatesCallback = useCallback((emp, bId) => getAuthoritativeEmployeeRates(emp, bId, state), [state]);
+  const getAuthScheduledShiftCallback = useCallback((empId, dateStr, bId) => getAuthoritativeScheduledShift(empId, dateStr, state, bId), [state]);
+  const getAuthShiftMetricsCallback = useCallback((shift, bId) => getAuthoritativeShiftMetrics(shift, state, bId), [state]);
+  const calcAuthCycleSummaryCallback = useCallback((args) => calculateAuthoritativeCycleSummary({ ...args, state }), [state]);
+  const genAuthAuditDossierCallback = useCallback((empId, monthStr) => generateAuthoritativeAuditDossier(empId, monthStr, state), [state]);
+  const runPayrollHealthAuditCallback = useCallback((targetMonth) => runPayrollHealthAudit(state, targetMonth), [state]);
+
   const sanitizedState = useMemo(() => {
     if (!state) return state;
     return {
       ...state,
       computeEmpSummary,
-      getAuthoritativeEmployeeRates: (emp, bId) => getAuthoritativeEmployeeRates(emp, bId, state),
-      getAuthoritativeScheduledShift: (empId, dateStr, bId) => getAuthoritativeScheduledShift(empId, dateStr, state, bId),
-      getAuthoritativeShiftMetrics: (shift, bId) => getAuthoritativeShiftMetrics(shift, state, bId),
-      calculateAuthoritativeCycleSummary: (args) => calculateAuthoritativeCycleSummary({ ...args, state }),
-      generateAuthoritativeAuditDossier: (empId, monthStr) => generateAuthoritativeAuditDossier(empId, monthStr, state),
-      runPayrollHealthAudit: (targetMonth) => runPayrollHealthAudit(state, targetMonth),
+      getAuthoritativeEmployeeRates: getAuthRatesCallback,
+      getAuthoritativeScheduledShift: getAuthScheduledShiftCallback,
+      getAuthoritativeShiftMetrics: getAuthShiftMetricsCallback,
+      calculateAuthoritativeCycleSummary: calcAuthCycleSummaryCallback,
+      generateAuthoritativeAuditDossier: genAuthAuditDossierCallback,
+      runPayrollHealthAudit: runPayrollHealthAuditCallback,
       formatPayrollHealthAlertsForWhatsApp,
       employees: sanitizedEmployees,
       branches: sanitizedBranches,
@@ -990,6 +997,12 @@ export default function AppRoutes() {
   }, [
     state,
     computeEmpSummary,
+    getAuthRatesCallback,
+    getAuthScheduledShiftCallback,
+    getAuthShiftMetricsCallback,
+    calcAuthCycleSummaryCallback,
+    genAuthAuditDossierCallback,
+    runPayrollHealthAuditCallback,
     sanitizedEmployees,
     sanitizedBranches,
     sanitizedShifts,

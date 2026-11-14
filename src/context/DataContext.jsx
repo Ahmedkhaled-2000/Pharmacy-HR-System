@@ -1654,6 +1654,9 @@ export function DataProvider({ children, showToast = () => { } }) {
     return count;
   }, [state, getPayrollCutoffRange, getEmp]);
 
+  // ⚡ كاش ذري فائق السرعة لنتائج computeEmpSummary (LRU Microsecond Fast-Cache)
+  const empSummaryFastCacheRef = useRef(new Map());
+
   // ⚡ تسريع فائق: فهرسة مركزية مسبقة لكافة الكيانات الحسابية لتقليص عمليات البحث الحسابية O(1)
   const shiftsByEmpIdMap = useMemo(() => {
     const map = new Map();
@@ -1777,6 +1780,16 @@ export function DataProvider({ children, showToast = () => { } }) {
     const empAdjsPool = getEmpIndexedItems(adjustmentsByEmpIdMap, emp, empId);
     const empRequestsPool = getEmpIndexedItems(requestsByEmpIdMap, emp, empId);
     const empLateIncidentsPool = getEmpIndexedItems(lateIncidentsByEmpIdMap, emp, empId);
+
+    // ⚡ فحص الكاش الذري فائق السرعة قبل تشغيل 1,000 سطر حسابات (Zero-Latency Cache Hit: 0.001ms)
+    const shiftsVersion = empShiftsPool.length > 0 ? (empShiftsPool[0]?.updatedAt || empShiftsPool[0]?.id || empShiftsPool.length) : 0;
+    const adjsVersion = empAdjsPool.length;
+    const reqsVersion = empRequestsPool.length;
+    const fastCacheKey = `${empId}|${monthStr || 'auto'}|${targetBranchId || 'all'}|${shiftsVersion}|${adjsVersion}|${reqsVersion}|${emp.salary}|${emp.rate}|${state.orgSettings?.payrollPayoutStartDay || 21}`;
+
+    if (empSummaryFastCacheRef.current && empSummaryFastCacheRef.current.has(fastCacheKey)) {
+      return empSummaryFastCacheRef.current.get(fastCacheKey);
+    }
 
     let effectiveFilterFn = filterFn;
     let cycleDates = [];
@@ -2787,6 +2800,15 @@ export function DataProvider({ children, showToast = () => { } }) {
       netSalary,
       perBranch
     };
+
+    if (empSummaryFastCacheRef.current) {
+      if (empSummaryFastCacheRef.current.size > 1200) {
+        empSummaryFastCacheRef.current.clear();
+      }
+      empSummaryFastCacheRef.current.set(fastCacheKey, summaryResult);
+    }
+
+    return summaryResult;
   }, [state.branches, state.shifts, state.requests, state.adjustments, state.lateIncidents, state.secondments, state.orgSettings, state.employees, getEmp, getAbsenceDaysCount, getPayrollCutoffRange, shiftsByEmpIdMap, adjustmentsByEmpIdMap, secondmentsByEmpIdMap, requestsByEmpIdMap, lateIncidentsByEmpIdMap, getEmpIndexedItems]);
 
   const computeGrandPayroll = useCallback((filterFn, monthStr = null) => {

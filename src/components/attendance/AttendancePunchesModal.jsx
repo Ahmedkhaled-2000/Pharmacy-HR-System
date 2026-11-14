@@ -61,6 +61,15 @@ function AttendancePunchesModalContent({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
+
+  // ⚡ تسريع فوري: ترطيب متدرج للنافذة لمنع تجميد الواجهة عند النقر
+  const [isHydrated, setIsHydrated] = useState(false);
+  useEffect(() => {
+    const animId = requestAnimationFrame(() => {
+      setIsHydrated(true);
+    });
+    return () => cancelAnimationFrame(animId);
+  }, []);
   const [isStoppingShift, setIsStoppingShift] = useState(false);
   const [selectedDayDetails, setSelectedDayDetails] = useState(null);
   const [selectedBranchFilter, setSelectedBranchFilter] = useState('all');
@@ -2613,7 +2622,14 @@ function AttendancePunchesModalContent({
           </div>
         </div>
 
-        {showLiveBanner && (
+        {!isHydrated ? (
+          <div style={{ textAlign: 'center', padding: '60px 20px', color: '#0d9488', fontWeight: 600 }}>
+            <div className="spinner" style={{ margin: '0 auto 12px auto' }}></div>
+            <span>جاري تجهيز سجل البصمات والورديات...</span>
+          </div>
+        ) : (
+          <>
+            {showLiveBanner && (
           <div style={{ background: '#ecfdf5', border: '1.5px solid #10b981', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(16, 185, 129, 0.08)' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <span style={{ fontSize: '26px' }}>🟢</span>
@@ -4680,6 +4696,8 @@ function AttendancePunchesModalContent({
               </form>
             </div>
           </div>
+        )}
+          </>
         )}
 
         {/* ── Day Details Modal (نافذة تفاصيل اليوم) ── */}

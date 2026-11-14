@@ -1330,8 +1330,10 @@ tbody tr:hover {
   height: 100vh !important;
   height: 100dvh !important;
   background: rgba(15, 23, 42, 0.78) !important;
-  backdrop-filter: blur(8px) !important;
-  -webkit-backdrop-filter: blur(8px) !important;
+  backdrop-filter: blur(4px) !important;
+  -webkit-backdrop-filter: blur(4px) !important;
+  will-change: opacity;
+  transform: translateZ(0);
   display: flex !important;
   align-items: flex-start !important; /* Safe vertical alignment with auto margins so modals never get clipped above viewport */
   justify-content: center !important;
@@ -3308,7 +3310,8 @@ tbody tr:hover {
   /* 3. تغليف الجداول بحاوية تمرير أفقي ناعمة تمنع اهتزاز الشاشة */
   .table-responsive,
   .ep-table-container,
-  div:has(> table) {
+  .table-wrapper,
+  .bylaws-table-container {
     width: 100% !important;
     max-width: 100% !important;
     overflow-x: auto !important;
