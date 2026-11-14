@@ -122,11 +122,19 @@ export function getEmployeeUnifiedLoans(empId, state = {}) {
  * @returns {object} { totalDeduction, items: Array, hasLoans: boolean }
  */
 export function computeEmployeeLoanDeductionsForPeriod(empId, targetMonth, state = {}, targetBranchId = null) {
-  const orgSettings = state.orgSettings || {};
-  const activeMonth = targetMonth || getActivePayrollMonth(orgSettings);
+  // 🛡️ صمام الأمان الحسابي: دعم مرونة ترتيب المعاملات في حال تمرير state كثاني معامل و targetMonth كثالث معامل
+  let effectiveMonth = targetMonth;
+  let effectiveState = state;
+  if (typeof targetMonth === 'object' && targetMonth !== null && typeof state === 'string') {
+    effectiveMonth = state;
+    effectiveState = targetMonth;
+  }
+
+  const orgSettings = effectiveState?.orgSettings || {};
+  const activeMonth = (typeof effectiveMonth === 'string' && effectiveMonth) ? effectiveMonth : getActivePayrollMonth(orgSettings);
   const cycleRange = getCycleDateRange(activeMonth, orgSettings);
 
-  const unifiedLoans = getEmployeeUnifiedLoans(empId, state);
+  const unifiedLoans = getEmployeeUnifiedLoans(empId, effectiveState);
   if (unifiedLoans.length === 0) {
     return {
       totalDeduction: 0,
@@ -136,7 +144,7 @@ export function computeEmployeeLoanDeductionsForPeriod(empId, targetMonth, state
   }
 
   // فرز الفروع لتطبيق الخصم على الفرع الأساسي للموظف منعاً لتكرار الخصم إذا داوم بعدة فروع
-  const emp = (state.employees || []).find((e) => String(e.id) === String(empId));
+  const emp = (effectiveState?.employees || []).find((e) => String(e.id) === String(empId));
   const primaryBranchId = emp?.branchesDetails?.[0]?.branchId || emp?.branchId;
 
   if (targetBranchId && primaryBranchId && String(targetBranchId) !== String(primaryBranchId)) {

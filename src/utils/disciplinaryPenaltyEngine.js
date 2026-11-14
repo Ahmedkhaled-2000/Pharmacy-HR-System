@@ -11,7 +11,8 @@
  * 6. الاحتفاظ بالسجل التاريخي ثابتاً وموثقاً في سجل التدقيق (Audit Log) ودعم الإلغاء المسبب.
  */
 
-import { getActivePayrollMonth } from './periodEngine';
+import { getActivePayrollMonth } from './periodEngine.js';
+import { calculateRatesAndSalaries } from './branchMatcher.js';
 
 // ── الفئات القياسية المعتمدة للمخالفات التأديبية ──
 export const DEFAULT_DISCIPLINARY_CATEGORIES = [
@@ -341,11 +342,17 @@ export function getEmployeeDailyRate(employee, branchId = null) {
   const salary = targetBranchDetails ? (parseFloat(targetBranchDetails.salary) || 0) : (parseFloat(employee.salary) || 0);
   const workHours = targetBranchDetails ? (parseFloat(targetBranchDetails.workHoursPerDay) || 8) : (parseFloat(employee.workHoursPerDay) || 8);
   const workDays = targetBranchDetails ? (parseFloat(targetBranchDetails.workDaysPerMonth) || 26) : (parseFloat(employee.workDaysPerMonth) || 26);
+  const breakHours = targetBranchDetails ? (parseFloat(targetBranchDetails.breakHours) || 0) : (parseFloat(employee.breakHours || employee.defaultBreakHours) || 0);
 
-  // المعادلة المعتمدة في النظام:
-  // سعر اليوم = (سعر الساعة الشهري * ساعات العمل اليومية) / أيام العمل الشهرية
-  const dailyRate = workDays > 0 ? (salary * workHours) / workDays : (salary * workHours);
-  return Math.round(dailyRate * 100) / 100;
+  // المعادلة المعتمدة في النظام وفق المعيار المالي الموحد لحساب الأجور
+  const calc = calculateRatesAndSalaries({
+    salaryInput: salary,
+    workHoursPerDay: workHours,
+    workDaysPerMonth: workDays,
+    breakHours
+  });
+
+  return calc.dailyRate;
 }
 
 /**

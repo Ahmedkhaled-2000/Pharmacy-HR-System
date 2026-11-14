@@ -33,6 +33,23 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(CalculationEnginesRigor/InsidiousBugsEradicationAndMultiScreenParity): Mathematical Precision Audit, Spanning Leaves Boundary Fix, Loan Deductions Argument Polymorphism, Disciplinary Daily Rate Protection, Dynamic Payroll Cutoff Lateness Reset, and 100% Screen Parity:`
+    - **1. استئصال خطأ إسقاط الإجازات العابرة للدورة (Multi-Day Spanning Leaves Boundary Fix):**
+      - معالجة القصور في `src/utils/formatters.js` حيث كان يتم إسقاط أي إجازة ممتدة تبدأ قبل الدورة وتنتهي بعدها. تم تفعيل فحص تقاطع النطاق الزمني (`Interval Overlap`) وترطيب كافة أيام الإجازة الواقعة داخل الدورة يوماً بيوم.
+    - **2. تصحيح انقلاب معاملات السلف وحماية المرونة (Loan Argument Order & Defensive Polymorphism):**
+      - تصحيح الترتيب المقلوب للمعاملات في `src/utils/unifiedPayrollEngine.js:575` باستدعاء `(emp.id, activeMonth, state)`.
+      - ترقية `src/utils/loansEngine.js:124` لتدعم تعدد الأشكال الدفاعي (Defensive Polymorphism) بتبديل المعاملات تلقائياً إذا تم تمرير `state` كمعامل ثانٍ لمنع تصفير السلف تحت أي ظرف.
+    - **3. درع حماية أجر اليوم في لائحة الجزاءات (Disciplinary Engine Daily Rate Protection):**
+      - استبدال معادلة `(salary * workHours) / workDays` في `src/utils/disciplinaryPenaltyEngine.js` بالمعيار المالي الموحد `calculateRatesAndSalaries` لمنع المضاعفة الكارثية بمقدار 8 أضعاف للموظفين ذوي الرواتب الشهرية ($\ge 2000$).
+    - **4. ديناميكية تصفير عدادات التأخيرات (Dynamic Payroll Cutoff Lateness Reset):**
+      - استبدال التثبيت القسري ليوم 21 في `src/utils/latePenaltyEngine.js` بـ `getPayrollMonthForDate(shift.date, state?.orgSettings)` لتصفير العدادات بدقة وفق إعدادات المنشأة.
+    - **5. تحصين التنقل اليومي ضد انزلاق التوقيت والتوقيت الصيفي (DST Midnight Skew Protection):**
+      - ترقية توليد تواريخ الإجازات في `unifiedPayrollEngine.js` للاعتماد على توقيت الظهيرة `T12:00:00` لمنع تكرار أو تجاوز الأيام أثناء تحويل التوقيت الصيفي/الشتوي.
+    - **6. التحقق السيادي ومطابقة الشاشات واكتمال البناء بنسبة 100%:**
+      - إنشاء واجتياز حزمة اختبارات الرصانة الحسابية بنسبة 100%: `scripts/test_calculation_engines_rigor.mjs` (20 / 20 PASSED).
+      - اجتياز اختبار تدقيق ومطابقة الشاشات الأربعة لجميع الـ 31 موظفاً بنسبة 100%: `scripts/verify_all_screens_complete.mjs` (31 / 31 EMPLOYEES HAVE 100% PARITY ACROSS ALL 4 SCREENS!).
+      - بناء حزمة الإنتاج بنجاح تام (`dist/assets/index-DtMl5ovA.js`).
+      - تحديث شجرة المعرفة المعمارية `graphify update .` (30659 عقدة، 62162 رابط، 1239 مجتمع).
   - `Feat(EnterpriseArchitecture/MasterReliabilityTransformationAndSixMajorAdditions): Complete System Audit, Central ACID Transaction Protection Layer, Idempotency Shield, Transactional Outbox, Data Reconciliation Engine, Performance Profiler & Batch N+1 Eliminator, Unified Integration Bus, & Developer APM Hub:`
     - **1. التدقيق المؤسسي الشامل وإصدار 22 تقريراً معمارياً تفصيلياً (`PharmaSystem_HR_Enterprise_Audit/`):**
       - إنتاج حزمة تقارير تدقيق هندسية متكاملة (من `00_EXECUTIVE_SUMMARY.md` حتى `21_RISK_AND_ROLLBACK_PLAN.md`) تغطي: المعمارية، قواعد البيانات، أمن المعلومات، الشبكات، محركات الحضور والانصراف، الورديات، والرواتب.

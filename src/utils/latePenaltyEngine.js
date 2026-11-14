@@ -15,6 +15,7 @@ import { getEmployeeDaySchedule } from './rosterEngine.js';
 import { getAuthoritativeShiftHours, calculateShiftMetrics } from './workHoursEngine.js';
 import { getActiveSecondment } from './secondmentEngine.js';
 import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
+import { getPayrollMonthForDate } from './periodEngine.js';
 
 /**
  * فحص ما إذا كان الموظف يعمل بنظام الدوام الحر/المتغير (ليس له جدول شهري ثابت أو منتدب بمواعيد متغيرة)
@@ -793,11 +794,16 @@ export function recalculateEmployeeCycleLateness({
   for (const shift of empShifts) {
     if (!shift.date || !shift.timeIn) continue;
 
-    // 🛡️ صمام حماية دورات الرواتب اللائحية: تصفير عدادات التكرار عند بدء دورة رواتب جديدة (من 21 إلى 20)
-    const [sY, sM, sD] = shift.date.split('-').map(Number);
-    const shiftPayrollCycle = sD >= 21
-      ? (sM === 12 ? `${sY + 1}-01` : `${sY}-${String(sM + 1).padStart(2, '0')}`)
-      : `${sY}-${String(sM).padStart(2, '0')}`;
+    // 🛡️ صمام حماية دورات الرواتب اللائحية: تصفير عدادات التكرار عند بدء دورة رواتب جديدة وفق إعدادات المؤسسة
+    let shiftPayrollCycle = null;
+    try {
+      shiftPayrollCycle = getPayrollMonthForDate(shift.date, state?.orgSettings);
+    } catch {
+      const [sY, sM, sD] = shift.date.split('-').map(Number);
+      shiftPayrollCycle = sD >= 21
+        ? (sM === 12 ? `${sY + 1}-01` : `${sY}-${String(sM + 1).padStart(2, '0')}`)
+        : `${sY}-${String(sM).padStart(2, '0')}`;
+    }
 
     if (lastShiftPayrollCycle && shiftPayrollCycle !== lastShiftPayrollCycle) {
       tierCounters.tier_0_10 = 0;

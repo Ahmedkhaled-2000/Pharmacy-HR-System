@@ -1475,7 +1475,29 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
     const sDate = r.startDate || r.date || (r.createdAt ? r.createdAt.slice(0, 10) : '');
     const eDate = r.endDate || r.date || sDate;
     if (periodFilterFn && sDate) {
-      if (!periodFilterFn(sDate) && (!eDate || !periodFilterFn(eDate))) {
+      const startMatches = periodFilterFn(sDate);
+      const endMatches = eDate ? periodFilterFn(eDate) : false;
+      let hasOverlap = startMatches || endMatches;
+      if (!hasOverlap && eDate && eDate > sDate) {
+        let cur = new Date(sDate + 'T12:00:00');
+        const endD = new Date(eDate + 'T12:00:00');
+        if (!isNaN(cur.getTime()) && !isNaN(endD.getTime())) {
+          let step = 0;
+          while (cur <= endD && step < 90) {
+            const cy = cur.getFullYear();
+            const cm = String(cur.getMonth() + 1).padStart(2, '0');
+            const cd = String(cur.getDate()).padStart(2, '0');
+            const dStr = `${cy}-${cm}-${cd}`;
+            if (periodFilterFn(dStr)) {
+              hasOverlap = true;
+              break;
+            }
+            cur.setDate(cur.getDate() + 1);
+            step++;
+          }
+        }
+      }
+      if (!hasOverlap) {
         return;
       }
     }

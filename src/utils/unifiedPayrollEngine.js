@@ -470,8 +470,8 @@ export function calculateAuthoritativeCycleSummary({
     const isUnpaid = l.leaveType === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true;
     if (isUnpaid) return;
 
-    let cur = new Date(lStart + 'T00:00:00');
-    const endD = new Date((lEnd || lStart) + 'T00:00:00');
+    let cur = new Date(lStart + 'T12:00:00');
+    const endD = new Date((lEnd || lStart) + 'T12:00:00');
     if (isNaN(cur.getTime()) || isNaN(endD.getTime())) {
       if (effectiveFilterFn(lStart) && !leaveDatesMap.has(lStart)) leaveDatesMap.set(lStart, l);
       return;
@@ -572,7 +572,7 @@ export function calculateAuthoritativeCycleSummary({
   if (!isMultiBranchFilter || isPrimaryBranch) {
     try {
       const activeMonth = monthStr || new Date().toISOString().slice(0, 7);
-      const loanRes = computeEmployeeLoanDeductionsForPeriod(emp.id, state, activeMonth);
+      const loanRes = computeEmployeeLoanDeductionsForPeriod(emp.id, activeMonth, state);
       loanDeduction = (typeof loanRes === 'object' && loanRes !== null)
         ? (parseFloat(loanRes.totalDeduction) || 0)
         : (parseFloat(loanRes) || 0);
