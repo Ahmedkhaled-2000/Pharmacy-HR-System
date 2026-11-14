@@ -1611,13 +1611,16 @@ export function DataProvider({ children, showToast = () => { } }) {
       const daySchedule = getEmployeeDaySchedule(empIdStr, dateStr, state);
       if (!daySchedule || daySchedule.type === 'off' || daySchedule.isOff || daySchedule.variable || daySchedule.isVariable) continue;
 
-      const dayName = arabicWeekday(dateStr);
-      const isProfileRest = (
-        (Array.isArray(emp?.weeklyRestDays) && emp.weeklyRestDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
-        (Array.isArray(emp?.weekly_off_days) && emp.weekly_off_days.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
-        (Array.isArray(emp?.offDays) && emp.offDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا')))
-      );
-      if (isProfileRest) continue;
+      // 🛡️ فحص الراحة بملف الموظف للاحتياط فقط عند غياب جدول صريح أو كونه Fallback
+      if (daySchedule.isFallback) {
+        const dayName = arabicWeekday(dateStr);
+        const isProfileRest = (
+          (Array.isArray(emp?.weeklyRestDays) && emp.weeklyRestDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
+          (Array.isArray(emp?.weekly_off_days) && emp.weekly_off_days.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
+          (Array.isArray(emp?.offDays) && emp.offDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا')))
+        );
+        if (isProfileRest) continue;
+      }
       const hasShift = (state.shifts || []).some(s => {
         if (!s || s.date !== dateStr) return false;
         if (s.isCancelled || s.status === 'cancelled' || s.isRejectedPhoto || s.status === 'rejected_photo') return false;

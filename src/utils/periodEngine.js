@@ -904,8 +904,8 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
     const daySchedule = typeof scheduleResolver === 'function' ? scheduleResolver(employee.id, dateStr, state) : null;
     let isScheduledOff = Boolean(daySchedule?.isOff === true || daySchedule?.type === 'off');
 
-    // صمام أمان إضافي للراحات الأسبوعية: فحص أيام الراحة الأسبوعية المحددة في بيانات الموظف
-    if (!isScheduledOff || daySchedule?.isFallback || !daySchedule) {
+    // 🛡️ صمام أمان للراحات الأسبوعية: فحص أيام الراحة الأسبوعية بملف الموظف للاحتياط فقط عند غياب جدول معتمد لليوم
+    if (!daySchedule || daySchedule?.isFallback) {
       const jsDay = new Date(dateStr + 'T00:00:00').getDay();
       const dayNamesEn = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
       const dayNamesAr = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];

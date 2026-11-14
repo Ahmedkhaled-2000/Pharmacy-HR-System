@@ -211,13 +211,17 @@ export function buildEmployeeMonthTimeline({
     const dayName = arabicWeekday(dateStr);
     const daySched = preResolvedRoster?.schedule?.[dateStr] || getEmployeeDaySchedule(emp.id, dateStr, state, selectedBranchId);
 
-    // فحص الراحة المجدولة (من الجدول أو الإعدادات أو أيام الراحة المحددة)
-    const isScheduledOff = Boolean(
-      (daySched && (daySched.type === 'off' || daySched.isOff)) ||
-      (Array.isArray(emp.weeklyRestDays) && emp.weeklyRestDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
-      (Array.isArray(emp.weekly_off_days) && emp.weekly_off_days.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
-      (Array.isArray(emp.offDays) && emp.offDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا')))
-    );
+    // فحص الراحة المجدولة (الجدول المعتمد هو صاحب السيادة المطلقة، والراحة الافتراضية بملف الموظف للاحتياط فقط)
+    let isScheduledOff = false;
+    if (daySched) {
+      isScheduledOff = Boolean(daySched.type === 'off' || daySched.isOff);
+    } else {
+      isScheduledOff = Boolean(
+        (Array.isArray(emp.weeklyRestDays) && emp.weeklyRestDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
+        (Array.isArray(emp.weekly_off_days) && emp.weekly_off_days.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
+        (Array.isArray(emp.offDays) && emp.offDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا')))
+      );
+    }
 
     const dayShifts = shiftsByDate.get(dateStr);
     const dayLeave = leavesByDate.get(dateStr);
