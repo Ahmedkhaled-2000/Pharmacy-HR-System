@@ -33,6 +33,19 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(ProductionDeploymentAndLiveReliabilityVerification): Full VPS Deployment to Primary Production (169.58.214.20), HTTP Headers & Profiler Hardening, SQL Relational Query Immunity, 100% Health & Screen Parity:`
+    - **1. النشر الإنتاجي الشامل على خادم VPS الرئيسي (`admin@169.58.214.20`):**
+      - حزم ورفع وتحديث واجهة المستخدم الإنتاجية (`frontend_update.tar.gz` بحجم 3.27 MB) واستخراجها في `/var/www/pharmacy_frontend/` وتحديث Nginx بنجاح تام (`assets/index-DcmqyN_-.js`).
+      - حزم ورفع وتحديث محركات وخدمات الـ Backend المؤسسية بالكامل (`backend_update.tar.gz` بحجم 0.47 MB بعدد 18 موديولاً) وتثبيتها داخل حاوية `hr-backend-server` ومزامنة `whatsapp-server.js` في حاوية `hr-whatsapp-server`.
+    - **2. استئصال خطأ إرسال الترويسات بعد انتهاء الاستجابة (HTTP Headers Sent Hardening):**
+      - معالجة استثناء `ERR_HTTP_HEADERS_SENT` في `server/performance-profiler.js` باعتراض دالة `res.writeHead` مسبقاً وتعيين ترويسة `X-Response-Time` قبل مغادرة الترويسات للمتصفح مع التحقق الدفاعي `if (!res.headersSent)`.
+    - **3. تحصين استعلامات الانتداب والنقل المجدولة ضد غياب الجداول العلائقية (SQL Relational Query Immunity):**
+      - تصحيح استعلامات SQL الأربعة في `server/biometric-manager.js` بحذف الـ `LEFT JOIN` غير الضروري مع `public.employees` و `public.branches`، والاعتماد المباشر على أعمدة جدول `public.employee_secondments` الحاكمة (`employee_name`, `home_branch_name`, `target_branch_name`).
+    - **4. التحقق والسيادة بنسبة 100%:**
+      - التحقق اللحظي من نقطة القياس المؤسسية `/api/developer/health/telemetry` على السيرفر الإنتاجي: زمن استجابة P50 قياسي (18.18ms)، 0 استعلامات بطيئة، عمل شيطان المصالحة الآلية وشيطان الـ Outbox بنجاح، وذاكرة تشغيل مستقرة (154MB RSS).
+      - اجتياز جميع اختبارات الرصانة الحسابية بنسبة 100%: `scripts/test_calculation_engines_rigor.mjs` (41 / 41 PASSED).
+      - اجتياز اختبار تدقيق ومطابقة الشاشات الأربعة لجميع الـ 31 موظفاً بنسبة 100%: `scripts/verify_all_screens_complete.mjs` (31 / 31 EMPLOYEES HAVE 100% PARITY ACROSS ALL 4 SCREENS!).
+      - اجتياز جميع اختبارات الحماية الذرية والاستقرار: `scripts/test_enterprise_integrity_guards.mjs` (17 / 17 PASSED).
   - `Feat(UniversalCalculationKernel/EnterpriseDataContractsAndFunctionDefinitionsParity): Universal SSOT Calculation Kernel, Runtime Enterprise Data Contracts Shield, Cross-Module Function Definitions & Buttons Hardening, 41 Rigor Tests (100% Passed), and 100% Multi-Screen Parity:`
     - **1. النواة الحسابية الموحدة السيادية (Universal Calculation Kernel - SSOT):**
       - إنشاء [universalCalculationKernel.js](file:///i:/Project/HR%20last/HR%20New/src/utils/universalCalculationKernel.js) كمرجع مركزي موحد لكافة محركات الحسابات (الرواتب، ساعات العمل، الإجازات، البدلات، التأخيرات، لائحة الجزاءات، السلف، والفترات المالية).

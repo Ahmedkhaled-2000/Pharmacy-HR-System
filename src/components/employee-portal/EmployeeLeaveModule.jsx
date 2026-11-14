@@ -237,8 +237,8 @@ export default function EmployeeLeaveModule({
     const effectiveBranchName = effectiveBranchId === 'all'
       ? 'كافة الفروع'
       : (state.branches || []).find(b => String(b.id) === String(effectiveBranchId))?.name ||
-        availableBranches.find(b => String(b.id) === String(effectiveBranchId))?.name ||
-        emp.branchName || '';
+      availableBranches.find(b => String(b.id) === String(effectiveBranchId))?.name ||
+      emp.branchName || '';
 
     const reqBranchId = effectiveBranchId !== 'all' ? effectiveBranchId : (selectedBranchId || emp.branchesDetails?.[0]?.branchId || emp.branchId);
     const noBranchMgr = isBranchWithoutManager(reqBranchId, state);
@@ -282,17 +282,16 @@ export default function EmployeeLeaveModule({
       type: 'leave',
       targetRole: (isDirectAdmin || willExceedThreeDays || noBranchMgr) ? 'admin' : 'branch_and_admin',
       title: `🏖️ طلب إجازة جديد: ${emp.name}`,
-      message: `طلب إجازة (${
-        newRequest.leaveType === 'annual' ? 'سنوية' :
-        newRequest.leaveType === 'sick' ? 'مرضية بتقرير طبي' :
-        newRequest.leaveType === 'casual' ? 'عارضة' :
-        newRequest.leaveType === 'unpaid' ? 'بدون أجر' :
-        newRequest.leaveType === 'marriage' ? 'زواج' :
-        newRequest.leaveType === 'maternity' ? 'وضع ورعاية طفل' :
-        newRequest.leaveType === 'bereavement' ? 'وفاة / حداد' :
-        newRequest.leaveType === 'comp_off' ? 'بدل راحة' :
-        newRequest.leaveType === 'weekly_rest' ? 'راحة أسبوعية' : 'اعتيادية'
-      }) لمدة ${daysCount} يوم من ${startDate} إلى ${endDate}${effectiveBranchName ? ` للفرع: ${effectiveBranchName}` : ''}. السبب: ${reason.trim() || '—'}`,
+      message: `طلب إجازة (${newRequest.leaveType === 'annual' ? 'سنوية' :
+          newRequest.leaveType === 'sick' ? 'مرضية بتقرير طبي' :
+            newRequest.leaveType === 'casual' ? 'عارضة' :
+              newRequest.leaveType === 'unpaid' ? 'بدون أجر' :
+                newRequest.leaveType === 'marriage' ? 'زواج' :
+                  newRequest.leaveType === 'maternity' ? 'وضع ورعاية طفل' :
+                    newRequest.leaveType === 'bereavement' ? 'وفاة / حداد' :
+                      newRequest.leaveType === 'comp_off' ? 'بدل راحة' :
+                        newRequest.leaveType === 'weekly_rest' ? 'راحة أسبوعية' : 'اعتيادية'
+        }) لمدة ${daysCount} يوم من ${startDate} إلى ${endDate}${effectiveBranchName ? ` للفرع: ${effectiveBranchName}` : ''}. السبب: ${reason.trim() || '—'}`,
       employeeId: emp.id,
       employeeName: emp.name,
       employeeCode: emp.code,
@@ -306,10 +305,10 @@ export default function EmployeeLeaveModule({
     const successMsg = noBranchMgr
       ? 'تم إرسال طلب الإجازة مباشرة إلى الإدارة العليا (الفرع بدون مدير) 🏖️'
       : isDirectAdmin
-      ? 'تم إرسال طلب الإجازة مباشرة إلى الإدارة العليا للاعتماد 🏖️'
-      : willExceedThreeDays
-      ? 'تم إرسال طلب الإجازة للإدارة العليا فقط (لتجاوزه 3 أيام في الشهر) 🏖️'
-      : 'تم إرسال طلب الإجازة لمدير الفرع والإدارة العليا للاعتماد 🏖️';
+        ? 'تم إرسال طلب الإجازة مباشرة إلى الإدارة العليا للاعتماد 🏖️'
+        : willExceedThreeDays
+          ? 'تم إرسال طلب الإجازة للإدارة العليا فقط (لتجاوزه 3 أيام في الشهر) 🏖️'
+          : 'تم إرسال طلب الإجازة لمدير الفرع والإدارة العليا للاعتماد 🏖️';
 
     setShowForm(false);
     setReason('');
@@ -326,8 +325,8 @@ export default function EmployeeLeaveModule({
     });
 
     try {
-      notifyAdminOnNewRequest?.({ state: { ...state, requests: [newRequest, ...(state.requests || [])] }, newRequest, empName: emp?.name })?.catch?.(() => {});
-    } catch {}
+      notifyAdminOnNewRequest?.({ state: { ...state, requests: [newRequest, ...(state.requests || [])] }, newRequest, empName: emp?.name })?.catch?.(() => { });
+    } catch { }
   };
 
   return (

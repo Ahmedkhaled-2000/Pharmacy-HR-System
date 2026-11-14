@@ -47,11 +47,24 @@ export class PerformanceProfiler {
       const start = process.hrtime();
       const path = req.path;
 
+      // اعتراض كتابة الترويسات لوضع زمن الاستجابة قبل إرسالها للعميل
+      const originalWriteHead = res.writeHead;
+      res.writeHead = function (...args) {
+        const diff = process.hrtime(start);
+        const durationMs = (diff[0] * 1e3 + diff[1] * 1e-6);
+        if (!res.headersSent) {
+          try {
+            res.setHeader('X-Response-Time', `${durationMs.toFixed(2)}ms`);
+          } catch (_) {}
+        }
+        return originalWriteHead.apply(this, args);
+      };
+
       res.on('finish', () => {
         const diff = process.hrtime(start);
         const durationMs = (diff[0] * 1e3 + diff[1] * 1e-6);
 
-        // تسجيل القياس
+        // تسجيل القياس بأمان في الذاكرة
         let samples = this.routeMetrics.get(path);
         if (!samples) {
           samples = [];
@@ -61,8 +74,6 @@ export class PerformanceProfiler {
         if (samples.length > this.MAX_SAMPLES) {
           samples.shift();
         }
-
-        res.setHeader('X-Response-Time', `${durationMs.toFixed(2)}ms`);
       });
 
       next();

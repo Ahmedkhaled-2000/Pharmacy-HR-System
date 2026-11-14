@@ -36,61 +36,38 @@ async function deploy() {
   const archiveStats = fs.statSync('frontend_update.tar.gz');
   console.log(`   📦 Frontend package size: ${(archiveStats.size / (1024 * 1024)).toFixed(2)} MB\n`);
 
+  console.log('📦 [2/4] Packaging all backend services and enterprise engines...');
+  if (fs.existsSync('backend_update.tar.gz')) {
+    fs.unlinkSync('backend_update.tar.gz');
+  }
+  const serverFiles = fs.readdirSync('server').filter(f => f.endsWith('.js'));
+  execSync(`tar -czf backend_update.tar.gz -C server ${serverFiles.join(' ')}`, { stdio: 'inherit' });
+  const backendArchiveStats = fs.statSync('backend_update.tar.gz');
+  console.log(`   📦 Backend package size: ${(backendArchiveStats.size / (1024 * 1024)).toFixed(2)} MB (${serverFiles.length} modules packaged)\n`);
+
   for (const target of targets) {
     console.log(`----------------------------------------------------`);
     console.log(`🌐 Deploying to: ${target.name} [${target.host}]`);
     console.log(`----------------------------------------------------`);
 
     try {
-      // 1. Upload backend files
-      console.log('   📤 Uploading backend files...');
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/hr-backend.js ${target.host}:${target.userHome}/hr-backend.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/error-sentinel.js ${target.host}:${target.userHome}/error-sentinel.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/saas-manager.js ${target.host}:${target.userHome}/saas-manager.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/biometric-manager.js ${target.host}:${target.userHome}/biometric-manager.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/outstock-manager.js ${target.host}:${target.userHome}/outstock-manager.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/stock-manager.js ${target.host}:${target.userHome}/stock-manager.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/backup-engine.js ${target.host}:${target.userHome}/backup-engine.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/payroll-loans-daemon.js ${target.host}:${target.userHome}/payroll-loans-daemon.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/code-server-auditor.js ${target.host}:${target.userHome}/code-server-auditor.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/egypt-time.js ${target.host}:${target.userHome}/egypt-time.js`, { stdio: 'pipe' });
-      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/whatsapp-server.js ${target.host}:${target.userHome}/whatsapp-server.js`, { stdio: 'pipe' });
+      // 1. Upload backend bundle
+      console.log('   📤 Uploading backend bundle archive...');
+      execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no backend_update.tar.gz ${target.host}:${target.userHome}/backend_update.tar.gz`, { stdio: 'pipe' });
 
       // 2. Sync backend & restart docker
       console.log('   🔄 Updating backend container & restarting hr-backend-server & hr-whatsapp-server...');
       const backendCmds = [
-        `cp ${target.userHome}/hr-backend.js ${target.appDir}/server/hr-backend.js 2>/dev/null || true`,
-        `cp ${target.userHome}/error-sentinel.js ${target.appDir}/server/error-sentinel.js 2>/dev/null || true`,
-        `cp ${target.userHome}/saas-manager.js ${target.appDir}/server/saas-manager.js 2>/dev/null || true`,
-        `cp ${target.userHome}/biometric-manager.js ${target.appDir}/server/biometric-manager.js 2>/dev/null || true`,
-        `cp ${target.userHome}/outstock-manager.js ${target.appDir}/server/outstock-manager.js 2>/dev/null || true`,
-        `cp ${target.userHome}/stock-manager.js ${target.appDir}/server/stock-manager.js 2>/dev/null || true`,
-        `cp ${target.userHome}/backup-engine.js ${target.appDir}/server/backup-engine.js 2>/dev/null || true`,
-        `cp ${target.userHome}/payroll-loans-daemon.js ${target.appDir}/server/payroll-loans-daemon.js 2>/dev/null || true`,
-        `cp ${target.userHome}/code-server-auditor.js ${target.appDir}/server/code-server-auditor.js 2>/dev/null || true`,
-        `cp ${target.userHome}/egypt-time.js ${target.appDir}/server/egypt-time.js 2>/dev/null || true`,
-        `cp ${target.userHome}/whatsapp-server.js ${target.appDir}/server/whatsapp-server.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/hr-backend.js hr-backend-server:/app/server/hr-backend.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/error-sentinel.js hr-backend-server:/app/server/error-sentinel.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/saas-manager.js hr-backend-server:/app/server/saas-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/biometric-manager.js hr-backend-server:/app/server/biometric-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/outstock-manager.js hr-backend-server:/app/server/outstock-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/stock-manager.js hr-backend-server:/app/server/stock-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/backup-engine.js hr-backend-server:/app/server/backup-engine.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/payroll-loans-daemon.js hr-backend-server:/app/server/payroll-loans-daemon.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/code-server-auditor.js hr-backend-server:/app/server/code-server-auditor.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/egypt-time.js hr-backend-server:/app/server/egypt-time.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/hr-backend.js hr-backend-server:/app/hr-backend.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/error-sentinel.js hr-backend-server:/app/error-sentinel.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/saas-manager.js hr-backend-server:/app/saas-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/biometric-manager.js hr-backend-server:/app/biometric-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/outstock-manager.js hr-backend-server:/app/outstock-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/stock-manager.js hr-backend-server:/app/stock-manager.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/backup-engine.js hr-backend-server:/app/backup-engine.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/payroll-loans-daemon.js hr-backend-server:/app/payroll-loans-daemon.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/code-server-auditor.js hr-backend-server:/app/code-server-auditor.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/egypt-time.js hr-backend-server:/app/egypt-time.js 2>/dev/null || true`,
-        `sudo docker cp ${target.userHome}/whatsapp-server.js hr-whatsapp-server:/app/server/whatsapp-server.js 2>/dev/null || true`,
+        `mkdir -p ${target.appDir}/server`,
+        `tar -xzf ${target.userHome}/backend_update.tar.gz -C ${target.appDir}/server/`,
+        `sudo docker cp ${target.userHome}/backend_update.tar.gz hr-backend-server:/tmp/backend_update.tar.gz`,
+        `sudo docker exec hr-backend-server mkdir -p /app/server`,
+        `sudo docker exec hr-backend-server tar -xzf /tmp/backend_update.tar.gz -C /app/server/`,
+        `sudo docker exec hr-backend-server tar -xzf /tmp/backend_update.tar.gz -C /app/`,
+        `sudo docker exec hr-backend-server rm -f /tmp/backend_update.tar.gz`,
+        `sudo docker cp ${target.appDir}/server/whatsapp-server.js hr-whatsapp-server:/app/server/whatsapp-server.js 2>/dev/null || true`,
+        `sudo docker cp ${target.appDir}/server/whatsapp-server.js hr-whatsapp-server:/app/whatsapp-server.js 2>/dev/null || true`,
+        `rm -f ${target.userHome}/backend_update.tar.gz`,
         'sudo docker restart hr-backend-server hr-whatsapp-server'
       ].join(' && ');
       execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${target.host} "${backendCmds}"`, { stdio: 'pipe' });

@@ -1,17 +1,17 @@
 # Graph Report - HR New  (2026-11-14)
 
 ## Corpus Check
-- 1973 files · ~5,919,455 words
+- 1973 files · ~5,919,641 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 311 file(s) not represented in the graph (top: .css 180, (none) 30, .bat 21)
 
 ## Summary
-- 30688 nodes · 62252 edges · 1217 communities (845 shown, 372 thin omitted)
-- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 5791 edges (avg confidence: 0.85)
+- 30688 nodes · 62255 edges · 1217 communities (845 shown, 372 thin omitted)
+- Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 5794 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `65375910`
+- Built from commit: `8ff72199`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1143,19 +1143,19 @@
 7. `lib()` - 142 edges
 8. `outstockRequest()` - 140 edges
 9. `js()` - 135 edges
-10. `ModuleFactory()` - 123 edges
+10. `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` - 123 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `غير الأهداف (Non-Goals):` --references--> `queueDeviceCommand()`  [INFERRED]
+  docs/superpowers/specs/2026-11-10-secondments-and-branch-transfers-design.md → server/biometric-manager.js
+- `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `active()`  [INFERRED]
+  GEMINI.md → deploy_package/assets/index-BXV-dIxb.js
 - `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `formatWhatsAppNumber()`  [INFERRED]
   GEMINI.md → server/whatsapp-server.js
 - `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `resolvePhoneToLid()`  [INFERRED]
   GEMINI.md → server/whatsapp-server.js
-- `Task 5: Master Owner Executive Command Hub (`PharmaOwnerExecutiveHub`)` --references--> `PharmaOwnerExecutiveHub()`  [INFERRED]
-  docs/superpowers/plans/2026-11-06-pharmaos-pos-central-stock-overhaul.md → src/components/pos/PharmaOwnerExecutiveHub.jsx
-- `5. Architectural Decisions (As Decided by User)` --references--> `PharmaOwnerExecutiveHub()`  [INFERRED]
-  docs/superpowers/specs/2026-11-06-pharmaos-pos-central-stock-overhaul-design.md → src/components/pos/PharmaOwnerExecutiveHub.jsx
-- `6.2. Pharmacist Physical Package Batch Entry (Resolved)` --references--> `PosBatchSelectionModal()`  [INFERRED]
-  docs/superpowers/specs/2026-11-06-pharmaos-pos-central-stock-overhaul-design.md → src/components/pos/PosBatchSelectionModal.jsx
+- `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `sanitizeStatePayload()`  [INFERRED]
+  GEMINI.md → src/utils/enterpriseDataContracts.js
 
 ## Import Cycles
 - 2-file cycle: `src/components/branches/BranchMonthlyRosterModule.jsx -> src/components/branches/EmployeeRosterEditModal.jsx -> src/components/branches/BranchMonthlyRosterModule.jsx`
@@ -1163,9 +1163,9 @@
 - 2-file cycle: `src/utils/formatters.js -> src/utils/rosterEngine.js -> src/utils/formatters.js`
 - 2-file cycle: `src/utils/periodEngine.js -> src/utils/rosterEngine.js -> src/utils/periodEngine.js`
 - 2-file cycle: `src/utils/formatters.js -> src/utils/periodEngine.js -> src/utils/formatters.js`
+- 3-file cycle: `src/utils/formatters.js -> src/utils/rosterEngine.js -> src/utils/secondmentEngine.js -> src/utils/formatters.js`
 - 3-file cycle: `src/utils/formatters.js -> src/utils/periodEngine.js -> src/utils/rosterEngine.js -> src/utils/formatters.js`
 - 3-file cycle: `src/utils/formatters.js -> src/utils/rosterEngine.js -> src/utils/periodEngine.js -> src/utils/formatters.js`
-- 3-file cycle: `src/utils/formatters.js -> src/utils/rosterEngine.js -> src/utils/secondmentEngine.js -> src/utils/formatters.js`
 - 4-file cycle: `src/utils/formatters.js -> src/utils/periodEngine.js -> src/utils/rosterEngine.js -> src/utils/secondmentEngine.js -> src/utils/formatters.js`
 
 ## Communities (1217 total, 372 thin omitted)
@@ -1556,7 +1556,7 @@ Nodes (54): ALIAS, argv, CACHE, checkCmd(), clean(), colours(), contentBox(), fe
 
 ### Community 108 - "test_calculation_engines_rigor.mjs"
 Cohesion: 0.04
-Nodes (41): approvedLeaves, auditCheck, breakContractual, breakFlexImmunity, calcHourly, calcMonthly, cleanState, crossMidnight (+33 more)
+Nodes (42): approvedLeaves, auditCheck, breakContractual, breakFlexImmunity, calcHourly, calcMonthly, cleanState, crossMidnight (+34 more)
 
 ### Community 109 - "design-taste-frontend/assets/effects/dotted-globe/effect.js"
 Cohesion: 0.07
@@ -4552,21 +4552,21 @@ Nodes (3): b64, { execSync }, out
 
 ## Knowledge Gaps
 - **1123 isolated node(s):** `{ color, normalizePalette, readPalette, GLSL_LIB }`, `{ color, normalizePalette, readPalette, GLSL_LIB }`, `x`, `y`, `height` (+1118 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 14655 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 14654 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **372 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `v` connect `i` to `deploy_package/onnx-wasm/ort.all.min.mjs`, `public/onnx-wasm/ort.all.min.mjs`, `js`, `N`, `public/onnx-wasm/ort.webgl.min.mjs`, `deploy_package/onnx-wasm/ort.webgl.min.mjs`, `t`, `r`, `l`, `workbox-39fa566e.js`, `l`, `lib`, `lib`?**
-  _High betweenness centrality (0.095) - this node is a cross-community bridge._
+- **Why does `r` connect `t` to `ortWasmThreaded`, `ortWasmThreaded`, `taste-skill/assets/objects/product-render/build.js`, `design-taste-frontend/assets/effects/ascii-shade/effect.js`, `r`, `design-taste-frontend/assets/objects/product-render/build.js`, `ArchiveSystemView-DJDKqY7T.js`, `mount`, `workbox-39fa566e.js`, `i`, `deploy_package/onnx-wasm/ort.bundle.min.mjs`, `public/onnx-wasm/ort.bundle.min.mjs`?**
+  _High betweenness centrality (0.092) - this node is a cross-community bridge._
 - **Are the 23 inferred relationships involving `r()` (e.g. with `deploy_package/onnx-wasm/ort.all.bundle.min.mjs` and `.rpcCall()`) actually correct?**
   _`r()` has 23 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `{ color, normalizePalette, readPalette, GLSL_LIB }`, `{ color, normalizePalette, readPalette, GLSL_LIB }`, `x` to the rest of the system?**
   _1123 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `deploy_package/onnx-wasm/ort.all.min.mjs` be split into smaller, more focused modules?**
   _Cohesion score 0.003508328519160408 - nodes in this community are weakly interconnected._
-- **Why does `r` connect `t` to `ortWasmThreaded`, `ortWasmThreaded`, `taste-skill/assets/objects/product-render/build.js`, `design-taste-frontend/assets/effects/ascii-shade/effect.js`, `r`, `design-taste-frontend/assets/objects/product-render/build.js`, `ArchiveSystemView-DJDKqY7T.js`, `mount`, `workbox-39fa566e.js`, `i`, `deploy_package/onnx-wasm/ort.bundle.min.mjs`, `public/onnx-wasm/ort.bundle.min.mjs`?**
+- **Why does `v` connect `i` to `deploy_package/onnx-wasm/ort.all.min.mjs`, `public/onnx-wasm/ort.all.min.mjs`, `js`, `N`, `public/onnx-wasm/ort.webgl.min.mjs`, `deploy_package/onnx-wasm/ort.webgl.min.mjs`, `t`, `r`, `l`, `workbox-39fa566e.js`, `l`, `lib`, `lib`?**
   _High betweenness centrality (0.075) - this node is a cross-community bridge._
 - **Are the 23 inferred relationships involving `r()` (e.g. with `public/onnx-wasm/ort.all.bundle.min.mjs` and `.rpcCall()`) actually correct?**
   _`r()` has 23 INFERRED edges - model-reasoned connections that need verification._

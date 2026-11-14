@@ -7932,14 +7932,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       // 🌟 تنبيه استباقي قبل 48 ساعة من انتهاء الانتداب (المقترح 2)
       const afterTwoDays = new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString().slice(0, 10);
       const preExpiryQuery = await db.query(
-        `SELECT s.*, 
-                e.name as employee_name, e.phone as employee_phone,
-                b_home.name as home_branch_name, b_home.phone as home_branch_phone,
-                b_target.name as target_branch_name, b_target.phone as target_branch_phone
+        `SELECT s.*
          FROM public.employee_secondments s
-         LEFT JOIN public.employees e ON e.id = s.employee_id
-         LEFT JOIN public.branches b_home ON b_home.id = s.home_branch_id
-         LEFT JOIN public.branches b_target ON b_target.id = s.target_branch_id
          WHERE s.status = 'ACTIVE' 
            AND s.assignment_type = 'temporary' 
            AND s.end_date IS NOT NULL 
@@ -7978,12 +7972,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
       // 🌟 فحص وسحب الانتدابات المنتهية فعلياً
       const q = await db.query(
-        `SELECT s.*, 
-                e.name as employee_name,
-                b_target.name as target_branch_name
+        `SELECT s.*
          FROM public.employee_secondments s
-         LEFT JOIN public.employees e ON e.id = s.employee_id
-         LEFT JOIN public.branches b_target ON b_target.id = s.target_branch_id
          WHERE s.status = 'ACTIVE' AND s.assignment_type = 'temporary' AND s.end_date IS NOT NULL AND s.end_date < $1`,
         [todayStr]
       );
@@ -8056,14 +8046,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       let matureList = [];
       try {
         const q = await db.query(
-          `SELECT s.*, 
-                  e.name as employee_name, e.code as employee_code, e.salary, e.hourly_rate, e.job_title,
-                  b_home.name as home_branch_name,
-                  b_target.name as target_branch_name
+          `SELECT s.*
            FROM public.employee_secondments s
-           LEFT JOIN public.employees e ON e.id = s.employee_id
-           LEFT JOIN public.branches b_home ON b_home.id = s.home_branch_id
-           LEFT JOIN public.branches b_target ON b_target.id = s.target_branch_id
            WHERE s.status = 'SCHEDULED' 
              AND s.assignment_type = 'permanent_transfer'
              AND s.start_date <= $1`,
@@ -8189,9 +8173,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       // 2. فحص انتهاء فترات تسليم العهدة (Handover Window Expiry)
       try {
         const handoverExpQ = await db.query(
-          `SELECT s.*, e.name as employee_name
+          `SELECT s.*
            FROM public.employee_secondments s
-           LEFT JOIN public.employees e ON e.id = s.employee_id
            WHERE s.assignment_type = 'permanent_transfer'
              AND s.status = 'TRANSFERRED'
              AND (s.old_device_revoked IS NOT TRUE)
