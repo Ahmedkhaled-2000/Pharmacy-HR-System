@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>حارس البصمة التلقائي — Pharma Sentinel Pro</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --primary: #0d9488;
+      --primary-hover: #0f766e;
+      --primary-glow: rgba(13, 148, 136, 0.35);
+      --success: #10b981;
+      --success-glow: rgba(16, 185, 129, 0.3);
+      --danger: #ef4444;
+      --danger-glow: rgba(239, 68, 68, 0.3);
+      --warning: #f59e0b;
+      --warning-glow: rgba(245, 158, 11, 0.3);
+      --card-bg: rgba(30, 41, 59, 0.7);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      font-family: 'Segoe UI', Tahoma, 'Cairo', sans-serif;
+    }
+
+    body {
+      background: radial-gradient(circle at top, #1e293b 0%, #0f172a 100%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* Custom Title Bar */
+    .title-bar {
+      height: 38px;
+      background: rgba(15, 23, 42, 0.85);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--surface-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      -webkit-app-region: drag;
+    }
+
+    .title-bar-info {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      color: #38bdf8;
+    }
+
+    .window-controls {
+      display: flex;
+      gap: 6px;
+      -webkit-app-region: no-drag;
+    }
+
+    .win-btn {
+      width: 28px;
+      height: 24px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      border-radius: 4px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+      transition: all 0.15s ease;
+    }
+
+    .win-btn:hover {
+      background: #334155;
+      color: #fff;
+    }
+
+    .win-btn.close:hover {
+      background: #dc2626;
+      color: #fff;
+    }
+
+    /* Main Container */
+    .app-container {
+      flex: 1;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow-y: auto;
+    }
+
+    /* Header Banner */
+    .hero-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: linear-gradient(135deg, rgba(13, 148, 136, 0.15) 0%, rgba(15, 23, 42, 0.6) 100%);
+      border: 1px solid rgba(13, 148, 136, 0.3);
+      padding: 16px 20px;
+      border-radius: 14px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
+    }
+
+    .hero-title h1 {
+      font-size: 19px;
+      font-weight: 800;
+      color: #f1f5f9;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .hero-title p {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .sentinel-pill {
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid var(--success);
+      color: #34d399;
+      padding: 6px 14px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      animation: pulse-glow 2.5s infinite;
+    }
+
+    @keyframes pulse-glow {
+      0%, 100% { box-shadow: 0 0 8px rgba(16, 185, 129, 0.2); }
+      50% { box-shadow: 0 0 16px rgba(16, 185, 129, 0.5); }
+    }
+
+    /* Status Grid */
+    .status-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+
+    .status-card {
+      background: var(--card-bg);
+      border: 1px solid var(--surface-border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      position: relative;
+      overflow: hidden;
+      transition: all 0.2s ease;
+    }
+
+    .status-card:hover {
+      transform: translateY(-2px);
+      border-color: #475569;
+    }
+
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .card-icon {
+      font-size: 26px;
+      width: 44px;
+      height: 44px;
+      background: rgba(255, 255, 255, 0.05);
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .status-indicator {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #64748b;
+    }
+
+    .status-indicator.online {
+      background: var(--success);
+      box-shadow: 0 0 12px var(--success);
+    }
+
+    .status-indicator.offline {
+      background: var(--danger);
+      box-shadow: 0 0 12px var(--danger);
+    }
+
+    .status-indicator.checking {
+      background: var(--warning);
+      box-shadow: 0 0 12px var(--warning);
+    }
+
+    .card-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #cbd5e1;
+    }
+
+    .card-message {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.4;
+      min-height: 32px;
+    }
+
+    .card-meta {
+      font-size: 11px;
+      color: #64748b;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+      padding-top: 6px;
+    }
+
+    /* Actions Bar */
+    .actions-bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      padding: 10px 18px;
+      border-radius: 10px;
+      border: none;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: all 0.2s ease;
+    }
+
+    .btn-heal {
+      background: linear-gradient(135deg, #0d9488 0%, #059669 100%);
+      color: #fff;
+      box-shadow: 0 4px 14px var(--primary-glow);
+      flex: 1;
+      justify-content: center;
+    }
+
+    .btn-heal:hover {
+      background: linear-gradient(135deg, #0f766e 0%, #047857 100%);
+      box-shadow: 0 6px 20px var(--primary-glow);
+    }
+
+    .btn-secondary {
+      background: #334155;
+      color: #f1f5f9;
+      border: 1px solid #475569;
+    }
+
+    .btn-secondary:hover {
+      background: #475569;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: #94a3b8;
+      border: 1px solid #334155;
+    }
+
+    .btn-ghost:hover {
+      background: rgba(255, 255, 255, 0.05);
+      color: #fff;
+    }
+
+    /* Stats Ribbon */
+    .stats-ribbon {
+      display: flex;
+      gap: 16px;
+      background: rgba(15, 23, 42, 0.4);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .stat-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .stat-item strong {
+      color: #38bdf8;
+    }
+
+    /* Terminal Logs */
+    .terminal-container {
+      flex: 1;
+      min-height: 180px;
+      background: #090d16;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.5);
+    }
+
+    .terminal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #1e293b;
+      padding-bottom: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #64748b;
+    }
+
+    .terminal-logs {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: 'Consolas', 'Courier New', monospace;
+      font-size: 11.5px;
+    }
+
+    .log-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      line-height: 1.5;
+    }
+
+    .log-time {
+      color: #64748b;
+      font-size: 10.5px;
+      white-space: nowrap;
+    }
+
+    .log-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 800;
+      white-space: nowrap;
+    }
+
+    .log-tag.info { background: #1e3a8a; color: #93c5fd; }
+    .log-tag.success { background: #064e3b; color: #6ee7b7; }
+    .log-tag.warn { background: #78350f; color: #fde68a; }
+    .log-tag.error { background: #7f1d1d; color: #fca5a5; }
+    .log-tag.heal { background: #4c1d95; color: #c4b5fd; }
+
+    .log-text {
+      color: #e2e8f0;
+      word-break: break-word;
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.75);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-content {
+      background: #1e293b;
+      border: 1px solid #334155;
+      width: 480px;
+      max-width: 90%;
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .modal-title {
+      font-size: 16px;
+      font-weight: 800;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .form-group label {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .form-control {
+      background: #0f172a;
+      border: 1px solid #334155;
+      padding: 8px 12px;
+      border-radius: 8px;
+      color: #fff;
+      font-size: 13px;
+      outline: none;
+      direction: ltr;
+      text-align: right;
+    }
+
+    .form-control:focus {
+      border-color: var(--primary);
+    }
+
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    .toggle-label {
+      font-size: 12.5px;
+      color: #e2e8f0;
+    }
+
+    .toggle-sub {
+      font-size: 11px;
+      color: #64748b;
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 24px;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background-color: #334155;
+      transition: .3s;
+      border-radius: 24px;
+    }
+
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 3px;
+      bottom: 3px;
+      background-color: white;
+      transition: .3s;
+      border-radius: 50%;
+    }
+
+    input:checked + .slider {
+      background-color: var(--primary);
+    }
+
+    input:checked + .slider:before {
+      transform: translateX(18px);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Title Bar -->
+  <div class="title-bar">
+    <div class="title-bar-info">
+      <span>🏛️</span>
+      <span>حارس البصمة التلقائي — Pharma Sentinel Pro</span>
+    </div>
+    <div class="window-controls">
+      <button class="win-btn" id="btnMin" title="تصغير">🗕</button>
+      <button class="win-btn close" id="btnClose" title="إغلاق أو تصغير لجوار الساعة">✕</button>
+    </div>
+  </div>
+
+  <!-- App Content -->
+  <div class="app-container">
+
+    <!-- Hero Header -->
+    <div class="hero-header">
+      <div class="hero-title">
+        <h1><span>🛡️</span> منظومة الحارس الذكي لماكينات البصمة</h1>
+        <p>مراقبة تلقائية صامتة على مدار 24 ساعة لإنعاش اتصال الماكينة فور عودة باقة الإنترنت دون لمس الراوتر</p>
+      </div>
+      <div class="sentinel-pill" id="sentinelStatusBadge">
+        <span>●</span>
+        <span>الحارس نشط ومفعل</span>
+      </div>
+    </div>
+
+    <!-- 3 Glowing Status Cards -->
+    <div class="status-grid">
+      <!-- 1. Internet WAN -->
+      <div class="status-card" id="cardInternet">
+        <div class="card-top">
+          <div class="card-icon">🌐</div>
+          <div class="status-indicator checking" id="indicatorInternet"></div>
+        </div>
+        <div class="card-title">الإنترنت الخارجي (WAN)</div>
+        <div class="card-message" id="msgInternet">جاري فحص الاتصال...</div>
+        <div class="card-meta" id="metaInternet">الاستجابة: —</div>
+      </div>
+
+      <!-- 2. Local Biometric LAN -->
+      <div class="status-card" id="cardDevice">
+        <div class="card-top">
+          <div class="card-icon">📟</div>
+          <div class="status-indicator checking" id="indicatorDevice"></div>
+        </div>
+        <div class="card-title">ماكينة البصمة (LAN)</div>
+        <div class="card-message" id="msgDevice">جاري فحص الماكينة محلياً...</div>
+        <div class="card-meta" id="metaDevice">العنوان: 192.168.1.220:4370</div>
+      </div>
+
+      <!-- 3. Cloud ADMS Server -->
+      <div class="status-card" id="cardCloud">
+        <div class="card-top">
+          <div class="card-icon">☁️</div>
+          <div class="status-indicator checking" id="indicatorCloud"></div>
+        </div>
+        <div class="card-title">خادم السحاب المركزي</div>
+        <div class="card-message" id="msgCloud">جاري فحص حالة المسار السحابي...</div>
+        <div class="card-meta" id="metaCloud">الخادم: 169.58.214.20</div>
+      </div>
+    </div>
+
+    <!-- Quick Stats Ribbon -->
+    <div class="stats-ribbon">
+      <div class="stat-item">
+        <span>⚡ عمليات الإنعاش التلقائي الناجحة:</span>
+        <strong id="statHealCount">0</strong>
+      </div>
+      <div class="stat-item">
+        <span>🕒 آخر إنعاش:</span>
+        <strong id="statLastHeal">لم يحدث بعد</strong>
+      </div>
+      <div class="stat-item">
+        <span>🔄 دورة الفحص:</span>
+        <strong id="statInterval">كل 30 ثانية</strong>
+      </div>
+    </div>
+
+    <!-- Action Buttons -->
+    <div class="actions-bar">
+      <button class="btn btn-heal" id="btnTriggerHeal">
+        <span>⚡</span>
+        <span>إنعاش الماكينة وإعادة تشغيل كارت الشبكة الآن (Soft Reboot)</span>
+      </button>
+      <button class="btn btn-secondary" id="btnDiagnose">
+        <span>🔄</span>
+        <span>فحص فوري شامل</span>
+      </button>
+      <button class="btn btn-ghost" id="btnOpenSettings">
+        <span>⚙️</span>
+        <span>إعدادات الفرع</span>
+      </button>
+      <button class="btn btn-ghost" id="btnHideTray">
+        <span>📥</span>
+        <span>تصغير لجوار الساعة</span>
+      </button>
+    </div>
+
+    <!-- Live Event Terminal -->
+    <div class="terminal-container">
+      <div class="terminal-header">
+        <span>📋 سجل الأحداث اللحظي والمراقبة الحية (Diagnostic Feed)</span>
+        <span id="logCounter">0 أحداث</span>
+      </div>
+      <div class="terminal-logs" id="terminalLogs">
+        <!-- Logs dynamically injected -->
+      </div>
+    </div>
+
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal-content">
+      <div class="modal-title">
+        <span>⚙️</span>
+        <span>إعدادات الفرع وحارس البصمة</span>
+      </div>
+
+      <div class="form-group">
+        <label>عنوان IP ماكينة البصمة على شبكة الصيدلية:</label>
+        <input type="text" class="form-control" id="inpDeviceIp" value="192.168.1.220">
+      </div>
+
+      <div class="form-group">
+        <label>منفذ الماكينة المحلي (Port):</label>
+        <input type="number" class="form-control" id="inpDevicePort" value="4370">
+      </div>
+
+      <div class="form-group">
+        <label>الرقم التسلسلي للماكينة (Serial Number):</label>
+        <input type="text" class="form-control" id="inpDeviceSerial" value="EUF7242701598">
+      </div>
+
+      <div class="form-group">
+        <label>عنوان خادم السحاب المباشر (Cloud Server IP):</label>
+        <input type="text" class="form-control" id="inpCloudIp" value="169.58.214.20">
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div class="toggle-label">التشغيل التلقائي مع بدء تشغيل الويندوز</div>
+          <div class="toggle-sub">يعمل تلقائياً عند فتح الكمبيوتر في الخلفية بدون شاشات سوداء</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkAutoStart" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div class="toggle-label">التصغير لشريط المهام بجوار الساعة (System Tray)</div>
+          <div class="toggle-sub">عند الضغط على زر الإغلاق تظل المراقبة تعمل بصمت</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkMinTray" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px;">
+        <button class="btn btn-ghost" id="btnCloseSettings">إلغاء</button>
+        <button class="btn btn-heal" id="btnSaveSettings" style="flex: none; padding: 8px 20px;">💾 حفظ الإعدادات</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Elements
+    const btnMin = document.getElementById('btnMin');
+    const btnClose = document.getElementById('btnClose');
+    const btnTriggerHeal = document.getElementById('btnTriggerHeal');
+    const btnDiagnose = document.getElementById('btnDiagnose');
+    const btnOpenSettings = document.getElementById('btnOpenSettings');
+    const btnCloseSettings = document.getElementById('btnCloseSettings');
+    const btnSaveSettings = document.getElementById('btnSaveSettings');
+    const btnHideTray = document.getElementById('btnHideTray');
+    const settingsModal = document.getElementById('settingsModal');
+
+    // UI Badges
+    const indicatorInternet = document.getElementById('indicatorInternet');
+    const indicatorDevice = document.getElementById('indicatorDevice');
+    const indicatorCloud = document.getElementById('indicatorCloud');
+    const msgInternet = document.getElementById('msgInternet');
+    const msgDevice = document.getElementById('msgDevice');
+    const msgCloud = document.getElementById('msgCloud');
+    const metaInternet = document.getElementById('metaInternet');
+    const metaDevice = document.getElementById('metaDevice');
+    const metaCloud = document.getElementById('metaCloud');
+    const statHealCount = document.getElementById('statHealCount');
+    const statLastHeal = document.getElementById('statLastHeal');
+    const statInterval = document.getElementById('statInterval');
+    const terminalLogs = document.getElementById('terminalLogs');
+    const logCounter = document.getElementById('logCounter');
+
+    // Window controls
+    btnMin.addEventListener('click', () => window.sentinelApi.minimize());
+    btnClose.addEventListener('click', () => window.sentinelApi.close());
+    btnHideTray.addEventListener('click', () => window.sentinelApi.hideToTray());
+
+    // Settings Modal
+    btnOpenSettings.addEventListener('click', () => {
+      settingsModal.classList.add('open');
+    });
+    btnCloseSettings.addEventListener('click', () => {
+      settingsModal.classList.remove('open');
+    });
+
+    btnSaveSettings.addEventListener('click', () => {
+      const newSettings = {
+        deviceIp: document.getElementById('inpDeviceIp').value.trim(),
+        devicePort: parseInt(document.getElementById('inpDevicePort').value, 10) || 4370,
+        deviceSerial: document.getElementById('inpDeviceSerial').value.trim(),
+        cloudIp: document.getElementById('inpCloudIp').value.trim(),
+        autoStartWithWindows: document.getElementById('chkAutoStart').checked,
+        minimizeToTray: document.getElementById('chkMinTray').checked
+      };
+      window.sentinelApi.saveSettings(newSettings);
+      settingsModal.classList.remove('open');
+    });
+
+    // Actions
+    btnTriggerHeal.addEventListener('click', async () => {
+      btnTriggerHeal.disabled = true;
+      btnTriggerHeal.style.opacity = '0.7';
+      btnTriggerHeal.innerHTML = '<span>⏳</span> جاري إرسال نبضة الإنعاش...';
+      try {
+        await window.sentinelApi.triggerHeal();
+      } finally {
+        setTimeout(() => {
+          btnTriggerHeal.disabled = false;
+          btnTriggerHeal.style.opacity = '1';
+          btnTriggerHeal.innerHTML = '<span>⚡</span> إنعاش الماكينة وإعادة تشغيل كارت الشبكة الآن (Soft Reboot)';
+        }, 3000);
+      }
+    });
+
+    btnDiagnose.addEventListener('click', () => {
+      window.sentinelApi.runDiagnose();
+    });
+
+    // State Updates from IPC
+    function updateUI(state) {
+      if (!state) return;
+
+      // Internet
+      indicatorInternet.className = 'status-indicator ' + (state.internet?.status || 'checking');
+      msgInternet.textContent = state.internet?.message || '—';
+      metaInternet.textContent = state.internet?.latencyMs ? `الاستجابة: ${state.internet.latencyMs}ms` : 'الاستجابة: —';
+
+      // Device
+      indicatorDevice.className = 'status-indicator ' + (state.device?.status || 'checking');
+      msgDevice.textContent = state.device?.message || '—';
+      metaDevice.textContent = `العنوان: ${state.settings?.deviceIp || '192.168.1.220'}:${state.settings?.devicePort || '4370'}`;
+
+      // Cloud
+      indicatorCloud.className = 'status-indicator ' + (state.cloud?.status || 'checking');
+      msgCloud.textContent = state.cloud?.message || '—';
+      metaCloud.textContent = `الخادم: ${state.settings?.cloudIp || '169.58.214.20'}`;
+
+      // Stats
+      statHealCount.textContent = state.autoHealCount || 0;
+      statLastHeal.textContent = state.lastHealAt || 'لم يحدث بعد';
+      statInterval.textContent = `كل ${state.settings?.checkIntervalSec || 30} ثانية`;
+
+      // Inputs
+      if (state.settings) {
+        document.getElementById('inpDeviceIp').value = state.settings.deviceIp || '';
+        document.getElementById('inpDevicePort').value = state.settings.devicePort || 4370;
+        document.getElementById('inpDeviceSerial').value = state.settings.deviceSerial || '';
+        document.getElementById('inpCloudIp').value = state.settings.cloudIp || '';
+        document.getElementById('chkAutoStart').checked = state.settings.autoStartWithWindows !== false;
+        document.getElementById('chkMinTray').checked = state.settings.minimizeToTray !== false;
+      }
+
+      // Render Logs
+      if (state.logs && state.logs.length > 0) {
+        logCounter.textContent = `${state.logs.length} أحداث`;
+        terminalLogs.innerHTML = state.logs.slice(0, 50).map(l => `
+          <div class="log-row">
+            <span class="log-time">[${l.time}]</span>
+            <span class="log-tag ${l.type}">${getTagLabel(l.type)}</span>
+            <span class="log-text">${escapeHtml(l.message)}</span>
+          </div>
+        `).join('');
+      }
+    }
+
+    function getTagLabel(type) {
+      switch (type) {
+        case 'success': return 'نجاح';
+        case 'heal': return 'إنعاش';
+        case 'warn': return 'تنبيه';
+        case 'error': return 'خطأ';
+        default: return 'فحص';
+      }
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    // Subscribe to IPC events
+    window.sentinelApi.onStateChange((state) => {
+      updateUI(state);
+    });
+
+    window.sentinelApi.onLog((entry) => {
+      // Audio or toast trigger can be added
+    });
+
+    // Request initial state
+    window.sentinelApi.getInitialState().then(updateUI);
+  </script>
+</body>
+</html>

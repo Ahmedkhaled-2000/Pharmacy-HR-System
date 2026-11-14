@@ -1,0 +1,11 @@
+{
+  "name": "pharma-biometric-sentinel",
+  "version": "1.0.0",
+  "description": "حارس البصمة التلقائي والإنعاش الذكي للماكينات بدون شاشات سوداء",
+  "main": "main.cjs",
+  "author": "Pharma Core Systems",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron ."
+  }
+}
