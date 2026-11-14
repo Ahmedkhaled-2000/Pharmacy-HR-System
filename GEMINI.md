@@ -33,6 +33,16 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(BiometricSentinel/StandalonePortableZipPackageAndCloudDownload): Export Full Standalone Portable Distribution (Pharma Sentinel Pro Portable) with Zero-Install Architecture, Desktop Extraction, and VPS Cloud Download Endpoint:`
+    - **1. حزمة برمجية محمولة ذاتية التشغيل بالكامل (Self-Contained Portable App):**
+      - إنشاء حزمة محمولة متكاملة ومستقلة تماماً في [dist/Pharma_Sentinel_Portable](file:///i:/Project/HR%20last/HR%20New/dist/Pharma_Sentinel_Portable/) تضم المحرك الثنائي المستقل `Pharma_Sentinel.exe` وكافة مكتبات وقت التشغيل وأصول واجهة المستخدم.
+      - لا تتطلب الحزمة تثبيت Node.js أو npm أو أي بيئات تطوير أو برمجيات مساعدة على أي جهاز كمبيوتر بالصيدليات.
+    - **2. أدوات التثبيت التلقائي بنقرة واحدة (One-Click Setup Helpers):**
+      - تضمين ملف `تثبيت_التشغيل_التلقائي_واختصار_سطح_المكتب.vbs` لتسجيل البرنامج في إقلاع ويندوز وإنشاء الاختصار فورياً بنقرة واحدة على أي جهاز.
+      - تضمين ملف `إلغاء_التشغيل_التلقائي.vbs` لإلغاء التسجيل بسلاسة، وملف `اقرأني_دليل_الاستخدام.txt` لتوجيه موظفي الصيدلية.
+    - **3. الاستخراج والتوزيع على سطح المكتب والسيرفر السحابي (Multi-Target Deployment):**
+      - ملف مضغوط جاهز للنقل عبر فلاشة على سطح المكتب: `C:\Users\Ahmed Khaled\Desktop\Pharma_Sentinel_Portable.zip` (150.8 MB).
+      - رفع الحزمة وتفعيل رابط التنزيل السحابي المباشر عبر السيرفر: `https://169-58-214-20.sslip.io/downloads/Pharma_Sentinel_Portable.zip` برمز `200 OK` وسرعة تحميل كاملة.
   - `Feat(BiometricSentinel/DesktopGUI-SystemTray-ZeroConsole-AutoStartup-ZkSoftReboot): Build Dedicated Professional Desktop Application (Pharma Sentinel Pro) with System Tray, Windows Auto-Startup, Zero Black Windows, and Automated Biometric Recovery Protocol:`
     - **1. بناء تطبيق سطح مكتب رسومي فائق الأناقة (Pharma Sentinel Pro Desktop App):**
       - إنشاء تطبيق سطح مكتب مخصص في [tools/biometric-sentinel](file:///i:/Project/HR%20last/HR%20New/tools/biometric-sentinel/) مبني على Electron و HTML5 بتصميم عصري (Dark Glassmorphism) يدعم الخطوط العربية الصريحة.
