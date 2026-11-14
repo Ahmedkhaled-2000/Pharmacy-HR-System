@@ -33,6 +33,23 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(InclusiveLeavesAndDailyAllowance/SingleSourceOfTruthMasterParity): Inclusive Leave Days Calculation (Day 5 to Day 6 = 2 Days), Daily Attendance Allowance Breakdown & Visibility in Payroll, Scope Variable Hardening, Enterprise SSOT Proposals, and 100% Screen Parity:`
+    - **1. توحيد الحساب الدقيق لأيام الإجازة الشاملة (Inclusive Leave Days Calculation):**
+      - توحيد معادلة احتساب الإجازة لتشمل طرفي المدة دائماً (يوم البداية ويوم النهاية):
+        $$\text{diffDays} = \text{round}\left(\frac{\text{Date.UTC}(y_2, m_2 - 1, d_2) - \text{Date.UTC}(y_1, m_1 - 1, d_1)}{86,400,000}\right) + 1$$
+      - تطبيقها عبر الويب في: `src/components/employee-portal/EmployeeLeaveModule.jsx`، `src/components/branch-manager/BranchManagerView.jsx`، `src/components/requests/RequestsModule.jsx`، و `src/utils/formatters.js`.
+      - معالجة تسريب الساعات والدقائق في تطبيق فلاتر في `pharma_employee_app/lib/presentation/screens/requests/leave_request_form.dart` عبر تطهير الساعات `DateTime(year, month, day)`، مما جعل الإجازة من يوم 5 إلى 6 تعطي يومين كاملين (Day 5 & Day 6 = 2 Days) بنسبة 100% على كافة الأجهزة والشاشات.
+    - **2. تحصين وإبراز بدل الحضور اليومي في كشف الرواتب الموحد (Daily Attendance Allowance Parity & UI Visibility):**
+      - معالجة خطأ حصر نطاق المتغيرات (Scope Bug) في `src/utils/unifiedPayrollEngine.js` برفع تصريح `dailyAllowanceTotal` و `attendedDaysCount` للنطاق الخارجي وتصديرهما صراحة في كائن ملخص الدورة.
+      - إبراز بدل الحضور اليومي بوضوح تام في جدول مسير الرواتب الرئيسي بـ `src/components/payroll/PayrollModule.jsx`:
+        `☕ بدل حضور: +X ج.م (Y يوم)` و `🎁 إجمالي بدلات: +Z ج.م`.
+      - إبراز تفاصيل البدل اليومي في بطاقة الموظف ومفردات الراتب: `☕ بدل حضور يومي: +X ج.م (Y يوم حضور × Z ج.م/يوم)`، وتكامله الرياضي التام في صافي الراتب.
+    - **3. الرؤية الهندسية العبقرية لتوحيد مصدر الحقيقة في كامل المنظومة (SSOT Master Proposals):**
+      - تضمين 5 ركائز معمارية مؤسسية كبرى في التقرير الرئيسي: النواة الحسابية الموحدة (Universal Calculation Kernel)، دفتر الأستاذ المالي والحركي غير القابل للتعديل (Immutable Event-Sourced Ledger)، آلة الحالة ثنائية الطور (Two-Phase State Machine)، والمزامنة التفاضلية الذرية (CRDT & Vector Clocks).
+    - **4. التحقق والسيادة بنسبة 100%:**
+      - توسيع حزمة اختبارات الرصانة الحسابية `scripts/test_calculation_engines_rigor.mjs` إلى 29 اختباراً واجتيازها جميعاً بنسبة 100% (29 / 29 PASSED).
+      - اجتياز اختبار تدقيق الشاشات الأربعة لجميع الـ 31 موظفاً بنسبة 100%: `scripts/verify_all_screens_complete.mjs` (31 / 31 EMPLOYEES HAVE 100% PARITY ACROSS ALL 4 SCREENS!).
+      - بناء حزمة الإنتاج Vite بنجاح تام وسرعة فائقة (`dist/assets/index-Cp61Q4CI.js`).
   - `Feat(CalculationEnginesRigor/InsidiousBugsEradicationAndMultiScreenParity): Mathematical Precision Audit, Spanning Leaves Boundary Fix, Loan Deductions Argument Polymorphism, Disciplinary Daily Rate Protection, Dynamic Payroll Cutoff Lateness Reset, and 100% Screen Parity:`
     - **1. استئصال خطأ إسقاط الإجازات العابرة للدورة (Multi-Day Spanning Leaves Boundary Fix):**
       - معالجة القصور في `src/utils/formatters.js` حيث كان يتم إسقاط أي إجازة ممتدة تبدأ قبل الدورة وتنتهي بعدها. تم تفعيل فحص تقاطع النطاق الزمني (`Interval Overlap`) وترطيب كافة أيام الإجازة الواقعة داخل الدورة يوماً بيوم.

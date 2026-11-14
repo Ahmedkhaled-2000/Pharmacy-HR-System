@@ -1,17 +1,17 @@
 # Graph Report - HR New  (2026-11-14)
 
 ## Corpus Check
-- 1971 files · ~5,916,328 words
+- 1971 files · ~5,917,697 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 311 file(s) not represented in the graph (top: .css 180, (none) 30, .bat 21)
 
 ## Summary
-- 30659 nodes · 62162 edges · 1239 communities (856 shown, 383 thin omitted)
+- 30666 nodes · 62174 edges · 1231 communities (854 shown, 377 thin omitted)
 - Extraction: 91% EXTRACTED · 9% INFERRED · 0% AMBIGUOUS · INFERRED: 5752 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `f97b3393`
+- Built from commit: `f36dcdb4`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -37,7 +37,7 @@
 - t
 - r
 - AppRoutes.jsx
-- ItemInquiryAndCorrectionTab.jsx
+- ArchiveSystemView-DJDKqY7T.js
 - vendor-excel-DJbfhMiC.js
 - vendor-excel-DlaxvUb_.js
 - deploy_package/onnx-wasm/ort.webgl.mjs
@@ -58,22 +58,24 @@
 - taste-skill/assets/components/shared.js
 - app_colors.dart
 - formatters.js
+- deploy_package/onnx-wasm/ort.min.mjs
+- public/onnx-wasm/ort.min.mjs
 - taste-skill/scripts/consistency.mjs
 - n
 - ortWasmThreaded
 - ortWasmThreaded
 - cs
-- stockApiClient.js
+- mountPrint
 - cs
-- GlobalModalsContainer.jsx
+- RecruitmentHubModule.jsx
 - hr-backend.js
 - employeeDataProvider
 - Ko
-- O
-- outstockRequest
+- hr
+- outstockApiClient.js
 - q
 - ortWasmThreaded
-- user_model.dart
+- attendance_model.dart
 - ortWasmThreaded
 - package.json
 - ref_http
@@ -100,12 +102,12 @@
 - ElectronicKioskView.jsx
 - design-taste-frontend/assets/scenes/lib.js
 - taste-skill/assets/scenes/lib.js
-- OwnerSettingsTab.jsx
+- Diagram
 - rv
 - r
 - outstock-manager.js
-- gmailService.js
-- s
+- test_digest_engine.mjs
+- taste-skill/assets/components/fx-feature-card/component.js
 - o
 - rng
 - ArchiveSystemView-CbWJbM6S.js
@@ -123,7 +125,7 @@
 - employee_penalties_screen.dart
 - q
 - l
-- PharmacyOrdersTab.jsx
+- hu
 - design-taste-frontend/assets/objects/product-render/build.js
 - taste-skill/assets/effects/dotted-globe/effect.js
 - getFunctions
@@ -188,7 +190,7 @@
 - design-taste-frontend/scripts/start.mjs
 - taste-skill/scripts/start.mjs
 - taste-skill/assets/objects/_scenes/lint-glsl.mjs
-- runWidth
+- rng
 - getGlsl
 - checkError
 - getGlsl
@@ -290,8 +292,8 @@
 - getFunctions
 - ─── Examples (illustrative) — auto-derived; resolve any TO_FILL markers below ───
 - ─── Examples (illustrative) — auto-derived; resolve any TO_FILL markers below ───
-- sleep
-- design-taste-frontend/assets/objects/_scenes/kit.js
+- FalconSentinel
+- design-taste-frontend/assets/objects/photo-kit/demo.js
 - device_provisioning_service.dart
 - design-taste-frontend/assets/scenes/_demo/shoot.mjs
 - design-taste-frontend/assets/ui/ui.js
@@ -303,10 +305,10 @@
 - package:flutter_test/flutter_test.dart
 - xt
 - deploy_package/onnx-wasm/ort.wasm.bundle.min.mjs
-- 1. الفحص والتحليل الجذري للمشاكل العشرة (Root-Cause Forensic Analysis)
+- t
 - xt
 - public/onnx-wasm/ort.wasm.bundle.min.mjs
-- OwnerMedicationsPricingTab.jsx
+- salary_slip_model.dart
 - deploy_package/onnx-wasm/ort.wasm.min.mjs
 - public/onnx-wasm/ort.wasm.min.mjs
 - design-taste-frontend/assets/components/fx-feature-card/component.js
@@ -317,12 +319,12 @@
 - deploy_package/api/archive.php
 - p
 - constructor
-- photoGL
+- design-taste-frontend/assets/layout/check.mjs
 - Nr
 - s
 - StrategyHandler
 - Z
-- OwnerCustomersDirectoryTab.jsx
+- whatsappTemplates.js
 - Ut
 - dn
 - design-taste-frontend/assets/backgrounds/check.mjs
@@ -331,7 +333,7 @@
 - Rules
 - with
 - permission_model.dart
-- photoGL
+- gu
 - design-taste-frontend/assets/moments/lib.js
 - design-taste-frontend/assets/system.js
 - taste-skill/assets/moments/lib.js
@@ -345,20 +347,20 @@
 - In
 - with
 - mount
-- deductStockAtomic
+- verify_timeline_engine.mjs
 - 3. Heal
 - mount
 - ApkUpdatePlugin.java
-- L
-- googleDriveService.js
+- workbox-39fa566e.js
+- GlobalModalsContainer.jsx
 - Vt
 - vendor-react-Dwbq1cxb.js
-- taste-skill/assets/layout/check.mjs
+- m
 - hr-backend.js
-- EmployeePortalView.jsx
+- App.jsx
 - auth_provider.dart
-- outstockExcelExporter.js
-- n
+- N
+- archive/generate-ico.cjs
 - Wa
 - deploy_package/manifest.json
 - "web/lib/onnxjs/ort-schema/protobuf/onnx.js"
@@ -370,14 +372,14 @@
 - "web/lib/onnxjs/ort-schema/protobuf/onnx.js"
 - saas-manager.js
 - reconcile_emp107_penalties.cjs
-- outstockSyncService.js
+- qv
 - design-taste-frontend/assets/effects/soft-light-bars/effect.js
 - p
 - Browser Session Management
 - taste-skill/assets/effects/soft-light-bars/effect.js
 - taste-skill/assets/backgrounds/check.mjs
 - AppDelegate
-- s
+- design-taste-frontend/assets/objects/_scenes/lint-glsl.mjs
 - "web/lib/onnxjs/backends/webgl/ops/unary-op.ts"
 - "web/lib/onnxjs/backends/webgl/ops/unary-op.ts"
 - getUnpackedSamplerFromInput
@@ -394,12 +396,12 @@
 - taste-skill/assets/motion/motion.js
 - Database
 - Database
-- mv
+- test_requests_immunity.js
 - flush
 - steps
 - a
 - playwright-cli/SKILL.md
-- ProcurementOrdersTab.jsx
+- taste-skill/assets/effects/ruled-grounds/effect.js
 - bakeDraw
 - getUnpackedSamplerFromInput
 - factory
@@ -410,10 +412,10 @@
 - deductStockAtomic
 - factory
 - ref_url
-- check_validated_state_107.mjs
+- webauthn.js
 - Tracing
 - BackgroundNotificationService
-- OutstockSystemView.jsx
+- taste-skill/assets/components/fx-dither-object/component.js
 - CacheTimestampsModel
 - WorkboxError
 - De
@@ -451,7 +453,7 @@
 - "web/lib/onnxjs/backends/webgl/ops/binary-op.ts"
 - Route
 - postgres
-- taste-skill/assets/effects/film-light-leak/effect.js
+- frag
 - createWasm
 - "web/lib/onnxjs/backends/webgl/ops/binary-op.ts"
 - "web/lib/onnxjs/backends/webgl/ops/binary-op.ts"
@@ -464,7 +466,7 @@
 - Cards
 - Effects beyond backgrounds
 - Running Custom Playwright Code
-- sleep
+- 3. 🧩 تفاصيل التعديلات البرمجية للمكونات
 - taste-skill/assets/layout/layout.js
 - definePrint
 - Cards
@@ -483,11 +485,11 @@
 - begin
 - Review Focus
 - dl
-- FalconHealthAuditor
-- k
+- scripts/restore_emp107_medina.cjs
+- taste-skill/assets/effects/edge-glow/effect.js
 - design-taste-frontend/assets/effects/halftone-screen/effect.js
 - design-taste-frontend/assets/effects/orb-sphere/effect.js
-- taste-skill/assets/objects/_scenes/kit.js
+- taste-skill/assets/objects/photo-kit/demo.js
 - init
 - System
 - penetration-testing-with-strix/SKILL.md
@@ -498,12 +500,12 @@
 - init
 - System
 - ExampleInstrumentedTest.java
-- 10_FUNCTION_DEPENDENCY_MAP.md — تحليل الدوال المركزية، التكرار المنطقي، ودوال God Functions
+- 3. التفاصيل الهندسية لكل مرحلة تنفيذية
 - flush
 - EnterpriseBackupEngine
 - Router
 - web/manifest.json
-- flush
+- InterviewerEvaluationPortal-DY3N3eBk.js
 - restore_live_punches_today.cjs
 - inspect_taha_108.cjs
 - design-taste-frontend/assets/effects/gradient-mesh/effect.js
@@ -514,7 +516,7 @@
 - Layout: one section per screen, equal edges, heroes, type
 - tasteskill 2.5
 - Video Recording
-- PharmacyDeficienciesTab.jsx
+- test_bcalendar_exact.mjs
 - Product render (`assets/objects/product-render`)
 - wd
 - sync_state_from_old_to_new_vps.cjs
@@ -530,7 +532,7 @@
 - PrecacheInstallReportPlugin
 - الدليل الهندسي الشامل لتشغيل وربط خادم الواتساب (WhatsApp Gateway Architecture)
 - generated_plugin_registrant.cc
-- tpAdd
+- analyze_emp_107_locally.mjs
 - fromProto
 - fn
 - fromProto
@@ -551,7 +553,7 @@
 - "web/node_modules/long/index.js"
 - get
 - "web/lib/onnxjs/instrument.ts"
-- qv
+- test-pos-insurance.js
 - "web/node_modules/long/index.js"
 - get
 - "web/lib/onnxjs/instrument.ts"
@@ -569,8 +571,8 @@
 - ref_fs
 - hr-backend
 - hr-whatsapp
-- design-taste-frontend/assets/objects/product-turntable/object.js
-- design-taste-frontend/assets/layout/deal.mjs
+- SafeStorageEngine
+- taste-skill/assets/effects/caustics/effect.js
 - Photo prints
 - Objects (`assets/objects/print-*`)
 - design-taste-frontend/assets/objects/_scenes/auto.js
@@ -592,13 +594,13 @@
 - taste-skill/references/sections-library.md
 - Sections for a kind of content
 - Photographs, rooms, services and people
-- _e
+- ve
 - ec
 - flush
 - 🏛️ Pharmacy HR, POS & Stock System — Project Context & Core Memory (GEMINI.md)
 - createWasm
 - createWasm
-- dl
+- check_latest_punches.cjs
 - flush
 - pubspec.yaml
 - constructor
@@ -643,10 +645,10 @@
 - ensureValid
 - ensureValid
 - appendVariableUniforms
-- xf
+- load
 - services
 - redis
-- taste-skill/assets/objects/product-turntable/object.js
+- deep_trace_roster.mjs
 - Ut
 - deploy_both_vps.cjs
 - Security-test an API
@@ -698,7 +700,7 @@
 - appendVariableUniforms
 - ht
 - readInt8
-- ve
+- Hp
 - dependencies
 - appendVariableUniforms
 - payroll-loans-daemon.js
@@ -762,13 +764,13 @@
 - 2. الفحص الهندسي المعمق لأهم 6 محركات استراتيجية
 - .MessageHandler
 - instantiateArrayBuffer
-- inspect_requests_115.cjs
+- inspect_target_shifts.cjs
 - deploy_full_solution.cjs
 - design-taste-frontend/assets/ui/chat/fragment.js
 - taste-skill/assets/ui/chat/fragment.js
 - Ch
-- CDP
-- check_ast_all.cjs
+- y
+- deploy_backend.cjs
 - قائمة المهام التنفيذية (Task Breakdown)
 - load
 - releaseTensor
@@ -806,7 +808,7 @@
 - syncfs
 - Ch
 - design-taste-frontend/assets/effects/edge-glow/effect.js
-- remedy_emp115.cjs
+- inspect_107_lateness_deep.mjs
 - flush
 - 07_VPS_INFRASTRUCTURE_AUDIT.md — تدقيق إعدادات السيرفر، الحاويات، والوكيل العكسي Nginx
 - log
@@ -988,7 +990,7 @@
 - "web/node_modules/protobufjs/src/rpc/service.js"
 - "web/node_modules/protobufjs/src/util/longbits.js"
 - fetchModelAndCopyToWasmMemory
-- _o
+- test_cycle_range.cjs
 - add_dev_key.sh
 - backup_daily.sh
 - deploy_vps_runner.sh
@@ -1015,8 +1017,8 @@
 - خطة المهام التنفيذية (Task Breakdown)
 - 3. التحليل المتعمق لأهم المقترحات ذات الأثر الحاسم
 - design-taste-frontend/assets/effects/ruled-grounds/effect.js
-- 3. التفاصيل الهندسية لكل مرحلة تنفيذية
-- tpAdd
+- electron
+- inspect_emp115_state.cjs
 - 21_RISK_AND_ROLLBACK_PLAN.md — ميثاق الأمان، تقييم المخاطر، وإجراءات التراجع الفوري (Rollback Protocol)
 - constructor
 - verify_reconciliation.cjs
@@ -1025,7 +1027,7 @@
 - doCallback
 - fullscreenChange
 - makeDepthStencilState
-- 06_API_PERFORMANCE_AUDIT.md — جرد المسارات، قياسات الاستجابة، وتحليل الاختناقات
+- inspect_requests_oct.cjs
 - registerType
 - run_audit_vps.cjs
 - appendVariableUniforms
@@ -1040,9 +1042,9 @@
 - check_4_dates.mjs
 - check_pending_ot_115.cjs
 - test_recalc_on_reconciled.mjs
-- inspect_emp115_week.cjs
+- check_khodary_state.cjs
 - 14_NETWORK_RESILIENCE_AUDIT.md — هندسة الصمود في بيئات الاتصال المتذبذبة واختبارات الفوضى
-- print_all_oct_shifts.cjs
+- check_kiosk_data.cjs
 - archive/remedy_emp_115_punch.js
 - getMLContext
 - getMLContext
@@ -1056,9 +1058,9 @@
 - test_gemini_models.cjs
 - check_all_logs.cjs
 - deploy_all.cjs
-- check_dev_config.cjs
+- check_punch_sync_logs.cjs
 - 11_UI_BUTTONS_AND_WORKFLOWS_AUDIT.md — جرد الأزرار، التفاعل، وحماية العمليات من الضغط المتكرر
-- check_employees_active.cjs
+- check_server_inbox.cjs
 - 13_PERFORMANCE_BENCHMARK.md — مؤشرات الأداء الحالية، أزمنة الاستجابة، والأهداف المؤسسية المستهدفة
 - 15_CODE_QUALITY_AND_DEAD_CODE.md — تحليل التعقيد البرمجي، الملفات المونوليثية، والأكواد المؤقتة
 - 18_MONITORING_AND_OBSERVABILITY.md — مركز مراقبة صحة النظام المتكامل في صفحة المطور
@@ -1066,22 +1068,22 @@
 - check_org_alerts.cjs
 - 16_SKILLS_AND_TOOLS_INVENTORY.md — توظيف المهارات والوكلاء الفرعيين في التدقيق والتطوير
 - check_today_all_punches.cjs
-- inspect_order_7755.cjs
-- final_comprehensive_check.mjs
-- download_live_state.cjs
-- inspect_employee_103.cjs
-- CDP
+- deploy_frontend.cjs
+- dump_today_punches.cjs
+- get_recent_errors.cjs
+- inspect_raw_punches_db.cjs
+- inspect_redis_incs_107.cjs
 - inspect_employee_119.cjs
 - inspect_raw_punches.cjs
-- inspect_shifts_sabry_ali.cjs
-- inspect_vps_errors.cjs
+- inspect_sabry_punches_db.cjs
+- repair_rawan_punch.cjs
 - check_latest_after_15.cjs
 - test_resolver_vps.cjs
-- inspect_vps_today_punches.cjs
+- test_audit_live.cjs
 - push_reconciled_state_to_vps.cjs
 - inspect_new_vps_only.cjs
-- inspect_old_vps_full_state.cjs
-- inspect_payloads.cjs
+- inspect_orders_api.mjs
+- inspect_live.cjs
 - scripts/remedy_emp_115_punch.js
 - inspect_rawan_all_shifts.cjs
 - inspect_whatsapp_sessions.cjs
@@ -1092,38 +1094,36 @@
 - dump_all_incs_107.cjs
 - Lf
 - resolve_all_errors.cjs
-- fetch_live_state.cjs
+- inspect_rawan_penalty.cjs
 - test_epochs_local.cjs
-- test_emp107_late_diag.cjs
+- inspect_three_issues.cjs
 - import_reconciled_state_clean.cjs
 - inspect_emp107_requests.cjs
-- test_incoming_audit.cjs
+- test_neama_mapping.cjs
 - check_live_punches.cjs
 - inspect_dev_config.cjs
-- test_send_direct.cjs
-- run_full_audit.cjs
+- check_emp_121_1151.cjs
+- check_redis_cache.cjs
 - createOrderedNodes
 - verify_live_telemetry.cjs
 - inspect_hadari_status.cjs
 - archive/check_emp_102.js
 - archive/check_emp_1059.js
 - archive/check_emp_115.js
-- comprehensive_hr_audit.cjs
+- check_roster_keys.cjs
 - archive/find_keys_102.js
 - archive/find_roster.js
 - archive/inspect_102_lates_reqs.js
-- inspect_order_detail.cjs
+- inspect_order_returns.cjs
 - archive/inspect_102_schedule.js
-- resolve_sentry_error.cjs
-- archive/inspect_emp107.cjs
+- inspect_shifts.cjs
+- inspect_today_all_punches.cjs
 - flutter
 - flutter_localizations
 - inspect_emp107_lateness.cjs
-- inspect_emp107_summary.cjs
-- createOrderedNodes
+- run_repair_v2.cjs
 - archive/inspect_emp_103_full.js
 - archive/inspect_first_13.js
-- inspect_medina_details.cjs
 - archive/inspect_oct_shifts_102.js
 - archive/inspect_roster_102.js
 - archive/inspect_shift.cjs
@@ -1133,10 +1133,6 @@
 - scripts/check_emp_102.js
 - scripts/check_emp_1059.js
 - scripts/check_emp_115.js
-- check_live_shifts.cjs
-- check_repair_log.cjs
-- check_roster_sample.cjs
-- check_schedules.cjs
 - deep_audit_all_shifts.js
 - deep_check_102.js
 - fetch_emp_107.js
@@ -1145,15 +1141,12 @@
 - scripts/find_roster.js
 - fix_corrupted_shifts.js
 - scripts/inspect_102_schedule.js
-- inspect_backups_taha.cjs
 - scripts/inspect_emp_103_full.js
-- inspect_exact_shifts.cjs
 - scripts/inspect_first_13.js
 - 2026-11-11-executive-daily-digest-email-upgrade/progress.md
 - quick_deploy_server.cjs
 - scripts/inspect_oct_shifts_102.js
 - scripts/inspect_roster_102.js
-- scripts/inspect_shift.cjs
 - print_shift_25.js
 - repair_sabry_and_all_duplicates.js
 
@@ -1176,10 +1169,10 @@
   GEMINI.md → server/whatsapp-server.js
 - `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `resolvePhoneToLid()`  [INFERRED]
   GEMINI.md → server/whatsapp-server.js
-- `6.2. Pharmacist Physical Package Batch Entry (Resolved)` --references--> `PosBatchSelectionModal()`  [INFERRED]
-  docs/superpowers/specs/2026-11-06-pharmaos-pos-central-stock-overhaul-design.md → src/components/pos/PosBatchSelectionModal.jsx
-- `6.1. Offline Re-Sync & Conflict Handling (Resolved: Option A + Audit Log)` --references--> `deductStockAtomic()`  [INFERRED]
-  docs/superpowers/specs/2026-11-06-pharmaos-pos-central-stock-overhaul-design.md → server/stock-manager.js
+- `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `EmployeeIDCardModal()`  [INFERRED]
+  GEMINI.md → src/components/employees/EmployeeIDCardModal.jsx
+- `3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)` --references--> `EmployeeModal()`  [INFERRED]
+  GEMINI.md → src/components/employees/EmployeeModal.jsx
 
 ## Import Cycles
 - 2-file cycle: `src/components/branches/BranchMonthlyRosterModule.jsx -> src/components/branches/EmployeeRosterEditModal.jsx -> src/components/branches/BranchMonthlyRosterModule.jsx`
@@ -1192,7 +1185,7 @@
 - 3-file cycle: `src/utils/formatters.js -> src/utils/rosterEngine.js -> src/utils/secondmentEngine.js -> src/utils/formatters.js`
 - 4-file cycle: `src/utils/formatters.js -> src/utils/periodEngine.js -> src/utils/rosterEngine.js -> src/utils/secondmentEngine.js -> src/utils/formatters.js`
 
-## Communities (1239 total, 383 thin omitted)
+## Communities (1231 total, 377 thin omitted)
 
 ### Community 0 - "deploy_package/onnx-wasm/ort.all.min.mjs"
 Cohesion: 0.00
@@ -1204,15 +1197,15 @@ Nodes (14): additionalImplementations(), color(), compute(), k2(), L2(), log(), 
 
 ### Community 2 - "public/onnx-wasm/ort.all.bundle.min.mjs"
 Cohesion: 0.00
-Nodes (17): additionalImplementations(), aP(), color(), compute(), load(), loadFromOnnxFormat(), loadFromOrtFormat(), log() (+9 more)
+Nodes (14): additionalImplementations(), aP(), color(), compute(), log(), normalizeAxes(), normalizeAxis(), onReleaseSession() (+6 more)
 
 ### Community 3 - "deploy_package/onnx-wasm/ort.all.bundle.min.mjs"
 Cohesion: 0.00
-Nodes (16): additionalImplementations(), aP(), color(), compute(), KA(), log(), normalizeAxes(), normalizeAxis() (+8 more)
+Nodes (19): additionalImplementations(), aP(), color(), compute(), createOrderedNodes(), dfsTraverse(), KA(), log() (+11 more)
 
 ### Community 4 - "index-BXV-dIxb.js"
 Cohesion: 0.01
-Nodes (355): abort(), ack(), active(), AD(), add(), addAudioToStream(), addAudioToStreamWithShape(), addEventListeners() (+347 more)
+Nodes (341): abort(), ack(), active(), AD(), add(), addAudioToStream(), addAudioToStreamWithShape(), addEventListeners() (+333 more)
 
 ### Community 5 - "public/onnx-wasm/ort.webgl.min.mjs"
 Cohesion: 0.00
@@ -1224,19 +1217,19 @@ Nodes (10): ag(), By(), color(), log(), normalizeAxes(), normalizeAxis(), og(), 
 
 ### Community 7 - "index-eKE5zww7.js"
 Cohesion: 0.01
-Nodes (171): addAudioToStream(), addAudioToStreamWithShape(), additionalImplementations(), addSymbol(), appendVariableUniforms(), AS(), attachAudioListener(), Ax() (+163 more)
+Nodes (166): addAudioToStream(), addAudioToStreamWithShape(), additionalImplementations(), addSymbol(), appendVariableUniforms(), AS(), attachAudioListener(), Ax() (+158 more)
 
 ### Community 8 - "offline_sync_engine.dart"
 Cohesion: 0.02
-Nodes (99): addListener, AppRealtimeSocketService, connect, _currentToken, _currentUser, disconnect, emit, instance (+91 more)
+Nodes (69): addListener, AppRealtimeSocketService, connect, _currentToken, _currentUser, disconnect, emit, instance (+61 more)
 
 ### Community 9 - "vendor-react-BxCbCWnd.js"
 Cohesion: 0.02
-Nodes (341): Ta(), $a(), aa(), ac(), ad(), Ae(), af(), Al() (+333 more)
+Nodes (336): Ta(), $a(), aa(), ac(), ad(), Ae(), af(), Al() (+328 more)
 
 ### Community 10 - "ref_child_process"
 Cohesion: 0.01
-Nodes (147): { execSync }, { execSync }, b64, { execSync }, out, b64, { execSync }, out (+139 more)
+Nodes (156): { execSync }, { execSync }, b64, { execSync }, out, b64, { execSync }, out (+148 more)
 
 ### Community 11 - "deploy_package/onnx-wasm/ort.all.mjs"
 Cohesion: 0.01
@@ -1247,40 +1240,40 @@ Cohesion: 0.01
 Nodes (6): createView(), dataviewConstructor(), longToNumber(), matchSelector(), readProto(), resolveOperator()
 
 ### Community 13 - "device_provisioning_screen.dart"
-Cohesion: 0.05
-Nodes (32): build, _buildManualCodeTab, _buildQrScannerTab, _codeController, createState, _customUrlController, DeviceProvisioningScreen, _DeviceProvisioningScreenState (+24 more)
+Cohesion: 0.03
+Nodes (52): ProvisionedCompanyInfo, build, _buildManualCodeTab, _buildQrScannerTab, _codeController, createState, _customUrlController, DeviceProvisioningScreen (+44 more)
 
 ### Community 16 - "hero_clock_in_card.dart"
-Cohesion: 0.03
-Nodes (66): PermissionModel, BentoActionGrid, build, _buildBentoCard, onApplyLeave, onApplyLoan, onApplySwap, onMissedPunch (+58 more)
+Cohesion: 0.02
+Nodes (70): articleNumber, BylawArticleModel, category, description, fromJson, id, penaltyTiers, title (+62 more)
 
 ### Community 17 - "PosSystemView.jsx"
-Cohesion: 0.03
-Nodes (131): LoansAndCreditModule(), ManualShiftForm(), PermissionsCard(), WhatsAppMessagingHub(), lucide-react, react, ArchiveEmployeesTab(), EmployeeInvoicesModal() (+123 more)
+Cohesion: 0.02
+Nodes (201): LoansAndCreditModule(), ManualShiftForm(), PermissionsCard(), WhatsAppMessagingHub(), lucide-react, react, AndroidFleetControlModal(), ChangeCompanyPlanModal() (+193 more)
 
 ### Community 18 - "t"
-Cohesion: 0.14
-Nodes (132): A(), Ae(), ak(), AO(), ar(), b(), bA(), bi() (+124 more)
+Cohesion: 0.18
+Nodes (97): g(), A(), ak(), AO(), ar(), b(), bA(), bi() (+89 more)
 
 ### Community 19 - "r"
-Cohesion: 0.07
-Nodes (194): at(), $e(), et(), Fe(), Ie(), Je(), Ke(), Le() (+186 more)
+Cohesion: 0.09
+Nodes (167): g(), A(), aa(), ae(), aj(), ak(), B(), be() (+159 more)
 
 ### Community 20 - "AppRoutes.jsx"
 Cohesion: 0.04
-Nodes (104): Task 3: محرك الرواتب والشفتات والأجور التبادلية (Payroll & SSOT Engine Integration), 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog), localApproved, localLoan, localRejected, localStalePending, localStalePending2, remoteApproved (+96 more)
+Nodes (94): ApprovalCenterModule(), AdminSuspensionView(), LoginPage(), StaffSuspensionView(), UnifiedWorkspaceSwitcherModal(), GhostModeBanner(), ScreenMaintenanceView(), SovereignSimulationBar() (+86 more)
 
-### Community 21 - "ItemInquiryAndCorrectionTab.jsx"
-Cohesion: 0.14
-Nodes (28): EmployeeCodeAuthModal(), ItemInquiryAndCorrectionTab(), ProcurementReplyModal(), BranchStockOrdersTab(), highlightMatch(), LOCAL_FALLBACK_MEDS, MedicationAutocompleteInput(), NewBranchStockOrderModal() (+20 more)
+### Community 21 - "ArchiveSystemView-DJDKqY7T.js"
+Cohesion: 0.10
+Nodes (52): at(), Be(), $e(), et(), Fe(), He(), Ie(), Je() (+44 more)
 
 ### Community 22 - "vendor-excel-DJbfhMiC.js"
 Cohesion: 0.02
-Nodes (104): aa(), ao(), as(), at(), Ba(), bi(), bm(), bo() (+96 more)
+Nodes (155): aa(), al(), ao(), Ar(), as(), Ba(), bi(), Bl() (+147 more)
 
 ### Community 23 - "vendor-excel-DlaxvUb_.js"
 Cohesion: 0.02
-Nodes (127): aa(), ao(), Ar(), as(), at(), Ba(), bi(), bm() (+119 more)
+Nodes (119): aa(), ao(), Ar(), as(), Ba(), bi(), bm(), bo() (+111 more)
 
 ### Community 24 - "deploy_package/onnx-wasm/ort.webgl.mjs"
 Cohesion: 0.01
@@ -1292,11 +1285,11 @@ Nodes (15): createCategorizedLogger(), createLrnProgramInfo(), createLrnProgramI
 
 ### Community 26 - "r"
 Cohesion: 0.02
-Nodes (157): allocate(), B$(), create(), encode(), f(), fromData(), getRootAsArgTypeAndIndex(), getRootAsAttribute() (+149 more)
+Nodes (158): allocate(), B$(), create(), encode(), f(), fromData(), getRootAsArgTypeAndIndex(), getRootAsAttribute() (+150 more)
 
 ### Community 27 - "r"
 Cohesion: 0.02
-Nodes (157): allocate(), B$(), create(), encode(), f(), fromData(), getRootAsArgTypeAndIndex(), getRootAsAttribute() (+149 more)
+Nodes (158): allocate(), B$(), create(), encode(), f(), fromData(), getRootAsArgTypeAndIndex(), getRootAsAttribute() (+150 more)
 
 ### Community 28 - "lib"
 Cohesion: 0.06
@@ -1308,15 +1301,15 @@ Nodes (129): lib(), add(), arrive(), audit(), backdrop(), barRoot(), beneath(), 
 
 ### Community 30 - "deploy_package/onnx-wasm/ort.bundle.min.mjs"
 Cohesion: 0.02
-Nodes (26): additionalImplementations(), compute(), data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getCachedTensor(), getData(), getMLContext() (+18 more)
+Nodes (27): additionalImplementations(), compute(), data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getCachedTensor(), getData(), getMLContext() (+19 more)
 
 ### Community 31 - "public/onnx-wasm/ort.bundle.min.mjs"
 Cohesion: 0.02
-Nodes (26): additionalImplementations(), compute(), data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getCachedTensor(), getData(), getMLContext() (+18 more)
+Nodes (27): additionalImplementations(), compute(), data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getCachedTensor(), getData(), getMLContext() (+19 more)
 
 ### Community 32 - "../../../core/constants/app_colors.dart"
 Cohesion: 0.02
-Nodes (114): AppTheme, LeaveType, createState, dispose, initState, _makePhoneCall, _openMapDirections, _openWhatsApp (+106 more)
+Nodes (121): AppTheme, LeaveType, _buildFilterChip, _buildRequestCard, category, CategoryRequestsScreen, createState, _openNewRequestModal (+113 more)
 
 ### Community 33 - "ts"
 Cohesion: 0.05
@@ -1324,27 +1317,27 @@ Nodes (74): ts(), Af(), Ai(), bf(), bn(), cf(), Cn(), Cu() (+66 more)
 
 ### Community 34 - "pg"
 Cohesion: 0.02
-Nodes (48): dotenv, pg, client, client, client, main(), pool, main() (+40 more)
+Nodes (50): dotenv@^17.4.2, dotenv, pg, client, client, client, main(), pool (+42 more)
 
 ### Community 35 - "js"
 Cohesion: 0.04
-Nodes (129): Be(), He(), Ve(), at(), Bt(), dr(), et(), fr() (+121 more)
+Nodes (123): at(), dr(), et(), fr(), Ir(), it(), jr(), js() (+115 more)
 
 ### Community 36 - "Fa"
-Cohesion: 0.04
-Nodes (124): ai(), br(), Bt(), ci(), Cr(), ct(), di(), ei() (+116 more)
+Cohesion: 0.05
+Nodes (110): br(), Cr(), ct(), Fa(), ae(), Ai(), An(), B() (+102 more)
 
 ### Community 37 - "ref_path"
 Cohesion: 0.03
-Nodes (55): cacheDir, { execSync }, fs, killCommands, path, swDir, fs, path (+47 more)
+Nodes (52): cacheDir, { execSync }, fs, killCommands, path, swDir, fs, path (+44 more)
 
 ### Community 38 - "design-taste-frontend/assets/components/shared.js"
 Cohesion: 0.08
 Nodes (69): init(), PARAMS, init(), PARAMS, DATA, FULL, init(), MONTHS (+61 more)
 
 ### Community 39 - "taste-skill/assets/components/shared.js"
-Cohesion: 0.06
-Nodes (92): init(), PARAMS, init(), PARAMS, DATA, FULL, init(), MONTHS (+84 more)
+Cohesion: 0.09
+Nodes (56): init(), PARAMS, init(), PARAMS, DATA, FULL, init(), MONTHS (+48 more)
 
 ### Community 40 - "app_colors.dart"
 Cohesion: 0.07
@@ -1352,15 +1345,15 @@ Nodes (26): accentCyan, AppColors, danger, darkBackground, darkBorder, darkSurfa
 
 ### Community 41 - "formatters.js"
 Cohesion: 0.03
-Nodes (228): 3. درع الحماية المستمرة (Continuous Regression Guard), qrcode, react-dom, emp, rKomi, rMedina, rNull, state (+220 more)
+Nodes (265): 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog), 3. درع الحماية المستمرة (Continuous Regression Guard), react-dom, simulate(), emp, fixedGetScheduledShiftForDate(), state, mockBranches (+257 more)
 
 ### Community 45 - "taste-skill/scripts/consistency.mjs"
 Cohesion: 0.03
-Nodes (96): addressMod, argv, asJson, AUDIENCE, auditFindings(), BANNED, BUSY_EDGE, BUSY_RNG (+88 more)
+Nodes (113): sameFault(), addressMod, argv, asJson, AUDIENCE, auditFindings(), BANNED, BUSY_EDGE (+105 more)
 
 ### Community 46 - "n"
-Cohesion: 0.08
-Nodes (89): A(), v(), ae(), ay(), b(), be(), Bl(), bp() (+81 more)
+Cohesion: 0.09
+Nodes (96): A(), v(), ae(), at(), ay(), b(), be(), c() (+88 more)
 
 ### Community 48 - "ortWasmThreaded"
 Cohesion: 0.05
@@ -1374,57 +1367,57 @@ Nodes (100): ortWasmThreaded(), a(), Ab(), ac(), ad(), $b(), bb(), bc() (+92 mor
 Cohesion: 0.05
 Nodes (95): cs(), af(), ai(), am(), ap(), be(), a(), Bi() (+87 more)
 
-### Community 51 - "stockApiClient.js"
-Cohesion: 0.06
-Nodes (77): PharmaOwnerExecutiveHub(), PosBranchTransferReceiveModal(), PosReceivedInvoicesModal(), AiInvoiceScannerModal(), compressInvoiceImage(), StockBatchesTab(), StockDashboardTab(), normalizeText() (+69 more)
+### Community 51 - "mountPrint"
+Cohesion: 0.11
+Nodes (46): clamp(), cssHex(), filmicInv(), filmicJs(), fromOklab(), gam22(), groundPalette(), hexRgb() (+38 more)
 
 ### Community 52 - "cs"
 Cohesion: 0.05
 Nodes (95): cs(), af(), ai(), am(), ap(), be(), a(), Bi() (+87 more)
 
-### Community 53 - "GlobalModalsContainer.jsx"
-Cohesion: 0.08
-Nodes (52): BranchRecruitmentNeedModal(), ConfirmDialogModal(), OfflineStateOverlay(), OwnerOverrideModal(), AdminDirectivesModule(), EmployeeCredentialsModal(), EmployeeFileModal(), EmployeePhonesDirectoryModal() (+44 more)
+### Community 53 - "RecruitmentHubModule.jsx"
+Cohesion: 0.20
+Nodes (20): ElectronicAttendanceAdmin, EmployeesHubModule(), JobsDepartmentsModule(), ApplicantDetailsModal(), InterviewerEvaluationPortal(), JobVacanciesManager(), PublicCandidateApplyPortal(), RecruitmentHubModule() (+12 more)
 
 ### Community 54 - "hr-backend.js"
-Cohesion: 0.08
+Cohesion: 0.07
 Nodes (59): 🔹 المهمة 3: محرك رسائل الواتساب الثلاثية عند الانتداب وعند النقل النهائي (`server/biometric-manager.js`), Task 2: أتمتة أجهزة البصمة والدوام التبادلي (IoT Roaming & Biometric Commands), 3.3. محرك رسائل الواتساب الثلاثية للانتداب والنقل النهائي (`server/biometric-manager.js`), ج. حزمة محرك التوقيت السيادي (`server/egypt-time.js`), activeBiometricTimeConfig, activeBiometricTimeMode, activeBiometricTimeZoneOffset, DEFAULT_ATTENDANCE_TEMPLATES (+51 more)
 
 ### Community 55 - "employeeDataProvider"
 Cohesion: 0.04
-Nodes (96): ProvisionedCompanyInfo, employeeRepositoryProvider, AppAuthGate, _AppAuthGateState, AuthNotifier, authProvider, logout, build (+88 more)
+Nodes (92): themeSettingsProvider, employeeRepositoryProvider, AppAuthGate, _AppAuthGateState, build, PharmaEmployeeApp, authProvider, logout (+84 more)
 
 ### Community 56 - "Ko"
 Cohesion: 0.06
 Nodes (81): m(), di(), Ko(), ai(), An(), as(), at(), bi() (+73 more)
 
-### Community 57 - "O"
-Cohesion: 0.06
-Nodes (59): Ew(), hw(), iw(), vw(), ab(), at(), baseOptions(), bb() (+51 more)
+### Community 57 - "hr"
+Cohesion: 0.05
+Nodes (109): Ew(), hw(), iw(), vw(), ab(), Ae(), ai(), at() (+101 more)
 
-### Community 58 - "outstockRequest"
-Cohesion: 0.09
-Nodes (65): PharmaFlyIntegrationTab(), ProcurementOrderReceivingTab(), getExpiryAnalysis(), parseExpiryDate(), ProcurementSuppliersTab(), SelectRegisteredInvoicesModal(), SupplierDiscountsComparisonTab(), invalidateOutstockCache() (+57 more)
+### Community 58 - "outstockApiClient.js"
+Cohesion: 0.02
+Nodes (290): OwnerCommandLaunchpadModal(), AddMedicationModal(), DOSAGE_PRESETS, CosmeticsProductModal(), CustomerWalletModal(), EmployeeCodeAuthModal(), ItemInquiryAndCorrectionTab(), MedicationMasterCardModal() (+282 more)
 
 ### Community 59 - "q"
-Cohesion: 0.06
-Nodes (56): am(), ap(), bs(), ch(), cs(), dc(), di(), dm() (+48 more)
+Cohesion: 0.04
+Nodes (89): ah(), am(), ap(), au(), Bc(), bh(), bs(), Bu() (+81 more)
 
 ### Community 60 - "ortWasmThreaded"
 Cohesion: 0.06
 Nodes (87): ortWasmThreaded(), a(), Aa(), a(), ab(), ac(), ad(), $b() (+79 more)
 
-### Community 61 - "user_model.dart"
-Cohesion: 0.07
-Nodes (25): annualLeaveBalance, branches, branchesDetails, branchId, branchName, code, copyWith, dailyAttendanceAllowance (+17 more)
+### Community 61 - "attendance_model.dart"
+Cohesion: 0.05
+Nodes (34): AttendanceRecord, AttendanceStatus, branchId, branchName, breakEnd, breakHours, breakStart, checkIn (+26 more)
 
 ### Community 62 - "ortWasmThreaded"
 Cohesion: 0.06
 Nodes (87): ortWasmThreaded(), a(), Aa(), a(), ab(), ac(), ad(), $b() (+79 more)
 
 ### Community 63 - "package.json"
-Cohesion: 0.04
-Nodes (63): { contextBridge, ipcRenderer }, author, description, devDependencies, @aparajita/capacitor-biometric-auth@^10.0.0, @capacitor/android@^8.5.0, @capacitor/cli@^8.5.0, concurrently@^10.0.5 (+55 more)
+Cohesion: 0.05
+Nodes (56): author, description, devDependencies, @capacitor/android@^8.5.0, @capacitor/cli@^8.5.0, @capacitor/core@^8.5.0, concurrently@^10.0.5, cross-env@^10.1.0 (+48 more)
 
 ### Community 64 - "ref_http"
 Cohesion: 0.04
@@ -1451,16 +1444,16 @@ Cohesion: 0.06
 Nodes (81): m(), di(), Ko(), ai(), An(), as(), at(), bi() (+73 more)
 
 ### Community 71 - "apiClient.js"
-Cohesion: 0.04
-Nodes (148): ElectronicAttendanceAdmin(), FaceRegistrationModal, FaceTestModal, isPendingRequest(), RequestsModule(), AccountingSystemGuideCard(), ALL_REQUEST_TYPES, SettingsModule() (+140 more)
+Cohesion: 0.03
+Nodes (189): Task 3: محرك الرواتب والشفتات والأجور التبادلية (Payroll & SSOT Engine Integration), ElectronicAttendanceAdmin(), FaceRegistrationModal, FaceTestModal, OwnerAccessAndIdentityModule(), AccountingSystemGuideCard(), bioFetch(), BiometricDevicesCard() (+181 more)
 
 ### Community 72 - "design-taste-frontend/scripts/consistency.mjs"
 Cohesion: 0.03
-Nodes (75): addressMod, argv, asJson, AUDIENCE, BANNED, BUSY_EDGE, BUSY_RNG, CATEGORY (+67 more)
+Nodes (110): addressMod, argv, asJson, AUDIENCE, auditFindings(), BANNED, BUSY_EDGE, BUSY_RNG (+102 more)
 
 ### Community 73 - "archiveApiClient.js"
-Cohesion: 0.08
-Nodes (59): ArchiveInvoicesTab(), ArchiveLoginPage(), ArchiveNavbar(), ArchiveSettingsTab(), ArchiveSuppliersTab(), ArchiveSystemView(), FolderScanReviewModal(), InvoiceDetailModal() (+51 more)
+Cohesion: 0.07
+Nodes (67): exceljs, ArchiveEmployeesTab(), ArchiveInvoicesTab(), ArchiveLoginPage(), ArchiveNavbar(), ArchiveSettingsTab(), ArchiveSuppliersTab(), ArchiveSystemView() (+59 more)
 
 ### Community 74 - "Vr"
 Cohesion: 0.05
@@ -1476,15 +1469,15 @@ Nodes (74): ts(), Af(), Ai(), bf(), bn(), cf(), Cn(), Cu() (+66 more)
 
 ### Community 77 - "ref_node_fs"
 Cohesion: 0.03
-Nodes (51): DARK, deal(), FLAT_TYPES, HERE, OWN_LOUD, random(), roleOf(), strHash() (+43 more)
+Nodes (58): DARK, deal(), FLAT_TYPES, HERE, OWN_LOUD, random(), roleOf(), strHash() (+50 more)
 
 ### Community 78 - "face_embedding_service.dart"
 Cohesion: 0.03
 Nodes (55): alignFace, alignFaceFromEyes, _bilerp, dstCenterX, dstCenterY, dstEyeDistance, FaceAlignmentService, instance (+47 more)
 
 ### Community 79 - "dashboard_screen.dart"
-Cohesion: 0.03
-Nodes (29): themeSettingsProvider, build, PharmaEmployeeApp, _activeTab, _bottomNavIndex, build, _buildCurrentView, _calculateElapsed (+21 more)
+Cohesion: 0.04
+Nodes (21): _activeTab, _bottomNavIndex, _buildCurrentView, _calculateElapsed, createState, _dispatchNewSystemNotifications, dispose, _elapsedTicker (+13 more)
 
 ### Community 80 - "r"
 Cohesion: 0.03
@@ -1508,23 +1501,23 @@ Nodes (15): data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getCachedTen
 
 ### Community 85 - "ElectronicKioskView.jsx"
 Cohesion: 0.04
-Nodes (53): react-router-dom, AccountsDesktopMenuBar(), ErrorBoundary, KeyboardShortcutsModal(), UniversalShortcutsController(), ElectronicKioskView(), FaceVerificationOverlay, getFaceEngineModule() (+45 more)
+Nodes (81): Executive Daily Digest Email Upgrade Implementation Plan, Global Constraints, Review Focus, Task 1: Upgrade `compileDailyDigestData` in `src/utils/digestDataEngine.js`, Task 2: Upgrade Email Template in `src/utils/gmailService.js`, Task 3: Full Integration & Code Quality Verification, react-router-dom, AccountsDesktopMenuBar() (+73 more)
 
 ### Community 86 - "design-taste-frontend/assets/scenes/lib.js"
 Cohesion: 0.08
 Nodes (49): destroy(), cloudCanvas(), mount(), mount(), mount(), mount(), mount(), mount() (+41 more)
 
 ### Community 87 - "taste-skill/assets/scenes/lib.js"
-Cohesion: 0.08
-Nodes (49): destroy(), cloudCanvas(), mount(), mount(), mount(), mount(), mount(), mount() (+41 more)
+Cohesion: 0.07
+Nodes (51): destroy(), cloudCanvas(), mount(), mount(), mount(), mount(), mount(), mount() (+43 more)
 
-### Community 88 - "OwnerSettingsTab.jsx"
+### Community 88 - "Diagram"
 Cohesion: 0.13
-Nodes (24): OwnerCommandLaunchpadModal(), OwnerSettingsTab(), SETTINGS_SECTIONS, ProcurementTeamTab(), executeOutstockFetch(), getOutstockToken(), outstockAddProcurementTeamMember(), outstockChangePassword() (+16 more)
+Nodes (3): Diagram, kindOther(), normalise()
 
 ### Community 89 - "rv"
-Cohesion: 0.05
-Nodes (80): an(), av(), bg(), Bt(), bv(), ca(), cg(), cv() (+72 more)
+Cohesion: 0.06
+Nodes (69): an(), av(), bg(), br(), Bt(), bv(), ca(), ct() (+61 more)
 
 ### Community 90 - "r"
 Cohesion: 0.03
@@ -1534,13 +1527,13 @@ Nodes (68): allocate(), create(), encode(), fromData(), getRootAsArgTypeAndIndex
 Cohesion: 0.10
 Nodes (40): addNewMedication(), bulkUpdateMedicationPrices(), deducePackagingAndStrips(), getDrugEyeSubstitutes(), getFinancialReportsData(), getMedicationMasterCard(), getMedicationsSyncStatus(), getPriceAuditLogs() (+32 more)
 
-### Community 92 - "gmailService.js"
-Cohesion: 0.07
-Nodes (57): Executive Daily Digest Email Upgrade Implementation Plan, Global Constraints, Review Focus, Task 1: Upgrade `compileDailyDigestData` in `src/utils/digestDataEngine.js`, Task 2: Upgrade Email Template in `src/utils/gmailService.js`, Task 3: Full Integration & Code Quality Verification, 1. 🎯 ملخص المتطلبات وأهداف التصميم (Executive Summary), 2. 🏗️ المعمارية والمسارات الفنية (Technical Architecture) (+49 more)
+### Community 92 - "test_digest_engine.mjs"
+Cohesion: 0.17
+Nodes (9): digestData, html, mockState, b1, emp2Shifts, hasOldInApproved, hasOldInPending, mockState (+1 more)
 
-### Community 93 - "s"
-Cohesion: 0.14
-Nodes (25): an(), da(), f(), fd(), gs(), ie(), d(), f() (+17 more)
+### Community 93 - "taste-skill/assets/components/fx-feature-card/component.js"
+Cohesion: 0.11
+Nodes (28): demo(), grainGround(), groundPalette(), GROUNDS, init(), lum(), ok(), read() (+20 more)
 
 ### Community 94 - "o"
 Cohesion: 0.03
@@ -1551,16 +1544,16 @@ Cohesion: 0.13
 Nodes (27): BAYER4, fallbackCSS(), hash2(), makeNoise(), mountAscii(), buildAtlas(), draw(), layout() (+19 more)
 
 ### Community 96 - "ArchiveSystemView-CbWJbM6S.js"
-Cohesion: 0.08
-Nodes (52): at(), Be(), $e(), et(), Fe(), He(), Ie(), Je() (+44 more)
+Cohesion: 0.11
+Nodes (45): at(), Be(), $e(), et(), Fe(), He(), Ie(), Je() (+37 more)
 
 ### Community 97 - "n"
-Cohesion: 0.07
-Nodes (101): A(), v(), ae(), ay(), b(), be(), Bl(), bp() (+93 more)
+Cohesion: 0.10
+Nodes (92): A(), v(), ae(), at(), ay(), b(), be(), c() (+84 more)
 
 ### Community 98 - "Kt"
-Cohesion: 0.06
-Nodes (68): an(), av(), bg(), bv(), ca(), ct(), cv(), dt() (+60 more)
+Cohesion: 0.05
+Nodes (75): id(), an(), av(), bg(), Bl(), br(), Bt(), bv() (+67 more)
 
 ### Community 99 - "AccountsSystemView.jsx"
 Cohesion: 0.07
@@ -1584,7 +1577,7 @@ Nodes (54): ALIAS, argv, CACHE, checkCmd(), clean(), colours(), contentBox(), fe
 
 ### Community 108 - "3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)"
 Cohesion: 0.03
-Nodes (114): 🔹 المهمة 2: دمج جدول الانتداب في محرك احتساب التأخيرات والباك إند, 3.2. محرك احتساب التأخيرات (`latePenaltyEngine.js` & `server/biometric-manager.js`), main(), state, targetEmps, main(), affectedEmployees, { execSync } (+106 more)
+Nodes (117): 🔹 المهمة 2: دمج جدول الانتداب في محرك احتساب التأخيرات والباك إند, 3.2. محرك احتساب التأخيرات (`latePenaltyEngine.js` & `server/biometric-manager.js`), main(), state, targetEmps, main(), affectedEmployees, { execSync } (+109 more)
 
 ### Community 109 - "design-taste-frontend/assets/effects/dotted-globe/effect.js"
 Cohesion: 0.08
@@ -1595,32 +1588,32 @@ Cohesion: 0.08
 Nodes (54): ALIAS, argv, CACHE, checkCmd(), clean(), colours(), contentBox(), fetchCached() (+46 more)
 
 ### Community 111 - "taste-skill/assets/objects/product-render/build.js"
-Cohesion: 0.07
-Nodes (52): glslProblems(), add(), AXES, axisAngle(), axisOf(), build(), BUILTIN, checkSpec() (+44 more)
+Cohesion: 0.08
+Nodes (51): add(), AXES, axisAngle(), axisOf(), build(), BUILTIN, checkSpec(), colorOf() (+43 more)
 
 ### Community 112 - "employee_penalties_screen.dart"
 Cohesion: 0.05
 Nodes (36): _buildEmptyState, _buildFilterChip, _buildMiniStat, _buildPenaltyCard, _buildStatsHeader, createState, EmployeePenaltiesScreen, _EmployeePenaltiesScreenState (+28 more)
 
 ### Community 113 - "q"
-Cohesion: 0.04
-Nodes (92): ah(), am(), ap(), au(), Bc(), bh(), bs(), Bu() (+84 more)
+Cohesion: 0.03
+Nodes (100): ah(), am(), ap(), au(), Bc(), bh(), bm(), bs() (+92 more)
 
 ### Community 115 - "l"
 Cohesion: 0.05
 Nodes (47): a(), addItemToPoll(), begin(), bh(), calc(), computeKernel(), createAndWaitForFence(), createFence() (+39 more)
 
-### Community 116 - "PharmacyOrdersTab.jsx"
+### Community 116 - "hu"
 Cohesion: 0.09
-Nodes (41): OrderDepositRefundModal(), OrderReturnModal(), RETURN_REASONS, OwnerProcurementResponseSpeedTab(), DualCashierReceiptModal(), OrderComplaintModal(), OrderDeliverySettlementModal(), OrderRemainingCompletionModal() (+33 more)
+Nodes (31): ap(), bu(), cp(), dp(), Et(), hu(), Il(), ip() (+23 more)
 
 ### Community 117 - "design-taste-frontend/assets/objects/product-render/build.js"
 Cohesion: 0.07
 Nodes (51): add(), AXES, axisAngle(), axisOf(), build(), BUILTIN, checkSpec(), colorOf() (+43 more)
 
 ### Community 118 - "taste-skill/assets/effects/dotted-globe/effect.js"
-Cohesion: 0.09
-Nodes (55): CITIES, earthSampler(), easeInOut(), easeOut(), fib(), hueIn(), LAKES, LAND (+47 more)
+Cohesion: 0.08
+Nodes (54): CITIES, earthSampler(), easeInOut(), easeOut(), fib(), hueIn(), LAKES, LAND (+46 more)
 
 ### Community 119 - "getFunctions"
 Cohesion: 0.04
@@ -1632,7 +1625,7 @@ Nodes (42): ortWasmThreaded(), ac(), Ad(), $b(), bb(), bd(), Cd(), $d() (+34 mor
 
 ### Community 121 - "getFunctions"
 Cohesion: 0.04
-Nodes (56): bcastIndex(), bcastMatmulIndex(), bd(), binaryVecFunctions(), coordsToOffset(), copyVec(), decodeFloat32(), dm() (+48 more)
+Nodes (55): bcastIndex(), bcastMatmulIndex(), bd(), binaryVecFunctions(), coordsToOffset(), copyVec(), decodeFloat32(), encodeFloat32() (+47 more)
 
 ### Community 122 - "request_models.dart"
 Cohesion: 0.04
@@ -1640,7 +1633,7 @@ Nodes (50): adminNote, amount, branchId, branchName, cancelled, checkIn, checkOu
 
 ### Community 123 - "l"
 Cohesion: 0.05
-Nodes (45): a(), addItemToPoll(), bh(), calc(), computeKernel(), createAndWaitForFence(), createFence(), createObjList() (+37 more)
+Nodes (47): a(), addItemToPoll(), begin(), bh(), calc(), computeKernel(), createAndWaitForFence(), createFence() (+39 more)
 
 ### Community 124 - "t"
 Cohesion: 0.05
@@ -1652,11 +1645,11 @@ Nodes (46): clashes(), dealable(), filterEffects(), fitsKind(), kindOf(), KINDS,
 
 ### Community 126 - "design-taste-frontend/assets/objects/_print-core/print3d.js"
 Cohesion: 0.05
-Nodes (85): EFFECT_LABEL, PAPERS, acquire(), atlas, CELL, clamp(), colMajor(), COMMON_PARAMS (+77 more)
+Nodes (42): EFFECT_LABEL, PAPERS, acquire(), atlas, CELL, colMajor(), COMMON_PARAMS, config (+34 more)
 
 ### Community 127 - "taste-skill/assets/effects/fx.js"
 Cohesion: 0.07
-Nodes (45): BASE_UNIFORMS, CALM_SPOTS, clamp(), compose(), cssToHex(), DEFAULT_PALETTE, enforceBudget(), FOCAL (+37 more)
+Nodes (46): BASE_UNIFORMS, CALM_SPOTS, clamp(), compose(), cssToHex(), DEFAULT_PALETTE, enforceBudget(), FOCAL (+38 more)
 
 ### Community 128 - "taste-skill/scripts/effects.mjs"
 Cohesion: 0.07
@@ -1668,11 +1661,11 @@ Nodes (46): BASE_UNIFORMS, CALM_SPOTS, clamp(), compose(), cssToHex(), DEFAULT_P
 
 ### Community 130 - "face_camera_scanner_modal.dart"
 Cohesion: 0.04
-Nodes (40): _allEnrolledDescriptors, borderColor, build, _cameraController, _captureAndAnalyze, capturedImageBytes, capturedPhotoPath, createState (+32 more)
+Nodes (38): _allEnrolledDescriptors, borderColor, build, _cameraController, _captureAndAnalyze, capturedImageBytes, capturedPhotoPath, createState (+30 more)
 
 ### Community 131 - "biometric_kiosk_screen.dart"
-Cohesion: 0.03
-Nodes (60): AttendancePdfService, generateAttendancePdf, _getArabicDayName, printOrExportPdf, savePdfToStorage, sharePdf, _summaryChip, _tableBCell (+52 more)
+Cohesion: 0.02
+Nodes (76): AttendancePdfService, generateAttendancePdf, _getArabicDayName, printOrExportPdf, savePdfToStorage, sharePdf, _summaryChip, _tableBCell (+68 more)
 
 ### Community 132 - "e"
 Cohesion: 0.06
@@ -1683,16 +1676,16 @@ Cohesion: 0.08
 Nodes (35): api, auto(), CAPS, cleanName(), fallbackList(), h(), iconCache, iconMeta (+27 more)
 
 ### Community 134 - "whatsapp-server.js"
-Cohesion: 0.10
-Nodes (20): 🔴 المشكلة 2: تعليق شاشة "جارٍ فتح بوابة الموظف الذكية..." عند تسجيل الخروج, 📌 المهمة 1: القضاء على الانهيارات وحماية الجلسة والواجهة (Stability & Logout Fix), app, bootExistingSessions(), __dirname, extractSessionId(), __filename, findBrowserBinary() (+12 more)
+Cohesion: 0.05
+Nodes (40): 1. الفحص والتحليل الجذري للمشاكل العشرة (Root-Cause Forensic Analysis), 2. خطة المهام التفصيلية للإصلاح والتطوير (Execution Tasks Roadmap), 3. اقتراحات عبقرية لتطوير التطبيق ورفع كفاءته واستقراره (Architectural Innovations), 🔴 المشكلة 10: دليل الفروع وعناوين GPS لا يفتح تطبيق الخرائط ولا يتحدث فورياً, 🔴 المشكلة 1: انهيار التطبيق المفاجئ وظهور شاشة "جارٍ استعادة واجهة النظام..." عند بدء أو إنهاء الوردية, 🔴 المشكلة 2: تعليق شاشة "جارٍ فتح بوابة الموظف الذكية..." عند تسجيل الخروج, 🔴 المشكلة 3: زر بدء الوردية في الصفحة الرئيسية للوحة التحكم, 🔴 المشكلة 4: ظهور الشعار الطبي العام في شاشات التحميل بدلاً من أيقونة التطبيق الرسمية (+32 more)
 
 ### Community 135 - "z"
 Cohesion: 0.08
 Nodes (16): Ci(), et(), Fi(), finishSizePrefixed(), gr(), Ie(), In(), ki() (+8 more)
 
 ### Community 136 - "main.cjs"
-Cohesion: 0.05
-Nodes (44): { app, BrowserWindow, ipcMain, Menu, dialog, powerMonitor, net, protocol, utilityProcess, shell, session, Notification, nativeImage }, checkForAppUpdates(), checkWhatsAppServerHealth(), createIcoFromImage(), createMainWindow(), DEFAULT_DESKTOP_CONFIG, DESKTOP_CONFIG_FILE, ensureLocalStatePopulated() (+36 more)
+Cohesion: 0.06
+Nodes (40): { app, BrowserWindow, ipcMain, Menu, dialog, powerMonitor, net, protocol, utilityProcess, shell, session, Notification, nativeImage }, checkForAppUpdates(), checkWhatsAppServerHealth(), createIcoFromImage(), createMainWindow(), DEFAULT_DESKTOP_CONFIG, DESKTOP_CONFIG_FILE, ensureLocalStatePopulated() (+32 more)
 
 ### Community 137 - "z"
 Cohesion: 0.08
@@ -1703,8 +1696,8 @@ Cohesion: 0.04
 Nodes (45): 1. Visual Theme & Atmosphere, 2. Color Palette & Roles, 3. Typography Rules, 4. Component Stylings, 5. Layout Principles, 6. Depth & Elevation, 7. Do's and Don'ts, 8. Responsive Behavior (+37 more)
 
 ### Community 139 - "design-taste-frontend/assets/diagrams/diagram.js"
-Cohesion: 0.05
-Nodes (45): api, auto(), axesOf(), CAPS, clamp(), cleanName(), Diagram, ease() (+37 more)
+Cohesion: 0.07
+Nodes (42): api, auto(), axesOf(), CAPS, clamp(), cleanName(), ease(), fallbackList() (+34 more)
 
 ### Community 140 - "e"
 Cohesion: 0.06
@@ -1716,11 +1709,11 @@ Nodes (30): dependencies, cached_network_image, camera, connectivity_plus, crypt
 
 ### Community 142 - "design-taste-frontend/assets/objects/photo-kit/photo.js"
 Cohesion: 0.06
-Nodes (43): FLAT, inks(), mount(), params, analyse(), analyses, BASE, bestSrc() (+35 more)
+Nodes (61): FLAT, inks(), mount(), params, mount(), params, analyse(), analyses (+53 more)
 
 ### Community 143 - "taste-skill/assets/objects/photo-kit/photo.js"
 Cohesion: 0.06
-Nodes (43): FLAT, inks(), mount(), params, analyse(), analyses, BASE, bestSrc() (+35 more)
+Nodes (59): FLAT, inks(), mount(), params, mount(), params, analyse(), analyses (+51 more)
 
 ### Community 144 - "Le"
 Cohesion: 0.08
@@ -1866,9 +1859,13 @@ Nodes (34): ALIAS, allTypes, args, axisOrder(), axisVal(), block(), buttonInk(),
 Cohesion: 0.07
 Nodes (34): ALIAS, allTypes, args, axisOrder(), axisVal(), block(), buttonInk(), dealTypes() (+26 more)
 
-### Community 181 - "runWidth"
-Cohesion: 0.11
-Nodes (22): auditFindings(), bySev(), clean(), clusterLooks(), extrasFindings(), groupSame(), invertedLook(), isLocal() (+14 more)
+### Community 180 - "taste-skill/assets/objects/_scenes/lint-glsl.mjs"
+Cohesion: 0.09
+Nodes (9): GLSL_PRINT, glslLint(), header(), s, files, here, MUST_CATCH, MUST_PASS (+1 more)
+
+### Community 181 - "rng"
+Cohesion: 0.13
+Nodes (27): BAYER4, fallbackCSS(), hash2(), makeNoise(), mountAscii(), buildAtlas(), draw(), layout() (+19 more)
 
 ### Community 182 - "getGlsl"
 Cohesion: 0.07
@@ -1912,7 +1909,7 @@ Nodes (39): Border Radius Scale, Brand & Accent, Breakpoints, Buttons, Cards & C
 
 ### Community 192 - "requests_provider.dart"
 Cohesion: 0.03
-Nodes (51): EmployeeDataSnapshot, _checkProvisioningStatus, createState, initFlutter, initialize, initState, _isCheckingProvisioning, _isProvisioned (+43 more)
+Nodes (49): EmployeeDataSnapshot, _checkProvisioningStatus, createState, initFlutter, initialize, initState, _isCheckingProvisioning, _isProvisioned (+41 more)
 
 ### Community 193 - "run"
 Cohesion: 0.07
@@ -1920,11 +1917,11 @@ Nodes (40): allocateTexture(), attachFramebuffer(), bindAttributes(), bindOutput
 
 ### Community 194 - "run"
 Cohesion: 0.07
-Nodes (38): allocateTexture(), attachFramebuffer(), bindAttributes(), bindOutput(), bindTexture(), bindTextureToUniform(), bindUniforms(), cast() (+30 more)
+Nodes (40): allocateTexture(), attachFramebuffer(), bindAttributes(), bindOutput(), bindTexture(), bindTextureToUniform(), bindUniforms(), cast() (+32 more)
 
 ### Community 195 - "n"
-Cohesion: 0.09
-Nodes (61): Ae(), at(), b(), bd(), be(), bs(), Bt(), cd() (+53 more)
+Cohesion: 0.12
+Nodes (43): Ae(), b(), be(), Bt(), ce(), ct(), dt(), ft() (+35 more)
 
 ### Community 196 - "airtable/DESIGN.md"
 Cohesion: 0.05
@@ -1979,8 +1976,8 @@ Cohesion: 0.05
 Nodes (38): 1. Visual Theme & Atmosphere, 2. Color Palette & Roles, 3. Typography Rules, 4. Component Stylings, 5. Layout Principles, 6. Depth & Elevation, 7. Do's and Don'ts, 8. Responsive Behavior (+30 more)
 
 ### Community 209 - "payroll_calculation_service.dart"
-Cohesion: 0.03
-Nodes (52): approvedOvertimeHours, baseEarnings, branchId, branchName, BranchRateResult, branchRates, calculatedMonthlySalary, CalculatedPayrollResult (+44 more)
+Cohesion: 0.05
+Nodes (36): approvedOvertimeHours, baseEarnings, branchId, branchName, BranchRateResult, branchRates, calculatedMonthlySalary, CalculatedPayrollResult (+28 more)
 
 ### Community 210 - "─── Examples (illustrative, kit-mirror) ───"
 Cohesion: 0.05
@@ -2032,7 +2029,7 @@ Nodes (36): calmMax(), clamp01(), coverScale(), finish(), guard(), hueDist(), is
 
 ### Community 222 - "design-taste-frontend/assets/objects/product-render/make-posters.mjs"
 Cohesion: 0.04
-Nodes (47): args, child, chrome, defaultProfile(), guard, here, { heroes }, kill() (+39 more)
+Nodes (47): args, child, guard, here, kill(), MIME, opt(), portFile (+39 more)
 
 ### Community 223 - "taste-skill/assets/effects/duotone-grade/effect.js"
 Cohesion: 0.13
@@ -2099,8 +2096,8 @@ Cohesion: 0.05
 Nodes (36): Border Radius Scale, Brand & Accent, Breakpoints, Buttons, Cards & Containers, Collapsing Strategy, Colors, Components (+28 more)
 
 ### Community 239 - "shader"
-Cohesion: 0.05
-Nodes (72): mount(), params, tones(), uniforms(), violet(), fallback(), mount(), params (+64 more)
+Cohesion: 0.11
+Nodes (33): lit(), mount(), params, tones(), uniforms(), compile(), fallbackCSS(), HAS_WEBGL() (+25 more)
 
 ### Community 240 - "api/archive.php"
 Cohesion: 0.09
@@ -2128,7 +2125,7 @@ Nodes (37): addFieldFloat32(), addFieldFloat64(), addFieldInt16(), addFieldInt32
 
 ### Community 248 - "constructor"
 Cohesion: 0.06
-Nodes (38): addSymbol(), buildGraph(), buildGraphFromOnnxFormat(), buildGraphFromOrtFormat(), checkFloat32Blend(), checkFloat32Download(), checkFloatTextureAttachableToFrameBuffer(), checkIsAcyclic() (+30 more)
+Nodes (37): addSymbol(), buildGraph(), buildGraphFromOnnxFormat(), buildGraphFromOrtFormat(), checkFloat32Blend(), checkFloat32Download(), checkFloatTextureAttachableToFrameBuffer(), checkIsAcyclic() (+29 more)
 
 ### Community 249 - "prep"
 Cohesion: 0.08
@@ -2139,8 +2136,8 @@ Cohesion: 0.08
 Nodes (37): addFieldFloat32(), addFieldFloat64(), addFieldInt16(), addFieldInt32(), addFieldInt64(), addFieldInt8(), addFieldOffset(), addFieldStruct() (+29 more)
 
 ### Community 253 - "theme_provider.dart"
-Cohesion: 0.06
-Nodes (26): AppThemeNotifier, AppThemeSettings, brandIcon, build, copyWith, customEnterprise, isBiometricsEnabled, isPrivacyMode (+18 more)
+Cohesion: 0.04
+Nodes (43): AppThemeNotifier, AppThemeSettings, brandIcon, build, copyWith, customEnterprise, isBiometricsEnabled, isPrivacyMode (+35 more)
 
 ### Community 254 - "─── Examples (illustrative) — kit-mirror surfaces ───"
 Cohesion: 0.06
@@ -2175,7 +2172,7 @@ Cohesion: 0.06
 Nodes (35): Border Radius Scale, Brand & Accent, Breakpoints, Buttons, Cards & Containers, Collapsing Strategy, Colors, Components (+27 more)
 
 ### Community 262 - "test_enterprise_integrity_guards.mjs"
-Cohesion: 0.07
+Cohesion: 0.08
 Nodes (18): assert(), runAllGuardTests(), testAtomicTransactions(), testIdempotencyShield(), testOptimisticConcurrency(), testPerformanceProfiler(), testTombstoneDeletion(), testTransactionalOutbox() (+10 more)
 
 ### Community 263 - "─── Examples (illustrative) — auto-derived; resolve any TO_FILL markers below ───"
@@ -2203,16 +2200,16 @@ Cohesion: 0.10
 Nodes (31): auditPage(), buildIndex(), cmdCheck(), cmdGallery(), cmdList(), cmdPick(), cmdServe(), cmdSheet() (+23 more)
 
 ### Community 269 - "monthly_roster_screen.dart"
-Cohesion: 0.04
-Nodes (42): _navigate, build, _buildBylawsTab, _buildDelayTiersTab, _buildDisciplinaryTab, BylawsScreen, createState, _defaultDelayTiers (+34 more)
+Cohesion: 0.05
+Nodes (40): body, fromJson, general, id, InAppNotificationModel, isRead, NotificationType, payload (+32 more)
 
 ### Community 270 - "shift_persistence_service.dart"
 Cohesion: 0.03
-Nodes (55): _currentEmpCode, deleteAllNotifications, _deletedIds, deleteNotification, init, instance, isDeleted, _isLoaded (+47 more)
+Nodes (51): _currentEmpCode, deleteAllNotifications, _deletedIds, deleteNotification, init, instance, isDeleted, _isLoaded (+43 more)
 
 ### Community 271 - "period_cycle_service.dart"
-Cohesion: 0.06
-Nodes (34): arabicMonths, calculateWorkingHoursInCycle, clampDayToMonth, containsDate, containsDateStr, customFrom, customTo, cycleMonth (+26 more)
+Cohesion: 0.04
+Nodes (49): arabicMonths, calculateWorkingHoursInCycle, clampDayToMonth, containsDate, containsDateStr, customFrom, customTo, cycleMonth (+41 more)
 
 ### Community 272 - "Design System Inspired by Spotify"
 Cohesion: 0.06
@@ -2223,20 +2220,20 @@ Cohesion: 0.06
 Nodes (33): Border Radius Scale, Brand & Accent, Brand Accent — Tertiary, Breakpoints, Buttons, Cards & Containers, Colors, Components (+25 more)
 
 ### Community 274 - "design-taste-frontend/assets/objects/split-reveal/object.js"
-Cohesion: 0.18
-Nodes (29): DEFAULT_SEQUENCE, mount(), cutOut(), DEFAULT_PHOTO, lin(), LUT, mount(), build() (+21 more)
+Cohesion: 0.08
+Nodes (53): DEFAULT_SEQUENCE, mount(), cutOut(), DEFAULT_PHOTO, lin(), LUT, mount(), build() (+45 more)
 
 ### Community 275 - "design-taste-frontend/scripts/perf.mjs"
 Cohesion: 0.08
 Nodes (31): analyse(), args, B, child, count(), cpuSnap(), die(), exited (+23 more)
 
 ### Community 276 - "device_provisioning_service.dart"
-Cohesion: 0.05
-Nodes (39): apiBaseUrl, brandColor, code, DeviceProvisioningService, fromMap, getOrCreateDeviceFingerprint, getProvisionedCompany, id (+31 more)
+Cohesion: 0.04
+Nodes (40): apiBaseUrl, brandColor, code, DeviceProvisioningService, fromMap, getOrCreateDeviceFingerprint, getProvisionedCompany, id (+32 more)
 
 ### Community 277 - "taste-skill/assets/objects/split-reveal/object.js"
-Cohesion: 0.18
-Nodes (29): DEFAULT_SEQUENCE, mount(), cutOut(), DEFAULT_PHOTO, lin(), LUT, mount(), build() (+21 more)
+Cohesion: 0.08
+Nodes (54): DEFAULT_SEQUENCE, mount(), cutOut(), DEFAULT_PHOTO, lin(), LUT, mount(), build() (+46 more)
 
 ### Community 278 - "taste-skill/scripts/perf.mjs"
 Cohesion: 0.08
@@ -2259,8 +2256,8 @@ Cohesion: 0.06
 Nodes (34): bcastIndex(), bcastMatmulIndex(), binaryVecFunctions(), coordsToOffset(), copyVec(), decodeFloat32(), encodeFloat32(), getColorAsFloat() (+26 more)
 
 ### Community 283 - "constructor"
-Cohesion: 0.09
-Nodes (25): gl(), addSymbol(), buildGraph(), buildGraphFromOnnxFormat(), buildGraphFromOrtFormat(), checkFloat32Blend(), checkFloat32Download(), checkFloatTextureAttachableToFrameBuffer() (+17 more)
+Cohesion: 0.07
+Nodes (34): gl(), addSymbol(), buildGraph(), buildGraphFromOnnxFormat(), buildGraphFromOrtFormat(), checkFloat32Blend(), checkFloat32Download(), checkFloatTextureAttachableToFrameBuffer() (+26 more)
 
 ### Community 284 - "getFunctions"
 Cohesion: 0.06
@@ -2274,17 +2271,13 @@ Nodes (32): Border Radius Scale, Brand & Accent, Breakpoints, Buttons, Cards & C
 Cohesion: 0.06
 Nodes (32): Border Radius Scale, Brand & Accent, Breakpoints, Buttons, Cards & Containers, Colors, Components, Do (+24 more)
 
-### Community 287 - "sleep"
-Cohesion: 0.19
-Nodes (16): cropTo(), deadIoPass(), glFallbackPass(), groupLike(), hiddenNow(), lose(), mergeCut(), reducedPass() (+8 more)
-
-### Community 288 - "design-taste-frontend/assets/objects/_scenes/kit.js"
-Cohesion: 0.08
-Nodes (28): demo(), esc(), q, creditsLine(), photoCredit(), demo(), esc(), PALETTES (+20 more)
+### Community 288 - "design-taste-frontend/assets/objects/photo-kit/demo.js"
+Cohesion: 0.22
+Nodes (11): demo(), esc(), q, creditsLine(), photoCredit(), demo(), esc(), PALETTES (+3 more)
 
 ### Community 289 - "device_provisioning_service.dart"
 Cohesion: 0.02
-Nodes (97): _activeBaseUrl, _activeOrigin, ApiClient, baseUrl, defaultBaseUrl, defaultOrigin, dio, origin (+89 more)
+Nodes (83): _activeBaseUrl, _activeOrigin, ApiClient, baseUrl, defaultBaseUrl, defaultOrigin, dio, origin (+75 more)
 
 ### Community 290 - "design-taste-frontend/assets/scenes/_demo/shoot.mjs"
 Cohesion: 0.12
@@ -2326,21 +2319,21 @@ Nodes (27): AI(), begin(), captureBegin(), captureEnd(), dI(), end(), endCompute
 Cohesion: 0.08
 Nodes (9): data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getData(), gpuBuffer(), loadModel(), mlTensor(), reshape() (+1 more)
 
-### Community 302 - "1. الفحص والتحليل الجذري للمشاكل العشرة (Root-Cause Forensic Analysis)"
-Cohesion: 0.10
-Nodes (20): 1. الفحص والتحليل الجذري للمشاكل العشرة (Root-Cause Forensic Analysis), 2. خطة المهام التفصيلية للإصلاح والتطوير (Execution Tasks Roadmap), 3. اقتراحات عبقرية لتطوير التطبيق ورفع كفاءته واستقراره (Architectural Innovations), 🔴 المشكلة 10: دليل الفروع وعناوين GPS لا يفتح تطبيق الخرائط ولا يتحدث فورياً, 🔴 المشكلة 1: انهيار التطبيق المفاجئ وظهور شاشة "جارٍ استعادة واجهة النظام..." عند بدء أو إنهاء الوردية, 🔴 المشكلة 3: زر بدء الوردية في الصفحة الرئيسية للوحة التحكم, 🔴 المشكلة 4: ظهور الشعار الطبي العام في شاشات التحميل بدلاً من أيقونة التطبيق الرسمية, 🔴 المشكلة 5: إشعارات وهمية ثابتة وعدم التوجيه لصفحات الطلبات (+12 more)
+### Community 302 - "t"
+Cohesion: 0.12
+Nodes (27): as(), at(), bd(), Bo(), bs(), cd(), de(), Fo() (+19 more)
 
 ### Community 303 - "xt"
 Cohesion: 0.07
-Nodes (23): AI(), dI(), execute(), fetchModelAndCopyToWasmMemory(), fI(), Fr(), gI(), hI() (+15 more)
+Nodes (27): AI(), begin(), captureBegin(), captureEnd(), dI(), end(), endComputePass(), endSync() (+19 more)
 
 ### Community 304 - "public/onnx-wasm/ort.wasm.bundle.min.mjs"
 Cohesion: 0.08
 Nodes (9): data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getData(), gpuBuffer(), loadModel(), mlTensor(), reshape() (+1 more)
 
-### Community 305 - "OwnerMedicationsPricingTab.jsx"
-Cohesion: 0.16
-Nodes (26): AddMedicationModal(), DOSAGE_PRESETS, CosmeticsProductModal(), MedicationMasterCardModal(), MedicationSubstitutesModal(), OwnerMedicationsPricingTab(), PharmacyMedicationSearchTab(), parseActiveIngredients() (+18 more)
+### Community 305 - "salary_slip_model.dart"
+Cohesion: 0.09
+Nodes (22): advances, allowances, baseSalary, bonuses, branchId, branchName, BranchSalaryShare, branchShares (+14 more)
 
 ### Community 306 - "deploy_package/onnx-wasm/ort.wasm.min.mjs"
 Cohesion: 0.08
@@ -2351,8 +2344,8 @@ Cohesion: 0.08
 Nodes (9): data(), ensureValid(), fetchModelAndCopyToWasmMemory(), getData(), gpuBuffer(), loadModel(), mlTensor(), reshape() (+1 more)
 
 ### Community 308 - "design-taste-frontend/assets/components/fx-feature-card/component.js"
-Cohesion: 0.14
-Nodes (20): DRAW, drawing(), init(), objectEffect(), OBJECTS, SCHEMA, tones(), demo() (+12 more)
+Cohesion: 0.12
+Nodes (23): DRAW, drawing(), init(), objectEffect(), OBJECTS, SCHEMA, tones(), demo() (+15 more)
 
 ### Community 309 - "workbox-25613826.js"
 Cohesion: 0.10
@@ -2382,45 +2375,45 @@ Nodes (27): ao(), au(), co(), ef(), gu(), Hi(), Ir(), ju() (+19 more)
 Cohesion: 0.08
 Nodes (29): Ab(), buildGraph(), buildGraphFromOnnxFormat(), buildGraphFromOrtFormat(), checkFloat32Blend(), checkFloat32Download(), checkFloatTextureAttachableToFrameBuffer(), checkIsAcyclic() (+21 more)
 
-### Community 316 - "photoGL"
-Cohesion: 0.20
-Nodes (18): mount(), params, makeTexture(), photoGL(), adapt(), bindTextures(), draw(), finish() (+10 more)
+### Community 316 - "design-taste-frontend/assets/layout/check.mjs"
+Cohesion: 0.10
+Nodes (19): args, child, chrome, defaultProfile(), guard, here, { heroes }, kill() (+11 more)
 
 ### Community 317 - "Nr"
-Cohesion: 0.13
-Nodes (20): ad(), cd(), cn(), Dd(), Dr(), dy(), fy(), jd() (+12 more)
+Cohesion: 0.16
+Nodes (17): ad(), cd(), Dd(), dy(), fy(), jd(), kd(), Ks() (+9 more)
 
 ### Community 318 - "s"
 Cohesion: 0.11
-Nodes (39): $a(), aa(), ac(), Ao(), bc(), ca(), cc(), componentDidCatch() (+31 more)
+Nodes (42): an(), Ao(), bc(), ca(), cc(), d(), da(), dc() (+34 more)
 
 ### Community 319 - "StrategyHandler"
 Cohesion: 0.17
 Nodes (5): CacheFirst, PrecacheStrategy, Strategy, StrategyHandler, toRequest()
 
 ### Community 320 - "Z"
-Cohesion: 0.10
-Nodes (36): Al(), bl(), cl(), dl(), el(), en(), fl(), ga() (+28 more)
+Cohesion: 0.07
+Nodes (50): Al(), bl(), cl(), df(), dl(), ef(), el(), en() (+42 more)
 
-### Community 321 - "OwnerCustomersDirectoryTab.jsx"
-Cohesion: 0.18
-Nodes (21): exceljs, CustomerWalletModal(), CustomerBulkImportModal(), OwnerCustomersDirectoryTab(), PharmacyCustomersTab(), PosPatientHistoryModal(), DEFAULT_DELIVERY_ZONES, fetchAndCacheDeliveryZones() (+13 more)
+### Community 321 - "whatsappTemplates.js"
+Cohesion: 0.30
+Nodes (17): qrcode, BRANCH_DIRECTIVE_TEMPLATES, BranchWhatsAppModule(), SalaryIncreaseCertificateContent(), SalaryIncreaseCertificateModal(), SalaryIncreasesHub(), WhatsAppCenterModule(), getEmpWhatsAppPhone() (+9 more)
 
 ### Community 322 - "Ut"
 Cohesion: 0.18
 Nodes (11): bA(), fA(), gA(), hA(), mA(), qA(), UA(), Ut() (+3 more)
 
 ### Community 323 - "dn"
-Cohesion: 0.12
-Nodes (19): dn(), Fl(), Gp(), Hp(), ih(), im(), jp(), kh() (+11 more)
+Cohesion: 0.13
+Nodes (17): dn(), Fl(), gi(), gl(), ih(), lh(), ml(), nl() (+9 more)
 
 ### Community 324 - "design-taste-frontend/assets/backgrounds/check.mjs"
 Cohesion: 0.08
 Nodes (21): allIds, args, boxIds, by, child, defaultProfile(), fails, guard (+13 more)
 
 ### Community 325 - "TransactionalOutboxManager"
-Cohesion: 0.11
-Nodes (6): DataReconciliationEngine, gracefulShutdown(), initDatabaseTables(), initSaasTables(), initStockTables(), TransactionalOutboxManager
+Cohesion: 0.13
+Nodes (5): DataReconciliationEngine, initDatabaseTables(), initSaasTables(), initStockTables(), TransactionalOutboxManager
 
 ### Community 326 - "u"
 Cohesion: 0.10
@@ -2438,9 +2431,9 @@ Nodes (25): GITHUB_TOKEN, jobs, release, name, on, push, workflow_dispatch, perm
 Cohesion: 0.08
 Nodes (25): canAccessKiosk, canAddAdjustment, canApplyLeave, canApplyLoan, canApplyPermission, canApplyResignation, canApplySwap, canEditShift (+17 more)
 
-### Community 330 - "photoGL"
+### Community 330 - "gu"
 Cohesion: 0.20
-Nodes (18): mount(), params, makeTexture(), photoGL(), adapt(), bindTextures(), draw(), finish() (+10 more)
+Nodes (19): Au(), Cu(), Eu(), gu(), id(), it(), ju(), ku() (+11 more)
 
 ### Community 331 - "design-taste-frontend/assets/moments/lib.js"
 Cohesion: 0.11
@@ -2463,24 +2456,24 @@ Cohesion: 0.17
 Nodes (3): ApkUpdatePlugin, DynamicIconPlugin, NativeNotificationPlugin
 
 ### Community 336 - "a"
-Cohesion: 0.26
-Nodes (25): Ci(), Fa(), fe(), le(), Si(), Ti(), ua(), Va() (+17 more)
+Cohesion: 0.29
+Nodes (24): Ci(), Fa(), fe(), le(), Si(), Ti(), ua(), Va() (+16 more)
 
 ### Community 337 - "Nr"
 Cohesion: 0.13
-Nodes (20): ad(), cd(), Dd(), Dr(), dy(), fy(), jd(), jr() (+12 more)
+Nodes (20): ad(), cd(), Dd(), dy(), En(), fy(), jd(), js() (+12 more)
 
 ### Community 338 - "Design System Inspired by Kraken"
 Cohesion: 0.08
 Nodes (23): 1. Visual Theme & Atmosphere, 2. Color Palette & Roles, 3. Typography Rules, 4. Component Stylings, 5. Layout Principles, 6. Depth & Elevation, 7. Do's and Don'ts, 8. Responsive Behavior (+15 more)
 
 ### Community 339 - "color"
-Cohesion: 0.19
-Nodes (22): makeLayer(), mount(), calmAt(), colours(), count(), draw(), drawGrid(), drawPulse() (+14 more)
+Cohesion: 0.18
+Nodes (23): color, makeLayer(), mount(), calmAt(), colours(), count(), draw(), drawGrid() (+15 more)
 
 ### Community 340 - "Diagram"
-Cohesion: 0.11
-Nodes (10): axesOf(), clamp(), Diagram, ease(), geo(), kindOf(), kindOther(), Program() (+2 more)
+Cohesion: 0.10
+Nodes (11): axesOf(), clamp(), Diagram, ease(), geo(), kindOf(), kindOther(), Program() (+3 more)
 
 ### Community 341 - "In"
 Cohesion: 0.31
@@ -2494,25 +2487,25 @@ Nodes (23): runs-on, steps, jobs, build-and-deploy, name, on, push, workflow_dis
 Cohesion: 0.18
 Nodes (23): color, makeLayer(), mount(), calmAt(), colours(), count(), draw(), drawGrid() (+15 more)
 
-### Community 344 - "deductStockAtomic"
-Cohesion: 0.11
-Nodes (18): 1. Intent and The Why, 2. Goals, Non-Goals, and Anti-Goals, 3. Constraints, 4. Architectural Approaches, 5. Architectural Decisions (As Decided by User), 6.1. Offline Re-Sync & Conflict Handling (Resolved: Option A + Audit Log), 6.2. Pharmacist Physical Package Batch Entry (Resolved), 6.3. Insurance & Shift Drawer Auditing (Resolved) (+10 more)
+### Community 344 - "verify_timeline_engine.mjs"
+Cohesion: 0.13
+Nodes (14): branch24h, branchLimited, density, empTimeline, mockEmployees, mockShifts, mockShortOverlapShifts, op24 (+6 more)
 
 ### Community 345 - "3. Heal"
 Cohesion: 0.09
 Nodes (23): 0. How generation works, 1.1 Prerequisite: workspace, 1.2 Prerequisite: seed test, 1.3 Explore the app, 1.4 Write the spec file, 1. Planning, 2.1 Inputs, 2.2 Generate one scenario (+15 more)
 
 ### Community 346 - "mount"
-Cohesion: 0.09
-Nodes (38): BAYER4, fallbackCSS(), hash2(), makeNoise(), mountAscii(), buildAtlas(), draw(), layout() (+30 more)
+Cohesion: 0.15
+Nodes (21): config, lifecycle(), loop(), sync(), makeGL(), makeNoise(), mount(), applyMask() (+13 more)
 
-### Community 348 - "L"
-Cohesion: 0.05
-Nodes (25): vr(), BT(), run(), run(), constructor(), b, h(), i (+17 more)
+### Community 348 - "workbox-39fa566e.js"
+Cohesion: 0.17
+Nodes (7): b, h(), O(), p(), s, u(), x
 
-### Community 349 - "googleDriveService.js"
-Cohesion: 0.19
-Nodes (16): IncomeExpensesModule(), GoogleDriveConfigCard(), addWatermarkToPunchPhoto(), createOrGetEmployeeFolder(), createOrGetExpensesMonthFolder(), ensureOptimizedImageBase64(), fetchDriveScheduleFromBackend(), generateEmployeeSummaryHTML (+8 more)
+### Community 349 - "GlobalModalsContainer.jsx"
+Cohesion: 0.07
+Nodes (44): BranchAddressesModal(), BranchEditorModal(), BranchManagementModule(), BranchPhonesDirectoryModal(), ConfirmDialogModal(), OfflineStateOverlay(), OwnerOverrideModal(), EmployeeIDCardModal() (+36 more)
 
 ### Community 350 - "Vt"
 Cohesion: 0.11
@@ -2520,35 +2513,27 @@ Nodes (23): Cg(), cn(), Dg(), Fg(), g(), getInputsSamplingSnippets(), getPackedS
 
 ### Community 351 - "vendor-react-Dwbq1cxb.js"
 Cohesion: 0.05
-Nodes (91): ad(), ap(), as(), Au(), bi(), Bo(), bu(), cp() (+83 more)
-
-### Community 352 - "taste-skill/assets/layout/check.mjs"
-Cohesion: 0.10
-Nodes (19): args, child, chrome, defaultProfile(), guard, here, { heroes }, kill() (+11 more)
+Nodes (65): $a(), aa(), ac(), ad(), bi(), componentDidCatch(), cs(), dd() (+57 more)
 
 ### Community 353 - "hr-backend.js"
-Cohesion: 0.08
-Nodes (34): المرحلة 3: مركز مراقبة صحة النظام ومحرك قياس الأداء (Observability & APM - Days 9 to 11), sendBreakTimeoutWarningWhatsAppAlert(), app, autoExtractStateAttachments(), backupEngine, checkAndAlertUnreturnedBreaks(), checkAndRunScheduledDriveBackup(), db (+26 more)
+Cohesion: 0.06
+Nodes (37): allTablesSet, __dirname, __filename, SYSTEM_SCOPES, sendBreakTimeoutWarningWhatsAppAlert(), app, autoExtractStateAttachments(), backupEngine (+29 more)
 
-### Community 354 - "EmployeePortalView.jsx"
-Cohesion: 0.04
-Nodes (112): @capacitor/core@^8.5.0, @capacitor/core, App(), AppContent(), AppUpdateWatcher(), DesktopUpdateModal(), EmployeeBiometricSection(), EmployeeBranchAddressesTab() (+104 more)
+### Community 354 - "App.jsx"
+Cohesion: 0.10
+Nodes (41): @capacitor/core, App(), AppContent(), AppUpdateWatcher(), DesktopUpdateModal(), handleMenuClick(), DesktopSystemTitleBar(), AndroidSettingsModal() (+33 more)
 
 ### Community 355 - "auth_provider.dart"
 Cohesion: 0.10
-Nodes (17): AuthRepository, authRepositoryProvider, AuthState, build, checkBiometrics, copyWith, errorMessage, _initSession (+9 more)
+Nodes (18): AuthRepository, AuthNotifier, authRepositoryProvider, AuthState, build, checkBiometrics, copyWith, errorMessage (+10 more)
 
-### Community 356 - "outstockExcelExporter.js"
-Cohesion: 0.18
-Nodes (17): ProcurementUnavailableTab(), outstockAddManualUnavailableItem(), outstockImportUnavailableItems(), outstockNotifyRestocked(), cleanBarcodeString(), cleanTradeName(), COLUMN_HEADER_KEYWORDS, deduceClinicalProductMeta() (+9 more)
-
-### Community 357 - "n"
-Cohesion: 0.08
-Nodes (39): ah(), au(), Bc(), bh(), Bu(), cu(), dh(), du() (+31 more)
+### Community 357 - "archive/generate-ico.cjs"
+Cohesion: 0.14
+Nodes (12): png-to-ico@^3.0.2, png-to-ico, fs, inputPng, outputIco, path, pngToIcoModule, fs (+4 more)
 
 ### Community 358 - "Wa"
-Cohesion: 0.34
-Nodes (20): Ci(), Fa(), fe(), le(), Ti(), Va(), Wa(), b() (+12 more)
+Cohesion: 0.31
+Nodes (22): Ci(), Fa(), fe(), le(), Si(), Ti(), ua(), Va() (+14 more)
 
 ### Community 359 - "deploy_package/manifest.json"
 Cohesion: 0.09
@@ -2568,15 +2553,15 @@ Nodes (21): background_color, description, dir, display, icons, lang, name, orie
 
 ### Community 367 - "saas-manager.js"
 Cohesion: 0.05
-Nodes (25): devToken, mockDb, mockIo, runSimulation(), __dirname, falconHealthAuditor, __filename, SRC_DIR (+17 more)
+Nodes (27): express@^5.2.1, express, devToken, mockDb, mockIo, runSimulation(), __dirname, FalconHealthAuditor (+19 more)
 
 ### Community 369 - "reconcile_emp107_penalties.cjs"
 Cohesion: 0.25
 Nodes (7): canonical13, fs, state, totalIncAmt, totalReqAmt, verifiedIncs, verifiedReqs
 
-### Community 370 - "outstockSyncService.js"
-Cohesion: 0.28
-Nodes (17): addOrderToLocalCache(), broadcastOutstockLocalMessage(), cacheOrders(), dequeueOfflineOrder(), enqueueOfflineOrder(), getCachedOrders(), getOfflineOrdersQueue(), getOfflineQueueStats() (+9 more)
+### Community 370 - "qv"
+Cohesion: 0.18
+Nodes (12): ct(), cy(), ey(), jv(), lt(), ly(), ny(), qv() (+4 more)
 
 ### Community 371 - "design-taste-frontend/assets/effects/soft-light-bars/effect.js"
 Cohesion: 0.24
@@ -2601,6 +2586,10 @@ Nodes (21): allIds, args, boxIds, by, child, defaultProfile(), fails, guard (+13
 ### Community 376 - "AppDelegate"
 Cohesion: 0.11
 Nodes (6): Flutter, AppDelegate, SceneDelegate, RunnerTests, UIKit, XCTest
+
+### Community 377 - "design-taste-frontend/assets/objects/_scenes/lint-glsl.mjs"
+Cohesion: 0.09
+Nodes (9): GLSL_PRINT, glslLint(), header(), s, files, here, MUST_CATCH, MUST_PASS (+1 more)
 
 ### Community 378 - ""web/lib/onnxjs/backends/webgl/ops/unary-op.ts""
 Cohesion: 0.16
@@ -2635,7 +2624,7 @@ Cohesion: 0.15
 Nodes (20): computeTexture(), computeTextureWH(), dd(), getPackedSampler1D(), getPackedSampler2D(), getPackedSampler3D(), getPackedSamplerFromInput(), getPackedSamplerND() (+12 more)
 
 ### Community 386 - "taste-skill/scripts/shoot.mjs"
-Cohesion: 0.10
+Cohesion: 0.09
 Nodes (22): tilesMod, args, call(), child, defaultProfile(), guard, HEIGHTS, jumpTo() (+14 more)
 
 ### Community 387 - "scripts"
@@ -2643,8 +2632,8 @@ Cohesion: 0.13
 Nodes (15): scripts, backend, build, build:electron, build:exe, dev, electron:build, electron:dev (+7 more)
 
 ### Community 388 - "branch_model.dart"
-Cohesion: 0.04
-Nodes (52): address, allowedIps, BranchAllowedIp, BranchModel, BranchPhoneModel, code, fromDynamic, fromMap (+44 more)
+Cohesion: 0.09
+Nodes (21): address, allowedIps, BranchAllowedIp, BranchModel, BranchPhoneModel, code, fromDynamic, fromMap (+13 more)
 
 ### Community 389 - "design-taste-frontend/assets/motion/motion.js"
 Cohesion: 0.20
@@ -2658,13 +2647,13 @@ Nodes (18): Authentication State Reuse, Clear sessionStorage, Common Patterns, D
 Cohesion: 0.20
 Nodes (16): boxOf(), counts(), fontsIn(), hostOf(), init(), jump(), loops(), nav() (+8 more)
 
-### Community 394 - "mv"
-Cohesion: 0.13
-Nodes (17): dn(), Fl(), gi(), gl(), ih(), lh(), ml(), nl() (+9 more)
+### Community 394 - "test_requests_immunity.js"
+Cohesion: 0.17
+Nodes (11): localApproved, localLoan, localRejected, localStalePending, localStalePending2, remoteApproved, remoteLoanPending, remotePending (+3 more)
 
 ### Community 395 - "flush"
-Cohesion: 0.18
-Nodes (13): begin(), captureBegin(), captureEnd(), end(), endComputePass(), endSync(), flush(), getCommandEncoder() (+5 more)
+Cohesion: 0.20
+Nodes (11): captureBegin(), captureEnd(), end(), endComputePass(), flush(), getCommandEncoder(), getComputePassEncoder(), logOneEvent() (+3 more)
 
 ### Community 396 - "steps"
 Cohesion: 0.11
@@ -2678,9 +2667,9 @@ Nodes (18): a(), ce(), Da(), a(), de(), Ea(), Fa(), Ha() (+10 more)
 Cohesion: 0.14
 Nodes (9): Examples, Inspecting Element Attributes, Debugging Playwright Tests, Running Playwright Tests, Attaching Screenshots and Videos to Pull Requests, From a local session, From CI, Limits (+1 more)
 
-### Community 399 - "ProcurementOrdersTab.jsx"
-Cohesion: 0.24
-Nodes (12): ItemUnavailabilityModal(), ProcurementCyclesModal(), normalizeItemStatus(), ProcurementOrdersTab(), outstockConvertItemType(), outstockGetCyclesConfig(), outstockGetProcurementAggregated(), outstockGetSubstitutes() (+4 more)
+### Community 399 - "taste-skill/assets/effects/ruled-grounds/effect.js"
+Cohesion: 0.38
+Nodes (10): clean(), fallback(), geometry(), inBand(), lightAt(), mount(), params, step() (+2 more)
 
 ### Community 400 - "bakeDraw"
 Cohesion: 0.22
@@ -2707,28 +2696,28 @@ Cohesion: 0.14
 Nodes (6): "web/node_modules/@protobufjs/float/index.js"(), factory(), readUintBE(), readUintLE(), writeUintBE(), writeUintLE()
 
 ### Community 407 - "deductStockAtomic"
-Cohesion: 0.14
-Nodes (17): Global Constraints, PharmaOS POS & Central Stock Integration Overhaul Implementation Plan, Review Focus, Task 1: Backend Atomic Batch Deduction & POS-to-Stock Ledger Unification, Task 2: Rapid Pharmacist Batch & Expiry Selection Modal, Task 3: Resilient Offline Selling with Provisional Stock Badging, Task 4: Medical Insurance & Co-Pay Engine, Task 5: Master Owner Executive Command Hub (`PharmaOwnerExecutiveHub`) (+9 more)
+Cohesion: 0.06
+Nodes (35): Global Constraints, PharmaOS POS & Central Stock Integration Overhaul Implementation Plan, Review Focus, Task 1: Backend Atomic Batch Deduction & POS-to-Stock Ledger Unification, Task 2: Rapid Pharmacist Batch & Expiry Selection Modal, Task 3: Resilient Offline Selling with Provisional Stock Badging, Task 4: Medical Insurance & Co-Pay Engine, Task 5: Master Owner Executive Command Hub (`PharmaOwnerExecutiveHub`) (+27 more)
 
 ### Community 408 - "factory"
 Cohesion: 0.14
 Nodes (6): "web/node_modules/@protobufjs/float/index.js"(), factory(), readUintBE(), readUintLE(), writeUintBE(), writeUintLE()
 
 ### Community 409 - "ref_url"
-Cohesion: 0.04
-Nodes (39): __dirname, __filename, iconsDir, sizes, __dirname, __filename, finalState, res (+31 more)
+Cohesion: 0.05
+Nodes (36): __dirname, __filename, iconsDir, sizes, __dirname, __filename, finalState, res (+28 more)
 
-### Community 410 - "check_validated_state_107.mjs"
-Cohesion: 0.29
-Nodes (6): emp, incs107, otherDeducts, state, totalAmt, totalMins
+### Community 410 - "webauthn.js"
+Cohesion: 0.38
+Nodes (9): @aparajita/capacitor-biometric-auth@^10.0.0, @aparajita/capacitor-biometric-auth, authenticateUserBiometrics(), base64urlToBuffer(), bufferToBase64url(), isBiometricAvailable(), isCapacitorNative(), registerLocalBiometric() (+1 more)
 
 ### Community 411 - "Tracing"
 Cohesion: 0.12
 Nodes (16): 1. Start Tracing Before the Problem, 2. Clean Up Old Traces, Analyzing Performance, Basic Usage, Best Practices, Capturing Evidence, Debugging Failed Actions, Limitations (+8 more)
 
-### Community 413 - "OutstockSystemView.jsx"
-Cohesion: 0.05
-Nodes (57): BranchAddressesModal(), BranchEditorModal(), BranchManagementModule(), BranchPhonesDirectoryModal(), OutstockCommandPalette(), OutstockNotificationModal(), OutstockSystemView(), OwnerComplaintsModal() (+49 more)
+### Community 413 - "taste-skill/assets/components/fx-dither-object/component.js"
+Cohesion: 0.33
+Nodes (8): DRAW, drawing(), init(), objectEffect(), OBJECTS, SCHEMA, tones(), fx
 
 ### Community 414 - "CacheTimestampsModel"
 Cohesion: 0.19
@@ -2751,12 +2740,12 @@ Cohesion: 0.12
 Nodes (15): 0. Credits & top-ups, 1. Register the target as an asset, 2. Launch a scan, 3. Wait for completion, 4. Read findings, 5. Export & report, 6. PR reviews, 7. Continuous testing (schedules & webhooks) (+7 more)
 
 ### Community 419 - "taste-skill/assets/objects/product-render/auto.js"
-Cohesion: 0.19
-Nodes (15): apply(), ATTRS, cache, claimed, json(), mountAll(), optsOf(), placeOf() (+7 more)
+Cohesion: 0.22
+Nodes (13): apply(), ATTRS, cache, claimed, json(), mountAll(), optsOf(), placeOf() (+5 more)
 
 ### Community 420 - "mountProduct"
-Cohesion: 0.25
-Nodes (18): el(), grab(), nextFrame(), render(), mountProduct(), clearInner(), done(), layout() (+10 more)
+Cohesion: 0.33
+Nodes (15): el(), mountProduct(), clearInner(), done(), layout(), measureStill(), mountLive(), palette() (+7 more)
 
 ### Community 421 - "c"
 Cohesion: 0.16
@@ -2771,8 +2760,8 @@ Cohesion: 0.13
 Nodes (15): Attaching screenshots and videos to pull requests, Browser Automation with playwright-cli, Browser Sessions, Example: Debugging with DevTools, Example: Form submission, Example: Interactive session, Example: Multi-tab workflow, Installation (+7 more)
 
 ### Community 424 - "mountProduct"
-Cohesion: 0.25
-Nodes (18): s(), el(), s(), mountProduct(), clearInner(), done(), layout(), measureStill() (+10 more)
+Cohesion: 0.23
+Nodes (19): s(), el(), s(), mountProduct(), clearInner(), done(), layout(), measureStill() (+11 more)
 
 ### Community 425 - "2. تدقيق الجداول ونطاقات النظام الـ 7 (The 7 Database Scopes Audit)"
 Cohesion: 0.12
@@ -2831,8 +2820,8 @@ Cohesion: 0.14
 Nodes (15): __indirect(), __offset(), readFloat32(), readFloat64(), readInt16(), readInt32(), readInt64(), readUint16() (+7 more)
 
 ### Community 439 - "init"
-Cohesion: 0.33
-Nodes (13): renderScale(), hasWebGL(), reducedMotion(), stage(), draw(), fallBack(), fit(), flatFrame() (+5 more)
+Cohesion: 0.30
+Nodes (14): renderScale(), hasWebGL(), injectStyles(), reducedMotion(), stage(), draw(), fallBack(), fit() (+6 more)
 
 ### Community 440 - "stage"
 Cohesion: 0.33
@@ -2874,9 +2863,9 @@ Nodes (8): addRoute(), generateURLVariations(), NavigationRoute, PrecacheRoute, 
 Cohesion: 0.14
 Nodes (14): resources, deploy, deploy, memory, command, container_name, deploy, image (+6 more)
 
-### Community 451 - "taste-skill/assets/effects/film-light-leak/effect.js"
-Cohesion: 0.50
-Nodes (7): guard(), isWarm(), mount(), params, pickEdge(), tones(), uniforms()
+### Community 451 - "frag"
+Cohesion: 0.13
+Nodes (23): guard(), isWarm(), mount(), params, pickEdge(), tones(), uniforms(), hd() (+15 more)
 
 ### Community 452 - "createWasm"
 Cohesion: 0.25
@@ -2899,8 +2888,8 @@ Cohesion: 0.14
 Nodes (14): resources, deploy, deploy, memory, command, container_name, deploy, image (+6 more)
 
 ### Community 457 - "faceApiHelper.js"
-Cohesion: 0.22
-Nodes (14): alignAndCropFace(), ARCFACE_TEMPLATE, estimateSimilarityTransform(), extract5LandmarksFromMediaPipe(), engineListeners, getFaceEmbedding(), getFaceEngineStatus(), isWebGlSupported() (+6 more)
+Cohesion: 0.15
+Nodes (23): alignAndCropFace(), ARCFACE_TEMPLATE, estimateSimilarityTransform(), extract5LandmarksFromMediaPipe(), calculateCosineSimilarity(), engineListeners, getFaceEmbedding(), getFaceEngineStatus() (+15 more)
 
 ### Community 458 - "reconcile_and_verify_all.mjs"
 Cohesion: 0.13
@@ -2926,9 +2915,9 @@ Nodes (12): A photograph with copy (`fx-photo`), Colour, Cost: light enough for 
 Cohesion: 0.15
 Nodes (13): Clipboard, Complex Workflows, Error Handling, File Downloads, Frames and Iframes, Geolocation, JavaScript Execution, Media Emulation (+5 more)
 
-### Community 464 - "sleep"
-Cohesion: 0.24
-Nodes (12): cropTo(), deadIoPass(), glFallbackPass(), hiddenNow(), lose(), reducedPass(), region(), safe2() (+4 more)
+### Community 464 - "3. 🧩 تفاصيل التعديلات البرمجية للمكونات"
+Cohesion: 0.22
+Nodes (8): 1. 🎯 ملخص المتطلبات وأهداف التصميم (Executive Summary), 2. 🏗️ المعمارية والمسارات الفنية (Technical Architecture), 3.1. جدول مواعيد الانتداب ونافذة التعديل السريع (`SecondmentsModule.jsx`), 3.4. عزل الموظف المنقول نهائياً والظهور الحصري بالفرع الجديد, 3.5. لوحة التحكم وسجل الحضور الحي للمنتدبين, 3. 🧩 تفاصيل التعديلات البرمجية للمكونات, 4. 🔒 معايير الأمان ومطابقة الرواتب السيادية, 📋 وثيقة التصميم المعماري: جدول مواعيد الانتداب واحتساب التأخيرات، إشعارات الواتساب الثلاثية، النقل النهائي وعزل الفروع، وشارات الحضور الحية
 
 ### Community 465 - "taste-skill/assets/layout/layout.js"
 Cohesion: 0.37
@@ -2990,9 +2979,13 @@ Nodes (11): Global Constraints, Review Focus, Smart Biometric Kiosk, Face AI & P
 Cohesion: 0.18
 Nodes (14): al(), Cl(), cn(), dl(), ep(), fh(), kg(), ll() (+6 more)
 
-### Community 484 - "k"
-Cohesion: 0.13
-Nodes (25): af(), df(), ef(), gf(), gl(), gt(), Hf(), hl() (+17 more)
+### Community 483 - "scripts/restore_emp107_medina.cjs"
+Cohesion: 0.22
+Nodes (8): emp, empShifts, { execSync }, fs, restoredShifts, state, stateJsonStr, updateResult
+
+### Community 484 - "taste-skill/assets/effects/edge-glow/effect.js"
+Cohesion: 0.46
+Nodes (7): clearOfViolet(), crossesViolet(), mount(), neighbour(), params, tones(), uniforms()
 
 ### Community 485 - "design-taste-frontend/assets/effects/halftone-screen/effect.js"
 Cohesion: 0.38
@@ -3002,9 +2995,9 @@ Nodes (10): clamp(), f1(), fallback(), inks(), layout(), lin(), mount(), params 
 Cohesion: 0.38
 Nodes (10): clamp(), fallback(), lc(), lin(), mount(), noLavender(), params, placeOrb() (+2 more)
 
-### Community 487 - "taste-skill/assets/objects/_scenes/kit.js"
-Cohesion: 0.08
-Nodes (28): demo(), esc(), q, creditsLine(), photoCredit(), demo(), esc(), PALETTES (+20 more)
+### Community 487 - "taste-skill/assets/objects/photo-kit/demo.js"
+Cohesion: 0.22
+Nodes (11): demo(), esc(), q, creditsLine(), photoCredit(), demo(), esc(), PALETTES (+3 more)
 
 ### Community 488 - "init"
 Cohesion: 0.18
@@ -3042,9 +3035,9 @@ Nodes (5): init(), init(), reset(), init(), POINTER_SVG
 Cohesion: 0.18
 Nodes (10): Base, Cards, lists and forms, Colour, Footer, Motion, Nav, Radius and buttons, Rhythm tokens (+2 more)
 
-### Community 499 - "10_FUNCTION_DEPENDENCY_MAP.md — تحليل الدوال المركزية، التكرار المنطقي، ودوال God Functions"
-Cohesion: 0.17
-Nodes (11): 10_FUNCTION_DEPENDENCY_MAP.md — تحليل الدوال المركزية، التكرار المنطقي، ودوال God Functions, 1. تحليل الدوال الحاكمة المركزية (Core Authoritative Functions), 1. دالة `saveSettingsToStorage(key, stateValue, clientIp)` في `server/hr-backend.js`, 2. رصد دوال الـ God Functions والملفات العملاقة (God Functions Analysis), 3. اكتشاف تكرار منطق العمل التجاري (Business Logic Duplication), 4. خريطة هيكلة الوحدات المقترحة (Refactored Module Boundaries), أ. حزمة محرك الرواتب الموحد (`src/utils/unifiedPayrollEngine.js`), أ. دالة مطابقة الفروع (`isBranchMatch`) (+3 more)
+### Community 499 - "3. التفاصيل الهندسية لكل مرحلة تنفيذية"
+Cohesion: 0.06
+Nodes (32): 06_API_PERFORMANCE_AUDIT.md — جرد المسارات، قياسات الاستجابة، وتحليل الاختناقات, 1. جرد شامل لمسارات واجهات التطبيق (API Route Inventory), 2. تحليل الاختناقات البرمجية والشبكية (Performance Bottleneck Analysis), 3. تدقيق دعم الـ ETag والتخزين المؤقت المشروط (HTTP 304 Optimization), 4. التوصيات الهندسية لتوحيد عقد الـ API (Standard API Response Contract), أ. اختناق الحزم الضخمة (Large Payload & Serialization Overhead), ⚡ التدقيق الشامل لأداء وهندسة الـ API, ب. استعلامات N+1 المتكررة داخل الحلقات (N+1 Query Patterns) (+24 more)
 
 ### Community 500 - "flush"
 Cohesion: 0.29
@@ -3054,9 +3047,9 @@ Nodes (8): captureBegin(), captureEnd(), endComputePass(), flush(), getCommandEn
 Cohesion: 0.18
 Nodes (10): background_color, description, display, icons, name, orientation, prefer_related_applications, short_name (+2 more)
 
-### Community 504 - "flush"
-Cohesion: 0.18
-Nodes (13): begin(), captureBegin(), captureEnd(), end(), endComputePass(), endSync(), flush(), getCommandEncoder() (+5 more)
+### Community 504 - "InterviewerEvaluationPortal-DY3N3eBk.js"
+Cohesion: 0.39
+Nodes (4): fk(), mk(), pk(), l()
 
 ### Community 505 - "restore_live_punches_today.cjs"
 Cohesion: 0.40
@@ -3094,17 +3087,17 @@ Nodes (9): 1. The kind of business decides everything, 2. The page plan by kind,
 Cohesion: 0.20
 Nodes (10): 1. Use Descriptive Filenames, 2. Record entire hero scripts., 3. Attach the recording to the pull request, Basic Recording, Best Practices, Cursor, Target Highlight and Click Point, Limitations, Overlay API Summary (+2 more)
 
-### Community 515 - "PharmacyDeficienciesTab.jsx"
-Cohesion: 0.26
-Nodes (11): OutstockConfirmModal(), OwnerBranchOrdersTab(), PharmacyDeficienciesTab(), outstockConvertPredictiveToOrder(), outstockGetBranchStock(), outstockGetDeficiencies(), outstockGetOwnerOverview(), outstockGetPredictiveRestock() (+3 more)
+### Community 515 - "test_bcalendar_exact.mjs"
+Cohesion: 0.29
+Nodes (7): bCalendar, bRoster, buildMonthCalendar(), emp, getDayScheduleFromSchedule(), state, WEEKDAY_AR_MAP
 
 ### Community 516 - "Product render (`assets/objects/product-render`)"
 Cohesion: 0.20
 Nodes (9): Behaviour and limits, Materials, Motion, Mount: the product at anchor scale, Parts, Product render (`assets/objects/product-render`), Scenes and props: the product loaded or in use, Stills and posters: run this after every change to a spec (+1 more)
 
 ### Community 517 - "wd"
-Cohesion: 0.12
-Nodes (26): cn(), cr(), dn(), dr(), Ed(), Er(), gn(), hn() (+18 more)
+Cohesion: 0.13
+Nodes (27): cn(), cr(), dn(), dr(), Ed(), Er(), gn(), hn() (+19 more)
 
 ### Community 518 - "sync_state_from_old_to_new_vps.cjs"
 Cohesion: 0.20
@@ -3154,6 +3147,10 @@ Nodes (5): _nestedGroup(), PrecacheInstallReportPlugin, printCleanupDetails(), p
 Cohesion: 0.20
 Nodes (9): 1. المعمارية الهندسية (Dual-Engine System), 2. الجزء الأول: تطبيق الويندوز (تشغيل تلقائي مدمج 100%), 3. الجزء الثاني: بيئة المتصفح وربط كل جهاز بواتساب مستقل, 4. ملخص الملفات المعدلة, أ. كيفية ربط المتصفح بسيرفر الويندوز عبر الشبكة المحلية (LAN):, الدليل الهندسي الشامل لتشغيل وربط خادم الواتساب (WhatsApp Gateway Architecture), ب. خيار "كل جهاز بربط واتساب مستقل":, ج. البديل الفوري الذكي (WhatsApp Web Direct Fallback): (+1 more)
 
+### Community 532 - "analyze_emp_107_locally.mjs"
+Cohesion: 0.29
+Nodes (6): emp, rKomi, rMedina, rNull, state, testDates
+
 ### Community 533 - "fromProto"
 Cohesion: 0.24
 Nodes (10): Do(), fromOrtTensor(), fromProto(), getValue(), getValueNoCheck(), getValueNoCheckFromOnnxFormat(), getValueNoCheckFromOrtFormat(), Il() (+2 more)
@@ -3187,8 +3184,8 @@ Cohesion: 0.29
 Nodes (7): destDir, download(), fs, https, models, path, run()
 
 ### Community 541 - "grainCSS"
-Cohesion: 0.12
-Nodes (29): at(), L(), mount(), params, tones(), uniforms(), mount(), params (+21 more)
+Cohesion: 0.17
+Nodes (19): at(), L(), mount(), params, tones(), uniforms(), mount(), params (+11 more)
 
 ### Community 542 - "Motion"
 Cohesion: 0.22
@@ -3234,9 +3231,9 @@ Nodes (9): get(), getFloat(), getFloats(), getInt(), getInts(), getString(), get
 Cohesion: 0.25
 Nodes (3): "web/lib/onnxjs/instrument.ts"(), reset(), set()
 
-### Community 554 - "qv"
-Cohesion: 0.22
-Nodes (10): ct(), cy(), ey(), jv(), lt(), ly(), qv(), ty() (+2 more)
+### Community 554 - "test-pos-insurance.js"
+Cohesion: 0.29
+Nodes (6): cappedPolicy, cappedSplit, cart, nullSplit, policy, split
 
 ### Community 555 - ""web/node_modules/long/index.js""
 Cohesion: 0.39
@@ -3292,7 +3289,7 @@ Nodes (3): "web/lib/onnxjs/instrument.ts"(), reset(), set()
 
 ### Community 569 - "ref_fs"
 Cohesion: 0.01
-Nodes (153): { execSync }, fs, { execSync }, fs, { execSync }, fs, { execSync }, fs (+145 more)
+Nodes (133): { execSync }, fs, { execSync }, fs, { execSync }, fs, { execSync }, fs (+125 more)
 
 ### Community 570 - "hr-backend"
 Cohesion: 0.22
@@ -3302,13 +3299,9 @@ Nodes (9): postgres, redis, container_name, depends_on, ports, restart, conditio
 Cohesion: 0.22
 Nodes (9): NODE_ENV, PORT, WA_AUTH_PATH, container_name, environment, ports, restart, volumes (+1 more)
 
-### Community 572 - "design-taste-frontend/assets/objects/product-turntable/object.js"
-Cohesion: 0.21
-Nodes (11): CAM, cross(), dot(), fitCamera(), FORMS, LABELS, NAMES, norm() (+3 more)
-
-### Community 573 - "design-taste-frontend/assets/layout/deal.mjs"
-Cohesion: 0.15
-Nodes (16): args, darkIds(), dealOnce(), draw(), fits(), HAS, here, hero (+8 more)
+### Community 573 - "taste-skill/assets/effects/caustics/effect.js"
+Cohesion: 0.60
+Nodes (5): mount(), params, tones(), uniforms(), violet()
 
 ### Community 574 - "Photo prints"
 Cohesion: 0.25
@@ -3394,13 +3387,13 @@ Nodes (8): booking-form, calendar-frame, client-slots, integrations-grid, menu-i
 Cohesion: 0.25
 Nodes (8): line-up, peek-list, people-row, photo-band, photo-pair, Photographs, rooms, services and people, rooms-list, services-list
 
-### Community 595 - "_e"
-Cohesion: 0.27
-Nodes (16): ag(), ce(), _e(), ea(), Fe(), ge(), kn(), kp() (+8 more)
+### Community 595 - "ve"
+Cohesion: 0.39
+Nodes (8): ag(), ce(), ge(), kp(), me(), qg(), ve(), ye()
 
 ### Community 596 - "ec"
-Cohesion: 0.19
-Nodes (23): c(), cf(), co(), Du(), E(), Ea(), ec(), fc() (+15 more)
+Cohesion: 0.13
+Nodes (32): af(), c(), cf(), co(), Du(), E(), Ea(), ec() (+24 more)
 
 ### Community 597 - "flush"
 Cohesion: 0.29
@@ -3418,9 +3411,9 @@ Nodes (8): assignWasmExports(), createWasm(), receiveInstance(), receiveInstanti
 Cohesion: 0.29
 Nodes (8): assignWasmExports(), createWasm(), receiveInstance(), receiveInstantiationResult(), findWasmBinary(), getWasmImports(), locateFile(), updateMemoryViews()
 
-### Community 601 - "dl"
-Cohesion: 0.11
-Nodes (22): al(), Ar(), br(), Cl(), Cr(), dl(), ep(), Er() (+14 more)
+### Community 601 - "check_latest_punches.cjs"
+Cohesion: 0.33
+Nodes (5): { execSync }, fs, output, shCmd, target
 
 ### Community 602 - "flush"
 Cohesion: 0.29
@@ -3566,9 +3559,9 @@ Nodes (7): data(), ensureValid(), getData(), gpuBuffer(), mlTensor(), reshape(),
 Cohesion: 0.40
 Nodes (5): appendVariableUniforms(), declareVariable(), declareVariables(), registerInternalVariable(), registerInternalVariables()
 
-### Community 646 - "xf"
-Cohesion: 0.67
-Nodes (3): h2(), resolve(), xf()
+### Community 646 - "load"
+Cohesion: 0.27
+Nodes (6): h2(), load(), loadFromOnnxFormat(), loadFromOrtFormat(), resolve(), xf()
 
 ### Community 647 - "services"
 Cohesion: 0.29
@@ -3578,9 +3571,9 @@ Nodes (6): name, services, volumes, postgres-data, redis-data, whatsapp-auth-dat
 Cohesion: 0.29
 Nodes (7): command, container_name, image, ports, restart, volumes, redis
 
-### Community 649 - "taste-skill/assets/objects/product-turntable/object.js"
-Cohesion: 0.21
-Nodes (11): CAM, cross(), dot(), fitCamera(), FORMS, LABELS, NAMES, norm() (+3 more)
+### Community 649 - "deep_trace_roster.mjs"
+Cohesion: 0.33
+Nodes (5): approvedShiftAdj, emp, empIdStr, state, stateJson
 
 ### Community 650 - "Ut"
 Cohesion: 0.18
@@ -3732,7 +3725,7 @@ Nodes (5): { execSync }, fs, output, shCmd, target
 
 ### Community 689 - "taste-skill/assets/objects/_print-core/print3d.js"
 Cohesion: 0.05
-Nodes (60): EFFECT_LABEL, PAPERS, acquire(), atlas, CELL, clamp(), colMajor(), COMMON_PARAMS (+52 more)
+Nodes (62): EFFECT_LABEL, PAPERS, acquire(), atlas, CELL, clamp(), colMajor(), COMMON_PARAMS (+54 more)
 
 ### Community 690 - "flush"
 Cohesion: 0.20
@@ -3782,13 +3775,13 @@ Nodes (5): be(), ft(), Hn(), ht(), xa()
 Cohesion: 0.40
 Nodes (5): getBufferIdentifier(), __has_identifier(), position(), readInt8(), readUint8()
 
-### Community 702 - "ve"
-Cohesion: 0.39
-Nodes (8): ag(), ce(), ge(), kp(), me(), qg(), ve(), ye()
+### Community 702 - "Hp"
+Cohesion: 0.17
+Nodes (16): ag(), ce(), ge(), Gp(), Hp(), im(), jp(), kh() (+8 more)
 
 ### Community 703 - "dependencies"
-Cohesion: 0.14
-Nodes (14): dependencies, compression@^1.8.2, cors@^2.8.6, electron-updater@^6.8.9, express@^5.2.1, pino@^10.3.1, qrcode@^1.5.4, @whiskeysockets/baileys@^7.0.0-rc14 (+6 more)
+Cohesion: 0.17
+Nodes (12): dependencies, compression@^1.8.2, cors@^2.8.6, electron-updater@^6.8.9, pino@^10.3.1, qrcode@^1.5.4, @whiskeysockets/baileys@^7.0.0-rc14, compression (+4 more)
 
 ### Community 704 - "appendVariableUniforms"
 Cohesion: 0.40
@@ -3879,8 +3872,8 @@ Cohesion: 0.40
 Nodes (3): anasRates, fixedRates, nadaRates
 
 ### Community 728 - "BranchAttendanceTimelineModule.jsx"
-Cohesion: 0.10
-Nodes (37): Task 4: بناء بطاقات التحليل الذكي والساعات الإضافية المتزامنة ومصفوفة الفروع, branch24h, branchLimited, density, empTimeline, mockEmployees, mockShifts, mockShortOverlapShifts (+29 more)
+Cohesion: 0.26
+Nodes (16): BranchAttendanceTimelineModule(), BranchStaffDensityChart(), BranchTimelineGantt(), MultiBranchMatrixView(), buildEmployeeTimelineData(), calcBranchCoverageMetrics(), calcHourlyStaffDensity(), calcSimultaneousOvertime() (+8 more)
 
 ### Community 729 - "00_EXECUTIVE_SUMMARY.md — الخلاصة التنفيذية والقرارات الاستراتيجية"
 Cohesion: 0.18
@@ -3888,15 +3881,15 @@ Nodes (10): 00_EXECUTIVE_SUMMARY.md — الخلاصة التنفيذية وال
 
 ### Community 730 - "test_requests_e2e_engine.js"
 Cohesion: 0.09
-Nodes (21): corruptedChecksum, corruptedContent, downloadedChecksum, dummyApkContent, expectedChecksum, key1, key2, key3 (+13 more)
+Nodes (20): corruptedChecksum, corruptedContent, downloadedChecksum, dummyApkContent, expectedChecksum, key1, key2, key3 (+12 more)
 
 ### Community 731 - "scripts/download_models.cjs"
 Cohesion: 0.29
 Nodes (7): destDir, download(), fs, https, models, path, run()
 
 ### Community 732 - "Zk"
-Cohesion: 0.20
-Nodes (21): aD(), bD(), CD(), clone(), close(), Da(), eD(), iD() (+13 more)
+Cohesion: 0.13
+Nodes (32): aD(), bD(), CD(), clone(), close(), Da(), dD(), eD() (+24 more)
 
 ### Community 733 - "Awesome Design Systems (DESIGN.md)"
 Cohesion: 0.50
@@ -4026,9 +4019,9 @@ Nodes (10): 03_SYSTEM_AND_ENGINES_INVENTORY.md — الفحص الهيكلي ا�
 Cohesion: 0.40
 Nodes (5): abort(), assert(), getBinarySync(), getWasmBinary(), instantiateArrayBuffer()
 
-### Community 768 - "inspect_requests_115.cjs"
-Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
+### Community 768 - "inspect_target_shifts.cjs"
+Cohesion: 0.33
+Nodes (5): { execSync }, fs, output, shCmd, target
 
 ### Community 769 - "deploy_full_solution.cjs"
 Cohesion: 0.29
@@ -4038,9 +4031,13 @@ Nodes (6): checkScript, { execSync }, fs, result, vpsBackendCmds, vpsFrontendCmd
 Cohesion: 0.67
 Nodes (3): Ch(), Dh(), e()
 
-### Community 774 - "check_ast_all.cjs"
-Cohesion: 0.20
-Nodes (5): files, fs, parser, path, standardGlobals
+### Community 773 - "y"
+Cohesion: 0.40
+Nodes (3): constructor(), y, constructor()
+
+### Community 774 - "deploy_backend.cjs"
+Cohesion: 0.40
+Nodes (4): cmds, { execSync }, fs, status
 
 ### Community 775 - "قائمة المهام التنفيذية (Task Breakdown)"
 Cohesion: 0.20
@@ -4162,9 +4159,9 @@ Nodes (3): Ch(), Dh(), e()
 Cohesion: 0.46
 Nodes (7): clearOfViolet(), crossesViolet(), mount(), neighbour(), params, tones(), uniforms()
 
-### Community 812 - "remedy_emp115.cjs"
-Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
+### Community 812 - "inspect_107_lateness_deep.mjs"
+Cohesion: 0.40
+Nodes (4): emp, incidents, shifts, state
 
 ### Community 813 - "flush"
 Cohesion: 0.29
@@ -4231,8 +4228,8 @@ Cohesion: 0.67
 Nodes (3): releaseTensor(), releaseTensorId(), upload()
 
 ### Community 831 - "📋 خطة المهام التفصيلية (Step-by-Step Tasks)"
-Cohesion: 0.18
-Nodes (10): Task 1: بناء محرك الحسابات الزمنية وكشف التداخل والإضافي المتزامن (`branchTimelineEngine.js`), Task 2: بناء مكون الرسم البياني لكثافة الحضور وتداخل الورديات (`BranchStaffDensityChart.jsx`), Task 3: بناء مكون المخطط الزمني 24 ساعة وأشرطة الموظفين (`BranchTimelineGantt.jsx`), Task 5: تجميع الموديول الرئيسي `BranchAttendanceTimelineModule.jsx` والربط في `DesktopLayout.jsx` و `AppRoutes.jsx`, Task 6: التحقق الرياضي الشامل، فحص عدم وجود أي انحراف في المرتبات، والنشر على VPS, 💡 الاقتراحات العبقرية للتطوير المضاف (Genius Innovations), 🎯 المتطلبات الأساسية ومطابقة الصورة المرجعية (Design & Feature Specifications), 📋 خطة المهام التفصيلية (Step-by-Step Tasks) (+2 more)
+Cohesion: 0.14
+Nodes (13): Task 1: بناء محرك الحسابات الزمنية وكشف التداخل والإضافي المتزامن (`branchTimelineEngine.js`), Task 2: بناء مكون الرسم البياني لكثافة الحضور وتداخل الورديات (`BranchStaffDensityChart.jsx`), Task 3: بناء مكون المخطط الزمني 24 ساعة وأشرطة الموظفين (`BranchTimelineGantt.jsx`), Task 4: بناء بطاقات التحليل الذكي والساعات الإضافية المتزامنة ومصفوفة الفروع, Task 5: تجميع الموديول الرئيسي `BranchAttendanceTimelineModule.jsx` والربط في `DesktopLayout.jsx` و `AppRoutes.jsx`, Task 6: التحقق الرياضي الشامل، فحص عدم وجود أي انحراف في المرتبات، والنشر على VPS, 💡 الاقتراحات العبقرية للتطوير المضاف (Genius Innovations), 🎯 المتطلبات الأساسية ومطابقة الصورة المرجعية (Design & Feature Specifications) (+5 more)
 
 ### Community 832 - "createMatmulProgramInfoLoader"
 Cohesion: 0.67
@@ -4266,9 +4263,9 @@ Nodes (3): getCachedTensor(), getMLContext(), registerTensor()
 Cohesion: 0.67
 Nodes (3): releaseTensor(), releaseTensorId(), upload()
 
-### Community 1024 - "_o"
-Cohesion: 0.43
-Nodes (7): es(), gc(), mu(), ns(), _o(), rs(), ts()
+### Community 1024 - "test_cycle_range.cjs"
+Cohesion: 0.40
+Nodes (3): cycles, dates, state
 
 ### Community 1086 - "migrate_live_db_to_new_vps.cjs"
 Cohesion: 0.29
@@ -4306,13 +4303,13 @@ Nodes (10): 19_ADVANCED_IMPROVEMENT_PROPOSALS.md — تقييم ومفاضلة �
 Cohesion: 0.38
 Nodes (10): clean(), fallback(), geometry(), inBand(), lightAt(), mount(), params, step() (+2 more)
 
-### Community 1097 - "3. التفاصيل الهندسية لكل مرحلة تنفيذية"
-Cohesion: 0.18
-Nodes (10): 1. مبادئ خارطة الطريق الهندسية (Implementation Principles), 20_IMPLEMENTATION_ROADMAP.md — الخطة التنفيذية الزمنية، الأولويات الصارمة، والاعتماديات, 2. المراحل التنفيذية الست (The 6 Execution Phases), 3. التفاصيل الهندسية لكل مرحلة تنفيذية, المرحلة 0: التأمين الاستباقي وفحص الجاهزية (Pre-Flight Safety Guardrails - Day 1), المرحلة 1: نظام حماية المعاملات الذرية ونمط الـ Outbox (Atomic Core - Days 2 to 5), المرحلة 2: محرك مصالحة البيانات والمزامنة الآمنة (Reconciliation & Sync - Days 6 to 8), المرحلة 4: تفكيك وإعادة تنظيم الأكواد (Code Quality & Modularity - Days 12 to 14) (+2 more)
+### Community 1097 - "electron"
+Cohesion: 0.50
+Nodes (3): { contextBridge, ipcRenderer }, electron@^44.2.0, electron
 
-### Community 1098 - "tpAdd"
-Cohesion: 0.47
-Nodes (3): LiveSet, tpAdd(), tpHeld()
+### Community 1098 - "inspect_emp115_state.cjs"
+Cohesion: 0.50
+Nodes (3): b64, { execSync }, out
 
 ### Community 1099 - "21_RISK_AND_ROLLBACK_PLAN.md — ميثاق الأمان، تقييم المخاطر، وإجراءات التراجع الفوري (Rollback Protocol)"
 Cohesion: 0.18
@@ -4330,9 +4327,9 @@ Nodes (5): beforeIncs, beforeReqs, emp, fs, state
 Cohesion: 0.20
 Nodes (9): 01_CURRENT_ARCHITECTURE_MAP.md — التوثيق الطبوغرافي الشامل للواقع الفعلي, 1. نظرة عامة على المعمارية الحالية (Current Architectural Topology), 2. الرسم التخطيطي لمعمارية النظام الحالية (Mermaid Architecture Diagram), 3. مسار تدفق البيانات الحساسة (Data Flow Analysis), 4. المكونات الرئيسية ومسؤولياتها التفصيلية (Component Breakdown), 5. نقاط الاختناق ومكامن الضعف الحرجة (Bottlenecks & Single Points of Failure), أ. تدفق حفظ واسترجاع الحالة (State Synchronization Flow), ب. تدفق بصمات الحضور والانصراف من أجهزة ZKTeco ADMS (+1 more)
 
-### Community 1107 - "06_API_PERFORMANCE_AUDIT.md — جرد المسارات، قياسات الاستجابة، وتحليل الاختناقات"
-Cohesion: 0.20
-Nodes (9): 06_API_PERFORMANCE_AUDIT.md — جرد المسارات، قياسات الاستجابة، وتحليل الاختناقات, 1. جرد شامل لمسارات واجهات التطبيق (API Route Inventory), 2. تحليل الاختناقات البرمجية والشبكية (Performance Bottleneck Analysis), 3. تدقيق دعم الـ ETag والتخزين المؤقت المشروط (HTTP 304 Optimization), 4. التوصيات الهندسية لتوحيد عقد الـ API (Standard API Response Contract), أ. اختناق الحزم الضخمة (Large Payload & Serialization Overhead), ⚡ التدقيق الشامل لأداء وهندسة الـ API, ب. استعلامات N+1 المتكررة داخل الحلقات (N+1 Query Patterns) (+1 more)
+### Community 1107 - "inspect_requests_oct.cjs"
+Cohesion: 0.50
+Nodes (3): b64, { execSync }, out
 
 ### Community 1109 - "run_audit_vps.cjs"
 Cohesion: 0.50
@@ -4386,17 +4383,17 @@ Nodes (3): b64, { execSync }, out
 Cohesion: 0.40
 Nodes (3): activeDeducts, res, state
 
-### Community 1122 - "inspect_emp115_week.cjs"
+### Community 1122 - "check_khodary_state.cjs"
 Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
+Nodes (3): encoded, { execSync }, out
 
 ### Community 1123 - "14_NETWORK_RESILIENCE_AUDIT.md — هندسة الصمود في بيئات الاتصال المتذبذبة واختبارات الفوضى"
 Cohesion: 0.25
 Nodes (7): 14_NETWORK_RESILIENCE_AUDIT.md — هندسة الصمود في بيئات الاتصال المتذبذبة واختبارات الفوضى, 1. تقييم محرك استشعار جودة الشبكة ثلاثي المستويات (Tri-Tier Active Reachability), 2. تدقيق الصمود في تطبيق الموبايل (Flutter Mobile Resilience), 3. تدقيق سيناريوهات الفوضى الشبكية (Chaos Scenarios & Hardening), أ. طوفان إعادة الاتصال الجماعي (Reconnection Storm), ب. هبوط اتصال الـ WebSockets إلى Long-Polling (Socket Fallback), 🌐 تدقيق المرونة الشبكية والتعامل مع الإنترنت الضعيف
 
-### Community 1124 - "print_all_oct_shifts.cjs"
+### Community 1124 - "check_kiosk_data.cjs"
 Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
+Nodes (3): encoded, { execSync }, out
 
 ### Community 1126 - "getMLContext"
 Cohesion: 0.67
@@ -4442,15 +4439,15 @@ Nodes (3): encoded, { execSync }, out
 Cohesion: 0.29
 Nodes (6): backendFiles, { execSync }, fs, isNewVps, vpsBackendCmds, vpsFrontendCmds
 
-### Community 1138 - "check_dev_config.cjs"
+### Community 1138 - "check_punch_sync_logs.cjs"
 Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
+Nodes (3): encoded, { execSync }, out
 
 ### Community 1139 - "11_UI_BUTTONS_AND_WORKFLOWS_AUDIT.md — جرد الأزرار، التفاعل، وحماية العمليات من الضغط المتكرر"
 Cohesion: 0.29
 Nodes (6): 11_UI_BUTTONS_AND_WORKFLOWS_AUDIT.md — جرد الأزرار، التفاعل، وحماية العمليات من الضغط المتكرر, 1. جرد شامل للأزرار والإجراءات التفاعلية الرئيسية (UI Action Inventory), 2. تدقيق الحماية من الضغط المتكرر (Double-Submission & Click Spamming), 3. تدقيق حالات العرض والتغذية الراجعة (UI State Feedback Audit), أ. المخاطر المكتشفة في أزرار الاعتماد والإرسال:, 🖱️ التدقيق الشامل للأزرار ومسارات التفاعل
 
-### Community 1140 - "check_employees_active.cjs"
+### Community 1140 - "check_server_inbox.cjs"
 Cohesion: 0.50
 Nodes (3): encoded, { execSync }, out
 
@@ -4482,17 +4479,25 @@ Nodes (5): 16_SKILLS_AND_TOOLS_INVENTORY.md — توظيف المهارات وا
 Cohesion: 0.50
 Nodes (3): encoded, { execSync }, out
 
-### Community 1149 - "final_comprehensive_check.mjs"
-Cohesion: 0.67
-Nodes (3): checkServer(), main(), servers
-
-### Community 1150 - "download_live_state.cjs"
-Cohesion: 0.40
-Nodes (4): b64, { execSync }, fs, stats
-
-### Community 1151 - "inspect_employee_103.cjs"
+### Community 1148 - "deploy_frontend.cjs"
 Cohesion: 0.50
-Nodes (3): { execSync }, fs, output
+Nodes (3): { execSync }, fs, liveIndex
+
+### Community 1149 - "dump_today_punches.cjs"
+Cohesion: 0.50
+Nodes (3): encoded, { execSync }, out
+
+### Community 1150 - "get_recent_errors.cjs"
+Cohesion: 0.50
+Nodes (3): b64, { execSync }, out
+
+### Community 1151 - "inspect_raw_punches_db.cjs"
+Cohesion: 0.50
+Nodes (3): { execSync }, fs, targets
+
+### Community 1152 - "inspect_redis_incs_107.cjs"
+Cohesion: 0.50
+Nodes (3): { execSync }, fs, targets
 
 ### Community 1153 - "inspect_employee_119.cjs"
 Cohesion: 0.50
@@ -4502,13 +4507,13 @@ Nodes (3): { execSync }, fs, output
 Cohesion: 0.50
 Nodes (3): encoded, { execSync }, out
 
-### Community 1155 - "inspect_shifts_sabry_ali.cjs"
-Cohesion: 0.50
-Nodes (3): encoded, { execSync }, out
-
-### Community 1156 - "inspect_vps_errors.cjs"
+### Community 1155 - "inspect_sabry_punches_db.cjs"
 Cohesion: 0.50
 Nodes (3): b64, { execSync }, out
+
+### Community 1156 - "repair_rawan_punch.cjs"
+Cohesion: 0.50
+Nodes (3): { execSync }, fs, output
 
 ### Community 1157 - "check_latest_after_15.cjs"
 Cohesion: 0.50
@@ -4518,9 +4523,9 @@ Nodes (3): encoded, { execSync }, out
 Cohesion: 0.50
 Nodes (3): b64, { execSync }, out
 
-### Community 1159 - "inspect_vps_today_punches.cjs"
+### Community 1159 - "test_audit_live.cjs"
 Cohesion: 0.50
-Nodes (3): encoded, { execSync }, out
+Nodes (3): b64, { execSync }, out
 
 ### Community 1160 - "push_reconciled_state_to_vps.cjs"
 Cohesion: 0.50
@@ -4530,13 +4535,9 @@ Nodes (3): b64, { execSync }, fs
 Cohesion: 0.50
 Nodes (3): b64, { execSync }, out
 
-### Community 1162 - "inspect_old_vps_full_state.cjs"
+### Community 1162 - "inspect_orders_api.mjs"
 Cohesion: 0.50
-Nodes (3): encoded, { execSync }, out
-
-### Community 1163 - "inspect_payloads.cjs"
-Cohesion: 0.50
-Nodes (3): fs, req, state
+Nodes (3): code, lines, startIdx
 
 ### Community 1165 - "inspect_rawan_all_shifts.cjs"
 Cohesion: 0.50
@@ -4547,8 +4548,8 @@ Cohesion: 0.50
 Nodes (3): b64, { execSync }, out
 
 ### Community 1167 - "faceApiHelper.js"
-Cohesion: 0.23
-Nodes (23): FaceRegistrationModal(), FaceTestModal(), FaceVerificationOverlay(), handleFailure(), performMatch(), calculateCosineSimilarity(), checkLiveness(), compareFaces() (+15 more)
+Cohesion: 0.39
+Nodes (14): FaceRegistrationModal(), FaceTestModal(), FaceVerificationOverlay(), handleFailure(), performMatch(), checkLiveness(), compareFaces(), isFaceEngineReady() (+6 more)
 
 ### Community 1169 - "dev_dependencies"
 Cohesion: 0.50
@@ -4582,15 +4583,7 @@ Nodes (3): { execSync }, fs, targets
 Cohesion: 0.50
 Nodes (3): { execSync }, fs, targets
 
-### Community 1179 - "test_incoming_audit.cjs"
-Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
-
 ### Community 1181 - "inspect_dev_config.cjs"
-Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
-
-### Community 1182 - "test_send_direct.cjs"
 Cohesion: 0.50
 Nodes (3): b64, { execSync }, out
 
@@ -4606,36 +4599,28 @@ Nodes (3): b64, { execSync }, out
 Cohesion: 0.50
 Nodes (3): encoded, { execSync }, out
 
-### Community 1197 - "resolve_sentry_error.cjs"
-Cohesion: 0.50
-Nodes (3): b64, { execSync }, out
-
-### Community 1203 - "createOrderedNodes"
-Cohesion: 0.67
-Nodes (3): createOrderedNodes(), dfsTraverse(), returnOrderedNodes()
-
 ### Community 1233 - "quick_deploy_server.cjs"
 Cohesion: 0.50
 Nodes (3): { execSync }, files, remoteCmds
 
 ## Knowledge Gaps
-- **1124 isolated node(s):** `{ color, normalizePalette, readPalette, GLSL_LIB }`, `{ color, normalizePalette, readPalette, GLSL_LIB }`, `x`, `y`, `_buildEmptyState` (+1119 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 14633 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **383 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **1123 isolated node(s):** `currentLeaveBalance`, `onSubmitted`, `_selectedType`, `_startDate`, `_endDate` (+1118 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 14640 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **377 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `r` connect `L` to `ArchiveSystemView-CbWJbM6S.js`, `ortWasmThreaded`, `ortWasmThreaded`, `taste-skill/assets/objects/product-render/build.js`, `pa`, `design-taste-frontend/assets/effects/ascii-shade/effect.js`, `t`, `r`, `design-taste-frontend/assets/objects/product-render/build.js`, `mount`, `deploy_package/onnx-wasm/ort.bundle.min.mjs`, `public/onnx-wasm/ort.bundle.min.mjs`?**
-  _High betweenness centrality (0.108) - this node is a cross-community bridge._
+- **Why does `r` connect `r` to `ortWasmThreaded`, `ortWasmThreaded`, `pa`, `taste-skill/assets/objects/product-render/build.js`, `design-taste-frontend/assets/effects/ascii-shade/effect.js`, `t`, `design-taste-frontend/assets/objects/product-render/build.js`, `InterviewerEvaluationPortal-DY3N3eBk.js`, `hr`, `mount`, `workbox-39fa566e.js`, `deploy_package/onnx-wasm/ort.bundle.min.mjs`, `public/onnx-wasm/ort.bundle.min.mjs`?**
+  _High betweenness centrality (0.088) - this node is a cross-community bridge._
 - **Are the 23 inferred relationships involving `r()` (e.g. with `deploy_package/onnx-wasm/ort.all.bundle.min.mjs` and `.rpcCall()`) actually correct?**
   _`r()` has 23 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `{ color, normalizePalette, readPalette, GLSL_LIB }`, `{ color, normalizePalette, readPalette, GLSL_LIB }`, `x` to the rest of the system?**
-  _1124 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **What connects `currentLeaveBalance`, `onSubmitted`, `_selectedType` to the rest of the system?**
+  _1123 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `deploy_package/onnx-wasm/ort.all.min.mjs` be split into smaller, more focused modules?**
   _Cohesion score 0.003508328519160408 - nodes in this community are weakly interconnected._
-- **Why does `v` connect `L` to `deploy_package/onnx-wasm/ort.all.min.mjs`, `public/onnx-wasm/ort.all.min.mjs`, `js`, `public/onnx-wasm/ort.webgl.min.mjs`, `deploy_package/onnx-wasm/ort.webgl.min.mjs`, `t`, `r`, `l`, `l`, `lib`, `lib`?**
-  _High betweenness centrality (0.077) - this node is a cross-community bridge._
+- **Why does `v` connect `t` to `deploy_package/onnx-wasm/ort.all.min.mjs`, `public/onnx-wasm/ort.all.min.mjs`, `js`, `N`, `public/onnx-wasm/ort.webgl.min.mjs`, `deploy_package/onnx-wasm/ort.webgl.min.mjs`, `r`, `l`, `workbox-39fa566e.js`, `hr`, `l`, `lib`, `lib`?**
+  _High betweenness centrality (0.070) - this node is a cross-community bridge._
 - **Are the 23 inferred relationships involving `r()` (e.g. with `public/onnx-wasm/ort.all.bundle.min.mjs` and `.rpcCall()`) actually correct?**
   _`r()` has 23 INFERRED edges - model-reasoned connections that need verification._
 - **Should `public/onnx-wasm/ort.all.min.mjs` be split into smaller, more focused modules?**

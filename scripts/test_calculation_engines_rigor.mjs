@@ -18,6 +18,7 @@ import { getEmployeeDailyRate } from '../src/utils/disciplinaryPenaltyEngine.js'
 import { getEmployeeApprovedLeaves } from '../src/utils/formatters.js';
 import { computeEmployeeLoanDeductionsForPeriod } from '../src/utils/loansEngine.js';
 import { calculateLatenessMinutes, isVariableScheduleEmployee } from '../src/utils/latePenaltyEngine.js';
+import { calculateAuthoritativeCycleSummary } from '../src/utils/unifiedPayrollEngine.js';
 
 let passed = 0;
 let failed = 0;
@@ -214,6 +215,77 @@ const fixedEmp = {
 
 assert(isVariableScheduleEmployee(flexEmp) === true, 'Flexible schedule employee correctly identified as variable');
 assert(isVariableScheduleEmployee(fixedEmp) === false, 'Fixed schedule employee correctly identified as fixed');
+
+
+console.log('\n======================================================');
+console.log('🧪 TEST SUITE: INCLUSIVE LEAVE DAYS RIGOR (DAY 5 TO 6 = 2 DAYS)');
+console.log('======================================================');
+
+const sampleLeave2Days = {
+  startDate: '2026-10-05',
+  endDate: '2026-10-06'
+};
+const leavesRes = getEmployeeApprovedLeaves(
+  { id: 'emp_leave_test' },
+  { requests: [{ id: 'req_5_to_6', employeeId: 'emp_leave_test', type: 'leave', startDate: '2026-10-05', endDate: '2026-10-06', status: 'approved' }] }
+);
+assert(leavesRes.length === 1, 'Leave request retrieved successfully');
+assert(leavesRes[0].daysCount === 2, `Leave from 2026-10-05 to 2026-10-06 is exactly 2 days (got ${leavesRes[0].daysCount})`);
+
+const sampleLeaveSingleDay = getEmployeeApprovedLeaves(
+  { id: 'emp_leave_test' },
+  { requests: [{ id: 'req_5_to_5', employeeId: 'emp_leave_test', type: 'leave', startDate: '2026-10-05', endDate: '2026-10-05', status: 'approved' }] }
+);
+assert(sampleLeaveSingleDay[0].daysCount === 1, `Leave from 2026-10-05 to 2026-10-05 is exactly 1 day (got ${sampleLeaveSingleDay[0].daysCount})`);
+
+const sampleLeave6Days = getEmployeeApprovedLeaves(
+  { id: 'emp_leave_test' },
+  { requests: [{ id: 'req_5_to_10', employeeId: 'emp_leave_test', type: 'leave', startDate: '2026-10-05', endDate: '2026-10-10', status: 'approved' }] }
+);
+assert(sampleLeave6Days[0].daysCount === 6, `Leave from 2026-10-05 to 2026-10-10 is exactly 6 days (got ${sampleLeave6Days[0].daysCount})`);
+
+
+console.log('\n======================================================');
+console.log('🧪 TEST SUITE: DAILY ATTENDANCE ALLOWANCE RIGOR');
+console.log('======================================================');
+
+const dailyAllowanceEmp = {
+  id: 'emp_daily_allowance',
+  code: '2001',
+  name: 'Daily Allowance Test Employee',
+  salary: 6000,
+  workHoursPerDay: 8,
+  workDaysPerMonth: 26,
+  dailyAllowanceAmount: 50
+};
+
+const mockDailyState = {
+  employees: [dailyAllowanceEmp],
+  shifts: [
+    { id: 's1', employeeId: 'emp_daily_allowance', date: '2026-10-01', timeIn: '08:00', timeOut: '16:00', hours: 8 },
+    { id: 's2', employeeId: 'emp_daily_allowance', date: '2026-10-02', timeIn: '08:00', timeOut: '16:00', hours: 8 },
+    { id: 's3', employeeId: 'emp_daily_allowance', date: '2026-10-03', timeIn: '08:00', timeOut: '16:00', hours: 8 },
+    { id: 's4', employeeId: 'emp_daily_allowance', date: '2026-10-04', timeIn: '08:00', timeOut: '16:00', hours: 8 },
+    // Shift on same day as s4 (2 shifts in 1 day should still count as 1 attended day)
+    { id: 's5', employeeId: 'emp_daily_allowance', date: '2026-10-04', timeIn: '18:00', timeOut: '22:00', hours: 4 }
+  ],
+  requests: [],
+  adjustments: [],
+  lateIncidents: [],
+  loans: []
+};
+
+const dailySummary = calculateAuthoritativeCycleSummary({
+  employeeId: 'emp_daily_allowance',
+  monthStr: '2026-10',
+  state: mockDailyState
+});
+
+assert(dailySummary.attendedDaysCount === 4, `Attended distinct days count is 4 (got ${dailySummary.attendedDaysCount})`);
+assert(dailySummary.dailyAllowanceAmount === 50, `Daily allowance amount is 50 EGP (got ${dailySummary.dailyAllowanceAmount})`);
+assert(dailySummary.dailyAllowanceTotal === 200, `Daily allowance total is 4 * 50 = 200 EGP (got ${dailySummary.dailyAllowanceTotal})`);
+assert(dailySummary.allowancesTotal === 200, `Total allowances includes the 200 EGP daily allowance (got ${dailySummary.allowancesTotal})`);
+assert(dailySummary.netSalary === dailySummary.baseEarnings + 200, `Net salary includes the 200 EGP daily allowance correctly`);
 
 
 console.log('\n======================================================');

@@ -2830,14 +2830,16 @@ export default function BranchManagerView({
     const emp = (state.employees || []).find((e) => String(e.id) === String(leaveData.employeeId));
     if (!emp) return;
 
-    const start = new Date(leaveData.startDate);
-    const end = new Date(leaveData.endDate);
-    if (end < start) {
+    const sStr = String(leaveData.startDate).slice(0, 10);
+    const eStr = String(leaveData.endDate || leaveData.startDate).slice(0, 10);
+    if (eStr < sStr) {
       showToast?.('تاريخ نهاية الإجازة يجب أن يكون بعد تاريخ البداية');
       return;
     }
 
-    const diffDays = Math.round((end - start) / (1000 * 60 * 60 * 24)) + 1;
+    const [y1, m1, d1] = sStr.split('-').map(Number);
+    const [y2, m2, d2] = eStr.split('-').map(Number);
+    const diffDays = Math.max(1, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1);
     const reqId = `req_leave_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
 
     const newReq = {

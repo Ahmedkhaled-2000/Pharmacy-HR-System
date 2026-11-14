@@ -706,6 +706,16 @@ function PayrollModule({
                         </div>
                       )}
                       <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>({fmt(empSum.baseEarnings)} ج.م أساسي)</div>
+                      {empSum.dailyAllowanceTotal > 0 && (
+                        <div style={{ fontSize: '11px', color: '#0284c7', fontWeight: 'bold', marginTop: '2px' }}>
+                          ☕ بدل حضور: +{fmt(empSum.dailyAllowanceTotal)} ج.م ({empSum.attendedDaysCount} يوم)
+                        </div>
+                      )}
+                      {empSum.totalAllowances > 0 && (
+                        <div style={{ fontSize: '11px', color: '#1d4ed8', fontWeight: 'bold', marginTop: '1px' }}>
+                          🎁 إجمالي بدلات: +{fmt(empSum.totalAllowances)} ج.م
+                        </div>
+                      )}
                     </td>
                     <td style={{ color: '#16a34a', fontWeight: '700' }}>
                       {empSum.totalBonus > 0 ? `+${fmt(empSum.totalBonus)} ج.م` : '0 ج.م'}
@@ -826,16 +836,28 @@ function PayrollModule({
 
                 {empSum.totalAllowances > 0 && (
                   <div style={{ background: '#eff6ff', padding: '14px', borderRadius: '10px', border: '1px solid #bfdbfe' }}>
-                    <span style={{ fontSize: '12px', color: '#1e40af' }}>3. البدلات الثابتة</span>
+                    <span style={{ fontSize: '12px', color: '#1e40af', fontWeight: 'bold' }}>3. البدلات والمستحقات الإضافية</span>
                     <h4 style={{ margin: '4px 0 0 0', color: '#1d4ed8' }}>
                       +{fmt(empSum.totalAllowances)} ج.م
                     </h4>
-                    <div style={{ fontSize: '11px', color: '#1e40af', marginTop: '2px' }}>
-                      {empSum.managementAllowance > 0 && `إدارة: ${fmt(empSum.managementAllowance)} | `}
-                      {empSum.transportAllowance > 0 && `مواصلات: ${fmt(empSum.transportAllowance)} | `}
-                      {Array.isArray(empSum.extraAllowances) && empSum.extraAllowances.length > 0
-                        ? empSum.extraAllowances.map(a => `${a.title || 'إضافي'}: ${fmt(a.amount)}`).join(' | ')
-                        : (empSum.extraAllowance > 0 && `${empSum.extraAllowanceTitle || 'إضافي'}: ${fmt(empSum.extraAllowance)}`)}
+                    <div style={{ fontSize: '11px', color: '#1e40af', marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                      {empSum.dailyAllowanceTotal > 0 && (
+                        <div style={{ fontWeight: 'bold', color: '#0369a1' }}>
+                          ☕ بدل حضور يومي: +{fmt(empSum.dailyAllowanceTotal)} ج.م ({empSum.attendedDaysCount || 0} يوم × {fmt(empSum.dailyAllowanceAmount || empSum.totalDailyAllowanceRate || 0)} ج.م)
+                        </div>
+                      )}
+                      {empSum.totalSecondmentAllowance > 0 && (
+                        <div style={{ fontWeight: 'bold', color: '#047857' }}>
+                          🔄 بدل انتداب: +{fmt(empSum.totalSecondmentAllowance)} ج.م
+                        </div>
+                      )}
+                      <div>
+                        {empSum.managementAllowance > 0 && `إدارة: ${fmt(empSum.managementAllowance)} ج.م | `}
+                        {empSum.transportAllowance > 0 && `مواصلات: ${fmt(empSum.transportAllowance)} ج.م | `}
+                        {Array.isArray(empSum.extraAllowances) && empSum.extraAllowances.length > 0
+                          ? empSum.extraAllowances.map(a => `${a.title || 'إضافي'}: ${fmt(a.amount)} ج.م`).join(' | ')
+                          : (empSum.extraAllowance > 0 && `${empSum.extraAllowanceTitle || 'إضافي'}: ${fmt(empSum.extraAllowance)} ج.م`)}
+                      </div>
                     </div>
                   </div>
                 )}

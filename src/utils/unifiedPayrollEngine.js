@@ -635,10 +635,17 @@ export function calculateAuthoritativeCycleSummary({
     }
   });
 
+  let mgmt = 0;
+  let trans = 0;
+  let extra = 0;
+  let attendedDaysCount = 0;
+  let totalDailyAllowanceRate = 0;
+  let dailyAllowanceTotal = 0;
+
   if (!isMultiBranchFilter || isPrimaryBranch) {
-    const mgmt = parseFloat(emp.managementAllowance) || 0;
-    const trans = parseFloat(emp.transportAllowance) || 0;
-    let extra = parseFloat(emp.extraAllowance) || 0;
+    mgmt = parseFloat(emp.managementAllowance) || 0;
+    trans = parseFloat(emp.transportAllowance) || 0;
+    extra = parseFloat(emp.extraAllowance) || 0;
     if (Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0) {
       const sumList = emp.extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
       if (sumList > 0 || extra === 0) extra = sumList;
@@ -652,7 +659,7 @@ export function calculateAuthoritativeCycleSummary({
         attendedDatesSet.add(s.date);
       }
     });
-    const attendedDaysCount = attendedDatesSet.size;
+    attendedDaysCount = attendedDatesSet.size;
     const baseDailyAllowanceAmount = parseFloat(emp.dailyAllowanceAmount) || 0;
     let dailyAllowancesList = Array.isArray(emp.dailyAllowances) && emp.dailyAllowances.length > 0
       ? emp.dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0)
@@ -660,8 +667,8 @@ export function calculateAuthoritativeCycleSummary({
     if (dailyAllowancesList.length === 0 && baseDailyAllowanceAmount > 0) {
       dailyAllowancesList = [{ id: 'default', amount: baseDailyAllowanceAmount }];
     }
-    const totalDailyAllowanceRate = dailyAllowancesList.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0) || baseDailyAllowanceAmount;
-    const dailyAllowanceTotal = attendedDaysCount * totalDailyAllowanceRate;
+    totalDailyAllowanceRate = dailyAllowancesList.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0) || baseDailyAllowanceAmount;
+    dailyAllowanceTotal = attendedDaysCount * totalDailyAllowanceRate;
 
     allowancesTotal = Math.round((mgmt + trans + extra + dailyAllowanceTotal + totalSecondmentAllowance) * 100) / 100;
   } else {
@@ -685,6 +692,13 @@ export function calculateAuthoritativeCycleSummary({
     overtimeEarnings: totalOvertimeEarnings,
     bonusTotal,
     allowancesTotal,
+    totalAllowances: allowancesTotal,
+    dailyAllowanceTotal: Math.round(dailyAllowanceTotal * 100) / 100,
+    dailyAllowanceAmount: totalDailyAllowanceRate,
+    attendedDaysCount,
+    managementAllowance: mgmt,
+    transportAllowance: trans,
+    extraAllowance: extra,
     totalSecondmentAllowance: Math.round(totalSecondmentAllowance * 100) / 100,
     manualDeductionTotal,
     latePenaltyDeduction,

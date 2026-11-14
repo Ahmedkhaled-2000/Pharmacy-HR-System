@@ -5103,13 +5103,15 @@ function RequestsModule({
 
         // Calculate leave days count accurately
         const calculateLeaveDays = () => {
-          if (previewModalReq.daysCount) return previewModalReq.daysCount;
-          if (previewModalReq.days) return previewModalReq.days;
+          if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
+          if (previewModalReq.days) return parseFloat(previewModalReq.days);
           if (previewModalReq.startDate && previewModalReq.endDate) {
-            const s = new Date(previewModalReq.startDate);
-            const e = new Date(previewModalReq.endDate);
-            if (!isNaN(s.getTime()) && !isNaN(e.getTime())) {
-              const diff = Math.round((e - s) / (1000 * 60 * 60 * 24)) + 1;
+            const sStr = String(previewModalReq.startDate).slice(0, 10);
+            const eStr = String(previewModalReq.endDate).slice(0, 10);
+            const [y1, m1, d1] = sStr.split('-').map(Number);
+            const [y2, m2, d2] = eStr.split('-').map(Number);
+            if (!isNaN(y1) && !isNaN(m1) && !isNaN(d1) && !isNaN(y2) && !isNaN(m2) && !isNaN(d2)) {
+              const diff = Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1;
               return diff > 0 ? diff : 1;
             }
           }

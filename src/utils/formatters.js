@@ -1541,6 +1541,16 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
       bId = emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId) || '';
     }
 
+    let resolvedDays = parseFloat(r.daysCount || r.days || 0) || 0;
+    if (resolvedDays <= 0 && sDate && eDate) {
+      const [y1, m1, d1] = sDate.split('-').map(Number);
+      const [y2, m2, d2] = eDate.split('-').map(Number);
+      if (!isNaN(y1) && !isNaN(m1) && !isNaN(d1) && !isNaN(y2) && !isNaN(m2) && !isNaN(d2)) {
+        resolvedDays = Math.max(1, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1);
+      }
+    }
+    if (resolvedDays <= 0) resolvedDays = 1;
+
     const rId = String(r.id || sigKey);
     uniqueMap.set(rId, {
       ...r,
@@ -1549,7 +1559,7 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
       leaveType: cleanLeaveType,
       startDate: sDate,
       endDate: eDate,
-      daysCount: parseFloat(r.daysCount || r.days || 1) || 1,
+      daysCount: resolvedDays,
       status: 'approved'
     });
   });

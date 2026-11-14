@@ -24,8 +24,8 @@ class LeaveRequestFormModal extends ConsumerStatefulWidget {
 
 class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
   LeaveType _selectedType = LeaveType.annual;
-  DateTime _startDate = DateTime.now().add(const Duration(days: 1));
-  DateTime _endDate = DateTime.now().add(const Duration(days: 3));
+  DateTime _startDate = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day).add(const Duration(days: 1));
+  DateTime _endDate = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day).add(const Duration(days: 2));
   final _reasonController = TextEditingController();
   String? _selectedBranchId;
   String? _selectedBranchName;
@@ -35,6 +35,9 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
   @override
   void initState() {
     super.initState();
+    final now = DateTime.now();
+    _startDate = DateTime(now.year, now.month, now.day).add(const Duration(days: 1));
+    _endDate = DateTime(now.year, now.month, now.day).add(const Duration(days: 2));
     final user = ref.read(authProvider).user;
     if (user != null) {
       if (user.branches.isNotEmpty) {
@@ -51,7 +54,12 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
     }
   }
 
-  int get _calculatedDays => _endDate.difference(_startDate).inDays + 1;
+  int get _calculatedDays {
+    final s = DateTime(_startDate.year, _startDate.month, _startDate.day);
+    final e = DateTime(_endDate.year, _endDate.month, _endDate.day);
+    final diff = e.difference(s).inDays + 1;
+    return diff > 0 ? diff : 1;
+  }
 
   Future<void> _pickDate(bool isStart) async {
     final picked = await showDatePicker(
@@ -62,11 +70,12 @@ class _LeaveRequestFormModalState extends ConsumerState<LeaveRequestFormModal> {
     );
     if (picked != null) {
       setState(() {
+        final cleanPicked = DateTime(picked.year, picked.month, picked.day);
         if (isStart) {
-          _startDate = picked;
+          _startDate = cleanPicked;
           if (_endDate.isBefore(_startDate)) _endDate = _startDate;
         } else {
-          _endDate = picked;
+          _endDate = cleanPicked;
           if (_endDate.isBefore(_startDate)) _startDate = _endDate;
         }
       });

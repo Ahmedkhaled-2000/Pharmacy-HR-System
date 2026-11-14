@@ -2499,8 +2499,8 @@ export function DataProvider({ children, showToast = () => {} }) {
 
       const isUnpaid = l.leaveType === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true;
 
-      let cur = new Date(lStart + 'T00:00:00');
-      const endD = new Date((lEnd || lStart) + 'T00:00:00');
+      let cur = new Date(lStart + 'T12:00:00');
+      const endD = new Date((lEnd || lStart) + 'T12:00:00');
       if (isNaN(cur.getTime()) || isNaN(endD.getTime())) {
         if (effectiveFilterFn(lStart) && !leaveDatesMap.has(lStart)) {
           leaveDatesMap.set(lStart, { ...l, isUnpaid });
