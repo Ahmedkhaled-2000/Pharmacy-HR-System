@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 
 export default function ConfirmDialogModal({
   isOpen,
@@ -70,8 +71,9 @@ export default function ConfirmDialogModal({
 
   const theme = getThemeConfig();
 
-  return (
+  const modalMarkup = (
     <div
+      className="supreme-confirm-modal modal-backdrop"
       style={{
         position: 'fixed',
         inset: 0,
@@ -81,7 +83,7 @@ export default function ConfirmDialogModal({
         display: 'flex',
         alignItems: 'flex-start',
         justifyContent: 'center',
-        zIndex: 999999,
+        zIndex: 10000005,
         padding: 'clamp(12px, 3vh, 28px) clamp(8px, 2vw, 20px)',
         overflowY: 'auto',
         overflowX: 'hidden',
@@ -234,4 +236,9 @@ export default function ConfirmDialogModal({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(modalMarkup, document.body);
+  }
+  return modalMarkup;
 }

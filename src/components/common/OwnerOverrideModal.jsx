@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { useAuth } from '../../context/AuthContext';
 
 export default function OwnerOverrideModal({
@@ -98,11 +99,11 @@ export default function OwnerOverrideModal({
     onClose?.();
   };
 
-  return (
+  const modalMarkup = (
     <div
-      className="modal-backdrop central-modal-backdrop"
+      className="modal-backdrop central-modal-backdrop supreme-override-modal"
       style={{
-        zIndex: 2500,
+        zIndex: 10000005,
         position: 'fixed',
         inset: 0,
         display: 'flex',
@@ -385,4 +386,9 @@ export default function OwnerOverrideModal({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(modalMarkup, document.body);
+  }
+  return modalMarkup;
 }

@@ -2058,25 +2058,30 @@ function AttendancePunchesModalContent({
       showToast?.(`⭐ تم اعتماد كافة الساعات الإضافية المعلقة بنجاح: ${totalApprovedHours.toFixed(2)} ساعة لـ ${pendingPunches.length} وردية`);
     };
 
+    const proceedWithApproval = async () => {
+      if (showConfirm) {
+        const isConfirmed = await showConfirm({
+          title: 'اعتماد كافة الساعات الإضافية المعلقة',
+          message: `هل تريد اعتماد جميع الساعات الإضافية المعلقة (${totalPendingOtHours.toFixed(2)} ساعة) لـ ${pendingPunches.length} وردية للموظف (${employee.name}) وتثبيتها في كشف الرواتب؟`,
+          confirmText: 'تأكيد واعتماد الكل',
+          cancelText: 'إلغاء',
+          type: 'success',
+          icon: '⭐'
+        });
+        if (!isConfirmed) return;
+      }
+      await performApproveAll();
+    };
+
     if (executeWithOwnerGuard) {
       executeWithOwnerGuard({
         lockKey: 'lockApproveOvertime',
         actionTitle: `اعتماد كافة الساعات الإضافية المعلقة للموظف (${employee.name})`,
         actionDetails: `إجمالي الساعات المعلقة: ${totalPendingOtHours.toFixed(2)} س لعدد ${pendingPunches.length} وردية`,
-        onExecute: performApproveAll
+        onExecute: proceedWithApproval
       });
     } else {
-      const isConfirmed = await showConfirm({
-        title: 'اعتماد كافة الساعات الإضافية المعلقة',
-        message: `هل تريد اعتماد جميع الساعات الإضافية المعلقة (${totalPendingOtHours.toFixed(2)} ساعة) لـ ${pendingPunches.length} وردية للموظف (${employee.name}) وتثبيتها في كشف الرواتب؟`,
-        confirmText: 'تأكيد واعتماد الكل',
-        cancelText: 'إلغاء',
-        type: 'success',
-        icon: '⭐'
-      });
-      if (isConfirmed) {
-        await performApproveAll();
-      }
+      await proceedWithApproval();
     }
   };
 
@@ -2314,25 +2319,30 @@ function AttendancePunchesModalContent({
       showToast?.(`❌ تم رفض كافة الساعات الإضافية المعلقة (-${totalRejectedHours.toFixed(2)} س) بنجاح`);
     };
 
+    const proceedWithRejection = async () => {
+      if (showConfirm) {
+        const isConfirmed = await showConfirm({
+          title: 'رفض كافة الساعات الإضافية المعلقة',
+          message: `هل تريد رفض جميع الساعات الإضافية المعلقة (${totalPendingOtHours.toFixed(2)} ساعة) لـ ${pendingPunches.length} وردية للموظف (${employee.name}) واستبعادها من الحساب المالي؟`,
+          confirmText: 'تأكيد ورفض الكل',
+          cancelText: 'إلغاء',
+          type: 'danger',
+          icon: '🚫'
+        });
+        if (!isConfirmed) return;
+      }
+      await performRejectAll();
+    };
+
     if (executeWithOwnerGuard) {
       executeWithOwnerGuard({
         lockKey: 'lockApproveOvertime',
         actionTitle: `رفض كافة الساعات الإضافية للموظف (${employee.name})`,
         actionDetails: `إجمالي الساعات المعلقة المراد رفضها: ${totalPendingOtHours.toFixed(2)} س`,
-        onExecute: performRejectAll
+        onExecute: proceedWithRejection
       });
     } else {
-      const isConfirmed = await showConfirm({
-        title: 'رفض كافة الساعات الإضافية المعلقة',
-        message: `هل تريد رفض جميع الساعات الإضافية المعلقة (${totalPendingOtHours.toFixed(2)} ساعة) لـ ${pendingPunches.length} وردية للموظف (${employee.name}) واستبعادها من الحساب المالي؟`,
-        confirmText: 'تأكيد ورفض الكل',
-        cancelText: 'إلغاء',
-        type: 'danger',
-        icon: '🚫'
-      });
-      if (isConfirmed) {
-        await performRejectAll();
-      }
+      await proceedWithRejection();
     }
   };
 

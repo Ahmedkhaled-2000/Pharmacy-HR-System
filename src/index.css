@@ -1348,6 +1348,12 @@ tbody tr:hover {
   animation: modalBackdropFadeIn 0.2s ease-out;
 }
 
+.supreme-confirm-modal,
+.supreme-override-modal,
+.supreme-modal-backdrop {
+  z-index: 10000005 !important; /* Sovereign top layer above all dialogs, punches modal, and nested sheets */
+}
+
 .modal-card,
 .modal-content,
 .central-modal-card,
