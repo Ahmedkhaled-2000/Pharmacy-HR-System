@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { applyShiftSwapToRosters, arabicWeekday, shouldShowRequestToBranch, getEmpDisplayName, isEmployeeActive, normalizeState, fmt } from '../../utils/formatters';
+import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 import { normalizeSchedule, getEmployeeDaySchedule, projectRosterToMonth } from '../../utils/rosterEngine';
 import { notifyEmployeeEarlyExitWarning, notifyOnPenaltyApplied } from '../../utils/gmailService';
 import { recalculateEmployeeCycleLateness, applyApprovedPermissionsToShifts, isApprovedPermissionForDate, reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
@@ -5101,19 +5102,12 @@ function RequestsModule({
         const branchObj = branches.find(b => String(b.id) === String(effectiveReqBranchId) || String(b.branchCode) === String(effectiveReqBranchId) || b.name === effectiveReqBranchId);
         const targetEmpObj = employees.find(e => String(e.id) === String(previewModalReq.targetEmpId || previewModalReq.targetEmployeeId || previewModalReq.peerEmployeeId));
 
-        // Calculate leave days count accurately
+        // Calculate leave days count accurately (Universal SSOT Kernel)
         const calculateLeaveDays = () => {
           if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
           if (previewModalReq.days) return parseFloat(previewModalReq.days);
           if (previewModalReq.startDate && previewModalReq.endDate) {
-            const sStr = String(previewModalReq.startDate).slice(0, 10);
-            const eStr = String(previewModalReq.endDate).slice(0, 10);
-            const [y1, m1, d1] = sStr.split('-').map(Number);
-            const [y2, m2, d2] = eStr.split('-').map(Number);
-            if (!isNaN(y1) && !isNaN(m1) && !isNaN(d1) && !isNaN(y2) && !isNaN(m2) && !isNaN(d2)) {
-              const diff = Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1;
-              return diff > 0 ? diff : 1;
-            }
+            return calculateInclusiveLeaveDays(previewModalReq.startDate, previewModalReq.endDate);
           }
           return 1;
         };

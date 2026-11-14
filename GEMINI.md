@@ -33,6 +33,25 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Feat(UniversalCalculationKernel/EnterpriseDataContractsAndFunctionDefinitionsParity): Universal SSOT Calculation Kernel, Runtime Enterprise Data Contracts Shield, Cross-Module Function Definitions & Buttons Hardening, 41 Rigor Tests (100% Passed), and 100% Multi-Screen Parity:`
+    - **1. النواة الحسابية الموحدة السيادية (Universal Calculation Kernel - SSOT):**
+      - إنشاء [universalCalculationKernel.js](file:///i:/Project/HR%20last/HR%20New/src/utils/universalCalculationKernel.js) كمرجع مركزي موحد لكافة محركات الحسابات (الرواتب، ساعات العمل، الإجازات، البدلات، التأخيرات، لائحة الجزاءات، السلف، والفترات المالية).
+      - توفير دوال التحقق الحتمي `auditEmployeePayrollDeterminism` للتأكد من سلامة وتوازن كافة المخرجات الحسابية وخلوها التام من أي قيم `NaN`.
+    - **2. درع التحقق من العقود وسلامة البيانات المؤسسية (Enterprise Data Contracts Shield):**
+      - إنشاء [enterpriseDataContracts.js](file:///i:/Project/HR%20last/HR%20New/src/utils/enterpriseDataContracts.js) لتطهير وتدقيق مدخلات ومخرجات الموظفين والورديات والإجازات والسلف.
+      - تدريع وتطهير كائن الحالة العام `sanitizeStatePayload` لمنع انهيار أي شاشة نتيجة وجود مصفوفات `null` أو `undefined`.
+    - **3. توحيد تعريف دوال الإجازات الشاملة عبر كافة الموديولات (Cross-Module Function Defs Hardening):**
+      - ربط احتساب أيام الإجازات بالنواة الموحدة `calculateInclusiveLeaveDays` مباشرة في:
+        - `src/components/leaves/LeavesTrackingModule.jsx`
+        - `src/components/branch-manager/BranchManagerView.jsx`
+        - `src/components/employee-portal/EmployeeLeaveModule.jsx`
+        - `src/components/requests/RequestsModule.jsx`
+      - ضمان تعريف وتطابق كافة الدوال وعمل جميع الأزرار والوظائف بانسيابية تامة وانعدام أي تضارب برمجى.
+    - **4. التحقق والسيادة بنسبة 100%:**
+      - توسيع حزمة اختبارات الرصانة الحسابية `scripts/test_calculation_engines_rigor.mjs` إلى 41 اختباراً واجتيازها جميعاً بنسبة 100% (41 / 41 PASSED).
+      - اجتياز اختبار تدقيق الشاشات الأربعة لجميع الـ 31 موظفاً بنسبة 100%: `scripts/verify_all_screens_complete.mjs` (31 / 31 EMPLOYEES HAVE 100% PARITY ACROSS ALL 4 SCREENS!).
+      - بناء حزمة الإنتاج Vite بنجاح تام (`dist/assets/index-DcmqyN_-.js`).
+      - تحديث وتزامن شجرة المعرفة المعمارية `graphify update .` (30,688 عقدة، 62,252 رابطاً، 1,217 مجتمعاً).
   - `Feat(InclusiveLeavesAndDailyAllowance/SingleSourceOfTruthMasterParity): Inclusive Leave Days Calculation (Day 5 to Day 6 = 2 Days), Daily Attendance Allowance Breakdown & Visibility in Payroll, Scope Variable Hardening, Enterprise SSOT Proposals, and 100% Screen Parity:`
     - **1. توحيد الحساب الدقيق لأيام الإجازة الشاملة (Inclusive Leave Days Calculation):**
       - توحيد معادلة احتساب الإجازة لتشمل طرفي المدة دائماً (يوم البداية ويوم النهاية):

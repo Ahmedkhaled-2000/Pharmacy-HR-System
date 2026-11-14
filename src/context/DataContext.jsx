@@ -252,7 +252,7 @@ function detectEntityDeltas(prevState, nextState) {
 
 const DataContext = createContext(null);
 
-export function DataProvider({ children, showToast = () => {} }) {
+export function DataProvider({ children, showToast = () => { } }) {
   const {
     authRole,
     setAuthRole,
@@ -318,7 +318,7 @@ export function DataProvider({ children, showToast = () => {} }) {
             const saved = localStorage.getItem('pharmacy-owner-locks');
             if (saved) return { ...defaultLocks, ...JSON.parse(saved) };
           }
-        } catch {}
+        } catch { }
         return defaultLocks;
       })(),
       payrollPayoutStartDay: (() => {
@@ -357,7 +357,7 @@ export function DataProvider({ children, showToast = () => {} }) {
             const saved = localStorage.getItem('pharmacy_gmail_config');
             if (saved) return { ...defaultCfg, ...JSON.parse(saved) };
           }
-        } catch {}
+        } catch { }
         return defaultCfg;
       })()
     },
@@ -604,7 +604,7 @@ export function DataProvider({ children, showToast = () => {} }) {
           }
         }
       }
-    } catch {}
+    } catch { }
   }, [setCurrentEmpUser, setCurrentBranch]);
 
   // Initial Load (Fast Local Cache -> Cloud Sync) - MUST RUN ONCE ON MOUNT
@@ -619,7 +619,7 @@ export function DataProvider({ children, showToast = () => {} }) {
         syncSessionWithFreshData(syncedCached);
         setIsLoading(false);
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     const safetyTimer = setTimeout(() => {
       if (isMounted) setIsLoading(false);
@@ -638,17 +638,17 @@ export function DataProvider({ children, showToast = () => {} }) {
       const serverEpoch = String(normalized?.orgSettings?.sessionInvalidationEpoch || '0');
 
       if (serverEpoch !== '0' && (!currentKnownEpoch || currentKnownEpoch === '0')) {
-        try { localStorage.setItem('last_known_session_epoch', serverEpoch); } catch {}
+        try { localStorage.setItem('last_known_session_epoch', serverEpoch); } catch { }
       }
       if (normalized._systemResetToken && !currentKnownResetToken) {
-        try { localStorage.setItem('last_known_reset_token', normalized._systemResetToken); } catch {}
+        try { localStorage.setItem('last_known_reset_token', normalized._systemResetToken); } catch { }
       }
 
       const effectiveKnownResetToken = localStorage.getItem('last_known_reset_token') || '';
       const effectiveKnownEpoch = localStorage.getItem('last_known_session_epoch') || '0';
 
       const isResetTriggered = (normalized._systemResetToken && effectiveKnownResetToken && normalized._systemResetToken !== effectiveKnownResetToken) ||
-                               (serverEpoch !== '0' && effectiveKnownEpoch !== '0' && serverEpoch !== effectiveKnownEpoch);
+        (serverEpoch !== '0' && effectiveKnownEpoch !== '0' && serverEpoch !== effectiveKnownEpoch);
 
       if (isResetTriggered) {
         if (normalized._systemResetToken) localStorage.setItem('last_known_reset_token', normalized._systemResetToken);
@@ -661,7 +661,7 @@ export function DataProvider({ children, showToast = () => {} }) {
         localStorage.removeItem('app_active_sub_tab');
         localStorage.removeItem('app_owner_authenticated');
         sessionStorage.clear();
-        clearLocalDatabase().catch(() => {});
+        clearLocalDatabase().catch(() => { });
         setAuthRole('none');
         setIsAdminLoggedIn(false);
         setCurrentEmpUser(null);
@@ -709,7 +709,7 @@ export function DataProvider({ children, showToast = () => {} }) {
         );
 
         if (myOwnerVer === 0 && srvOwnerVer > 0) {
-          try { localStorage.setItem('app_owner_session_version', String(srvOwnerVer)); } catch {}
+          try { localStorage.setItem('app_owner_session_version', String(srvOwnerVer)); } catch { }
         } else if (
           (myOwnerPass && srvOwnerPass && myOwnerPass !== srvOwnerPass) ||
           (myOwnerVer > 0 && srvOwnerVer > 0 && srvOwnerVer > myOwnerVer)
@@ -736,9 +736,9 @@ export function DataProvider({ children, showToast = () => {} }) {
         const srvAdminPass = normalized?.orgSettings?.adminPassword || normalized?.orgSettings?.adminPass;
         const srvAdminVer = Number(normalized?.orgSettings?.adminSessionVersion || 0);
         if (myAdminVer === 0 && srvAdminVer > 0) {
-          try { localStorage.setItem('app_admin_session_version', String(srvAdminVer)); } catch {}
+          try { localStorage.setItem('app_admin_session_version', String(srvAdminVer)); } catch { }
         } else if ((myAdminPass && srvAdminPass && myAdminPass !== srvAdminPass) ||
-            (myAdminVer > 0 && srvAdminVer > 0 && srvAdminVer > myAdminVer)) {
+          (myAdminVer > 0 && srvAdminVer > 0 && srvAdminVer > myAdminVer)) {
           if (handleLogout) handleLogout();
           else {
             localStorage.removeItem('app_auth_role');
@@ -754,9 +754,9 @@ export function DataProvider({ children, showToast = () => {} }) {
         if (liveEmp) {
           const srvEmpVer = Number(liveEmp.sessionVersion || 0);
           if (myEmpVer === 0 && srvEmpVer > 0) {
-            try { localStorage.setItem('app_emp_session_version', String(srvEmpVer)); } catch {}
+            try { localStorage.setItem('app_emp_session_version', String(srvEmpVer)); } catch { }
           } else if ((myEmpPass && liveEmp.password && myEmpPass !== liveEmp.password) ||
-              (myEmpVer > 0 && srvEmpVer > 0 && srvEmpVer > myEmpVer)) {
+            (myEmpVer > 0 && srvEmpVer > 0 && srvEmpVer > myEmpVer)) {
             if (handleLogout) handleLogout();
             else {
               localStorage.removeItem('app_auth_role');
@@ -773,9 +773,9 @@ export function DataProvider({ children, showToast = () => {} }) {
         if (liveBranch) {
           const srvBranchVer = Number(liveBranch.sessionVersion || 0);
           if (myBranchVer === 0 && srvBranchVer > 0) {
-            try { localStorage.setItem('app_branch_session_version', String(srvBranchVer)); } catch {}
+            try { localStorage.setItem('app_branch_session_version', String(srvBranchVer)); } catch { }
           } else if ((myBranchPass && liveBranch.password && myBranchPass !== liveBranch.password) ||
-              (myBranchVer > 0 && srvBranchVer > 0 && srvBranchVer > myBranchVer)) {
+            (myBranchVer > 0 && srvBranchVer > 0 && srvBranchVer > myBranchVer)) {
             if (handleLogout) handleLogout();
             else {
               localStorage.removeItem('app_auth_role');
@@ -813,7 +813,7 @@ export function DataProvider({ children, showToast = () => {} }) {
 
       setState((prev) => {
         const mergedFinal = normalizeState(smartMergeStates(prev, effectiveData));
-        saveStateLocally(mergedFinal).catch(() => {});
+        saveStateLocally(mergedFinal).catch(() => { });
         return mergedFinal;
       });
       setLastSyncTime(nowTimeStr());
@@ -821,7 +821,7 @@ export function DataProvider({ children, showToast = () => {} }) {
 
       // ترقية وتغذية متجر IndexedDB بالطلبات السابقة تلقائياً لدعم العمل دون اتصال
       if (Array.isArray(normalized.requests) && normalized.requests.length > 0) {
-        putRequestsBatch(normalized.requests).catch(() => {});
+        putRequestsBatch(normalized.requests).catch(() => { });
       }
 
       // دمج أي طلبات محلية تم إنشاؤها أوفلاين في الـ State مع حماية كاملة ضد المحذوفات
@@ -860,7 +860,7 @@ export function DataProvider({ children, showToast = () => {} }) {
                   // السيرفر هو المصدر الموثوق للحالات النهائية (approved, rejected, cancelled, completed)
                   const isSrvFinal = srv.status === 'approved' || srv.status === 'rejected' || srv.status === 'completed' || srv.status === 'cancelled' || srv.adminApproved || srv.branchApproved;
                   const isLrFinal = lr.status === 'approved' || lr.status === 'rejected' || lr.status === 'completed' || lr.status === 'cancelled';
-                  
+
                   if (isSrvFinal) {
                     // السيرفر معتمد أو مرفوض أو به اعتماد، نعتمد بيانات السيرفر ونحدث IndexedDB
                     toUpdateInDb.push({ ...lr, ...srv });
@@ -880,12 +880,12 @@ export function DataProvider({ children, showToast = () => {} }) {
               }
             });
             if (toUpdateInDb.length > 0) {
-              putRequestsBatch(toUpdateInDb).catch(() => {});
+              putRequestsBatch(toUpdateInDb).catch(() => { });
             }
             return { ...prev, requests: Array.from(map.values()) };
           });
         }
-      }).catch(() => {});
+      }).catch(() => { });
     }).catch((err) => {
       if (isMounted) setIsLoading(false);
       console.error('Load error:', err);
@@ -1005,7 +1005,7 @@ export function DataProvider({ children, showToast = () => {} }) {
             });
             return { ...prev, requests: Array.from(map.values()) };
           });
-        }).catch(() => {});
+        }).catch(() => { });
       }
     });
 
@@ -1539,8 +1539,8 @@ export function DataProvider({ children, showToast = () => {} }) {
     // 1. Employee Specific Overrides in orgSettings.empPermissions (Highest Priority)
     const empOverrides = state.orgSettings?.empPermissions;
     if (empOverrides && typeof empOverrides === 'object') {
-      const specificPerms = (targetId && empOverrides[targetId]) || 
-                            (targetCode && empOverrides[targetCode]);
+      const specificPerms = (targetId && empOverrides[targetId]) ||
+        (targetCode && empOverrides[targetCode]);
       const specificVal = checkInPermObj(specificPerms);
       if (specificVal !== undefined) return specificVal;
     }
@@ -2394,8 +2394,8 @@ export function DataProvider({ children, showToast = () => {} }) {
     empLateIncidents.forEach(inc => {
       const incIdStr = String(inc.id || '');
       const cleanId = incIdStr.replace(/^late_inc_/, '');
-      const matchingReq = empApprovedLateRequests.find(r => 
-        String(r.id) === `req_${incIdStr}` || 
+      const matchingReq = empApprovedLateRequests.find(r =>
+        String(r.id) === `req_${incIdStr}` ||
         String(r.id) === `req_late_inc_${cleanId}` ||
         String(r.penaltyId) === incIdStr ||
         (r.date && r.date === inc.date && (!r.branchId || String(r.branchId) === String(inc.branchId)))

@@ -289,6 +289,54 @@ assert(dailySummary.netSalary === dailySummary.baseEarnings + 200, `Net salary i
 
 
 console.log('\n======================================================');
+console.log('🧪 TEST SUITE: UNIVERSAL CALCULATION KERNEL (SSOT)');
+console.log('======================================================');
+
+const { UniversalCalculationKernel } = await import('../src/utils/universalCalculationKernel.js');
+assert(typeof UniversalCalculationKernel.calculateAuthoritativeCycleSummary === 'function', 'Kernel exports calculateAuthoritativeCycleSummary');
+assert(typeof UniversalCalculationKernel.calculateInclusiveLeaveDays === 'function', 'Kernel exports calculateInclusiveLeaveDays');
+assert(typeof UniversalCalculationKernel.calculateDailyAttendanceAllowance === 'function', 'Kernel exports calculateDailyAttendanceAllowance');
+
+const kernelDays = UniversalCalculationKernel.calculateInclusiveLeaveDays('2026-10-05', '2026-10-06');
+assert(kernelDays === 2, `Kernel calculateInclusiveLeaveDays returns 2 (got ${kernelDays})`);
+
+const kernelAllowance = UniversalCalculationKernel.calculateDailyAttendanceAllowance(3, 40);
+assert(kernelAllowance.dailyAllowanceTotal === 120, `Kernel calculateDailyAttendanceAllowance returns 120 (got ${kernelAllowance.dailyAllowanceTotal})`);
+
+const auditCheck = UniversalCalculationKernel.auditEmployeePayrollDeterminism(dailyAllowanceEmp, mockDailyState.shifts, '2026-10', mockDailyState);
+assert(auditCheck.isHealthy === true, 'Kernel auditEmployeePayrollDeterminism confirms clean numeric outputs with 0 NaN');
+
+
+console.log('\n======================================================');
+console.log('🧪 TEST SUITE: ENTERPRISE DATA CONTRACTS & VALIDATION');
+console.log('======================================================');
+
+const {
+  validateEmployeePayload,
+  validateShiftPayload,
+  validateLeaveRequestPayload,
+  validateLoanPayload,
+  sanitizeStatePayload
+} = await import('../src/utils/enterpriseDataContracts.js');
+
+const validEmp = validateEmployeePayload({ id: 'emp_1', name: 'Test Emp', salary: '7500' });
+assert(validEmp.isValid === true, 'validateEmployeePayload accepts valid employee');
+assert(validEmp.sanitized.baseSalary === 7500, `validateEmployeePayload coerces numeric salary to 7500 (got ${validEmp.sanitized.baseSalary})`);
+
+const invalidEmp = validateEmployeePayload({ name: '' });
+assert(invalidEmp.isValid === false, 'validateEmployeePayload rejects employee missing ID and name');
+
+const validShift = validateShiftPayload({ employeeId: 'emp_1', date: '2026-10-15', startTime: '09:00', endTime: '17:00' });
+assert(validShift.isValid === true, 'validateShiftPayload accepts valid shift with HH:MM');
+
+const sanitizedLeave = validateLeaveRequestPayload({ employeeId: 'emp_1', startDate: '2026-10-05', endDate: '2026-10-06' });
+assert(sanitizedLeave.isValid === true && sanitizedLeave.sanitized.daysCount === 2, `validateLeaveRequestPayload calculates 2 inclusive days (got ${sanitizedLeave.sanitized.daysCount})`);
+
+const cleanState = sanitizeStatePayload(null);
+assert(Array.isArray(cleanState.employees) && Array.isArray(cleanState.shifts) && Array.isArray(cleanState.requests), 'sanitizeStatePayload initializes all array fields safely');
+
+
+console.log('\n======================================================');
 console.log(`TOTAL TESTS: ${passed + failed} | PASSED: ${passed} | FAILED: ${failed}`);
 console.log('======================================================\n');
 

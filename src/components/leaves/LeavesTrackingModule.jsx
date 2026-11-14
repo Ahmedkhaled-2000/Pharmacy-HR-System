@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, getEmpDisplayName, isEmployeeActive, parseAnnualLeaveBalance, normalizeState } from '../../utils/formatters';
+import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 import { loadExcelJS, mergedTitle, tableHeaderRow, dataRow } from '../../utils/excelExport';
 import { apiSubmitRequestAtomic } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
@@ -453,13 +454,7 @@ export default function LeavesTrackingModule({
 
   // ── دوال حساب وإدارة منح إجازة رسمية للموظف من قبل الإدارة العليا ──
   const calculateDays = (start, end) => {
-    if (!start || !end) return 1;
-    const s = new Date(start + 'T00:00:00');
-    const e = new Date(end + 'T00:00:00');
-    if (isNaN(s.getTime()) || isNaN(e.getTime())) return 1;
-    const diff = e.getTime() - s.getTime();
-    if (diff < 0) return 1;
-    return Math.floor(diff / (1000 * 60 * 60 * 24)) + 1;
+    return calculateInclusiveLeaveDays(start, end);
   };
 
   const handleStartDateChange = (val) => {

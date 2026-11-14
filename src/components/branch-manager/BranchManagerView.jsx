@@ -22,6 +22,7 @@ import BranchEmergencyCoverModal from './BranchEmergencyCoverModal';
 import BranchWhatsAppModule from './BranchWhatsAppModule';
 import DayDetailsModal from '../attendance/DayDetailsModal';
 import { shouldShowRequestToBranch, getEmpDisplayName, isEmployeeActive, getEmployeeManualPunchesCount, isShiftManualPunch, calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, fmt, getRealTodayStr, getRealDate, getRealNowTimeStr } from '../../utils/formatters';
+import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 import { recalculateEmployeeCycleLateness, reconcileEmployeeScheduleOrPunchChange, applyApprovedPermissionsToShifts, isApprovedPermissionForDate, getEffectiveShiftHours, getShiftHoursMetrics } from '../../utils/latePenaltyEngine';
 import EmployeePermissionsManagementModule from '../permissions/EmployeePermissionsManagementModule';
 import { getCycleDateRange, createDatePredicate, getActivePayrollMonth, isPayrollPeriodFrozenForDate, isPayrollMonthFrozen } from '../../utils/periodEngine';
@@ -2837,9 +2838,7 @@ export default function BranchManagerView({
       return;
     }
 
-    const [y1, m1, d1] = sStr.split('-').map(Number);
-    const [y2, m2, d2] = eStr.split('-').map(Number);
-    const diffDays = Math.max(1, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1);
+    const diffDays = calculateInclusiveLeaveDays(sStr, eStr);
     const reqId = `req_leave_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
 
     const newReq = {
@@ -3988,15 +3987,10 @@ export default function BranchManagerView({
         const targetEmpObj = (state.employees || []).find(e => e && String(e.id) === String(previewModalReq.targetEmpId || previewModalReq.targetEmployeeId || previewModalReq.peerEmployeeId));
 
         const calculateLeaveDays = () => {
-          if (previewModalReq.daysCount) return previewModalReq.daysCount;
-          if (previewModalReq.days) return previewModalReq.days;
+          if (previewModalReq.daysCount) return parseFloat(previewModalReq.daysCount);
+          if (previewModalReq.days) return parseFloat(previewModalReq.days);
           if (previewModalReq.startDate && previewModalReq.endDate) {
-            const s = new Date(previewModalReq.startDate);
-            const e = new Date(previewModalReq.endDate);
-            if (!isNaN(s.getTime()) && !isNaN(e.getTime())) {
-              const diff = Math.round((e - s) / (1000 * 60 * 60 * 24)) + 1;
-              return diff > 0 ? diff : 1;
-            }
+            return calculateInclusiveLeaveDays(previewModalReq.startDate, previewModalReq.endDate);
           }
           return 1;
         };

@@ -5,6 +5,7 @@ import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { shouldRouteDirectToAdmin, isBranchWithoutManager } from '../../utils/jobsHelper';
 import { dispatchEmployeeRequest } from '../../utils/requestSubmissionHelper';
 import { getActivePayrollMonth, getCycleDateRange } from '../../utils/periodEngine';
+import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 
 function getLeaveBadge(lt) {
   const clean = String(lt || '').toLowerCase();
@@ -172,18 +173,7 @@ export default function EmployeeLeaveModule({
 
   // Calculate days in selected date range (Inclusive: Day 5 to Day 6 = 2 days)
   const calcDaysCount = (start, end) => {
-    if (!start) return 1;
-    const sStr = String(start).slice(0, 10);
-    const eStr = end ? String(end).slice(0, 10) : sStr;
-    if (!sStr || !eStr || eStr < sStr) return 1;
-
-    const [y1, m1, d1] = sStr.split('-').map(Number);
-    const [y2, m2, d2] = eStr.split('-').map(Number);
-    if (isNaN(y1) || isNaN(m1) || isNaN(d1) || isNaN(y2) || isNaN(m2) || isNaN(d2)) return 1;
-
-    const utc1 = Date.UTC(y1, m1 - 1, d1);
-    const utc2 = Date.UTC(y2, m2 - 1, d2);
-    return Math.max(1, Math.round((utc2 - utc1) / (1000 * 60 * 60 * 24)) + 1);
+    return calculateInclusiveLeaveDays(start, end);
   };
 
   const currentDaysCount = calcDaysCount(startDate, endDate);
