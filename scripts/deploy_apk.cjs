@@ -12,15 +12,21 @@ if (!fs.existsSync(src)) {
 
 const dests = [
   path.join(rootDir, 'pharma_employee_app.apk'),
+  path.join(rootDir, 'pharma_employee_app_release_updated.apk'),
   path.join(rootDir, 'بوابة_الموظف_flutter.apk'),
   path.join(rootDir, 'pharmacy-employee-portal.apk'),
   path.join(os.homedir(), 'Desktop', 'pharma_employee_app.apk'),
   path.join(os.homedir(), 'Desktop', 'بوابة_الموظف_flutter.apk'),
   path.join(rootDir, 'public', 'downloads', 'pharmacy-employee-portal.apk'),
+  path.join(rootDir, 'dist', 'downloads', 'pharmacy-employee-portal.apk'),
 ];
 
 dests.forEach(d => {
   try {
+    const parentDir = path.dirname(d);
+    if (!fs.existsSync(parentDir)) {
+      fs.mkdirSync(parentDir, { recursive: true });
+    }
     fs.copyFileSync(src, d);
     const sizeMb = Math.round(fs.statSync(d).size / (1024 * 1024) * 10) / 10;
     console.log('Successfully deployed APK to:', d, '(' + sizeMb + ' MB)');
