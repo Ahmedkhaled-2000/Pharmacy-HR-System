@@ -831,10 +831,10 @@ function AttendancePunchesModalContent({
       if (sec.status !== 'ACTIVE' && sec.status !== 'RECALLED' && sec.status !== 'EXPIRED') return;
 
       // فحص تقاطع الانتداب مع الشهر / الدورة المعروضة
-      if (cycleDateRange && (sec.status === 'EXPIRED' || sec.status === 'RECALLED')) {
+      if (modalCycleRange && (sec.status === 'EXPIRED' || sec.status === 'RECALLED')) {
         const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
         const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
-        const overlaps = (!cycleDateRange.startDate || effEnd >= cycleDateRange.startDate) && (!cycleDateRange.endDate || sDate <= cycleDateRange.endDate);
+        const overlaps = (!modalCycleRange.startDate || effEnd >= modalCycleRange.startDate) && (!modalCycleRange.endDate || sDate <= modalCycleRange.endDate);
         if (!overlaps) return;
       }
 

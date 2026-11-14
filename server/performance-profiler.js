@@ -55,7 +55,7 @@ export class PerformanceProfiler {
         if (!res.headersSent) {
           try {
             res.setHeader('X-Response-Time', `${durationMs.toFixed(2)}ms`);
-          } catch (_) {}
+          } catch (_) { }
         }
         return originalWriteHead.apply(this, args);
       };
@@ -115,7 +115,7 @@ export class PerformanceProfiler {
       this.db.query(
         'INSERT INTO public.system_slow_queries (query_sql, execution_time_ms, caller_module) VALUES ($1, $2, $3)',
         [entry.sql, entry.durationMs, callerModule]
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 

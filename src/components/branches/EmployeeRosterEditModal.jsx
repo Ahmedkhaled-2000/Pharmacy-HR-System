@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { arabicWeekday, fmt, isEmployeeActive } from '../../utils/formatters';
 import { DAYS_OF_WEEK, formatTime12H, formatShiftRange12H } from './BranchMonthlyRosterModule';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
+import { getRealTodayStr } from '../../utils/timeEngine';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { getEmployeeDaySchedule, getResolvedEmployeeRoster, projectRosterToMonth, splitUnifiedRosterForBranches, checkShiftsOverlap, getDayShiftsList, checkAnyShiftsOverlap } from '../../utils/rosterEngine';
 import { getActiveSecondment, isEmployeeInBranchWithSecondment } from '../../utils/secondmentEngine';

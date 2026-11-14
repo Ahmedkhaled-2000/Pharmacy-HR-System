@@ -1771,9 +1771,13 @@ export function DataProvider({ children, showToast = () => { } }) {
     const empLateIncidentsPool = getEmpIndexedItems(lateIncidentsByEmpIdMap, emp, empId);
 
     let effectiveFilterFn = filterFn;
+    let cycleDates = [];
+    let cycleCutoffRange = null;
+
     if (monthStr && typeof monthStr === 'string' && monthStr.length >= 7) {
       const targetMonth = monthStr.slice(0, 7);
       const range = getPayrollCutoffRange(targetMonth);
+      cycleCutoffRange = range;
       if (range && range.startDate && range.endDate) {
         // إذا لم يتم تمرير دالة فلترة، أو تم تمرير دالة startsWith قديمة لا تغطي بداية الدورة الشهرية (مثلاً 21 في الشهر السابق):
         if (!effectiveFilterFn || (typeof effectiveFilterFn === 'function' && !effectiveFilterFn(range.startDate))) {
@@ -1783,8 +1787,24 @@ export function DataProvider({ children, showToast = () => { } }) {
             return dStr >= range.startDate && dStr <= range.endDate;
           };
         }
+        let cur = new Date(range.startDate + 'T12:00:00');
+        const end = new Date(range.endDate + 'T12:00:00');
+        if (!isNaN(cur) && !isNaN(end) && cur <= end) {
+          while (cur <= end) {
+            const cy = cur.getFullYear();
+            const cm = cur.getMonth() + 1;
+            const cd = cur.getDate();
+            cycleDates.push(`${cy}-${String(cm).padStart(2, '0')}-${String(cd).padStart(2, '0')}`);
+            cur.setDate(cur.getDate() + 1);
+          }
+        }
       } else if (!effectiveFilterFn) {
         effectiveFilterFn = (d) => d && String(d).startsWith(targetMonth);
+        const [y, m] = targetMonth.split('-').map(Number);
+        const daysInMonth = new Date(y, m, 0).getDate();
+        for (let d = 1; d <= daysInMonth; d++) {
+          cycleDates.push(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+        }
       }
     } else if (!effectiveFilterFn) {
       effectiveFilterFn = () => true;
@@ -1857,10 +1877,13 @@ export function DataProvider({ children, showToast = () => { } }) {
         if (!isBranchMatch(sec.targetBranchId, targetBranchObj)) return false;
         if (sec.status === 'ACTIVE') return true;
         if (sec.status === 'EXPIRED' || sec.status === 'RECALLED') {
-          if (cycleDates && cycleDates.length > 0) {
-            const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
-            const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+          const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
+          const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+          if (Array.isArray(cycleDates) && cycleDates.length > 0) {
             return cycleDates.some(d => d >= sDate && d <= effEnd);
+          }
+          if (cycleCutoffRange?.startDate && cycleCutoffRange?.endDate) {
+            return sDate <= cycleCutoffRange.endDate && effEnd >= cycleCutoffRange.startDate;
           }
           return true;
         }
@@ -1933,10 +1956,13 @@ export function DataProvider({ children, showToast = () => { } }) {
         // التحقق من سريان الانتداب خلال الدورة
         if (sec.status !== 'ACTIVE') {
           if (sec.status === 'EXPIRED' || sec.status === 'RECALLED') {
-            if (cycleDates && cycleDates.length > 0) {
-              const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
-              const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+            const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
+            const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+            if (Array.isArray(cycleDates) && cycleDates.length > 0) {
               const overlaps = cycleDates.some(d => d >= sDate && d <= effEnd);
+              if (!overlaps) return;
+            } else if (cycleCutoffRange?.startDate && cycleCutoffRange?.endDate) {
+              const overlaps = sDate <= cycleCutoffRange.endDate && effEnd >= cycleCutoffRange.startDate;
               if (!overlaps) return;
             }
           } else {

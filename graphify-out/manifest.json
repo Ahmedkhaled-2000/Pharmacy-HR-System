@@ -5736,8 +5736,8 @@
     "semantic_hash": ""
   },
   "scripts/deploy_both_vps.cjs": {
-    "mtime": 1794656247.835626,
-    "seen": 1794657181.5646381,
+    "mtime": 1794657396.27479,
+    "seen": 1794658211.336783,
     "ast_hash": "34374fed4dbceb7d8a8f30c9c21048db",
     "semantic_hash": ""
   },
@@ -6864,8 +6864,8 @@
     "semantic_hash": ""
   },
   "server/biometric-manager.js": {
-    "mtime": 1794656865.1458414,
-    "seen": 1794657181.6111383,
+    "mtime": 1794657400.6162763,
+    "seen": 1794658211.384608,
     "ast_hash": "35c958c7438931dfd84ead1b612c0b03",
     "semantic_hash": ""
   },
@@ -7194,9 +7194,9 @@
     "semantic_hash": ""
   },
   "src/components/attendance/AttendancePunchesModal.jsx": {
-    "mtime": 1794564191.8677053,
-    "seen": 1794611743.061931,
-    "ast_hash": "b9018015a399e1fd056ddbc7d2c7fb21",
+    "mtime": 1794657799.207868,
+    "seen": 1794658211.397437,
+    "ast_hash": "f737559efb827e78d0adca48828e8736",
     "semantic_hash": ""
   },
   "src/components/attendance/DayDetailsModal.jsx": {
@@ -7350,9 +7350,9 @@
     "semantic_hash": ""
   },
   "src/components/branches/EmployeeRosterEditModal.jsx": {
-    "mtime": 1794425819.5563715,
-    "seen": 1794428276.4917574,
-    "ast_hash": "8e6160d0a6c2b5cb0b9e8019ce07a3e8",
+    "mtime": 1794657822.6872597,
+    "seen": 1794658211.4026525,
+    "ast_hash": "67c623768adcee1fa2d0de97af937fad",
     "semantic_hash": ""
   },
   "src/components/bylaws/BylawsModule.jsx": {
@@ -8094,15 +8094,15 @@
     "semantic_hash": ""
   },
   "src/components/payroll/PayrollModule.jsx": {
-    "mtime": 1794653070.099388,
-    "seen": 1794654337.736703,
-    "ast_hash": "c03f5620929a699412d03ed5239119ce",
+    "mtime": 1794657775.3319838,
+    "seen": 1794658211.428118,
+    "ast_hash": "7bca770b16aa8c4da40ece5258913223",
     "semantic_hash": ""
   },
   "src/components/payroll/PayslipPrintModal.jsx": {
-    "mtime": 1794608794.280987,
-    "seen": 1794611743.0923934,
-    "ast_hash": "1da75d80b85b46dd27d19029f2118a37",
+    "mtime": 1794657787.3229277,
+    "seen": 1794658211.4281275,
+    "ast_hash": "075bbffcc91d78bc75748061e962d06a",
     "semantic_hash": ""
   },
   "src/components/permissions/EmployeePermissionsManagementModule.jsx": {
@@ -8562,9 +8562,9 @@
     "semantic_hash": ""
   },
   "src/context/DataContext.jsx": {
-    "mtime": 1794653076.458426,
-    "seen": 1794654337.7531686,
-    "ast_hash": "2e29b75f45f1b8163e47009a36ff835e",
+    "mtime": 1794657763.5078342,
+    "seen": 1794658211.443327,
+    "ast_hash": "04cb993a39e4eb7015f17cc94ab50d44",
     "semantic_hash": ""
   },
   "src/context/NotificationContext.jsx": {
@@ -8682,9 +8682,9 @@
     "semantic_hash": ""
   },
   "src/utils/apiClient.js": {
-    "mtime": 1794229353.6379347,
-    "seen": 1794230068.3553646,
-    "ast_hash": "307d5190e51fddb6b7cd0d9224564954",
+    "mtime": 1794657811.2102003,
+    "seen": 1794658211.4469197,
+    "ast_hash": "e3cffa25e6d109a9dda7b31084a3d94f",
     "semantic_hash": ""
   },
   "src/utils/archiveAiService.js": {
@@ -27048,9 +27048,9 @@
     "semantic_hash": ""
   },
   "server/performance-profiler.js": {
-    "mtime": 1794656707.8782647,
-    "seen": 1794657181.6127384,
-    "ast_hash": "660e73b4219e9d0de12522899a6a7ea4",
+    "mtime": 1794657402.8709013,
+    "seen": 1794658211.3861876,
+    "ast_hash": "6a0a29626ec4a6082d58a2d5c45eec78",
     "semantic_hash": ""
   },
   "server/transaction-manager.js": {

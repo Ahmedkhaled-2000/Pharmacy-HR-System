@@ -623,7 +623,8 @@ function PayrollModule({
                 const isMultiBranch = emp.branchesDetails && emp.branchesDetails.length > 1;
                 let branchNameDisplay = branchMap.get(String(emp.branchId))?.name || 'المركز الرئيسي';
 
-                const archivedMatch = filterBranch && Array.isArray(emp.archivedBranchesDetails) && emp.archivedBranchesDetails.find(ad => isBranchMatch(ad.branchId, targetObj));
+                const filterBranchObj = filterBranch ? { id: filterBranch } : null;
+                const archivedMatch = filterBranch && Array.isArray(emp.archivedBranchesDetails) && emp.archivedBranchesDetails.find(ad => isBranchMatch(ad.branchId, filterBranchObj));
                 if (archivedMatch && String(emp.branchId) !== String(filterBranch)) {
                   const newBName = branchMap.get(String(emp.branchId))?.name || 'فرع آخر';
                   branchNameDisplay = `${branchMap.get(String(filterBranch))?.name || 'الفرع السابق'} 🚀 (نُقل إلى ${newBName})`;

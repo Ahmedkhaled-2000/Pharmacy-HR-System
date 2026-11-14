@@ -376,7 +376,7 @@ async function request(endpoint, options = {}) {
 }
 
 // ── 0. مصادقة وتسجيل الدخول السحابي ─────────────────────────────────────────
-export async function apiLogin(usernameOrCreds, password = '', role = 'auto') {
+export async function apiLogin(usernameOrCreds, password = '', role = 'auto', companyCode = undefined) {
   let targetUser = '';
   let targetPass = '';
   let targetRole = role || 'auto';

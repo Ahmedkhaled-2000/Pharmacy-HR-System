@@ -33,6 +33,20 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Fix(PayrollAndScopeAudit/EradicateCycleDatesReferenceErrorAndFullASTSweep): Eradicate cycleDates ReferenceError in DataContext, Fix targetObj, secAllowanceAmt, cycleDateRange, companyCode, 100% AST Zero-Undeclared Globals Parity, and Live VPS Deployment:`
+    - **1. استئصال خطأ انهيار شاشة الرواتب (`ReferenceError: cycleDates is not defined`):**
+      - تحديد وتعريف مصفوفة التواريخ `cycleDates` ونطاق الدورة `cycleCutoffRange` في [DataContext.jsx](file:///i:/Project/HR%20last/HR%20New/src/context/DataContext.jsx) بدقة داخل دالة `computeEmpSummary`.
+      - تحصين فحص انتهاء الانتدابات (`sec.status === 'EXPIRED' || sec.status === 'RECALLED'`) بالتحقق من `Array.isArray(cycleDates)` والمقارنة الدفاعية مع `cycleCutoffRange`.
+    - **2. فحص شامل ودقيق بكافة ملفات المشروع عبر AST وتطهير 5 متغيرات مفقودة استباقياً:**
+      - إصلاح `targetObj` في حلقة عرض الفروع المنقولة بـ [PayrollModule.jsx](file:///i:/Project/HR%20last/HR%20New/src/components/payroll/PayrollModule.jsx:626).
+      - إصلاح تصريح `secAllowanceAmt` في [PayslipPrintModal.jsx](file:///i:/Project/HR%20last/HR%20New/src/components/payroll/PayslipPrintModal.jsx:1587).
+      - تصحيح اسم نطاق الدورة `cycleDateRange` إلى `modalCycleRange` في [AttendancePunchesModal.jsx](file:///i:/Project/HR%20last/HR%20New/src/components/attendance/AttendancePunchesModal.jsx:834).
+      - تصدير معامل كود الشركة `companyCode` في دالة `apiLogin` بـ [apiClient.js](file:///i:/Project/HR%20last/HR%20New/src/utils/apiClient.js:379).
+      - استيراد `getRealTodayStr` في [EmployeeRosterEditModal.jsx](file:///i:/Project/HR%20last/HR%20New/src/components/branches/EmployeeRosterEditModal.jsx:5).
+      - تحقيق نتيجة تدقيق قياسية: **Total suspicious undeclared references remaining: 0** (خلو كامل لـ 100% من ملفات الـ frontend من أي متغيرات غير معرّفة).
+    - **3. بناء حزمة الإنتاج والنشر الحي الفوري على السيرفر (VPS):**
+      - بناء حزمة Vite بنجاح تام (`dist/assets/index-CqPvm4rn.js`).
+      - حزم ورفع الحزمة الجديدة واستخراجها في `/var/www/pharmacy_frontend/` وتحديث Nginx وتأكيد الاستجابة الحية 200 OK.
   - `Feat(ProductionDeploymentAndLiveReliabilityVerification): Full VPS Deployment to Primary Production (169.58.214.20), HTTP Headers & Profiler Hardening, SQL Relational Query Immunity, 100% Health & Screen Parity:`
     - **1. النشر الإنتاجي الشامل على خادم VPS الرئيسي (`admin@169.58.214.20`):**
       - حزم ورفع وتحديث واجهة المستخدم الإنتاجية (`frontend_update.tar.gz` بحجم 3.27 MB) واستخراجها في `/var/www/pharmacy_frontend/` وتحديث Nginx بنجاح تام (`assets/index-DcmqyN_-.js`).

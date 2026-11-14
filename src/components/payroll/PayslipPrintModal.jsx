@@ -1584,6 +1584,7 @@ export default function PayslipPrintModal({
               const totalSecEarn = Math.round(secRows.reduce((sum, r) => sum + (parseFloat(r.earnings) || 0), 0) * 100) / 100;
               const targetBName = secRows[0]?.targetBranchName || secRows[0]?.branchName || 'فرع الانتداب';
               const secRate = secRows[0]?.secondmentHourlyRate || secRows[0]?.shiftRate || secRows[0]?.hourlyRate || 0;
+              const secAllowanceAmt = summary.totalSecondmentAllowance || 0;
 
               if (totalSecH <= 0 && secAllowanceAmt <= 0) return null;
 
