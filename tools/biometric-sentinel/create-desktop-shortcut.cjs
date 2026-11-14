@@ -4,23 +4,23 @@ const os = require('os');
 const fs = require('fs');
 
 const desktopDir = path.join(os.homedir(), 'Desktop');
-const currentDir = __dirname;
-const vbsPath = path.join(currentDir, 'launch-silent.vbs');
+const rootDir = path.resolve(__dirname, '..', '..');
+const vbsPath = path.join(rootDir, 'run_biometric_sentinel.vbs');
 const shortcutPath = path.join(desktopDir, 'Pharma_Sentinel.lnk');
 
-// إنشاء اختصار سطح المكتب عبر VBScript لضمان عدم وجود أخطاء في المسافات
+// إنشاء اختصار سطح المكتب الرسمي
 const vbsScript = `
 Set WshShell = CreateObject("WScript.Shell")
 Set Shortcut = WshShell.CreateShortcut("${shortcutPath.replace(/\\/g, '\\\\')}")
 Shortcut.TargetPath = "wscript.exe"
 Shortcut.Arguments = """${vbsPath.replace(/\\/g, '\\\\')}"""
-Shortcut.WorkingDirectory = "${currentDir.replace(/\\/g, '\\\\')}"
-Shortcut.Description = "Pharma Biometric Sentinel Pro"
+Shortcut.WorkingDirectory = "${rootDir.replace(/\\/g, '\\\\')}"
+Shortcut.Description = "حارس البصمة التلقائي — Pharma Sentinel Pro"
 Shortcut.WindowStyle = 7
 Shortcut.Save
 `;
 
-const tempVbs = path.join(currentDir, 'temp_create_lnk.vbs');
+const tempVbs = path.join(__dirname, 'temp_create_lnk.vbs');
 fs.writeFileSync(tempVbs, vbsScript, 'utf8');
 
 try {
