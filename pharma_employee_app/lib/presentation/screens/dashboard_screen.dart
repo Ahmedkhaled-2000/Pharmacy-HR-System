@@ -184,7 +184,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         .read(employeeDataProvider.notifier)
         .applyOptimisticClockIn(branchId: branchId, branchName: branchName);
     final repo = ref.read(employeeRepositoryProvider);
-    final ok = await repo.recordPunch(
+    await repo.recordPunch(
       user: widget.user,
       actionType: 'start_shift',
       branchId: branchId,
@@ -335,7 +335,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     ref.read(employeeDataProvider.notifier).applyOptimisticClockOut();
 
     final repo = ref.read(employeeRepositoryProvider);
-    final ok = await repo.recordPunch(
+    await repo.recordPunch(
       user: widget.user,
       actionType: 'stop_shift',
       branchId: _selectedBranchId.isNotEmpty
@@ -437,7 +437,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     ref.read(employeeDataProvider.notifier).applyOptimisticBreakToggle(isOnBreak: !isOnBreak);
 
     final repo = ref.read(employeeRepositoryProvider);
-    final ok = await repo.recordPunch(
+    await repo.recordPunch(
       user: widget.user,
       actionType: action,
       branchId: _selectedBranchId.isNotEmpty
@@ -559,12 +559,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           _handleNotificationNavigation(n.targetTab);
         },
         onNotificationDelete: (id) async {
-          await NotificationPersistenceService.instance.deleteNotification(id);
+          await NotificationPersistenceService.instance.deleteNotification(id, widget.user.code);
           if (mounted) setState(() {});
         },
         onClearAll: () async {
           final ids = liveNotifications.map((e) => e.id).toList();
-          await NotificationPersistenceService.instance.deleteAllNotifications(ids);
+          await NotificationPersistenceService.instance.deleteAllNotifications(ids, widget.user.code);
           if (mounted) {
             setState(() {});
             Navigator.pop(context);
@@ -861,33 +861,51 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         final nid = 'srv_$snId';
         if (NotificationPersistenceService.instance.isDeleted(nid)) continue;
 
-        final targetEmpId = sn['targetEmployeeId']?.toString() ?? sn['employeeId']?.toString();
-        final targetEmpCode = sn['targetEmployeeCode']?.toString() ?? sn['employeeCode']?.toString();
+        final targetEmpId = sn['targetEmployeeId']?.toString();
+        final targetEmpCode = sn['targetEmployeeCode']?.toString();
+        final empId = sn['employeeId']?.toString();
+        final empCode = sn['employeeCode']?.toString();
         final targetRole = sn['targetRole']?.toString() ?? '';
+        final notifTypeStr = sn['type']?.toString() ?? '';
 
-        final isTargetMe = (targetEmpId != null &&
-                (targetEmpId == widget.user.id || targetEmpId == widget.user.code)) ||
-            (targetEmpCode != null &&
-                (targetEmpCode == widget.user.id || targetEmpCode == widget.user.code)) ||
-            targetRole == 'all' ||
-            targetRole == 'employee' ||
-            targetRole == 'staff';
+        // 🛡️ حماية الصلاحيات: تنبيهات الساعات الإضافية ونسيان البريك لا تُعرض للموظف العادي مطلقاً
+        if (notifTypeStr == 'overtime_alert' || notifTypeStr == 'forgotten_break_alert') {
+          if (!widget.user.isAdmin && !widget.user.isSuperAdmin) {
+            continue;
+          }
+          final branchId = sn['branchId']?.toString() ?? '';
+          final myBranch = widget.user.branchId ?? '';
+          if (!widget.user.isSuperAdmin && !widget.user.isMultiBranch && myBranch.isNotEmpty && branchId.isNotEmpty && myBranch != branchId) {
+            continue;
+          }
+        }
+
+        // فحص الاستهداف الصارم: إذا كان الإشعار موجهاً لشخص محدد، يجب أن يطابق المستخدم الحالي فقط
+        bool isTargetMe = false;
+        if (targetEmpId != null && targetEmpId.isNotEmpty) {
+          isTargetMe = (targetEmpId == widget.user.id || targetEmpId == widget.user.code);
+        } else if (targetEmpCode != null && targetEmpCode.isNotEmpty) {
+          isTargetMe = (targetEmpCode == widget.user.id || targetEmpCode == widget.user.code);
+        } else if (empId != null && (empId == widget.user.id || empId == widget.user.code)) {
+          isTargetMe = (notifTypeStr != 'overtime_alert' && notifTypeStr != 'forgotten_break_alert');
+        } else if (targetRole == 'all' && notifTypeStr != 'overtime_alert' && notifTypeStr != 'forgotten_break_alert') {
+          isTargetMe = true;
+        }
 
         if (!isTargetMe) continue;
 
         final title = sn['title']?.toString() ?? 'إشعار إداري جديد 🔔';
         final body = sn['message']?.toString() ?? sn['body']?.toString() ?? sn['text']?.toString() ?? '';
-        final typeStr = sn['type']?.toString() ?? '';
 
-        NotificationType nType = NotificationType.general;
-        if (typeStr.contains('bio') || typeStr.contains('face')) {
-          nType = NotificationType.approval;
-        } else if (typeStr.contains('penalty') || typeStr.contains('warning')) {
-          nType = NotificationType.penalty;
-        } else if (typeStr.contains('salary') || typeStr.contains('payroll')) {
-          nType = NotificationType.salary;
-        } else if (typeStr.contains('shift') || typeStr.contains('roster')) {
-          nType = NotificationType.shift;
+        NotificationType resolvedType = NotificationType.general;
+        if (notifTypeStr.contains('bio') || notifTypeStr.contains('face')) {
+          resolvedType = NotificationType.approval;
+        } else if (notifTypeStr.contains('penalty') || notifTypeStr.contains('warning')) {
+          resolvedType = NotificationType.penalty;
+        } else if (notifTypeStr.contains('salary') || notifTypeStr.contains('payroll')) {
+          resolvedType = NotificationType.salary;
+        } else if (notifTypeStr.contains('shift') || notifTypeStr.contains('roster')) {
+          resolvedType = NotificationType.shift;
         }
 
         list.add(
@@ -895,7 +913,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             id: nid,
             title: title,
             body: body,
-            type: nType,
+            type: resolvedType,
             timestamp: DateTime.tryParse(sn['createdAt']?.toString() ?? sn['date']?.toString() ?? '') ??
                 DateTime.now(),
             isRead: NotificationPersistenceService.instance.isRead(nid) || sn['read'] == true,
@@ -974,6 +992,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 
   void _dispatchNewSystemNotifications(List<InAppNotificationModel> list) {
+    if (!NotificationPersistenceService.instance.isLoaded) return;
     for (final n in list) {
       if (NotificationPersistenceService.instance.shouldPushToSystemTray(
         notifId: n.id,

@@ -1257,7 +1257,7 @@ export function useAttendanceEngine() {
         date: active.date,
         timestamp: new Date().toISOString(),
         read: false,
-        targetRole: isDirectAdmin ? 'admin' : 'all',
+        targetRole: isDirectAdmin ? 'admin' : 'branch_manager',
         branchId: bId,
         requestId: reqId
       };
@@ -1335,7 +1335,7 @@ export function useAttendanceEngine() {
         date: active.date,
         timestamp: new Date().toISOString(),
         read: false,
-        targetRole: isDirectAdmin ? 'admin' : 'all',
+        targetRole: isDirectAdmin ? 'admin' : 'branch_manager',
         branchId: bId,
         requestId: reqId
       };

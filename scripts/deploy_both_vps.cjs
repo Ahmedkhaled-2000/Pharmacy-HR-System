@@ -88,18 +88,20 @@ async function deploy() {
       execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${target.host} "${frontendCmds}"`, { stdio: 'pipe' });
 
       // 4.1 Upload fresh Android APK if requested
-      if (process.env.DEPLOY_APK === 'true' && fs.existsSync('pharmacy-employee-portal.apk')) {
-        console.log('   📱 Uploading ultra-lightweight Android APK (23.7 MB) to /downloads/...');
-        execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no pharmacy-employee-portal.apk ${target.host}:/tmp/pharmacy-employee-portal.apk`, { stdio: 'pipe' });
+      if (process.env.DEPLOY_APK === 'true' && (fs.existsSync('pharmacy-employee-portal.apk') || fs.existsSync('app-release.apk'))) {
+        console.log('   📱 Uploading updated Android APK to /downloads/...');
+        const apkSource = fs.existsSync('pharmacy-employee-portal.apk') ? 'pharmacy-employee-portal.apk' : 'app-release.apk';
+        execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no ${apkSource} ${target.host}:/tmp/pharmacy-employee-portal.apk`, { stdio: 'pipe' });
         const apkCmds = [
           'sudo mkdir -p /var/www/pharmacy_frontend/downloads',
           'sudo cp /tmp/pharmacy-employee-portal.apk /var/www/pharmacy_frontend/downloads/pharmacy-employee-portal.apk',
-          'sudo chown www-data:www-data /var/www/pharmacy_frontend/downloads/pharmacy-employee-portal.apk',
-          'sudo chmod 644 /var/www/pharmacy_frontend/downloads/pharmacy-employee-portal.apk',
+          'sudo cp /tmp/pharmacy-employee-portal.apk /var/www/pharmacy_frontend/downloads/app-release.apk',
+          'sudo chown -R www-data:www-data /var/www/pharmacy_frontend/downloads',
+          'sudo chmod 644 /var/www/pharmacy_frontend/downloads/*.apk',
           'rm -f /tmp/pharmacy-employee-portal.apk'
         ].join(' && ');
         execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${target.host} "${apkCmds}"`, { stdio: 'pipe' });
-        console.log('   ✅ Android APK deployed to web downloads endpoint!');
+        console.log('   ✅ Android APK deployed to web downloads endpoints (pharmacy-employee-portal.apk & app-release.apk)!');
       }
 
       // 5. Health Verification

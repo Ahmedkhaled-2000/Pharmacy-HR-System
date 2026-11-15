@@ -614,7 +614,8 @@ export function DataProvider({ children, showToast = () => { } }) {
     loadLocalStateFast().then((cachedData) => {
       if (cachedData && isMounted) {
         const normalizedCached = normalizeState(cachedData);
-        const syncedCached = syncAllEmployeesPermissionsAndLateness(normalizedCached);
+        const isKiosk = typeof window !== 'undefined' && window.location.pathname.startsWith('/kiosk');
+        const syncedCached = isKiosk ? normalizedCached : syncAllEmployeesPermissionsAndLateness(normalizedCached);
         setState(syncedCached);
         syncSessionWithFreshData(syncedCached);
         setIsLoading(false);
@@ -785,6 +786,60 @@ export function DataProvider({ children, showToast = () => { } }) {
             }
           }
         }
+      }
+
+      const isKioskPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/kiosk');
+
+      if (isKioskPath) {
+        // ⚡ المسار الفوري للكشك: عرض البيانات فورياً دون إشغال المعالج بتسويات السلف وفحص ترحيل الفروع
+        setState((prev) => {
+          const mergedQuick = normalizeState(smartMergeStates(prev, normalized));
+          saveStateLocally(mergedQuick).catch(() => { });
+          return mergedQuick;
+        });
+        setLastSyncTime(nowTimeStr());
+        syncSessionWithFreshData(normalized);
+
+        // جدولة المهام الإدارية الثقيلة في وقت خمول المتصفح للكشك
+        const scheduleMaintenance = typeof window !== 'undefined' && window.requestIdleCallback
+          ? window.requestIdleCallback
+          : ((cb) => setTimeout(cb, 1500));
+
+        scheduleMaintenance(() => {
+          if (!isMounted) return;
+          try {
+            const synced = syncAllEmployeesPermissionsAndLateness(normalized);
+            const loanAutoRes = checkAndAutoSettleExpiredPayrollLoans(synced);
+            const effectiveData = loanAutoRes.shouldUpdate ? loanAutoRes.nextState : synced;
+            const rolloverSlices = {};
+            if (loanAutoRes.shouldUpdate) {
+              rolloverSlices.loans = effectiveData.loans;
+              rolloverSlices.requests = effectiveData.requests;
+              rolloverSlices.orgSettings = effectiveData.orgSettings;
+            }
+            const { updatedEmployees: rolledOverEmployees, hasChanges: branchesRolledOver } = reconcileCycleTerminatedBranches(effectiveData.employees || [], effectiveData.orgSettings || {});
+            if (branchesRolledOver) {
+              effectiveData.employees = rolledOverEmployees;
+              rolloverSlices.employees = rolledOverEmployees;
+            }
+            if (Object.keys(rolloverSlices).length > 0) {
+              apiSaveSettingsSlice(rolloverSlices).catch(() => { });
+            }
+            setState((prev) => {
+              const mergedFinal = normalizeState(smartMergeStates(prev, effectiveData));
+              saveStateLocally(mergedFinal).catch(() => { });
+              return mergedFinal;
+            });
+          } catch (e) {
+            console.warn('[DataContext] Deferred kiosk maintenance note:', e);
+          }
+        });
+
+        // ترقية وتغذية متجر IndexedDB بالطلبات السابقة تلقائياً لدعم العمل دون اتصال
+        if (Array.isArray(normalized.requests) && normalized.requests.length > 0) {
+          putRequestsBatch(normalized.requests).catch(() => { });
+        }
+        return;
       }
 
       const synced = syncAllEmployeesPermissionsAndLateness(normalized);

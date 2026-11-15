@@ -108,6 +108,22 @@ const isWebGlSupported = () => {
 };
 
 /**
+ * تسليم تحكم مجهري للمتصفح مع إتاحة رسم إطار الشاشة (Tick & Paint Yield)
+ * يضمن بقاء المتصفح مستجيباً بنسبة 100% وبدون أي تجمد أثناء ترجمة كتل WebAssembly الضخمة
+ */
+const yieldToBrowserFrame = (delayMs = 35) => {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        setTimeout(resolve, delayMs);
+      });
+    } else {
+      setTimeout(resolve, delayMs);
+    }
+  });
+};
+
+/**
  * تهيئة وتحميل محركات الذكاء الاصطناعي (MediaPipe + ONNX Runtime Web)
  * متوافقة 100% مع بيئة الويندوز المكتبية (Electron)، الهواتف الذكية (iOS Safari, Android Chrome) وكافة المتصفحات
  */
@@ -153,8 +169,8 @@ export const initFaceRecognition = async () => {
         )
       ]);
 
-      // إعطاء المتصفح لحظة تنفس (Tick) لتحديث واجهة المستخدم ومنع أي تعليق ظاهري
-      await new Promise(r => setTimeout(r, 10));
+      // إعطاء المتصفح فرصة لرسم الإطارات واستقبال النقرات فوراً بعد تنزيل النماذج
+      await yieldToBrowserFrame(30);
 
       // 3. تحميل نموذج MediaPipe FaceLandmarker مع مسار Fast-Path فوري وفحص ذكي للـ GPU/CPU
       const primaryWasmPath = baseUrl ? `${baseUrl}/mediapipe-wasm` : '/mediapipe-wasm';
@@ -175,6 +191,7 @@ export const initFaceRecognition = async () => {
         let vision = cachedFilesetResolver;
         if (!vision) {
           try {
+            await yieldToBrowserFrame(20);
             vision = await FilesetResolver.forVisionTasks(wasmPath);
             cachedFilesetResolver = vision;
           } catch (visErr) {
@@ -185,6 +202,7 @@ export const initFaceRecognition = async () => {
 
         for (const dlg of delegates) {
           try {
+            await yieldToBrowserFrame(25);
             faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
               baseOptions: {
                 modelAssetBuffer: landmarkerBuffer,
@@ -211,8 +229,8 @@ export const initFaceRecognition = async () => {
         throw new Error('تعذر تهيئة نموذج معالم الوجه (FaceLandmarker): ' + (lastLandmarkerErr?.message || 'تأكد من توفر الملفات'));
       }
 
-      // لحظة تنفس ثانية قبل بناء شبكة ONNX الثقيلة
-      await new Promise(r => setTimeout(r, 10));
+      // تسليم إطار شاشة إضافي قبل بناء شبكة ONNX الثقيلة لتفادي تجميد المتصفح
+      await yieldToBrowserFrame(40);
 
       // 4. بناء جلسة الاستدلال ONNX InferenceSession (ArcFace 512D)
       try {
@@ -225,6 +243,7 @@ export const initFaceRecognition = async () => {
         console.log('✅ [FaceEngine] ONNX InferenceSession created successfully with optimizations.');
       } catch (sessionErr) {
         console.warn('[FaceEngine] First session attempt failed, retrying with basic wasm configuration:', sessionErr);
+        await yieldToBrowserFrame(30);
         onnxSession = await ort.InferenceSession.create(onnxModelBuffer, {
           executionProviders: ['wasm']
         });

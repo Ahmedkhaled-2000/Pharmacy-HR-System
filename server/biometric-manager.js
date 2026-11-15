@@ -2617,19 +2617,22 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     } else {
       currentRequests.unshift(overtimeReq);
 
-      const notifId = `notif_ot_${shift.employeeId}_${shift.date}_${Date.now()}`;
-      currentNotifications.unshift({
-        id: notifId,
-        type: 'overtime_alert',
-        title: `⏱️ طلب اعتماد ساعات إضافية (بصمة): ${shift.employeeName || emp?.name} (+${otHours} س)`,
-        message: `سجل الموظف ${shift.employeeName || emp?.name} بفرع ${shift.branchName || bObj?.name || 'الفرع'} انصرافاً بزيادة ${otHours} س عن الوردية المقررة. يتطلب الاعتماد.`,
-        date: shift.date,
-        timestamp: new Date().toISOString(),
-        read: false,
-        targetRole: isDirectAdmin ? 'admin' : 'all',
-        branchId: bId || '',
-        requestId: reqId
-      });
+      const notifId = `notif_ot_${shift.employeeId}_${shift.date}_${shiftId}`;
+      const notifExists = currentNotifications.some(n => n && (n.id === notifId || (n.requestId && n.requestId === reqId)));
+      if (!notifExists) {
+        currentNotifications.unshift({
+          id: notifId,
+          type: 'overtime_alert',
+          title: `⏱️ طلب اعتماد ساعات إضافية (بصمة): ${shift.employeeName || emp?.name} (+${otHours} س)`,
+          message: `سجل الموظف ${shift.employeeName || emp?.name} بفرع ${shift.branchName || bObj?.name || 'الفرع'} انصرافاً بزيادة ${otHours} س عن الوردية المقررة. يتطلب الاعتماد.`,
+          date: shift.date,
+          timestamp: new Date().toISOString(),
+          read: false,
+          targetRole: isDirectAdmin ? 'admin' : 'branch_manager',
+          branchId: bId || '',
+          requestId: reqId
+        });
+      }
     }
 
     return {
@@ -2726,19 +2729,22 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     } else {
       currentRequests.unshift(forgottenBreakReq);
 
-      const notifId = `notif_fb_${shift.employeeId}_${shift.date}_${Date.now()}`;
-      currentNotifications.unshift({
-        id: notifId,
-        type: 'forgotten_break_alert',
-        title: `☕ طلب نسيان بصمة بريك: ${shift.employeeName || emp?.name} (${shift.branchName || bObj?.name || 'الفرع'})`,
-        message: `أخذ الموظف استراحة بالكشك (${cleanBreakStart}) وبصم انصرافاً على جهاز البصمة (${cleanTimeOut}). يرجى تأكيد أو تعديل ساعات البريك المحتسبة (${appliedBreakHours} س).`,
-        date: shift.date,
-        timestamp: new Date().toISOString(),
-        read: false,
-        targetRole: isDirectAdmin ? 'admin' : 'all',
-        branchId: bId || '',
-        requestId: reqId
-      });
+      const notifId = `notif_fb_${shift.employeeId}_${shift.date}_${shiftId}`;
+      const notifExists = currentNotifications.some(n => n && (n.id === notifId || (n.requestId && n.requestId === reqId)));
+      if (!notifExists) {
+        currentNotifications.unshift({
+          id: notifId,
+          type: 'forgotten_break_alert',
+          title: `☕ طلب نسيان بصمة بريك: ${shift.employeeName || emp?.name} (${shift.branchName || bObj?.name || 'الفرع'})`,
+          message: `أخذ الموظف استراحة بالكشك (${cleanBreakStart}) وبصم انصرافاً على جهاز البصمة (${cleanTimeOut}). يرجى تأكيد أو تعديل ساعات البريك المحتسبة (${appliedBreakHours} س).`,
+          date: shift.date,
+          timestamp: new Date().toISOString(),
+          read: false,
+          targetRole: isDirectAdmin ? 'admin' : 'branch_manager',
+          branchId: bId || '',
+          requestId: reqId
+        });
+      }
     }
 
     return {

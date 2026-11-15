@@ -25,6 +25,9 @@ class UserModel {
   final double fixedAllowances;
   final PermissionModel permissions;
 
+  bool get isAdmin => code == '00' || code == '0' || jobTitle.contains('مدير') || jobTitle.contains('إدارة') || jobTitle.contains('مالك') || jobTitle.toLowerCase().contains('admin');
+  bool get isSuperAdmin => code == '00' || code == '0' || jobTitle.contains('مالك') || jobTitle.contains('المدير العام');
+
   const UserModel({
     required this.id,
     required this.code,

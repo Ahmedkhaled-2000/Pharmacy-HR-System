@@ -33,15 +33,17 @@ function AppContent() {
     }
   }, []);
 
+  const isKioskRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/kiosk');
+
   return (
     <div className={`app-root-shell ${isDesktop ? 'is-desktop-environment' : ''}`}>
       <DesktopSystemTitleBar />
       <div className={`app-viewport-wrapper ${isDesktop ? 'desktop-viewport-fixed' : ''}`}>
         <AppRoutes />
       </div>
-      <GlobalModalsContainer />
+      {!isKioskRoute && <GlobalModalsContainer />}
       <AppUpdateWatcher />
-      <UniversalShortcutsController />
+      {!isKioskRoute && <UniversalShortcutsController />}
     </div>
   );
 }

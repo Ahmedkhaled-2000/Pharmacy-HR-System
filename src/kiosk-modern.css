@@ -201,6 +201,20 @@
   box-shadow: 0 5px 15px -3px rgba(16, 185, 129, 0.3) !important;
 }
 
+/* ── Kiosk Touch Numpad Styles (Instant 0ms Feedback) ── */
+.kiosk-numpad-btn {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -webkit-tap-highlight-color: transparent !important;
+}
+.kiosk-numpad-btn:active {
+  transform: scale(0.94) !important;
+  filter: brightness(0.95) !important;
+}
+.kiosk-numpad-btn:hover {
+  border-color: #10b981 !important;
+}
+
 /* Employee Banner */
 .kiosk-user-banner {
   display: flex !important;

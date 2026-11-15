@@ -314,6 +314,63 @@ class EmployeeRepository {
     }
 
     try {
+      // 🚀 المسار السريع ذو الحجم الخفيف: جلب لقطة الموظف المخصصة (~25 KB بدلاً من 10 MB)
+      try {
+        final fastRes = await _apiClient.get(
+          '/employee/dashboard-snapshot',
+          queryParameters: {'employeeCode': cleanCode},
+        ).timeout(const Duration(milliseconds: 3500));
+
+        if (fastRes.statusCode == 200 && fastRes.data != null) {
+          final fBody = fastRes.data;
+          if (fBody is Map && fBody['value'] is Map) {
+            final Map<String, dynamic> val = Map<String, dynamic>.from(fBody['value'] as Map);
+
+            // 💾 حفظ كاش محلي فائق الخفة للموظف (25 KB فقط)
+            await ShiftPersistenceService.instance.cacheEmployeeSnapshot(cleanCode, val);
+            final liveSnapshot = _parseLiveSnapshot(val, cleanCode, const {});
+
+            final localShift = ShiftPersistenceService.instance.getShiftStateSync(liveSnapshot.user.id, cleanCode);
+            if (localShift.isPendingSync) {
+              debugPrint('🔄 [EmployeeRepo] دمج حالة الوردية المحلية المعلقة فوق الاستجابة السريعة...');
+              return liveSnapshot.copyWith(
+                isShiftActive: localShift.isShiftActive,
+                isOnBreak: localShift.isOnBreak,
+                activeShiftBranchId: localShift.branchId,
+                activeShiftBranchName: localShift.branchName,
+                activeShiftTimeIn: localShift.timeIn,
+                activeShiftStartEpoch: localShift.startEpoch?.toString(),
+                activeShiftData: localShift.activeShiftData,
+              );
+            } else {
+              if (liveSnapshot.isShiftActive) {
+                await ShiftPersistenceService.instance.saveShiftState(
+                  liveSnapshot.user.id,
+                  PersistentShiftState(
+                    isShiftActive: true,
+                    isOnBreak: liveSnapshot.isOnBreak,
+                    branchId: liveSnapshot.activeShiftBranchId,
+                    branchName: liveSnapshot.activeShiftBranchName,
+                    timeIn: liveSnapshot.activeShiftTimeIn,
+                    startEpoch: int.tryParse(liveSnapshot.activeShiftStartEpoch ?? '') ?? DateTime.now().millisecondsSinceEpoch,
+                    activeShiftData: liveSnapshot.activeShiftData,
+                    isPendingSync: false,
+                    lastUpdatedEpoch: DateTime.now().millisecondsSinceEpoch,
+                  ),
+                  employeeCode: cleanCode,
+                );
+              } else {
+                await ShiftPersistenceService.instance.recordLocalClockOut(liveSnapshot.user.id, employeeCode: cleanCode);
+              }
+              debugPrint('⚡ [EmployeeRepo] تم جلب وترطيب بيانات الموظف عبر اللقطة السريعة بنجاح (25 KB).');
+              return liveSnapshot;
+            }
+          }
+        }
+      } catch (fastErr) {
+        debugPrint('ℹ️ [EmployeeRepo] Fast snapshot notice (fallback to full sync): $fastErr');
+      }
+
       final futures = await Future.wait([
         _apiClient.get('/settings', queryParameters: {'key': _storageKey}),
         _apiClient.get('/faces').catchError((err) {
@@ -2036,7 +2093,7 @@ class EmployeeRepository {
     if (isOnline) {
       try {
         final res = await _apiClient.post(
-          '/punches/record',
+          'punches/record',
           data: {
             'employeeId': user.id,
             'employeeCode': user.code,
@@ -2093,6 +2150,10 @@ class EmployeeRepository {
           return true;
         }
       } catch (err) {
+        if (err is DioException && (err.response?.statusCode == 409 || err.response?.data?['alreadyCheckedIn'] == true)) {
+          debugPrint('⚠️ [EmployeeRepo] 409 Conflict: الحركة مسجلة مسبقاً، تم تأكيد المعالجة بنجاح.');
+          return true;
+        }
         debugPrint('⚠️ [EmployeeRepo] تعذر إرسال البصمة أونلاين ($err) — سيتم حفظها في طابور الأوفلاين...');
       }
     }

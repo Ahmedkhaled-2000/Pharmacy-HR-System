@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:pharma_employee_app/core/services/app_notification_service.dart';
 import 'package:pharma_employee_app/core/services/attendance_pdf_service.dart';
 import 'package:pharma_employee_app/data/models/attendance_model.dart';
@@ -8,6 +9,10 @@ import 'package:pharma_employee_app/data/models/user_model.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    await initializeDateFormatting('ar_EG', null);
+  });
 
   group('AppNotificationService Configuration Tests', () {
     test('Channel configuration matches system requirements', () {

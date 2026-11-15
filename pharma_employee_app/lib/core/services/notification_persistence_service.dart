@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import '../network/api_client.dart';
 import 'security_service.dart';
 
 /// 🔔 خدمة إدارة واستدامة حالة الإشعارات ومنع تكرار إطلاق الإشعارات القديمة
@@ -13,6 +14,8 @@ class NotificationPersistenceService {
   String? _currentEmpCode;
   bool _isLoaded = false;
 
+  bool get isLoaded => _isLoaded;
+
   /// الحد الأقصى لعمر الإشعار باليوم لإظهاره في شريط هاتف الأندرويد (تجاوز الإشعارات القديمة والسابقة)
   static const int maxSystemNotificationHorizonDays = 7;
 
@@ -20,30 +23,39 @@ class NotificationPersistenceService {
   Future<void> init(String empCode) async {
     if (_isLoaded && _currentEmpCode == empCode) return;
     _currentEmpCode = empCode;
-    _readIds.clear();
-    _pushedSystemIds.clear();
-    _deletedIds.clear();
 
     try {
+      final tempRead = <String>{};
+      final tempPushed = <String>{};
+      final tempDeleted = <String>{};
+
       final readStr = await SecurityService.instance.read('read_notifs_$empCode');
       if (readStr != null && readStr.isNotEmpty) {
         final List<dynamic> list = jsonDecode(readStr);
-        _readIds.addAll(list.map((e) => e.toString()));
+        tempRead.addAll(list.map((e) => e.toString()));
       }
 
       final pushedStr = await SecurityService.instance.read('pushed_sys_notifs_$empCode');
       if (pushedStr != null && pushedStr.isNotEmpty) {
         final List<dynamic> list = jsonDecode(pushedStr);
-        _pushedSystemIds.addAll(list.map((e) => e.toString()));
+        tempPushed.addAll(list.map((e) => e.toString()));
       }
 
       final deletedStr = await SecurityService.instance.read('deleted_notifs_$empCode');
       if (deletedStr != null && deletedStr.isNotEmpty) {
         final List<dynamic> list = jsonDecode(deletedStr);
-        _deletedIds.addAll(list.map((e) => e.toString()));
+        tempDeleted.addAll(list.map((e) => e.toString()));
       }
 
+      _readIds.clear();
+      _readIds.addAll(tempRead);
+      _pushedSystemIds.clear();
+      _pushedSystemIds.addAll(tempPushed);
+      _deletedIds.clear();
+      _deletedIds.addAll(tempDeleted);
+
       _isLoaded = true;
+      debugPrint('🔔 [NotificationService] Loaded persisted notifs for $empCode (read: ${_readIds.length}, deleted: ${_deletedIds.length}, pushed: ${_pushedSystemIds.length})');
     } catch (e) {
       debugPrint('🔔 [NotificationService] Error loading persisted notifications: $e');
     }
@@ -70,20 +82,40 @@ class NotificationPersistenceService {
     await _persist();
   }
 
-  /// 🗑️ حذف إشعار فردي نهائياً ومنع ظهوره للأبد
-  Future<void> deleteNotification(String notifId) async {
+  /// 🗑️ حذف إشعار فردي نهائياً ومنع ظهوره للأبد مع مزامنة الحذف بالسيرفر
+  Future<void> deleteNotification(String notifId, [String? employeeCode]) async {
     _deletedIds.add(notifId);
     _readIds.add(notifId);
     await _persist();
     debugPrint('🗑️ [NotificationService] تم حذف الإشعار $notifId نهائياً.');
+
+    _syncDismissToServer([notifId], employeeCode);
   }
 
-  /// 🗑️ حذف قائمة إشعارات أو جميع الإشعارات نهائياً
-  Future<void> deleteAllNotifications(Iterable<String> notifIds) async {
+  /// 🗑️ حذف قائمة إشعارات أو جميع الإشعارات نهائياً مع مزامنة الحذف بالسيرفر
+  Future<void> deleteAllNotifications(Iterable<String> notifIds, [String? employeeCode]) async {
     _deletedIds.addAll(notifIds);
     _readIds.addAll(notifIds);
     await _persist();
     debugPrint('🗑️ [NotificationService] تم حذف ${notifIds.length} إشعار نهائياً.');
+
+    _syncDismissToServer(notifIds.toList(), employeeCode, clearAll: true);
+  }
+
+  void _syncDismissToServer(List<String> notifIds, String? employeeCode, {bool clearAll = false}) {
+    Future.microtask(() async {
+      try {
+        final client = ApiClient.instance;
+        final rawIds = notifIds.map((id) => id.startsWith('srv_') ? id.substring(4) : id).toList();
+        await client.post('/notifications/dismiss', data: {
+          'notificationIds': rawIds,
+          'employeeCode': employeeCode ?? _currentEmpCode,
+          'clearAll': clearAll,
+        });
+      } catch (e) {
+        debugPrint('🔔 [NotificationService] Server dismiss sync notice: $e');
+      }
+    });
   }
 
   /// تسجيل دفع إشعار لشريط هاتف الأندرويد لمنع تكراره نهائياً
@@ -105,6 +137,7 @@ class NotificationPersistenceService {
     required DateTime timestamp,
     required bool isRead,
   }) {
+    if (!_isLoaded) return false;
     if (isRead || isDeleted(notifId)) return false;
     if (_pushedSystemIds.contains(notifId)) return false;
 
@@ -112,7 +145,6 @@ class NotificationPersistenceService {
     final now = DateTime.now();
     final ageDifference = now.difference(timestamp);
     if (ageDifference.inDays > maxSystemNotificationHorizonDays) {
-      // إضافته للمدفوعات الصامتة حتى لا يعود نهائياً
       _pushedSystemIds.add(notifId);
       return false;
     }
@@ -121,7 +153,7 @@ class NotificationPersistenceService {
   }
 
   Future<void> _persist() async {
-    if (_currentEmpCode == null) return;
+    if (_currentEmpCode == null || !_isLoaded) return;
     try {
       final code = _currentEmpCode!;
       await SecurityService.instance.write(

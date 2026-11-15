@@ -204,7 +204,7 @@ class OfflineSyncEngine {
       id: id,
       type: 'punch',
       actionType: actionType,
-      endpoint: '/punches/record',
+      endpoint: 'punches/record',
       payload: payload,
       createdAtEpoch: epoch,
       dateStr: dateStr,
@@ -245,7 +245,7 @@ class OfflineSyncEngine {
       id: id,
       type: 'request',
       actionType: requestType,
-      endpoint: '/requests/submit',
+      endpoint: 'requests/submit',
       payload: payloadWithKey,
       createdAtEpoch: epoch,
       dateStr: dateStr,
@@ -307,7 +307,8 @@ class OfflineSyncEngine {
         item.status = 'syncing';
         await _box!.put(item.id, item.toMap());
 
-        final res = await apiClient.post(item.endpoint, data: item.payload);
+        final cleanEndpoint = ApiClient.sanitizePath(item.endpoint);
+        final res = await apiClient.post(cleanEndpoint, data: item.payload);
 
         final bool isSuccess = (res.statusCode == 200 || res.statusCode == 201) &&
             (res.data is Map ? (res.data['success'] != false) : true);
@@ -321,7 +322,7 @@ class OfflineSyncEngine {
           // خطأ منطقي من السيرفر
           final errMsg = res.data is Map ? (res.data['error']?.toString() ?? 'خطأ في معالجة السيرفر') : 'كود استجابة ${res.statusCode}';
           // إذا كان مكرراً بالفعل أو تم قبوله مسبقاً، نعتبره منجزاً ونحذفه
-          if (errMsg.contains('already') || errMsg.contains('موجود مسبقاً') || errMsg.contains('معتمد')) {
+          if (errMsg.contains('already') || errMsg.contains('موجود مسبقاً') || errMsg.contains('معتمد') || errMsg.contains('مسجل')) {
             debugPrint('⚠️ [OfflineSyncEngine] العنصر مسجل مسبقاً بالسيرفر، إزالته من الطابور: ${item.id}');
             await _box!.delete(item.id);
             syncedSuccessCount++;
@@ -330,26 +331,71 @@ class OfflineSyncEngine {
             item.retryCount++;
             item.lastError = errMsg;
             await _box!.put(item.id, item.toMap());
-            // إيقاف تسلسل الـ FIFO لمنع إرسال انصراف قبل الحضور في حال وجود خطأ ترتيبي
-            debugPrint('❌ [OfflineSyncEngine] توقف الـ FIFO بسبب فشل معالجة السيرفر: $errMsg');
-            break;
+            if (force || item.retryCount >= 5) {
+              continue; // تجاوز العنصر لمزامنة باقي الحركات إذا تم الضغط على مزامنة فورية
+            } else {
+              debugPrint('❌ [OfflineSyncEngine] توقف الـ FIFO بسبب فشل معالجة السيرفر: $errMsg');
+              break;
+            }
           }
         }
       } catch (err) {
-        if (err is DioException && (err.response?.statusCode == 409 || err.response?.data?['alreadyCheckedIn'] == true)) {
-          debugPrint('⚠️ [OfflineSyncEngine] 409 Conflict: الحركة مسجلة مسبقاً في السيرفر، تم إزالتها بنجاح: ${item.id}');
+        final statusCode = err is DioException ? err.response?.statusCode : null;
+        final responseData = err is DioException ? err.response?.data : null;
+        final errText = responseData is Map ? (responseData['error'] ?? responseData['message'])?.toString() : err.toString();
+
+        // 🛡️ معالجة ذكية لحالات التعارض 409 (حضور مكرر أو انصراف لوردية مغلقة بالفعل)
+        final isConflictHandled = statusCode == 409 ||
+            (responseData is Map && (responseData['alreadyCheckedIn'] == true || responseData['notCheckedIn'] == true)) ||
+            (errText != null && (errText.contains('alreadyCheckedIn') || errText.contains('notCheckedIn') || errText.contains('وردية نشطة') || errText.contains('مسجلة مسبقاً')));
+
+        if (isConflictHandled) {
+          debugPrint('⚠️ [OfflineSyncEngine] 409 Resolved: الحركة متطابقة أو مسجلة مسبقاً في السيرفر، تم إزالتها بنجاح: ${item.id}');
           await _box!.delete(item.id);
           syncedSuccessCount++;
+          _syncedItemController.add(item);
           continue;
         }
-        // خطأ اتصال أو شبكة
-        debugPrint('🌐 [OfflineSyncEngine] تعذر الاتصال أثناء مزامنة ${item.id}: $err');
-        item.status = 'failed';
-        item.retryCount++;
-        item.lastError = 'انقطاع الشبكة: ${err.toString().split('\n').first}';
-        await _box!.put(item.id, item.toMap());
-        // توقف المزامنة عند انقطاع الإنترنت لحين عودته
-        break;
+
+        final isNetworkOutage = err is DioException && (
+          err.type == DioExceptionType.connectionTimeout ||
+          err.type == DioExceptionType.sendTimeout ||
+          err.type == DioExceptionType.receiveTimeout ||
+          err.type == DioExceptionType.connectionError
+        );
+
+        if (isNetworkOutage) {
+          debugPrint('🌐 [OfflineSyncEngine] تعذر الاتصال بالسيرفر أثناء مزامنة ${item.id}: $err');
+          item.status = 'failed';
+          item.retryCount++;
+          item.lastError = 'تعذر الاتصال بالسيرفر (تحقق من اتصال الإنترنت)';
+          await _box!.put(item.id, item.toMap());
+          // توقف المزامنة عند انقطاع الإنترنت الفعلي لحين عودته
+          break;
+        } else {
+          // استجابة خطأ منطقي من السيرفر (4xx أو 5xx)
+          String serverErrMsg = 'خطأ في استجابة السيرفر';
+          if (responseData is Map && responseData['error'] != null) {
+            serverErrMsg = responseData['error'].toString();
+          } else if (statusCode != null) {
+            serverErrMsg = 'رفض السيرفر (كود $statusCode)';
+          } else {
+            serverErrMsg = err.toString().split('\n').first;
+          }
+
+          debugPrint('❌ [OfflineSyncEngine] رفض السيرفر للعنصر ${item.id}: $serverErrMsg');
+          item.status = 'failed';
+          item.retryCount++;
+          item.lastError = serverErrMsg;
+          await _box!.put(item.id, item.toMap());
+
+          // في حالة فرض المزامنة (force) أو أخطاء الصلاحيات والتحقق الدائمة (400, 403, 422)، نتجاوز العنصر لمتابعة باقي الحركات بدلاً من تجميد الطابور
+          if (force || statusCode == 400 || statusCode == 403 || statusCode == 404 || statusCode == 422 || item.retryCount >= 5) {
+            continue;
+          } else {
+            break;
+          }
+        }
       }
     }
 

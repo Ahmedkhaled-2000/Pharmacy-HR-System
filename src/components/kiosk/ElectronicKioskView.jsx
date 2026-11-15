@@ -35,6 +35,7 @@ import { subscribeToPunchRecorded } from '../../utils/socketClient';
 import { playFingerprintChime, speakKioskPrompt } from '../../hooks/useAudio';
 import { calcRawDurationMinutes, calculateShiftMetrics } from '../../utils/workHoursEngine';
 import KioskDigitalClock from './KioskDigitalClock';
+import KioskPinInputSection from './KioskPinInputSection';
 import '../../kiosk-modern.css';
 
 export default function ElectronicKioskView({
@@ -56,6 +57,8 @@ export default function ElectronicKioskView({
   const [authStatus, setAuthStatus] = useState({ isAuthorized: true });
 
   const [inputCode, setInputCode] = useState('');
+  const [pinResetSignal, setPinResetSignal] = useState(0);
+  const isUserTypingRef = useRef(false);
   const [matchedEmp, setMatchedEmp] = useState(null);
   const [blockedStatusModal, setBlockedStatusModal] = useState(null);
   const [kioskAlertModal, setKioskAlertModal] = useState(null);
@@ -490,15 +493,25 @@ export default function ElectronicKioskView({
     };
   }, [greenKioskEnergySaverEnabled, kioskDimTimeoutSeconds, activeAction, blockedStatusModal, pendingDirectiveModal, showOutboxModal]);
 
-  // ── تجهيز بصمات الوجه لكافة موظفي الفرع/المؤسسة للكشك الصامت (Zero-Touch Cache) ──
+  // بصمة استقرار الموظفين لمنع إعادة بناء مصفوفات البصمات عند كل تحديث مرجعي عابر (Stable Employee Signature)
+  const employeesDescriptorSignature = useMemo(() => {
+    const emps = state?.employees || [];
+    if (!Array.isArray(emps) || emps.length === 0) return '0_0';
+    let countWithFace = 0;
+    for (let i = 0; i < emps.length; i++) {
+      if (emps[i]?.face_descriptor) countWithFace++;
+    }
+    return `${emps.length}_${countWithFace}`;
+  }, [state?.employees]);
+
+  // ── تجهيز بصمات الوجه لكافة موظفي الفرع/المؤسسة للكشك الصامت (Zero-Touch Fast Cache) ──
   useEffect(() => {
     if (!zeroTouchKioskEnabled) return;
     let isCancelled = false;
+    let loadTimer = null;
 
     const loadDescriptors = async () => {
       try {
-        const { initFaceRecognition } = await getFaceEngineModule();
-        await initFaceRecognition();
         const apiFaces = await apiFetchFaces().catch(() => []);
         if (isCancelled) return;
 
@@ -543,11 +556,18 @@ export default function ElectronicKioskView({
       }
     };
 
-    loadDescriptors();
-    return () => { isCancelled = true; };
-  }, [zeroTouchKioskEnabled, state?.employees]);
+    // تأخير تجهيز البصمات بمقدار 400ms بعد استقرار الصفحة لمنع أي منافسة مع الرسم الأولي
+    loadTimer = setTimeout(() => {
+      loadDescriptors();
+    }, 400);
 
-  // ── تشغيل كاميرا الكشك الصامت الخلفية (Zero-Touch Camera Stream) ──
+    return () => {
+      isCancelled = true;
+      if (loadTimer) clearTimeout(loadTimer);
+    };
+  }, [zeroTouchKioskEnabled, employeesDescriptorSignature]);
+
+  // ── تشغيل كاميرا الكشك الصامت الخلفية بتسلسل متدرج فائق النعومة (Progressive Camera Stream) ──
   useEffect(() => {
     if (!zeroTouchKioskEnabled) {
       if (zeroTouchVideoRef.current && zeroTouchVideoRef.current.srcObject) {
@@ -560,9 +580,10 @@ export default function ElectronicKioskView({
 
     let stream = null;
     let isCancelled = false;
+    let camTimer = null;
 
     const startZeroTouchCamera = async () => {
-      if (!navigator.mediaDevices?.getUserMedia) return;
+      if (!navigator.mediaDevices?.getUserMedia || isCancelled) return;
       try {
         const camStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
@@ -587,10 +608,14 @@ export default function ElectronicKioskView({
       }
     };
 
-    startZeroTouchCamera();
+    // إطلاق الكاميرا بعد 250ms لضمان اكتمال أول إطار لصفحة الكشك واستجابة الأزرار بنسبة 100%
+    camTimer = setTimeout(() => {
+      startZeroTouchCamera();
+    }, 250);
 
     return () => {
       isCancelled = true;
+      if (camTimer) clearTimeout(camTimer);
       if (stream) stream.getTracks().forEach(t => t.stop());
     };
   }, [zeroTouchKioskEnabled]);
@@ -613,6 +638,7 @@ export default function ElectronicKioskView({
         blockedStatusModal ||
         pendingDirectiveModal ||
         showOutboxModal ||
+        isUserTypingRef.current ||
         inputCode.trim().length > 0
       ) {
         if (!isCancelled) timerId = setTimeout(evaluateNextFrame, 800);
@@ -804,7 +830,7 @@ export default function ElectronicKioskView({
       if (timerId) clearTimeout(timerId);
       isEvaluatingFaceRef.current = false;
     };
-  }, [zeroTouchKioskEnabled, zeroTouchActive, isGreenKioskDimmed, isExecutingPunch, activeAction, blockedStatusModal, pendingDirectiveModal, showOutboxModal, inputCode, kioskMatchThreshold, kioskVoiceGreetingEnabled, state?.activeShifts, startShift, stopShift, resumeShift]);
+  }, [zeroTouchKioskEnabled, zeroTouchActive, isGreenKioskDimmed, isExecutingPunch, activeAction, blockedStatusModal, pendingDirectiveModal, showOutboxModal, kioskMatchThreshold, kioskVoiceGreetingEnabled, state?.activeShifts, startShift, stopShift, resumeShift]);
 
   const [bypassedAuth, setBypassedAuth] = useState(() => {
     try {
@@ -839,10 +865,11 @@ export default function ElectronicKioskView({
     performDeviceCheck();
   }, [performDeviceCheck]);
 
-  const handleCodeSubmit = (e) => {
-    e.preventDefault();
-    if (!inputCode) return;
-    const cleanCode = normalizeDigits(inputCode);
+  const handleCodeSubmit = (rawCode) => {
+    if (rawCode && rawCode.preventDefault) rawCode.preventDefault();
+    const effectiveCode = typeof rawCode === 'string' ? rawCode : inputCode;
+    if (!effectiveCode) return;
+    const cleanCode = normalizeDigits(effectiveCode);
 
     // فحص وقائي: التأكد من اكتمال تحميل سجلات الموظفين من قاعدة البيانات السحابية
     if (!employees || employees.length === 0) {
@@ -874,6 +901,8 @@ export default function ElectronicKioskView({
         });
         setMatchedEmp(null);
         setInputCode('');
+        setPinResetSignal(s => s + 1);
+        isUserTypingRef.current = false;
         return;
       }
 
@@ -887,6 +916,8 @@ export default function ElectronicKioskView({
         });
         setMatchedEmp(null);
         setInputCode('');
+        setPinResetSignal(s => s + 1);
+        isUserTypingRef.current = false;
         return;
       }
 
@@ -908,6 +939,8 @@ export default function ElectronicKioskView({
             });
             setMatchedEmp(null);
             setInputCode('');
+            setPinResetSignal(s => s + 1);
+            isUserTypingRef.current = false;
             return;
           }
         }
@@ -1231,6 +1264,8 @@ export default function ElectronicKioskView({
         setKioskAlertModal(null);
         setMatchedEmp(null);
         setInputCode('');
+        setPinResetSignal(s => s + 1);
+        isUserTypingRef.current = false;
         setSelectedBranchId(null);
       }
     });
@@ -1846,6 +1881,8 @@ export default function ElectronicKioskView({
     // إعادة تهيئة المتغيرات فورياً حتى يكون الكشك جاهزاً للعملية التالية مباشرة
     setMatchedEmp(null);
     setInputCode('');
+    setPinResetSignal(s => s + 1);
+    isUserTypingRef.current = false;
     setSelectedBranchId(null);
 
     try {
@@ -2299,63 +2336,13 @@ export default function ElectronicKioskView({
           }}
         >
           {!matchedEmp ? (
-            <div className="kiosk-form" style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '1.5rem', animation: 'fadeIn 0.5s ease-out' }}>
-              <div style={{ fontSize: '3.8rem', textAlign: 'center', filter: 'drop-shadow(0 4px 10px rgba(0,0,0,0.1))' }}>
-                🧑‍💼
-              </div>
-              <h2 style={{ textAlign: 'center', margin: 0, fontSize: '1.8rem', fontWeight: 800, fontFamily: 'Cairo, sans-serif', color: '#0f172a' }}>تسجيل الحضور والانصراف</h2>
-              <p style={{ textAlign: 'center', color: '#64748B', marginTop: '-10px', fontSize: '1.05rem' }}>يرجى إدخال كود الموظف الخاص بك للبدء</p>
-
-              <form onSubmit={handleCodeSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', width: '100%' }}>
-                <input
-                  type="password"
-                  placeholder="أدخل كود الموظف..."
-                  className="kiosk-glass-input"
-                  value={inputCode}
-                  onChange={(e) => setInputCode(e.target.value)}
-                  autoFocus
-                  style={{
-                    width: '100%',
-                    boxSizing: 'border-box',
-                    background: '#f8fafc',
-                    border: '2px solid #cbd5e1',
-                    borderRadius: '18px',
-                    padding: '1.2rem 1.5rem',
-                    fontSize: '1.6rem',
-                    fontWeight: 700,
-                    color: '#0f172a',
-                    textAlign: 'center',
-                    letterSpacing: '6px',
-                    outline: 'none',
-                    direction: 'ltr',
-                    boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.03)'
-                  }}
-                />
-                <button
-                  type="submit"
-                  className="kiosk-glass-submit"
-                  style={{
-                    width: '100%',
-                    background: 'linear-gradient(135deg, #059669 0%, #10b981 100%)',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '18px',
-                    padding: '1.25rem 1.5rem',
-                    fontSize: '1.35rem',
-                    fontWeight: 800,
-                    fontFamily: 'Cairo, Tajawal, sans-serif',
-                    cursor: 'pointer',
-                    boxShadow: '0 10px 25px -5px rgba(16, 185, 129, 0.4)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.75rem'
-                  }}
-                >
-                  متابعة ➔
-                </button>
-              </form>
-            </div>
+            <KioskPinInputSection
+              onSubmit={handleCodeSubmit}
+              onTypingStateChange={(isTyping) => {
+                isUserTypingRef.current = isTyping;
+              }}
+              resetSignal={pinResetSignal}
+            />
           ) : (
             <div style={{ width: '100%', animation: 'fadeIn 0.5s ease-out' }}>
               {/* User Banner */}
@@ -2376,7 +2363,13 @@ export default function ElectronicKioskView({
                 </div>
                 <button
                   className="kiosk-logout-btn"
-                  onClick={() => { setMatchedEmp(null); setInputCode(''); setSelectedBranchId(null); }}
+                  onClick={() => {
+                    setMatchedEmp(null);
+                    setInputCode('');
+                    setPinResetSignal(s => s + 1);
+                    isUserTypingRef.current = false;
+                    setSelectedBranchId(null);
+                  }}
                   style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#475569', padding: '0.7rem 1.2rem', borderRadius: '12px', fontSize: '0.95rem', fontWeight: 700, cursor: 'pointer' }}
                 >
                   تغيير الموظف

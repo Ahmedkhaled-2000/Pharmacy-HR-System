@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -20,30 +21,6 @@ import 'presentation/screens/dashboard_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // 🔔 تهيئة محرك الإشعارات وقنوات النظام
-  await AppNotificationService.initialize();
-
-  // 💾 تهيئة محرك قواعد البيانات المحلية المشفرة (Hive) ومحركات الأوفلاين
-  await Hive.initFlutter();
-  await ShiftPersistenceService.instance.initialize();
-  await OfflineSyncEngine.instance.initialize();
-  await NetworkConnectivityService.instance.initialize();
-
-  // ⏱️ استعادة فورية للإشعار الدائم للوردية النشطة في شريط إشعارات الهاتف حتى لو كان التطبيق مغلقاً تماماً
-  try {
-    final activeShift = ShiftPersistenceService.instance.getShiftStateSync('', '');
-    if (activeShift.isShiftActive) {
-      final startTime = (activeShift.startEpoch != null && activeShift.startEpoch! > 0)
-          ? DateTime.fromMillisecondsSinceEpoch(activeShift.startEpoch!)
-          : DateTime.now();
-      AppNotificationService.showOngoingShiftNotification(
-        branchName: activeShift.branchName ?? 'الفرع المعتمد',
-        startTime: startTime,
-        isOnBreak: activeShift.isOnBreak,
-      );
-    }
-  } catch (_) {}
 
   // 🛡️ حماية متقدمة ضد أخطاء المنصة غير المعالجة
   PlatformDispatcher.instance.onError = (error, stack) {
@@ -143,7 +120,45 @@ void main() async {
     );
   };
 
+  // 🚀 إطلاق التطبيق فورياً دون حظر أول إطار (Sub-Second Cold Start)
   runApp(const ProviderScope(child: PharmaEmployeeApp()));
+
+  // ⚡ تهيئة الخدمات الأساسية ومحركات الأوفلاين في الخلفية بالتوازي
+  unawaited(_initializeCoreServices());
+}
+
+Future<void> _initializeCoreServices() async {
+  try {
+    await AppNotificationService.initialize();
+  } catch (e) {
+    debugPrint('🔔 [Main] Notification init notice: $e');
+  }
+
+  try {
+    await Hive.initFlutter();
+    await Future.wait([
+      ShiftPersistenceService.instance.initialize(),
+      OfflineSyncEngine.instance.initialize(),
+      NetworkConnectivityService.instance.initialize(),
+    ]);
+  } catch (e) {
+    debugPrint('💾 [Main] Storage init notice: $e');
+  }
+
+  // ⏱️ استعادة فورية للإشعار الدائم للوردية النشطة في شريط إشعارات الهاتف
+  try {
+    final activeShift = ShiftPersistenceService.instance.getShiftStateSync('', '');
+    if (activeShift.isShiftActive) {
+      final startTime = (activeShift.startEpoch != null && activeShift.startEpoch! > 0)
+          ? DateTime.fromMillisecondsSinceEpoch(activeShift.startEpoch!)
+          : DateTime.now();
+      AppNotificationService.showOngoingShiftNotification(
+        branchName: activeShift.branchName ?? 'الفرع المعتمد',
+        startTime: startTime,
+        isOnBreak: activeShift.isOnBreak,
+      );
+    }
+  } catch (_) {}
 }
 
 class PharmaEmployeeApp extends ConsumerWidget {
@@ -200,30 +215,9 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
 
   @override
   Widget build(BuildContext context) {
-    if (_isCheckingProvisioning) {
-      final isDark = Theme.of(context).brightness == Brightness.dark;
-      return Scaffold(
-        backgroundColor: isDark ? AppColors.darkBackground : const Color(0xFFF8FAFC),
-        body: const Center(
-          child: CircularProgressIndicator(color: AppColors.primary),
-        ),
-      );
-    }
-
-    // 📱 إذا لم يتم تهيئة وربط الجهاز بالمؤسسة، يظهر فحص QR أو كود الربط لمرة واحدة فقط
-    if (!_isProvisioned) {
-      return DeviceProvisioningScreen(
-        onProvisioned: () {
-          setState(() {
-            _isProvisioned = true;
-          });
-        },
-      );
-    }
-
     final authState = ref.watch(authProvider);
 
-    if (authState.isCheckingSession) {
+    if (_isCheckingProvisioning || authState.isCheckingSession) {
       final isDark = Theme.of(context).brightness == Brightness.dark;
       return Scaffold(
         backgroundColor: isDark
@@ -276,6 +270,17 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
             ],
           ),
         ),
+      );
+    }
+
+    // 📱 إذا لم يتم تهيئة وربط الجهاز بالمؤسسة، يظهر فحص QR أو كود الربط لمرة واحدة فقط
+    if (!_isProvisioned) {
+      return DeviceProvisioningScreen(
+        onProvisioned: () {
+          setState(() {
+            _isProvisioned = true;
+          });
+        },
       );
     }
 

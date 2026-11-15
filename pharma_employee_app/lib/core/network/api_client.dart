@@ -5,7 +5,7 @@ import '../services/security_service.dart';
 
 class ApiClient {
   static const String defaultOrigin = 'https://169-58-214-20.sslip.io';
-  static const String defaultBaseUrl = '$defaultOrigin/api';
+  static const String defaultBaseUrl = '$defaultOrigin/api/';
 
   static String _activeOrigin = defaultOrigin;
   static String _activeBaseUrl = defaultBaseUrl;
@@ -13,11 +13,27 @@ class ApiClient {
   static String get origin => _activeOrigin;
   static String get baseUrl => _activeBaseUrl;
 
-  /// تحديث عنوان السيرفر والـ API للـ VPS الخاص بالمؤسسة المربوطة
+  /// 🛡️ دالة تطهير وتوحيد المسارات لمنع مشكلة إسقاط /api/ بواسطة محرك حل الـ URIs في Dio
+  static String sanitizePath(String path) {
+    var p = path.trim();
+    if (p.startsWith('http://') || p.startsWith('https://')) return p;
+    while (p.startsWith('/')) {
+      p = p.substring(1);
+    }
+    if (p.startsWith('api/')) {
+      p = p.substring(4);
+    }
+    while (p.startsWith('/')) {
+      p = p.substring(1);
+    }
+    return p;
+  }
+
+  /// تحديث عنوان السيرفر والـ API للـ VPS الخاص بالمؤسسة المربوطة مع ضمان لاحقة /api/
   static void updateBaseUrl(String newUrl) {
     var clean = newUrl.trim();
     if (clean.isEmpty) return;
-    if (clean.endsWith('/')) {
+    while (clean.endsWith('/')) {
       clean = clean.substring(0, clean.length - 1);
     }
 
@@ -33,13 +49,15 @@ class ApiClient {
     }
 
     if (clean.endsWith('/api')) {
-      _activeBaseUrl = clean;
       _activeOrigin = clean.substring(0, clean.length - 4);
+      _activeBaseUrl = '$clean/';
     } else {
       _activeOrigin = clean;
-      _activeBaseUrl = '$clean/api';
+      _activeBaseUrl = '$clean/api/';
     }
   }
+
+  static final ApiClient instance = ApiClient();
 
   final Dio dio;
   final FlutterSecureStorage storage;
@@ -49,7 +67,9 @@ class ApiClient {
           dioInstance ??
           Dio(
             BaseOptions(
-              baseUrl: _activeBaseUrl,
+              baseUrl: _activeBaseUrl.endsWith('/')
+                  ? _activeBaseUrl
+                  : '$_activeBaseUrl/',
               connectTimeout: const Duration(seconds: 15),
               receiveTimeout: const Duration(seconds: 30),
               headers: {
@@ -65,7 +85,9 @@ class ApiClient {
         onRequest: (options, handler) async {
           // 🌐 التوجيه الديناميكي للـ VPS الخاص بالمؤسسة المربوطة في كل طلب مع الشفاء الذاتي والترقية لـ HTTPS
           try {
-            final savedApiUrl = await storage.read(key: 'provisioned_api_base_url');
+            final savedApiUrl = await storage.read(
+              key: 'provisioned_api_base_url',
+            );
             if (savedApiUrl != null && savedApiUrl.trim().isNotEmpty) {
               var sanitized = savedApiUrl.trim();
               if (sanitized.startsWith('http://') &&
@@ -74,18 +96,25 @@ class ApiClient {
                   !sanitized.contains('192.168.') &&
                   !sanitized.contains('10.')) {
                 sanitized = 'https://${sanitized.substring(7)}';
-                // تحديث الـ Storage أيضاً حتى يتم تصحيح القيمة المحفوظة في الجهاز بشكل دائم وتلقائي
                 try {
-                  await storage.write(key: 'provisioned_api_base_url', value: sanitized);
+                  await storage.write(
+                    key: 'provisioned_api_base_url',
+                    value: sanitized,
+                  );
                 } catch (_) {}
               }
               updateBaseUrl(sanitized);
-              options.baseUrl = _activeBaseUrl;
-            } else {
-              options.baseUrl = _activeBaseUrl;
             }
-          } catch (_) {
-            options.baseUrl = _activeBaseUrl;
+          } catch (_) {}
+
+          // 🛡️ توحيد وضمان توجيه الرابط إلى مسار الـ API الصحيح دائماً
+          final guaranteedBase = _activeBaseUrl.endsWith('/')
+              ? _activeBaseUrl
+              : '$_activeBaseUrl/';
+          options.baseUrl = guaranteedBase;
+          if (!options.path.startsWith('http://') &&
+              !options.path.startsWith('https://')) {
+            options.path = sanitizePath(options.path);
           }
 
           final token = await storage.read(key: 'jwt_token');
@@ -116,7 +145,9 @@ class ApiClient {
             await storage.delete(key: 'jwt_token');
           } else if (error.response?.statusCode == 403) {
             final data = error.response?.data;
-            if (data is Map && (data['device_blocked'] == true || data['device_wiped'] == true)) {
+            if (data is Map &&
+                (data['device_blocked'] == true ||
+                    data['device_wiped'] == true)) {
               await storage.delete(key: 'jwt_token');
               if (data['device_wiped'] == true) {
                 await storage.deleteAll();
@@ -133,10 +164,18 @@ class ApiClient {
     String path, {
     Map<String, dynamic>? queryParameters,
   }) async {
-    return dio.get(path, queryParameters: queryParameters);
+    return dio.get(sanitizePath(path), queryParameters: queryParameters);
   }
 
   Future<Response> post(String path, {dynamic data}) async {
-    return dio.post(path, data: data);
+    return dio.post(sanitizePath(path), data: data);
+  }
+
+  Future<Response> put(String path, {dynamic data}) async {
+    return dio.put(sanitizePath(path), data: data);
+  }
+
+  Future<Response> delete(String path, {dynamic data}) async {
+    return dio.delete(sanitizePath(path), data: data);
   }
 }

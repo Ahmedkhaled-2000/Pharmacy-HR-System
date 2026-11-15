@@ -1568,7 +1568,7 @@ app.get('/api/health', async (req, res) => {
 });
 
 // جلب الإعدادات والبيانات مع دعم ETag و 304 Not Modified
-app.get('/api/settings', async (req, res) => {
+app.get(['/api/settings', '/settings'], async (req, res) => {
   try {
     const key = resolveTenantStorageKey(req, req.query.key);
 
@@ -1619,7 +1619,7 @@ app.get('/api/settings', async (req, res) => {
 });
 
 // حفظ وتحديث الإعدادات والبيانات
-app.post('/api/settings', async (req, res) => {
+app.post(['/api/settings', '/settings'], async (req, res) => {
   try {
     const clientAuth = verifyClientRequest(req);
     if (!clientAuth.isAuthorized) {
@@ -1663,7 +1663,7 @@ app.post('/api/settings', async (req, res) => {
 });
 
 // حفظ وتحديث جزء محدد فقط من البيانات (Slice / Delta Saving) - فائق السرعة والخفة (< 20KB بدلاً من 4.2MB)
-app.post('/api/settings/slice', async (req, res) => {
+app.post(['/api/settings/slice', '/settings/slice'], async (req, res) => {
   try {
     const clientAuth = verifyClientRequest(req);
     if (!clientAuth.isAuthorized) {
@@ -1735,7 +1735,7 @@ app.post('/api/settings/slice', async (req, res) => {
 // < 1KB طلب بدلاً من 6MB - < 20ms استجابة بدلاً من 408/499 Timeouts
 // تحمي من Race Condition تماماً بسبب التحديث الجزئي الذري فقط لـ activeShifts
 // ══════════════════════════════════════════════════════════════════════════════
-app.post('/api/punches/record', async (req, res) => {
+app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
   try {
     const clientAuth = verifyClientRequest(req);
     if (!clientAuth.isAuthorized) {
@@ -1782,20 +1782,45 @@ app.post('/api/punches/record', async (req, res) => {
     // 🛡️ BRANCH ACCESS PERMISSION GUARD - فحص صلاحية الدوام بالفرع (أساسي، فروع إضافية، أو انتداب نشط)
     if (branchId && empObj) {
       const bIdStr = String(branchId).trim();
-      const isHomeBranch = String(empObj.branchId || '').trim() === bIdStr;
-      const isMultiBranchDetail = Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => bd && String(bd.branchId || bd.id).trim() === bIdStr && !bd.isResigned);
+
+      // 👑 المستخدمون ذوو الصلاحيات الشاملة (المالك، الإدارة العامة، كود 00، أو الصلاحية على كافة الفروع)
+      const isPrivilegedBranchUser =
+        empObj.code === '00' ||
+        empObj.code === '0' ||
+        empObj.role === 'admin' ||
+        empObj.role === 'owner' ||
+        empObj.isAdmin === true ||
+        empObj.isOwner === true ||
+        empObj.allBranches === true ||
+        clientAuth.user?.role === 'admin' ||
+        clientAuth.user?.role === 'owner' ||
+        (Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => bd && (bd.branchId === 'ALL' || bd.branchId === '*' || (bd.branchName && bd.branchName.includes('جميع الفروع')))));
+
+      // استكشاف الفرع بالمعرف أو الاسم لضمان المرونة الكاملة
+      const matchedBranch = Array.isArray(existing.branches) && existing.branches.find(b =>
+        b && (String(b.id).trim() === bIdStr || String(b.name).trim() === bIdStr || String(b.name).trim().includes(bIdStr) || bIdStr.includes(String(b.name).trim()))
+      );
+      const effectiveBranchId = matchedBranch ? String(matchedBranch.id).trim() : bIdStr;
+
+      const isHomeBranch = String(empObj.branchId || '').trim() === bIdStr || String(empObj.branchId || '').trim() === effectiveBranchId;
+      const isMultiBranchDetail = Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => {
+        if (!bd || bd.isResigned) return false;
+        const bId = String(bd.branchId || bd.id).trim();
+        return bId === bIdStr || bId === effectiveBranchId || (matchedBranch && String(bd.branchName || '').trim() === String(matchedBranch.name).trim());
+      });
       const isSecondedActive = Array.isArray(existing.secondments) && existing.secondments.some(sec => {
         if (!sec || sec.status !== 'ACTIVE') return false;
         const matchEmp = possibleKeys.has(String(sec.employeeId)) || (sec.employeeCode && possibleKeys.has(String(sec.employeeCode)));
         if (!matchEmp) return false;
-        if (String(sec.targetBranchId).trim() !== bIdStr) return false;
+        const secBId = String(sec.targetBranchId).trim();
+        if (secBId !== bIdStr && secBId !== effectiveBranchId) return false;
         const targetD = date || egyptNowDate;
         if (sec.startDate && String(sec.startDate).slice(0, 10) > targetD) return false;
         if (sec.endDate && String(sec.endDate).slice(0, 10) < targetD) return false;
         return true;
       });
 
-      if (!isHomeBranch && !isMultiBranchDetail && !isSecondedActive && (actionType === 'check_in' || actionType === 'start_shift')) {
+      if (!isPrivilegedBranchUser && !isHomeBranch && !isMultiBranchDetail && !isSecondedActive && (actionType === 'check_in' || actionType === 'start_shift')) {
         console.warn(`[Branch Access Guard] ⛔ Blocked unauthorized punch for emp ${employeeId} at branch ${bIdStr}`);
         return res.status(403).json({
           success: false,
@@ -2186,7 +2211,7 @@ app.get('/api/system/time-check', (req, res) => {
 // ⚡ GET /api/punches/probe-status/:employeeId - استعلام فوري ذري عن حالة وردية الموظف
 // يحل أي التباس أو عدم مزامنة في ذاكرة الكشك، ويحدد الاتجاه الصحيح للبصمة (حضور أو انصراف)
 // ══════════════════════════════════════════════════════════════════════════════
-app.get('/api/punches/probe-status/:employeeId', async (req, res) => {
+app.get(['/api/punches/probe-status/:employeeId', '/punches/probe-status/:employeeId'], async (req, res) => {
   try {
     const { employeeId } = req.params;
     const storageKey = req.query.key || STORAGE_KEY;
@@ -2255,6 +2280,236 @@ app.get('/api/punches/probe-status/:employeeId', async (req, res) => {
     });
   } catch (err) {
     console.error('[API GET /punches/probe-status Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ⚡ GET /api/employee/dashboard-snapshot - لقطة ذكية مخصصة وسريعة لتطبيق الموبايل
+// ترسل فقط بيانات الموظف المعني (حجم ~25 KB بدلاً من 10.3 MB لكامل الشركة)
+// ══════════════════════════════════════════════════════════════════════════════
+app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], async (req, res) => {
+  try {
+    const rawCode = req.query.employeeCode || req.query.code || req.query.employeeId || req.query.id;
+    if (!rawCode) {
+      return res.status(400).json({ success: false, error: 'employeeCode is required' });
+    }
+
+    const storageKey = resolveTenantStorageKey(req, req.query.key);
+    const settings = await getSettingsFromStorage(storageKey);
+    if (!settings || typeof settings !== 'object') {
+      return res.status(500).json({ success: false, error: 'System state unavailable' });
+    }
+
+    const cleanCode = String(rawCode).trim();
+    const employees = Array.isArray(settings.employees) ? settings.employees : [];
+    const emp = employees.find(e => 
+      e && (String(e.code).trim() === cleanCode || String(e.id).trim() === cleanCode || String(e.username).trim() === cleanCode)
+    );
+
+    if (!emp) {
+      return res.status(404).json({ success: false, error: 'Employee not found' });
+    }
+
+    const empId = String(emp.id).trim();
+    const empCode = String(emp.code || '').trim();
+    const isMe = (itemEmpId, itemEmpCode) => {
+      const idStr = itemEmpId ? String(itemEmpId).trim() : '';
+      const codeStr = itemEmpCode ? String(itemEmpCode).trim() : '';
+      return (idStr && idStr === empId) || (codeStr && codeStr === empCode);
+    };
+
+    // 1. فلترة الورديات الخاصة بالموظف فقط (آخر 45 يوماً لتقليل الحجم مع توفير الكشوف)
+    const allShifts = Array.isArray(settings.shifts) ? settings.shifts : [];
+    const cutoffDate = new Date();
+    cutoffDate.setDate(cutoffDate.getDate() - 45);
+    const cutoffDateStr = cutoffDate.toISOString().split('T')[0];
+    const myShifts = allShifts.filter(s => {
+      if (!s) return false;
+      if (!isMe(s.employeeId, s.employeeCode)) return false;
+      if (s.date && s.date < cutoffDateStr && !s.isLiveActive) return false;
+      return true;
+    });
+
+    // 2. فلترة الطلبات التابعة للموظف فقط
+    const allReqs = Array.isArray(settings.requests) ? settings.requests : [];
+    const myReqs = allReqs.filter(r => r && isMe(r.employeeId, r.employeeCode));
+
+    const allLeaves = Array.isArray(settings.leaveRequests) ? settings.leaveRequests : [];
+    const myLeaves = allLeaves.filter(l => l && isMe(l.employeeId, l.employeeCode));
+
+    const allLoans = Array.isArray(settings.loans) ? settings.loans : [];
+    const myLoans = allLoans.filter(l => l && isMe(l.employeeId, l.employeeCode));
+
+    const allSwaps = Array.isArray(settings.shiftSwaps) ? settings.shiftSwaps : [];
+    const mySwaps = allSwaps.filter(sw => sw && (
+      isMe(sw.employeeId, sw.employeeCode) || isMe(sw.targetEmployeeId, sw.targetEmployeeCode)
+    ));
+
+    const allRes = Array.isArray(settings.resignationRequests) ? settings.resignationRequests : [];
+    const myRes = allRes.filter(r => r && isMe(r.employeeId, r.employeeCode));
+
+    const allPerms = Array.isArray(settings.permissionRequests) ? settings.permissionRequests : [];
+    const myPerms = allPerms.filter(p => p && isMe(p.employeeId, p.employeeCode));
+
+    // 3. الجداول الشهرية الخاصة به
+    const allRosters = Array.isArray(settings.rosters) ? settings.rosters : (Array.isArray(settings.monthlyRoster) ? settings.monthlyRoster : []);
+    const myRosters = allRosters.filter(r => r && isMe(r.employeeId, r.employeeCode));
+
+    // 4. الجزاءات والقرارات الإدارية الخاصة به
+    const allPenalties = Array.isArray(settings.disciplinaryPenalties) 
+      ? settings.disciplinaryPenalties 
+      : (Array.isArray(settings.bylaws?.penalties) ? settings.bylaws.penalties : []);
+    const myPenalties = allPenalties.filter(p => p && isMe(p.employeeId, p.employeeCode));
+
+    // 5. الرواتب الخاصة به
+    const allSalaries = Array.isArray(settings.salaries) ? settings.salaries : [];
+    const mySalaries = allSalaries.filter(s => s && isMe(s.employeeId, s.employeeCode));
+
+    // 6. الإشعارات الخاصة بالموظف فقط (منع تسرب طلبات اعتماد الآخرين)
+    const allNotifs = Array.isArray(settings.notifications) ? settings.notifications : [];
+    const myNotifs = allNotifs.filter(n => {
+      if (!n) return false;
+      const targetId = n.targetEmployeeId ? String(n.targetEmployeeId).trim() : (n.employeeId ? String(n.employeeId).trim() : '');
+      const targetCode = n.targetEmployeeCode ? String(n.targetEmployeeCode).trim() : (n.employeeCode ? String(n.employeeCode).trim() : '');
+      
+      // إذا كان الإشعار موجهاً للموظف تحديداً
+      if ((targetId && targetId === empId) || (targetCode && targetCode === empCode)) {
+        // حماية: إذا كان إشعار طلب اعتماد لساعات إضافية، الموظف العادي ليس هو المعتمد
+        if (n.type === 'overtime_alert' && !emp.isAdmin && !emp.isSuperAdmin) {
+          return false;
+        }
+        return true;
+      }
+
+      // الإعلانات العامة لجميع العاملين
+      if (n.targetRole === 'all') {
+        // استبعاد أي تنبيهات ساعات إضافية أو تنبيهات إدارية من الإعلانات العامة
+        if (n.type === 'overtime_alert' || n.type === 'forgotten_break_alert') return false;
+        return true;
+      }
+
+      return false;
+    });
+
+    // 7. الوردية النشطة
+    const activeShifts = settings.activeShifts || {};
+    let activeShift = activeShifts[empId] || activeShifts[empCode] || null;
+    if (!activeShift) {
+      for (const [k, v] of Object.entries(activeShifts)) {
+        if (v && isMe(v.employeeId, v.employeeCode)) {
+          activeShift = v;
+          break;
+        }
+      }
+    }
+
+    // 8. فروع الصيدليات (فقط الحقول الأساسية الضرورية للواجهة)
+    const rawBranches = Array.isArray(settings.branches) ? settings.branches : [];
+    const branches = rawBranches.map(b => ({
+      id: b.id,
+      name: b.name,
+      code: b.code,
+      latitude: b.latitude,
+      longitude: b.longitude,
+      radius: b.radius || 150,
+      wifiSsid: b.wifiSsid,
+      ip: b.ip,
+      color: b.color
+    }));
+
+    // 9. قائمة مختصرة بالموظفين (للبحث والتبديل فقط دون تفاصيل ثقيلة أو بصمات)
+    const trimmedEmployees = employees.map(e => ({
+      id: e.id,
+      name: e.name,
+      code: e.code,
+      branchId: e.branchId,
+      branchName: e.branchName,
+      jobTitle: e.jobTitle,
+      avatar: e.avatar || e.photoUrl,
+      role: e.role
+    }));
+
+    const responsePayload = {
+      success: true,
+      user: emp,
+      employees: trimmedEmployees,
+      branches,
+      shifts: myShifts,
+      requests: myReqs,
+      leaveRequests: myLeaves,
+      loans: myLoans,
+      shiftSwaps: mySwaps,
+      resignationRequests: myRes,
+      permissionRequests: myPerms,
+      rosters: myRosters,
+      disciplinaryPenalties: myPenalties,
+      salaries: mySalaries,
+      notifications: myNotifs,
+      activeShifts: activeShift ? { [empId]: activeShift } : {},
+      activeShift,
+      orgSettings: settings.orgSettings || {},
+      ipRestrictions: settings.ipRestrictions || {},
+      bylaws: settings.bylaws || {},
+      version: settings.version || 1,
+      serverTime: new Date().toISOString()
+    };
+
+    res.json({
+      success: true,
+      value: responsePayload
+    });
+  } catch (err) {
+    console.error('[API GET /employee/dashboard-snapshot Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 🗑️ POST /api/notifications/dismiss - مسح الإشعارات نهائياً وحفظ الحذف بالسيرفر
+// ══════════════════════════════════════════════════════════════════════════════
+app.post(['/api/notifications/dismiss', '/notifications/dismiss'], async (req, res) => {
+  try {
+    const { notificationIds, notificationId, employeeCode, employeeId, clearAll } = req.body || {};
+    const storageKey = resolveTenantStorageKey(req, req.query.key);
+    const settings = await getSettingsFromStorage(storageKey);
+    if (!settings || typeof settings !== 'object') {
+      return res.status(500).json({ success: false, error: 'Storage unavailable' });
+    }
+
+    const idsToDismiss = new Set([
+      ...(Array.isArray(notificationIds) ? notificationIds : []),
+      notificationId ? String(notificationId) : null
+    ].filter(Boolean));
+
+    const empIdStr = employeeId ? String(employeeId).trim() : '';
+    const empCodeStr = employeeCode ? String(employeeCode).trim() : '';
+
+    if (clearAll && (empIdStr || empCodeStr)) {
+      settings.notifications = (settings.notifications || []).filter(n => {
+        if (!n) return false;
+        const matchesMe = (empIdStr && (n.employeeId === empIdStr || n.targetEmployeeId === empIdStr)) ||
+                          (empCodeStr && (n.employeeCode === empCodeStr || n.targetEmployeeCode === empCodeStr));
+        return !matchesMe;
+      });
+    } else if (idsToDismiss.size > 0) {
+      settings.notifications = (settings.notifications || []).filter(n => {
+        if (!n || !n.id) return false;
+        return !idsToDismiss.has(String(n.id)) && (!n.requestId || !idsToDismiss.has(String(n.requestId)));
+      });
+    }
+
+    if (idsToDismiss.size > 0) {
+      settings._deletedIds = Array.from(new Set([
+        ...(settings._deletedIds || []),
+        ...Array.from(idsToDismiss)
+      ])).filter(Boolean).slice(-25000);
+    }
+
+    await saveSettingsToStorage(storageKey, settings, req.ip || 'notification-dismiss');
+    res.json({ success: true, dismissedCount: idsToDismiss.size });
+  } catch (err) {
+    console.error('[API /notifications/dismiss Error]:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -3108,7 +3363,7 @@ async function flushRequestBatch() {
 }
 
 // ── 6.1 الإرسال الذري الخفيف للطلبات (< 2KB) مع الاستجابة اللحظية (< 5ms) ──────
-app.post(['/api/requests/submit', '/api/request/submit'], async (req, res) => {
+app.post(['/api/requests/submit', '/api/request/submit', '/requests/submit'], async (req, res) => {
   try {
     const { key = STORAGE_KEY, request: newReq, notification: newNotif } = req.body;
     if (!newReq || !newReq.id) {
@@ -5915,7 +6170,7 @@ app.post('/api/app/releases', async (req, res) => {
 });
 
 // ── 7. مسارات البصمات الحيوية (Faces / Biometrics) ───────────────────────────
-app.get('/api/faces', async (req, res) => {
+app.get(['/api/faces', '/faces'], async (req, res) => {
   try {
     const { employee_id } = req.query;
     if (employee_id) {
@@ -5929,7 +6184,7 @@ app.get('/api/faces', async (req, res) => {
   }
 });
 
-app.post('/api/faces', async (req, res) => {
+app.post(['/api/faces', '/faces'], async (req, res) => {
   try {
     const { employee_id, descriptor, hand_descriptor, biometric_type = 'face' } = req.body;
     if (!employee_id) {

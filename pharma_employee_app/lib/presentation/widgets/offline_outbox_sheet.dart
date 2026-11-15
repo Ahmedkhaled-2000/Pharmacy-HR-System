@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+
 import '../../core/constants/app_colors.dart';
 import '../../core/services/offline_sync_engine.dart';
 import '../../core/services/network_connectivity_service.dart';
@@ -101,7 +102,9 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
                           : 'أنت في وضع عدم الاتصال — الحركات محفوظة بأمان',
                       style: TextStyle(
                         fontSize: 12,
-                        color: isDark ? Colors.white60 : const Color(0xFF64748B),
+                        color: isDark
+                            ? Colors.white60
+                            : const Color(0xFF64748B),
                       ),
                     ),
                   ],
@@ -170,7 +173,9 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
                         ? null
                         : () async {
                             setState(() => _isSyncing = true);
-                            await OfflineSyncEngine.instance.syncAll(force: true);
+                            await OfflineSyncEngine.instance.syncAll(
+                              force: true,
+                            );
                             if (mounted) {
                               setState(() => _isSyncing = false);
                             }
@@ -194,7 +199,9 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
                           )
                         : const Icon(Icons.sync_rounded, size: 20),
                     label: Text(
-                      _isSyncing ? 'جارٍ المزامنة الآن...' : 'مزامنة الطابور فوراً',
+                      _isSyncing
+                          ? 'جارٍ المزامنة الآن...'
+                          : 'مزامنة الطابور فوراً',
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                   ),
@@ -231,13 +238,19 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
                     }
                   },
                   style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
                     side: const BorderSide(color: Color(0xFFCBD5E1)),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14),
                     ),
                   ),
-                  child: const Icon(Icons.delete_sweep_rounded, color: AppColors.danger),
+                  child: const Icon(
+                    Icons.delete_sweep_rounded,
+                    color: AppColors.danger,
+                  ),
                 ),
               ],
             ),
@@ -247,7 +260,11 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
     );
   }
 
-  Widget _buildQueueItemTile(BuildContext context, OfflineQueueItem item, bool isDark) {
+  Widget _buildQueueItemTile(
+    BuildContext context,
+    OfflineQueueItem item,
+    bool isDark,
+  ) {
     Color statusColor;
     String statusText;
     IconData statusIcon;
@@ -287,7 +304,9 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(
-              item.type == 'punch' ? Icons.access_time_rounded : Icons.description_rounded,
+              item.type == 'punch'
+                  ? Icons.access_time_rounded
+                  : Icons.description_rounded,
               color: statusColor,
               size: 20,
             ),
@@ -313,12 +332,17 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
                       '${item.timeStr} • ${item.dateStr}',
                       style: TextStyle(
                         fontSize: 11,
-                        color: isDark ? Colors.white60 : const Color(0xFF64748B),
+                        color: isDark
+                            ? Colors.white60
+                            : const Color(0xFF64748B),
                       ),
                     ),
                     const SizedBox(width: 8),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
                       decoration: BoxDecoration(
                         color: statusColor.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(6),
@@ -345,8 +369,12 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
                   const SizedBox(height: 3),
                   Text(
                     item.lastError!,
-                    style: const TextStyle(fontSize: 10, color: AppColors.danger),
-                    maxLines: 1,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: AppColors.danger,
+                      height: 1.3,
+                    ),
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
@@ -354,7 +382,11 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.delete_outline_rounded, size: 18, color: Colors.grey),
+            icon: const Icon(
+              Icons.delete_outline_rounded,
+              size: 18,
+              color: Colors.grey,
+            ),
             onPressed: () async {
               await OfflineSyncEngine.instance.deleteItem(item.id);
               if (mounted) setState(() {});
@@ -365,4 +397,3 @@ class _OfflineOutboxSheetState extends State<OfflineOutboxSheet> {
     );
   }
 }
-
