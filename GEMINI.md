@@ -33,6 +33,15 @@
 ## 3. 🕒 سجل الحالة النشطة والتعديلات الأخيرة (Active State & Recent Changelog)
 
 * **آخر الالتزامات والتحديثات البرمجية:**
+  - `Fix(ModelLoader/AbortControllerReferenceAndLiveDeployment): Fix ReferenceError on model fetching (controller is not defined), restore reliable model buffer downloads, and live VPS deployment:`
+    - **1. تشخيص واستئصال خطأ تحميل النماذج (Root Cause Resolved):**
+      - في الصورة المرفقة من الكشك الحي بفرع الصيدلية، ظهر الخطأ: `تعذر تحميل ملف النموذج (face_landmarker.task) من أي مسار: controller is not defined`.
+      - السبب: أثناء تحسين مهلة الاتصال في [src/utils/modelBufferLoader.js](file:///i:/Project/HR%20last/HR%20New/src/utils/modelBufferLoader.js)، سقط تعريف `const controller = new AbortController();` قبل استدعاء `controller.abort()`.
+      - تم الإصلاح الفوري والآمن: تعريف `const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;` مع حماية `signal` و `clearTimeout`.
+    - **2. التحقق الشامل والنشر على الإنتاج:**
+      - اجتياز اختبارات الرصانة الحسابية الـ 41 كاملة: `scripts/test_calculation_engines_rigor.mjs` (41 / 41 PASSED).
+      - بناء حزمة الإنتاج Vite بنجاح (`dist/assets/index-C2ZW6nAp.js`).
+      - نشر حزمة الويب إلى `/var/www/pharmacy_frontend` وإعادة تحميل Nginx على سيرفر الإنتاج بنجاح.
   - `Perf(BiometricKiosk/ZeroRootReRender-AdaptivePresenceGating-ZeroGC-FastPathWASM-LiveDeployment): Complete High-Performance Overhaul of Biometric Kiosk, Eradication of UI Freezing, Adaptive Face Inference Scheduler, Zero-GC Singletons, Fast-Path WebAssembly, and Live VPS Production Deployment:`
     - **1. عزل الساعة الرقمية والقضاء على إعادة رسم المكون الجذري (Zero Root Re-render Architecture):**
       - إنشاء المكون المعزول [src/components/kiosk/KioskDigitalClock.jsx](file:///i:/Project/HR%20last/HR%20New/src/components/kiosk/KioskDigitalClock.jsx) المغلف بـ `React.memo` ليدير تحديث الوقت والثواني داخلياً.

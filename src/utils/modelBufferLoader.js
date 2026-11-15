@@ -186,19 +186,20 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
     try {
       console.log(`🌐 [ModelLoader] Fetching ${fileName} from: ${url}`);
       
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const isRemote = url.startsWith('http') && typeof window !== 'undefined' && !url.includes(window.location.host);
-      const timeoutMs = isRemote ? 15000 : 6000;
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const timeoutMs = isRemote ? 15000 : 8000;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
       const response = await fetch(url, {
         method: 'GET',
-        signal: controller.signal,
+        signal: controller ? controller.signal : undefined,
         cache: 'default',
         headers: {
           'Accept': 'application/octet-stream,application/wasm,*/*'
         }
       });
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
 
       if (!response.ok) {
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
