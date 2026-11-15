@@ -10,6 +10,7 @@ import { normalizeDigits, getRealTodayStr } from '../../utils/formatters';
 import { getActiveShortcuts, matchesShortcutEvent } from '../../utils/shortcutsConfig';
 import { apiSubmitRequestAtomic, apiFetchFaces } from '../../utils/apiClient';
 import { enqueueNewRequest } from '../../utils/syncEngine';
+import { setInMemoryFaceDescriptor } from '../../utils/faceStorage';
 
 // ⚡ التحميل الكسول المعزول لواجهة التحقق الحيوي لتسريع تحميل شاشة الكشك الأولية لأقل من 0.1 ثانية
 const FaceVerificationOverlay = React.lazy(() => import('../attendance/FaceVerificationOverlay'));
@@ -33,6 +34,7 @@ import {
 import { subscribeToPunchRecorded } from '../../utils/socketClient';
 import { playFingerprintChime, speakKioskPrompt } from '../../hooks/useAudio';
 import { calcRawDurationMinutes, calculateShiftMetrics } from '../../utils/workHoursEngine';
+import KioskDigitalClock from './KioskDigitalClock';
 import '../../kiosk-modern.css';
 
 export default function ElectronicKioskView({
@@ -49,7 +51,6 @@ export default function ElectronicKioskView({
   const uiContext = useOptionalUI();
   const { kioskConfirmModal } = uiContext || {};
   const { orgSettings = {}, employees = [], ipRestrictions = {} } = state || {};
-  const [now, setNow] = useState(() => getCalibratedNow().calibratedEpoch);
   const [isExecutingPunch, setIsExecutingPunch] = useState(false);
   const [currentIp, setCurrentIp] = useState('');
   const [authStatus, setAuthStatus] = useState({ isAuthorized: true });
@@ -457,11 +458,6 @@ export default function ElectronicKioskView({
   // تحديد الوردية النشطة: فقط إذا كانت الوردية مفتوحة حقاً وبدون تسجيل انصراف
   const activeShift = verifiedActiveShift || empOpenShift || null;
 
-  useEffect(() => {
-    const timer = setInterval(() => setNow(getCalibratedNow().calibratedEpoch), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   // ── محرك توفير الطاقة الذكي (Green Kiosk Engine) ──
   useEffect(() => {
     if (!greenKioskEnergySaverEnabled) {
@@ -535,6 +531,12 @@ export default function ElectronicKioskView({
           }
         });
 
+        facesList.forEach(item => {
+          if (item.employeeId && item.descriptor) {
+            setInMemoryFaceDescriptor(item.employeeId, item.descriptor);
+          }
+        });
+
         enrolledFaceDescriptorsRef.current = facesList;
       } catch (err) {
         console.warn('[ZeroTouch] Load descriptors note:', err);
@@ -593,30 +595,61 @@ export default function ElectronicKioskView({
     };
   }, [zeroTouchKioskEnabled]);
 
-  // ── حلقة التعرف التلقائي الصامت الذكية (Zero-Touch Autonomous Loop) ──
+  // ── حلقة التعرف التلقائي الصامت الذكية التكيفية (Adaptive Zero-Touch Autonomous Loop) ──
   useEffect(() => {
     if (!zeroTouchKioskEnabled || !zeroTouchActive) return;
 
-    const intervalTime = isGreenKioskDimmed ? 2200 : 450;
+    let timerId = null;
+    let isCancelled = false;
 
-    const intervalId = setInterval(async () => {
-      if (isEvaluatingFaceRef.current || isExecutingPunch) return;
-      if (activeAction || blockedStatusModal || pendingDirectiveModal || showOutboxModal) return;
-      if (inputCode.trim().length > 0) return;
+    const evaluateNextFrame = async () => {
+      if (isCancelled) return;
+
+      // أولوية مطلقة للموظف: إذا كان هناك تفاعل بشري (نقر، لوحة مفاتيح، نوافذ مفتوحة)، نؤجل المعالجة لضمان 0ms تأخير
+      if (
+        isEvaluatingFaceRef.current ||
+        isExecutingPunch ||
+        activeAction ||
+        blockedStatusModal ||
+        pendingDirectiveModal ||
+        showOutboxModal ||
+        inputCode.trim().length > 0
+      ) {
+        if (!isCancelled) timerId = setTimeout(evaluateNextFrame, 800);
+        return;
+      }
 
       const video = zeroTouchVideoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+      if (!video || video.readyState < 2 || video.videoWidth === 0) {
+        if (!isCancelled) timerId = setTimeout(evaluateNextFrame, 1000);
+        return;
+      }
 
       const enrolled = enrolledFaceDescriptorsRef.current;
-      if (!enrolled || enrolled.length === 0) return;
+      if (!enrolled || enrolled.length === 0) {
+        if (!isCancelled) timerId = setTimeout(evaluateNextFrame, 1500);
+        return;
+      }
 
+      let nextDelay = isGreenKioskDimmed ? 2200 : 1000; // الافتراضي: استطلاع هادئ وموفر للطاقة
       isEvaluatingFaceRef.current = true;
+
       try {
+        // تسليم مجهري للـ Event Loop لضمان معالجة نقرات الأزرار فورياً دون أي إحساس بالتعليق
+        await new Promise(r => setTimeout(r, 0));
+        if (isCancelled) return;
+
         const { getFaceEmbedding, compareFaces } = await getFaceEngineModule();
         const result = await getFaceEmbedding(video);
+
         if (!result || result.error || !result.descriptor) {
+          // لم يتم رصد وجه: نبقى في وضع السكون الهادئ (1000ms) لتوفير طاقة المعالج 100%
+          nextDelay = isGreenKioskDimmed ? 2200 : 1000;
           return;
         }
+
+        // تم رصد وجه: رفع التردد إلى (350ms) لسرعة الالتقاط والمطابقة الفورية
+        nextDelay = 350;
 
         // إيقاظ الشاشة فوراً عند اقتراب أي وجه إذا كانت في وضع توفير الطاقة
         if (isGreenKioskDimmed) {
@@ -644,6 +677,7 @@ export default function ElectronicKioskView({
           // درع منع التكرار العشوائي (Anti-bounce): 15 ثانية لكل موظف
           const lastPunchTime = lastAutoPunchTimesRef.current.get(empId) || 0;
           if (nowMs - lastPunchTime < 15000) {
+            nextDelay = 1200;
             return;
           }
 
@@ -679,6 +713,7 @@ export default function ElectronicKioskView({
                 similarity: Math.round(highestSim)
               });
               lastAutoPunchTimesRef.current.set(empId, nowMs);
+              nextDelay = 2000;
               return;
             }
 
@@ -743,19 +778,32 @@ export default function ElectronicKioskView({
               date: dateStr,
               similarity: Math.round(highestSim)
             });
+
+            nextDelay = 2500; // فترة راحة بعد اعتماد البصمة
           } catch (punchErr) {
             console.error('[ZeroTouch] Punch execution error:', punchErr);
+            nextDelay = 1500;
           } finally {
             setTimeout(() => setIsExecutingPunch(false), 800);
           }
         }
       } catch (err) {
+        nextDelay = 1200;
       } finally {
         isEvaluatingFaceRef.current = false;
+        if (!isCancelled) {
+          timerId = setTimeout(evaluateNextFrame, nextDelay);
+        }
       }
-    }, intervalTime);
+    };
 
-    return () => clearInterval(intervalId);
+    timerId = setTimeout(evaluateNextFrame, 600);
+
+    return () => {
+      isCancelled = true;
+      if (timerId) clearTimeout(timerId);
+      isEvaluatingFaceRef.current = false;
+    };
   }, [zeroTouchKioskEnabled, zeroTouchActive, isGreenKioskDimmed, isExecutingPunch, activeAction, blockedStatusModal, pendingDirectiveModal, showOutboxModal, inputCode, kioskMatchThreshold, kioskVoiceGreetingEnabled, state?.activeShifts, startShift, stopShift, resumeShift]);
 
   const [bypassedAuth, setBypassedAuth] = useState(() => {
@@ -910,7 +958,13 @@ export default function ElectronicKioskView({
         defaultBranchId = String(emp.branchId || '');
       }
       setSelectedBranchId(defaultBranchId);
-      setMatchedEmp(emp);
+      const enrolledMatch = (enrolledFaceDescriptorsRef.current || []).find(item =>
+        String(item.employeeId) === String(emp.id) || (emp.code && String(item.employee?.code) === String(emp.code))
+      );
+      const empWithDescriptor = (enrolledMatch?.descriptor && !emp.face_descriptor)
+        ? { ...emp, face_descriptor: enrolledMatch.descriptor }
+        : emp;
+      setMatchedEmp(empWithDescriptor);
 
       // Check if there is an active unconfirmed directive requiring kiosk confirmation
       // 1. Admin Directives (Higher Management)
@@ -2188,35 +2242,7 @@ export default function ElectronicKioskView({
             </div>
           )}
           <div>
-            <h1
-              className="kiosk-clock-main"
-              style={{
-                fontFamily: 'Cairo, sans-serif',
-                fontSize: 'clamp(2.8rem, 8vw, 4.2rem)',
-                fontWeight: 900,
-                letterSpacing: '1px',
-                background: 'linear-gradient(135deg, #0f172a 0%, #0d9488 100%)',
-                WebkitBackgroundClip: 'text',
-                WebkitTextFillColor: 'transparent',
-                margin: 0,
-                lineHeight: 1.1,
-                direction: 'ltr',
-                display: 'inline-block'
-              }}
-            >
-              {new Date(now).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-            </h1>
-            <div
-              className="kiosk-date-sub"
-              style={{
-                fontSize: 'clamp(1rem, 3.5vw, 1.25rem)',
-                color: '#059669',
-                fontWeight: 700,
-                fontFamily: 'Tajawal, sans-serif'
-              }}
-            >
-              {new Date(now).toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
-            </div>
+            <KioskDigitalClock />
           </div>
           <div style={{ color: '#64748B', fontSize: '0.9rem', fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <span>{orgSettings?.orgName || 'منصة الحضور الإلكترونية'}</span>

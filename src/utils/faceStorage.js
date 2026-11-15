@@ -30,16 +30,40 @@ export async function saveFaceDescriptor(employeeId, descriptorArray) {
   }
 }
 
+const inMemoryDescriptorCache = new Map();
+
 /**
- * جلب بصمة وجه الموظف من MariaDB
+ * حفظ بصمة في الذاكرة السريعة (0ms Fast-Path)
+ */
+export function setInMemoryFaceDescriptor(employeeId, descriptor) {
+  if (employeeId && descriptor) {
+    inMemoryDescriptorCache.set(String(employeeId), descriptor);
+  }
+}
+
+/**
+ * جلب بصمة من الذاكرة السريعة دون أي طلب شبكي
+ */
+export function getInMemoryFaceDescriptor(employeeId) {
+  if (!employeeId) return null;
+  return inMemoryDescriptorCache.get(String(employeeId)) || null;
+}
+
+/**
+ * جلب بصمة وجه الموظف من MariaDB أو الكاش اللحظي
  * @param {string} employeeId - معرّف الموظف
  * @returns {Float32Array|null} - مصفوفة بصمة الوجه أو null
  */
 export async function loadFaceDescriptor(employeeId) {
   try {
+    const cached = getInMemoryFaceDescriptor(employeeId);
+    if (cached) return cached;
+
     const data = await apiFetchFaces(employeeId);
     if (data && data.descriptor) {
-      return new Float32Array(data.descriptor);
+      const desc = new Float32Array(data.descriptor);
+      setInMemoryFaceDescriptor(employeeId, desc);
+      return desc;
     }
     return null;
   } catch (err) {

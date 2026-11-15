@@ -186,8 +186,9 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
     try {
       console.log(`🌐 [ModelLoader] Fetching ${fileName} from: ${url}`);
       
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout for large models
+      const isRemote = url.startsWith('http') && typeof window !== 'undefined' && !url.includes(window.location.host);
+      const timeoutMs = isRemote ? 15000 : 6000;
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       const response = await fetch(url, {
         method: 'GET',

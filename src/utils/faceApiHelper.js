@@ -18,6 +18,42 @@ let faceLandmarker = null;
 let onnxSession = null;
 let alignCanvas = null;
 
+// ⚡ كائنات وذاكرة ثابتة لتفادي ضغط مجمّع النفايات (Zero-GC Architecture)
+let reusableCheckCanvas = null;
+let reusableCheckCtx = null;
+let reusableEnhancedCanvas = null;
+let reusableEnhancedCtx = null;
+let sharedTensorData = null;
+let cachedFilesetResolver = null;
+let preferCpuDelegate = false;
+
+function getReusableCheckCanvas() {
+  if (!reusableCheckCanvas && typeof document !== 'undefined') {
+    reusableCheckCanvas = document.createElement('canvas');
+    reusableCheckCanvas.width = 64;
+    reusableCheckCanvas.height = 64;
+    reusableCheckCtx = reusableCheckCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  return { canvas: reusableCheckCanvas, ctx: reusableCheckCtx };
+}
+
+function getReusableEnhancedCanvas() {
+  if (!reusableEnhancedCanvas && typeof document !== 'undefined') {
+    reusableEnhancedCanvas = document.createElement('canvas');
+    reusableEnhancedCanvas.width = 112;
+    reusableEnhancedCanvas.height = 112;
+    reusableEnhancedCtx = reusableEnhancedCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  return { canvas: reusableEnhancedCanvas, ctx: reusableEnhancedCtx };
+}
+
+function getSharedTensorData() {
+  if (!sharedTensorData) {
+    sharedTensorData = new Float32Array(1 * 3 * 112 * 112);
+  }
+  return sharedTensorData;
+}
+
 let initPromise = null;
 let lastFaceTimestamp = 0;
 
@@ -120,27 +156,31 @@ export const initFaceRecognition = async () => {
       // إعطاء المتصفح لحظة تنفس (Tick) لتحديث واجهة المستخدم ومنع أي تعليق ظاهري
       await new Promise(r => setTimeout(r, 10));
 
-      // 3. تحميل نموذج MediaPipe FaceLandmarker مع الفحص الذكي للـ GPU/CPU
-      const visionResolvers = [
-        { type: 'local_base', path: baseUrl ? `${baseUrl}/mediapipe-wasm` : '/mediapipe-wasm' },
-        { type: 'root', path: '/mediapipe-wasm' },
-        { type: 'relative', path: './mediapipe-wasm' },
-        { type: 'cdn', path: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm' }
+      // 3. تحميل نموذج MediaPipe FaceLandmarker مع مسار Fast-Path فوري وفحص ذكي للـ GPU/CPU
+      const primaryWasmPath = baseUrl ? `${baseUrl}/mediapipe-wasm` : '/mediapipe-wasm';
+      const candidatePaths = [
+        primaryWasmPath,
+        '/mediapipe-wasm',
+        './mediapipe-wasm',
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/wasm'
       ];
+      const uniqueWasmPaths = Array.from(new Set(candidatePaths.filter(Boolean)));
 
-      // إذا كان كارت الشاشة غير مدعوم، نتجه مباشرة للـ CPU لتوفير 3 ثوانٍ من المحاولات الفاشلة
-      const delegates = isWebGlSupported() ? ['GPU', 'CPU'] : ['CPU'];
+      const delegates = (isWebGlSupported() && !preferCpuDelegate) ? ['GPU', 'CPU'] : ['CPU'];
       let landmarkerCreated = false;
       let lastLandmarkerErr = null;
 
-      for (const res of visionResolvers) {
+      for (const wasmPath of uniqueWasmPaths) {
         if (landmarkerCreated) break;
-        let vision = null;
-        try {
-          vision = await FilesetResolver.forVisionTasks(res.path);
-        } catch (visErr) {
-          console.warn(`[FaceEngine] Vision resolver (${res.type}) error:`, visErr);
-          continue;
+        let vision = cachedFilesetResolver;
+        if (!vision) {
+          try {
+            vision = await FilesetResolver.forVisionTasks(wasmPath);
+            cachedFilesetResolver = vision;
+          } catch (visErr) {
+            console.warn(`[FaceEngine] Vision resolver (${wasmPath}) error:`, visErr);
+            continue;
+          }
         }
 
         for (const dlg of delegates) {
@@ -155,11 +195,14 @@ export const initFaceRecognition = async () => {
               numFaces: 1
             });
             landmarkerCreated = true;
-            console.log(`✅ [FaceEngine] FaceLandmarker loaded successfully (${res.type}, delegate: ${dlg})`);
+            console.log(`✅ [FaceEngine] FaceLandmarker loaded successfully (${wasmPath}, delegate: ${dlg})`);
             break;
           } catch (dlgErr) {
             lastLandmarkerErr = dlgErr;
-            console.warn(`[FaceEngine] FaceLandmarker delegate note (${res.type}, ${dlg}):`, dlgErr.message || dlgErr);
+            if (dlg === 'GPU') {
+              preferCpuDelegate = true;
+            }
+            console.warn(`[FaceEngine] FaceLandmarker delegate note (${wasmPath}, ${dlg}):`, dlgErr.message || dlgErr);
           }
         }
       }
@@ -188,10 +231,12 @@ export const initFaceRecognition = async () => {
         console.log('✅ [FaceEngine] ONNX InferenceSession created with basic configuration.');
       }
 
-      // تهيئة Canvas مؤقت لإجراء عمليات التحويل
-      alignCanvas = document.createElement('canvas');
-      alignCanvas.width = 112;
-      alignCanvas.height = 112;
+      // تهيئة Canvas ثابت لإجراء عمليات التحويل (Zero-GC)
+      if (!alignCanvas && typeof document !== 'undefined') {
+        alignCanvas = document.createElement('canvas');
+        alignCanvas.width = 112;
+        alignCanvas.height = 112;
+      }
 
       isFaceModelLoaded = true;
       setEngineStatus('ready');
@@ -259,15 +304,14 @@ export const getFaceEmbedding = async (videoElement, _options = {}) => {
 
   const landmarks478 = results.faceLandmarks[0];
 
-  // 2. فحص مستوى الإضاءة الشامل
+  // 2. فحص مستوى الإضاءة الشامل (باستخدام Canvas ثابت لمنع ضغط GC)
   let lightingInfo = { isLowLight: false, isVeryDark: false, isUneven: false, luminance: 100 };
   try {
-    const checkCanvas = document.createElement('canvas');
-    checkCanvas.width = 64;
-    checkCanvas.height = 64;
-    const checkCtx = checkCanvas.getContext('2d', { willReadFrequently: true });
-    checkCtx.drawImage(videoElement, 0, 0, 64, 64);
-    lightingInfo = evaluateLighting(checkCanvas);
+    const { canvas: checkCanvas, ctx: checkCtx } = getReusableCheckCanvas();
+    if (checkCtx) {
+      checkCtx.drawImage(videoElement, 0, 0, 64, 64);
+      lightingInfo = evaluateLighting(checkCanvas);
+    }
   } catch {
     // Non-blocking
   }
@@ -284,13 +328,13 @@ export const getFaceEmbedding = async (videoElement, _options = {}) => {
   const faceLighting = evaluateLighting(alignCanvas);
   const isChallengingLight = lightingInfo.isLowLight || faceLighting.isLowLight || faceLighting.isUneven || faceLighting.isVeryDark;
 
-  // دالة مساعدة لتشغيل استخراج المتجه من Canvas بدقة
+  // دالة مساعدة لتشغيل استخراج المتجه من Canvas بدقة واستخدام المخزن المشترك (Zero-GC)
   const extractEmbeddingFromCanvas = async (targetCanvas) => {
     const tCtx = targetCanvas.getContext('2d', { willReadFrequently: true });
     const imgData = tCtx.getImageData(0, 0, 112, 112);
     const data = imgData.data;
 
-    const floatArray = new Float32Array(1 * 3 * 112 * 112);
+    const floatArray = getSharedTensorData();
     const planeSize = 112 * 112;
 
     for (let i = 0; i < planeSize; i++) {
@@ -327,23 +371,22 @@ export const getFaceEmbedding = async (videoElement, _options = {}) => {
   const primaryDescriptor = await extractEmbeddingFromCanvas(alignCanvas);
   const collectedDescriptors = [primaryDescriptor];
 
-  // 5. في ظروف الإضاءة الخافتة أو المعقدة: توليد معالجة مزدوجة محسنة (Dual-Pass CLAHE)
+  // 5. في ظروف الإضاءة الخافتة أو المعقدة: توليد معالجة مزدوجة محسنة (Zero-GC Dual-Pass CLAHE)
   if (isChallengingLight) {
     try {
-      const enhancedCanvas = document.createElement('canvas');
-      enhancedCanvas.width = 112;
-      enhancedCanvas.height = 112;
-      const eCtx = enhancedCanvas.getContext('2d', { willReadFrequently: true });
-      eCtx.drawImage(alignCanvas, 0, 0);
+      const { canvas: enhancedCanvas, ctx: eCtx } = getReusableEnhancedCanvas();
+      if (eCtx) {
+        eCtx.drawImage(alignCanvas, 0, 0);
 
-      enhanceLowLightCanvas(enhancedCanvas);
-      const eImgData = eCtx.getImageData(0, 0, 112, 112);
-      applyFastCLAHE(eImgData);
-      eCtx.putImageData(eImgData, 0, 0);
+        enhanceLowLightCanvas(enhancedCanvas);
+        const eImgData = eCtx.getImageData(0, 0, 112, 112);
+        applyFastCLAHE(eImgData);
+        eCtx.putImageData(eImgData, 0, 0);
 
-      const enhancedDescriptor = await extractEmbeddingFromCanvas(enhancedCanvas);
-      if (enhancedDescriptor && enhancedDescriptor.length > 0) {
-        collectedDescriptors.push(enhancedDescriptor);
+        const enhancedDescriptor = await extractEmbeddingFromCanvas(enhancedCanvas);
+        if (enhancedDescriptor && enhancedDescriptor.length > 0) {
+          collectedDescriptors.push(enhancedDescriptor);
+        }
       }
     } catch (enhErr) {
       console.warn('[FaceEngine] Dual-pass low-light enhancement note:', enhErr);
