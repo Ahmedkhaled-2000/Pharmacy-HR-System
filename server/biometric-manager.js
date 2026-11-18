@@ -568,6 +568,26 @@ export async function initBiometricTables(db) {
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
+
+      -- 11. جدول سجل تاريخ تغيير أرقام البصمة والترحيل الذري (Biometric PIN Migration & Audit Ledger)
+      CREATE TABLE IF NOT EXISTS public.biometric_pin_history (
+          id BIGSERIAL PRIMARY KEY,
+          company_id VARCHAR(50) NOT NULL DEFAULT 'comp_primary_default',
+          device_serial VARCHAR(100),
+          employee_id VARCHAR(100),
+          employee_name VARCHAR(255),
+          old_pin VARCHAR(50) NOT NULL,
+          new_pin VARCHAR(50) NOT NULL,
+          changed_by VARCHAR(100) DEFAULT 'ADMIN',
+          reason VARCHAR(255) DEFAULT 'User edited PIN on machine',
+          replicated_devices TEXT[],
+          templates_migrated INT DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_bio_pin_hist_emp ON public.biometric_pin_history (company_id, employee_id);
+      CREATE INDEX IF NOT EXISTS idx_bio_pin_hist_old_pin ON public.biometric_pin_history (company_id, old_pin);
+      CREATE INDEX IF NOT EXISTS idx_bio_pin_hist_new_pin ON public.biometric_pin_history (company_id, new_pin);
+
       INSERT INTO public.biometric_time_settings (id, mode, timezone_offset)
       VALUES ('default', 'winter', 2)
       ON CONFLICT (id) DO NOTHING;
@@ -3002,6 +3022,23 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           matchedEmpId = profilesMap.get(pin) || null;
         }
 
+        // 2.5 فحص سجل تاريخ تغيير أرقام البصمة لربط البصمات الواردة بالأرقام القديمة (Historical Punch Ledger)
+        if (!matchedEmpId) {
+          try {
+            const histMatchQ = await db.query(
+              `SELECT employee_id, employee_name FROM public.biometric_pin_history 
+               WHERE (old_pin = $1 OR trim(leading '0' from old_pin) = trim(leading '0' from $1)) 
+                 AND company_id = $2 
+               ORDER BY created_at DESC LIMIT 1`,
+              [pin, compCtx.companyId]
+            );
+            if (histMatchQ.rows?.[0]) {
+              matchedEmpId = histMatchQ.rows[0].employee_id;
+              matchedEmpName = histMatchQ.rows[0].employee_name;
+            }
+          } catch (histErr) { /* intentional safe fallback */ }
+        }
+
         // 3. إذا لم يوجد في جدول الربط، فحص قائمة الموظفين في الـ HR
         let matchedEmpObj = null;
         if (!matchedEmpId) {
@@ -4327,6 +4364,28 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
                     }).catch(e => console.warn('[Time Sync WhatsApp Warn]:', e.message));
                   }
                 }
+
+                // 👥 فحص وتأكيد تطبيق أوامر ترحيل المستخدمين أو البصمات (User Migration & Re-indexing ACK)
+                if (cmdRow && (
+                  cmdRow.command_type === 'USER_UPDATE' || 
+                  cmdRow.command_type === 'USER_MIGRATE_DELETE_OLD' || 
+                  cmdRow.command_type === 'FP_REINDEX' || 
+                  cmdRow.command_type === 'FACE_REINDEX' ||
+                  String(cmdRow.command_text).includes('DATA UPDATE USERINFO') ||
+                  String(cmdRow.command_text).includes('DATA DELETE USERINFO')
+                )) {
+                  try {
+                    await db.query(
+                      `UPDATE public.biometric_device_users 
+                       SET sync_status = 'SYNCED', last_synced_at = CURRENT_TIMESTAMP 
+                       WHERE device_serial = $1 AND (sync_status = 'MIGRATED' OR sync_status = 'QUEUED')`,
+                      [sn]
+                    );
+                    io.emit('biometric:device_users_updated', { serialNumber: sn });
+                  } catch (uSyncErr) {
+                    console.warn('[User Sync Status ACK Warn]:', uSyncErr.message);
+                  }
+                }
               } catch (timeAckErr) {
                 console.warn('[Time Sync ACK Handler Warn]:', timeAckErr.message);
               }
@@ -5556,12 +5615,12 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           const lastHb = dev.last_heartbeat ? new Date(dev.last_heartbeat).getTime() : 0;
           const isOnline = (nowMs - lastHb) < 180000; // متصل خلال آخر 3 دقائق
 
-          // 1. أمر استخراج سجلات الحركات من الذاكرة الفلاشية للفترة المحددة
-          const cmdAttLog = `DATA QUERY ATTLOG StartTime=${startDate} 00:00:00\tEndTime=${endDate} 23:59:59`;
-          queueDeviceCommand(sn, cmdAttLog, 'QUERY_ATTLOG');
+          // 1. أمر استخراج سجلات الحركات من الذاكرة الفلاشية عبر بروتوكول ZKTeco ADMS
+          queueDeviceCommand(sn, 'DATA QUERY ATTLOG', 'QUERY_ATTLOG');
           
           // 2. أمر فحص وتحديث مخزن الحركات وإجباره على التزامن اللحظي
           queueDeviceCommand(sn, 'CHECK', 'DEVICE_CHECK');
+          deviceSyncStampRequests.set(sn, true);
 
           // 3. فحص الاتصال المباشر عبر TCP 4370 إذا كان هناك IP متاح
           if (dev.ip_address) {
@@ -5643,9 +5702,43 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       }
 
       if (employeeId !== 'ALL') {
-        sql += ` AND p.employee_id = $${pIdx}`;
-        params.push(employeeId);
-        pIdx++;
+        const empPinsSet = new Set();
+        try {
+          const pinRes = await Promise.all([
+            db.query('SELECT device_user_pin FROM public.employee_biometric_profiles WHERE employee_id = $1', [employeeId]),
+            db.query('SELECT device_user_pin FROM public.employee_branch_pins WHERE employee_id = $1', [employeeId]),
+            db.query('SELECT old_pin, new_pin FROM public.biometric_pin_history WHERE employee_id = $1', [employeeId]),
+            db.query('SELECT device_user_pin FROM public.biometric_device_users WHERE employee_id = $1', [employeeId])
+          ]);
+          pinRes[0].rows?.forEach(r => empPinsSet.add(String(r.device_user_pin).trim()));
+          pinRes[1].rows?.forEach(r => empPinsSet.add(String(r.device_user_pin).trim()));
+          pinRes[2].rows?.forEach(r => {
+            if (r.old_pin) empPinsSet.add(String(r.old_pin).trim());
+            if (r.new_pin) empPinsSet.add(String(r.new_pin).trim());
+          });
+          pinRes[3].rows?.forEach(r => empPinsSet.add(String(r.device_user_pin).trim()));
+        } catch (pinErr) {
+          console.warn('[Punches Query Pin Resolution Warn]:', pinErr.message);
+        }
+
+        try {
+          const stateSnap = await getSettingsFromStorage(STORAGE_KEY).catch(() => null);
+          const emps = Array.isArray(stateSnap?.employees) ? stateSnap.employees : [];
+          const curEmp = emps.find(e => String(e.id) === String(employeeId));
+          if (curEmp?.code) empPinsSet.add(String(curEmp.code).trim());
+          if (curEmp?.biometricPin) empPinsSet.add(String(curEmp.biometricPin).trim());
+        } catch (_) {}
+
+        const resolvedPins = [...empPinsSet].filter(Boolean);
+        if (resolvedPins.length > 0) {
+          sql += ` AND (p.employee_id = $${pIdx} OR p.device_user_pin = ANY($${pIdx + 1}))`;
+          params.push(employeeId, resolvedPins);
+          pIdx += 2;
+        } else {
+          sql += ` AND p.employee_id = $${pIdx}`;
+          params.push(employeeId);
+          pIdx++;
+        }
       }
 
       if (punchType !== 'ALL') {
@@ -5666,10 +5759,17 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const branchMap = new Map(branches.map(b => [String(b.id), b]));
 
       let punches = (rawPunchesRes.rows || []).map(r => {
-        const emp = empMap.get(String(r.employee_id));
-        const b = branchMap.get(String(r.branch_id));
+        let emp = r.employee_id ? empMap.get(String(r.employee_id)) : null;
+        if (!emp && employeeId !== 'ALL') {
+          emp = empMap.get(String(employeeId));
+        }
+        if (!emp && r.device_user_pin) {
+          emp = employees.find(e => String(e.code) === String(r.device_user_pin) || String(e.biometricPin) === String(r.device_user_pin));
+        }
+        const b = (r.branch_id ? branchMap.get(String(r.branch_id)) : null) || (emp?.branchId ? branchMap.get(String(emp.branchId)) : null);
         return {
           ...r,
+          employee_id: r.employee_id || emp?.id || null,
           employee_name: r.employee_name || emp?.name || 'موظف غير معرف',
           employee_code: emp?.code || r.device_user_pin || '',
           job_title: emp?.jobTitle || '',
@@ -6138,38 +6238,298 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 11. تحديث مستخدم على جهاز البصمة (الاسم، الصلاحية، نمط التوثيق، الباسورد)
+  // 11. تحديث أو ترحيل مستخدم على جهاز البصمة مع إعادة ربط البصمات الحيوية عتادياً
   app.post('/api/biometrics/devices/:serialNumber/users/update', async (req, res) => {
     try {
       const { serialNumber } = req.params;
-      const { pin, name, privilege = 0, verifyMode = 0, password = '', card = '', employeeId, nameMode = 'english' } = parseReqBody(req);
+      const { 
+        pin, 
+        originalPin, 
+        name, 
+        privilege = 0, 
+        verifyMode = 0, 
+        password = '', 
+        card = '', 
+        cardNumber = '', 
+        employeeId, 
+        nameMode = 'english',
+        replicateAllDevices = false 
+      } = parseReqBody(req);
       if (!pin) return res.status(400).json({ success: false, error: 'رقم الـ PIN مطلوب' });
+
+      const finalCard = card || cardNumber || '';
+      const cleanNewPin = String(pin).trim();
+      const cleanOriginalPin = (originalPin !== undefined && originalPin !== null && String(originalPin).trim() !== '')
+        ? String(originalPin).trim()
+        : cleanNewPin;
+      const isPinMigrating = cleanOriginalPin && cleanOriginalPin !== cleanNewPin;
 
       const rawCleanName = (name || '').replace(/[\r\n\t]/g, ' ').trim();
       const screenName = nameMode === 'arabic'
         ? rawCleanName.slice(0, 24)
         : (transliterateArabicToEnglish(rawCleanName) || rawCleanName).slice(0, 24);
 
-      const cmd = `C:${Date.now()}:DATA UPDATE USERINFO PIN=${pin}\tName=${screenName}\tPri=${privilege}\tPasswd=${password}\tCard=${card}\tGrp=1\tTZ=0000000100000000\tVerify=${verifyMode}`;
-      queueDeviceCommand(serialNumber, cmd, 'USER_UPDATE');
+      const ctx = getBiometricTenantContext(req);
+      const compId = ctx.companyId || (await getCompanyIdFromDevice(serialNumber, db)) || 'comp_primary_default';
 
-      await db.query(
-        `INSERT INTO public.biometric_device_users 
-         (device_serial, employee_id, device_user_pin, display_name, privilege, verify_mode, card_number, device_password, is_active, sync_status, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, 'QUEUED', CURRENT_TIMESTAMP)
-         ON CONFLICT (device_serial, device_user_pin) DO UPDATE SET
-           display_name = EXCLUDED.display_name,
-           employee_id = COALESCE(EXCLUDED.employee_id, public.biometric_device_users.employee_id),
-           privilege = EXCLUDED.privilege,
-           verify_mode = EXCLUDED.verify_mode,
-           card_number = EXCLUDED.card_number,
-           device_password = EXCLUDED.device_password,
-           sync_status = 'QUEUED',
-           updated_at = CURRENT_TIMESTAMP`,
-        [serialNumber, employeeId || null, String(pin), rawCleanName, privilege, verifyMode, card, password]
+      if (!isPinMigrating) {
+        // ── تحديث بيانات اعتيادي تحت نفس الـ PIN (In-place User Update) ──
+        const cmd = `C:${Date.now()}:DATA UPDATE USERINFO PIN=${cleanNewPin}\tName=${screenName}\tPri=${privilege}\tPasswd=${password}\tCard=${finalCard}\tGrp=1\tTZ=0000000100000000\tVerify=${verifyMode}`;
+        queueDeviceCommand(serialNumber, cmd, 'USER_UPDATE');
+
+        await db.query(
+          `INSERT INTO public.biometric_device_users 
+           (device_serial, employee_id, device_user_pin, display_name, privilege, verify_mode, card_number, device_password, is_active, sync_status, updated_at, company_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, 'QUEUED', CURRENT_TIMESTAMP, $9)
+           ON CONFLICT (device_serial, device_user_pin) DO UPDATE SET
+             display_name = EXCLUDED.display_name,
+             employee_id = COALESCE(EXCLUDED.employee_id, public.biometric_device_users.employee_id),
+             privilege = EXCLUDED.privilege,
+             verify_mode = EXCLUDED.verify_mode,
+             card_number = EXCLUDED.card_number,
+             device_password = EXCLUDED.device_password,
+             sync_status = 'QUEUED',
+             updated_at = CURRENT_TIMESTAMP`,
+          [serialNumber, employeeId || null, cleanNewPin, rawCleanName, privilege, verifyMode, finalCard, password, compId]
+        );
+
+        io.emit('biometric:device_users_updated', { serialNumber });
+        return res.json({ success: true, message: 'تم إرسال أمر تحديث المستخدم للجهاز بنجاح', screenName });
+      }
+
+      // ── بروتوكول الترحيل الذري للـ PIN وإعادة ربط البصمات (Atomic Re-indexing & Hardware Migration) ──
+      if (!/^\d+$/.test(cleanNewPin)) {
+        return res.status(400).json({ success: false, error: 'رقم الـ PIN الجديد يجب أن يحتوي على أرقام فقط' });
+      }
+
+      // 1. فحص التضارب العتادي على الماكينة الحالية
+      const devConflict = await db.query(
+        `SELECT device_user_pin, display_name FROM public.biometric_device_users 
+         WHERE device_serial = $1 
+           AND (device_user_pin = $2 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $2))
+           AND device_user_pin != $3
+           AND (sync_status IS NULL OR sync_status != 'DELETED')`,
+        [serialNumber, cleanNewPin, cleanOriginalPin]
       );
+      if (devConflict.rows?.length > 0) {
+        return res.status(400).json({ 
+          success: false, 
+          error: `رقم الـ PIN الجديد (${cleanNewPin}) محجوز بالفعل على هذه الماكينة للمستخدم (${devConflict.rows[0].display_name})` 
+        });
+      }
 
-      res.json({ success: true, message: 'تم إرسال أمر تحديث المستخدم للجهاز بنجاح', screenName });
+      // 2. فحص التضارب في الملف البيومتري المركزي في نطاق المؤسسة
+      if (employeeId) {
+        const compConflict = await db.query(
+          `SELECT device_user_pin, employee_id FROM public.employee_biometric_profiles 
+           WHERE company_id = $1 
+             AND (device_user_pin = $2 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $2))
+             AND employee_id != $3`,
+          [compId, cleanNewPin, String(employeeId)]
+        );
+        if (compConflict.rows?.length > 0) {
+          return res.status(400).json({ 
+            success: false, 
+            error: `رقم الـ PIN الجديد (${cleanNewPin}) مسجل بالفعل لموظف آخر في المنظومة (كود: ${compConflict.rows[0].employee_id})` 
+          });
+        }
+      }
+
+      // 3. تحديد الأجهزة المستهدفة للترحيل (تعميم عبر الفروع إذا طُلب)
+      let targetDevices = [serialNumber];
+      if (replicateAllDevices) {
+        try {
+          const otherDevsQ = await db.query(
+            `SELECT DISTINCT device_serial FROM public.biometric_device_users 
+             WHERE (device_user_pin = $1 OR employee_id = $2)
+               AND (sync_status IS NULL OR sync_status != 'DELETED')
+               AND company_id = $3`,
+            [cleanOriginalPin, employeeId || '', compId]
+          );
+          const foundSerials = (otherDevsQ.rows || []).map(r => r.device_serial).filter(Boolean);
+          targetDevices = [...new Set([serialNumber, ...foundSerials])];
+        } catch (targetDevErr) {
+          console.warn('[Find Replicated Devices Warn]:', targetDevErr.message);
+        }
+      }
+
+      // 4. استخراج قوالب البصمات والوجه المخزنة للهوية السابقة من الخزنة البيومترية
+      let userTemplates = [];
+      try {
+        const tplsQ = await db.query(
+          `SELECT * FROM public.biometric_templates 
+           WHERE company_id = $1 
+             AND (
+               device_user_pin = $2 
+               OR trim(leading '0' from device_user_pin) = trim(leading '0' from $2) 
+               OR (employee_id = $3 AND $3 IS NOT NULL)
+             )`,
+          [compId, cleanOriginalPin, employeeId || null]
+        );
+        userTemplates = tplsQ.rows || [];
+      } catch (tplErr) {
+        console.warn('[Fetch Templates For Migration Warn]:', tplErr.message);
+      }
+
+      // 5. جدولة وضخ حزم أوامر ZKTeco ADMS المتسلسلة لكافة الأجهزة المستهدفة
+      let baseCmdTime = Date.now();
+      for (const targetSn of targetDevices) {
+        // أ. أمر إنشاء المستخدم الجديد بالرقم الجديد
+        const cmdUser = `C:${baseCmdTime++}:DATA UPDATE USERINFO PIN=${cleanNewPin}\tName=${screenName}\tPri=${privilege}\tPasswd=${password}\tCard=${finalCard}\tGrp=1\tTZ=0000000100000000\tVerify=${verifyMode}`;
+        queueDeviceCommand(targetSn, cmdUser, 'USER_UPDATE');
+
+        // ب. إعادة حقن كافة قوالب بصمات الأصابع والوجه بالـ PIN الجديد
+        for (let j = 0; j < userTemplates.length; j++) {
+          const tpl = userTemplates[j];
+          if (tpl.template_type === 'FINGERPRINT') {
+            const cmdBio = `C:${baseCmdTime++}:DATA UPDATE BIODATA Pin=${cleanNewPin}\tNo=0\tIndex=${tpl.finger_id}\tValid=1\tDuress=0\tType=1\tMajorVer=${tpl.major_ver || '10'}\tMinorVer=0\tFormat=0\tTmp=${tpl.template_data}`;
+            queueDeviceCommand(targetSn, cmdBio, 'FP_REINDEX');
+            const cmdFp = `C:${baseCmdTime++}:DATA UPDATE FINGERTMP PIN=${cleanNewPin}\tFID=${tpl.finger_id}\tSize=${tpl.size || tpl.template_data.length}\tValid=1\tTMP=${tpl.template_data}`;
+            queueDeviceCommand(targetSn, cmdFp, 'FP_REINDEX');
+          } else if (tpl.template_type === 'FACE') {
+            const cmdFace = `C:${baseCmdTime++}:DATA UPDATE BIODATA Pin=${cleanNewPin}\tNo=0\tIndex=0\tValid=1\tDuress=0\tType=9\tMajorVer=${tpl.major_ver || '7'}\tMinorVer=0\tFormat=0\tTmp=${tpl.template_data}`;
+            queueDeviceCommand(targetSn, cmdFace, 'FACE_REINDEX');
+          }
+        }
+
+        // ج. أمر إعدام وحذف الـ PIN القديم نهائياً من ذاكرة الماكينة
+        const cmdDelete = `C:${baseCmdTime++}:DATA DELETE USERINFO PIN=${cleanOriginalPin}`;
+        queueDeviceCommand(targetSn, cmdDelete, 'USER_MIGRATE_DELETE_OLD');
+
+        // د. تحديث سجل مستخدمي الماكينة في قاعدة البيانات
+        await db.query(
+          `DELETE FROM public.biometric_device_users 
+           WHERE device_serial = $1 AND (device_user_pin = $2 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $2))`,
+          [targetSn, cleanOriginalPin]
+        );
+
+        await db.query(
+          `INSERT INTO public.biometric_device_users 
+           (device_serial, employee_id, device_user_pin, display_name, privilege, verify_mode, card_number, device_password, is_active, sync_status, updated_at, company_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, 'MIGRATED', CURRENT_TIMESTAMP, $9)
+           ON CONFLICT (device_serial, device_user_pin) DO UPDATE SET
+             display_name = EXCLUDED.display_name,
+             employee_id = COALESCE(EXCLUDED.employee_id, public.biometric_device_users.employee_id),
+             privilege = EXCLUDED.privilege,
+             verify_mode = EXCLUDED.verify_mode,
+             card_number = EXCLUDED.card_number,
+             device_password = EXCLUDED.device_password,
+             sync_status = 'MIGRATED',
+             updated_at = CURRENT_TIMESTAMP`,
+          [targetSn, employeeId || null, cleanNewPin, rawCleanName, privilege, verifyMode, finalCard, password, compId]
+        );
+      }
+
+      // 6. تحديث الجداول البيومترية المركزية (الخزنة، البروفايل، الفروع، سجل التدقيق)
+      try {
+        await db.query(
+          `UPDATE public.biometric_templates 
+           SET device_user_pin = $1, employee_id = COALESCE($2, employee_id), updated_at = CURRENT_TIMESTAMP
+           WHERE company_id = $3 
+             AND (
+               device_user_pin = $4 
+               OR trim(leading '0' from device_user_pin) = trim(leading '0' from $4)
+               OR (employee_id = $2 AND $2 IS NOT NULL)
+             )`,
+          [cleanNewPin, employeeId || null, compId, cleanOriginalPin]
+        );
+      } catch (tplUpdErr) {
+        console.warn('[Biometric Templates Reindex Warn]:', tplUpdErr.message);
+      }
+
+      if (employeeId) {
+        try {
+          await db.query(
+            `INSERT INTO public.employee_biometric_profiles (id, company_id, employee_id, device_user_pin, notes, updated_at)
+             VALUES ($1, $2, $3, $4, 'تم ترحيل الـ PIN برمجياً من ${cleanOriginalPin} إلى ${cleanNewPin}', CURRENT_TIMESTAMP)
+             ON CONFLICT (company_id, employee_id) DO UPDATE SET
+               device_user_pin = EXCLUDED.device_user_pin,
+               notes = EXCLUDED.notes,
+               updated_at = CURRENT_TIMESTAMP`,
+            [`prof_${Date.now()}_${cleanNewPin}`, compId, String(employeeId), cleanNewPin]
+          );
+        } catch (profUpdErr) {
+          console.warn('[Biometric Profile Reindex Warn]:', profUpdErr.message);
+        }
+
+        try {
+          await db.query(
+            `UPDATE public.employee_branch_pins 
+             SET device_user_pin = $1, updated_at = CURRENT_TIMESTAMP
+             WHERE company_id = $2 AND employee_id = $3`,
+            [cleanNewPin, compId, String(employeeId)]
+          );
+        } catch (bpUpdErr) {
+          console.warn('[Branch Pins Reindex Warn]:', bpUpdErr.message);
+        }
+
+        // 🔄 تحديث الحركات السابقة في biometric_raw_punches لربطها بالموظف الجديد فورياً
+        try {
+          await db.query(
+            `UPDATE public.biometric_raw_punches 
+             SET employee_id = $1,
+                 employee_name = COALESCE(NULLIF(employee_name, ''), $2)
+             WHERE (employee_id IS NULL OR employee_id = $1)
+               AND (
+                 device_user_pin = $3 
+                 OR device_user_pin = $4
+                 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $3)
+                 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $4)
+               )`,
+            [String(employeeId), rawCleanName, cleanOriginalPin, cleanNewPin]
+          );
+        } catch (rawPunchUpdErr) {
+          console.warn('[Raw Punches Reindex Warn]:', rawPunchUpdErr.message);
+        }
+      }
+
+      // تسجيل حركة الترحيل في سجل التدقيق الأمني لمنظومة البصمات
+      try {
+        await db.query(
+          `INSERT INTO public.biometric_pin_history 
+           (company_id, device_serial, employee_id, employee_name, old_pin, new_pin, changed_by, reason, replicated_devices, templates_migrated)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            compId, 
+            serialNumber, 
+            employeeId || null, 
+            rawCleanName, 
+            cleanOriginalPin, 
+            cleanNewPin, 
+            'ADMIN', 
+            'تعديل رقم الـ PIN وترحيل البصمات عتادياً', 
+            targetDevices, 
+            userTemplates.length
+          ]
+        );
+      } catch (histErr) {
+        console.warn('[Pin History Insert Warn]:', histErr.message);
+      }
+
+      // بث التحديثات اللحظية عبر الـ WebSocket
+      targetDevices.forEach(sn => {
+        io.emit('biometric:device_users_updated', { serialNumber: sn });
+      });
+      io.emit('biometric:pin_migrated', {
+        serialNumber,
+        oldPin: cleanOriginalPin,
+        newPin: cleanNewPin,
+        employeeId,
+        employeeName: rawCleanName,
+        replicatedDevices: targetDevices,
+        templatesCount: userTemplates.length
+      });
+
+      return res.json({
+        success: true,
+        message: `تم إرسال أوامر ترحيل المستخدم من PIN (${cleanOriginalPin}) إلى (${cleanNewPin}) مع ${userTemplates.length} قالب بصمة وحذف القديم على (${targetDevices.length}) ماكينة بنجاح`,
+        migrated: true,
+        oldPin: cleanOriginalPin,
+        newPin: cleanNewPin,
+        templatesMigrated: userTemplates.length,
+        replicatedDevices: targetDevices,
+        screenName
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -8170,6 +8530,39 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const state = await getSettingsFromStorage(STORAGE_KEY);
       const org = state?.orgSettings || {};
       const rawConfig = org.biometricWhatsAppAlerts || {};
+
+      // 🛡️ استرجاع موثوق للأرقام مع فحص التخزين الثابت في outstock_settings قبل الرجوع للافتراضيات
+      let authoritativeRecipients = Array.isArray(rawConfig.recipientPhones) && rawConfig.recipientPhones.length > 0
+        ? rawConfig.recipientPhones
+        : null;
+
+      let authoritativeOwnerPhone = rawConfig.ownerWhatsAppNumber || org.ownerPhone || '';
+
+      if (globalDb) {
+        try {
+          if (!authoritativeRecipients) {
+            const dbRes = await globalDb.query("SELECT setting_value FROM public.outstock_settings WHERE setting_key = 'biometric_whatsapp_recipient_phones' LIMIT 1");
+            if (dbRes.rows.length > 0 && dbRes.rows[0].setting_value) {
+              const parsed = typeof dbRes.rows[0].setting_value === 'string' ? JSON.parse(dbRes.rows[0].setting_value) : dbRes.rows[0].setting_value;
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                authoritativeRecipients = parsed;
+              }
+            }
+          }
+          if (!authoritativeOwnerPhone) {
+            const ownerRes = await globalDb.query("SELECT setting_value FROM public.outstock_settings WHERE setting_key = 'owner_whatsapp_phone' LIMIT 1");
+            if (ownerRes.rows.length > 0 && ownerRes.rows[0].setting_value) {
+              const parsedOwner = typeof ownerRes.rows[0].setting_value === 'string' ? JSON.parse(ownerRes.rows[0].setting_value) : ownerRes.rows[0].setting_value;
+              if (parsedOwner) {
+                authoritativeOwnerPhone = String(parsedOwner).replace(/\D/g, '');
+              }
+            }
+          }
+        } catch (dbErr) {
+          console.warn('[Biometric WA] Read recipients/owner from outstock_settings warn:', dbErr.message);
+        }
+      }
+
       const config = {
         enabled: rawConfig.enabled !== false,
         notifyBiometricDevices: rawConfig.notifyBiometricDevices !== false, // 🧬 مفتاح مستقل لماكينات البصمة MB20
@@ -8179,13 +8572,13 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         notifyBreakStart: rawConfig.notifyBreakStart !== false,             // ☕ بدء الاستراحة (كشك البصمة فقط)
         notifyBreakEnd: rawConfig.notifyBreakEnd !== false,                 // ⚡ إنهاء الاستراحة والعودة (كشك البصمة فقط)
         notifyEmployee: rawConfig.notifyEmployee !== false,
-        recipientPhones: Array.isArray(rawConfig.recipientPhones) ? rawConfig.recipientPhones : [
+        recipientPhones: authoritativeRecipients || [
           org.generalManagerPhone,
           org.adminPhone,
           org.ownerPhone
         ].filter(Boolean),
         // 👑 هاتف المالك وشكاوى النواقص
-        ownerWhatsAppNumber: rawConfig.ownerWhatsAppNumber || org.ownerPhone || '',
+        ownerWhatsAppNumber: authoritativeOwnerPhone,
         notifyOwnerOnOutstockComplaints: rawConfig.notifyOwnerOnOutstockComplaints !== false,
         // 🛰️ نظام المراقبة الذكي للأجهزة
         watchdogEnabled: rawConfig.watchdogEnabled !== false,
@@ -8278,13 +8671,26 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         if (globalDb) {
           try {
             await globalDb.query(`
-              INSERT INTO public.outstock_settings (key, value, updated_at)
-              VALUES ('owner_whatsapp_phone', $1, NOW())
-              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-            `, [cleanOwnerPhone]);
+              INSERT INTO public.outstock_settings (setting_key, setting_value, updated_at)
+              VALUES ('owner_whatsapp_phone', $1::jsonb, NOW())
+              ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
+            `, [JSON.stringify(cleanOwnerPhone)]);
           } catch (dbErr) {
             console.warn('[Biometric WA] Sync owner phone to outstock_settings warning:', dbErr.message);
           }
+        }
+      }
+
+      // 🛡️ مزامنة وتثبيت أرقام هواتف الإدارة العليا المستلمة في outstock_settings لحمايتها من أي تفريغ كاش
+      if (globalDb) {
+        try {
+          await globalDb.query(`
+            INSERT INTO public.outstock_settings (setting_key, setting_value, updated_at)
+            VALUES ('biometric_whatsapp_recipient_phones', $1::jsonb, NOW())
+            ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
+          `, [JSON.stringify(cleanRecipients)]);
+        } catch (dbErr) {
+          console.warn('[Biometric WA] Sync recipients to outstock_settings warning:', dbErr.message);
         }
       }
 

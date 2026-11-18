@@ -37,6 +37,7 @@ import {
   calculatePunchMinutesDiff
 } from './egypt-time.js';
 import { startPayrollLoansSettlementDaemon } from './payroll-loans-daemon.js';
+import { startDailySummarySchedulerDaemon, registerDailySummaryRoutes } from './daily-summary-daemon.js';
 import falconSentinel from './error-sentinel.js';
 import falconHealthAuditor from './code-server-auditor.js';
 
@@ -1447,6 +1448,144 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
       await syncAuthoritativeSecondmentsIntoState(stateValue);
     }
     // ══════════════════════════════════════════════════════════════════════════
+    // 🛡️ BIOMETRIC WHATSAPP ALERTS ANTI-REBOUND GUARD - حارس أرقام وتنبيهات الواتساب
+    // ══════════════════════════════════════════════════════════════════════════
+    // يحمي أرقام هواتف الإدارة العليا المستلمة لحركات البصمة من الارتداد أو المسح بسبب
+    // مزامنة متزامنة من عميل يحمل كائن orgSettings قديم لا يحتوي على الأرقام الحديثة
+    if (!isExplicitReset && stateValue && typeof stateValue === 'object') {
+      try {
+        const existingForWa = await getCachedExisting();
+        const existingWaAlerts = existingForWa?.orgSettings?.biometricWhatsAppAlerts;
+        if (existingWaAlerts && typeof existingWaAlerts === 'object') {
+          if (!stateValue.orgSettings || typeof stateValue.orgSettings !== 'object') {
+            stateValue.orgSettings = {};
+          }
+          const incomingWaAlerts = stateValue.orgSettings.biometricWhatsAppAlerts;
+          const incomingRecipients = Array.isArray(incomingWaAlerts?.recipientPhones) ? incomingWaAlerts.recipientPhones : [];
+          const existingRecipients = Array.isArray(existingWaAlerts?.recipientPhones) ? existingWaAlerts.recipientPhones : [];
+
+          if (existingRecipients.length > 0 && incomingRecipients.length === 0) {
+            stateValue.orgSettings.biometricWhatsAppAlerts = {
+              ...(incomingWaAlerts || {}),
+              ...existingWaAlerts,
+              recipientPhones: existingRecipients
+            };
+            console.log(`[Biometric WA Guard] 🛡️ Protected ${existingRecipients.length} upper management WhatsApp recipient phones from stale overwrite.`);
+          } else if (existingWaAlerts.updatedAt && incomingWaAlerts?.updatedAt) {
+            const existingTime = new Date(existingWaAlerts.updatedAt).getTime();
+            const incomingTime = new Date(incomingWaAlerts.updatedAt).getTime();
+            if (existingTime > incomingTime && existingRecipients.length > 0) {
+              stateValue.orgSettings.biometricWhatsAppAlerts = {
+                ...(incomingWaAlerts || {}),
+                ...existingWaAlerts
+              };
+              console.log(`[Biometric WA Guard] 🛡️ Preserved authoritative newer WhatsApp alerts config from ${existingWaAlerts.updatedAt}.`);
+            }
+          }
+        }
+      } catch (waGuardErr) {
+        console.warn('[Biometric WA Guard] ⚠️ Non-critical guard error:', waGuardErr.message);
+      }
+    }
+    // ══════════════════════════════════════════════════════════════════════════
+    // 🛡️ MOBILE APP PERMISSIONS ANTI-REBOUND GUARD - حارس صلاحيات تطبيق الأندرويد
+    // ══════════════════════════════════════════════════════════════════════════
+    // يحمي صلاحيات صفحات وميزات تطبيق الأندرويد من المسح العشوائي أو الارتداد
+    // عند استلام كائن orgSettings قديم قادم من عميل متزامن لا يحمل الصلاحيات
+    if (!isExplicitReset && stateValue && typeof stateValue === 'object') {
+      try {
+        const existingForPerms = await getCachedExisting();
+        const existingPerms = existingForPerms?.orgSettings?.mobileAppPermissions;
+        if (existingPerms && typeof existingPerms === 'object') {
+          if (!stateValue.orgSettings || typeof stateValue.orgSettings !== 'object') {
+            stateValue.orgSettings = {};
+          }
+          const incomingPerms = stateValue.orgSettings.mobileAppPermissions;
+          if (!incomingPerms || typeof incomingPerms !== 'object') {
+            stateValue.orgSettings.mobileAppPermissions = existingPerms;
+            console.log('[Mobile Perms Guard] 🛡️ Restored mobileAppPermissions from authoritative state.');
+          } else {
+            const existingTime = new Date(existingPerms.updatedAt || 0).getTime();
+            const incomingTime = new Date(incomingPerms.updatedAt || 0).getTime();
+            if (existingTime > incomingTime) {
+              stateValue.orgSettings.mobileAppPermissions = {
+                ...incomingPerms,
+                ...existingPerms,
+                global: { ...(incomingPerms.global || {}), ...(existingPerms.global || {}) },
+                branches: { ...(incomingPerms.branches || {}), ...(existingPerms.branches || {}) },
+                employees: { ...(incomingPerms.employees || {}), ...(existingPerms.employees || {}) }
+              };
+              console.log('[Mobile Perms Guard] 🛡️ Preserved authoritative newer mobileAppPermissions.');
+            }
+          }
+        } else if (db && (!stateValue.orgSettings?.mobileAppPermissions || Object.keys(stateValue.orgSettings.mobileAppPermissions).length === 0)) {
+          // استرجاع احتياطي من outstock_settings
+          try {
+            const fallbackRes = await db.query("SELECT value FROM public.outstock_settings WHERE key = 'mobile_app_permissions' LIMIT 1");
+            if (fallbackRes.rows[0]?.value) {
+              const parsedFallback = typeof fallbackRes.rows[0].value === 'string' ? JSON.parse(fallbackRes.rows[0].value) : fallbackRes.rows[0].value;
+              if (parsedFallback && typeof parsedFallback === 'object') {
+                if (!stateValue.orgSettings) stateValue.orgSettings = {};
+                stateValue.orgSettings.mobileAppPermissions = parsedFallback;
+                console.log('[Mobile Perms Guard] 🛡️ Hydrated mobileAppPermissions from outstock_settings.');
+              }
+            }
+          } catch (_) {}
+        }
+      } catch (permsGuardErr) {
+        console.warn('[Mobile Perms Guard] ⚠️ Non-critical guard error:', permsGuardErr.message);
+      }
+    }
+    // ══════════════════════════════════════════════════════════════════════════
+    // 🛡️ MOBILE APP PERMISSIONS ANTI-REBOUND GUARD - حارس صلاحيات تطبيق الأندرويد
+    // ══════════════════════════════════════════════════════════════════════════
+    // يحمي صلاحيات صفحات وميزات تطبيق الأندرويد من المسح العشوائي أو الارتداد
+    // عند استلام كائن orgSettings قديم قادم من عميل متزامن لا يحمل الصلاحيات
+    if (!isExplicitReset && stateValue && typeof stateValue === 'object') {
+      try {
+        const existingForPerms = await getCachedExisting();
+        const existingPerms = existingForPerms?.orgSettings?.mobileAppPermissions;
+        if (existingPerms && typeof existingPerms === 'object') {
+          if (!stateValue.orgSettings || typeof stateValue.orgSettings !== 'object') {
+            stateValue.orgSettings = {};
+          }
+          const incomingPerms = stateValue.orgSettings.mobileAppPermissions;
+          if (!incomingPerms || typeof incomingPerms !== 'object') {
+            stateValue.orgSettings.mobileAppPermissions = existingPerms;
+            console.log('[Mobile Perms Guard] 🛡️ Restored mobileAppPermissions from authoritative state.');
+          } else {
+            const existingTime = new Date(existingPerms.updatedAt || 0).getTime();
+            const incomingTime = new Date(incomingPerms.updatedAt || 0).getTime();
+            if (existingTime > incomingTime) {
+              stateValue.orgSettings.mobileAppPermissions = {
+                ...incomingPerms,
+                ...existingPerms,
+                global: { ...(incomingPerms.global || {}), ...(existingPerms.global || {}) },
+                branches: { ...(incomingPerms.branches || {}), ...(existingPerms.branches || {}) },
+                employees: { ...(incomingPerms.employees || {}), ...(existingPerms.employees || {}) }
+              };
+              console.log('[Mobile Perms Guard] 🛡️ Preserved authoritative newer mobileAppPermissions.');
+            }
+          }
+        } else if (db && (!stateValue.orgSettings?.mobileAppPermissions || Object.keys(stateValue.orgSettings.mobileAppPermissions).length === 0)) {
+          // استرجاع احتياطي من outstock_settings
+          try {
+            const fallbackRes = await db.query("SELECT value FROM public.outstock_settings WHERE key = 'mobile_app_permissions' LIMIT 1");
+            if (fallbackRes.rows[0]?.value) {
+              const parsedFallback = typeof fallbackRes.rows[0].value === 'string' ? JSON.parse(fallbackRes.rows[0].value) : fallbackRes.rows[0].value;
+              if (parsedFallback && typeof parsedFallback === 'object') {
+                if (!stateValue.orgSettings) stateValue.orgSettings = {};
+                stateValue.orgSettings.mobileAppPermissions = parsedFallback;
+                console.log('[Mobile Perms Guard] 🛡️ Hydrated mobileAppPermissions from outstock_settings.');
+              }
+            }
+          } catch (_) {}
+        }
+      } catch (permsGuardErr) {
+        console.warn('[Mobile Perms Guard] ⚠️ Non-critical guard error:', permsGuardErr.message);
+      }
+    }
+    // ══════════════════════════════════════════════════════════════════════════
   }
 
   let cleanJsonString = typeof stateValue === 'string' ? stateValue : JSON.stringify(stateValue);
@@ -1642,13 +1781,50 @@ app.post(['/api/settings', '/settings'], async (req, res) => {
     const isOwner = authUser?.role === 'owner';
     const isOwnerAuthorized = req.headers['x-owner-authorized'] === 'true' || stateValue?._ownerAuthorized === true;
 
-    if (stateValue && stateValue.orgSettings && !isOwner && !isOwnerAuthorized) {
+    if (stateValue && stateValue.orgSettings) {
       const existing = await getSettingsFromStorage(key);
       if (existing?.orgSettings) {
         // إذا لم يكن الطلب مخصصاً لتغيير بيانات المالك، نحافظ على بيانات المالك الحالية لمنع محوها
-        if (stateValue.orgSettings.ownerPassword !== existing.orgSettings.ownerPassword && !stateValue._allowOwnerPasswordChange) {
-          stateValue.orgSettings.ownerPassword = existing.orgSettings.ownerPassword || 'owner123';
-          stateValue.orgSettings.ownerUsername = existing.orgSettings.ownerUsername || 'owner';
+        if (!isOwner && !isOwnerAuthorized) {
+          if (stateValue.orgSettings.ownerPassword !== existing.orgSettings.ownerPassword && !stateValue._allowOwnerPasswordChange) {
+            stateValue.orgSettings.ownerPassword = existing.orgSettings.ownerPassword || 'owner123';
+            stateValue.orgSettings.ownerUsername = existing.orgSettings.ownerUsername || 'owner';
+          }
+        }
+        // 🛡️ حماية أرقام وتنبيهات الواتساب من المسح العرضي عند حفظ الحالة الكاملة
+        if (existing.orgSettings.biometricWhatsAppAlerts) {
+          const exWa = existing.orgSettings.biometricWhatsAppAlerts;
+          const inWa = stateValue.orgSettings.biometricWhatsAppAlerts;
+          const exTime = new Date(exWa.updatedAt || 0).getTime();
+          const inTime = new Date(inWa?.updatedAt || 0).getTime();
+          const exRecipients = Array.isArray(exWa.recipientPhones) ? exWa.recipientPhones : [];
+          const inRecipients = Array.isArray(inWa?.recipientPhones) ? inWa.recipientPhones : [];
+          if (!inWa || exTime > inTime || (exRecipients.length > 0 && inRecipients.length === 0)) {
+            stateValue.orgSettings.biometricWhatsAppAlerts = {
+              ...(inWa || {}),
+              ...exWa,
+              recipientPhones: Array.from(new Set([...exRecipients, ...inRecipients]))
+            };
+          }
+        }
+        if (existing.orgSettings.ownerPhone && !stateValue.orgSettings.ownerPhone) {
+          stateValue.orgSettings.ownerPhone = existing.orgSettings.ownerPhone;
+        }
+        // 🛡️ حماية إعدادات وجدولة الملخص اليومي من المسح العرضي
+        if (existing.orgSettings.dailySummaryConfig) {
+          const exDaily = existing.orgSettings.dailySummaryConfig;
+          const inDaily = stateValue.orgSettings.dailySummaryConfig;
+          const exDailyTime = new Date(exDaily.updatedAt || 0).getTime();
+          const inDailyTime = new Date(inDaily?.updatedAt || 0).getTime();
+          const exDailyPhones = Array.isArray(exDaily.recipientPhones) ? exDaily.recipientPhones : [];
+          const inDailyPhones = Array.isArray(inDaily?.recipientPhones) ? inDaily.recipientPhones : [];
+          if (!inDaily || exDailyTime > inDailyTime || (exDailyPhones.length > 0 && inDailyPhones.length === 0)) {
+            stateValue.orgSettings.dailySummaryConfig = {
+              ...(inDaily || {}),
+              ...exDaily,
+              recipientPhones: Array.from(new Set([...exDailyPhones, ...inDailyPhones]))
+            };
+          }
         }
       }
     }
@@ -1692,6 +1868,84 @@ app.post(['/api/settings/slice', '/settings/slice'], async (req, res) => {
     const nowIso = new Date().toISOString();
     for (const [k, v] of Object.entries(slicesToApply)) {
       if (v !== undefined) {
+        // 🛡️ حماية أرقام وتنبيهات الواتساب والتقرير اليومي من المسح العرضي عند حفظ شريحة orgSettings قادمة من عميل لا يحملها
+        if (k === 'orgSettings' && existing.orgSettings && v && typeof v === 'object') {
+          // 1. حماية إعدادات الواتساب الحيوية
+          if (existing.orgSettings.biometricWhatsAppAlerts) {
+            const exWa = existing.orgSettings.biometricWhatsAppAlerts;
+            const inWa = v.biometricWhatsAppAlerts;
+            const exTime = new Date(exWa.updatedAt || 0).getTime();
+            const inTime = new Date(inWa?.updatedAt || 0).getTime();
+            const exRecipients = Array.isArray(exWa.recipientPhones) ? exWa.recipientPhones : [];
+            const inRecipients = Array.isArray(inWa?.recipientPhones) ? inWa.recipientPhones : [];
+            if (!inWa || exTime > inTime || (exRecipients.length > 0 && inRecipients.length === 0)) {
+              v.biometricWhatsAppAlerts = {
+                ...(inWa || {}),
+                ...exWa,
+                recipientPhones: Array.from(new Set([...exRecipients, ...inRecipients]))
+              };
+            }
+          }
+          // 2. حماية هاتف المالك
+          if (existing.orgSettings.ownerPhone && !v.ownerPhone) {
+            v.ownerPhone = existing.orgSettings.ownerPhone;
+          }
+          // 3. حماية إعدادات التقرير اليومي الشامل
+          if (existing.orgSettings.dailySummaryConfig) {
+            const exDaily = existing.orgSettings.dailySummaryConfig;
+            const inDaily = v.dailySummaryConfig;
+            const exDailyTime = new Date(exDaily.updatedAt || 0).getTime();
+            const inDailyTime = new Date(inDaily?.updatedAt || 0).getTime();
+            const exDailyPhones = Array.isArray(exDaily.recipientPhones) ? exDaily.recipientPhones : [];
+            const inDailyPhones = Array.isArray(inDaily?.recipientPhones) ? inDaily.recipientPhones : [];
+            if (!inDaily || exDailyTime > inDailyTime || (exDailyPhones.length > 0 && inDailyPhones.length === 0)) {
+              v.dailySummaryConfig = {
+                ...(inDaily || {}),
+                ...exDaily,
+                recipientPhones: Array.from(new Set([...exDailyPhones, ...inDailyPhones]))
+              };
+            }
+          }
+        }
+
+        // 🛡️ حماية صلاحيات تطبيق الأندرويد من المسح العرضي عند حفظ شريحة orgSettings لا تحملها
+        if (k === 'orgSettings' && existing.orgSettings?.mobileAppPermissions && v && typeof v === 'object') {
+          if (!v.mobileAppPermissions || typeof v.mobileAppPermissions !== 'object') {
+            v.mobileAppPermissions = existing.orgSettings.mobileAppPermissions;
+          } else {
+            const exTime = new Date(existing.orgSettings.mobileAppPermissions.updatedAt || 0).getTime();
+            const inTime = new Date(v.mobileAppPermissions.updatedAt || 0).getTime();
+            if (exTime > inTime) {
+              v.mobileAppPermissions = {
+                ...v.mobileAppPermissions,
+                ...existing.orgSettings.mobileAppPermissions,
+                global: { ...(v.mobileAppPermissions.global || {}), ...(existing.orgSettings.mobileAppPermissions.global || {}) },
+                branches: { ...(v.mobileAppPermissions.branches || {}), ...(existing.orgSettings.mobileAppPermissions.branches || {}) },
+                employees: { ...(v.mobileAppPermissions.employees || {}), ...(existing.orgSettings.mobileAppPermissions.employees || {}) }
+              };
+            }
+          }
+        }
+
+        // 🛡️ حماية صلاحيات تطبيق الأندرويد من المسح العرضي عند حفظ شريحة orgSettings لا تحملها
+        if (k === 'orgSettings' && existing.orgSettings?.mobileAppPermissions && v && typeof v === 'object') {
+          if (!v.mobileAppPermissions || typeof v.mobileAppPermissions !== 'object') {
+            v.mobileAppPermissions = existing.orgSettings.mobileAppPermissions;
+          } else {
+            const exTime = new Date(existing.orgSettings.mobileAppPermissions.updatedAt || 0).getTime();
+            const inTime = new Date(v.mobileAppPermissions.updatedAt || 0).getTime();
+            if (exTime > inTime) {
+              v.mobileAppPermissions = {
+                ...v.mobileAppPermissions,
+                ...existing.orgSettings.mobileAppPermissions,
+                global: { ...(v.mobileAppPermissions.global || {}), ...(existing.orgSettings.mobileAppPermissions.global || {}) },
+                branches: { ...(v.mobileAppPermissions.branches || {}), ...(existing.orgSettings.mobileAppPermissions.branches || {}) },
+                employees: { ...(v.mobileAppPermissions.employees || {}), ...(existing.orgSettings.mobileAppPermissions.employees || {}) }
+              };
+            }
+          }
+        }
+
         existing[k] = v;
 
         // إذا كان التحديث يخص قواعد الموافقات، نحدث الطابع الزمني المرجعي
@@ -1726,6 +1980,204 @@ app.post(['/api/settings/slice', '/settings/slice'], async (req, res) => {
     });
   } catch (err) {
     console.error('[API POST /settings/slice Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 📱 نقطة الاتصال الذرية لإدارة وحوكمة صلاحيات تطبيق الأندرويد (< 2KB طلب - استجابة فورية < 15ms)
+// ══════════════════════════════════════════════════════════════════════════════
+app.get(['/api/settings/mobile-permissions', '/settings/mobile-permissions'], async (req, res) => {
+  try {
+    const key = resolveTenantStorageKey(req, req.query.key);
+    const existing = await getSettingsFromStorage(key);
+    let perms = existing?.orgSettings?.mobileAppPermissions;
+
+    // استرجاع موثوق من outstock_settings في حال عدم وجودها في الكاش
+    if (!perms && db) {
+      try {
+        const dbRes = await db.query("SELECT value FROM public.outstock_settings WHERE key = 'mobile_app_permissions' LIMIT 1");
+        if (dbRes.rows[0]?.value) {
+          perms = typeof dbRes.rows[0].value === 'string' ? JSON.parse(dbRes.rows[0].value) : dbRes.rows[0].value;
+        }
+      } catch (dbErr) {
+        console.warn('[Mobile Permissions] DB fetch fallback warn:', dbErr.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      permissions: perms || { global: {}, branches: {}, employees: {}, displayMode: 'locked' }
+    });
+  } catch (err) {
+    console.error('[API GET /settings/mobile-permissions Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post(['/api/settings/mobile-permissions', '/settings/mobile-permissions'], async (req, res) => {
+  try {
+    const key = resolveTenantStorageKey(req, req.body.key);
+    const incomingPerms = req.body.permissions || req.body.config || req.body;
+    if (!incomingPerms || typeof incomingPerms !== 'object') {
+      return res.status(400).json({ success: false, error: 'Invalid permissions payload' });
+    }
+
+    const existing = await getSettingsFromStorage(key);
+    if (!existing || typeof existing !== 'object') {
+      return res.status(500).json({ success: false, error: 'Current system state unavailable' });
+    }
+
+    if (!existing.orgSettings) existing.orgSettings = {};
+    const nowIso = new Date().toISOString();
+
+    const cleanConfig = {
+      global: incomingPerms.global && typeof incomingPerms.global === 'object' ? incomingPerms.global : (existing.orgSettings.mobileAppPermissions?.global || {}),
+      branches: incomingPerms.branches && typeof incomingPerms.branches === 'object' ? incomingPerms.branches : (existing.orgSettings.mobileAppPermissions?.branches || {}),
+      employees: incomingPerms.employees && typeof incomingPerms.employees === 'object' ? incomingPerms.employees : (existing.orgSettings.mobileAppPermissions?.employees || {}),
+      displayMode: incomingPerms.displayMode || existing.orgSettings.mobileAppPermissions?.displayMode || 'locked',
+      updatedAt: nowIso
+    };
+
+    existing.orgSettings.mobileAppPermissions = cleanConfig;
+    existing.orgSettings.updatedAt = nowIso;
+
+    // 1. تثبيت دائم وحاسم في جدول outstock_settings لمنع أي مسح أو ارتداد
+    if (db) {
+      try {
+        await db.query(`
+          INSERT INTO public.outstock_settings (key, value, updated_at)
+          VALUES ('mobile_app_permissions', $1, NOW())
+          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        `, [JSON.stringify(cleanConfig)]);
+      } catch (dbErr) {
+        console.warn('[Mobile Permissions] PostgreSQL outstock_settings persist warn:', dbErr.message);
+      }
+    }
+
+    // 2. الحفظ في Redis و PostgreSQL عبر محرك التخزين الأساسي
+    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const saveResult = await saveSettingsToStorage(key, existing, clientIp);
+
+    // 3. بث فوري مباشر لجميع أجهزة أندرويد المتصلة وتطبيقات الويب لحظياً (< 5ms)
+    io.emit('mobile_permissions:updated', cleanConfig);
+    io.emit('entity:changed', {
+      entityType: 'orgSettings',
+      entityId: 'all',
+      data: existing.orgSettings,
+      action: 'update',
+      timestamp: nowIso
+    });
+
+    console.log(`📱 [Mobile Permissions] ⚡ تم تحديث وبث صلاحيات تطبيق الأندرويد لجميع الأجهزة بنجاح (${nowIso})`);
+
+    res.json({
+      success: true,
+      permissions: cleanConfig,
+      version: saveResult.version,
+      updated_at: saveResult.updated_at
+    });
+  } catch (err) {
+    console.error('[API POST /settings/mobile-permissions Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 📱 نقطة الاتصال الذرية لإدارة وحوكمة صلاحيات تطبيق الأندرويد (< 2KB طلب - استجابة فورية < 15ms)
+// ══════════════════════════════════════════════════════════════════════════════
+app.get(['/api/settings/mobile-permissions', '/settings/mobile-permissions'], async (req, res) => {
+  try {
+    const key = resolveTenantStorageKey(req, req.query.key);
+    const existing = await getSettingsFromStorage(key);
+    let perms = existing?.orgSettings?.mobileAppPermissions;
+
+    // استرجاع موثوق من outstock_settings في حال عدم وجودها في الكاش
+    if (!perms && db) {
+      try {
+        const dbRes = await db.query("SELECT value FROM public.outstock_settings WHERE key = 'mobile_app_permissions' LIMIT 1");
+        if (dbRes.rows[0]?.value) {
+          perms = typeof dbRes.rows[0].value === 'string' ? JSON.parse(dbRes.rows[0].value) : dbRes.rows[0].value;
+        }
+      } catch (dbErr) {
+        console.warn('[Mobile Permissions] DB fetch fallback warn:', dbErr.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      permissions: perms || { global: {}, branches: {}, employees: {}, displayMode: 'locked' }
+    });
+  } catch (err) {
+    console.error('[API GET /settings/mobile-permissions Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post(['/api/settings/mobile-permissions', '/settings/mobile-permissions'], async (req, res) => {
+  try {
+    const key = resolveTenantStorageKey(req, req.body.key);
+    const incomingPerms = req.body.permissions || req.body.config || req.body;
+    if (!incomingPerms || typeof incomingPerms !== 'object') {
+      return res.status(400).json({ success: false, error: 'Invalid permissions payload' });
+    }
+
+    const existing = await getSettingsFromStorage(key);
+    if (!existing || typeof existing !== 'object') {
+      return res.status(500).json({ success: false, error: 'Current system state unavailable' });
+    }
+
+    if (!existing.orgSettings) existing.orgSettings = {};
+    const nowIso = new Date().toISOString();
+
+    const cleanConfig = {
+      global: incomingPerms.global && typeof incomingPerms.global === 'object' ? incomingPerms.global : (existing.orgSettings.mobileAppPermissions?.global || {}),
+      branches: incomingPerms.branches && typeof incomingPerms.branches === 'object' ? incomingPerms.branches : (existing.orgSettings.mobileAppPermissions?.branches || {}),
+      employees: incomingPerms.employees && typeof incomingPerms.employees === 'object' ? incomingPerms.employees : (existing.orgSettings.mobileAppPermissions?.employees || {}),
+      displayMode: incomingPerms.displayMode || existing.orgSettings.mobileAppPermissions?.displayMode || 'locked',
+      updatedAt: nowIso
+    };
+
+    existing.orgSettings.mobileAppPermissions = cleanConfig;
+    existing.orgSettings.updatedAt = nowIso;
+
+    // 1. تثبيت دائم وحاسم في جدول outstock_settings لمنع أي مسح أو ارتداد
+    if (db) {
+      try {
+        await db.query(`
+          INSERT INTO public.outstock_settings (key, value, updated_at)
+          VALUES ('mobile_app_permissions', $1, NOW())
+          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        `, [JSON.stringify(cleanConfig)]);
+      } catch (dbErr) {
+        console.warn('[Mobile Permissions] PostgreSQL outstock_settings persist warn:', dbErr.message);
+      }
+    }
+
+    // 2. الحفظ في Redis و PostgreSQL عبر محرك التخزين الأساسي
+    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const saveResult = await saveSettingsToStorage(key, existing, clientIp);
+
+    // 3. بث فوري مباشر لجميع أجهزة أندرويد المتصلة وتطبيقات الويب لحظياً (< 5ms)
+    io.emit('mobile_permissions:updated', cleanConfig);
+    io.emit('entity:changed', {
+      entityType: 'orgSettings',
+      entityId: 'all',
+      data: existing.orgSettings,
+      action: 'update',
+      timestamp: nowIso
+    });
+
+    console.log(`📱 [Mobile Permissions] ⚡ تم تحديث وبث صلاحيات تطبيق الأندرويد لجميع الأجهزة بنجاح (${nowIso})`);
+
+    res.json({
+      success: true,
+      permissions: cleanConfig,
+      version: saveResult.version,
+      updated_at: saveResult.updated_at
+    });
+  } catch (err) {
+    console.error('[API POST /settings/mobile-permissions Error]:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -2418,7 +2870,7 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       color: b.color
     }));
 
-    // 9. قائمة مختصرة بالموظفين (للبحث والتبديل فقط دون تفاصيل ثقيلة أو بصمات)
+    // 9. قائمة مختصرة بالموظفين (للبحث والتبديل مع شارات البصمة المعتمدة)
     const trimmedEmployees = employees.map(e => ({
       id: e.id,
       name: e.name,
@@ -2427,12 +2879,23 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       branchName: e.branchName,
       jobTitle: e.jobTitle,
       avatar: e.avatar || e.photoUrl,
-      role: e.role
+      role: e.role,
+      has_face_descriptor: Boolean(e.has_face_descriptor || e.face_descriptor),
+      hasFaceDescriptor: Boolean(e.has_face_descriptor || e.face_descriptor),
+      preferred_biometric: e.preferred_biometric || 'face'
     }));
+
+    // تأكيد ثراء كائن الموظف الحالي بالبصمات المعتمدة
+    const enrichedUser = {
+      ...emp,
+      has_face_descriptor: Boolean(emp.has_face_descriptor || emp.face_descriptor),
+      hasFaceDescriptor: Boolean(emp.has_face_descriptor || emp.face_descriptor),
+      preferred_biometric: emp.preferred_biometric || 'face'
+    };
 
     const responsePayload = {
       success: true,
-      user: emp,
+      user: enrichedUser,
       employees: trimmedEmployees,
       branches,
       shifts: myShifts,
@@ -6067,7 +6530,7 @@ app.get('/api/devices', async (req, res) => {
 });
 
 // ── 6.7 مسارات تحديثات التطبيق والمانيفست (In-App Releases & Auto-Update Manifest) ─
-app.get('/api/app/update-manifest', async (req, res) => {
+app.get(['/api/app/update-manifest', '/api/mobile/version'], async (req, res) => {
   try {
     const platform = req.query.platform || 'android';
     const currentCode = parseInt(req.query.current_version_code || '0', 10);
@@ -6091,17 +6554,17 @@ app.get('/api/app/update-manifest', async (req, res) => {
       });
     }
 
-    // مانيفست افتراضي آمن للإصدار v1.2.57 على خادم الـ VPS
+    // مانيفست افتراضي معتمد للإصدار v1.2.70 على خادم الـ VPS
     res.json({
       success: true,
-      latest_version: '1.2.57',
-      latest_version_code: 12,
+      latest_version: '1.2.70',
+      latest_version_code: 52,
       min_supported_code: 1,
       download_url: '/downloads/pharmacy-employee-portal.apk',
-      sha256_checksum: '1bd625404f5db9883a7aec72dda0e466b6a35273e90b6bf581cdb1062ab35ad0',
-      file_size: 392779466,
+      sha256_checksum: '',
+      file_size: 153618318,
       mandatory_update: false,
-      release_notes: 'تحديث شامل: تغيير اسم وهوية النظام إلى Pharma System وتحديثات شاملة لنظام إدارة الصيدليات والمبيعات والمشتريات وبوابة الموظف.',
+      release_notes: '🚀 تحديث شامل لبوابة الموظف:\n• توجيه مباشر لكشك البصمة والدوام الذكي\n• إخفاء أزرار البصمة عند حجب الصلاحيات\n• جلب ومزامنة دقيقة لكافة بيانات الموظف وفروعه\n• إشعارات منبثقة فورية عند تعديل الجداول أو الجزاءات\n• نظام التحديث الذاتي داخل التطبيق مع التثبيت المباشر وحفظ بيانات الربط المؤسسي',
       release_date: new Date().toISOString()
     });
   } catch (err) {
@@ -6172,11 +6635,69 @@ app.post('/api/app/releases', async (req, res) => {
 // ── 7. مسارات البصمات الحيوية (Faces / Biometrics) ───────────────────────────
 app.get(['/api/faces', '/faces'], async (req, res) => {
   try {
-    const { employee_id } = req.query;
-    if (employee_id) {
-      const q = await db.query('SELECT * FROM public.employee_faces WHERE employee_id = $1', [employee_id]);
-      return res.json({ success: true, data: q.rows[0] || null });
+    const { employee_id, code, branch_id } = req.query;
+    const targetQuery = employee_id || code;
+    if (targetQuery) {
+      const cleanT = String(targetQuery).trim();
+      const cleanId = cleanT.replace(/^emp_/, '');
+      const q = await db.query(
+        `SELECT * FROM public.employee_faces 
+         WHERE employee_id = $1 OR employee_id = $2 OR employee_id = $3 OR employee_id = $4
+         LIMIT 1`,
+        [cleanT, cleanId, `emp_${cleanId}`, `emp_${cleanT}`]
+      );
+      if (q.rows.length > 0) {
+        return res.json({ success: true, data: q.rows[0] });
+      }
+
+      // Fallback: فحص settings.employees في حال لم تكن مسجلة في جدول public.employee_faces مباشرة
+      const storageKey = resolveTenantStorageKey(req, req.query.key);
+      const settings = await getSettingsFromStorage(storageKey);
+      const emps = Array.isArray(settings?.employees) ? settings.employees : [];
+      const found = emps.find(e => 
+        e && (String(e.id) === cleanT || String(e.code) === cleanT || String(e.id).replace(/^emp_/, '') === cleanId)
+      );
+      if (found && (found.face_descriptor || found.has_face_descriptor)) {
+        return res.json({
+          success: true,
+          data: {
+            employee_id: found.id,
+            descriptor: found.face_descriptor || null,
+            biometric_type: found.preferred_biometric || 'face',
+            updated_at: found.biometricFaceApprovedAt || new Date().toISOString()
+          }
+        });
+      }
+      return res.json({ success: true, data: null });
     }
+
+    // دعم جلب بصمات فرع محدد للكشك
+    if (branch_id) {
+      const storageKey = resolveTenantStorageKey(req, req.query.key);
+      const settings = await getSettingsFromStorage(storageKey);
+      const emps = Array.isArray(settings?.employees) ? settings.employees : [];
+      const branchEmpKeys = new Set();
+      emps.forEach(e => {
+        if (!e) return;
+        if (e.branchId === branch_id || e.canPunchAnyBranch || e.isAdministrative || e.isMultiBranch) {
+          if (e.id) {
+            branchEmpKeys.add(String(e.id));
+            branchEmpKeys.add(String(e.id).replace(/^emp_/, ''));
+            branchEmpKeys.add(`emp_${String(e.id).replace(/^emp_/, '')}`);
+          }
+          if (e.code) {
+            branchEmpKeys.add(String(e.code));
+            branchEmpKeys.add(`emp_${String(e.code)}`);
+          }
+        }
+      });
+      const q = await db.query(
+        `SELECT * FROM public.employee_faces WHERE employee_id = ANY($1)`,
+        [[...branchEmpKeys]]
+      );
+      return res.json({ success: true, data: q.rows });
+    }
+
     const q = await db.query('SELECT * FROM public.employee_faces');
     res.json({ success: true, data: q.rows });
   } catch (err) {
@@ -7274,6 +7795,10 @@ registerBiometricRoutes(app, db, io, redis, getSettingsFromStorage, saveSettings
 
 // ── 9.8 تشغيل شيطان الفحص والتسوية المحاسبية الآلية للسلف والأقساط 24/7 ────────
 startPayrollLoansSettlementDaemon(STORAGE_KEY, getSettingsFromStorage, saveSettingsToStorage, io);
+
+// ── 9.9 تسجيل مسارات وشيطان جدولة وإرسال الملخص التنفيذي الشامل للواتساب 24/7 ────
+registerDailySummaryRoutes(app, db, io, getSettingsFromStorage, saveSettingsToStorage, STORAGE_KEY);
+startDailySummarySchedulerDaemon(STORAGE_KEY, getSettingsFromStorage, saveSettingsToStorage, io);
 
 // 🦅 [Falcon Sentinel] تسجيل الشياطين الحيوية لمراقبة نبضها الدوري (Daemon Watchdog)
 falconSentinel.registerDaemon('payroll-loans-daemon', 5 * 60 * 1000);

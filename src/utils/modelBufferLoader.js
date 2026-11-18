@@ -121,19 +121,21 @@ export const isWasmSimdSupported = () => {
 };
 
 /**
- * جلب بايتات النموذج كـ Uint8Array مع الحماية من أخطاء 403/404 وتخزينها في CacheStorage و IndexedDB
+ * جلب بايتات النموذج كـ Uint8Array مع الحماية من أخطاء 403/404 وتخزينها في CacheStorage و IndexedDB مع دعم التدفق والنسبة المئوية
  * @param {string} fileName اسم الملف (مثل 'w600k_mbf.onnx' أو 'face_landmarker.task')
  * @param {string[]} extraCandidateUrls روابط إضافية بديلة
  * @param {number} minBytes الحجم الأدنى المقبول للبايتات (لضمان سلامة الملف وعدم كونه صفحة HTML)
+ * @param {Function|null} onProgress دالة رد نداء للتقدم اللحظي ({ fileName, loadedBytes, totalBytes, percent })
  * @returns {Promise<Uint8Array>}
  */
-export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [], minBytes = 500000) {
+export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [], minBytes = 500000, onProgress = null) {
   // 1. بيئة تطبيق سطح المكتب Electron عبر IPC المباشر
   if (typeof window !== 'undefined' && window.desktopAPI?.readModelBinary) {
     try {
       const buf = await window.desktopAPI.readModelBinary(`models/${fileName}`);
       if (buf && buf.byteLength >= minBytes) {
         console.log(`✅ [ModelLoader] ${fileName} loaded directly from native desktop disk (${buf.byteLength} bytes)`);
+        try { onProgress?.({ fileName, loadedBytes: buf.byteLength, totalBytes: buf.byteLength, percent: 100 }); } catch {}
         return new Uint8Array(buf);
       }
     } catch (desktopErr) {
@@ -145,6 +147,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
   const idbBuffer = await getModelFromIndexedDb(fileName, minBytes);
   if (idbBuffer) {
     console.log(`⚡ [ModelLoader] ${fileName} loaded from persistent IndexedDB (${idbBuffer.byteLength} bytes) [0ms Instant]`);
+    try { onProgress?.({ fileName, loadedBytes: idbBuffer.byteLength, totalBytes: idbBuffer.byteLength, percent: 100 }); } catch {}
     return idbBuffer;
   }
 
@@ -159,6 +162,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
           console.log(`⚡ [ModelLoader] ${fileName} loaded from persistent CacheStorage (${buffer.byteLength} bytes) [0ms Instant]`);
           // نسخه احتياطياً إلى IndexedDB لضمان دوامه واستقراره
           saveModelToIndexedDb(fileName, buffer).catch(() => {});
+          try { onProgress?.({ fileName, loadedBytes: buffer.byteLength, totalBytes: buffer.byteLength, percent: 100 }); } catch {}
           return new Uint8Array(buffer);
         } else {
           // ملف تالف أو أصغر من المتوقع، نقوم بحذفه من الكاش لتحديثه
@@ -210,12 +214,48 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
         throw new Error(`Unexpected HTML response (possible 404/403 rewrite): ${contentType}`);
       }
 
-      const arrayBuffer = await response.arrayBuffer();
+      const contentLengthHeader = response.headers.get('content-length');
+      const totalBytes = contentLengthHeader ? parseInt(contentLengthHeader, 10) : minBytes;
+
+      let uint8 = null;
+      let arrayBuffer = null;
+
+      // قراءة البايتات تدفقياً لحساب النسبة المئوية للتحميل
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let receivedBytes = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          receivedBytes += value.length;
+          const pct = Math.min(100, Math.round((receivedBytes / (totalBytes || minBytes)) * 100));
+          if (typeof onProgress === 'function') {
+            try { onProgress({ fileName, loadedBytes: receivedBytes, totalBytes, percent: pct }); } catch {}
+          }
+        }
+
+        uint8 = new Uint8Array(receivedBytes);
+        let pos = 0;
+        for (const chunk of chunks) {
+          uint8.set(chunk, pos);
+          pos += chunk.length;
+        }
+        arrayBuffer = uint8.buffer;
+      } else {
+        arrayBuffer = await response.arrayBuffer();
+        uint8 = new Uint8Array(arrayBuffer);
+        if (typeof onProgress === 'function') {
+          try { onProgress({ fileName, loadedBytes: uint8.byteLength, totalBytes: uint8.byteLength, percent: 100 }); } catch {}
+        }
+      }
+
       if (!arrayBuffer || arrayBuffer.byteLength < minBytes) {
         throw new Error(`Incomplete binary data: got ${arrayBuffer?.byteLength || 0} bytes, expected >= ${minBytes}`);
       }
 
-      const uint8 = new Uint8Array(arrayBuffer);
       console.log(`✅ [ModelLoader] Successfully downloaded ${fileName} (${uint8.byteLength} bytes) from ${url}`);
 
       // 1. الحفظ الفوري في IndexedDB المنيع ضد أي مسح

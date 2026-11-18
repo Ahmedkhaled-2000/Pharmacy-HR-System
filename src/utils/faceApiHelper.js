@@ -60,6 +60,36 @@ let lastFaceTimestamp = 0;
 let engineStatus = 'idle'; // 'idle' | 'loading' | 'ready' | 'error'
 const engineListeners = new Set();
 
+let engineProgress = 0; // 0 إلى 100
+const progressListeners = new Set();
+
+/**
+ * الحصول على النسبة المئوية اللحظية لجاهزية المحرك (0 - 100)
+ */
+export const getFaceEngineProgress = () => {
+  if (isFaceModelLoaded && Boolean(faceLandmarker) && Boolean(onnxSession)) {
+    return 100;
+  }
+  return engineProgress;
+};
+
+/**
+ * الاشتراك في تغيرات النسبة المئوية لتحميل المحرك
+ */
+export const subscribeFaceEngineProgress = (listener) => {
+  if (typeof listener !== 'function') return () => {};
+  progressListeners.add(listener);
+  listener(getFaceEngineProgress());
+  return () => progressListeners.delete(listener);
+};
+
+function setEngineProgress(pct) {
+  engineProgress = Math.max(0, Math.min(100, Math.round(pct)));
+  progressListeners.forEach(fn => {
+    try { fn(engineProgress); } catch {}
+  });
+}
+
 /**
  * الحصول على الحالة اللحظية لمحرك الوجه
  */
@@ -82,6 +112,9 @@ export const subscribeFaceEngineStatus = (listener) => {
 
 function setEngineStatus(status) {
   engineStatus = status;
+  if (status === 'ready') {
+    setEngineProgress(100);
+  }
   engineListeners.forEach(fn => {
     try { fn(status); } catch {}
   });
@@ -152,27 +185,46 @@ export const initFaceRecognition = async () => {
         console.warn('[FaceEngine] WASM path setup note:', e);
       }
 
-      // 2. التحميل المتوازي الفوري لكافة ملفات النماذج (Parallel Buffers Fetch)
-      // يختصر زمن الانتظار الشبكي بمقدار 50% مقارنة بالتحميل التسلسلي القديم
+      setEngineProgress(5);
+
+      let landmarkerPct = 0;
+      let onnxPct = 0;
+      const updateDownloadProgress = () => {
+        // Face landmarker: 25%, ONNX model: 40% -> Total download = 70%
+        const combined = 5 + (landmarkerPct * 0.25) + (onnxPct * 0.40);
+        setEngineProgress(combined);
+      };
+
+      // 2. التحميل المتوازي الفوري لكافة ملفات النماذج مع حساب النسبة المئوية اللحظية
       const [landmarkerBuffer, onnxModelBuffer] = await Promise.all([
         fetchModelBufferWithCache(
           'face_landmarker.task',
           [
             'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
           ],
-          2000000 // 3.7MB
+          2000000, // 3.7MB
+          (p) => {
+            landmarkerPct = p.percent || 0;
+            updateDownloadProgress();
+          }
         ),
         fetchModelBufferWithCache(
           'w600k_mbf.onnx',
           [],
-          10000000 // 13.6MB
+          10000000, // 13.6MB
+          (p) => {
+            onnxPct = p.percent || 0;
+            updateDownloadProgress();
+          }
         )
       ]);
 
+      setEngineProgress(72);
       // إعطاء المتصفح فرصة لرسم الإطارات واستقبال النقرات فوراً بعد تنزيل النماذج
       await yieldToBrowserFrame(30);
 
       // 3. تحميل نموذج MediaPipe FaceLandmarker مع مسار Fast-Path فوري وفحص ذكي للـ GPU/CPU
+      setEngineProgress(78);
       const primaryWasmPath = baseUrl ? `${baseUrl}/mediapipe-wasm` : '/mediapipe-wasm';
       const candidatePaths = [
         primaryWasmPath,
@@ -229,10 +281,12 @@ export const initFaceRecognition = async () => {
         throw new Error('تعذر تهيئة نموذج معالم الوجه (FaceLandmarker): ' + (lastLandmarkerErr?.message || 'تأكد من توفر الملفات'));
       }
 
+      setEngineProgress(88);
       // تسليم إطار شاشة إضافي قبل بناء شبكة ONNX الثقيلة لتفادي تجميد المتصفح
       await yieldToBrowserFrame(40);
 
       // 4. بناء جلسة الاستدلال ONNX InferenceSession (ArcFace 512D)
+      setEngineProgress(92);
       try {
         onnxSession = await ort.InferenceSession.create(onnxModelBuffer, {
           executionProviders: ['wasm'],
@@ -258,6 +312,7 @@ export const initFaceRecognition = async () => {
       }
 
       isFaceModelLoaded = true;
+      setEngineProgress(100);
       setEngineStatus('ready');
       console.log('✅ تم تحميل محرك التعرف على الوجه بنجاح (ArcFace 512D + MediaPipe Mobile-Ready).');
     } catch (error) {

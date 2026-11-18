@@ -2,35 +2,57 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { fmt, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import { useUI } from '../../context/UIContext';
 import { notifyOnPenaltyApplied } from '../../utils/gmailService';
+import { createDatePredicate, getCycleDateRange } from '../../utils/periodEngine';
 
 export default function AdjustmentsModule({
   state,
   setState,
   saveState,
   showToast,
-  filterFn,
-  monthPicker,
-  filterMode,
-  customFrom,
-  customTo,
   executeWithOwnerGuard
 }) {
   const { showConfirm } = useUI();
   const [selectedBranchId, setSelectedBranchId] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedMonth, setSelectedMonth] = useState(monthPicker || new Date().toISOString().slice(0, 7));
+  const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [filterMode, setFilterMode] = useState('month'); // 'month' | 'all'
 
-  useEffect(() => {
-    if (monthPicker) {
-      setSelectedMonth(monthPicker);
+  // حساب نطاق دورة الرواتب المعتمدة للشهر المختار (مثل من 26 إلى 25)
+  const cycleRange = useMemo(() => {
+    return getCycleDateRange(selectedMonth, state?.orgSettings);
+  }, [selectedMonth, state?.orgSettings]);
+
+  // دالة التصفية المستقلة بنسبة 100% الخاصة بصفحة المكافآت والخصومات
+  const effectiveFilterFn = useMemo(() => {
+    if (filterMode === 'all') {
+      return () => true;
     }
-  }, [monthPicker]);
+    return createDatePredicate({
+      filterMode: 'month',
+      selectedMonth: selectedMonth,
+      orgSettings: state?.orgSettings
+    });
+  }, [filterMode, selectedMonth, state?.orgSettings]);
 
-  const effectiveFilterFn = React.useCallback((d) => {
-    if (!d) return false;
-    if (filterFn) return filterFn(d);
-    return d.startsWith(selectedMonth);
-  }, [filterFn, selectedMonth]);
+  // أزرار التحكم السريع بالأشهر
+  const handlePrevMonth = () => {
+    const [y, m] = selectedMonth.split('-').map(Number);
+    const prev = new Date(Date.UTC(y, m - 2, 1));
+    setSelectedMonth(prev.toISOString().slice(0, 7));
+    setFilterMode('month');
+  };
+
+  const handleNextMonth = () => {
+    const [y, m] = selectedMonth.split('-').map(Number);
+    const next = new Date(Date.UTC(y, m, 1));
+    setSelectedMonth(next.toISOString().slice(0, 7));
+    setFilterMode('month');
+  };
+
+  const handleCurrentMonth = () => {
+    setSelectedMonth(new Date().toISOString().slice(0, 7));
+    setFilterMode('month');
+  };
 
   // Modal for Viewing Employee Adjustments
   const [inspectEmp, setInspectEmp] = useState(null);
@@ -240,23 +262,29 @@ export default function AdjustmentsModule({
       </div>
 
       {/* Metric Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px', marginBottom: '20px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px', marginBottom: '16px' }}>
         <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '16px 20px', borderRadius: '14px' }}>
-          <div style={{ fontSize: '13px', color: '#166534', fontWeight: 'bold' }}>🎁 إجمالي المكافآت ({selectedMonth})</div>
+          <div style={{ fontSize: '13px', color: '#166534', fontWeight: 'bold' }}>
+            🎁 إجمالي المكافآت ({filterMode === 'all' ? 'كافة السجلات' : selectedMonth})
+          </div>
           <div style={{ fontSize: '24px', fontWeight: '900', color: '#15803d', marginTop: '4px' }}>
             +{fmt(totalBonuses)} ج.م
           </div>
         </div>
 
         <div style={{ background: '#fef2f2', border: '1px solid #fecaca', padding: '16px 20px', borderRadius: '14px' }}>
-          <div style={{ fontSize: '13px', color: '#991b1b', fontWeight: 'bold' }}>✂️ إجمالي الخصومات ({selectedMonth})</div>
+          <div style={{ fontSize: '13px', color: '#991b1b', fontWeight: 'bold' }}>
+            ✂️ إجمالي الخصومات ({filterMode === 'all' ? 'كافة السجلات' : selectedMonth})
+          </div>
           <div style={{ fontSize: '24px', fontWeight: '900', color: '#dc2626', marginTop: '4px' }}>
             -{fmt(totalDeductions)} ج.م
           </div>
         </div>
 
         <div style={{ background: '#e6f7f5', border: '1px solid #0d9488', padding: '16px 20px', borderRadius: '14px' }}>
-          <div style={{ fontSize: '13px', color: '#0f766e', fontWeight: 'bold' }}>⚖️ صافي تسويات الشهر</div>
+          <div style={{ fontSize: '13px', color: '#0f766e', fontWeight: 'bold' }}>
+            ⚖️ صافي تسويات {filterMode === 'all' ? 'كافة الفترات' : 'الشهر'}
+          </div>
           <div style={{ fontSize: '24px', fontWeight: '900', color: '#0d9488', marginTop: '4px' }}>
             {fmt(totalBonuses - totalDeductions)} ج.م
           </div>
@@ -264,19 +292,19 @@ export default function AdjustmentsModule({
       </div>
 
       {/* Filter Controls Bar */}
-      <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '14px 18px', borderRadius: '14px', marginBottom: '20px', display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
+      <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '14px 18px', borderRadius: '14px', marginBottom: '12px', display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
         <div style={{ flex: '1 1 200px' }}>
           <input
             type="text"
             placeholder="🔍 بحث باسم الموظف أو الكود..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)' }}
+            style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13.5px' }}
           />
         </div>
 
         <div>
-          <select value={selectedBranchId} onChange={(e) => setSelectedBranchId(e.target.value)} style={{ padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+          <select value={selectedBranchId} onChange={(e) => setSelectedBranchId(e.target.value)} style={{ padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13.5px' }}>
             <option value="">-- جميع الفروع --</option>
             {branches.map((b) => (
               <option key={b.id} value={b.id}>{b.name} ({b.branchCode})</option>
@@ -284,10 +312,94 @@ export default function AdjustmentsModule({
           </select>
         </div>
 
-        <div>
-          <input type="month" value={selectedMonth} onChange={(e) => setSelectedMonth(e.target.value)} style={{ padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)' }} />
+        {/* أدوات التبديل السريع للشهر المستقل */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={handlePrevMonth}
+            title="الشهر السابق"
+            style={{ padding: '6px 10px', fontSize: '13px', fontWeight: 700 }}
+          >
+            ◀ السابق
+          </button>
+
+          <input
+            type="month"
+            value={selectedMonth}
+            onChange={(e) => {
+              setSelectedMonth(e.target.value);
+              setFilterMode('month');
+            }}
+            style={{ padding: '7px 10px', borderRadius: '8px', border: '1.5px solid #0d9488', fontSize: '13px', fontWeight: 800, background: '#f0fdfa', color: '#0f766e' }}
+          />
+
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={handleNextMonth}
+            title="الشهر التالي"
+            style={{ padding: '6px 10px', fontSize: '13px', fontWeight: 700 }}
+          >
+            التالي ▶
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCurrentMonth}
+            style={{
+              padding: '6px 12px',
+              borderRadius: '8px',
+              border: '1px solid #0d9488',
+              background: selectedMonth === new Date().toISOString().slice(0, 7) && filterMode === 'month' ? '#0d9488' : '#ffffff',
+              color: selectedMonth === new Date().toISOString().slice(0, 7) && filterMode === 'month' ? '#ffffff' : '#0d9488',
+              fontWeight: 700,
+              fontSize: '12.5px',
+              cursor: 'pointer'
+            }}
+          >
+            ⭐ الشهر الحالي
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFilterMode(prev => prev === 'all' ? 'month' : 'all')}
+            style={{
+              padding: '6px 12px',
+              borderRadius: '8px',
+              border: '1px solid var(--border)',
+              background: filterMode === 'all' ? '#334155' : '#f8fafc',
+              color: filterMode === 'all' ? '#ffffff' : '#475569',
+              fontWeight: 700,
+              fontSize: '12.5px',
+              cursor: 'pointer'
+            }}
+          >
+            {filterMode === 'all' ? '📅 العودة لفلتر الشهر' : '📁 عرض كافة السجلات'}
+          </button>
         </div>
       </div>
+
+      {/* Cycle Range Info Badge */}
+      {filterMode === 'month' && cycleRange && (
+        <div style={{
+          background: '#f8fafc',
+          border: '1px solid #e2e8f0',
+          padding: '8px 14px',
+          borderRadius: '10px',
+          marginBottom: '20px',
+          fontSize: '12.5px',
+          color: '#475569',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          flexWrap: 'wrap'
+        }}>
+          <span style={{ fontWeight: 800, color: '#0d9488' }}>📅 دورة الرواتب والتسويات المعتمدة:</span>
+          <span>من <strong>{cycleRange.startDate}</strong> إلى <strong>{cycleRange.endDate}</strong> ({cycleRange.daysCount} يوماً)</span>
+          {cycleRange.isCustom && <span className="badge badge-warning">دورة مخصصة</span>}
+        </div>
+      )}
 
       {/* Employees Grid List */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '14px' }}>

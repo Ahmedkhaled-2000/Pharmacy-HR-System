@@ -12,10 +12,11 @@ import {
 import {
   Send, FileText, CheckCircle2, AlertCircle, RefreshCw, Sparkles, Filter, Users, UserCheck,
   LogOut, Globe, Network, Copy, Check, ExternalLink, Smartphone, Wifi, ShieldCheck, QrCode,
-  Download, Bell, Activity, Clock, Phone, Plus, Trash2, Crown, Sliders, CheckSquare, MessageSquare
+  Download, Bell, Activity, Clock, Phone, Plus, Trash2, Crown, Sliders, CheckSquare, MessageSquare, Layers
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useUI } from '../../context/UIContext';
+import DailySummarySection from './DailySummarySection';
 
 export default function WhatsAppCenterModule({
   state,
@@ -293,17 +294,32 @@ export default function WhatsAppCenterModule({
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.config) {
+          const remoteConfig = data.config;
           setWaAlertsConfig(prev => ({
             ...prev,
-            ...data.config,
-            ownerWhatsAppNumber: data.config.ownerWhatsAppNumber || (state?.orgSettings?.ownerPhone) || ''
+            ...remoteConfig,
+            ownerWhatsAppNumber: remoteConfig.ownerWhatsAppNumber || (state?.orgSettings?.ownerPhone) || ''
           }));
+          // مزامنة فورية مع حالة النظام المركزية لمنع أي ارتداد لاحق
+          if (typeof setState === 'function') {
+            setState(prev => ({
+              ...prev,
+              orgSettings: {
+                ...(prev.orgSettings || {}),
+                ownerPhone: remoteConfig.ownerWhatsAppNumber || prev.orgSettings?.ownerPhone,
+                biometricWhatsAppAlerts: {
+                  ...(prev.orgSettings?.biometricWhatsAppAlerts || {}),
+                  ...remoteConfig
+                }
+              }
+            }));
+          }
         }
       }
     } catch (e) {
       console.warn('Failed to fetch WA alerts config:', e);
     }
-  }, [state?.orgSettings?.ownerPhone]);
+  }, [state?.orgSettings?.ownerPhone, setState]);
 
   useEffect(() => {
     fetchWaAlertsConfig();
@@ -318,10 +334,10 @@ export default function WhatsAppCenterModule({
     return c;
   };
 
-  // حفظ التعديلات في السيرفر وتحديث الحالة
+  // حفظ التعديلات في السيرفر وتحديث الحالة مع الحفظ الثلاثي الحصين
   const handleSaveAlertsConfig = async (customConfig = null, silent = false) => {
     setIsSavingAlertsConfig(true);
-    const toSave = customConfig || waAlertsConfig;
+    const toSave = { ...(customConfig || waAlertsConfig), updatedAt: new Date().toISOString() };
     try {
       const res = await fetch('/api/biometrics/whatsapp-config', {
         method: 'POST',
@@ -334,15 +350,28 @@ export default function WhatsAppCenterModule({
       });
       const data = await res.json();
       if (data.success) {
-        setWaAlertsConfig(prev => ({ ...prev, ...(data.config || toSave) }));
-        if (toSave.ownerWhatsAppNumber && setState) {
-          setState(prev => ({
-            ...prev,
-            orgSettings: {
-              ...(prev.orgSettings || {}),
-              ownerPhone: toSave.ownerWhatsAppNumber
+        const finalConfig = data.config || toSave;
+        setWaAlertsConfig(prev => ({ ...prev, ...finalConfig }));
+
+        // 🛡️ الحفظ الثلاثي: تحديث الـ React State وحفظ الشريحة في DataContext لمنع الارتداد نهائياً
+        if (typeof setState === 'function') {
+          const updatedOrg = {
+            ...(state?.orgSettings || {}),
+            ownerPhone: toSave.ownerWhatsAppNumber || state?.orgSettings?.ownerPhone,
+            biometricWhatsAppAlerts: {
+              ...(state?.orgSettings?.biometricWhatsAppAlerts || {}),
+              ...finalConfig,
+              updatedAt: new Date().toISOString()
             }
-          }));
+          };
+          const updatedState = {
+            ...state,
+            orgSettings: updatedOrg
+          };
+          setState(updatedState);
+          if (typeof saveState === 'function') {
+            await saveState(updatedState, { entityType: 'orgSettings' });
+          }
         }
         if (!silent) {
           showToast?.('💾 تم حفظ كافة إعدادات وأرقام تنبيهات الواتساب وتزامنها مع المنظومة بنجاح!');
@@ -2042,6 +2071,14 @@ export default function WhatsAppCenterModule({
             label: 'إشعارات القرارات الإدارية',
             icon: Bell,
             badge: isAutoNotifyOnDecision ? 'مفعل تلقائياً' : 'معطل'
+          },
+          {
+            id: 'dailySummary',
+            label: 'الملخص الشامل اليومي',
+            icon: Layers,
+            badge: state?.orgSettings?.dailySummaryConfig?.enabled !== false
+              ? `مجدول ${state?.orgSettings?.dailySummaryConfig?.dispatchTime || '03:00'}`
+              : 'معطل'
           }
         ].map((tab) => {
           const isActive = activeMainTab === tab.id;
@@ -2095,6 +2132,16 @@ export default function WhatsAppCenterModule({
           );
         })}
       </div>
+
+      {/* ── تبويب: الملخص الشامل اليومي المجدول والتفاعلي ── */}
+      {activeMainTab === 'dailySummary' && (
+        <DailySummarySection
+          state={state}
+          setState={setState}
+          saveState={saveState}
+          showToast={showToast}
+        />
+      )}
 
       {/* ── تبويب 2: إشعارات حركات البصمة والدوام اليومية ── */}
       {activeMainTab === 'biometricAlerts' && (

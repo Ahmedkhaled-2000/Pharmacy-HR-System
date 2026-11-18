@@ -59,6 +59,9 @@ export default function ElectronicKioskView({
   const [inputCode, setInputCode] = useState('');
   const [pinResetSignal, setPinResetSignal] = useState(0);
   const isUserTypingRef = useRef(false);
+  const handleTypingStateChange = useCallback((isTyping) => {
+    isUserTypingRef.current = isTyping;
+  }, []);
   const [matchedEmp, setMatchedEmp] = useState(null);
   const [blockedStatusModal, setBlockedStatusModal] = useState(null);
   const [kioskAlertModal, setKioskAlertModal] = useState(null);
@@ -78,30 +81,46 @@ export default function ElectronicKioskView({
   const lastAutoPunchTimesRef = useRef(new Map());
   const enrolledFaceDescriptorsRef = useRef([]);
   const isEvaluatingFaceRef = useRef(false);
+  const lastUserTouchMsRef = useRef(0);
   const idleTimerRef = useRef(null);
   const [faceEngineState, setFaceEngineState] = useState('idle');
+  const [faceEngineProgress, setFaceEngineProgress] = useState(0);
 
   useEffect(() => {
     // ⚡ الجدولة الذكية في وقت خمول المتصفح (Idle-Time AI Warmup):
-    // تسخين نماذج الوجه في الخلفية دون تجميد الخيط الرئيسي للمتصفح أثناء رسم الواجهة
+    // حظر تسخين نماذج الوجه الثقيلة (17MB) نهائياً أثناء الإقلاع إلا إذا كان الكشك الصامت التلقائي (Zero-Touch) مفعلاً صراحة
+    if (!zeroTouchKioskEnabled) {
+      return;
+    }
+
     let isCancelled = false;
     let unsubStatus = null;
+    let unsubProgress = null;
 
+    // تأخير فائق الخفة (150ms) لضمان رسم عناصر الواجهة وسلاسة اللمس بنسبة 60 FPS
     const scheduleIdle = typeof window !== 'undefined' && window.requestIdleCallback
       ? window.requestIdleCallback
-      : ((cb) => setTimeout(cb, 1000));
+      : ((cb) => setTimeout(cb, 150));
 
     const handle = scheduleIdle(async () => {
       if (isCancelled) return;
       try {
-        const { preWarmFaceModels, subscribeFaceEngineStatus, isFaceEngineReady } = await getFaceEngineModule();
+        const { preWarmFaceModels, subscribeFaceEngineStatus, subscribeFaceEngineProgress, isFaceEngineReady, getFaceEngineProgress } = await getFaceEngineModule();
         if (isCancelled) return;
         if (isFaceEngineReady()) {
           setFaceEngineState('ready');
+          setFaceEngineProgress(100);
+        } else if (getFaceEngineProgress) {
+          setFaceEngineProgress(getFaceEngineProgress());
         }
         unsubStatus = subscribeFaceEngineStatus((st) => {
           if (!isCancelled) setFaceEngineState(st);
         });
+        if (typeof subscribeFaceEngineProgress === 'function') {
+          unsubProgress = subscribeFaceEngineProgress((pct) => {
+            if (!isCancelled) setFaceEngineProgress(pct);
+          });
+        }
         preWarmFaceModels();
       } catch (err) {
         console.warn('[Kiosk] Background AI prewarm note:', err);
@@ -116,8 +135,11 @@ export default function ElectronicKioskView({
       if (typeof unsubStatus === 'function') {
         unsubStatus();
       }
+      if (typeof unsubProgress === 'function') {
+        unsubProgress();
+      }
     };
-  }, []);
+  }, [zeroTouchKioskEnabled]);
 
   // Auto-dismiss for Zero-Touch toast
   useEffect(() => {
@@ -223,7 +245,7 @@ export default function ElectronicKioskView({
     if ((cleanKioskBranchId || cleanUrlParam) && typeof window !== 'undefined') {
       try {
         localStorage.setItem('kiosk_locked_branch_id', cleanKioskBranchId || cleanUrlParam);
-      } catch {}
+      } catch { }
     }
   }, [cleanKioskBranchId, cleanUrlParam]);
 
@@ -256,7 +278,7 @@ export default function ElectronicKioskView({
       try {
         playFingerprintChime('success');
         speakKioskPrompt(`أهلاً بك دكتور ${firstName}، تم توثيق ${actionLabel}ك عبر جهاز البصمة بنجاح`);
-      } catch {}
+      } catch { }
 
       setKioskAlertModal({
         isOpen: true,
@@ -480,8 +502,9 @@ export default function ElectronicKioskView({
 
     resetIdleTimer();
 
-    const activityEvents = ['mousedown', 'mousemove', 'keydown', 'touchstart', 'scroll'];
+    const activityEvents = ['mousedown', 'mousemove', 'keydown', 'touchstart', 'scroll', 'pointerdown'];
     const handleUserActivity = () => {
+      lastUserTouchMsRef.current = Date.now();
       resetIdleTimer();
     };
 
@@ -599,7 +622,7 @@ export default function ElectronicKioskView({
           zeroTouchVideoRef.current.playsInline = true;
           try {
             await zeroTouchVideoRef.current.play();
-          } catch {}
+          } catch { }
           setZeroTouchActive(true);
         }
       } catch (camErr) {
@@ -630,7 +653,10 @@ export default function ElectronicKioskView({
     const evaluateNextFrame = async () => {
       if (isCancelled) return;
 
-      // أولوية مطلقة للموظف: إذا كان هناك تفاعل بشري (نقر، لوحة مفاتيح، نوافذ مفتوحة)، نؤجل المعالجة لضمان 0ms تأخير
+      // أولوية مطلقة للموظف: إذا كان هناك تفاعل بشري (نقر، لمس شاشة، كتابة أرقام، نوافذ مفتوحة)، نوقف الذكاء الاصطناعي فوراً لضمان 0ms تأخير
+      const timeSinceLastTouch = Date.now() - (lastUserTouchMsRef.current || 0);
+      const isUserActive = isUserTypingRef.current || inputCode.trim().length > 0 || timeSinceLastTouch < 4500;
+
       if (
         isEvaluatingFaceRef.current ||
         isExecutingPunch ||
@@ -638,10 +664,9 @@ export default function ElectronicKioskView({
         blockedStatusModal ||
         pendingDirectiveModal ||
         showOutboxModal ||
-        isUserTypingRef.current ||
-        inputCode.trim().length > 0
+        isUserActive
       ) {
-        if (!isCancelled) timerId = setTimeout(evaluateNextFrame, 800);
+        if (!isCancelled) timerId = setTimeout(evaluateNextFrame, isUserActive ? 3000 : 1200);
         return;
       }
 
@@ -718,7 +743,7 @@ export default function ElectronicKioskView({
               (emp.code && String(s.employeeId) === String(emp.code))
             ))
           );
-          
+
           // فحص إضافي فائق الدقة في shifts[] للتأكد من أي وردية مفتوحة للموظف
           const openShiftInShifts = (state?.shifts || []).find(s => s &&
             (String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code))) &&
@@ -786,7 +811,7 @@ export default function ElectronicKioskView({
                 msg.lang = 'ar-SA';
                 msg.rate = 1.05;
                 window.speechSynthesis.speak(msg);
-              } catch (speechErr) {}
+              } catch (speechErr) { }
             }
 
             const actionLabel = targetAction === 'shift_start'
@@ -998,6 +1023,11 @@ export default function ElectronicKioskView({
         ? { ...emp, face_descriptor: enrolledMatch.descriptor }
         : emp;
       setMatchedEmp(empWithDescriptor);
+      if (!isHand) {
+        getFaceEngineModule().then(({ preWarmFaceModels }) => {
+          preWarmFaceModels?.().catch(() => { });
+        }).catch(() => { });
+      }
 
       // Check if there is an active unconfirmed directive requiring kiosk confirmation
       // 1. Admin Directives (Higher Management)
@@ -1247,7 +1277,7 @@ export default function ElectronicKioskView({
       } else if (actionType === 'shift_end') {
         speakKioskPrompt(`مع السلامة دكتور ${empFirstName}، تم تسجيل انصرافك وإنهاء الوردية بنجاح`);
       }
-    } catch {}
+    } catch { }
 
     setKioskAlertModal({
       isOpen: true,
@@ -1940,7 +1970,7 @@ export default function ElectronicKioskView({
       let savedOwnerPass = '';
       try {
         savedOwnerPass = localStorage.getItem('pharmacy_owner_password') || '';
-      } catch {}
+      } catch { }
 
       const validBranchPin = (kioskBranchObj?.emergencyPin || '').trim();
       const validOwnerPass = String(orgSettings?.ownerPassword || savedOwnerPass || 'owner123').trim();
@@ -1950,7 +1980,7 @@ export default function ElectronicKioskView({
       if (isPinMatch) {
         try {
           sessionStorage.setItem('kiosk_emergency_bypass_ip', 'true');
-        } catch {}
+        } catch { }
         setBypassedAuth(true);
         setShowEmergencyPinModal(false);
         setEmergencyPinInput('');
@@ -1964,7 +1994,7 @@ export default function ElectronicKioskView({
       <div className="kiosk-modern-container fade-in" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh', padding: '16px', background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', fontFamily: "'Cairo', 'Tajawal', sans-serif" }}>
         <div className="kiosk-glass-panel" style={{ maxWidth: '520px', width: '100%', textAlign: 'center', border: '2px solid #ef4444', borderRadius: '24px', background: 'rgba(255, 255, 255, 0.98)', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.4)', padding: '28px 24px' }}>
           <div style={{ fontSize: '3.8rem', marginBottom: '12px' }}>🚫</div>
-          
+
           <h2 style={{ margin: '0 0 10px 0', color: '#991b1b', fontSize: '21px', fontWeight: 900 }}>
             {isCrossBranch ? 'محاولة بصمة من خارج الفرع المعتمد!' : 'غير مصرح بالدخول من الشبكة الحالية'}
           </h2>
@@ -2291,27 +2321,55 @@ export default function ElectronicKioskView({
             <span
               style={{
                 display: 'inline-flex',
+                flexDirection: 'column',
                 alignItems: 'center',
-                gap: '5px',
-                padding: '2px 10px',
+                gap: '3px',
+                padding: '3px 12px',
                 borderRadius: '12px',
                 fontSize: '0.82rem',
                 fontWeight: 700,
                 background: faceEngineState === 'ready' ? '#ecfdf5' : faceEngineState === 'loading' ? '#fef3c7' : '#f1f5f9',
                 color: faceEngineState === 'ready' ? '#059669' : faceEngineState === 'loading' ? '#b45309' : '#64748b',
-                border: `1px solid ${faceEngineState === 'ready' ? '#a7f3d0' : faceEngineState === 'loading' ? '#fde68a' : '#cbd5e1'}`
+                border: `1px solid ${faceEngineState === 'ready' ? '#a7f3d0' : faceEngineState === 'loading' ? '#fde68a' : '#cbd5e1'}`,
+                minWidth: faceEngineState === 'loading' ? '180px' : 'auto',
+                boxShadow: faceEngineState === 'ready' ? '0 0 10px rgba(16, 185, 129, 0.15)' : 'none'
               }}
-              title={faceEngineState === 'ready' ? 'محرك التعرف على الوجه جاهز للعمل الفوري بدون أي انتظار' : 'جاري تجهيز محرك الذكاء الاصطناعي في الخلفية'}
+              title={faceEngineState === 'ready' ? 'محرك التعرف على الوجه جاهز للعمل الفوري بدون أي انتظار' : `جاري تجهيز محرك الذكاء الاصطناعي (${faceEngineProgress}%)`}
             >
-              <span style={{
-                width: '7px',
-                height: '7px',
-                borderRadius: '50%',
-                backgroundColor: faceEngineState === 'ready' ? '#10b981' : faceEngineState === 'loading' ? '#f59e0b' : '#94a3b8',
-                display: 'inline-block',
-                boxShadow: faceEngineState === 'ready' ? '0 0 6px #10b981' : 'none'
-              }} />
-              {faceEngineState === 'ready' ? '⚡ المحرك: جاهز فورياً' : faceEngineState === 'loading' ? '⏳ جاري تجهيز المحرك...' : 'محرك البصمة'}
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  backgroundColor: faceEngineState === 'ready' ? '#10b981' : faceEngineState === 'loading' ? '#f59e0b' : '#94a3b8',
+                  display: 'inline-block',
+                  boxShadow: faceEngineState === 'ready' ? '0 0 6px #10b981' : 'none'
+                }} />
+                <span>
+                  {faceEngineState === 'ready'
+                    ? '⚡ المحرك: جاهز فورياً (100%)'
+                    : faceEngineState === 'loading'
+                    ? `⏳ جاري تجهيز المحرك... (${faceEngineProgress}%)`
+                    : 'محرك البصمة'}
+                </span>
+              </div>
+              {faceEngineState === 'loading' && (
+                <div style={{
+                  width: '100%',
+                  height: '3px',
+                  background: 'rgba(217, 119, 6, 0.2)',
+                  borderRadius: '2px',
+                  overflow: 'hidden'
+                }}>
+                  <div style={{
+                    width: `${Math.max(6, faceEngineProgress)}%`,
+                    height: '100%',
+                    background: 'linear-gradient(90deg, #f59e0b, #10b981)',
+                    borderRadius: '2px',
+                    transition: 'width 0.25s ease-out'
+                  }} />
+                </div>
+              )}
             </span>
             <span>| IP: {currentIp}</span>
           </div>
@@ -2338,9 +2396,7 @@ export default function ElectronicKioskView({
           {!matchedEmp ? (
             <KioskPinInputSection
               onSubmit={handleCodeSubmit}
-              onTypingStateChange={(isTyping) => {
-                isUserTypingRef.current = isTyping;
-              }}
+              onTypingStateChange={handleTypingStateChange}
               resetSignal={pinResetSignal}
             />
           ) : (
@@ -2712,8 +2768,14 @@ export default function ElectronicKioskView({
                   <div className="kiosk-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.2rem', width: '100%' }}>
                     <div
                       className={`kiosk-action-card start ${activeShift ? 'disabled' : ''}`}
+                      onPointerDown={(e) => {
+                        if (!activeShift) {
+                          e.preventDefault();
+                          handleActionClick('shift_start');
+                        }
+                      }}
                       onClick={() => handleActionClick('shift_start')}
-                      style={{ opacity: activeShift ? 0.6 : 1, pointerEvents: 'auto', background: '#fff', border: activeShift ? '2px solid #e2e8f0' : '2px solid #10b981', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer' }}
+                      style={{ opacity: activeShift ? 0.6 : 1, pointerEvents: 'auto', background: '#fff', border: activeShift ? '2px solid #e2e8f0' : '2px solid #10b981', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer', touchAction: 'manipulation' }}
                     >
                       <div className="kiosk-action-icon" style={{ fontSize: '2.5rem' }}>🟢</div>
                       <div className="kiosk-action-title" style={{ fontSize: '1.25rem', fontWeight: 800, fontFamily: 'Cairo, sans-serif', color: '#1e293b' }}>تسجيل حضور</div>
@@ -2722,8 +2784,14 @@ export default function ElectronicKioskView({
 
                     <div
                       className={`kiosk-action-card end ${!activeShift ? 'disabled' : ''}`}
+                      onPointerDown={(e) => {
+                        if (activeShift) {
+                          e.preventDefault();
+                          handleActionClick('shift_end');
+                        }
+                      }}
                       onClick={() => handleActionClick('shift_end')}
-                      style={{ opacity: !activeShift ? 0.75 : 1, pointerEvents: 'auto', background: '#fff', border: !activeShift ? '2px solid #cbd5e1' : '2px solid #ef4444', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer' }}
+                      style={{ opacity: !activeShift ? 0.75 : 1, pointerEvents: 'auto', background: '#fff', border: !activeShift ? '2px solid #cbd5e1' : '2px solid #ef4444', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer', touchAction: 'manipulation' }}
                     >
                       <div className="kiosk-action-icon" style={{ fontSize: '2.5rem' }}>🔴</div>
                       <div className="kiosk-action-title" style={{ fontSize: '1.25rem', fontWeight: 800, fontFamily: 'Cairo, sans-serif', color: '#1e293b' }}>تسجيل انصراف</div>
@@ -2732,8 +2800,14 @@ export default function ElectronicKioskView({
 
                     <div
                       className={`kiosk-action-card break-out ${(!activeShift || activeShift.isPaused) ? 'disabled' : ''}`}
+                      onPointerDown={(e) => {
+                        if (activeShift && !activeShift.isPaused) {
+                          e.preventDefault();
+                          handleActionClick('break_start');
+                        }
+                      }}
                       onClick={() => handleActionClick('break_start')}
-                      style={{ opacity: (!activeShift || activeShift.isPaused) ? 0.5 : 1, pointerEvents: (!activeShift || activeShift.isPaused) ? 'none' : 'auto', background: '#fff', border: '2px solid #e2e8f0', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer' }}
+                      style={{ opacity: (!activeShift || activeShift.isPaused) ? 0.5 : 1, pointerEvents: (!activeShift || activeShift.isPaused) ? 'none' : 'auto', background: '#fff', border: '2px solid #e2e8f0', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer', touchAction: 'manipulation' }}
                     >
                       <div className="kiosk-action-icon" style={{ fontSize: '2.5rem' }}>☕</div>
                       <div className="kiosk-action-title" style={{ fontSize: '1.25rem', fontWeight: 800, fontFamily: 'Cairo, sans-serif', color: '#1e293b' }}>بدء بريك</div>
@@ -2742,8 +2816,14 @@ export default function ElectronicKioskView({
 
                     <div
                       className={`kiosk-action-card break-in ${(!activeShift || !activeShift.isPaused) ? 'disabled' : ''}`}
+                      onPointerDown={(e) => {
+                        if (activeShift && activeShift.isPaused) {
+                          e.preventDefault();
+                          handleActionClick('break_end');
+                        }
+                      }}
                       onClick={() => handleActionClick('break_end')}
-                      style={{ opacity: (!activeShift || !activeShift.isPaused) ? 0.5 : 1, pointerEvents: (!activeShift || !activeShift.isPaused) ? 'none' : 'auto', background: '#fff', border: '2px solid #e2e8f0', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer' }}
+                      style={{ opacity: (!activeShift || !activeShift.isPaused) ? 0.5 : 1, pointerEvents: (!activeShift || !activeShift.isPaused) ? 'none' : 'auto', background: '#fff', border: '2px solid #e2e8f0', borderRadius: '20px', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.8rem', cursor: 'pointer', touchAction: 'manipulation' }}
                     >
                       <div className="kiosk-action-icon" style={{ fontSize: '2.5rem' }}>▶️</div>
                       <div className="kiosk-action-title" style={{ fontSize: '1.25rem', fontWeight: 800, fontFamily: 'Cairo, sans-serif', color: '#1e293b' }}>عودة من البريك</div>
