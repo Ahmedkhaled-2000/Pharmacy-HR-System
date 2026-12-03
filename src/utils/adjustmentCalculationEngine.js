@@ -6,6 +6,7 @@
 
 import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
 import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
+import { resolveEffectiveWagePolicy } from './wagePolicyHelper.js';
 
 export const ADJUSTMENT_UNIT_TYPES = [
   {
@@ -221,15 +222,29 @@ export function computeAdjustmentMonetaryBreakdown({
   // في حال كان employee.salary محلياً بدون full state
   let dailyRate = parseFloat(rates.dailyRate) || 0;
   let hourlyRate = parseFloat(rates.hourlyRate) || 0;
-  if (resolvedEmp && dailyRate <= 0 && (parseFloat(resolvedEmp.salary) || 0) > 0) {
-    const fallbackCalc = calculateRatesAndSalaries({
-      salaryInput: resolvedEmp.salary,
-      workHoursPerDay: resolvedEmp.workHoursPerDay || resolvedEmp.workHours || 8,
-      workDaysPerMonth: resolvedEmp.workDaysPerMonth || resolvedEmp.workDays || 26,
-      breakHours: resolvedEmp.breakHours || resolvedEmp.defaultBreakHours || 0
-    });
-    dailyRate = fallbackCalc.dailyRate;
-    hourlyRate = fallbackCalc.hourlyRate;
+  let effectiveWageMode = rates.wageMode || 'monthly_hourly';
+  if (resolvedEmp && dailyRate <= 0) {
+    const rawMonth = date ? String(date).trim().slice(0, 7) : null;
+    const monthStr = rawMonth && /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : null;
+    const branchDet = targetBranchId && Array.isArray(resolvedEmp.branchesDetails)
+      ? resolvedEmp.branchesDetails.find((b) => b && (String(b.branchId) === String(targetBranchId) || String(b.id) === String(targetBranchId) || (b.branchName && b.branchName === targetBranchId)))
+      : null;
+    const policy = resolveEffectiveWagePolicy(resolvedEmp, branchDet, monthStr);
+    effectiveWageMode = policy.wageMode;
+    const fallbackSalary = policy.wageMode === 'fixed_salary'
+      ? policy.monthlyBaseSalary
+      : (parseFloat(resolvedEmp.salary) || policy.salaryInput || 0);
+    if (fallbackSalary > 0) {
+      const fallbackCalc = calculateRatesAndSalaries({
+        salaryInput: fallbackSalary,
+        workHoursPerDay: policy.workHoursPerDay || resolvedEmp.workHoursPerDay || resolvedEmp.workHours || 8,
+        workDaysPerMonth: policy.workDaysPerMonth || resolvedEmp.workDaysPerMonth || resolvedEmp.workDays || 26,
+        breakHours: policy.breakHours ?? resolvedEmp.breakHours ?? resolvedEmp.defaultBreakHours ?? 0,
+        wageMode: policy.wageMode
+      });
+      dailyRate = fallbackCalc.dailyRate;
+      hourlyRate = fallbackCalc.hourlyRate;
+    }
   }
 
   let resolvedBranchName = rates.branchName || '';
@@ -264,6 +279,7 @@ export function computeAdjustmentMonetaryBreakdown({
     baseSalary: rates.baseSalary || 0,
     branchId: rates.branchId || targetBranchId || null,
     branchName: resolvedBranchName || 'الفرع الأساسي',
+    wageMode: effectiveWageMode,
     formulaText
   };
 }

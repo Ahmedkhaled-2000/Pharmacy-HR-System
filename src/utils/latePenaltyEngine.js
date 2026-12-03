@@ -226,11 +226,11 @@ export function getPenaltyForOccurrence(tier, occurrenceNumber) {
  * 3. سعر الدقيقة = سعر الساعة اليومي / 60
  * 4. قيمة الخصم المالي = دقائق الخصم * سعر الدقيقة
  */
-export function computeLatenessFinancialAmount(deductionMinutes, employee, branchId = null, state = null) {
+export function computeLatenessFinancialAmount(deductionMinutes, employee, branchId = null, state = null, dateStr = null) {
   const mins = Math.max(0, parseFloat(deductionMinutes) || 0);
   if (mins === 0 || !employee) return 0;
 
-  const rates = getAuthoritativeEmployeeRates(employee, branchId, state);
+  const rates = getAuthoritativeEmployeeRates(employee, branchId, state, dateStr);
   return Math.round(mins * rates.minuteRate * 100) / 100;
 }
 
@@ -1391,7 +1391,7 @@ export function recalculateEmployeeCycleLateness({
       actionType = prevInc.actionType || 'deduction';
       actionLabel = prevInc.actionLabel || `خصم ${prevInc.deductionMinutes} دقيقة`;
       deductionMins = parseFloat(prevInc.deductionMinutes) || 0;
-      penaltyAmount = parseFloat(prevInc.penaltyAmount) || computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
+      penaltyAmount = parseFloat(prevInc.penaltyAmount) || computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId, state, shift?.date);
       status = (prevInc.status === 'modified' || prevInc.isManualOverride) ? 'modified' : 'approved';
       overrideReason = prevInc.overrideReason || '';
       waiverSource = null;
@@ -1468,9 +1468,9 @@ export function recalculateEmployeeCycleLateness({
       }
 
       if (isOverridden) {
-        penaltyAmount = parseFloat(prevInc.penaltyAmount) || computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
+        penaltyAmount = parseFloat(prevInc.penaltyAmount) || computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId, state, shift?.date);
       } else if (rule.action === 'deduction' && deductionMins > 0) {
-        penaltyAmount = computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
+        penaltyAmount = computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId, state, shift?.date);
       } else {
         penaltyAmount = 0;
       }
@@ -3512,7 +3512,7 @@ export function getUnifiedEmployeeLatePenalties(employee, state, options = {}) {
     if (inc.date) seenDates.add(inc.date);
 
     const bObj = (state.branches || []).find((b) => String(b.id) === String(inc.branchId));
-    const dayAmt = computeLatenessFinancialAmount(inc.deductionMinutes || 0, employee, inc.branchId);
+    const dayAmt = computeLatenessFinancialAmount(inc.deductionMinutes || 0, employee, inc.branchId, state, inc.date);
     const amount = dayAmt > 0 ? dayAmt : (parseFloat(inc.penaltyAmount) || 0);
 
     list.push({

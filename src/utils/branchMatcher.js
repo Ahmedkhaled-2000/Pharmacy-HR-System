@@ -5,6 +5,8 @@
  * وتحسب سعر الساعة وسعر اليوم والراتب الأساسي بدقة تامة وبأعلى معايير الحوكمة المالية
  */
 
+import { calculateFixedSalaryRates } from './wagePolicyHelper.js';
+
 /**
  * تنظيف وتوحيد معرّف أو كود الفرع للمقارنة المرنة
  */
@@ -149,6 +151,15 @@ export function getEmployeeBranchAssignment(emp, branch) {
  * 3. سعر الساعة المباشر (< 150 ج.م، مثل 25 أو 40 ج.م): سعر الساعة المباشر
  */
 export function calculateRatesAndSalaries(input = {}) {
+  if (input?.wageMode === 'fixed_salary') {
+    return calculateFixedSalaryRates({
+      monthlyBaseSalary: input?.monthlyBaseSalary ?? input?.salaryInput ?? input?.salary ?? input?.baseSalary ?? 0,
+      workDaysPerMonth: input?.workDaysPerMonth ?? input?.workDays ?? 26,
+      workHoursPerDay: input?.workHoursPerDay ?? input?.workHours ?? 8,
+      breakHours: input?.breakHours ?? input?.breakHoursPerDay ?? input?.defaultBreakHours ?? 0
+    });
+  }
+
   const salaryInput = input?.salaryInput ?? input?.salary ?? input?.baseSalary ?? 0;
   const workHoursPerDay = input?.workHoursPerDay ?? input?.workHours ?? 8;
   const workDaysPerMonth = input?.workDaysPerMonth ?? input?.workDays ?? 26;
@@ -203,11 +214,15 @@ export function calculateRatesAndSalaries(input = {}) {
  * إذا كان الراتب بالفرع الثانوي 0 أو فارغاً ولم يُحدد بـ explicitZeroSalary: true، يرث الراتب من الفرع الأساسي/الموظف.
  */
 export function resolveEffectiveBranchSalary(branchDetail, emp) {
-  const empFallbackSalary = parseFloat(emp?.salary) || 0;
+  const empFixedSal = emp?.wageMode === 'fixed_salary' ? parseFloat(emp?.fixedSalaryConfig?.monthlyBaseSalary) : NaN;
+  const empFallbackSalary = parseFloat(emp?.salary) || (Number.isFinite(empFixedSal) && empFixedSal > 0 ? empFixedSal : 0);
   if (!branchDetail) {
     return { salary: empFallbackSalary, inheritedPrimarySalary: false };
   }
-  const rawBranchSalary = parseFloat(branchDetail.salary);
+  const branchFixedSal = branchDetail?.wageMode === 'fixed_salary' ? parseFloat(branchDetail?.fixedSalaryConfig?.monthlyBaseSalary) : NaN;
+  const rawBranchSalary = Number.isFinite(branchFixedSal) && branchFixedSal > 0
+    ? branchFixedSal
+    : parseFloat(branchDetail.salary);
   const inheritedPrimarySalary = Boolean(
     !branchDetail.explicitZeroSalary &&
     (!rawBranchSalary || rawBranchSalary <= 0) &&

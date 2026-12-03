@@ -17,6 +17,7 @@ import { getActiveSecondment } from './secondmentEngine.js';
 import { getCycleDateRange } from './periodEngine.js';
 import { arabicWeekday, getEmployeeApprovedLeaves } from './formatters.js';
 import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
+import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from './wagePolicyHelper.js';
 
 // الثوابت القياسية الافتراضية
 export const STANDARD_WORK_DAYS = 26;
@@ -41,7 +42,9 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
       isRoaming: false,
       isSecondment: false,
       secondmentAllowance: 0,
-      secondmentId: null
+      secondmentId: null,
+      wageMode: 'monthly_hourly',
+      fixedPolicy: null
     };
   }
 
@@ -53,6 +56,9 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
     effectiveDateStr = state;
   }
 
+  const rawMonth = effectiveDateStr ? String(effectiveDateStr).trim().slice(0, 7) : null;
+  const monthStr = rawMonth && /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : null;
+
   let workDays = parseFloat(employee.workDaysPerMonth) || parseFloat(employee.workDays) || STANDARD_WORK_DAYS;
   let workHours = parseFloat(employee.workHoursPerDay) || parseFloat(employee.workHours) || STANDARD_WORK_HOURS;
   let baseSalary = parseFloat(employee.salary) || 0;
@@ -62,6 +68,7 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
   let isSecondment = false;
   let secondmentAllowance = 0;
   let secondmentId = null;
+  let matchedBranchDetail = null;
 
   // فحص تفاصيل الفرع المستهدف في قائمة فروع الموظف (branchesDetails)
   if (branchId && Array.isArray(employee.branchesDetails) && employee.branchesDetails.length > 0) {
@@ -69,6 +76,7 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
       b && (String(b.branchId) === String(branchId) || String(b.id) === String(branchId) || (b.branchName && b.branchName === branchId))
     );
     if (bd) {
+      matchedBranchDetail = bd;
       const bdSal = parseFloat(bd.salary);
       if (bd.salary !== undefined && bd.salary !== null && bd.salary !== '' && (!isNaN(bdSal) && bdSal > 0 || bd.explicitZeroSalary || baseSalary <= 0)) {
         baseSalary = bdSal || 0;
@@ -88,10 +96,11 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
       b && (String(b.branchId) === String(branchId) || String(b.id) === String(branchId) || (b.branchName && b.branchName === branchId))
     );
     if (archBd) {
+      matchedBranchDetail = archBd;
       if (archBd.salary !== undefined && archBd.salary !== null && archBd.salary !== '') {
         baseSalary = parseFloat(archBd.salary) || 0;
       }
-      if (archBd.hourlyRate !== undefined && archBd.hourlyRate !== null && archBd.hourlyRate !== '') {
+      if (archBd.hourlyRate !== undefined && archBd.hourlyRate !== null && archBd.hourlyRate !== '' && archBd.wageMode !== 'fixed_salary') {
         const archHourly = parseFloat(archBd.hourlyRate) || 0;
         if (archHourly >= 150) {
           const calcArch = calculateRatesAndSalaries({
@@ -110,6 +119,8 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
       isRoaming = false;
     }
   }
+
+  const fixedPolicy = resolveEffectiveWagePolicy(employee, matchedBranchDetail, monthStr);
 
   // فحص ما إذا كان هناك انتداب بفرع مستهدف مع أجر ساعة محدد (يدعم الشفتات التاريخية)
   if (branchId && effectiveState?.secondments) {
@@ -156,18 +167,48 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
           isRoaming: false,
           isSecondment: true,
           secondmentAllowance,
-          secondmentId
+          secondmentId,
+          wageMode: 'monthly_hourly',
+          fixedPolicy: null
         };
       }
     }
   }
 
+  if (fixedPolicy.wageMode === 'fixed_salary') {
+    const calcFixed = calculateFixedSalaryRates({
+      monthlyBaseSalary: fixedPolicy.monthlyBaseSalary,
+      workDaysPerMonth: fixedPolicy.workDaysPerMonth,
+      workHoursPerDay: fixedPolicy.workHoursPerDay,
+      breakHours: fixedPolicy.breakHours
+    });
+    return {
+      dailyRate: calcFixed.dailyRate,
+      hourlyRate: calcFixed.hourlyRate,
+      minuteRate: calcFixed.minuteRate,
+      baseSalary: calcFixed.monthlySalary,
+      workHoursPerDay: calcFixed.workHoursPerDay,
+      workDaysPerMonth: calcFixed.workDaysPerMonth,
+      branchId: branchId || employee.branchId || null,
+      branchName,
+      isRoaming,
+      isSecondment,
+      wageMode: 'fixed_salary',
+      fixedPolicy
+    };
+  }
+
+  const effectiveSalaryInput = fixedPolicy._fromHistory ? fixedPolicy.salaryInput : baseSalary;
+  const effectiveHours = fixedPolicy._fromHistory ? fixedPolicy.workHoursPerDay : workHours;
+  const effectiveDays = fixedPolicy._fromHistory ? fixedPolicy.workDaysPerMonth : workDays;
+  const effectiveBreak = fixedPolicy._fromHistory ? fixedPolicy.breakHours : breakHours;
+
   // 🛡️ استخدام المحرك الحسابي المعتمد لقطاع الصيدليات
   const calc = calculateRatesAndSalaries({
-    salaryInput: baseSalary,
-    workHoursPerDay: workHours,
-    workDaysPerMonth: workDays,
-    breakHours
+    salaryInput: effectiveSalaryInput,
+    workHoursPerDay: effectiveHours,
+    workDaysPerMonth: effectiveDays,
+    breakHours: effectiveBreak
   });
 
   const minuteRate = calc.hourlyRate > 0 ? Math.round((calc.hourlyRate / 60) * 1000) / 1000 : 0;
@@ -176,13 +217,15 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
     dailyRate: calc.dailyRate,
     hourlyRate: calc.hourlyRate,
     minuteRate,
-    baseSalary: calc.monthlySalary || baseSalary,
+    baseSalary: calc.monthlySalary || effectiveSalaryInput,
     workHoursPerDay: calc.workHoursPerDay,
     workDaysPerMonth: calc.workDaysPerMonth,
     branchId: branchId || employee.branchId || null,
     branchName,
     isRoaming,
-    isSecondment
+    isSecondment,
+    wageMode: 'monthly_hourly',
+    fixedPolicy
   };
 }
 
