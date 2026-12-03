@@ -60,6 +60,16 @@ function doesMatchEmployee(record, empIdStr, empCodeStr) {
   );
 }
 
+function doesMatchEmployeeObj(empObj, empIdStr, empCodeStr) {
+  if (!empObj) return false;
+  const eId = String(empObj.id ?? '').trim();
+  const eCode = String(empObj.code ?? '').trim();
+  return Boolean(
+    (empIdStr && (eId === empIdStr || eCode === empIdStr)) ||
+    (empCodeStr && (eId === empCodeStr || eCode === empCodeStr))
+  );
+}
+
 function isRealTimeValue(val) {
   if (val === null || val === undefined) return false;
   const clean = String(val).trim();
@@ -275,33 +285,70 @@ function deduplicateDayShifts(dayShifts) {
   });
 }
 
-function buildEffectiveEmployee(emp, branchDetail, targetBranchId) {
+function buildEffectiveEmployee(emp, branchDetail, targetBranchId, policy = null) {
   if (!emp) return emp;
-  if (!branchDetail) return emp;
 
-  const existingDetails = Array.isArray(emp.branchesDetails) ? [...emp.branchesDetails] : [];
-  const bdId = branchDetail.branchId || branchDetail.id || targetBranchId || emp.branchId;
-  const mergedDetail = bdId ? { ...branchDetail, branchId: bdId } : { ...branchDetail };
+  const effectiveBreak = Number.isFinite(Number(policy?.breakHours))
+    ? Math.max(0, Number(policy.breakHours))
+    : Math.max(
+        0,
+        parseFloat(
+          branchDetail?.fixedSalaryConfig?.breakHoursPerDay ??
+            branchDetail?.fixedSalaryConfig?.breakHours ??
+            branchDetail?.breakHours ??
+            emp?.fixedSalaryConfig?.breakHoursPerDay ??
+            emp?.fixedSalaryConfig?.breakHours ??
+            emp?.breakHours ??
+            emp?.defaultBreakHours ??
+            0
+        ) || 0
+      );
+
+  const existingDetails = Array.isArray(emp.branchesDetails) ? emp.branchesDetails.map((b) => (b ? { ...b } : b)) : [];
+  const bdId = branchDetail?.branchId || branchDetail?.id || targetBranchId || emp.branchId;
 
   let updatedDetails = existingDetails;
-  if (bdId) {
-    const idx = existingDetails.findIndex((b) => b && isBranchMatch(b.branchId || b.id, { id: bdId, branchName: branchDetail.branchName }));
+  if (branchDetail) {
+    const mergedDetail = bdId
+      ? { ...branchDetail, branchId: bdId, breakHours: effectiveBreak }
+      : { ...branchDetail, breakHours: effectiveBreak };
+    if (bdId) {
+      const idx = existingDetails.findIndex((b) => b && isBranchMatch(b.branchId || b.id, { id: bdId, branchName: branchDetail.branchName }));
+      if (idx >= 0) {
+        updatedDetails[idx] = { ...existingDetails[idx], ...mergedDetail };
+      } else {
+        updatedDetails = [...existingDetails, mergedDetail];
+      }
+    }
+  } else if (bdId && existingDetails.length > 0) {
+    const idx = existingDetails.findIndex((b) => b && isBranchMatch(b.branchId || b.id, { id: bdId }));
     if (idx >= 0) {
-      updatedDetails[idx] = { ...existingDetails[idx], ...mergedDetail };
-    } else {
-      updatedDetails = [...existingDetails, mergedDetail];
+      updatedDetails[idx] = { ...existingDetails[idx], breakHours: effectiveBreak };
     }
   }
 
-  const isRootBranch = !bdId || !emp.branchId || isBranchMatch(emp.branchId, { id: bdId, branchName: branchDetail.branchName });
+  // Ensure branchesDetails[0].breakHours matches effectiveBreak on this branch-scoped clone
+  // so workHoursEngine.js fallback chain cannot leak another branch's breakHours when effectiveBreak is 0.
+  if (updatedDetails.length > 0 && updatedDetails[0]) {
+    updatedDetails[0] = { ...updatedDetails[0], breakHours: effectiveBreak };
+  }
+
+  const isRootBranch = !branchDetail || !bdId || !emp.branchId || isBranchMatch(emp.branchId, { id: bdId, branchName: branchDetail?.branchName });
+  const branchRestDays =
+    Array.isArray(branchDetail?.weeklyRestDays) && branchDetail.weeklyRestDays.length > 0
+      ? branchDetail.weeklyRestDays
+      : null;
+
   return {
     ...emp,
-    ...(isRootBranch && branchDetail.wageMode ? { wageMode: branchDetail.wageMode } : {}),
-    ...(isRootBranch && branchDetail.fixedSalaryConfig ? { fixedSalaryConfig: branchDetail.fixedSalaryConfig } : {}),
-    ...(isRootBranch && branchDetail.salary !== undefined ? { salary: branchDetail.salary } : {}),
-    ...(isRootBranch && branchDetail.workHoursPerDay !== undefined ? { workHoursPerDay: branchDetail.workHoursPerDay } : {}),
-    ...(isRootBranch && branchDetail.workDaysPerMonth !== undefined ? { workDaysPerMonth: branchDetail.workDaysPerMonth } : {}),
-    ...(isRootBranch && branchDetail.breakHours !== undefined ? { breakHours: branchDetail.breakHours } : {}),
+    ...(isRootBranch && branchDetail?.wageMode ? { wageMode: branchDetail.wageMode } : {}),
+    ...(isRootBranch && branchDetail?.fixedSalaryConfig ? { fixedSalaryConfig: branchDetail.fixedSalaryConfig } : {}),
+    ...(isRootBranch && branchDetail?.salary !== undefined ? { salary: branchDetail.salary } : {}),
+    ...(isRootBranch && branchDetail?.workHoursPerDay !== undefined ? { workHoursPerDay: branchDetail.workHoursPerDay } : {}),
+    ...(isRootBranch && branchDetail?.workDaysPerMonth !== undefined ? { workDaysPerMonth: branchDetail.workDaysPerMonth } : {}),
+    ...(branchRestDays ? { weeklyRestDays: branchRestDays } : {}),
+    breakHours: effectiveBreak,
+    defaultBreakHours: effectiveBreak,
     branchesDetails: updatedDetails
   };
 }
@@ -534,9 +581,19 @@ export function resolveDayEffectiveSchedule({
     }
 
     const schedShifts = getDayShiftsList(daySchedule, targetBranchId);
-    const totalSchedHours = schedShifts.length > 0
-      ? round2(schedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0))
-      : (parseFloat(daySchedule.hours) || policy?.workHoursPerDay || 8);
+    const isVariableDay = Boolean(
+      daySchedule.variable ||
+      daySchedule.isVariable ||
+      emp?.noMonthlySchedule ||
+      emp?.isVariableHours ||
+      emp?.variableHours ||
+      emp?.hasNoRoster
+    );
+    const totalSchedHours = isVariableDay && policy?.workHoursPerDay
+      ? policy.workHoursPerDay
+      : (schedShifts.length > 0
+        ? round2(schedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0))
+        : (parseFloat(daySchedule.hours) || policy?.workHoursPerDay || 8));
 
     return {
       dayType: 'workday',
@@ -984,7 +1041,7 @@ export function computeFixedSalaryBranchCycle({
   const termDate = branchDetail?.terminationDate || safeEmp.terminationDate || safeEmp.resignationDate || null;
   const span = evaluateCycleSpan({ sortedDates, todayStr, hireDate, termDate });
 
-  const effectiveEmp = buildEffectiveEmployee(safeEmp, branchDetail, targetBranchId);
+  const effectiveEmp = buildEffectiveEmployee(safeEmp, branchDetail, targetBranchId, policy);
   const requestsPool = Array.isArray(requests) ? requests : (Array.isArray(state?.requests) ? state.requests : []);
   const rawShiftsSource = Array.isArray(shifts) ? shifts : (Array.isArray(state?.shifts) ? state.shifts : []);
   const rawLateIncidentsSource = Array.isArray(lateIncidents)
@@ -993,15 +1050,16 @@ export function computeFixedSalaryBranchCycle({
 
   const hasCustomOverrides = Boolean(
     branchDetail ||
+    effectiveEmp !== safeEmp ||
     Array.isArray(shifts) ||
     Array.isArray(requests) ||
     Array.isArray(lateIncidents)
   );
 
   let effectiveState = state || {};
-  if (hasCustomOverrides || !(effectiveState.employees || []).some((e) => doesMatchEmployee(e, empIdStr, empCodeStr))) {
+  if (hasCustomOverrides || !(effectiveState.employees || []).some((e) => doesMatchEmployeeObj(e, empIdStr, empCodeStr))) {
     const baseEmps = Array.isArray(effectiveState.employees) ? [...effectiveState.employees] : [];
-    const eIdx = baseEmps.findIndex((e) => doesMatchEmployee(e, empIdStr, empCodeStr));
+    const eIdx = baseEmps.findIndex((e) => doesMatchEmployeeObj(e, empIdStr, empCodeStr));
     if (eIdx >= 0) baseEmps[eIdx] = effectiveEmp;
     else baseEmps.push(effectiveEmp);
 
@@ -1219,7 +1277,7 @@ export function computeFixedSalaryBranchCycle({
       dayShifts.forEach((s, idx) => {
         const m = shiftMetricsList[idx];
         if (!m || m.isCancelled) return;
-        if (daySched.isOff && daySched.isFallback && m.actualWorkedHours > 0) {
+        if (daySched.isOff && (daySched.isFallbackSchedule || m.overtimeHours === 0) && m.actualWorkedHours > 0) {
           const otStatus = resolveRestDayOvertimeStatus(s, empIdStr, empCodeStr, dateStr, requestsPool);
           if (otStatus === 'approved') dayApprovedOt += m.actualWorkedHours;
           else if (otStatus === 'pending') dayPendingOt += m.actualWorkedHours;

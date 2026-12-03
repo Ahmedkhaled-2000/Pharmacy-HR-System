@@ -761,3 +761,208 @@ test('Logic 3 (fixed_actual_strict): early_leave and legacy untyped permission s
   assert.equal(res.fixedStrictEarlyMinutes, 0);
   assert.equal(res.fixedStrictTimeDeduction, 16.66); // 8.33 + 8.33
 });
+
+test('Finding 1: unapproved-roster fallback rest-day work with approved overtime yields approvedOtHours & otEarnings without inflating baseEarnings', () => {
+  const cycleDates = buildDateRange('2026-12-01', '2026-12-31'); // Dec 4 is Friday (rest)
+  for (const logicType of ['fixed_punch_day', 'fixed_actual_strict']) {
+    const emp = makeFixedEmp({
+      id: `emp_rest_fb_${logicType}`,
+      weeklyRestDays: ['الجمعة'],
+      fixedSalaryConfig: {
+        monthlyBaseSalary: 5200, // daily=200, hourly=25
+        workDaysPerMonth: 26,
+        workHoursPerDay: 8,
+        logicType
+      }
+    });
+
+    // Worked all 27 regular workdays + 4 hours on Friday 2026-12-04 with approved overtime, with NO approved roster
+    const shifts = cycleDates.map((d, idx) => {
+      if (d === '2026-12-04') {
+        return {
+          id: `rest_fb_${logicType}`,
+          employeeId: emp.id,
+          branchId: 'b1',
+          date: d,
+          timeIn: '10:00',
+          timeOut: '14:00',
+          overtimeStatus: 'approved',
+          isOvertimeApproved: true
+        };
+      }
+      return {
+        id: `wd_fb_${logicType}_${idx}`,
+        employeeId: emp.id,
+        branchId: 'b1',
+        date: d,
+        timeIn: '09:00',
+        timeOut: '17:00'
+      };
+    });
+
+    const res = computeFixedSalaryBranchCycle({
+      emp,
+      monthStr: '2026-12',
+      cycleDates,
+      todayStr: '2027-01-01',
+      shifts,
+      state: { employees: [emp], rosters: [] }
+    });
+
+    assert.equal(res.completedCycle, true);
+    assert.equal(res.baseEarnings, 5200);
+    assert.equal(res.dailyBreakdownByDate['2026-12-04'].isScheduledOff, true);
+    assert.equal(res.dailyBreakdownByDate['2026-12-04'].isFallbackSchedule, true);
+    assert.equal(res.approvedOtHours, 4);
+    assert.equal(res.otEarnings, 100); // 4 * 25
+  }
+});
+
+test('Finding 2: Logic 2 honors fixedSalaryConfig.breakHoursPerDay and secondary branchDetail.breakHours even when emp.breakHours is 0', () => {
+  const cycleDates = buildDateRange('2026-12-01', '2026-12-02');
+  const rosterRoot = makeApprovedRoster('emp_brk_cfg', 'b1', '2026-12', cycleDates);
+  const empCfgOnly = {
+    id: 'emp_brk_cfg',
+    code: 'BRK1',
+    name: 'موظف بريك',
+    branchId: 'b1',
+    salary: '5200',
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    breakHours: 0, // explicitly 0 at root
+    weeklyRestDays: ['الجمعة'],
+    wageMode: 'fixed_salary',
+    fixedSalaryConfig: {
+      monthlyBaseSalary: 5200,
+      workDaysPerMonth: 26,
+      workHoursPerDay: 8,
+      breakHoursPerDay: 1, // 1h break configured ONLY in fixedSalaryConfig
+      logicType: 'fixed_punch_day',
+      requireMinHoursThreshold: true,
+      thresholdMode: 'percentage',
+      thresholdValue: 75 // 6h required
+    }
+  };
+
+  // Shift 09:00..15:30 = 6.5h gross -> MUST subtract 1h break = 5.5h net < 6h -> triggers pending deficit
+  const resCfgOnly = computeFixedSalaryBranchCycle({
+    emp: empCfgOnly,
+    monthStr: '2026-12',
+    cycleDates,
+    todayStr: '2026-12-05',
+    shifts: [
+      { id: 'bcfg1', employeeId: empCfgOnly.id, branchId: 'b1', date: '2026-12-01', timeIn: '09:00', timeOut: '15:30' },
+      { id: 'bcfg2', employeeId: empCfgOnly.id, branchId: 'b1', date: '2026-12-02', timeIn: '09:00', timeOut: '16:30' }
+    ],
+    state: { employees: [empCfgOnly], rosters: [rosterRoot] }
+  });
+
+  assert.equal(resCfgOnly.dailyBreakdownByDate['2026-12-01'].actualWorkedHours, 5.5);
+  assert.equal(resCfgOnly.dailyBreakdownByDate['2026-12-01'].hoursDeficitStatus, 'pending');
+  assert.equal(resCfgOnly.dailyBreakdownByDate['2026-12-02'].actualWorkedHours, 6.5);
+  assert.equal(resCfgOnly.dailyBreakdownByDate['2026-12-02'].hoursDeficitStatus, 'none');
+
+  // Secondary branchDetail.breakHours = 1 while root emp.breakHours is omitted and primary branchDetail has breakHours: 0
+  const empMulti = {
+    id: 'emp_brk_sec',
+    code: 'BRK2',
+    name: 'موظف فرع ثانوي',
+    branchId: 'b1',
+    salary: '5200',
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    weeklyRestDays: ['الجمعة'],
+    branchesDetails: [
+      { branchId: 'b1', salary: 5200, workHoursPerDay: 8, workDaysPerMonth: 26, breakHours: 0, wageMode: 'monthly_hourly' },
+      {
+        branchId: 'b2',
+        salary: 5200,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        breakHours: 1,
+        wageMode: 'fixed_salary',
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          logicType: 'fixed_punch_day',
+          requireMinHoursThreshold: true,
+          thresholdMode: 'percentage',
+          thresholdValue: 75
+        }
+      }
+    ]
+  };
+  const rosterSec = makeApprovedRoster('emp_brk_sec', 'b2', '2026-12', cycleDates);
+  const resSec = computeFixedSalaryBranchCycle({
+    emp: empMulti,
+    branchDetail: empMulti.branchesDetails[1],
+    monthStr: '2026-12',
+    cycleDates,
+    todayStr: '2026-12-05',
+    shifts: [
+      { id: 'bsec1', employeeId: empMulti.id, branchId: 'b2', date: '2026-12-01', timeIn: '09:00', timeOut: '15:30' },
+      { id: 'bsec2', employeeId: empMulti.id, branchId: 'b2', date: '2026-12-02', timeIn: '09:00', timeOut: '16:30' }
+    ],
+    state: { employees: [empMulti], rosters: [rosterSec] }
+  });
+
+  assert.equal(resSec.dailyBreakdownByDate['2026-12-01'].actualWorkedHours, 5.5);
+  assert.equal(resSec.dailyBreakdownByDate['2026-12-01'].hoursDeficitStatus, 'pending');
+  assert.equal(resSec.dailyBreakdownByDate['2026-12-02'].actualWorkedHours, 6.5);
+  assert.equal(resSec.dailyBreakdownByDate['2026-12-02'].hoursDeficitStatus, 'none');
+});
+
+test('Finding 3: secondary branchDetail.workHoursPerDay overrides root emp.workHoursPerDay for noMonthlySchedule employees', () => {
+  const cycleDates = buildDateRange('2026-12-01', '2026-12-02');
+  const empFlex = {
+    id: 'emp_flex_sec',
+    code: 'FLX1',
+    name: 'موظف مرن متعدد الفروع',
+    branchId: 'b1',
+    salary: '5200',
+    workHoursPerDay: 8, // root is 8h
+    workDaysPerMonth: 26,
+    noMonthlySchedule: true,
+    weeklyRestDays: ['الجمعة'],
+    branchesDetails: [
+      { branchId: 'b1', salary: 5200, workHoursPerDay: 8, workDaysPerMonth: 26, wageMode: 'monthly_hourly' },
+      {
+        branchId: 'b2',
+        salary: 5200,
+        workHoursPerDay: 10, // secondary branch is 10h
+        workDaysPerMonth: 26,
+        wageMode: 'fixed_salary',
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 10,
+          logicType: 'fixed_punch_day',
+          requireMinHoursThreshold: true,
+          thresholdMode: 'percentage',
+          thresholdValue: 80 // 80% of 10h = 8h required (NOT 80% of 8h = 6.4h)
+        }
+      }
+    ]
+  };
+
+  const res = computeFixedSalaryBranchCycle({
+    emp: empFlex,
+    branchDetail: empFlex.branchesDetails[1],
+    monthStr: '2026-12',
+    cycleDates,
+    todayStr: '2026-12-05',
+    shifts: [
+      // Worked 7h: >= 6.4h (if buggy root 8h used) BUT < 8h (if secondary branch 10h used)!
+      { id: 'flx1', employeeId: empFlex.id, branchId: 'b2', date: '2026-12-01', timeIn: '09:00', timeOut: '16:00' },
+      { id: 'flx2', employeeId: empFlex.id, branchId: 'b2', date: '2026-12-02', timeIn: '09:00', timeOut: '17:00' }
+    ],
+    state: { employees: [empFlex], rosters: [] }
+  });
+
+  assert.equal(res.dailyBreakdownByDate['2026-12-01'].scheduledHours, 10);
+  assert.equal(res.dailyBreakdownByDate['2026-12-01'].requiredHours, 8);
+  assert.equal(res.dailyBreakdownByDate['2026-12-01'].hoursDeficitStatus, 'pending');
+  assert.equal(res.dailyBreakdownByDate['2026-12-02'].requiredHours, 8);
+  assert.equal(res.dailyBreakdownByDate['2026-12-02'].hoursDeficitStatus, 'none');
+});
