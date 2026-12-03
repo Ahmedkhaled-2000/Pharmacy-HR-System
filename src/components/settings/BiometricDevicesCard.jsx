@@ -16,7 +16,7 @@ const bioFetch = async (url, options = {}) => {
   const token = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token'))) || '';
   const role = (typeof localStorage !== 'undefined' && localStorage.getItem('app_auth_role')) || 'owner';
   const pass = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_owner_password_snapshot') || localStorage.getItem('app_admin_password_snapshot'))) || 'owner123';
-  
+
   const tenantKey = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_tenant_storage_key') || localStorage.getItem('company_storage_key'))) || '';
   const companyId = (typeof localStorage !== 'undefined' && (localStorage.getItem('app_current_company_id') || localStorage.getItem('company_id'))) || '';
 
@@ -277,6 +277,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
   const [hqEnrollType, setHqEnrollType] = useState('both'); // 'fingerprint' | 'face' | 'both'
   const [hqNameMode, setHqNameMode] = useState('english'); // 'english' | 'arabic'
   const [isHqSubmitting, setIsHqSubmitting] = useState(false);
+  const [hqEnrollStatus, setHqEnrollStatus] = useState(null);
 
   // حالة نافذة تهيئة الفلاشة USB Config
   const [showUsbConfigModal, setShowUsbConfigModal] = useState(false);
@@ -336,9 +337,39 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
   // حذف بصمات/مستخدم الماكينة بنطاق محدد
   const [deleteUserModalData, setDeleteUserModalData] = useState(null);
-  const [deleteScope, setDeleteScope] = useState('full_user'); // 'single_finger' | 'all_fingers' | 'full_user'
+  const [deleteScope, setDeleteScope] = useState('full_user'); // 'single_finger' | 'face_only' | 'all_biometrics' | 'full_user'
   const [deleteFingerId, setDeleteFingerId] = useState(0);
+  const [deleteFromVaultOnUserDelete, setDeleteFromVaultOnUserDelete] = useState(false);
   const [isDeletingUserScope, setIsDeletingUserScope] = useState(false);
+
+  // وحدة التحكم وطابور الأوامر الحية + مصفوفة التدقيق والتضارب
+  const [consoleDeviceSn, setConsoleDeviceSn] = useState('all');
+  const [consoleStatusFilter, setConsoleStatusFilter] = useState('ALL');
+  const [deviceCommands, setDeviceCommands] = useState([]);
+  const [commandSummary, setCommandSummary] = useState({ PENDING: 0, SENT: 0, SUCCESS: 0, FAILED: 0, CANCELLED: 0 });
+  const [isLoadingCommands, setIsLoadingCommands] = useState(false);
+  const [isCloningDevice, setIsCloningDevice] = useState(false);
+
+  const [syncMatrix, setSyncMatrix] = useState(null);
+  const [isLoadingSyncMatrix, setIsLoadingSyncMatrix] = useState(false);
+  const [isCleaningOrphans, setIsCleaningOrphans] = useState(false);
+  const [bindSelections, setBindSelections] = useState({});
+
+  // الفحص الاستباقي للتسجيل المركزي وربط مستخدم غير مقترن
+  const [hqPreflight, setHqPreflight] = useState(null);
+  const [isLoadingPreflight, setIsLoadingPreflight] = useState(false);
+  const [bindModalUser, setBindModalUser] = useState(null);
+  const [bindTargetEmpId, setBindTargetEmpId] = useState('');
+  const [bindMigrateCode, setBindMigrateCode] = useState(true);
+  const [isBindingUser, setIsBindingUser] = useState(false);
+
+  // ترقيات خزنة القوالب السحابية
+  const [vaultFilterType, setVaultFilterType] = useState('ALL'); // 'ALL' | 'FINGERPRINT' | 'FACE'
+  const [vaultSearch, setVaultSearch] = useState('');
+  const [selectedVaultIds, setSelectedVaultIds] = useState([]);
+  const [deleteVaultModalTpl, setDeleteVaultModalTpl] = useState(null);
+  const [deleteVaultFromDevices, setDeleteVaultFromDevices] = useState(false);
+  const [isDeletingVaultTpl, setIsDeletingVaultTpl] = useState(false);
 
   // نافذة فحص جهاز البصمة المحلي وخادم الوسيط
   const [showLocalInspectorModal, setShowLocalInspectorModal] = useState(false);
@@ -656,6 +687,41 @@ export default function BiometricDevicesCard({ state, showToast }) {
     }
   }, []);
 
+  // جلب طابور أوامر أجهزة البصمة الحية
+  const fetchDeviceCommands = useCallback(async (snOverride = null, statusOverride = null) => {
+    const targetSn = snOverride ?? consoleDeviceSn ?? 'all';
+    const targetStatus = statusOverride ?? consoleStatusFilter ?? 'ALL';
+    setIsLoadingCommands(true);
+    try {
+      const res = await bioFetch(`/api/biometrics/devices/${encodeURIComponent(targetSn)}/commands?status=${encodeURIComponent(targetStatus)}&limit=80`);
+      const data = await res.json();
+      if (data.success) {
+        setDeviceCommands(data.commands || []);
+        if (data.summary) setCommandSummary(data.summary);
+      }
+    } catch (e) {
+      console.warn('Error fetching device commands:', e.message);
+    } finally {
+      setIsLoadingCommands(false);
+    }
+  }, [consoleDeviceSn, consoleStatusFilter]);
+
+  // جلب مصفوفة التدقيق والتضارب
+  const fetchSyncMatrix = useCallback(async () => {
+    setIsLoadingSyncMatrix(true);
+    try {
+      const res = await bioFetch('/api/biometrics/sync-matrix');
+      const data = await res.json();
+      if (data.success) {
+        setSyncMatrix(data);
+      }
+    } catch (e) {
+      console.warn('Error fetching sync matrix:', e.message);
+    } finally {
+      setIsLoadingSyncMatrix(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetchDevices();
     fetchLogs();
@@ -666,6 +732,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
     fetchWaConfig();
     fetchAllDeviceUsers();
     fetchTimeStatus();
+    fetchSyncMatrix();
 
     // تشغيل العداد الحي للثواني لتحديث الساعات الرقمية لحظياً
     const tickerInterval = setInterval(() => {
@@ -711,6 +778,19 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
       const onTemplateVaulted = (data) => {
         showToast?.(`🧬 تم التقاط قالب بصمة حيوية للموظف (${data.employeeName || data.pin}) وحفظه في السحابة بنجاح!`);
+        setHqEnrollStatus(prev => {
+          if (!prev) return prev;
+          const sameDevice = !data.sourceDeviceSn || data.sourceDeviceSn === prev.deviceSerial;
+          const samePin = !data.pin || String(data.pin) === String(prev.pin);
+          if (sameDevice && samePin) {
+            return {
+              ...prev,
+              stage: 'vaulted',
+              message: `🧬 تم التقاط البصمة (${data.templateType || 'FINGERPRINT'}) وحفظها في الخزنة السحابية للموظف (${data.employeeName || prev.employeeName}) بنجاح!`
+            };
+          }
+          return prev;
+        });
         fetchTemplates();
         fetchProfiles();
         fetchAllDeviceUsers();
@@ -719,6 +799,53 @@ export default function BiometricDevicesCard({ state, showToast }) {
       const onCmdAck = (data) => {
         if (data && data.status) {
           fetchDispatchLogs();
+          fetchDeviceCommands();
+          const cmdType = String(data.commandType || '');
+          const isEnrollAck = cmdType.startsWith('ENROLL_') || cmdType.startsWith('RE_ENROLL_');
+          if (isEnrollAck || data.serialNumber === hqDevSerial) {
+            setHqEnrollStatus(prev => {
+              if (!prev || prev.deviceSerial !== data.serialNumber) return prev;
+              if (prev.stage === 'vaulted') return prev;
+              const matchesId = Array.isArray(prev.commandIds) && prev.commandIds.includes(data.commandId);
+              if (!matchesId && !isEnrollAck) return prev;
+              if (data.status === 'FAILED' || (data.returnCode !== undefined && Number(data.returnCode) !== 0)) {
+                const rc = Number(data.returnCode);
+                const zkReasonMap = {
+                  2: 'الإصبع المختار مسجل مسبقاً على الماكينة (كود: 2) — جرّب اختيار إصبع آخر أو إعادة المحاولة.',
+                  4: 'فشل التقاط البصمة أو جودة المسح غير كافية (كود: 4) — يرجى وضع الإصبع بشكل مستوٍ وثابت 3 مرات متتالية على الحساس.',
+                  5: 'هذه البصمة مسجلة بالفعل لموظف آخر على الماكينة (كود: 5 — بصمة مكررة).',
+                  6: 'تم إلغاء التسجيل على الماكينة أو انتهت المهلة (~60 ثانية) قبل وضع الإصبع 3 مرات على الحساس (كود: 6). تأكد من وقوف الموظف أمام الماكينة واضغط إرسال مجدداً.',
+                  7: 'الماكينة مشغولة حالياً بقائمة أخرى أو عملية تحقق (كود: 7) — انتظر بضع ثوانٍ وأعد المحاولة.',
+                  '-1': 'رفضت الماكينة صيغة الأمر أو معاملاته (كود: -1).',
+                  '-2': 'فشل التنفيذ الداخلي على الماكينة (كود: -2).',
+                  '-3': 'البيانات المطلوبة غير موجودة في ذاكرة الماكينة (كود: -3).',
+                  '-1001': 'خطأ غير متوقع في معالجة الأمر بالماكينة (كود: -1001).',
+                  '-1002': 'هذا الأمر غير مدعوم في إصدار سوفتوير الماكينة الحالي (كود: -1002).',
+                  '-1003': 'تم إلغاء الأمر أو انقطاع الجلسة على الماكينة (كود: -1003).',
+                  '-1005': 'الماكينة مشغولة حالياً ولا يمكنها استقبال أمر جديد (كود: -1005).'
+                };
+                const reasonText = zkReasonMap[rc] || zkReasonMap[String(rc)] || `رفضت الماكينة تنفيذ الأمر (كود الاستجابة: ${data.returnCode}).`;
+                showToast?.(`⚠️ ${reasonText}`);
+                return {
+                  ...prev,
+                  stage: 'failed',
+                  message: `⚠️ ${reasonText}`
+                };
+              }
+              if (cmdType === 'ENROLL_FP' || cmdType === 'ENROLL_FACE') {
+                return {
+                  ...prev,
+                  stage: 'success',
+                  message: `✅ استلمت الماكينة (${data.serialNumber}) أمر التسجيل وفتحت الحساس بنجاح (Return=0).`
+                };
+              }
+              return {
+                ...prev,
+                stage: 'sent',
+                message: `📡 استلمت الماكينة بيانات الموظف (PIN: ${prev.pin}) وجاري تفعيل حساس البصمة الآن...`
+              };
+            });
+          }
         }
       };
 
@@ -748,9 +875,17 @@ export default function BiometricDevicesCard({ state, showToast }) {
         fetchTimeStatus();
       };
 
+      const onTemplatesUpdated = () => {
+        fetchTemplates();
+        fetchProfiles();
+        setIsSyncingVault(false);
+        setIsPullingTemplates(false);
+      };
+
       socket.on('biometric:device_status', onStatus);
       socket.on('punch:recorded', onPunch);
       socket.on('biometric:template_vaulted', onTemplateVaulted);
+      socket.on('biometric:templates_updated', onTemplatesUpdated);
       socket.on('biometric:command_ack', onCmdAck);
       socket.on('biometric:device_users_updated', onDeviceUsersUpdated);
       socket.on('biometric:time_synced', onTimeSynced);
@@ -763,6 +898,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
         socket.off('biometric:device_status', onStatus);
         socket.off('punch:recorded', onPunch);
         socket.off('biometric:template_vaulted', onTemplateVaulted);
+        socket.off('biometric:templates_updated', onTemplatesUpdated);
         socket.off('biometric:command_ack', onCmdAck);
         socket.off('biometric:device_users_updated', onDeviceUsersUpdated);
         socket.off('biometric:time_synced', onTimeSynced);
@@ -775,7 +911,38 @@ export default function BiometricDevicesCard({ state, showToast }) {
         clearInterval(tickerInterval);
       };
     }
-  }, [fetchDevices, fetchLogs, fetchProfiles, fetchTemplates, fetchDispatchLogs, fetchBranchPins, fetchWaConfig, fetchDeviceUsers, fetchAllDeviceUsers, fetchTimeStatus, showToast]);
+  }, [fetchDevices, fetchLogs, fetchProfiles, fetchTemplates, fetchDispatchLogs, fetchBranchPins, fetchWaConfig, fetchDeviceUsers, fetchAllDeviceUsers, fetchTimeStatus, fetchDeviceCommands, fetchSyncMatrix, showToast]);
+
+  useEffect(() => {
+    if (activeSubTab === 'console') {
+      fetchDeviceCommands();
+    } else if (activeSubTab === 'auditMatrix') {
+      fetchSyncMatrix();
+    }
+  }, [activeSubTab, fetchDeviceCommands, fetchSyncMatrix]);
+
+  useEffect(() => {
+    if (!hqEmpId || !hqDevSerial) {
+      setHqPreflight(null);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingPreflight(true);
+    bioFetch('/api/biometrics/hq-enroll/preflight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ employeeId: hqEmpId, hqDeviceSerial: hqDevSerial })
+    })
+      .then(r => r.json())
+      .then(d => {
+        if (!cancelled && d.success) setHqPreflight(d);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsLoadingPreflight(false);
+      });
+    return () => { cancelled = true; };
+  }, [hqEmpId, hqDevSerial]);
 
   useEffect(() => {
     if (!selectedDeviceSnForUsers && devices.length > 0) {
@@ -956,7 +1123,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
     const targetKey = isAll ? 'all' : serialNumber;
 
     if (!window.confirm(
-      isAll 
+      isAll
         ? 'هل ترغب في إلغاء وتفريغ كافة الأوامر المعلقة والعالقة في جميع أجهزة البصمة وإعادة تهيئة الحساسات؟'
         : `هل ترغب في إلغاء أي أمر معلق أو واجه خطأ في التنفيذ لماكينة البصمة (${serialNumber}) وفك تعليق الحساس؟`
     )) return;
@@ -964,7 +1131,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
     setIsClearingCommands(prev => ({ ...prev, [targetKey]: true }));
     try {
       showToast?.(`⏳ جاري إلغاء الأوامر المعلقة وإعادة تهيئة الحساس (${isAll ? 'كافة الأجهزة' : serialNumber})...`);
-      const endpoint = isAll 
+      const endpoint = isAll
         ? '/api/biometrics/devices/all/clear-commands'
         : `/api/biometrics/devices/${encodeURIComponent(serialNumber)}/clear-commands`;
 
@@ -1086,6 +1253,13 @@ export default function BiometricDevicesCard({ state, showToast }) {
     }
 
     setIsHqSubmitting(true);
+    setHqEnrollStatus({
+      stage: 'queued',
+      deviceSerial: hqDevSerial,
+      pin: '',
+      employeeName: '',
+      message: '⏳ جاري إرسال بيانات الموظف وأمر فتح الحساس إلى الماكينة...'
+    });
     try {
       const res = await bioFetch('/api/biometrics/hq-enroll', {
         method: 'POST',
@@ -1101,10 +1275,32 @@ export default function BiometricDevicesCard({ state, showToast }) {
       const data = await res.json();
       if (data.success) {
         showToast?.(`✨ ${data.message}`);
+        setHqEnrollStatus({
+          stage: 'queued',
+          deviceSerial: hqDevSerial,
+          pin: data.pin,
+          employeeName: data.employeeName,
+          deviceOnline: data.deviceOnline,
+          shouldAutoPurge: data.shouldAutoPurge,
+          commandIds: (data.queuedCommands || []).map(c => c.id).filter(Boolean),
+          message: data.message
+        });
+        fetchProfiles();
+        fetchAllDeviceUsers();
       } else {
+        setHqEnrollStatus({
+          stage: 'failed',
+          deviceSerial: hqDevSerial,
+          message: `⚠️ خطأ: ${data.error || 'تعذر إرسال الموظف'}`
+        });
         showToast?.(`⚠️ خطأ: ${data.error || 'تعذر إرسال الموظف'}`);
       }
     } catch (e) {
+      setHqEnrollStatus({
+        stage: 'failed',
+        deviceSerial: hqDevSerial,
+        message: `❌ فشل الإرسال: ${e.message}`
+      });
       showToast?.(`❌ فشل الإرسال: ${e.message}`);
     } finally {
       setIsHqSubmitting(false);
@@ -1201,9 +1397,11 @@ export default function BiometricDevicesCard({ state, showToast }) {
       });
       const data = await res.json();
       if (data.success) {
-        showToast?.('✅ تم إرسال أمر تحديث المستخدم للجهاز');
+        showToast?.(data.message || '✅ تم إرسال أوامر تحديث وترحيل المستخدم للماكينة بنجاح');
         setEditingDeviceUser(null);
         fetchDeviceUsers(selectedDeviceSnForUsers);
+        if (typeof fetchTemplates === 'function') fetchTemplates();
+        if (typeof fetchProfiles === 'function') fetchProfiles();
       } else {
         showToast?.(`⚠️ ${data.error || 'فشل التحديث'}`);
       }
@@ -1214,13 +1412,19 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
   const handleOpenDeleteUserModal = (user) => {
     const userTpls = templates.filter(t => String(t.device_user_pin) === String(user.device_user_pin));
-    setDeleteUserModalData({ user, userTpls });
-    if (userTpls.length > 1) {
+    const fpTpls = userTpls.filter(t => t.template_type !== 'FACE');
+    const faceTpls = userTpls.filter(t => t.template_type === 'FACE');
+    setDeleteUserModalData({ user, userTpls, fpTpls, faceTpls });
+    setDeleteFromVaultOnUserDelete(false);
+    if (fpTpls.length > 1) {
       setDeleteScope('single_finger');
-      setDeleteFingerId(userTpls[0].finger_id ?? 0);
+      setDeleteFingerId(fpTpls[0].finger_id ?? 0);
+    } else if (faceTpls.length > 0 && fpTpls.length === 0) {
+      setDeleteScope('face_only');
+      setDeleteFingerId(0);
     } else {
       setDeleteScope('full_user');
-      setDeleteFingerId(userTpls[0]?.finger_id ?? 0);
+      setDeleteFingerId(fpTpls[0]?.finger_id ?? 0);
     }
   };
 
@@ -1235,7 +1439,8 @@ export default function BiometricDevicesCard({ state, showToast }) {
         body: JSON.stringify({
           pin: user.device_user_pin,
           deleteScope,
-          fingerId: deleteFingerId
+          fingerId: deleteFingerId,
+          deleteFromVault: deleteFromVaultOnUserDelete
         })
       });
       const data = await res.json();
@@ -1243,7 +1448,9 @@ export default function BiometricDevicesCard({ state, showToast }) {
         showToast?.(`🗑️ ${data.message}`);
         setDeleteUserModalData(null);
         fetchDeviceUsers(selectedDeviceSnForUsers);
-        fetchTemplates();
+        if (deleteFromVaultOnUserDelete) fetchTemplates();
+        fetchDeviceCommands();
+        setTimeout(() => fetchDeviceUsers(selectedDeviceSnForUsers), 5000);
       } else {
         showToast?.(`⚠️ ${data.error || 'تعذر مسح البصمة/المستخدم'}`);
       }
@@ -1576,16 +1783,21 @@ export default function BiometricDevicesCard({ state, showToast }) {
   // ── وظائف إدارة الخزنة السحابية وتوزيع البصمات ─────────────────────────────
   const handleSyncVault = async () => {
     setIsSyncingVault(true);
-    showToast?.('⏳ جاري إرسال أوامر فحص الأجهزة ومزامنة قوالب البصمات السحابية...');
+    showToast?.('⏳ جاري إرسال أوامر سحب قوالب الإصبع والوجه ومزامنتها من كافة الأجهزة...');
     try {
       const res = await bioFetch('/api/biometrics/sync-vault', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
         showToast?.('⚡ ' + data.message);
-        setTimeout(async () => {
+        let tries = 0;
+        const timer = setInterval(async () => {
+          tries++;
           await fetchTemplates();
-          setIsSyncingVault(false);
-        }, 2000);
+          if (tries >= 4) {
+            clearInterval(timer);
+            setIsSyncingVault(false);
+          }
+        }, 3500);
       } else {
         showToast?.('⚠️ ' + (data.error || 'تعذر تحديث الخزنة'));
         setIsSyncingVault(false);
@@ -1699,24 +1911,192 @@ export default function BiometricDevicesCard({ state, showToast }) {
     }
   };
 
-  const handleDeleteTemplate = async (tpl) => {
+  const handleDeleteTemplate = (tpl) => {
     if (!tpl) return;
-    const emp = employees.find(e => String(e.id) === String(tpl.employee_id) || String(e.code) === String(tpl.device_user_pin));
-    const empName = emp?.name || tpl.employee_name || `موظف PIN: ${tpl.device_user_pin}`;
-    if (!confirm(`هل أنت متأكد من حذف قالب البصمة للموظف (${empName}) رقم PIN (${tpl.device_user_pin}) من الخزنة السحابية نهائياً؟`)) {
-      return;
-    }
+    setDeleteVaultFromDevices(false);
+    setDeleteVaultModalTpl(tpl);
+  };
+
+  const handleConfirmDeleteVaultTemplate = async () => {
+    if (!deleteVaultModalTpl) return;
+    setIsDeletingVaultTpl(true);
     try {
-      const res = await bioFetch(`/api/biometrics/templates/${tpl.id}`, { method: 'DELETE' });
+      const res = await bioFetch(`/api/biometrics/templates/${deleteVaultModalTpl.id}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alsoDeleteFromDevices: deleteVaultFromDevices })
+      });
       const data = await res.json();
       if (data.success) {
-        showToast?.('🗑️ تم حذف القالب من الخزنة السحابية بنجاح');
+        showToast?.(`🗑️ ${data.message}`);
+        setDeleteVaultModalTpl(null);
         fetchTemplates();
+        if (deleteVaultFromDevices) fetchDeviceCommands();
       } else {
         showToast?.(`⚠️ خطأ: ${data.error || 'تعذر الحذف'}`);
       }
     } catch (e) {
       showToast?.(`❌ فشل الحذف: ${e.message}`);
+    } finally {
+      setIsDeletingVaultTpl(false);
+    }
+  };
+
+  const handleBulkDeleteVaultTemplates = async () => {
+    if (selectedVaultIds.length === 0) return;
+    if (!confirm(`هل ترغب في حذف (${selectedVaultIds.length}) قالب محدد من الخزنة السحابية؟`)) return;
+    try {
+      const res = await bioFetch('/api/biometrics/templates/bulk-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templateIds: selectedVaultIds, alsoDeleteFromDevices: false })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`🗑️ ${data.message}`);
+        setSelectedVaultIds([]);
+        fetchTemplates();
+      } else {
+        showToast?.(`⚠️ ${data.error || 'تعذر الحذف الجماعي'}`);
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    }
+  };
+
+  // ── وظائف وحدة التحكم في الطابور ومصفوفة التدقيق ─────────────────────────────
+  const handleRetryCommand = async (cmdId) => {
+    try {
+      const res = await bioFetch(`/api/biometrics/commands/${cmdId}/retry`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`🔁 ${data.message}`);
+        fetchDeviceCommands();
+      } else {
+        showToast?.(`⚠️ ${data.error || 'تعذر إعادة الإرسال'}`);
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    }
+  };
+
+  const handleCancelCommand = async (cmdId) => {
+    try {
+      const res = await bioFetch(`/api/biometrics/commands/${cmdId}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`🛑 ${data.message}`);
+        fetchDeviceCommands();
+      } else {
+        showToast?.(`⚠️ ${data.error || 'تعذر الإلغاء'}`);
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    }
+  };
+
+  const handleQueryDeviceInfo = async (sn) => {
+    const target = sn && sn !== 'all' ? sn : devices[0]?.serial_number;
+    if (!target) {
+      showToast?.('⚠️ يرجى اختيار جهاز محدد');
+      return;
+    }
+    try {
+      const res = await bioFetch(`/api/biometrics/devices/${encodeURIComponent(target)}/query-info`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`📊 ${data.message}`);
+        fetchDeviceCommands();
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    }
+  };
+
+  const handleCloneFromVault = async (sn, includeAll = false) => {
+    const target = sn && sn !== 'all' ? sn : '';
+    if (!target) {
+      showToast?.('⚠️ يرجى اختيار ماكينة محددة للاستنساخ إليها');
+      return;
+    }
+    if (!confirm(`هل ترغب في استنساخ وتعبئة الماكينة (${target}) بكافة الموظفين النشطين وقوالبهم (إصبع + وجه) من الخزنة السحابية؟`)) return;
+    setIsCloningDevice(true);
+    try {
+      const res = await bioFetch(`/api/biometrics/devices/${encodeURIComponent(target)}/clone-from-vault`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeAllActiveEmployees: includeAll })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`🧬 ${data.message}`);
+        fetchDeviceCommands();
+        fetchDeviceUsers(target);
+      } else {
+        showToast?.(`⚠️ ${data.error || 'تعذر الاستنساخ'}`);
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    } finally {
+      setIsCloningDevice(false);
+    }
+  };
+
+  const handleCleanupOrphans = async () => {
+    setIsCleaningOrphans(true);
+    try {
+      const res = await bioFetch('/api/biometrics/sync-matrix/cleanup-orphans', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`🧹 ${data.message}`);
+        fetchSyncMatrix();
+        fetchProfiles();
+        if (hqEmpId && hqDevSerial) {
+          bioFetch('/api/biometrics/hq-enroll/preflight', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ employeeId: hqEmpId, hqDeviceSerial: hqDevSerial })
+          }).then(r => r.json()).then(d => d.success && setHqPreflight(d)).catch(() => {});
+        }
+      } else {
+        showToast?.(`⚠️ ${data.error || 'تعذر التحرير'}`);
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    } finally {
+      setIsCleaningOrphans(false);
+    }
+  };
+
+  const handleBindDeviceUser = async (serialNumber, pin, employeeId, migrateToEmployeeCode = true) => {
+    if (!serialNumber || !pin || !employeeId) {
+      showToast?.('⚠️ يرجى اختيار الموظف من HR للربط');
+      return;
+    }
+    setIsBindingUser(true);
+    try {
+      const res = await bioFetch(`/api/biometrics/devices/${encodeURIComponent(serialNumber)}/users/bind`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin, employeeId, migrateToEmployeeCode })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast?.(`🔗 ${data.message}`);
+        setBindModalUser(null);
+        fetchDeviceUsers(serialNumber);
+        fetchAllDeviceUsers();
+        fetchProfiles();
+        fetchTemplates();
+        fetchSyncMatrix();
+        fetchDeviceCommands();
+      } else {
+        showToast?.(`⚠️ ${data.error || 'تعذر الربط'}`);
+      }
+    } catch (e) {
+      showToast?.(`❌ خطأ: ${e.message}`);
+    } finally {
+      setIsBindingUser(false);
     }
   };
 
@@ -1724,10 +2104,10 @@ export default function BiometricDevicesCard({ state, showToast }) {
     if (!tpl) return;
     setReEnrollModalTpl(tpl);
     // Find HQ device if exists, otherwise tpl source device or first device
-    const hqDev = devices.find(d => 
-      (d.device_name || '').includes('إدارة') || 
-      (d.device_name || '').includes('ادارة') || 
-      (d.branch_name || '').includes('إدارة') || 
+    const hqDev = devices.find(d =>
+      (d.device_name || '').includes('إدارة') ||
+      (d.device_name || '').includes('ادارة') ||
+      (d.branch_name || '').includes('إدارة') ||
       (d.branch_name || '').includes('ادارة')
     );
     const defaultSn = hqDev?.serial_number || tpl.source_device_sn || devices[0]?.serial_number || '';
@@ -1746,7 +2126,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
       const res = await bioFetch(`/api/biometrics/templates/${reEnrollModalTpl.id}/re-enroll`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
+        body: JSON.stringify({
           targetDeviceSerial: reEnrollTargetDeviceSn,
           fingerId: reEnrollFingerId
         })
@@ -1810,11 +2190,20 @@ export default function BiometricDevicesCard({ state, showToast }) {
         }
       } else {
         // احتياطي في حال حدوث أي خطأ في الاتصال: استخدام السجلات المحلية
+        const targetEmpForFilter = employees.find(e => String(e.id) === String(excelEmpId));
         fetchedPunches = (logs || []).filter(p => {
           const pDate = p.punch_date || (p.punch_time ? p.punch_time.slice(0, 10) : (p.date || ''));
           if (excelDateFrom && pDate < excelDateFrom) return false;
           if (excelDateTo && pDate > excelDateTo) return false;
-          if (excelEmpId !== 'ALL' && String(p.employee_id || p.employeeId) !== String(excelEmpId)) return false;
+          if (excelEmpId !== 'ALL') {
+            const matchesId = String(p.employee_id || p.employeeId) === String(excelEmpId);
+            const matchesCodeOrPin = targetEmpForFilter && (
+              String(p.device_user_pin || p.pin) === String(targetEmpForFilter.code) ||
+              String(p.device_user_pin || p.pin) === String(targetEmpForFilter.biometricPin)
+            );
+            const matchesName = targetEmpForFilter && String(p.employee_name || p.employeeName) === String(targetEmpForFilter.name);
+            if (!matchesId && !matchesCodeOrPin && !matchesName) return false;
+          }
           if (excelBranchId !== 'ALL' && String(p.branch_id || p.branchId) !== String(excelBranchId)) return false;
           if (excelDeviceSn !== 'ALL' && String(p.device_serial || p.deviceSerial) !== String(excelDeviceSn)) return false;
           if (excelPunchType !== 'ALL' && String(p.action_type || p.actionType) !== excelPunchType) return false;
@@ -2108,6 +2497,42 @@ export default function BiometricDevicesCard({ state, showToast }) {
             }}
           >
             📜 السجل الحي ({logs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('console')}
+            style={{
+              padding: '8px 16px',
+              borderRadius: '9px',
+              border: 'none',
+              cursor: 'pointer',
+              fontWeight: 800,
+              fontSize: '0.88rem',
+              fontFamily: 'Cairo',
+              background: activeSubTab === 'console' ? '#ffffff' : 'transparent',
+              color: activeSubTab === 'console' ? '#4f46e5' : '#64748b',
+              boxShadow: activeSubTab === 'console' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none'
+            }}
+          >
+            🖥️ وحدة التحكم والأوامر {(commandSummary.PENDING + commandSummary.SENT) > 0 ? `(${commandSummary.PENDING + commandSummary.SENT})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('auditMatrix')}
+            style={{
+              padding: '8px 16px',
+              borderRadius: '9px',
+              border: 'none',
+              cursor: 'pointer',
+              fontWeight: 800,
+              fontSize: '0.88rem',
+              fontFamily: 'Cairo',
+              background: activeSubTab === 'auditMatrix' ? '#ffffff' : 'transparent',
+              color: activeSubTab === 'auditMatrix' ? '#b45309' : '#64748b',
+              boxShadow: activeSubTab === 'auditMatrix' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none'
+            }}
+          >
+            🔍 تدقيق التضارب والأكواد {syncMatrix?.summary && ((syncMatrix.summary.orphanProfilesCount + syncMatrix.summary.duplicateEmployeePinsCount + syncMatrix.summary.unlinkedDeviceUsersCount) > 0) ? `(${syncMatrix.summary.orphanProfilesCount + syncMatrix.summary.duplicateEmployeePinsCount + syncMatrix.summary.unlinkedDeviceUsersCount})` : ''}
           </button>
 
         </div>
@@ -3116,6 +3541,63 @@ export default function BiometricDevicesCard({ state, showToast }) {
                   </select>
                 </div>
 
+                {isLoadingPreflight && (
+                  <div style={{ fontSize: '0.8rem', color: '#475569', background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                    ⏳ جاري فحص تعارضات الـ PIN وذاكرة الماكينة استباقياً...
+                  </div>
+                )}
+
+                {hqPreflight && (hqPreflight.hrConflict || hqPreflight.orphanConflict || hqPreflight.devicePinCollision || (hqPreflight.similarUnlinkedOnDevice && hqPreflight.similarUnlinkedOnDevice.length > 0) || hqPreflight.candidatePin) && (
+                  <div style={{
+                    padding: '10px 14px',
+                    borderRadius: '10px',
+                    fontSize: '0.82rem',
+                    border: hqPreflight.hrConflict ? '1px solid #fecaca' : (hqPreflight.orphanConflict || hqPreflight.devicePinCollision || hqPreflight.similarUnlinkedOnDevice?.length > 0) ? '1px solid #fde68a' : '1px solid #bbf7d0',
+                    background: hqPreflight.hrConflict ? '#fef2f2' : (hqPreflight.orphanConflict || hqPreflight.devicePinCollision || hqPreflight.similarUnlinkedOnDevice?.length > 0) ? '#fffbeb' : '#f0fdf4',
+                    color: hqPreflight.hrConflict ? '#991b1b' : (hqPreflight.orphanConflict || hqPreflight.devicePinCollision || hqPreflight.similarUnlinkedOnDevice?.length > 0) ? '#92400e' : '#166534'
+                  }}>
+                    <div style={{ fontWeight: 800, marginBottom: '4px' }}>
+                      🔎 الفحص الاستباقي: رقم PIN المرشح على الماكينة هو <code>{hqPreflight.candidatePin || 'تلقائي'}</code>
+                    </div>
+                    {hqPreflight.hrConflict && (
+                      <div style={{ marginTop: '4px' }}>
+                        ⛔ <strong>تعارض موظف حالي:</strong> الكود ({hqPreflight.hrConflict.pin}) محجوز للموظف <strong>{hqPreflight.hrConflict.employeeName}</strong>. يرجى تعديل كود أحد الموظفين أولاً.
+                      </div>
+                    )}
+                    {hqPreflight.orphanConflict && (
+                      <div style={{ marginTop: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                        <span>⚠️ هذا الكود ({hqPreflight.orphanConflict.pin}) محجوز لسجل موظف قديم غير موجود في HR — سيتم تحريره تلقائياً عند الإرسال أو يمكنك تحريره الآن:</span>
+                        <button
+                          type="button"
+                          onClick={handleCleanupOrphans}
+                          style={{ padding: '4px 10px', borderRadius: '6px', background: '#d97706', color: '#fff', border: 'none', fontWeight: 800, cursor: 'pointer', fontSize: '0.78rem', fontFamily: 'Cairo' }}
+                        >
+                          🧹 تحرير الكود اليتيم الآن
+                        </button>
+                      </div>
+                    )}
+                    {hqPreflight.devicePinCollision && (
+                      <div style={{ marginTop: '4px' }}>
+                        ⚠️ يوجد مستخدم على الماكينة بنفس الـ PIN ({hqPreflight.devicePinCollision.device_user_pin}) باسم <strong>{hqPreflight.devicePinCollision.display_name}</strong> غير مربوط بهذا الموظف.
+                      </div>
+                    )}
+                    {hqPreflight.similarUnlinkedOnDevice?.length > 0 && (
+                      <div style={{ marginTop: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                        <span>
+                          💡 تنبيه: يوجد على الماكينة مستخدم غير مقترن باسم مشابه (<strong>{hqPreflight.similarUnlinkedOnDevice[0].display_name}</strong> - PIN: {hqPreflight.similarUnlinkedOnDevice[0].device_user_pin}).
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleBindDeviceUser(hqDevSerial, hqPreflight.similarUnlinkedOnDevice[0].device_user_pin, hqEmpId, true)}
+                          style={{ padding: '4px 10px', borderRadius: '6px', background: '#0284c7', color: '#fff', border: 'none', fontWeight: 800, cursor: 'pointer', fontSize: '0.78rem', fontFamily: 'Cairo' }}
+                        >
+                          🔗 ربط ودمج مع الموظف
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   disabled={isHqSubmitting || !hqEmpId || !hqDevSerial}
@@ -3138,6 +3620,42 @@ export default function BiometricDevicesCard({ state, showToast }) {
                 >
                   {isHqSubmitting ? '⏳ جاري الإرسال للماكينة...' : '⚡ إرسال الموظف للماكينة للتسجيل الآن'}
                 </button>
+
+                {hqEnrollStatus && (
+                  <div
+                    style={{
+                      marginTop: '10px',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      fontSize: '0.84rem',
+                      lineHeight: 1.6,
+                      fontWeight: 600,
+                      border: hqEnrollStatus.stage === 'failed'
+                        ? '1px solid #fecaca'
+                        : hqEnrollStatus.stage === 'vaulted' || hqEnrollStatus.stage === 'success'
+                          ? '1px solid #bbf7d0'
+                          : '1px solid #bfdbfe',
+                      background: hqEnrollStatus.stage === 'failed'
+                        ? '#fef2f2'
+                        : hqEnrollStatus.stage === 'vaulted' || hqEnrollStatus.stage === 'success'
+                          ? '#f0fdf4'
+                          : '#eff6ff',
+                      color: hqEnrollStatus.stage === 'failed'
+                        ? '#991b1b'
+                        : hqEnrollStatus.stage === 'vaulted' || hqEnrollStatus.stage === 'success'
+                          ? '#166534'
+                          : '#1e40af'
+                    }}
+                  >
+                    <div>{hqEnrollStatus.message}</div>
+                    {hqEnrollStatus.pin && (
+                      <div style={{ marginTop: '4px', fontSize: '0.78rem', opacity: 0.9 }}>
+                        PIN المعتمد: <strong>{hqEnrollStatus.pin}</strong> | الماكينة: <strong>{hqEnrollStatus.deviceSerial}</strong>
+                        {hqEnrollStatus.shouldAutoPurge === false && ' | 🛡️ وضع ماكينة فرع (يتم الاحتفاظ بالبصمة على الجهاز بعد التسجيل)'}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -3146,46 +3664,110 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
           {/* قائمة القوالب البيومترية المحفوظة في السحابة حالياً */}
           <div style={{ marginTop: '24px', background: '#ffffff', borderRadius: '14px', border: '1px solid #e2e8f0', padding: '18px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <span style={{ fontSize: '20px' }}>🧬</span>
                 <strong style={{ fontSize: '0.95rem', color: '#0f172a' }}>
-                  خزنة القوالب البيومترية السحابية المتاحة للتعميم ({templates.length} قالب)
+                  خزنة القوالب البيومترية السحابية المتاحة للتعميم ({templates.length} قالب — 👆 {templates.filter(t => t.template_type !== 'FACE').length} إصبع | 👤 {templates.filter(t => t.template_type === 'FACE').length} وجه)
                 </strong>
               </div>
-              <button
-                type="button"
-                disabled={isSyncingVault}
-                onClick={handleSyncVault}
-                style={{
-                  background: '#f0f9ff',
-                  border: '1px solid #bae6fd',
-                  color: '#0284c7',
-                  fontSize: '0.82rem',
-                  cursor: isSyncingVault ? 'not-allowed' : 'pointer',
-                  fontWeight: 800,
-                  padding: '6px 14px',
-                  borderRadius: '8px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  fontFamily: 'Cairo'
-                }}
-              >
-                <span>{isSyncingVault ? '⏳' : '🔄'}</span>
-                {isSyncingVault ? 'جاري سحب ومزامنة القوالب...' : 'تحديث الخزنة من الأجهزة'}
-              </button>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                {selectedVaultIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleBulkDeleteVaultTemplates}
+                    style={{
+                      background: '#fef2f2',
+                      border: '1px solid #fecaca',
+                      color: '#dc2626',
+                      fontSize: '0.8rem',
+                      cursor: 'pointer',
+                      fontWeight: 800,
+                      padding: '6px 12px',
+                      borderRadius: '8px',
+                      fontFamily: 'Cairo'
+                    }}
+                  >
+                    🗑️ حذف المحدد ({selectedVaultIds.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isSyncingVault}
+                  onClick={handleSyncVault}
+                  style={{
+                    background: '#f0f9ff',
+                    border: '1px solid #bae6fd',
+                    color: '#0284c7',
+                    fontSize: '0.82rem',
+                    cursor: isSyncingVault ? 'not-allowed' : 'pointer',
+                    fontWeight: 800,
+                    padding: '6px 14px',
+                    borderRadius: '8px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontFamily: 'Cairo'
+                  }}
+                >
+                  <span>{isSyncingVault ? '⏳' : '🔄'}</span>
+                  {isSyncingVault ? 'جاري سحب قوالب الإصبع والوجه...' : 'سحب وتحديث الخزنة (إصبع + وجه)'}
+                </button>
+              </div>
             </div>
+
+            {templates.length > 0 && (
+              <div style={{ display: 'flex', gap: '10px', marginBottom: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  type="text"
+                  value={vaultSearch}
+                  onChange={(e) => setVaultSearch(e.target.value)}
+                  placeholder="🔍 بحث في الخزنة بالاسم أو PIN..."
+                  style={{ flex: '1 1 220px', padding: '7px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', fontFamily: 'Cairo' }}
+                />
+                <select
+                  value={vaultFilterType}
+                  onChange={(e) => setVaultFilterType(e.target.value)}
+                  style={{ padding: '7px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', fontFamily: 'Cairo', fontWeight: 700, background: '#f8fafc' }}
+                >
+                  <option value="ALL">🧬 كل القوالب ({templates.length})</option>
+                  <option value="FINGERPRINT">👆 بصمات الأصابع ({templates.filter(t => t.template_type !== 'FACE').length})</option>
+                  <option value="FACE">👤 بصمات الوجه ({templates.filter(t => t.template_type === 'FACE').length})</option>
+                </select>
+              </div>
+            )}
 
             {templates.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '30px', color: '#94a3b8', fontSize: '0.9rem' }}>
-                لا توجد قوالب بصمات ملتقطة في الخزنة السحابية بعد. عند تسجيل أي موظف على الماكينة أو الضغط على "تحديث الخزنة من الأجهزة"، ستظهر هنا فوراً.
+                لا توجد قوالب بصمات ملتقطة في الخزنة السحابية بعد. عند تسجيل أي موظف على الماكينة أو الضغط على "سحب وتحديث الخزنة (إصبع + وجه)"، ستظهر هنا فوراً.
               </div>
-            ) : (
+            ) : (() => {
+              const filteredVault = templates.filter(tpl => {
+                if (vaultFilterType !== 'ALL' && tpl.template_type !== vaultFilterType) return false;
+                if (vaultSearch.trim()) {
+                  const q = vaultSearch.trim().toLowerCase();
+                  const emp = employees.find(e => String(e.id) === String(tpl.employee_id) || String(e.code) === String(tpl.device_user_pin));
+                  const name = (emp?.name || tpl.employee_name || '').toLowerCase();
+                  const pin = String(tpl.device_user_pin || '').toLowerCase();
+                  if (!name.includes(q) && !pin.includes(q)) return false;
+                }
+                return true;
+              });
+              return (
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', fontSize: '0.85rem', borderCollapse: 'collapse' }}>
                   <thead>
                     <tr style={{ background: '#f8fafc', color: '#475569', textAlign: 'right', borderBottom: '2px solid #e2e8f0' }}>
+                      <th style={{ padding: '10px 8px', width: '32px', textAlign: 'center' }}>
+                        <input
+                          type="checkbox"
+                          checked={filteredVault.length > 0 && filteredVault.every(t => selectedVaultIds.includes(t.id))}
+                          onChange={(e) => {
+                            if (e.target.checked) setSelectedVaultIds(filteredVault.map(t => t.id));
+                            else setSelectedVaultIds([]);
+                          }}
+                        />
+                      </th>
                       <th style={{ padding: '10px 12px' }}>الموظف</th>
                       <th style={{ padding: '10px 12px' }}>رقم PIN</th>
                       <th style={{ padding: '10px 12px' }}>نوع القالب</th>
@@ -3195,12 +3777,22 @@ export default function BiometricDevicesCard({ state, showToast }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {templates.map(tpl => {
+                    {filteredVault.map(tpl => {
                       const emp = employees.find(e => String(e.id) === String(tpl.employee_id) || String(e.code) === String(tpl.device_user_pin));
                       const empName = emp?.name || tpl.employee_name || 'موظف PIN: ' + tpl.device_user_pin;
 
                       return (
                         <tr key={tpl.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                          <td style={{ padding: '10px 8px', textAlign: 'center' }}>
+                            <input
+                              type="checkbox"
+                              checked={selectedVaultIds.includes(tpl.id)}
+                              onChange={(e) => {
+                                if (e.target.checked) setSelectedVaultIds(prev => [...new Set([...prev, tpl.id])]);
+                                else setSelectedVaultIds(prev => prev.filter(x => x !== tpl.id));
+                              }}
+                            />
+                          </td>
                           <td style={{ padding: '10px 12px', fontWeight: 700, color: '#0f172a' }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                               <span>{empName}</span>
@@ -3332,7 +3924,8 @@ export default function BiometricDevicesCard({ state, showToast }) {
                   </tbody>
                 </table>
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       )}
@@ -4209,10 +4802,56 @@ export default function BiometricDevicesCard({ state, showToast }) {
                     return (
                       <tr key={u.id || u.device_user_pin} style={{ borderBottom: '1px solid #f1f5f9' }}>
                         <td style={{ padding: '12px', fontFamily: 'monospace', fontWeight: 800, color: '#0284c7' }}>
-                          {u.device_user_pin}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span>{u.device_user_pin}</span>
+                            {u.sync_status === 'DELETING' && (
+                              <span
+                                title="بانتظار تأكيد الماكينة لحذف المستخدم"
+                                style={{
+                                  fontSize: '0.68rem',
+                                  padding: '2px 6px',
+                                  borderRadius: '8px',
+                                  background: '#fee2e2',
+                                  color: '#b91c1c',
+                                  border: '1px solid #fecaca',
+                                  fontWeight: 800
+                                }}
+                              >
+                                🗑️ بانتظار تأكيد الحذف
+                              </span>
+                            )}
+                            {(u.sync_status === 'MIGRATED' || u.sync_status === 'QUEUED') && (
+                              <span
+                                title="جاري ترحيل وتأكيد الـ PIN مع الماكينة"
+                                style={{
+                                  fontSize: '0.68rem',
+                                  padding: '2px 6px',
+                                  borderRadius: '8px',
+                                  background: '#fef3c7',
+                                  color: '#b45309',
+                                  border: '1px solid #fde68a',
+                                  fontWeight: 700
+                                }}
+                              >
+                                ⏳ جاري المزامنة
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td style={{ padding: '12px', fontWeight: 800, color: '#0f172a' }}>
-                          {u.display_name || '—'}
+                          <div>{u.display_name || '—'}</div>
+                          <div style={{ display: 'flex', gap: '4px', marginTop: '4px', flexWrap: 'wrap' }}>
+                            {(Number(u.fpCount || u.fp_count) > 0) && (
+                              <span style={{ fontSize: '0.7rem', padding: '1px 6px', borderRadius: '6px', background: '#ecfdf5', color: '#059669', border: '1px solid #a7f3d0', fontWeight: 700 }}>
+                                👆 {u.fpCount || u.fp_count} إصبع
+                              </span>
+                            )}
+                            {(Number(u.faceCount || u.face_count) > 0) && (
+                              <span style={{ fontSize: '0.7rem', padding: '1px 6px', borderRadius: '6px', background: '#faf5ff', color: '#7e22ce', border: '1px solid #e9d5ff', fontWeight: 700 }}>
+                                👤 {u.faceCount || u.face_count} وجه
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td style={{ padding: '12px', color: '#334155' }}>
                           {emp ? (
@@ -4220,7 +4859,30 @@ export default function BiometricDevicesCard({ state, showToast }) {
                               ✅ {emp.name} ({emp.code || emp.id})
                             </span>
                           ) : (
-                            <span style={{ color: '#94a3b8' }}>غير مقترن بملف HR</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span style={{ color: '#94a3b8' }}>غير مقترن بملف HR</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBindModalUser(u);
+                                  setBindTargetEmpId('');
+                                  setBindMigrateCode(true);
+                                }}
+                                style={{
+                                  padding: '2px 8px',
+                                  borderRadius: '6px',
+                                  background: '#eff6ff',
+                                  border: '1px solid #bfdbfe',
+                                  color: '#1d4ed8',
+                                  fontSize: '0.72rem',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                  fontFamily: 'Cairo'
+                                }}
+                              >
+                                🔗 ربط بـ HR
+                              </button>
+                            </div>
                           )}
                         </td>
                         <td style={{ padding: '12px' }}>
@@ -4240,10 +4902,10 @@ export default function BiometricDevicesCard({ state, showToast }) {
                         </td>
                         <td style={{ padding: '12px', fontSize: '0.82rem', color: '#64748b' }}>
                           {Number(u.verify_mode) === 1 ? '👆 بصمة فقط' :
-                           Number(u.verify_mode) === 2 ? '🔢 PIN فقط' :
-                           Number(u.verify_mode) === 3 ? '🔑 كلمة مرور فقط' :
-                           Number(u.verify_mode) === 4 ? '👆+🔑 بصمة + كلمة مرور' :
-                           Number(u.verify_mode) === 5 ? '👤 وجه فقط' : '⚡ افتراضي / أي وسيلة'}
+                            Number(u.verify_mode) === 2 ? '🔢 PIN فقط' :
+                              Number(u.verify_mode) === 3 ? '🔑 كلمة مرور فقط' :
+                                Number(u.verify_mode) === 4 ? '👆+🔑 بصمة + كلمة مرور' :
+                                  Number(u.verify_mode) === 5 ? '👤 وجه فقط' : '⚡ افتراضي / أي وسيلة'}
                         </td>
                         <td style={{ padding: '12px' }}>
                           <span
@@ -4266,11 +4928,14 @@ export default function BiometricDevicesCard({ state, showToast }) {
                               type="button"
                               onClick={() => setEditingDeviceUser({
                                 pin: u.device_user_pin,
+                                originalPin: u.device_user_pin,
                                 name: u.display_name,
                                 privilege: Number(u.privilege) || 0,
                                 verifyMode: Number(u.verify_mode) || 0,
                                 password: u.device_password || '',
-                                cardNumber: u.card_number || ''
+                                cardNumber: u.card_number || '',
+                                employeeId: u.employee_id || u.profile_emp_id || '',
+                                replicateAllDevices: true
                               })}
                               title="تعديل بيانات وصلاحيات المستخدم على الماكينة"
                               style={{
@@ -4395,8 +5060,8 @@ export default function BiometricDevicesCard({ state, showToast }) {
                       <option value="ALL">⚠️ لا يوجد موظفين مسجلين بهذه الماكينة</option>
                     ) : (
                       <option value="ALL">
-                        {excelDeviceSn !== 'ALL' 
-                          ? `👥 كافة موظفي هذه الماكينة (${filteredExcelEmployees.length} موظف)` 
+                        {excelDeviceSn !== 'ALL'
+                          ? `👥 كافة موظفي هذه الماكينة (${filteredExcelEmployees.length} موظف)`
                           : '👥 كافة موظفي وكوادر المؤسسة'}
                       </option>
                     )}
@@ -5883,6 +6548,410 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
 
 
+      {/* ── التبويب: وحدة التحكم الكاملة وطابور الأوامر الحية ────────────────── */}
+      {activeSubTab === 'console' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                value={consoleDeviceSn}
+                onChange={(e) => {
+                  setConsoleDeviceSn(e.target.value);
+                  fetchDeviceCommands(e.target.value, consoleStatusFilter);
+                }}
+                style={{ padding: '9px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontFamily: 'Cairo', fontWeight: 700, fontSize: '0.88rem', background: '#ffffff' }}
+              >
+                <option value="all">📟 جميع أجهزة البصمة ({devices.length})</option>
+                {devices.map(d => (
+                  <option key={d.serial_number} value={d.serial_number}>
+                    {d.device_name || d.serial_number} ({d.branch_name || 'بدون فرع'}) [{d.serial_number}]
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={consoleStatusFilter}
+                onChange={(e) => {
+                  setConsoleStatusFilter(e.target.value);
+                  fetchDeviceCommands(consoleDeviceSn, e.target.value);
+                }}
+                style={{ padding: '9px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontFamily: 'Cairo', fontWeight: 700, fontSize: '0.88rem', background: '#ffffff' }}
+              >
+                <option value="ALL">📋 كل الحالات</option>
+                <option value="PENDING">⏳ قيد الانتظار ({commandSummary.PENDING || 0})</option>
+                <option value="SENT">📡 مُرسل للماكينة ({commandSummary.SENT || 0})</option>
+                <option value="SUCCESS">✅ منفذ بنجاح ({commandSummary.SUCCESS || 0})</option>
+                <option value="FAILED">❌ فشل / مهلة ({commandSummary.FAILED || 0})</option>
+                <option value="CANCELLED">🛑 ملغي ({commandSummary.CANCELLED || 0})</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => fetchDeviceCommands()}
+                disabled={isLoadingCommands}
+                style={{ padding: '9px 14px', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#ffffff', color: '#334155', fontWeight: 800, fontSize: '0.84rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+              >
+                {isLoadingCommands ? '⏳ جاري التحديث...' : '🔄 تحديث الطابور'}
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              {consoleDeviceSn !== 'all' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleQueryDeviceInfo(consoleDeviceSn)}
+                    style={{ padding: '8px 12px', borderRadius: '9px', border: '1px solid #bae6fd', background: '#f0f9ff', color: '#0369a1', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+                  >
+                    📊 فحص سعة الجهاز (INFO)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePullTemplates(consoleDeviceSn)}
+                    style={{ padding: '8px 12px', borderRadius: '9px', border: '1px solid #ddd6fe', background: '#f5f3ff', color: '#6d28d9', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+                  >
+                    📥 سحب قوالب (إصبع + وجه)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isCloningDevice}
+                    onClick={() => handleCloneFromVault(consoleDeviceSn, false)}
+                    style={{ padding: '8px 12px', borderRadius: '9px', border: '1px solid #a7f3d0', background: '#ecfdf5', color: '#047857', fontWeight: 800, fontSize: '0.8rem', cursor: isCloningDevice ? 'not-allowed' : 'pointer', fontFamily: 'Cairo' }}
+                  >
+                    {isCloningDevice ? '⏳ جاري الاستنساخ...' : '🧬 استنساخ الفرع من الخزنة'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRebootDevice(consoleDeviceSn)}
+                    style={{ padding: '8px 12px', borderRadius: '9px', border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+                  >
+                    🔁 إعادة تشغيل
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                disabled={isClearingCommands[consoleDeviceSn]}
+                onClick={() => handleClearDeviceCommands(consoleDeviceSn)}
+                style={{ padding: '8px 12px', borderRadius: '9px', border: '1px solid #fecdd3', background: '#fff1f2', color: '#be123c', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+              >
+                🛑 تفريغ الأوامر المعلقة
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px' }}>
+            <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '10px', padding: '12px', textAlign: 'center' }}>
+              <div style={{ fontSize: '0.78rem', color: '#1d4ed8', fontWeight: 700 }}>⏳ قيد الانتظار</div>
+              <div style={{ fontSize: '1.3rem', fontWeight: 900, color: '#1e3a8a' }}>{commandSummary.PENDING || 0}</div>
+            </div>
+            <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '12px', textAlign: 'center' }}>
+              <div style={{ fontSize: '0.78rem', color: '#b45309', fontWeight: 700 }}>📡 مُرسل للماكينة</div>
+              <div style={{ fontSize: '1.3rem', fontWeight: 900, color: '#92400e' }}>{commandSummary.SENT || 0}</div>
+            </div>
+            <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '10px', padding: '12px', textAlign: 'center' }}>
+              <div style={{ fontSize: '0.78rem', color: '#059669', fontWeight: 700 }}>✅ منفذ بنجاح</div>
+              <div style={{ fontSize: '1.3rem', fontWeight: 900, color: '#065f46' }}>{commandSummary.SUCCESS || 0}</div>
+            </div>
+            <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '12px', textAlign: 'center' }}>
+              <div style={{ fontSize: '0.78rem', color: '#dc2626', fontWeight: 700 }}>❌ فشل / مهلة</div>
+              <div style={{ fontSize: '1.3rem', fontWeight: 900, color: '#991b1b' }}>{commandSummary.FAILED || 0}</div>
+            </div>
+          </div>
+
+          <div style={{ overflowX: 'auto', background: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
+              <thead>
+                <tr style={{ background: '#f8fafc', borderBottom: '2px solid #e2e8f0', color: '#475569', textAlign: 'right' }}>
+                  <th style={{ padding: '10px' }}>#ID</th>
+                  <th style={{ padding: '10px' }}>الماكينة</th>
+                  <th style={{ padding: '10px' }}>نوع الأمر</th>
+                  <th style={{ padding: '10px' }}>نص الأمر</th>
+                  <th style={{ padding: '10px' }}>الحالة</th>
+                  <th style={{ padding: '10px' }}>كود الرد</th>
+                  <th style={{ padding: '10px' }}>التوقيت</th>
+                  <th style={{ padding: '10px', textAlign: 'center' }}>تحكم</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deviceCommands.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} style={{ textAlign: 'center', padding: '30px', color: '#94a3b8' }}>
+                      لا توجد أوامر مطابقة في الطابور حالياً.
+                    </td>
+                  </tr>
+                ) : (
+                  deviceCommands.map(cmd => {
+                    const isOk = cmd.status === 'SUCCESS';
+                    const isFail = cmd.status === 'FAILED';
+                    const isSent = cmd.status === 'SENT';
+                    const isPending = cmd.status === 'PENDING';
+                    return (
+                      <tr key={cmd.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                        <td style={{ padding: '10px', fontFamily: 'monospace', fontWeight: 800, color: '#4f46e5' }}>#{cmd.id}</td>
+                        <td style={{ padding: '10px', fontFamily: 'monospace', fontSize: '0.78rem' }}>{cmd.device_serial}</td>
+                        <td style={{ padding: '10px', fontWeight: 700, color: '#0f172a' }}>{cmd.command_type}</td>
+                        <td style={{ padding: '10px', fontFamily: 'monospace', fontSize: '0.76rem', color: '#475569', maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', direction: 'ltr' }} title={cmd.command_text}>
+                          {String(cmd.command_text || '').slice(0, 80)}
+                        </td>
+                        <td style={{ padding: '10px' }}>
+                          <span style={{
+                            padding: '2px 8px',
+                            borderRadius: '10px',
+                            fontSize: '0.74rem',
+                            fontWeight: 800,
+                            background: isOk ? '#ecfdf5' : isFail ? '#fef2f2' : isSent ? '#fffbeb' : isPending ? '#eff6ff' : '#f1f5f9',
+                            color: isOk ? '#059669' : isFail ? '#dc2626' : isSent ? '#b45309' : isPending ? '#1d4ed8' : '#64748b'
+                          }}>
+                            {cmd.status}
+                          </span>
+                        </td>
+                        <td style={{ padding: '10px', fontFamily: 'monospace', fontSize: '0.76rem', color: isFail ? '#dc2626' : '#64748b' }} title={cmd.response_payload || ''}>
+                          {cmd.response_code !== null && cmd.response_code !== undefined ? `Return=${cmd.response_code}` : '—'}
+                        </td>
+                        <td style={{ padding: '10px', fontSize: '0.76rem', color: '#64748b' }}>
+                          {cmd.acknowledged_at ? new Date(cmd.acknowledged_at).toLocaleTimeString('ar-EG') : (cmd.created_at ? new Date(cmd.created_at).toLocaleTimeString('ar-EG') : '—')}
+                        </td>
+                        <td style={{ padding: '10px', textAlign: 'center' }}>
+                          <div style={{ display: 'flex', gap: '4px', justifyContent: 'center' }}>
+                            {(isFail || isSent || cmd.status === 'CANCELLED') && (
+                              <button
+                                type="button"
+                                onClick={() => handleRetryCommand(cmd.id)}
+                                style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #bfdbfe', background: '#eff6ff', color: '#1d4ed8', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer', fontFamily: 'Cairo' }}
+                              >
+                                🔁 إعادة
+                              </button>
+                            )}
+                            {(isPending || isSent) && (
+                              <button
+                                type="button"
+                                onClick={() => handleCancelCommand(cmd.id)}
+                                style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer', fontFamily: 'Cairo' }}
+                              >
+                                ✖️ إلغاء
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ── التبويب: مصفوفة التدقيق وكشف التضارب والأكواد ───────────────────── */}
+      {activeSubTab === 'auditMatrix' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+          <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '14px', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+            <div>
+              <h4 style={{ margin: 0, color: '#92400e', fontWeight: 800, fontSize: '1rem' }}>
+                🔍 مركز كشف ومعالجة تضارب الأكواد ومستخدمي الأجهزة
+              </h4>
+              <p style={{ margin: '4px 0 0', fontSize: '0.84rem', color: '#78350f' }}>
+                يفحص تلقائياً: الأكواد اليتيمة لموظفين محذوفين، الموظفين مكرري الـ PIN على نفس الماكينة، والمستخدمين غير المقترنين بملف HR — مع الحفاظ التام على جميع البصمات والسجلات.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={fetchSyncMatrix}
+              disabled={isLoadingSyncMatrix}
+              style={{ padding: '9px 16px', borderRadius: '10px', border: '1px solid #f59e0b', background: '#ffffff', color: '#b45309', fontWeight: 800, fontSize: '0.85rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+            >
+              {isLoadingSyncMatrix ? '⏳ جاري الفحص...' : '🔄 تحديث الفحص الشامل'}
+            </button>
+          </div>
+
+          {syncMatrix?.summary && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px' }}>
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 700 }}>أكواد يتيمة (HR محذوف)</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 900, color: syncMatrix.summary.orphanProfilesCount > 0 ? '#dc2626' : '#059669' }}>
+                  {syncMatrix.summary.orphanProfilesCount}
+                </div>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 700 }}>تكرار PIN لنفس الموظف</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 900, color: syncMatrix.summary.duplicateEmployeePinsCount > 0 ? '#d97706' : '#059669' }}>
+                  {syncMatrix.summary.duplicateEmployeePinsCount}
+                </div>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 700 }}>مستخدمون غير مقترنين</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 900, color: syncMatrix.summary.unlinkedDeviceUsersCount > 0 ? '#0284c7' : '#059669' }}>
+                  {syncMatrix.summary.unlinkedDeviceUsersCount}
+                </div>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 700 }}>قوالب (👆 إصبع | 👤 وجه)</div>
+                <div style={{ fontSize: '1.15rem', fontWeight: 900, color: '#0f172a' }}>
+                  {syncMatrix.summary.fpTemplates} / {syncMatrix.summary.faceTemplates}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 1. الأكواد اليتيمة */}
+          {syncMatrix?.orphanProfiles?.length > 0 && (
+            <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '14px', padding: '16px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                <strong style={{ color: '#991b1b', fontSize: '0.94rem' }}>
+                  ⚠️ أكواد PIN محجوزة لموظفين غير موجودين في قائمة HR ({syncMatrix.orphanProfiles.length})
+                </strong>
+                <button
+                  type="button"
+                  disabled={isCleaningOrphans}
+                  onClick={handleCleanupOrphans}
+                  style={{ padding: '7px 14px', borderRadius: '8px', background: '#dc2626', color: '#fff', border: 'none', fontWeight: 800, cursor: 'pointer', fontSize: '0.82rem', fontFamily: 'Cairo' }}
+                >
+                  {isCleaningOrphans ? '⏳ جاري التحرير...' : '🧹 تحرير وأرشفة الأكواد اليتيمة بأمان'}
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {syncMatrix.orphanProfiles.map(o => (
+                  <span key={o.id} style={{ padding: '4px 10px', borderRadius: '8px', background: '#ffffff', border: '1px solid #fecaca', fontSize: '0.8rem', fontWeight: 700, color: '#991b1b' }}>
+                    PIN: {o.device_user_pin} (المعرف السابق: {o.employee_id})
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 2. تكرار PIN لنفس الموظف */}
+          {syncMatrix?.duplicateEmployeePins?.length > 0 && (
+            <div style={{ background: '#ffffff', border: '1px solid #fde68a', borderRadius: '14px', padding: '16px' }}>
+              <strong style={{ display: 'block', marginBottom: '10px', color: '#b45309', fontSize: '0.94rem' }}>
+                🔀 موظفون لديهم أكثر من PIN على نفس الماكينة ({syncMatrix.duplicateEmployeePins.length})
+              </strong>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {syncMatrix.duplicateEmployeePins.map((dup, idx) => (
+                  <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', padding: '10px 12px', borderRadius: '10px', background: '#fffbeb', border: '1px solid #fde68a' }}>
+                    <div style={{ fontSize: '0.85rem', color: '#78350f' }}>
+                      <strong>{dup.employee_name}</strong> (كود HR: <code>{dup.employee_code || '—'}</code>) على جهاز <strong>{dup.device_name || dup.device_serial}</strong> — الأكواد المسجلة: {dup.pins.map(p => `#${p.pin} (${p.display_name})`).join(' ، ')}
+                    </div>
+                    {dup.employee_code && (
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        {dup.pins.filter(p => String(p.pin) !== String(dup.employee_code)).map(oldP => (
+                          <button
+                            key={oldP.pin}
+                            type="button"
+                            onClick={() => handleBindDeviceUser(dup.device_serial, oldP.pin, dup.employee_id, true)}
+                            style={{ padding: '5px 10px', borderRadius: '7px', background: '#d97706', color: '#fff', border: 'none', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+                          >
+                            🔗 دمج PIN {oldP.pin} ➔ {dup.employee_code}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 3. مستخدمون غير مقترنين على الماكينات */}
+          {syncMatrix?.unlinkedDeviceUsers?.length > 0 && (
+            <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '16px' }}>
+              <strong style={{ display: 'block', marginBottom: '10px', color: '#0f172a', fontSize: '0.94rem' }}>
+                👤 مستخدمو الماكينات غير المقترنين بملف HR ({syncMatrix.unlinkedDeviceUsers.length})
+              </strong>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
+                  <thead>
+                    <tr style={{ background: '#f8fafc', borderBottom: '2px solid #e2e8f0', textAlign: 'right', color: '#475569' }}>
+                      <th style={{ padding: '10px' }}>PIN</th>
+                      <th style={{ padding: '10px' }}>الاسم على الماكينة</th>
+                      <th style={{ padding: '10px' }}>الماكينة / الفرع</th>
+                      <th style={{ padding: '10px' }}>ربط بموظف HR</th>
+                      <th style={{ padding: '10px', textAlign: 'center' }}>إجراء</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {syncMatrix.unlinkedDeviceUsers.map(u => {
+                      const rowKey = `${u.device_serial}_${u.device_user_pin}`;
+                      const chosenEmp = bindSelections[rowKey] || '';
+                      return (
+                        <tr key={rowKey} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                          <td style={{ padding: '10px', fontFamily: 'monospace', fontWeight: 800, color: '#0284c7' }}>{u.device_user_pin}</td>
+                          <td style={{ padding: '10px', fontWeight: 700 }}>{u.display_name}</td>
+                          <td style={{ padding: '10px', color: '#64748b' }}>{u.device_name || u.device_serial} ({u.branch_name || '—'})</td>
+                          <td style={{ padding: '10px' }}>
+                            <select
+                              value={chosenEmp}
+                              onChange={(e) => setBindSelections(prev => ({ ...prev, [rowKey]: e.target.value }))}
+                              style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontFamily: 'Cairo', fontSize: '0.82rem', maxWidth: '240px' }}
+                            >
+                              <option value="">-- اختر الموظف من HR --</option>
+                              {employees.map(emp => (
+                                <option key={emp.id} value={emp.id}>{emp.name} ({emp.code || emp.id})</option>
+                              ))}
+                            </select>
+                          </td>
+                          <td style={{ padding: '10px', textAlign: 'center' }}>
+                            <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
+                              <button
+                                type="button"
+                                disabled={!chosenEmp || isBindingUser}
+                                onClick={() => handleBindDeviceUser(u.device_serial, u.device_user_pin, chosenEmp, true)}
+                                style={{ padding: '5px 10px', borderRadius: '7px', background: chosenEmp ? '#0284c7' : '#cbd5e1', color: '#fff', border: 'none', fontWeight: 700, fontSize: '0.78rem', cursor: chosenEmp ? 'pointer' : 'not-allowed', fontFamily: 'Cairo' }}
+                              >
+                                🔗 ربط ودمج
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedDeviceSnForUsers(u.device_serial);
+                                  handleOpenDeleteUserModal(u);
+                                }}
+                                style={{ padding: '5px 10px', borderRadius: '7px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontWeight: 700, fontSize: '0.78rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+                              >
+                                🗑️ مسح
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 4. منتهية خدمتهم ما زالوا نشطين */}
+          {syncMatrix?.terminatedOnDevices?.length > 0 && (
+            <div style={{ background: '#fff1f2', border: '1px solid #fecdd3', borderRadius: '14px', padding: '16px' }}>
+              <strong style={{ display: 'block', marginBottom: '10px', color: '#be123c', fontSize: '0.94rem' }}>
+                🚫 موظفون منتهية خدمتهم ما زالوا نشطين على الأجهزة ({syncMatrix.terminatedOnDevices.length})
+              </strong>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {syncMatrix.terminatedOnDevices.map((u, idx) => (
+                  <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#fff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #fecdd3' }}>
+                    <span style={{ fontSize: '0.84rem', fontWeight: 700 }}>
+                      {u.display_name} (PIN: {u.device_user_pin}) — {u.device_name || u.device_serial}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDeviceSnForUsers(u.device_serial);
+                        handleOpenDeleteUserModal(u);
+                      }}
+                      style={{ padding: '5px 10px', borderRadius: '7px', background: '#dc2626', color: '#fff', border: 'none', fontWeight: 700, fontSize: '0.78rem', cursor: 'pointer', fontFamily: 'Cairo' }}
+                    >
+                      🗑️ مسح من الماكينة
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Modal 0: نافذة تحميل ملفات الفلاشة USB وضبط الجهاز السريع ────────────── */}
       {showUsbConfigModal && (
         <div
@@ -6670,114 +7739,243 @@ export default function BiometricDevicesCard({ state, showToast }) {
               </button>
             </div>
 
-            <form onSubmit={handleSaveDeviceUserEdit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
-                  رقم الـ PIN على الماكينة (ثابت):
-                </label>
-                <input
-                  type="text"
-                  disabled
-                  value={editingDeviceUser.pin}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0', background: '#f1f5f9', fontSize: '0.95rem', fontFamily: 'monospace', fontWeight: 800 }}
-                />
-              </div>
+            {(() => {
+              const isPinChanged = Boolean(
+                editingDeviceUser.originalPin &&
+                String(editingDeviceUser.pin || '').trim() !== String(editingDeviceUser.originalPin || '').trim()
+              );
 
-              <div>
-                <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
-                  الاسم المعروض على شاشة الماكينة:
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={editingDeviceUser.name}
-                  onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, name: e.target.value })}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem', fontFamily: 'Cairo', fontWeight: 700 }}
-                />
-              </div>
+              const conflictUser = deviceUsers.find(u =>
+                String(u.device_user_pin || '').trim() === String(editingDeviceUser.pin || '').trim() &&
+                String(u.device_user_pin || '').trim() !== String(editingDeviceUser.originalPin || '').trim()
+              );
 
-              <div>
-                <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
-                  مستوى الصلاحية على الماكينة:
-                </label>
-                <select
-                  value={editingDeviceUser.privilege}
-                  onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, privilege: Number(e.target.value) })}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem', fontFamily: 'Cairo', fontWeight: 700, background: '#ffffff' }}
-                >
-                  <option value={0}>👤 مستخدم عادي (Normal User - لا يفتح القائمة)</option>
-                  <option value={6}>👔 مشرف فرع (Manager - صلاحيات محدودة)</option>
-                  <option value={14}>🛡️ سوبر أدمن (Super Admin - يفتح قائمة الجهاز بالكامل)</option>
-                </select>
-              </div>
+              const linkedEmp = employees.find(e =>
+                String(e.id) === String(editingDeviceUser.employeeId) ||
+                String(e.code) === String(editingDeviceUser.originalPin) ||
+                String(e.code) === String(editingDeviceUser.pin)
+              );
 
-              <div>
-                <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
-                  نمط التحقق المطلوب:
-                </label>
-                <select
-                  value={editingDeviceUser.verifyMode}
-                  onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, verifyMode: Number(e.target.value) })}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem', fontFamily: 'Cairo', fontWeight: 700, background: '#ffffff' }}
-                >
-                  <option value={0}>⚡ افتراضي / أي وسيلة (Any / Default)</option>
-                  <option value={1}>👆 بصمة إصبع فقط (Fingerprint Only)</option>
-                  <option value={2}>🔢 PIN فقط</option>
-                  <option value={3}>🔑 كلمة مرور فقط (Password Only)</option>
-                  <option value={4}>👆+🔑 بصمة + كلمة مرور</option>
-                  <option value={5}>👤 بصمة وجه فقط (Face Only)</option>
-                </select>
-              </div>
+              return (
+                <form onSubmit={handleSaveDeviceUserEdit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                      <label style={{ fontSize: '0.85rem', fontWeight: 700, color: '#475569' }}>
+                        رقم الـ PIN على الماكينة:
+                      </label>
+                      {isPinChanged ? (
+                        <span style={{ fontSize: '0.72rem', fontWeight: 800, padding: '2px 8px', borderRadius: '12px', background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a' }}>
+                          🔄 ترحيل ذري: ({editingDeviceUser.originalPin}) ➔ ({editingDeviceUser.pin})
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#0284c7' }}>
+                          قابل للتعديل والترحيل العتادي
+                        </span>
+                      )}
+                    </div>
 
-              <div>
-                <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
-                  كلمة مرور لوحة المفاتيح (اختياري):
-                </label>
-                <input
-                  type="password"
-                  value={editingDeviceUser.password || ''}
-                  onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, password: e.target.value })}
-                  placeholder="اتركه فارغاً إن لم ترغب بتعيين كلمة سر"
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem' }}
-                />
-              </div>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      required
+                      value={editingDeviceUser.pin || ''}
+                      onChange={(e) => {
+                        const val = e.target.value.replace(/\D/g, '');
+                        setEditingDeviceUser({ ...editingDeviceUser, pin: val });
+                      }}
+                      placeholder="أدخل رقم الـ PIN الجديد"
+                      style={{
+                        width: '100%',
+                        padding: '10px 12px',
+                        borderRadius: '10px',
+                        border: conflictUser ? '2px solid #ef4444' : isPinChanged ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                        background: conflictUser ? '#fef2f2' : '#ffffff',
+                        fontSize: '1rem',
+                        fontFamily: 'monospace',
+                        fontWeight: 800,
+                        color: conflictUser ? '#b91c1c' : '#0f172a'
+                      }}
+                    />
 
-              <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
-                <button
-                  type="submit"
-                  style={{
-                    flex: 1,
-                    padding: '12px',
-                    borderRadius: '10px',
-                    background: 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
-                    color: '#ffffff',
-                    border: 'none',
-                    fontWeight: 800,
-                    fontSize: '0.9rem',
-                    cursor: 'pointer',
-                    fontFamily: 'Cairo'
-                  }}
-                >
-                  💾 حفظ وإرسال للماكينة
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingDeviceUser(null)}
-                  style={{
-                    padding: '12px 18px',
-                    borderRadius: '10px',
-                    background: '#f1f5f9',
-                    color: '#475569',
-                    border: 'none',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    fontFamily: 'Cairo'
-                  }}
-                >
-                  إلغاء
-                </button>
-              </div>
-            </form>
+                    {/* كاشف التضارب اللحظي (Zero-Collision Realtime Validator) */}
+                    {conflictUser && (
+                      <div style={{ marginTop: '6px', padding: '6px 10px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fecaca', color: '#dc2626', fontSize: '0.78rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span>⚠️ تنبيه تضارب: الرقم ({editingDeviceUser.pin}) محجوز حالياً للمستخدم <strong>({conflictUser.display_name})</strong> على هذه الماكينة!</span>
+                      </div>
+                    )}
+
+                    {/* زر المطابقة السحرية بكود الموظف الإداري في HR (1-Click HR Code Match) */}
+                    {linkedEmp && linkedEmp.code && String(linkedEmp.code).trim() !== String(editingDeviceUser.pin || '').trim() && (
+                      <div style={{ marginTop: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                        <button
+                          type="button"
+                          onClick={() => setEditingDeviceUser({ ...editingDeviceUser, pin: String(linkedEmp.code).trim() })}
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: '7px',
+                            background: '#ecfdf5',
+                            border: '1px solid #a7f3d0',
+                            color: '#059669',
+                            fontSize: '0.78rem',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            fontFamily: 'Cairo',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '5px'
+                          }}
+                        >
+                          <span>⚡ مطابقة مع كود الموظف بالسيستم (كود: {linkedEmp.code})</span>
+                        </button>
+                        <span style={{ fontSize: '0.75rem', color: '#64748b' }}>
+                          ملف: {linkedEmp.name}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
+                      الاسم المعروض على شاشة الماكينة:
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editingDeviceUser.name || ''}
+                      onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, name: e.target.value })}
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem', fontFamily: 'Cairo', fontWeight: 700 }}
+                    />
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
+                      مستوى الصلاحية على الماكينة:
+                    </label>
+                    <select
+                      value={editingDeviceUser.privilege || 0}
+                      onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, privilege: Number(e.target.value) })}
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem', fontFamily: 'Cairo', fontWeight: 700, background: '#ffffff' }}
+                    >
+                      <option value={0}>👤 مستخدم عادي (Normal User - لا يفتح القائمة)</option>
+                      <option value={6}>👔 مشرف فرع (Manager - صلاحيات محدودة)</option>
+                      <option value={14}>🛡️ سوبر أدمن (Super Admin - يفتح قائمة الجهاز بالكامل)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
+                      نمط التحقق المطلوب:
+                    </label>
+                    <select
+                      value={editingDeviceUser.verifyMode || 0}
+                      onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, verifyMode: Number(e.target.value) })}
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem', fontFamily: 'Cairo', fontWeight: 700, background: '#ffffff' }}
+                    >
+                      <option value={0}>⚡ افتراضي / أي وسيلة (Any / Default)</option>
+                      <option value={1}>👆 بصمة إصبع فقط (Fingerprint Only)</option>
+                      <option value={2}>🔢 PIN فقط</option>
+                      <option value={3}>🔑 كلمة مرور فقط (Password Only)</option>
+                      <option value={4}>👆+🔑 بصمة + كلمة مرور</option>
+                      <option value={5}>👤 بصمة وجه فقط (Face Only)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
+                      كلمة مرور لوحة المفاتيح (اختياري):
+                    </label>
+                    <input
+                      type="password"
+                      value={editingDeviceUser.password || ''}
+                      onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, password: e.target.value })}
+                      placeholder="اتركه فارغاً إن لم ترغب بتعيين كلمة سر"
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem' }}
+                    />
+                  </div>
+
+                  {/* تفاصيل بروتوكول الترحيل الذري وخيار تعميم الفروع */}
+                  {isPinChanged && !conflictUser && (
+                    <div style={{
+                      background: '#f0fdf4',
+                      border: '1px solid #bbf7d0',
+                      borderRadius: '10px',
+                      padding: '12px',
+                      fontSize: '0.82rem',
+                      color: '#166534',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px'
+                    }}>
+                      <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px', color: '#15803d' }}>
+                        <span>🔄 بروتوكول الترحيل الذري للبصمات (Atomic Re-indexing):</span>
+                      </div>
+                      <div style={{ lineHeight: 1.5, color: '#14532d', fontSize: '0.78rem' }}>
+                        عند الحفظ، سيقوم السيرفر آلياً بـ:
+                        <ul style={{ margin: '4px 0 0 0', paddingRight: '16px' }}>
+                          <li>إنشاء المستخدم بالرقم الجديد <strong>({editingDeviceUser.pin})</strong> على الماكينة.</li>
+                          <li>نسخ كافة بصمات الأصابع والوجه المخزنة له في الخزنة السحابية وإعادة حقنها بالرقم الجديد.</li>
+                          <li>إعدام وحذف الرقم القديم <strong>({editingDeviceUser.originalPin})</strong> من ذاكرة الماكينة لمنع التكرار.</li>
+                        </ul>
+                      </div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px', cursor: 'pointer', fontWeight: 800, color: '#0f172a' }}>
+                        <input
+                          type="checkbox"
+                          checked={editingDeviceUser.replicateAllDevices !== false}
+                          onChange={(e) => setEditingDeviceUser({ ...editingDeviceUser, replicateAllDevices: e.target.checked })}
+                          style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#0284c7' }}
+                        />
+                        <span>تعميم رقم الـ PIN الجديد على كافة ماكينات الفروع المرتبط بها الموظف</span>
+                      </label>
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
+                    <button
+                      type="submit"
+                      disabled={Boolean(conflictUser) || !editingDeviceUser.pin}
+                      style={{
+                        flex: 1,
+                        padding: '12px',
+                        borderRadius: '10px',
+                        background: conflictUser || !editingDeviceUser.pin
+                          ? '#cbd5e1'
+                          : isPinChanged
+                            ? 'linear-gradient(135deg, #059669 0%, #047857 100%)'
+                            : 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
+                        color: '#ffffff',
+                        border: 'none',
+                        fontWeight: 800,
+                        fontSize: '0.9rem',
+                        cursor: conflictUser || !editingDeviceUser.pin ? 'not-allowed' : 'pointer',
+                        fontFamily: 'Cairo',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      {isPinChanged ? '🚀 ترحيل الـ PIN وإرسال الأوامر للماكينة' : '💾 حفظ وإرسال للماكينة'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingDeviceUser(null)}
+                      style={{
+                        padding: '12px 18px',
+                        borderRadius: '10px',
+                        background: '#f1f5f9',
+                        color: '#475569',
+                        border: 'none',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        fontFamily: 'Cairo'
+                      }}
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </form>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -7567,7 +8765,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
       {/* ── Modal: خيارات مسح بصمات أو مستخدم الماكينة ── */}
       {deleteUserModalData && (() => {
-        const { user, userTpls = [] } = deleteUserModalData;
+        const { user, userTpls = [], fpTpls = [], faceTpls = [] } = deleteUserModalData;
         const FINGER_NAMES = {
           0: '👍 الإبهام الأيمن (Finger #0)',
           1: '👉 السبابة اليمنى (Finger #1)',
@@ -7601,7 +8799,9 @@ export default function BiometricDevicesCard({ state, showToast }) {
                 borderRadius: '20px',
                 padding: '24px',
                 width: '100%',
-                maxWidth: '540px',
+                maxWidth: '560px',
+                maxHeight: '90vh',
+                overflowY: 'auto',
                 boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
                 direction: 'rtl'
               }}
@@ -7625,10 +8825,10 @@ export default function BiometricDevicesCard({ state, showToast }) {
               <div style={{ background: '#fef2f2', borderRadius: '12px', padding: '12px 14px', marginBottom: '16px', border: '1px solid #fecaca', fontSize: '0.88rem', color: '#991b1b' }}>
                 <div>👤 <strong>الموظف:</strong> {user.display_name || user.name || 'مستخدم'} (PIN: {user.device_user_pin})</div>
                 <div>📟 <strong>الماكينة:</strong> {selectedDeviceSnForUsers}</div>
-                <div>🧬 <strong>عدد البصمات المسجلة له بالسحابة:</strong> {userTpls.length} بصمة</div>
+                <div>🧬 <strong>القوالب بالسحابة:</strong> 👆 {fpTpls.length} إصبع | 👤 {faceTpls.length} وجه (الإجمالي: {userTpls.length})</div>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <span style={{ fontSize: '0.86rem', fontWeight: 800, color: '#334155' }}>
                   اختر الإجراء المطلوب تنفيذه على الماكينة:
                 </span>
@@ -7648,7 +8848,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
                       👆 حذف بصمة إصبع محدد فقط
                     </strong>
                     <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
-                      إزالة بصمة إصبع معين من الماكينة وترك باقي أصابع الموظف وحسابه سليماً.
+                      إزالة بصمة إصبع معين من الماكينة وترك باقي أصابع الموظف وبصمة وجهه وحسابه سليماً.
                     </span>
 
                     {deleteScope === 'single_finger' && (
@@ -7670,8 +8870,8 @@ export default function BiometricDevicesCard({ state, showToast }) {
                             background: '#ffffff'
                           }}
                         >
-                          {userTpls.length > 0 ? (
-                            userTpls.map(t => (
+                          {fpTpls.length > 0 ? (
+                            fpTpls.map(t => (
                               <option key={t.finger_id} value={t.finger_id}>
                                 {FINGER_NAMES[t.finger_id] || `بصمة إصبع #${t.finger_id}`}
                               </option>
@@ -7687,27 +8887,47 @@ export default function BiometricDevicesCard({ state, showToast }) {
                   </div>
                 </label>
 
-                {/* خيار 2: حذف كافة بصمات الموظف فقط */}
-                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '12px', borderRadius: '10px', border: `1px solid ${deleteScope === 'all_fingers' ? '#dc2626' : '#e2e8f0'}`, background: deleteScope === 'all_fingers' ? '#fff5f5' : '#ffffff', cursor: 'pointer' }}>
+                {/* خيار 2: حذف بصمة الوجه فقط */}
+                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '12px', borderRadius: '10px', border: `1px solid ${deleteScope === 'face_only' ? '#7c3aed' : '#e2e8f0'}`, background: deleteScope === 'face_only' ? '#faf5ff' : '#ffffff', cursor: 'pointer' }}>
                   <input
                     type="radio"
                     name="deleteScope"
-                    value="all_fingers"
-                    checked={deleteScope === 'all_fingers'}
-                    onChange={() => setDeleteScope('all_fingers')}
+                    value="face_only"
+                    checked={deleteScope === 'face_only'}
+                    onChange={() => setDeleteScope('face_only')}
                     style={{ marginTop: '3px' }}
                   />
                   <div>
-                    <strong style={{ fontSize: '0.88rem', color: '#111827', display: 'block' }}>
-                      🖐️ حذف جميع بصمات الموظف (مع إبقاء حسابه وسجلاته)
+                    <strong style={{ fontSize: '0.88rem', color: '#6d28d9', display: 'block' }}>
+                      👤 حذف بصمة الوجه فقط (مع بقاء بصمات الأصابع)
                     </strong>
                     <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
-                      مسح كافة قوالب الأصابع للموظف على الماكينة مع بقاء اسمه وكود PIN في قائمة المستخدمين لتسجيل بصمة جديدة له لاحقاً.
+                      مسح قوالب الوجه (Type=9/2) وصور الوجه من ذاكرة الماكينة دون المساس بالأصابع أو الحساب.
                     </span>
                   </div>
                 </label>
 
-                {/* خيار 3: حذف كامل للمستخدم وكافة بصماته */}
+                {/* خيار 3: حذف كافة بصمات الموظف (إصبع + وجه) فقط */}
+                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '12px', borderRadius: '10px', border: `1px solid ${deleteScope === 'all_biometrics' ? '#dc2626' : '#e2e8f0'}`, background: deleteScope === 'all_biometrics' ? '#fff5f5' : '#ffffff', cursor: 'pointer' }}>
+                  <input
+                    type="radio"
+                    name="deleteScope"
+                    value="all_biometrics"
+                    checked={deleteScope === 'all_biometrics'}
+                    onChange={() => setDeleteScope('all_biometrics')}
+                    style={{ marginTop: '3px' }}
+                  />
+                  <div>
+                    <strong style={{ fontSize: '0.88rem', color: '#111827', display: 'block' }}>
+                      🖐️ حذف جميع البصمات (أصابع + وجه) مع إبقاء الحساب
+                    </strong>
+                    <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                      مسح كافة القوالب الحيوية على الماكينة مع بقاء اسمه وكود PIN لتسجيل بصمة جديدة له لاحقاً.
+                    </span>
+                  </div>
+                </label>
+
+                {/* خيار 4: حذف كامل للمستخدم وكافة بصماته */}
                 <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '12px', borderRadius: '10px', border: `1px solid ${deleteScope === 'full_user' ? '#dc2626' : '#e2e8f0'}`, background: deleteScope === 'full_user' ? '#fff5f5' : '#ffffff', cursor: 'pointer' }}>
                   <input
                     type="radio"
@@ -7719,15 +8939,24 @@ export default function BiometricDevicesCard({ state, showToast }) {
                   />
                   <div>
                     <strong style={{ fontSize: '0.88rem', color: '#dc2626', display: 'block' }}>
-                      ⚠️ حذف المستخدم بالكامل من الماكينة (حذف شامل)
+                      ⚠️ حذف المستخدم بالكامل من الماكينة (حذف شامل بالترتيب المعتمد)
                     </strong>
                     <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
-                      مسح ملف الموظف، اسمه، كود PIN، وكافة بصماته الحيوية نهائياً من ذاكرة جهاز البصمة.
+                      مسح كافة قوالب الأصابع والوجه أولاً ثم مسح ملف المستخدم من ذاكرة الماكينة مع التحقق عبر ACK.
                     </span>
                   </div>
                 </label>
 
-                <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 12px', borderRadius: '10px', background: '#f8fafc', border: '1px solid #cbd5e1', cursor: 'pointer', fontSize: '0.82rem', fontWeight: 700, color: '#334155' }}>
+                  <input
+                    type="checkbox"
+                    checked={deleteFromVaultOnUserDelete}
+                    onChange={(e) => setDeleteFromVaultOnUserDelete(e.target.checked)}
+                  />
+                  <span>حذف القوالب المقابلة من الخزنة السحابية أيضاً (اتركه غير محدد للاحتفاظ بالنسخة الاحتياطية بالسحابة)</span>
+                </label>
+
+                <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
                   <button
                     type="button"
                     disabled={isDeletingUserScope}
@@ -7770,6 +8999,82 @@ export default function BiometricDevicesCard({ state, showToast }) {
           </div>
         );
       })()}
+
+      {/* ── Modal: ربط مستخدم الماكينة غير المقترن بملف HR ── */}
+      {bindModalUser && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '20px' }}>
+          <div style={{ background: '#ffffff', borderRadius: '18px', padding: '24px', width: '100%', maxWidth: '480px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)', direction: 'rtl' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', borderBottom: '1px solid #f1f5f9', paddingBottom: '10px' }}>
+              <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800, color: '#0f172a' }}>🔗 ربط مستخدم الماكينة بملف الموظف (HR)</h3>
+              <button type="button" onClick={() => setBindModalUser(null)} style={{ background: 'none', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#94a3b8' }}>✕</button>
+            </div>
+            <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0', fontSize: '0.86rem', marginBottom: '14px' }}>
+              <div>📟 <strong>المستخدم على الماكينة:</strong> {bindModalUser.display_name} (PIN: <code>{bindModalUser.device_user_pin}</code>)</div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>اختر الموظف في شؤون الموظفين (HR):</label>
+                <select
+                  value={bindTargetEmpId}
+                  onChange={(e) => setBindTargetEmpId(e.target.value)}
+                  style={{ width: '100%', padding: '10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontFamily: 'Cairo', fontSize: '0.9rem' }}
+                >
+                  <option value="">-- اختر الموظف --</option>
+                  {employees.map(emp => (
+                    <option key={emp.id} value={emp.id}>{emp.name} ({emp.code || emp.id})</option>
+                  ))}
+                </select>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem', fontWeight: 700, color: '#334155', cursor: 'pointer' }}>
+                <input type="checkbox" checked={bindMigrateCode} onChange={(e) => setBindMigrateCode(e.target.checked)} />
+                <span>ترحيل الـ PIN وتوحيده تلقائياً مع كود الموظف الرسمي في HR (مع نقل قوالبه وحذف القديم من الماكينة)</span>
+              </label>
+              <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
+                <button
+                  type="button"
+                  disabled={!bindTargetEmpId || isBindingUser}
+                  onClick={() => handleBindDeviceUser(selectedDeviceSnForUsers, bindModalUser.device_user_pin, bindTargetEmpId, bindMigrateCode)}
+                  style={{ flex: 1, padding: '10px', borderRadius: '10px', background: bindTargetEmpId ? '#0284c7' : '#cbd5e1', color: '#fff', border: 'none', fontWeight: 800, cursor: bindTargetEmpId ? 'pointer' : 'not-allowed', fontFamily: 'Cairo' }}
+                >
+                  {isBindingUser ? '⏳ جاري الربط والترحيل...' : '✅ تأكيد الربط'}
+                </button>
+                <button type="button" onClick={() => setBindModalUser(null)} style={{ padding: '10px 16px', borderRadius: '10px', background: '#f1f5f9', color: '#475569', border: 'none', fontWeight: 700, cursor: 'pointer', fontFamily: 'Cairo' }}>
+                  إلغاء
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Modal: تأكيد حذف قالب من الخزنة السحابية ── */}
+      {deleteVaultModalTpl && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '20px' }}>
+          <div style={{ background: '#ffffff', borderRadius: '18px', padding: '24px', width: '100%', maxWidth: '460px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)', direction: 'rtl' }}>
+            <h3 style={{ margin: '0 0 12px', fontSize: '1.1rem', fontWeight: 800, color: '#991b1b' }}>🗑️ حذف قالب من الخزنة السحابية</h3>
+            <p style={{ margin: '0 0 12px', fontSize: '0.86rem', color: '#334155', lineHeight: 1.6 }}>
+              القالب: <strong>{deleteVaultModalTpl.employee_name || `PIN ${deleteVaultModalTpl.device_user_pin}`}</strong> — ({deleteVaultModalTpl.template_type === 'FACE' ? 'بصمة وجه' : `بصمة إصبع #${deleteVaultModalTpl.finger_id || 0}`})
+            </p>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px', borderRadius: '10px', background: '#fff5f5', border: '1px solid #fecaca', fontSize: '0.82rem', fontWeight: 700, color: '#991b1b', cursor: 'pointer', marginBottom: '14px' }}>
+              <input type="checkbox" checked={deleteVaultFromDevices} onChange={(e) => setDeleteVaultFromDevices(e.target.checked)} />
+              <span>مسح هذا القالب أيضاً من كافة أجهزة البصمة المربوطة بالسحابة</span>
+            </label>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                disabled={isDeletingVaultTpl}
+                onClick={handleConfirmDeleteVaultTemplate}
+                style={{ flex: 1, padding: '10px', borderRadius: '10px', background: '#dc2626', color: '#fff', border: 'none', fontWeight: 800, cursor: 'pointer', fontFamily: 'Cairo' }}
+              >
+                {isDeletingVaultTpl ? '⏳ جاري الحذف...' : '🗑️ تأكيد الحذف'}
+              </button>
+              <button type="button" onClick={() => setDeleteVaultModalTpl(null)} style={{ padding: '10px 16px', borderRadius: '10px', background: '#f1f5f9', color: '#475569', border: 'none', fontWeight: 700, cursor: 'pointer', fontFamily: 'Cairo' }}>
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── نافذة فاحص وخادم جهاز البصمة المحلي ── */}
       {showLocalInspectorModal && (

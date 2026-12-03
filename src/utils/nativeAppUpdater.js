@@ -21,9 +21,9 @@ export function isAndroidNative() {
 export async function getNativeAppVersion() {
   if (!isAndroidNative()) {
     return {
-      packageName: 'com.pharmacy.employee',
-      versionName: '1.2.43',
-      versionCode: 7,
+      packageName: LATEST_ANDROID_PACKAGE_NAME,
+      versionName: LATEST_ANDROID_VERSION,
+      versionCode: LATEST_ANDROID_BUILD,
       isNative: false
     };
   }
@@ -33,15 +33,15 @@ export async function getNativeAppVersion() {
     return {
       packageName: info.packageName,
       versionName: info.versionName,
-      versionCode: Number(info.versionCode || 7),
+      versionCode: Number(info.versionCode || LATEST_ANDROID_BUILD),
       isNative: true
     };
   } catch (err) {
     console.warn('[NativeAppUpdater] Failed to get app info:', err);
     return {
-      packageName: 'com.pharmacy.employee',
-      versionName: '1.2.43',
-      versionCode: 7,
+      packageName: LATEST_ANDROID_PACKAGE_NAME,
+      versionName: LATEST_ANDROID_VERSION,
+      versionCode: LATEST_ANDROID_BUILD,
       isNative: true
     };
   }
@@ -215,34 +215,123 @@ export async function downloadAndInstallNativeUpdate({ downloadUrl, sha256Checks
   }
 }
 
+export const DEFAULT_SERVER_ORIGIN = 'https://169-58-214-20.sslip.io';
 export const LATEST_ANDROID_APK_FILENAME = 'pharmacy-employee-portal.apk';
-export const LATEST_ANDROID_VERSION = '1.2.57';
+export const LATEST_ANDROID_VERSION = '1.2.81';
+export const LATEST_ANDROID_BUILD = 63;
+export const LATEST_ANDROID_MIN_SUPPORTED_CODE = 60;
+export const LATEST_ANDROID_FILE_SIZE_BYTES = 157227163;
+export const LATEST_ANDROID_FILE_SIZE_LABEL = '149.94 ميجابايت';
+export const LATEST_ANDROID_PACKAGE_NAME = 'com.pharma.employee.pharma_employee_app';
+export const LATEST_ANDROID_COMPATIBILITY = 'أندرويد 7.0 (Nougat) فما فوق (SDK 24+)';
+export const LATEST_ANDROID_SHA256 = '71bc47eb7c1e26f6b2c3d039d007513c10effea4d3c5670137f9e7d04b950db9';
+export const SERVER_LATEST_APK_URL = `${DEFAULT_SERVER_ORIGIN}/downloads/${LATEST_ANDROID_APK_FILENAME}`;
 export const GITHUB_LATEST_APK_URL = 'https://github.com/Ahmedkhaled-2000/Pharmacy-HR-System/releases/latest/download/pharmacy-employee-portal.apk';
 
-/**
- * إرجاع رابط التنزيل المباشر لأحدث تطبيق أندرويد APK
- */
-export function getAndroidApkDownloadUrl() {
-  if (typeof window !== 'undefined' && window.location) {
-    const { hostname, origin } = window.location;
-    if (hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname.includes('sslip.io') || hostname === 'pharmacore.site' || hostname.endsWith('.pharmacore.site')) {
-      return `${origin}/downloads/${LATEST_ANDROID_APK_FILENAME}`;
+  export function formatApkFileSize(bytesOrLabel) {
+    if (typeof bytesOrLabel === 'string' && /[a-z\u0600-\u06FF]/i.test(bytesOrLabel)) {
+      return bytesOrLabel.trim();
     }
+    const bytes = Number(bytesOrLabel) || 0;
+    if (bytes <= 0) return LATEST_ANDROID_FILE_SIZE_LABEL;
+    const mb = bytes / (1024 * 1024);
+    return `${mb.toFixed(2)} ميجابايت`;
   }
-  // التنزيل المباشر من GitHub Releases لأحدث إصدار رسمي متوفر عالمياً
-  return GITHUB_LATEST_APK_URL;
-}
 
-/**
- * بدء تنزيل ملف أندرويد APK مباشرة للمستخدم في المتصفح أو التطبيق
- */
-export function triggerAndroidApkDownload() {
-  const url = getAndroidApkDownloadUrl();
-  const a = document.createElement('a');
-  a.href = url;
-  a.setAttribute('download', LATEST_ANDROID_APK_FILENAME);
-  a.target = '_blank';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-}
+  function resolveDownloadUrlString(rawUrl, orgSettings = null) {
+    const originFromSettings = orgSettings?.systemUrl && String(orgSettings.systemUrl).startsWith('http')
+      ? String(orgSettings.systemUrl).replace(/\/+$/, '')
+      : DEFAULT_SERVER_ORIGIN;
+
+    if (rawUrl && typeof rawUrl === 'string' && rawUrl.trim()) {
+      const clean = rawUrl.trim();
+      if (/^https?:\/\//i.test(clean)) return clean;
+      if (clean.startsWith('/')) {
+        if (typeof window !== 'undefined' && window.location) {
+          const { hostname, origin } = window.location;
+          if (hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname.includes('sslip.io') || hostname === 'pharmacore.site' || hostname.endsWith('.pharmacore.site')) {
+            return `${origin}${clean}`;
+          }
+        }
+        return `${originFromSettings}${clean}`;
+      }
+      return clean;
+    }
+
+    if (typeof window !== 'undefined' && window.location) {
+      const { hostname, origin } = window.location;
+      if (hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname.includes('sslip.io') || hostname === 'pharmacore.site' || hostname.endsWith('.pharmacore.site')) {
+        return `${origin}/downloads/${LATEST_ANDROID_APK_FILENAME}`;
+      }
+    }
+    return `${originFromSettings}/downloads/${LATEST_ANDROID_APK_FILENAME}`;
+  }
+
+  /**
+   * استخراج إعدادات ورابط وبيانات حزمة تطبيق الأندرويد المعتمدة من السيرفر وإعدادات الإدارة
+   */
+    export function getAndroidReleaseConfig(orgSettings = null, serverManifest = null) {
+      const custom = (orgSettings && typeof orgSettings === 'object' ? orgSettings.androidAppRelease : null) || {};
+      const srv = (serverManifest && typeof serverManifest === 'object') ? serverManifest : {};
+
+      const version = String(custom.version || srv.latest_version || LATEST_ANDROID_VERSION).replace(/^v/i, '').trim();
+      const build = Number(custom.build || srv.latest_version_code || LATEST_ANDROID_BUILD) || LATEST_ANDROID_BUILD;
+      const fileSizeBytes = Number(custom.fileSizeBytes || srv.file_size || LATEST_ANDROID_FILE_SIZE_BYTES) || LATEST_ANDROID_FILE_SIZE_BYTES;
+      const fileSizeLabel = custom.fileSizeLabel?.trim() || formatApkFileSize(fileSizeBytes);
+      const fileName = custom.fileName?.trim() || LATEST_ANDROID_APK_FILENAME;
+      const packageName = custom.packageName?.trim() || LATEST_ANDROID_PACKAGE_NAME;
+      const compatibility = custom.compatibility?.trim() || LATEST_ANDROID_COMPATIBILITY;
+      const sha256 = custom.sha256?.trim() || srv.sha256_checksum || LATEST_ANDROID_SHA256;
+      const rawUrl = custom.downloadUrl?.trim() || srv.download_url || '';
+      const downloadUrl = resolveDownloadUrlString(rawUrl, orgSettings);
+
+      return {
+        version,
+        build,
+        fileName,
+        fileSizeBytes,
+        fileSizeLabel,
+        packageName,
+        compatibility,
+        sha256,
+        downloadUrl,
+        releaseNotes: custom.releaseNotes || srv.release_notes || '',
+        releaseDate: srv.release_date || null,
+        hasCustomOverride: Boolean(custom.downloadUrl || custom.version || custom.build || custom.fileName)
+      };
+    }
+
+    /**
+     * إرجاع رابط التنزيل المباشر لأحدث تطبيق أندرويد APK الموجود على السيرفر
+     */
+    export function getAndroidApkDownloadUrl(orgSettings = null, serverManifest = null) {
+      return getAndroidReleaseConfig(orgSettings, serverManifest).downloadUrl;
+    }
+
+    /**
+     * بدء تنزيل ملف أندرويد APK مباشرة أو فتح صفحة التنزيل الخارجية بأمان
+     */
+    export function triggerAndroidApkDownload(arg = null) {
+      const isCustomObj = Boolean(arg && typeof arg === 'object' && !arg.nativeEvent && !arg.currentTarget && !arg.preventDefault);
+      const cfg = isCustomObj
+        ? getAndroidReleaseConfig(arg.orgSettings || null, arg.serverManifest || null)
+        : getAndroidReleaseConfig(null, null);
+
+      const url = (isCustomObj && arg.downloadUrl) ? resolveDownloadUrlString(arg.downloadUrl, arg.orgSettings || null) : cfg.downloadUrl;
+      const fileName = (isCustomObj && arg.fileName) ? arg.fileName : cfg.fileName;
+
+      const isDirectApk = /\.apk(\?|#|$)/i.test(url) || url.includes('/downloads/') || url.includes('/api/app/download-latest');
+      if (!isDirectApk) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        return;
+      }
+
+      const a = document.createElement('a');
+      a.href = url;
+      a.setAttribute('download', fileName || LATEST_ANDROID_APK_FILENAME);
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }

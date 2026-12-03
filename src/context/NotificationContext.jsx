@@ -2,6 +2,7 @@ import React, { createContext, useContext, useMemo, useEffect, useRef } from 're
 import {
   shouldShowRequestToBranch
 } from '../utils/formatters';
+import { collectUnifiedRequests } from '../utils/requestsSelector';
 import {
   isNotificationReadForAdmin,
   isNotificationReadForBranch,
@@ -27,7 +28,7 @@ const persistReadNotifId = (id) => {
     const set = new Set(raw ? JSON.parse(raw) : []);
     set.add(String(id));
     localStorage.setItem('app_read_notification_ids', JSON.stringify(Array.from(set).slice(-500)));
-  } catch (_) {}
+  } catch (_) { }
 };
 
 const persistReadNotifIds = (ids) => {
@@ -37,7 +38,7 @@ const persistReadNotifIds = (ids) => {
     const set = new Set(raw ? JSON.parse(raw) : []);
     ids.forEach((id) => { if (id) set.add(String(id)); });
     localStorage.setItem('app_read_notification_ids', JSON.stringify(Array.from(set).slice(-500)));
-  } catch (_) {}
+  } catch (_) { }
 };
 
 const persistDeletedNotifId = (id) => {
@@ -50,7 +51,7 @@ const persistDeletedNotifId = (id) => {
     set.add(idStr);
     set.add(`notif_${idStr}`);
     localStorage.setItem('app_deleted_notif_ids', JSON.stringify(Array.from(set).slice(-500)));
-  } catch (_) {}
+  } catch (_) { }
 };
 
 export function NotificationProvider({ children }) {
@@ -58,220 +59,14 @@ export function NotificationProvider({ children }) {
   const { state, setState, saveState } = useData();
   const { currentFilterFn, showToast } = useUI();
 
-  // 1. حساب عدد الطلبات المعلقة (Pending Requests Badge Count)
+  // 1. حساب عدد الطلبات المعلقة (Pending Requests Badge Count) عبر المجمع الموحد
   const pendingRequestsCount = useMemo(() => {
     if (!state) return 0;
-    const deletedIdsSet = new Set((state._deletedIds || []).map(String));
-    const adminHiddenSet = new Set((state.adminHiddenRequestIds || []).map(String));
-    const loansList = state.loans || [];
-
-    // دالة فحص ما إذا كان الطلب جزاءً تلقائياً معتمداً من النظام (مكانه في شاشة اللائحة وليس الطلبات)
-    const isSystemAutoPenalty = (r, idStr) => {
-      if (r.type === 'penalty_objection' || idStr.startsWith('obj_')) return false;
-      return (
-        (r.type === 'penalty' || r.type === 'late_penalty' || r.subType === 'lateness' || idStr.startsWith('req_late_inc_') || idStr.startsWith('req_inc_')) &&
-        (r.source === 'system' || r.source === 'late_penalty_engine' || r.subType === 'lateness' || idStr.startsWith('req_late_inc_') || r.adminApproved || r.status === 'approved')
-      );
-    };
-
-    // دالة فحص ما إذا كان طلب السلفة أو الدواء معتمداً بالفعل في سجل السلف
-    const isLoanReconciledApproved = (r, idStr) => {
-      const isLoanType = r.type === 'loan' || r.type === 'meds' || r.type === 'credit_medicine' || r.type === 'advance';
-      if (!isLoanType) return false;
-      const rAmt = parseFloat(r.amount || r.totalAmount) || 0;
-      const matchingLoan = loansList.find((l) => {
-        if (!l) return false;
-        if (String(l.id) === idStr || String(l.requestId) === idStr || String(r.requestId) === String(l.id)) return true;
-        if (String(l.employeeId) === String(r.employeeId)) {
-          const lAmt = parseFloat(l.amount || l.totalAmount) || 0;
-          if (rAmt > 0 && lAmt > 0 && Math.abs(rAmt - lAmt) < 0.01) return true;
-        }
-        return false;
-      });
-      if (matchingLoan) {
-        return (
-          matchingLoan.status === 'approved' ||
-          matchingLoan.status === 'paid' ||
-          matchingLoan.status === 'partial' ||
-          matchingLoan.adminApproved === true ||
-          parseFloat(matchingLoan.paidAmount) > 0 ||
-          (Array.isArray(matchingLoan.paymentsHistory) && matchingLoan.paymentsHistory.length > 0)
-        );
-      }
-      return parseFloat(r.paidAmount) > 0 || (Array.isArray(r.paymentsHistory) && r.paymentsHistory.length > 0);
-    };
-
-    if (authRole === 'branch') {
-      const cIdStr = currentBranch?.id ? String(currentBranch.id) : null;
-      const branchEmployees = (state.employees || []).filter((e) => {
-        if (!cIdStr) return true;
-        return (
-          (e.branchId && String(e.branchId) === cIdStr) ||
-          (e.branchesDetails && e.branchesDetails.some((bd) => String(bd.branchId) === cIdStr))
-        );
-      });
-      const branchEmpIdSet = new Set(
-        branchEmployees.flatMap((e) => [String(e.id), String(e.code || '')]).filter(Boolean)
-      );
-
-      const rawList = [];
-      const seen = new Set();
-      const seenSignatures = new Set();
-      const addUnique = (r, defaultType = null) => {
-        if (!r || !r.id) return;
-        const idStr = String(r.id);
-        const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_)/, '');
-        if (seen.has(idStr) || seen.has(rawId) || seen.has(`req_${rawId}`)) return;
-
-        const isPending = !r.status || r.status === 'pending';
-        const empKey = String(r.employeeId || r.employeeCode || '');
-        const typeKey = String(r.type || defaultType || 'gen');
-        const dateKey = String(r.date || r.startDate || (r.createdAt ? r.createdAt.substring(0, 10) : ''));
-        const timeKey = r.time ? String(r.time).trim() : (r.createdAt ? r.createdAt.substring(11, 19) : '');
-        const amtKey = String(r.amount || r.totalAmount || r.leaveType || r.targetEmployeeId || '');
-        const sigKey = `${empKey}_${typeKey}_${dateKey}_${timeKey}_${amtKey}`;
-
-        if (!isPending && sigKey.length > 8 && seenSignatures.has(sigKey)) return;
-
-        seen.add(idStr);
-        seen.add(rawId);
-        if (sigKey.length > 8) seenSignatures.add(sigKey);
-        rawList.push(r);
-      };
-
-      (state.requests || []).forEach((r) => addUnique(r));
-      (state.leaveRequests || []).forEach((lr) => addUnique(lr, 'leave'));
-      (state.shiftSwaps || []).forEach((sw) => addUnique(sw, 'swap'));
-      (state.loans || []).forEach((ln) => addUnique(ln, 'loan'));
-
-      return rawList.filter((r) => {
-        if (!r || !r.id) return false;
-        const idStr = String(r.id);
-        if (deletedIdsSet.has(idStr)) return false;
-        if (r.type === 'resignation' || r.type === 'withdraw' || r.isResignation || idStr.startsWith('res_')) return false;
-        if (isSystemAutoPenalty(r, idStr)) return false;
-        if (isLoanReconciledApproved(r, idStr)) return false;
-
-        const isApproved = r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true;
-        const isRejected = r.status === 'rejected' || r.status === 'rejected_photo' || (typeof r.status === 'string' && r.status.includes('rejected')) || r.isRejected || r.rejected || r.status === 'cancelled' || r.isCancelled;
-        if (isApproved || isRejected) return false;
-
-        if (!shouldShowRequestToBranch(r, state)) return false;
-
-        const matchesBranch =
-          !cIdStr ||
-          (r.branchId && String(r.branchId) === cIdStr) ||
-          (r.employeeId && branchEmpIdSet.has(String(r.employeeId))) ||
-          (r.employeeCode && branchEmpIdSet.has(String(r.employeeCode)));
-        if (!matchesBranch) return false;
-
-        if (r.submittedByBranchManager || r.createdRole === 'branch' || r.createdRole === 'branch_manager') return false;
-        if (r.branchApproved || r.branchApprovalStatus === 'approved' || r.branchApprovalStatus === 'rejected') return false;
-        if (r.status === 'pending_admin' || r.status === 'approved' || r.status === 'rejected' || r.status === 'cancelled') return false;
-
-        return r.status === 'pending' || !r.status;
-      }).length;
-    }
-
-    // Super Admin / Owner
-    const rawReqList = [];
-    const seen = new Set();
-    const seenSignaturesAdmin = new Set();
-    const addUniqueAdmin = (r, defaultType = null) => {
-      if (!r || !r.id) return;
-      const idStr = String(r.id);
-      const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_)/, '');
-      if (seen.has(idStr) || seen.has(rawId) || seen.has(`req_${rawId}`)) return;
-
-      const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target' || r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-      const empKey = String(r.employeeId || r.employeeCode || '');
-      const typeKey = String(r.type || defaultType || 'gen');
-      const dateKey = String(r.date || r.startDate || (r.createdAt ? r.createdAt.substring(0, 10) : ''));
-      const timeKey = r.time ? String(r.time).trim() : (r.createdAt ? r.createdAt.substring(11, 19) : '');
-      const amtKey = String(r.amount || r.totalAmount || r.leaveType || r.targetEmployeeId || '');
-      const sigKey = `${empKey}_${typeKey}_${dateKey}_${timeKey}_${amtKey}`;
-
-      if (!isPending && sigKey.length > 8 && seenSignaturesAdmin.has(sigKey)) return;
-
-      seen.add(idStr);
-      seen.add(rawId);
-      if (sigKey.length > 8) seenSignaturesAdmin.add(sigKey);
-      rawReqList.push(r);
-    };
-
-    (state.requests || []).forEach((r) => addUniqueAdmin(r));
-    (state.leaveRequests || []).forEach((lr) => addUniqueAdmin(lr, 'leave'));
-    (state.shiftSwaps || []).forEach((sw) => addUniqueAdmin(sw, 'swap'));
-    (state.loans || []).forEach((ln) => addUniqueAdmin(ln, 'loan'));
-
-    (state.lateIncidents || []).forEach((inc) => {
-      if (inc && inc.objection && (inc.objection.status === 'pending' || inc.status === 'objection_pending')) {
-        const objId = `obj_inc_${inc.id}`;
-        addUniqueAdmin({ id: objId, status: 'pending', type: 'penalty_objection' });
-      }
-    });
-    (state.adjustments || []).forEach((adj) => {
-      if (adj && adj.objection && adj.objection.status === 'pending') {
-        const objId = `obj_adj_${adj.id}`;
-        addUniqueAdmin({ id: objId, status: 'pending', type: 'adj_objection' });
-      }
-    });
-
-    // Pending branch invoices / expenses from finances and transactions
-    (state.finances || state.transactions || []).forEach((tx) => {
-      if (tx && tx.approvalStatus === 'pending') {
-        addUniqueAdmin({
-          id: tx.id,
-          type: 'expense',
-          subType: 'invoice',
-          status: 'pending_admin',
-          branchId: tx.branchId,
-          amount: tx.amount,
-          date: tx.date || (tx.createdAt ? tx.createdAt.slice(0, 10) : ''),
-          createdAt: tx.createdAt,
-          isDirectToAdmin: true
-        }, 'expense');
-      }
-    });
-
-    return rawReqList.filter((r) => {
-      if (!r || !r.id) return false;
-      const idStr = String(r.id);
-      if (deletedIdsSet.has(idStr)) return false;
-      // Resignations are managed exclusively in their dedicated module
-      if (r.type === 'resignation' || r.type === 'withdraw' || r.isResignation || idStr.startsWith('res_')) return false;
-      if (r.hiddenFromAdmin || adminHiddenSet.has(idStr)) return false;
-      if (isSystemAutoPenalty(r, idStr)) return false;
-      if (isLoanReconciledApproved(r, idStr)) return false;
-
-      const isApproved = r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true;
-      const isRejected = r.status === 'rejected' || r.status === 'rejected_photo' || (typeof r.status === 'string' && r.status.includes('rejected')) || r.isRejected || r.rejected || r.status === 'cancelled' || r.isCancelled;
-      if (isApproved || isRejected) return false;
-
-      // طلبات البصمة الإلكترونية تظهر فورياً في عداد الإدارة طالما لم يتم اعتمادها أو رفضها
-      const isBiometricAdminDirect =
-        r.type === 'biometric_registration' ||
-        r.type === 'biometric_reset' ||
-        r.type === 'biometric_verification' ||
-        r.type === 'تأكيد بصمة الوجه' ||
-        r.type === 'تأكيد بصمة اليد';
-      if (isBiometricAdminDirect) {
-        return !r.adminApproved;
-      }
-
-      const isBranchDone =
-        r.branchApproved ||
-        r.branchApprovalStatus === 'approved' ||
-        r.branchApprovalStatus === 'rejected' ||
-        r.submittedByBranchManager ||
-        r.isDirectToAdmin ||
-        r.branchNotRequired ||
-        r.createdRole === 'branch' ||
-        r.createdRole === 'admin' ||
-        !r.requiresBranchManager;
-
-      return r.status === 'pending_admin' || ((r.status === 'pending' || !r.status) && isBranchDone);
-    }).length;
+    return collectUnifiedRequests(state, {
+      authRole: authRole === 'branch' ? 'branch' : 'admin',
+      currentBranch,
+      includeAdminHidden: false
+    }).pendingRequests.length;
   }, [state, authRole, currentBranch]);
 
   // 2. حساب عدد طلبات الاستقالة (Resignation Count Badge)
@@ -434,7 +229,7 @@ export function NotificationProvider({ children }) {
     if (!authRole || authRole === 'none') return;
 
     // 1. طلب الصلاحية بهدوء في الخلفية
-    requestSystemNotificationPermission().catch(() => {});
+    requestSystemNotificationPermission().catch(() => { });
 
     if (!Array.isArray(roleNotifications)) return;
 
@@ -456,13 +251,13 @@ export function NotificationProvider({ children }) {
           const isRead = (authRole === 'admin' || authRole === 'owner')
             ? isNotificationReadForAdmin(n)
             : (authRole === 'branch' && currentBranch)
-            ? isNotificationReadForBranch(n, currentBranch)
-            : Boolean(n.read);
+              ? isNotificationReadForBranch(n, currentBranch)
+              : Boolean(n.read);
 
           if (!isRead) {
             const title = n.title || 'إشعار جديد';
             const body = n.message || n.text || n.body || n.title || 'لديك إشعار جديد في المنظومة.';
-            showSystemNotification({ id: n.id, title, body }).catch(() => {});
+            showSystemNotification({ id: n.id, title, body }).catch(() => { });
           }
         }
       });
@@ -520,15 +315,15 @@ export function NotificationProvider({ children }) {
 
     const updatedState = { ...state, notifications: updatedNotifs };
     setState(updatedState);
-    saveState(updatedState).catch(() => {});
+    saveState(updatedState).catch(() => { });
   };
 
   const handleMarkAllNotificationsRead = async (channel = 'all') => {
     const targetNotifs = channel === 'system'
       ? systemNotifications
       : channel === 'requests'
-      ? requestNotifications
-      : (roleNotifications || []);
+        ? requestNotifications
+        : (roleNotifications || []);
 
     const allIds = targetNotifs.map((n) => n && n.id).filter(Boolean);
     persistReadNotifIds(allIds);
@@ -569,7 +364,7 @@ export function NotificationProvider({ children }) {
     }
 
     setState(updatedState);
-    saveState(updatedState).catch(() => {});
+    saveState(updatedState).catch(() => { });
     showToast(channel === 'system' ? '✅ تم تحديد إشعارات النظام كمقروءة' : (channel === 'requests' ? '✅ تم تحديد إشعارات الطلبات كمقروءة' : '✅ تم تحديد كافة الإشعارات كمقروءة'));
   };
 
@@ -602,8 +397,8 @@ export function NotificationProvider({ children }) {
     };
 
     setState(updatedState);
-    saveState(updatedState).catch(() => {});
-    hardDeleteEntityFast('notification', notifIdStr).catch(() => {});
+    saveState(updatedState).catch(() => { });
+    hardDeleteEntityFast('notification', notifIdStr).catch(() => { });
     showToast('🗑️ تم حذف الإشعار');
   };
 
@@ -615,8 +410,8 @@ export function NotificationProvider({ children }) {
     const targetNotifs = channel === 'system'
       ? systemNotifications
       : channel === 'requests'
-      ? requestNotifications
-      : (roleNotifications || []);
+        ? requestNotifications
+        : (roleNotifications || []);
 
     const targetIdSet = new Set(targetNotifs.map((n) => n && String(n.id)).filter(Boolean));
 
@@ -625,8 +420,8 @@ export function NotificationProvider({ children }) {
       const isRead = (authRole === 'admin' || authRole === 'owner')
         ? isNotificationReadForAdmin(n)
         : (authRole === 'branch' && currentBranch)
-        ? isNotificationReadForBranch(n, currentBranch)
-        : Boolean(n.read);
+          ? isNotificationReadForBranch(n, currentBranch)
+          : Boolean(n.read);
 
       if (isRead) {
         readIdsToRecord.push(n.id);
@@ -655,7 +450,7 @@ export function NotificationProvider({ children }) {
     };
 
     setState(updatedState);
-    saveState(updatedState).catch(() => {});
+    saveState(updatedState).catch(() => { });
     showToast('🗑️ تم مسح الإشعارات المقروءة بنجاح');
   };
 

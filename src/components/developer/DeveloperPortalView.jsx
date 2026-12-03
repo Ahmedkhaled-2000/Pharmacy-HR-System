@@ -48,9 +48,15 @@ import {
   Sparkles,
   BellOff,
   Terminal,
-  Zap
+  Zap,
+  Search,
+  Command,
+  Lock,
+  FileCheck,
+  Bell
 } from 'lucide-react';
-import { API_BASE_URL } from '../../utils/apiClient';
+import { API_BASE_URL, getDeveloperToken, getDeveloperAuthHeaders } from '../../utils/apiClient';
+import { developerApi } from '../../services/developerApi';
 import { getSocket } from '../../utils/socketClient';
 import ContractsManagementModule from './ContractsManagementModule';
 import DeveloperBackupsModule from './DeveloperBackupsModule';
@@ -59,6 +65,9 @@ import AndroidFleetControlModal from './AndroidFleetControlModal';
 import ChangeCompanyPlanModal from './ChangeCompanyPlanModal';
 import CompanySubscriptionsModule from './CompanySubscriptionsModule';
 import EnterpriseApmModule from './EnterpriseApmModule';
+import AnnouncementModal from './AnnouncementModal';
+import DeveloperCommandPalette from './DeveloperCommandPalette';
+import CompanyInspectorDrawer from './CompanyInspectorDrawer';
 
 export default function DeveloperPortalView({ onLogout, showToast }) {
   const [activeTab, setActiveTab] = useState('overview');
@@ -163,8 +172,18 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
   const [isPayoutModalOpen, setIsPayoutModalOpen] = useState(false);
   const [selectedCompany, setSelectedCompany] = useState(null);
   const [selectedAffiliate, setSelectedAffiliate] = useState(null);
+  const [inspectorCompany, setInspectorCompany] = useState(null);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [serverPingMs, setServerPingMs] = useState(null);
+  const [affiliatePayouts, setAffiliatePayouts] = useState([]);
+  const [isRunningDunning, setIsRunningDunning] = useState(false);
+  const [dunningResult, setDunningResult] = useState(null);
+  const [waBroadcastProgress, setWaBroadcastProgress] = useState(null);
+  const [securityForm, setSecurityForm] = useState({ current_password: '', new_username: '', new_password: '' });
+  const [isSavingSecurity, setIsSavingSecurity] = useState(false);
 
-  // Form states - All defaults completely clean/empty (No hardcoded dummy values)
+  // Form states - Zero-Friction Provisioning Wizard defaults
   const [newCompForm, setNewCompForm] = useState({
     company_name: '',
     company_code: '',
@@ -173,10 +192,12 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
     owner_password: '',
     phone: '',
     email: '',
-    plan_id: 'free',
-    subscription_months: '',
-    grace_period_days: '',
-    discount_code: ''
+    plan_id: 'pro',
+    subscription_months: 1,
+    grace_period_days: 7,
+    discount_code: '',
+    send_welcome_whatsapp: true,
+    initial_branches: [{ name: 'الفرع الرئيسي', branch_code: 'BR-01' }]
   });
 
   const [editCompanyForm, setEditCompanyForm] = useState({
@@ -324,25 +345,23 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
   // Headers helper
   const getActiveDevToken = useCallback(() => {
-    return localStorage.getItem('developer_token') || localStorage.getItem('app_auth_token') || '';
+    return getDeveloperToken() || localStorage.getItem('developer_token') || localStorage.getItem('app_auth_token') || '';
   }, []);
 
   const getAuthHeaders = useCallback(() => {
-    const token = getActiveDevToken();
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`
-    };
-  }, [getActiveDevToken]);
+    return getDeveloperAuthHeaders({ 'Content-Type': 'application/json' });
+  }, []);
 
   // Fetch all core data
   const fetchData = useCallback(async () => {
     setIsLoading(true);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
       const headers = getAuthHeaders();
-      const [compRes, modRes, discRes, mainRes, finRes, expRes, annRes, telRes, affRes, tktRes, pmRes, invRes, invSetRes, renRes, devCfgRes] = await Promise.all([
+      const [compRes, modRes, planRes, discRes, mainRes, finRes, expRes, annRes, telRes, affRes, payoutsRes, tktRes, pmRes, invRes, invSetRes, renRes, devCfgRes] = await Promise.all([
         fetch(`${API_BASE_URL}/developer/companies`, { headers }).then(r => r.json()).catch(() => ({ companies: [] })),
         fetch(`${API_BASE_URL}/developer/modules`, { headers }).then(r => r.json()).catch(() => ({ modules: [] })),
+        fetch(`${API_BASE_URL}/developer/plans`, { headers }).then(r => r.json()).catch(() => ({ plans: [] })),
         fetch(`${API_BASE_URL}/developer/discounts`, { headers }).then(r => r.json()).catch(() => ({ discounts: [] })),
         fetch(`${API_BASE_URL}/system/maintenance-status`).then(r => r.json()).catch(() => ({ is_global_outage: false, disabled_screens: [] })),
         fetch(`${API_BASE_URL}/developer/financial-summary`, { headers }).then(r => r.json()).catch(() => ({ total_revenue: 0, total_expenses: 0, net_profit: 0 })),
@@ -350,16 +369,21 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
         fetch(`${API_BASE_URL}/developer/announcements`, { headers }).then(r => r.json()).catch(() => ({ announcements: [] })),
         fetch(`${API_BASE_URL}/developer/telemetry/stats`, { headers }).then(r => r.json()).catch(() => ({ stats: {}, errors: [] })),
         fetch(`${API_BASE_URL}/developer/affiliates`, { headers }).then(r => r.json()).catch(() => ({ affiliates: [] })),
+        developerApi.getAffiliatePayouts().catch(() => ({ payouts: [] })),
         fetch(`${API_BASE_URL}/developer/tickets`, { headers }).then(r => r.json()).catch(() => ({ tickets: [] })),
         fetch(`${API_BASE_URL}/developer/payment-methods`, { headers }).then(r => r.json()).catch(() => ({ payment_methods: [] })),
         fetch(`${API_BASE_URL}/developer/invoices`, { headers }).then(r => r.json()).catch(() => ({ invoices: [] })),
         fetch(`${API_BASE_URL}/developer/invoice-settings`, { headers }).then(r => r.json()).catch(() => ({ settings: {} })),
-        fetch(`${API_BASE_URL}/developer/renewals`, { headers }).then(r => r.json()).catch(() => ({ renewals: [] })),
+        fetch(`${API_BASE_URL}/developer/renewals`, { headers }).then(r => r.json()).catch(() => ({ requests: [] })),
         fetch(`${API_BASE_URL}/developer/config`, { headers }).then(r => r.json()).catch(() => ({ config: {} }))
       ]);
 
+      const measuredMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+      setServerPingMs(measuredMs);
+
       if (compRes.companies) setCompanies(compRes.companies);
       if (modRes.modules) setModules(modRes.modules);
+      if (planRes?.plans) setPlans(planRes.plans);
       if (discRes.discounts) setDiscounts(discRes.discounts);
       if (mainRes) setMaintenance(mainRes);
       if (finRes) setFinancials(finRes);
@@ -368,11 +392,13 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
       if (telRes.stats) setTelemetryStats(telRes.stats);
       if (telRes.errors) setErrorLogs(telRes.errors);
       if (affRes.affiliates) setAffiliates(affRes.affiliates);
+      if (payoutsRes?.payouts) setAffiliatePayouts(payoutsRes.payouts);
       if (tktRes.tickets) setSupportTickets(tktRes.tickets);
       if (pmRes.payment_methods) setPaymentMethods(pmRes.payment_methods);
       if (invRes?.invoices) setInvoices(invRes.invoices);
       if (invSetRes?.settings) setInvoiceSettings(invSetRes.settings);
-      if (renRes?.renewals) setRenewalRequests(renRes.renewals);
+      const loadedRenewals = renRes?.requests || renRes?.renewals;
+      if (Array.isArray(loadedRenewals)) setRenewalRequests(loadedRenewals);
       if (devCfgRes?.config) {
         setDevConfig(prev => ({
           ...prev,
@@ -445,6 +471,56 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  // اختصار لوحة الأوامر السريعة Ctrl+K + الاستماع الفوري لغرفة المطور السحابية
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setIsCommandPaletteOpen(false);
+        setIsMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    const s = getSocket?.();
+    if (s) {
+      const onNewRenewal = () => {
+        showToast?.('🔔 وصل طلب تجديد اشتراك جديد من أحد العملاء!');
+        fetchData();
+      };
+      const onNewTicket = () => {
+        showToast?.('🎫 وصلت تذكرة دعم فني جديدة!');
+        fetchData();
+      };
+      const onTelemetryError = (errItem) => {
+        if (errItem) setErrorLogs((prev) => [errItem, ...prev.slice(0, 49)]);
+      };
+      const onBroadcastProgress = (prog) => {
+        setWaBroadcastProgress(prog);
+        if (prog?.done) {
+          showToast?.(`✅ اكتمل بث الواتساب: نجح ${prog.sent || 0} من ${prog.total || 0}`);
+        }
+      };
+
+      s.on('saas:new_renewal_request', onNewRenewal);
+      s.on('saas:new_support_ticket', onNewTicket);
+      s.on('telemetry:new_error', onTelemetryError);
+      s.on('whatsapp:broadcast_progress', onBroadcastProgress);
+
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        s.off('saas:new_renewal_request', onNewRenewal);
+        s.off('saas:new_support_ticket', onNewTicket);
+        s.off('telemetry:new_error', onTelemetryError);
+        s.off('whatsapp:broadcast_progress', onBroadcastProgress);
+      };
+    }
+
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fetchData, showToast]);
 
   useEffect(() => {
     if (activeTab === 'telemetry') {
@@ -582,19 +658,27 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
     try {
       showToast?.('⚡ جاري تجهيز جلسة المحاكاة والدخول الشبح...');
-      const currentToken = localStorage.getItem('app_auth_token') || '';
+      const currentToken = getActiveDevToken();
       const res = await fetch(`${API_BASE_URL}/developer/impersonate/${company.id}`, {
         method: 'POST',
         headers: getAuthHeaders()
       });
       const data = await res.json();
       if (data.success && data.token) {
-        localStorage.setItem('app_dev_backup_token', currentToken);
+        if (currentToken) {
+          localStorage.setItem('app_dev_backup_token', currentToken);
+        }
         localStorage.setItem('app_auth_token', data.token);
         localStorage.setItem('app_auth_role', 'owner');
         localStorage.setItem('app_is_impersonating', 'true');
         localStorage.setItem('app_impersonated_company', JSON.stringify(data.company));
-        showToast?.(`👁️ تم تفعيل وضع الشبح بنجاح! جاري الانتقال لشاشات ${company.company_name}...`);
+        if (data.company?.storage_key) {
+          localStorage.setItem('app_tenant_storage_key', data.company.storage_key);
+        }
+        if (data.company?.id) {
+          localStorage.setItem('app_tenant_company_id', data.company.id);
+        }
+        showToast?.(`تم تفعيل وضع الشبح بنجاح! جاري الانتقال لشاشات ${company.company_name}...`);
         setTimeout(() => {
           window.location.href = '/';
         }, 500);
@@ -674,9 +758,28 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
     }
   };
 
-  const handleDownloadSnapshot = (backupId) => {
+  const handleDownloadSnapshot = async (backupId) => {
     if (!selectedCompany) return;
-    window.open(`${API_BASE_URL}/developer/companies/${selectedCompany.id}/backup/download/${backupId}?token=${encodeURIComponent(localStorage.getItem('app_auth_token') || '')}`, '_blank');
+    try {
+      const res = await fetch(`${API_BASE_URL}/developer/companies/${encodeURIComponent(selectedCompany.id)}/backup/download/${encodeURIComponent(backupId)}`, {
+        headers: getAuthHeaders()
+      });
+      if (!res.ok) {
+        showToast?.('⚠️ تعذر تنزيل اللقطة من الخادم');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `snapshot_${selectedCompany.company_code || selectedCompany.id}_${backupId}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch {
+      showToast?.('⚠️ حدث خطأ أثناء تنزيل اللقطة');
+    }
   };
 
   // ── 3. مركز الرصد ومصيدة الصقر السيادي (Falcon Sentinel & Bug Sentry) ──
@@ -1079,7 +1182,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
   // ── اعتماد طلب تجديد الاشتراك وتوليد الفاتورة والإشعار بالواتساب ──
   const handleApproveRenewal = async (renewal) => {
-    const confirmMsg = `هل أنت متأكد من اعتماد طلب تجديد اشتراك (${renewal.company_name})؟\n\n- رقم العقد: ${renewal.contract_number}\n- القيمة: ${parseFloat(renewal.amount || 0).toLocaleString()} ج.م\n- المدة: ${renewal.months} شهر\n- طريقة السداد: ${renewal.payment_method}\n\n⚡ الإجراءات التلقائية المترتبة:\n1. تمديد تاريخ انتهاء اشتراك المؤسسة بالمدة المحددة فورياً.\n2. توليد فاتورة سحابية رسمية مسددة برقم معتمد.\n3. إرسال إشعار رسمي وتفاصيل الفاتورة عبر واتساب المطور السيادي (dev_master) إلى كافة أرقام هواتف المدير العام المسجلة.`;
+    const renewMonths = renewal.duration_months || renewal.months || 1;
+    const confirmMsg = `هل أنت متأكد من اعتماد طلب تجديد اشتراك (${renewal.company_name})؟\n\n- رقم العقد: ${renewal.contract_number || 'تعاقد مباشر'}\n- القيمة: ${parseFloat(renewal.amount || 0).toLocaleString()} ج.م\n- المدة: ${renewMonths} شهر\n- طريقة السداد: ${renewal.payment_method || 'تحويل بنكي'}\n\nالإجراءات التلقائية المترتبة:\n1. تمديد تاريخ انتهاء اشتراك المؤسسة بالمدة المحددة فورياً.\n2. توليد فاتورة سحابية رسمية مسددة برقم معتمد.\n3. إرسال إشعار رسمي وتفاصيل الفاتورة عبر واتساب المطور السيادي إلى هواتف الإدارة المسجلة.`;
     if (!window.confirm(confirmMsg)) return;
 
     setIsApprovingRenewal(prev => ({ ...prev, [renewal.id]: true }));
@@ -1111,7 +1215,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
       const res = await fetch(`${API_BASE_URL}/developer/renewals/${renewal.id}/reject`, {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ reason })
+        body: JSON.stringify({ rejection_reason: reason, reason })
       });
       const data = await res.json();
       if (data.success) {
@@ -1127,7 +1231,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
   // ── فحص الإيصال عبر Gemini AI OCR ──
   const handleVerifyReceiptAi = async (renewal) => {
-    if (!renewal.receipt_url) {
+    const proofUrl = renewal.payment_proof_url || renewal.receipt_url;
+    if (!proofUrl) {
       showToast?.('⚠️ لم يتم إرفاق صورة إيصال في هذا الطلب');
       return;
     }
@@ -1139,8 +1244,9 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
         headers: getAuthHeaders()
       });
       const data = await res.json();
-      if (data.success && data.analysis) {
-        setAiResults(prev => ({ ...prev, [renewal.id]: data.analysis }));
+      const aiPayload = data.ocr || data.analysis;
+      if (data.success && aiPayload) {
+        setAiResults(prev => ({ ...prev, [renewal.id]: aiPayload }));
         showToast?.('🤖 اكتمل فحص الإيصال عبر Gemini AI بنجاح!');
       } else {
         showToast?.(`⚠️ تعذر تحليل الإيصال: ${data.error || 'خطأ'}`);
@@ -1149,6 +1255,51 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
       showToast?.('❌ فشل فحص الإيصال عبر الذكاء الاصطناعي');
     } finally {
       setIsVerifyingAi(prev => ({ ...prev, [renewal.id]: false }));
+    }
+  };
+
+  // ── تشغيل مسح وتنفيذ تحصيل الديون الآلي (Billing Dunning) ──
+  const handleRunDunning = async (sendWhatsapp = false) => {
+    if (sendWhatsapp && !window.confirm('هل تريد إرسال تذكيرات السداد عبر الواتساب فعلياً لكافة المؤسسات المستحقة؟')) return;
+    setIsRunningDunning(true);
+    try {
+      const data = await developerApi.runBillingDunning({
+        dry_run: !sendWhatsapp,
+        send_whatsapp: sendWhatsapp
+      });
+      if (data?.success) {
+        setDunningResult(data);
+        showToast?.(sendWhatsapp ? `تم مسح وإرسال تذكيرات لعدد ${data.reminded_count || data.sent_count || 0} مؤسسة` : `تم فحص المعاينة: ${data.candidates?.length || 0} مؤسسة في دورة التذكير`);
+      } else {
+        showToast?.(`⚠️ ${data?.error || 'تعذر تشغيل دورة التحصيل'}`);
+      }
+    } catch {
+      showToast?.('⚠️ تعذر الاتصال بمحرك التحصيل');
+    } finally {
+      setIsRunningDunning(false);
+    }
+  };
+
+  // ── تدوير وتحديث كلمة مرور مطور النظام الآمن (scrypt) ──
+  const handleUpdateDeveloperSecurity = async (e) => {
+    e.preventDefault();
+    if (!securityForm.new_password || securityForm.new_password.length < 8) {
+      showToast?.('⚠️ يجب أن لا تقل كلمة المرور الجديدة عن 8 أحرف');
+      return;
+    }
+    setIsSavingSecurity(true);
+    try {
+      const data = await developerApi.updateSecurityPassword(securityForm);
+      if (data?.success) {
+        showToast?.('تم تحديث كلمة مرور المطور وتشفيرها بنجاح! يرجى الاحتفاظ بها بأمان.');
+        setSecurityForm({ current_password: '', new_username: '', new_password: '' });
+      } else {
+        showToast?.(`❌ ${data?.error || 'تعذر تحديث بيانات الأمان'}`);
+      }
+    } catch {
+      showToast?.('❌ خطأ في الاتصال بخادم الأمان');
+    } finally {
+      setIsSavingSecurity(false);
     }
   };
 
@@ -1536,83 +1687,141 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
     }
   };
 
+  const pendingRenewalsCount = useMemo(
+    () => renewalRequests.filter((r) => r && r.status === 'pending').length,
+    [renewalRequests]
+  );
+
+  const openTicketsCount = useMemo(
+    () => supportTickets.filter((t) => t && t.status === 'open').length,
+    [supportTickets]
+  );
+
+  const navGroups = useMemo(() => ([
+    {
+      title: 'المستأجرون والنمو',
+      items: [
+        { id: 'overview', label: 'نظرة عامة والنبض الحي', icon: TrendingUp },
+        { id: 'companies', label: 'المؤسسات والصيدليات', icon: Building2, badge: companies.length },
+        { id: 'contracts', label: 'العقود والاتفاقيات', icon: FileCheck },
+        { id: 'subscriptions', label: 'مدفوعات الاشتراكات', icon: Layers },
+        { id: 'affiliates', label: 'الوكلاء والعمولات', icon: Users, badge: affiliates.length || null }
+      ]
+    },
+    {
+      title: 'المالية والتحصيل',
+      items: [
+        { id: 'renewals', label: 'طابور التجديدات و AI OCR', icon: Sparkles, badge: pendingRenewalsCount || null, isAlert: pendingRenewalsCount > 0 },
+        { id: 'financials', label: 'الميزانية والفواتير والتحصيل', icon: DollarSign },
+        { id: 'discounts', label: 'أكواد الخصم والدعوة', icon: TicketPercent, badge: discounts.length || null },
+        { id: 'payment_methods', label: 'وسائل الدفع الرسمية', icon: CreditCard, badge: paymentMethods.length || null }
+      ]
+    },
+    {
+      title: 'المنظومة والهندسة',
+      items: [
+        { id: 'pricing', label: 'تسعير الشاشات والموديولات', icon: Sliders },
+        { id: 'maintenance', label: 'الصيانة و Sandbox', icon: Wrench, badge: maintenance.disabled_screens?.length || null, isAlert: Boolean(maintenance.is_global_outage) },
+        { id: 'tenant_auth', label: 'مصادقة وتوجيه المؤسسات', icon: ShieldCheck },
+        { id: 'backups', label: 'النسخ الاحتياطي والطوارئ', icon: Database },
+        { id: 'whatsapp', label: 'بوابة الواتساب السيادية', icon: MessageSquare },
+        { id: 'security', label: 'أمان وحساب المطور', icon: Lock }
+      ]
+    },
+    {
+      title: 'الرصد والدعم الفني',
+      items: [
+        { id: 'enterprise_apm', label: 'مراقبة الأداء والنشر 2.0', icon: Activity },
+        { id: 'telemetry', label: 'رادار الصقر والفحص', icon: Bug, badge: errorLogs.length || null, isAlert: errorLogs.length > 0 },
+        { id: 'announcements', label: 'التعميمات السحابية المباشرة', icon: Megaphone, badge: announcements.length || null },
+        { id: 'tickets', label: 'تذاكر الدعم الفني و SLA', icon: LifeBuoy, badge: openTicketsCount || null, isAlert: openTicketsCount > 0 }
+      ]
+    }
+  ]), [companies.length, affiliates.length, pendingRenewalsCount, discounts.length, paymentMethods.length, maintenance.disabled_screens?.length, maintenance.is_global_outage, errorLogs.length, announcements.length, openTicketsCount]);
+
+  const allNavItems = useMemo(() => navGroups.flatMap((g) => g.items.map((item) => ({ ...item, groupTitle: g.title }))), [navGroups]);
+  const activeNavMeta = useMemo(() => allNavItems.find((item) => item.id === activeTab) || allNavItems[0], [allNavItems, activeTab]);
+
   return (
     <div className="dev-shell-root">
-      {/* ── Desktop Top Layer Bar ── */}
+      {/* ── Top Executive Header Bar ── */}
       <header className="dev-top-bar">
         <div className="dev-brand-badge">
-          <div className="dev-brand-icon">⚡</div>
+          <div className="dev-brand-icon">
+            <ShieldCheck size={20} />
+          </div>
           <div>
             <div style={{ fontSize: '15.5px', fontWeight: 900, color: '#0f172a', letterSpacing: '-0.2px' }}>
               بوابة مطور النظام السيادي (PharmaSystem)
             </div>
-            <div style={{ fontSize: '11px', color: '#0284c7', fontWeight: 700 }}>
+            <div style={{ fontSize: '11px', color: '#0369a1', fontWeight: 800 }}>
               Super Admin SaaS Operations Control
             </div>
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          <div className="dev-telemetry-badge">
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="dev-telemetry-badge" title="زمن استجابة واجهة البرمجة الفعلي للخادم">
             <span className="dev-pulse-dot"></span>
-            <span>الخوادم السحابية: متصلة (Ping &lt; 2ms)</span>
+            <span>{serverPingMs ? `متصل بالسيرفر (${serverPingMs} ms)` : 'جاري قياس الاتصال...'}</span>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setIsCommandPaletteOpen(true)}
+            style={{
+              background: '#f8fafc',
+              border: '1px solid #cbd5e1',
+              color: '#1e293b',
+              borderRadius: '10px',
+              padding: '7px 12px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              cursor: 'pointer',
+              fontSize: '12.5px',
+              fontWeight: 800
+            }}
+            title="البحث والانتقال السريع (Ctrl+K)"
+          >
+            <Search size={14} />
+            <span>بحث سريع</span>
+            <kbd style={{ background: '#e2e8f0', color: '#334155', padding: '1px 5px', borderRadius: '5px', fontSize: '10.5px', fontFamily: 'monospace' }}>Ctrl+K</kbd>
+          </button>
 
           <a
             href="/docs/PharmaSystem_Setup_Guide_Manual.pdf"
             target="_blank"
             download="PharmaSystem_Setup_Guide_Manual.pdf"
-            style={{
-              background: 'linear-gradient(135deg, #059669 0%, #0d9488 100%)',
-              color: '#ffffff',
-              border: 'none',
-              borderRadius: '10px',
-              padding: '7px 14px',
-              fontSize: '12px',
-              fontWeight: 800,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              textDecoration: 'none',
-              boxShadow: '0 2px 8px rgba(5, 150, 105, 0.25)',
-              transition: 'all 0.15s ease'
-            }}
+            className="dev-btn-primary"
+            style={{ padding: '7px 13px', fontSize: '12px', textDecoration: 'none' }}
             title="تحميل كتيب الإرشادات الموحد لإعداد المنظومة وأجهزة البصمة PDF"
           >
             <Download size={14} />
-            <span>📥 كتيب الإرشادات (PDF)</span>
+            <span>كتيب الإرشادات (PDF)</span>
           </a>
 
           <button
+            type="button"
             onClick={fetchData}
-            style={{
-              background: '#f1f5f9',
-              border: '1px solid #cbd5e1',
-              color: '#334155',
-              borderRadius: '10px',
-              padding: '7px 12px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              cursor: 'pointer',
-              fontSize: '12.5px',
-              fontWeight: 700
-            }}
-            title="تحديث البيانات"
+            className="dev-btn-secondary"
+            style={{ padding: '7px 12px', fontSize: '12.5px' }}
+            title="تحديث البيانات الحية"
           >
             <RefreshCw size={14} className={isLoading ? 'spinner' : ''} />
-            <span style={{ display: 'none', md: 'inline' }}>تحديث حي</span>
+            <span>تحديث حي</span>
           </button>
 
           <button
+            type="button"
             onClick={onLogout}
             style={{
-              background: 'rgba(244, 63, 94, 0.15)',
-              border: '1px solid rgba(244, 63, 94, 0.3)',
-              color: '#f43f5e',
+              background: '#fef2f2',
+              border: '1px solid #fecaca',
+              color: '#991b1b',
               borderRadius: '10px',
-              padding: '7px 14px',
-              display: 'flex',
+              padding: '7px 13px',
+              display: 'inline-flex',
               alignItems: 'center',
               gap: '6px',
               cursor: 'pointer',
@@ -1626,297 +1835,78 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
         </div>
       </header>
 
-      {/* ── Desktop Top Navigation Bar (Grouped Dropdowns) ── */}
-      <nav className="dev-nav-topbar">
-        {/* المجموعة 1: الشركات والمشتركون */}
-        <div className="dev-nav-group">
-          <button
-            type="button"
-            className={`dev-nav-group-btn ${['overview', 'companies', 'contracts', 'affiliates'].includes(activeTab) ? 'is-active-group is-current-active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setOpenDropdown(openDropdown === 'companies_group' ? null : 'companies_group');
-            }}
-          >
-            <Building2 size={16} />
-            <span>الشركات والتعاقدات</span>
-            <ChevronDown size={14} style={{ transform: openDropdown === 'companies_group' ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
-          </button>
-          {openDropdown === 'companies_group' && (
-            <div className="dev-nav-dropdown">
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'overview' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('overview'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <TrendingUp size={15} />
-                  <span>نظرة عامة والنبض الحي</span>
-                </div>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'contracts' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('contracts'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <ShieldCheck size={15} color="#10b981" />
-                  <span>العقود والاشتراكات القانونية</span>
-                </div>
-                <span className="dev-dropdown-item-badge" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399' }}>جديد</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'companies' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('companies'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Building2 size={15} />
-                  <span>إدارة الشركات والاشتراكات</span>
-                </div>
-                <span className="dev-dropdown-item-badge">{companies.length}</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'subscriptions' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('subscriptions'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Layers size={15} color="#0284c7" />
-                  <span>اشتراكات المؤسسات والتجديد</span>
-                </div>
-                <span className="dev-dropdown-item-badge" style={{ background: 'rgba(2, 132, 199, 0.15)', color: '#0284c7' }}>SaaS Hub</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'affiliates' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('affiliates'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Users size={15} />
-                  <span>شبكة الوكلاء والمسوقين</span>
-                </div>
-                <span className="dev-dropdown-item-badge">{affiliates.length}</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* المجموعة 2: المنظومة والربط */}
-        <div className="dev-nav-group">
-          <button
-            type="button"
-            className={`dev-nav-group-btn ${['pricing', 'whatsapp', 'maintenance', 'backups', 'tenant_auth'].includes(activeTab) ? 'is-active-group is-current-active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setOpenDropdown(openDropdown === 'system_group' ? null : 'system_group');
-            }}
-          >
-            <Layers size={16} />
-            <span>المنظومة والربط</span>
-            {maintenance.disabled_screens?.length > 0 && (
-              <span style={{ background: '#f59e0b', color: '#000', padding: '1px 6px', borderRadius: '10px', fontSize: '10px', fontWeight: 900 }}>
-                {maintenance.disabled_screens.length}
-              </span>
-            )}
-            <ChevronDown size={14} style={{ transform: openDropdown === 'system_group' ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
-          </button>
-          {openDropdown === 'system_group' && (
-            <div className="dev-nav-dropdown">
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'tenant_auth' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('tenant_auth'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <ShieldCheck size={15} color="#0d9488" />
-                  <span>توجيه المؤسسات وأسطول الأندرويد</span>
-                </div>
-                <span className="dev-dropdown-item-badge" style={{ background: 'rgba(13, 148, 136, 0.2)', color: '#0d9488' }}>جديد</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'backups' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('backups'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Database size={15} color="#38bdf8" />
-                  <span>مركز النسخ الاحتياطي والطوارئ</span>
-                </div>
-                <span className="dev-dropdown-item-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#38bdf8' }}>شامل</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'pricing' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('pricing'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Layers size={15} />
-                  <span>تسعير وترابط الموديولات</span>
-                </div>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'whatsapp' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('whatsapp'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <MessageSquare size={15} />
-                  <span>مركز واتساب والربط المباشر</span>
-                </div>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'maintenance' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('maintenance'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Wrench size={15} />
-                  <span>الأعطال والصيانة و Sandbox</span>
-                </div>
-                {maintenance.disabled_screens?.length > 0 && (
-                  <span style={{ background: '#f59e0b', color: '#000', padding: '1px 6px', borderRadius: '10px', fontSize: '10px', fontWeight: 900 }}>
-                    {maintenance.disabled_screens.length} معطل
-                  </span>
-                )}
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* المجموعة 3: المالية والمدفوعات */}
-        <div className="dev-nav-group">
-          <button
-            type="button"
-            className={`dev-nav-group-btn ${['financials', 'discounts', 'payment_methods'].includes(activeTab) ? 'is-active-group is-current-active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setOpenDropdown(openDropdown === 'finance_group' ? null : 'finance_group');
-            }}
-          >
-            <DollarSign size={16} />
-            <span>المالية والمدفوعات</span>
-            <ChevronDown size={14} style={{ transform: openDropdown === 'finance_group' ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
-          </button>
-          {openDropdown === 'finance_group' && (
-            <div className="dev-nav-dropdown">
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'financials' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('financials'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <DollarSign size={15} />
-                  <span>الدفتر المالي وصافي الأرباح</span>
-                </div>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'discounts' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('discounts'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <TicketPercent size={15} />
-                  <span>مصنع أكواد الدعوة والخصم</span>
-                </div>
-                <span className="dev-dropdown-item-badge">{discounts.length}</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'payment_methods' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('payment_methods'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <CreditCard size={15} />
-                  <span>وسائل وطرق الدفع للمشتركين</span>
-                </div>
-                <span className="dev-dropdown-item-badge">{paymentMethods.length}</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* المجموعة 4: الرقابة والتواصل */}
-        <div className="dev-nav-group">
-          <button
-            type="button"
-            className={`dev-nav-group-btn ${['announcements', 'enterprise_apm', 'telemetry', 'tickets'].includes(activeTab) ? 'is-active-group is-current-active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setOpenDropdown(openDropdown === 'control_group' ? null : 'control_group');
-            }}
-          >
-            <ShieldCheck size={16} />
-            <span>الرقابة والتواصل</span>
-            {(errorLogs.length > 0 || supportTickets.filter(t => t.status === 'open').length > 0) && (
-              <span style={{ background: '#f43f5e', color: '#fff', padding: '1px 6px', borderRadius: '10px', fontSize: '10px', fontWeight: 900 }}>
-                {errorLogs.length + supportTickets.filter(t => t.status === 'open').length}
-              </span>
-            )}
-            <ChevronDown size={14} style={{ transform: openDropdown === 'control_group' ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
-          </button>
-          {openDropdown === 'control_group' && (
-            <div className="dev-nav-dropdown">
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'enterprise_apm' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('enterprise_apm'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <ShieldCheck size={15} color="#059669" />
-                  <span>مركز صحة النظام والمعاملات الذرية (APM)</span>
-                </div>
-                <span className="dev-dropdown-item-badge" style={{ background: 'rgba(5, 150, 105, 0.15)', color: '#059669' }}>Enterprise</span>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'announcements' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('announcements'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Megaphone size={15} />
-                  <span>تعميمات الإدارة العليا</span>
-                </div>
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'telemetry' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('telemetry'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Activity size={15} />
-                  <span>مركز الرصد والأخطاء (Sentry)</span>
-                </div>
-                {errorLogs.length > 0 && (
-                  <span style={{ background: '#f43f5e', color: '#fff', padding: '2px 7px', borderRadius: '10px', fontSize: '10px', fontWeight: 900 }}>
-                    {errorLogs.length}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                className={`dev-dropdown-item ${activeTab === 'tickets' ? 'is-selected' : ''}`}
-                onClick={() => { setActiveTab('tickets'); setOpenDropdown(null); }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <LifeBuoy size={15} />
-                  <span>تذاكر الدعم الفني</span>
-                </div>
-                {supportTickets.filter(t => t.status === 'open').length > 0 && (
-                  <span style={{ background: '#10b981', color: '#fff', padding: '2px 7px', borderRadius: '10px', fontSize: '10px', fontWeight: 900 }}>
-                    {supportTickets.filter(t => t.status === 'open').length}
-                  </span>
-                )}
-              </button>
-            </div>
-          )}
-        </div>
-      </nav>
-
-      {/* ── Main Layout Body ── */}
+      {/* ── Main Layout Body (Categorized Sidebar + Content Viewport) ── */}
       <div className="dev-main-body">
+        <aside className="dev-sidebar" aria-label="التنقل الرئيسي لبوابة المطور">
+          {navGroups.map((group) => (
+            <div key={group.title} className="dev-sidebar-group">
+              <div className="dev-sidebar-group-title">{group.title}</div>
+              {group.items.map((item) => {
+                const IconComp = item.icon;
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`dev-nav-btn ${isActive ? 'is-active' : ''}`}
+                    onClick={() => setActiveTab(item.id)}
+                  >
+                    <IconComp size={16} />
+                    <span>{item.label}</span>
+                    {item.badge !== null && item.badge !== undefined && Number(item.badge) > 0 && (
+                      <span className={`dev-btn-badge ${item.isAlert ? 'is-alert' : ''}`}>
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </aside>
+
         {/* ── Content Viewport ── */}
         <main className="dev-content-viewport" style={{ width: '100%', flex: 1 }}>
+          {/* Breadcrumb & Context Header */}
+          <div className="dev-breadcrumb-bar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: '#475569', fontWeight: 700 }}>
+              <span>بوابة المطور</span>
+              <span>/</span>
+              <span>{activeNavMeta?.groupTitle}</span>
+              <span>/</span>
+              <strong style={{ color: '#0f172a', fontSize: '13.5px' }}>{activeNavMeta?.label}</strong>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {pendingRenewalsCount > 0 && activeTab !== 'renewals' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('renewals')}
+                  style={{
+                    background: '#fef3c7',
+                    border: '1px solid #f59e0b',
+                    color: '#92400e',
+                    borderRadius: '999px',
+                    padding: '4px 12px',
+                    fontSize: '12px',
+                    fontWeight: 800,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {pendingRenewalsCount} طلب تجديد بانتظار المراجعة
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsAnnouncementModalOpen(true)}
+                className="dev-btn-secondary"
+                style={{ padding: '6px 12px', fontSize: '12px' }}
+              >
+                <Megaphone size={14} />
+                <span>بث تعميم فوري</span>
+              </button>
+            </div>
+          </div>
           {/* TAB 1: OVERVIEW */}
           {activeTab === 'overview' && (
             <div>
@@ -1954,19 +1944,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
                   <button
                     onClick={() => setIsNewDiscountModalOpen(true)}
-                    style={{
-                      background: 'rgba(56, 189, 248, 0.15)',
-                      border: '1px solid rgba(56, 189, 248, 0.3)',
-                      color: '#38bdf8',
-                      borderRadius: '12px',
-                      padding: '10px 16px',
-                      fontWeight: 800,
-                      fontSize: '13.5px',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px'
-                    }}
+                    className="dev-btn-cyber"
                   >
                     <TicketPercent size={16} />
                     <span>إنشاء كود خصم</span>
@@ -1974,44 +1952,44 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </div>
               </div>
 
-              {/* KPI Cards Grid */}
+              {/* KPI Cards Grid (Pure Light High Contrast) */}
               <div className="dev-kpi-grid">
-                <div className="dev-kpi-card">
-                  <span style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 700 }}>إجمالي الشركات المسجلة</span>
-                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#ffffff' }}>{companies.length}</div>
-                  <span style={{ fontSize: '11px', color: '#10b981' }}>● بيئات معزولة 100%</span>
+                <div className="dev-kpi-card" style={{ borderTop: '3px solid #1d4ed8' }}>
+                  <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 800 }}>إجمالي الشركات المسجلة</span>
+                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#0f172a' }}>{companies.length}</div>
+                  <span style={{ fontSize: '11.5px', color: '#047857', fontWeight: 700 }}>بيئات معزولة لكل مؤسسة</span>
                 </div>
 
-                <div className="dev-kpi-card">
-                  <span style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 700 }}>الاشتراكات النشطة</span>
-                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#10b981' }}>
+                <div className="dev-kpi-card" style={{ borderTop: '3px solid #047857' }}>
+                  <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 800 }}>الاشتراكات النشطة</span>
+                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#047857' }}>
                     {companies.filter(c => c.status === 'active').length}
                   </div>
-                  <span style={{ fontSize: '11px', color: '#94a3b8' }}>تعمل بانتظام</span>
+                  <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 600 }}>تعمل بصورة منتظمة</span>
                 </div>
 
-                <div className="dev-kpi-card">
-                  <span style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 700 }}>قرب انتهاء الاشتراك (&lt;= 7 أيام)</span>
-                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#f59e0b' }}>
+                <div className="dev-kpi-card" style={{ borderTop: '3px solid #b45309' }}>
+                  <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 800 }}>قرب انتهاء الاشتراك (&lt;= 7 أيام)</span>
+                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#b45309' }}>
                     {companies.filter(c => c.is_expiring_soon || c.is_in_grace).length}
                   </div>
-                  <span style={{ fontSize: '11px', color: '#f59e0b' }}>تظهر راية للإدارة العليا</span>
+                  <span style={{ fontSize: '11.5px', color: '#92400e', fontWeight: 700 }}>مرشحة لتنبيهات التحصيل</span>
                 </div>
 
-                <div className="dev-kpi-card">
-                  <span style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 700 }}>الشركات الموقوفة</span>
-                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#f43f5e' }}>
+                <div className="dev-kpi-card" style={{ borderTop: '3px solid #be123c' }}>
+                  <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 800 }}>الشركات الموقوفة</span>
+                  <div style={{ fontSize: '28px', fontWeight: 900, color: '#be123c' }}>
                     {companies.filter(c => c.status === 'suspended').length}
                   </div>
-                  <span style={{ fontSize: '11px', color: '#f43f5e' }}>تظهر شاشة الإيقاف</span>
+                  <span style={{ fontSize: '11.5px', color: '#9f1239', fontWeight: 700 }}>معروضة لها شاشة التعليق</span>
                 </div>
 
-                <div className="dev-kpi-card">
-                  <span style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 700 }}>صافي الأرباح المحققة</span>
-                  <div style={{ fontSize: '26px', fontWeight: 900, color: '#38bdf8' }}>
+                <div className="dev-kpi-card" style={{ borderTop: '3px solid #0369a1' }}>
+                  <span style={{ fontSize: '12.5px', color: '#475569', fontWeight: 800 }}>صافي الأرباح المحققة</span>
+                  <div style={{ fontSize: '26px', fontWeight: 900, color: '#0369a1' }}>
                     {(financials.net_profit || 0).toLocaleString()} ج.م
                   </div>
-                  <span style={{ fontSize: '11px', color: '#94a3b8' }}>بعد خصم المصروفات</span>
+                  <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 600 }}>بعد خصم المصروفات</span>
                 </div>
               </div>
 
@@ -2302,14 +2280,30 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                           <div style={{ fontSize: '17px', fontWeight: 900, color: '#0f172a' }}>
                             {comp.company_name}
                           </div>
-                          <div style={{ fontSize: '12px', color: '#0284c7', fontWeight: 800, marginTop: '2px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <div style={{ fontSize: '12px', color: '#0369a1', fontWeight: 800, marginTop: '2px', display: 'flex', alignItems: 'center', gap: '6px' }}>
                             <span>كود: {comp.company_code}</span>
                             <span style={{ color: '#cbd5e1' }}>•</span>
-                            <span style={{ color: '#64748b', fontSize: '11px' }}>{comp.storage_key}</span>
+                            <span style={{ color: '#475569', fontSize: '11px' }}>{comp.storage_key}</span>
                           </div>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <button
+                            type="button"
+                            onClick={() => setInspectorCompany(comp)}
+                            style={{
+                              background: '#eff6ff',
+                              border: '1px solid #bfdbfe',
+                              color: '#1d4ed8',
+                              borderRadius: '8px',
+                              padding: '3px 8px',
+                              fontSize: '11px',
+                              fontWeight: 800,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            معاينة سريعة
+                          </button>
                           <span style={{
                             padding: '3px 8px',
                             borderRadius: '6px',
@@ -2737,56 +2731,43 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     <div
                       key={mod.module_id}
                       style={{
-                        background: 'rgba(15, 23, 42, 0.6)',
-                        border: '1px solid var(--dev-border)',
+                        background: '#ffffff',
+                        border: '1px solid #cbd5e1',
                         borderRadius: '16px',
                         padding: '16px',
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: '10px'
+                        gap: '10px',
+                        boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)'
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                         <span style={{ fontSize: '24px' }}>{mod.icon || '📦'}</span>
                         <div>
-                          <div style={{ fontWeight: 800, color: '#ffffff' }}>{mod.name_ar}</div>
-                          <div style={{ fontSize: '11px', color: '#94a3b8' }}>{mod.module_id}</div>
+                          <div style={{ fontWeight: 900, color: '#0f172a' }}>{mod.name_ar}</div>
+                          <div style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700 }}>{mod.module_id}</div>
                         </div>
                       </div>
 
-                      <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+                      <div style={{ fontSize: '12.5px', color: '#334155' }}>
                         {mod.description || 'وحدة برمجية متكاملة'}
                       </div>
 
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '8px', borderTop: '1px solid var(--dev-border)' }}>
-                        <span style={{ fontSize: '12px', color: '#cbd5e1' }}>السعر الشهري:</span>
-                        <b style={{ fontSize: '16px', color: '#10b981' }}>{mod.price_monthly} ج.م / شهر</b>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', paddingTop: '8px', borderTop: '1px solid #e2e8f0' }}>
+                        <span style={{ fontSize: '12px', color: '#475569', fontWeight: 700 }}>السعر الشهري:</span>
+                        <b style={{ fontSize: '16px', color: '#047857' }}>{mod.price_monthly} ج.م / شهر</b>
                       </div>
 
                       {mod.required_dependencies?.length > 0 && (
-                        <div style={{ fontSize: '11px', color: '#f59e0b', background: 'rgba(245, 158, 11, 0.1)', padding: '4px 8px', borderRadius: '6px' }}>
-                          ⚠️ تتطلب برمجياً: {mod.required_dependencies.join(' + ')}
+                        <div style={{ fontSize: '11.5px', color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', padding: '4px 8px', borderRadius: '6px', fontWeight: 700 }}>
+                          تتطلب برمجياً: {mod.required_dependencies.join(' + ')}
                         </div>
                       )}
 
                       <button
                         onClick={() => handleOpenEditModule(mod)}
-                        style={{
-                          width: '100%',
-                          background: 'rgba(56, 189, 248, 0.12)',
-                          border: '1px solid rgba(56, 189, 248, 0.3)',
-                          color: '#38bdf8',
-                          padding: '8px 12px',
-                          borderRadius: '10px',
-                          fontSize: '12px',
-                          fontWeight: 800,
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: '6px',
-                          marginTop: '4px'
-                        }}
+                        className="dev-btn-secondary"
+                        style={{ width: '100%', justifyContent: 'center', padding: '8px 12px', fontSize: '12px', marginTop: '4px' }}
                       >
                         <Edit3 size={13} />
                         <span>تعديل السعر والترابط</span>
@@ -2802,18 +2783,18 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
           {activeTab === 'maintenance' && (
             <div>
               <div style={{ marginBottom: '20px' }}>
-                <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900 }}>
+                <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900, color: '#0f172a' }}>
                   غرفة التحكم في الأعطال والصيانة الجزئية وبيئة تجربة المطور (Sandbox)
                 </h2>
-                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#94a3b8' }}>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#475569' }}>
                   إيقاف شاشة معينة فقط للإصلاح مع إمكانية تجربة الشاشة حصرياً للمطور
                 </p>
               </div>
 
               {/* Developer Sandbox Card */}
               <div style={{
-                background: maintenance.developer_sandbox_active ? 'linear-gradient(135deg, rgba(16, 185, 129, 0.15) 0%, rgba(2, 132, 199, 0.1) 100%)' : 'rgba(30, 41, 59, 0.4)',
-                border: `1.5px solid ${maintenance.developer_sandbox_active ? '#10b981' : 'var(--dev-border)'}`,
+                background: maintenance.developer_sandbox_active ? '#ecfdf5' : '#ffffff',
+                border: `1.5px solid ${maintenance.developer_sandbox_active ? '#10b981' : '#cbd5e1'}`,
                 borderRadius: '16px',
                 padding: '20px',
                 marginBottom: '20px',
@@ -2824,28 +2805,20 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 gap: '12px'
               }}>
                 <div>
-                  <div style={{ fontSize: '16px', fontWeight: 900, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span>🧪 بيئة المطور لتجربة وإصلاح الأعطال (Developer Sandbox Bypass)</span>
-                    <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '10px', background: maintenance.developer_sandbox_active ? '#10b981' : '#64748b', color: '#fff' }}>
+                  <div style={{ fontSize: '16px', fontWeight: 900, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span>بيئة المطور لتجربة وإصلاح الأعطال (Developer Sandbox Bypass)</span>
+                    <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '10px', background: maintenance.developer_sandbox_active ? '#047857' : '#475569', color: '#ffffff' }}>
                       {maintenance.developer_sandbox_active ? 'مفعّل' : 'معطل'}
                     </span>
                   </div>
-                  <div style={{ fontSize: '13px', color: '#cbd5e1', marginTop: '4px' }}>
-                    تتيح للمطور الدخول وفحص وتجربة الشاشات المعطلة دون أن تظهر للأعطال أي تأثير على العملاء
+                  <div style={{ fontSize: '13px', color: '#334155', marginTop: '4px' }}>
+                    تتيح للمطور الدخول وفحص وتجربة الشاشات المعطلة دون أن يظهر التوقف للعملاء
                   </div>
                 </div>
 
                 <button
                   onClick={handleToggleSandbox}
-                  style={{
-                    background: maintenance.developer_sandbox_active ? '#10b981' : 'rgba(255,255,255,0.1)',
-                    color: '#ffffff',
-                    border: 'none',
-                    padding: '10px 18px',
-                    borderRadius: '10px',
-                    fontWeight: 800,
-                    cursor: 'pointer'
-                  }}
+                  className={maintenance.developer_sandbox_active ? 'dev-btn-primary' : 'dev-btn-secondary'}
                 >
                   {maintenance.developer_sandbox_active ? 'تعطيل وضع Sandbox' : 'تفعيل وضع Sandbox'}
                 </button>
@@ -2853,7 +2826,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
               {/* Screen Maintenance Toggles */}
               <div className="dev-glass-panel">
-                <h3 style={{ margin: '0 0 14px', fontSize: '16px', fontWeight: 800 }}>التحكم في إيقاف شاشات النظام للإصلاح</h3>
+                <h3 style={{ margin: '0 0 14px', fontSize: '16px', fontWeight: 800, color: '#0f172a' }}>التحكم في إيقاف شاشات النظام للإصلاح</h3>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '14px' }}>
                   {modules.map((m) => {
                     const isDown = maintenance.disabled_screens?.includes(m.module_id);
@@ -2861,8 +2834,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                       <div
                         key={m.module_id}
                         style={{
-                          background: isDown ? 'rgba(244, 63, 94, 0.12)' : 'rgba(15, 23, 42, 0.6)',
-                          border: `1px solid ${isDown ? '#f43f5e' : 'var(--dev-border)'}`,
+                          background: isDown ? '#fef2f2' : '#f8fafc',
+                          border: `1px solid ${isDown ? '#fecaca' : '#cbd5e1'}`,
                           borderRadius: '12px',
                           padding: '14px',
                           display: 'flex',
@@ -2871,18 +2844,18 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                         }}
                       >
                         <div>
-                          <div style={{ fontWeight: 800, color: '#ffffff' }}>{m.name_ar}</div>
-                          <div style={{ fontSize: '11px', color: isDown ? '#f43f5e' : '#10b981', fontWeight: 700 }}>
-                            {isDown ? '⚠️ قيد الصيانة والإصلاح' : '● تعمل بصورة طبيعية'}
+                          <div style={{ fontWeight: 800, color: '#0f172a' }}>{m.name_ar}</div>
+                          <div style={{ fontSize: '11.5px', color: isDown ? '#991b1b' : '#047857', fontWeight: 800 }}>
+                            {isDown ? 'قيد الصيانة والإصلاح' : 'تعمل بصورة طبيعية'}
                           </div>
                         </div>
 
                         <button
                           onClick={() => handleToggleScreenMaintenance(m.module_id, isDown)}
                           style={{
-                            background: isDown ? '#10b981' : 'rgba(244, 63, 94, 0.2)',
-                            color: isDown ? '#fff' : '#f43f5e',
-                            border: 'none',
+                            background: isDown ? '#047857' : '#fee2e2',
+                            color: isDown ? '#ffffff' : '#991b1b',
+                            border: isDown ? 'none' : '1px solid #fecaca',
                             padding: '6px 12px',
                             borderRadius: '8px',
                             fontSize: '12px',
@@ -3049,19 +3022,19 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               )}
 
               {/* 📱 Authorized Developers WhatsApp CLI & Error Sentinel Section */}
-              <div className="dev-glass-panel" style={{ marginBottom: '22px', border: '1.5px solid rgba(56, 189, 248, 0.35)', background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.75) 0%, rgba(30, 41, 59, 0.5) 100%)', padding: '20px 24px' }}>
+              <div className="dev-glass-panel" style={{ marginBottom: '22px', border: '1.5px solid #bae6fd', background: '#ffffff', padding: '20px 24px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '14px', marginBottom: '16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <div style={{ width: '42px', height: '42px', borderRadius: '12px', background: 'rgba(56, 189, 248, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Terminal size={22} color="#38bdf8" />
+                    <div style={{ width: '42px', height: '42px', borderRadius: '12px', background: '#eff6ff', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <Terminal size={22} color="#1d4ed8" />
                     </div>
                     <div>
-                      <h3 style={{ margin: 0, fontSize: '17px', fontWeight: 900, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <h3 style={{ margin: 0, fontSize: '17px', fontWeight: 900, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                         <span>أرقام هواتف المطورين المصرح لهم بالتحكم والتنبيهات (WhatsApp Dev CLI)</span>
-                        <span style={{ fontSize: '11px', background: 'rgba(16, 185, 129, 0.2)', color: '#10b981', padding: '2px 8px', borderRadius: '12px', fontWeight: 800 }}>الصقر السيادي</span>
+                        <span style={{ fontSize: '11px', background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '2px 8px', borderRadius: '12px', fontWeight: 800 }}>الصقر السيادي</span>
                       </h3>
-                      <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#94a3b8' }}>
-                        هذه الأرقام هي الوحيدة المصرح لها بإرسال أوامر الصيانة للسيرفر عبر الواتساب (<code style={{ color: '#38bdf8' }}>!status</code>, <code style={{ color: '#38bdf8' }}>!audit</code>, <code style={{ color: '#38bdf8' }}>!restart</code>, <code style={{ color: '#38bdf8' }}>!logs</code>, <code style={{ color: '#38bdf8' }}>!purge</code>)، وتتلقى تنبيهات الأعطال الفورية المشخصة بـ AI فور حدوثها.
+                      <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#475569' }}>
+                        هذه الأرقام هي الوحيدة المصرح لها بإرسال أوامر الصيانة للسيرفر عبر الواتساب (<code style={{ color: '#0369a1', fontWeight: 800 }}>!status</code>, <code style={{ color: '#0369a1', fontWeight: 800 }}>!audit</code>, <code style={{ color: '#0369a1', fontWeight: 800 }}>!restart</code>, <code style={{ color: '#0369a1', fontWeight: 800 }}>!logs</code>, <code style={{ color: '#0369a1', fontWeight: 800 }}>!purge</code>)، وتتلقى تنبيهات الأعطال الفورية المشخصة بـ AI فور حدوثها.
                       </p>
                     </div>
                   </div>
@@ -3071,19 +3044,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     <button
                       type="button"
                       onClick={() => handleAddDevPhone(waStatus.phone)}
-                      style={{
-                        background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.2) 0%, rgba(5, 150, 105, 0.2) 100%)',
-                        border: '1px solid #10b981',
-                        color: '#10b981',
-                        padding: '8px 14px',
-                        borderRadius: '10px',
-                        fontSize: '12.5px',
-                        fontWeight: 800,
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px'
-                      }}
+                      className="dev-btn-primary"
+                      style={{ fontSize: '12.5px', padding: '8px 14px' }}
                     >
                       <Plus size={15} />
                       <span>إضافة رقم البوابة المتصل ({waStatus.phone}) كمطور مصرح له</span>
@@ -3093,11 +3055,11 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
                 {/* List of currently authorized developer numbers */}
                 <div style={{ marginBottom: '18px' }}>
-                  <label style={{ fontSize: '12px', color: '#cbd5e1', fontWeight: 800, display: 'block', marginBottom: '8px' }}>
+                  <label style={{ fontSize: '12.5px', color: '#334155', fontWeight: 800, display: 'block', marginBottom: '8px' }}>
                     الأرقام المعتمدة حالياً في قائمة المطورين:
                   </label>
                   {(!devConfig.developer_phones || devConfig.developer_phones.length === 0) && !devConfig.developer_phone ? (
-                    <div style={{ padding: '12px 16px', background: 'rgba(244, 63, 94, 0.1)', border: '1px dashed #f43f5e', borderRadius: '10px', color: '#fca5a5', fontSize: '12.5px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div style={{ padding: '12px 16px', background: '#fef2f2', border: '1px dashed #fca5a5', borderRadius: '10px', color: '#991b1b', fontSize: '12.5px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <AlertTriangle size={16} />
                       <span>لا يوجد أي رقم مطور مسجل حالياً! لن يتمكن أي هاتف من تشغيل أوامر الصيانة وستظهر رسالة "هذا الرقم غير مصرح له".</span>
                     </div>
@@ -3113,16 +3075,16 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                             display: 'flex',
                             alignItems: 'center',
                             gap: '8px',
-                            background: 'rgba(15, 23, 42, 0.8)',
-                            border: '1px solid rgba(56, 189, 248, 0.4)',
+                            background: '#f8fafc',
+                            border: '1px solid #bfdbfe',
                             borderRadius: '10px',
                             padding: '6px 12px',
-                            color: '#ffffff',
+                            color: '#0f172a',
                             fontSize: '13px',
-                            fontWeight: 700
+                            fontWeight: 800
                           }}
                         >
-                          <ShieldCheck size={16} color="#10b981" />
+                          <ShieldCheck size={16} color="#047857" />
                           <span style={{ direction: 'ltr', fontFamily: 'monospace' }}>{phone}</span>
                           <button
                             type="button"
@@ -3131,7 +3093,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                             style={{
                               background: 'transparent',
                               border: 'none',
-                              color: '#f43f5e',
+                              color: '#be123c',
                               cursor: 'pointer',
                               padding: '2px',
                               display: 'flex',
@@ -3147,7 +3109,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </div>
 
                 {/* Input row to add another number */}
-                <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', background: 'rgba(15, 23, 42, 0.5)', padding: '14px', borderRadius: '12px', border: '1px solid var(--dev-border)' }}>
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', background: '#f8fafc', padding: '14px', borderRadius: '12px', border: '1px solid #cbd5e1' }}>
                   <div style={{ flex: '1 1 240px' }}>
                     <input
                       type="text"
@@ -3155,16 +3117,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                       value={newDevPhoneInput}
                       onChange={(e) => setNewDevPhoneInput(e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddDevPhone(); } }}
-                      style={{
-                        width: '100%',
-                        padding: '10px 14px',
-                        borderRadius: '8px',
-                        background: 'rgba(15, 23, 42, 0.8)',
-                        border: '1px solid rgba(148, 163, 184, 0.3)',
-                        color: '#ffffff',
-                        fontSize: '13px',
-                        boxSizing: 'border-box'
-                      }}
+                      className="dev-input-light"
                     />
                   </div>
                   <button
@@ -3307,39 +3260,20 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     value={broadcastMessage}
                     onChange={(e) => setBroadcastMessage(e.target.value)}
                     placeholder="اكتب الرسالة الجماعية هنا (مثال: عروض الترقية، إشعار تحديثات النظام، أو تنبيهات الاشتراكات)..."
-                    style={{
-                      width: '100%',
-                      background: 'rgba(15, 23, 42, 0.6)',
-                      border: '1px solid var(--dev-border)',
-                      borderRadius: '10px',
-                      padding: '10px',
-                      color: '#fff',
-                      fontSize: '13px',
-                      fontFamily: 'inherit',
-                      boxSizing: 'border-box',
-                      outline: 'none'
-                    }}
+                    className="dev-input-light"
                   />
+
+                  {waBroadcastProgress && (
+                    <div style={{ marginTop: '10px', padding: '10px', borderRadius: '10px', background: '#eff6ff', border: '1px solid #bfdbfe', fontSize: '12px', fontWeight: 800, color: '#1e3a8a' }}>
+                      حالة البث بالخلفية: تم إرسال {waBroadcastProgress.sent || 0} / {waBroadcastProgress.total || 0} {waBroadcastProgress.done ? '(اكتمل)' : '(جاري الإرسال...)'}
+                    </div>
+                  )}
 
                   <button
                     type="button"
                     onClick={handleSendWhatsAppBroadcast}
-                    style={{
-                      width: '100%',
-                      marginTop: '12px',
-                      background: '#25d366',
-                      color: '#064e3b',
-                      border: 'none',
-                      padding: '10px',
-                      borderRadius: '10px',
-                      fontWeight: 900,
-                      fontSize: '13.5px',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '8px'
-                    }}
+                    className="dev-btn-primary"
+                    style={{ width: '100%', marginTop: '12px', justifyContent: 'center' }}
                   >
                     <Send size={15} />
                     <span>بث جماعي إلى ({companies.length}) شركة</span>
@@ -3349,8 +3283,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
               {/* Local Server Download Pack */}
               <div style={{
-                background: 'rgba(15, 23, 42, 0.5)',
-                border: '1px solid var(--dev-border)',
+                background: '#f8fafc',
+                border: '1px solid #cbd5e1',
                 borderRadius: '14px',
                 padding: '16px 20px',
                 display: 'flex',
@@ -3360,10 +3294,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 gap: '12px'
               }}>
                 <div>
-                  <div style={{ fontSize: '14.5px', fontWeight: 800, color: '#fff' }}>
+                  <div style={{ fontSize: '14.5px', fontWeight: 800, color: '#0f172a' }}>
                     تنزيل حزمة الخادم المحلي المستقل (WhatsApp Gateway Local Executable)
                   </div>
-                  <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '2px' }}>
+                  <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
                     لمن يرغب في تشغيل الخادم على جهازه الشخصي دون الاعتماد على VPS
                   </div>
                 </div>
@@ -3371,23 +3305,155 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 <a
                   href={`${API_BASE_URL}/developer/whatsapp/download-server`}
                   download
-                  style={{
-                    background: 'rgba(255,255,255,0.08)',
-                    border: '1px solid var(--dev-border)',
-                    color: '#fff',
-                    padding: '8px 16px',
-                    borderRadius: '10px',
-                    fontWeight: 700,
-                    fontSize: '12.5px',
-                    textDecoration: 'none',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px'
-                  }}
+                  className="dev-btn-secondary"
+                  style={{ padding: '8px 16px', fontSize: '12.5px', textDecoration: 'none' }}
                 >
                   <Download size={14} />
                   <span>تحميل السيرفر (WhatsApp.bat)</span>
                 </a>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 6.5: DEDICATED RENEWALS & AI OCR QUEUE */}
+          {activeTab === 'renewals' && (
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', flexWrap: 'wrap', gap: '10px' }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900, color: '#0f172a' }}>
+                    طابور طلبات التجديد ومطابقة الإيصالات بالذكاء الاصطناعي (AI OCR)
+                  </h2>
+                  <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#475569' }}>
+                    مراجعة طلبات التجديد المعلقة والمعتمدة وفحص صور الإيصالات تلقائياً عبر Gemini Vision AI
+                  </p>
+                </div>
+                <button type="button" onClick={fetchData} className="dev-btn-secondary">
+                  <RefreshCw size={14} className={isLoading ? 'spin' : ''} />
+                  <span>تحديث الطابور</span>
+                </button>
+              </div>
+
+              <div className="dev-glass-panel">
+                {renewalRequests.length === 0 ? (
+                  <div style={{ padding: '36px', textAlign: 'center', color: '#475569', background: '#f8fafc', borderRadius: '12px', border: '1px dashed #cbd5e1' }}>
+                    <CheckCircle2 size={32} color="#047857" style={{ margin: '0 auto 8px auto', display: 'block' }} />
+                    <div style={{ fontWeight: 800, fontSize: '14px', color: '#0f172a' }}>لا توجد طلبات تجديد اشتراك حالياً</div>
+                  </div>
+                ) : (
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'right', fontSize: '12.5px' }}>
+                      <thead>
+                        <tr style={{ background: '#f1f5f9', borderBottom: '2px solid #cbd5e1', color: '#334155' }}>
+                          <th style={{ padding: '10px 12px' }}>المؤسسة / الشركة</th>
+                          <th style={{ padding: '10px 12px' }}>رقم العقد</th>
+                          <th style={{ padding: '10px 12px' }}>المدة والمبلغ</th>
+                          <th style={{ padding: '10px 12px' }}>السداد / المرجع</th>
+                          <th style={{ padding: '10px 12px', textAlign: 'center' }}>الإيصال</th>
+                          <th style={{ padding: '10px 12px' }}>الحالة</th>
+                          <th style={{ padding: '10px 12px' }}>التاريخ</th>
+                          <th style={{ padding: '10px 12px', textAlign: 'center' }}>الإجراءات والاعتماد</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {renewalRequests.map((req) => {
+                          const ai = aiResults[req.id];
+                          const isApproving = Boolean(isApprovingRenewal[req.id]);
+                          const isVerifying = Boolean(isVerifyingAi[req.id]);
+                          const proofUrl = req.payment_proof_url || req.receipt_url;
+                          const durMonths = req.duration_months || req.months || 1;
+                          const reqDate = req.requested_at || req.created_at;
+                          const isAmountMatch = ai ? (ai.is_amount_matched ?? ai.is_amount_matching) : false;
+
+                          return (
+                            <React.Fragment key={req.id}>
+                              <tr style={{ borderBottom: '1px solid #e2e8f0', background: req.status === 'pending' ? '#fffbeb' : '#ffffff' }}>
+                                <td style={{ padding: '12px' }}>
+                                  <div style={{ fontWeight: 900, color: '#0f172a' }}>{req.company_name || 'مؤسسة مشتركة'}</div>
+                                  <div style={{ fontSize: '11.5px', color: '#475569' }}>
+                                    كود: <b>{req.company_code || '—'}</b>
+                                  </div>
+                                </td>
+                                <td style={{ padding: '12px', fontWeight: 800, color: '#1d4ed8' }}>{req.contract_number || 'تعاقد مباشر'}</td>
+                                <td style={{ padding: '12px' }}>
+                                  <div style={{ fontWeight: 900, color: '#047857', fontSize: '13.5px' }}>{parseFloat(req.amount || 0).toLocaleString()} ج.م</div>
+                                  <div style={{ fontSize: '11.5px', color: '#475569' }}>المدة: <b>{durMonths} شهر</b></div>
+                                </td>
+                                <td style={{ padding: '12px' }}>
+                                  <span style={{ fontSize: '11.5px', fontWeight: 800, padding: '2px 8px', borderRadius: '6px', background: '#eff6ff', color: '#1e3a8a', border: '1px solid #bfdbfe' }}>
+                                    {req.payment_method || 'تحويل بنكي'}
+                                  </span>
+                                  {req.transaction_reference && <div style={{ fontSize: '11px', color: '#334155', marginTop: '3px', fontWeight: 700 }}>مرجع: {req.transaction_reference}</div>}
+                                </td>
+                                <td style={{ padding: '12px', textAlign: 'center' }}>
+                                  {proofUrl ? (
+                                    <button type="button" onClick={() => setReceiptModalUrl(proofUrl)} className="dev-btn-secondary" style={{ padding: '4px 10px', fontSize: '11.5px' }}>
+                                      عرض الإيصال
+                                    </button>
+                                  ) : <span style={{ fontSize: '11.5px', color: '#475569' }}>غير مرفق</span>}
+                                </td>
+                                <td style={{ padding: '12px' }}>
+                                  <span style={{
+                                    padding: '3px 10px',
+                                    borderRadius: '999px',
+                                    fontSize: '11px',
+                                    fontWeight: 800,
+                                    background: req.status === 'approved' ? '#ecfdf5' : req.status === 'rejected' ? '#fef2f2' : '#fef3c7',
+                                    color: req.status === 'approved' ? '#065f46' : req.status === 'rejected' ? '#991b1b' : '#92400e',
+                                    border: `1px solid ${req.status === 'approved' ? '#a7f3d0' : req.status === 'rejected' ? '#fecaca' : '#fde68a'}`
+                                  }}>
+                                    {req.status === 'approved' ? 'معتمد ومسدد' : req.status === 'rejected' ? 'مرفوض' : 'قيد المراجعة'}
+                                  </span>
+                                </td>
+                                <td style={{ padding: '12px', fontSize: '11.5px', color: '#475569' }}>
+                                  {reqDate ? new Date(reqDate).toLocaleDateString('ar-EG') : '—'}
+                                </td>
+                                <td style={{ padding: '12px', textAlign: 'center' }}>
+                                  {req.status === 'pending' ? (
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                                      {proofUrl && (
+                                        <button type="button" disabled={isVerifying} onClick={() => handleVerifyReceiptAi(req)} style={{ padding: '6px 10px', borderRadius: '8px', border: '1.5px solid #7c3aed', background: '#f5f3ff', color: '#5b21b6', fontSize: '11px', fontWeight: 800, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                          <Sparkles size={13} className={isVerifying ? 'spin' : ''} />
+                                          <span>{isVerifying ? 'فحص...' : 'فحص AI OCR'}</span>
+                                        </button>
+                                      )}
+                                      <button type="button" disabled={isApproving} onClick={() => handleApproveRenewal(req)} className="dev-btn-primary" style={{ padding: '6px 10px', fontSize: '11px' }}>
+                                        <CheckCircle2 size={13} />
+                                        <span>{isApproving ? 'جاري...' : 'اعتماد وفاتورة'}</span>
+                                      </button>
+                                      <button type="button" onClick={() => handleRejectRenewal(req)} style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #fecaca', background: '#fef2f2', color: '#991b1b', fontSize: '11px', fontWeight: 800, cursor: 'pointer' }}>
+                                        رفض
+                                      </button>
+                                    </div>
+                                  ) : req.status === 'approved' ? (
+                                    <span style={{ fontSize: '11.5px', color: '#047857', fontWeight: 800 }}>تم التمديد وإصدار الفاتورة</span>
+                                  ) : (
+                                    <span style={{ fontSize: '11.5px', color: '#991b1b', fontWeight: 700 }}>{req.rejection_reason || 'مرفوض'}</span>
+                                  )}
+                                </td>
+                              </tr>
+                              {ai && (
+                                <tr style={{ background: '#f5f3ff', borderBottom: '2px solid #ddd6fe' }}>
+                                  <td colSpan={8} style={{ padding: '10px 14px' }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', fontSize: '12px', color: '#334155' }}>
+                                      <span style={{ fontWeight: 900, color: isAmountMatch ? '#065f46' : '#991b1b' }}>
+                                        {isAmountMatch ? 'المبلغ بالإيصال مطابق للمطلوب' : 'المبلغ بالإيصال غير مطابق'}
+                                      </span>
+                                      <span>المبلغ المقروء: <b>{ai.extracted_amount ?? 'غير واضح'} ج.م</b></span>
+                                      <span>رقم المرجع: <b>{ai.extracted_reference || 'غير محدد'}</b></span>
+                                      <span>المحول: <b>{ai.sender_name || ai.extracted_sender || '—'}</b></span>
+                                      <span>الدقة: <b>{ai.confidence_percentage ? `${ai.confidence_percentage}%` : (ai.confidence || 'عالية')}</b></span>
+                                      {(ai.notes || ai.summary) && <span>ملاحظة: {ai.notes || ai.summary}</span>}
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -3397,55 +3463,91 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900 }}>الدفتر المالي، المصروفات، وصافي الأرباح</h2>
-                  <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#94a3b8' }}>
-                    متابعة اشتراكات الشركات والمصروفات التشغيلية لحساب صافي الأرباح وإدارة بيانات فواتير الشراء الرسمية
+                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900, color: '#0f172a' }}>الدفتر المالي، المصروفات، وصافي الأرباح</h2>
+                  <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#475569' }}>
+                    متابعة اشتراكات الشركات والمصروفات التشغيلية وتحصيل الاشتراكات الآلي (Billing Dunning)
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <button
-                    onClick={handleOpenEditInvoiceSettings}
-                    style={{
-                      background: 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)',
-                      color: '#ffffff',
-                      border: 'none',
-                      padding: '9px 16px',
-                      borderRadius: '10px',
-                      fontSize: '13px',
-                      fontWeight: 900,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      boxShadow: '0 4px 14px rgba(14, 165, 233, 0.3)'
-                    }}
+                    type="button"
+                    disabled={isRunningDunning}
+                    onClick={() => handleRunDunning(false)}
+                    className="dev-btn-secondary"
+                    style={{ fontSize: '12.5px', padding: '9px 14px' }}
                   >
-                    <Sliders size={16} />
-                    <span>تعديل بيانات وترويسة الفاتورة الرسمية</span>
+                    <Clock size={15} />
+                    <span>{isRunningDunning ? 'جاري المسح...' : 'فحص متأخرات التحصيل (Dunning)'}</span>
                   </button>
 
                   <button
-                    onClick={() => setIsNewExpenseModalOpen(true)}
+                    type="button"
+                    disabled={isRunningDunning}
+                    onClick={() => handleRunDunning(true)}
                     style={{
-                      background: '#38bdf8',
-                      color: '#090d16',
-                      border: 'none',
-                      padding: '9px 16px',
+                      background: '#fffbeb',
+                      border: '1px solid #f59e0b',
+                      color: '#92400e',
+                      padding: '9px 14px',
                       borderRadius: '10px',
-                      fontSize: '13px',
+                      fontSize: '12.5px',
                       fontWeight: 900,
                       cursor: 'pointer',
-                      display: 'flex',
+                      display: 'inline-flex',
                       alignItems: 'center',
                       gap: '6px'
                     }}
                   >
-                    <Plus size={16} />
-                    <span>تسجيل مصروف تشغيلي جديد</span>
+                    <Send size={15} />
+                    <span>إرسال تذكيرات السداد الآن</span>
+                  </button>
+
+                  <button
+                    onClick={handleOpenEditInvoiceSettings}
+                    className="dev-btn-cyber"
+                    style={{ padding: '9px 14px', fontSize: '12.5px' }}
+                  >
+                    <Sliders size={15} />
+                    <span>ترويسة الفاتورة</span>
+                  </button>
+
+                  <button
+                    onClick={() => setIsNewExpenseModalOpen(true)}
+                    className="dev-btn-primary"
+                    style={{ padding: '9px 14px', fontSize: '12.5px' }}
+                  >
+                    <Plus size={15} />
+                    <span>مصروف تشغيلي</span>
                   </button>
                 </div>
               </div>
+
+              {dunningResult && (
+                <div style={{ background: '#ffffff', border: '1.5px solid #bfdbfe', borderRadius: '14px', padding: '16px', marginBottom: '20px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <strong style={{ fontSize: '14px', color: '#0f172a' }}>
+                      نتيجة دورة التحصيل الآلي (Billing Dunning): {dunningResult.candidates?.length || 0} مؤسسة مستحقة
+                    </strong>
+                    <button type="button" onClick={() => setDunningResult(null)} style={{ background: 'transparent', border: 'none', color: '#475569', cursor: 'pointer', fontWeight: 800 }}>إخفاء</button>
+                  </div>
+                  {Array.isArray(dunningResult.candidates) && dunningResult.candidates.length > 0 ? (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '8px' }}>
+                      {dunningResult.candidates.map((cand) => (
+                        <div key={cand.company_id} style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '10px', fontSize: '12px' }}>
+                          <div style={{ fontWeight: 900, color: '#0f172a' }}>{cand.company_name} ({cand.company_code})</div>
+                          <div style={{ color: '#475569', marginTop: '3px' }}>المرحلة: <b>{cand.stage}</b> · متبقي: <b>{cand.days_left} يوم</b></div>
+                          <div style={{ color: cand.sent ? '#047857' : '#92400e', fontWeight: 800, marginTop: '3px' }}>
+                            {cand.sent ? 'تم إرسال الواتساب' : 'معاينة فقط (Dry Run)'}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: '12.5px', color: '#047857', fontWeight: 700 }}>كافة الاشتراكات مسددة ولا توجد شركات في نافذة التذكير حالياً.</div>
+                  )}
+                </div>
+              )}
 
               {/* Financial KPI Summary */}
               <div className="dev-kpi-grid">
@@ -3584,11 +3686,11 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                 </td>
 
                                 <td style={{ padding: '12px' }}>
-                                  <div style={{ fontWeight: 900, color: '#059669', fontSize: '13.5px' }}>
+                                  <div style={{ fontWeight: 900, color: '#047857', fontSize: '13.5px' }}>
                                     {parseFloat(req.amount || 0).toLocaleString()} ج.م
                                   </div>
-                                  <div style={{ fontSize: '11px', color: '#64748b' }}>
-                                    مدة التجديد: <b>{req.months} شهر</b>
+                                  <div style={{ fontSize: '11px', color: '#475569' }}>
+                                    مدة التجديد: <b>{req.duration_months || req.months || 1} شهر</b>
                                   </div>
                                 </td>
 
@@ -3613,10 +3715,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                 </td>
 
                                 <td style={{ padding: '12px', textAlign: 'center' }}>
-                                  {req.receipt_url ? (
+                                  {(req.payment_proof_url || req.receipt_url) ? (
                                     <button
                                       type="button"
-                                      onClick={() => setReceiptModalUrl(req.receipt_url)}
+                                      onClick={() => setReceiptModalUrl(req.payment_proof_url || req.receipt_url)}
                                       style={{
                                         border: '1px solid #cbd5e1',
                                         background: '#f8fafc',
@@ -3632,14 +3734,14 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                       }}
                                     >
                                       <img
-                                        src={req.receipt_url}
+                                        src={req.payment_proof_url || req.receipt_url}
                                         alt="معاينة"
                                         style={{ width: '22px', height: '22px', borderRadius: '4px', objectFit: 'cover' }}
                                       />
                                       <span>عرض الإيصال</span>
                                     </button>
                                   ) : (
-                                    <span style={{ fontSize: '11px', color: '#94a3b8' }}>غير مرفق</span>
+                                    <span style={{ fontSize: '11px', color: '#475569' }}>غير مرفق</span>
                                   )}
                                 </td>
 
@@ -3652,9 +3754,9 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                     background: req.status === 'approved' ? 'rgba(16, 185, 129, 0.12)' :
                                                 req.status === 'rejected' ? 'rgba(239, 68, 68, 0.12)' :
                                                 'rgba(245, 158, 11, 0.15)',
-                                    color: req.status === 'approved' ? '#059669' :
-                                           req.status === 'rejected' ? '#dc2626' :
-                                           '#d97706',
+                                    color: req.status === 'approved' ? '#047857' :
+                                           req.status === 'rejected' ? '#991b1b' :
+                                           '#92400e',
                                     border: req.status === 'approved' ? '1px solid #10b981' :
                                             req.status === 'rejected' ? '1px solid #ef4444' :
                                             '1px solid #f59e0b'
@@ -3665,14 +3767,14 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                   </span>
                                 </td>
 
-                                <td style={{ padding: '12px', fontSize: '11.5px', color: '#64748b' }}>
-                                  {new Date(req.created_at).toLocaleDateString('ar-EG')}
+                                <td style={{ padding: '12px', fontSize: '11.5px', color: '#475569' }}>
+                                  {(req.requested_at || req.created_at) ? new Date(req.requested_at || req.created_at).toLocaleDateString('ar-EG') : '—'}
                                 </td>
 
                                 <td style={{ padding: '12px', textAlign: 'center' }}>
                                   {req.status === 'pending' ? (
                                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'center' }}>
-                                      {req.receipt_url && (
+                                      {(req.payment_proof_url || req.receipt_url) && (
                                         <button
                                           type="button"
                                           disabled={isVerifying}
@@ -3783,16 +3885,16 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                         </div>
                                       </div>
 
-                                      <div style={{ fontSize: '12px', color: '#4b5563', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+                                        <div style={{ fontSize: '12px', color: '#334155', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
                                         <span>المبلغ المقروء: <b style={{ color: '#0f172a' }}>{ai.extracted_amount ? `${ai.extracted_amount} ج.م` : 'غير واضح'}</b></span>
                                         <span>رقم العملية: <b style={{ color: '#0f172a' }}>{ai.extracted_reference || 'غير محدد'}</b></span>
-                                        <span>المرسل: <b style={{ color: '#0f172a' }}>{ai.extracted_sender || '—'}</b></span>
-                                        <span>دقة القراءة: <b>{ai.confidence || 'عالية'}</b></span>
+                                        <span>المرسل: <b style={{ color: '#0f172a' }}>{ai.sender_name || ai.extracted_sender || '—'}</b></span>
+                                        <span>دقة القراءة: <b>{ai.confidence_percentage ? `${ai.confidence_percentage}%` : (ai.confidence || 'عالية')}</b></span>
                                       </div>
                                     </div>
-                                    {ai.summary && (
-                                      <div style={{ fontSize: '11.5px', color: '#6b7280', marginTop: '6px', borderTop: '1px dashed #e9d5ff', paddingTop: '6px' }}>
-                                        📝 <b>ملخص الذكاء الاصطناعي:</b> {ai.summary}
+                                    {(ai.notes || ai.summary) && (
+                                      <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '6px', borderTop: '1px dashed #e9d5ff', paddingTop: '6px' }}>
+                                        <b>ملخص الذكاء الاصطناعي:</b> {ai.notes || ai.summary}
                                       </div>
                                     )}
                                   </td>
@@ -4006,30 +4108,36 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div className="dev-glass-panel">
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  {announcements.map((ann) => (
-                    <div
-                      key={ann.id}
-                      style={{
-                        background: 'rgba(15, 23, 42, 0.6)',
-                        border: '1px solid var(--dev-border)',
-                        borderRadius: '12px',
-                        padding: '14px',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'flex-start'
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontSize: '15px', fontWeight: 800, color: '#ffffff' }}>{ann.title}</div>
-                        <div style={{ fontSize: '13px', color: '#cbd5e1', marginTop: '4px' }}>{ann.content}</div>
-                        <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '6px' }}>
-                          الهدف: {ann.target_company_id === 'all' ? 'كافة الشركات' : ann.target_company_id} · التاريخ: {new Date(ann.created_at).toLocaleString('ar-EG')}
+                {announcements.length === 0 ? (
+                  <div style={{ padding: '28px', textAlign: 'center', color: '#475569', background: '#f8fafc', borderRadius: '12px', fontSize: '13px', fontWeight: 700 }}>
+                    لا توجد تعميمات مرسلة حالياً. اضغط على "بث تعميم جديد" أعلاه لإرسال إشعار فوري للإدارات العليا.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    {announcements.map((ann) => (
+                      <div
+                        key={ann.id}
+                        style={{
+                          background: ann.priority === 'urgent' ? '#fef2f2' : '#f8fafc',
+                          border: `1px solid ${ann.priority === 'urgent' ? '#fecaca' : '#cbd5e1'}`,
+                          borderRadius: '12px',
+                          padding: '14px',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'flex-start'
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a' }}>{ann.title}</div>
+                          <div style={{ fontSize: '13px', color: '#334155', marginTop: '4px' }}>{ann.content}</div>
+                          <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '6px', fontWeight: 600 }}>
+                            الهدف: {ann.target_company_id === 'all' ? 'كافة الشركات' : ann.target_company_id} · التاريخ: {new Date(ann.created_at).toLocaleString('ar-EG')}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -4162,104 +4270,104 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </div>
               </div>
 
-              {/* Falcon Sentinel APM Sovereign Radar Card */}
+              {/* Falcon Sentinel APM Sovereign Radar Card (Pure Light) */}
               <div style={{
-                background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.98) 0%, rgba(20, 24, 39, 0.98) 100%)',
-                border: '1.5px solid rgba(16, 185, 129, 0.35)',
+                background: '#ffffff',
+                border: '1.5px solid #a7f3d0',
                 borderRadius: '14px',
                 padding: '20px',
                 marginBottom: '20px',
-                boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)'
+                boxShadow: '0 4px 16px rgba(15, 23, 42, 0.05)'
               }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: '14px', marginBottom: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', borderBottom: '1px solid #e2e8f0', paddingBottom: '14px', marginBottom: '16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <div style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(16, 185, 129, 0.15)', border: '1px solid rgba(16, 185, 129, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <ShieldCheck size={22} color="#10b981" />
+                    <div style={{ width: '42px', height: '42px', borderRadius: '10px', background: '#ecfdf5', border: '1px solid #a7f3d0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <ShieldCheck size={22} color="#047857" />
                     </div>
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#f8fafc' }}>
+                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#0f172a' }}>
                           محرك الصقر السيادي لاصطياد الأخطاء (Falcon Sentinel APM)
                         </h3>
-                        <span style={{ fontSize: '11px', fontWeight: 800, padding: '2px 8px', borderRadius: '12px', background: '#059669', color: '#ffffff' }}>
-                          مفعل ونشط 24/7
+                        <span style={{ fontSize: '11px', fontWeight: 800, padding: '2px 8px', borderRadius: '12px', background: '#047857', color: '#ffffff' }}>
+                          مفعل ونشط
                         </span>
                       </div>
-                      <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#94a3b8' }}>
+                      <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#475569' }}>
                         اصطياد استباقي للأخطاء البرمجية والاستعلامات البطيئة والصندوق الأسود مع تنبيهات واتساب المطور الفورية
                       </p>
                     </div>
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontSize: '12px', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <Terminal size={14} color="#38bdf8" />
-                      <span>أوامر الواتساب: رد بـ <code style={{ color: '#38bdf8', background: 'rgba(56, 189, 248, 0.1)', padding: '2px 6px', borderRadius: '4px' }}>!status</code> أو <code style={{ color: '#38bdf8', background: 'rgba(56, 189, 248, 0.1)', padding: '2px 6px', borderRadius: '4px' }}>!restart</code></span>
+                    <span style={{ fontSize: '12px', color: '#334155', display: 'flex', alignItems: 'center', gap: '4px', fontWeight: 700 }}>
+                      <Terminal size={14} color="#0369a1" />
+                      <span>أوامر الواتساب: <code style={{ color: '#0369a1', background: '#eff6ff', padding: '2px 6px', borderRadius: '4px' }}>!status</code> أو <code style={{ color: '#0369a1', background: '#eff6ff', padding: '2px 6px', borderRadius: '4px' }}>!restart</code></span>
                     </span>
                   </div>
                 </div>
 
                 {/* Sentinel Metrics Grid */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px' }}>
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>الأخطاء المصطادة بالخادم</span>
-                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#f8fafc', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>الأخطاء المصطادة بالخادم</span>
+                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#0f172a', marginTop: '2px' }}>
                       {telemetryStats.sentinel?.total_errors_captured || 0}
                     </div>
-                    <span style={{ fontSize: '10.5px', color: '#10b981' }}>● مراقبة العمليات و Express</span>
+                    <span style={{ fontSize: '11px', color: '#047857', fontWeight: 700 }}>مراقبة العمليات و Express</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>تنبيهات الواتساب المرسلة</span>
-                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#10b981', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>تنبيهات الواتساب المرسلة</span>
+                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#047857', marginTop: '2px' }}>
                       {telemetryStats.sentinel?.total_alerts_sent || 0}
                     </div>
-                    <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>إلى هاتف المطور مباشرة</span>
+                    <span style={{ fontSize: '11px', color: '#475569' }}>إلى هاتف المطور مباشرة</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>رسائل مكبوحة (Anti-Storm)</span>
-                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#38bdf8', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>رسائل مكبوحة (Anti-Storm)</span>
+                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#0369a1', marginTop: '2px' }}>
                       {telemetryStats.sentinel?.total_suppressed || 0}
                     </div>
-                    <span style={{ fontSize: '10.5px', color: '#38bdf8' }}>حماية من حظر الرقم والسبام</span>
+                    <span style={{ fontSize: '11px', color: '#0369a1', fontWeight: 700 }}>حماية من التكرار والسبام</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>استعلامات بطيئة (&gt;1.5s)</span>
-                    <div style={{ fontSize: '22px', fontWeight: 900, color: (telemetryStats.sentinel?.slow_queries_count || 0) > 0 ? '#f59e0b' : '#10b981', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>استعلامات بطيئة (&gt;1.5s)</span>
+                    <div style={{ fontSize: '22px', fontWeight: 900, color: (telemetryStats.sentinel?.slow_queries_count || 0) > 0 ? '#b45309' : '#047857', marginTop: '2px' }}>
                       {telemetryStats.sentinel?.slow_queries_count || 0}
                     </div>
-                    <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>Slow Query Hunter</span>
+                    <span style={{ fontSize: '11px', color: '#475569' }}>Slow Query Hunter</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>تأخر الـ Event Loop</span>
-                    <div style={{ fontSize: '22px', fontWeight: 900, color: (telemetryStats.sentinel?.event_loop_lag_ms || 0) > 80 ? '#f43f5e' : '#10b981', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>تأخر الـ Event Loop</span>
+                    <div style={{ fontSize: '22px', fontWeight: 900, color: (telemetryStats.sentinel?.event_loop_lag_ms || 0) > 80 ? '#be123c' : '#047857', marginTop: '2px' }}>
                       {telemetryStats.sentinel?.event_loop_lag_ms || 0} ms
                     </div>
-                    <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>استجابة نواة Node.js</span>
+                    <span style={{ fontSize: '11px', color: '#475569' }}>استجابة نواة Node.js</span>
                   </div>
                 </div>
               </div>
 
-              {/* Falcon Autonomous Code, Server & Schema Health Auditor Card */}
+              {/* Falcon Autonomous Code, Server & Schema Health Auditor Card (Pure Light) */}
               <div style={{
-                background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.98) 0%, rgba(26, 34, 53, 0.98) 100%)',
-                border: '1.5px solid rgba(56, 189, 248, 0.35)',
+                background: '#ffffff',
+                border: '1.5px solid #bfdbfe',
                 borderRadius: '14px',
                 padding: '20px',
                 marginBottom: '20px',
-                boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)'
+                boxShadow: '0 4px 16px rgba(15, 23, 42, 0.05)'
               }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: '14px', marginBottom: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', borderBottom: '1px solid #e2e8f0', paddingBottom: '14px', marginBottom: '16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <div style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(56, 189, 248, 0.15)', border: '1px solid rgba(56, 189, 248, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Activity size={22} color="#38bdf8" />
+                    <div style={{ width: '42px', height: '42px', borderRadius: '10px', background: '#eff6ff', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <Activity size={22} color="#1d4ed8" />
                     </div>
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#f8fafc' }}>
+                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#0f172a' }}>
                           محرك الفحص الساعي للأكواد والمخططات (Falcon Code & Schema Auditor)
                         </h3>
                         <span style={{
@@ -4267,14 +4375,14 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                           fontWeight: 800,
                           padding: '2px 8px',
                           borderRadius: '12px',
-                          background: (telemetryStats.auditor?.last_audit_status === 'HEALTHY' || !telemetryStats.auditor?.last_audit_status) ? '#059669' : (telemetryStats.auditor?.last_audit_status === 'CRITICAL' ? '#e11d48' : '#d97706'),
+                          background: (telemetryStats.auditor?.last_audit_status === 'HEALTHY' || !telemetryStats.auditor?.last_audit_status) ? '#047857' : (telemetryStats.auditor?.last_audit_status === 'CRITICAL' ? '#be123c' : '#b45309'),
                           color: '#ffffff'
                         }}>
-                          {telemetryStats.auditor?.last_audit_status === 'HEALTHY' || !telemetryStats.auditor?.last_audit_status ? '✅ سليم 100%' : (telemetryStats.auditor?.last_audit_status === 'CRITICAL' ? '🔴 خطر حرج' : '⚠️ ملاحظات انتباه')}
+                          {telemetryStats.auditor?.last_audit_status === 'HEALTHY' || !telemetryStats.auditor?.last_audit_status ? 'سليم 100%' : (telemetryStats.auditor?.last_audit_status === 'CRITICAL' ? 'خطر حرج' : 'ملاحظات انتباه')}
                         </span>
                       </div>
-                      <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#94a3b8' }}>
-                        فحص ساعي دوري (كل 60 دقيقة) لاصطياد الدوال غير المعرفة، عيوب المخططات، والمسوح البطيئة مع الترقيع الفوري
+                      <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#475569' }}>
+                        فحص ساعي دوري لاصطياد الدوال غير المعرفة، عيوب المخططات، والمسوح البطيئة مع الترقيع الفوري
                       </p>
                     </div>
                   </div>
@@ -4283,19 +4391,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     <button
                       onClick={handleRunDeepAudit}
                       disabled={isRunningAudit}
-                      style={{
-                        background: 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
-                        border: '1px solid rgba(56, 189, 248, 0.4)',
-                        color: '#ffffff',
-                        padding: '7px 14px',
-                        borderRadius: '8px',
-                        fontSize: '12px',
-                        fontWeight: 800,
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px'
-                      }}
+                      className="dev-btn-cyber"
+                      style={{ padding: '7px 14px', fontSize: '12px' }}
                     >
                       <RefreshCw size={13} className={isRunningAudit ? 'spinner' : ''} />
                       <span>{isRunningAudit ? 'جاري الفحص...' : 'فحص فوري الآن'}</span>
@@ -4303,56 +4400,54 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                   </div>
                 </div>
 
-                {/* شريط التقدم اللحظي للفحص إذا كان قيد التشغيل */}
                 {isRunningAudit && (
-                  <div style={{ background: 'rgba(2, 132, 199, 0.1)', border: '1px solid rgba(56, 189, 248, 0.3)', borderRadius: '10px', padding: '12px 16px', marginBottom: '16px' }}>
+                  <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '10px', padding: '12px 16px', marginBottom: '16px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <span style={{ fontSize: '12.5px', fontWeight: 800, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span style={{ fontSize: '12.5px', fontWeight: 800, color: '#1d4ed8', display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <RefreshCw size={14} className="spinner" />
                         <span>{auditProgress?.message || 'جاري معالجة الفحص الشامل...'}</span>
                       </span>
-                      <span style={{ fontSize: '12px', fontWeight: 900, color: '#f8fafc' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 900, color: '#0f172a' }}>
                         {auditProgress?.percentage || 30}%
                       </span>
                     </div>
-                    <div style={{ width: '100%', height: '6px', background: 'rgba(255, 255, 255, 0.08)', borderRadius: '4px', overflow: 'hidden' }}>
-                      <div style={{ width: `${auditProgress?.percentage || 30}%`, height: '100%', background: 'linear-gradient(90deg, #38bdf8 0%, #0284c7 100%)', transition: 'width 0.3s ease' }} />
+                    <div style={{ width: '100%', height: '6px', background: '#dbeafe', borderRadius: '4px', overflow: 'hidden' }}>
+                      <div style={{ width: `${auditProgress?.percentage || 30}%`, height: '100%', background: '#1d4ed8', transition: 'width 0.3s ease' }} />
                     </div>
                   </div>
                 )}
 
-                {/* بطاقات الإحصائيات الأربع */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '10px', marginBottom: '16px' }}>
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>الفحوصات المنفذة</span>
-                    <div style={{ fontSize: '20px', fontWeight: 900, color: '#f8fafc', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>الفحوصات المنفذة</span>
+                    <div style={{ fontSize: '20px', fontWeight: 900, color: '#0f172a', marginTop: '2px' }}>
                       {telemetryStats.auditor?.total_audits_run || auditHistory.length || 0}
                     </div>
-                    <span style={{ fontSize: '10px', color: '#38bdf8' }}>دورية ساعية ويدوية</span>
+                    <span style={{ fontSize: '10.5px', color: '#0369a1', fontWeight: 700 }}>دورية ساعية ويدوية</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>الملاحظات المرصودة</span>
-                    <div style={{ fontSize: '20px', fontWeight: 900, color: (telemetryStats.auditor?.total_issues_found || 0) > 0 ? '#f59e0b' : '#10b981', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>الملاحظات المرصودة</span>
+                    <div style={{ fontSize: '20px', fontWeight: 900, color: (telemetryStats.auditor?.total_issues_found || 0) > 0 ? '#b45309' : '#047857', marginTop: '2px' }}>
                       {telemetryStats.auditor?.total_issues_found || 0}
                     </div>
-                    <span style={{ fontSize: '10px', color: '#94a3b8' }}>أكواد ومخططات وشياطين</span>
+                    <span style={{ fontSize: '10.5px', color: '#475569' }}>أكواد ومخططات</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>المعالجة والترقيع الذاتي</span>
-                    <div style={{ fontSize: '20px', fontWeight: 900, color: '#10b981', marginTop: '2px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>المعالجة والترقيع</span>
+                    <div style={{ fontSize: '20px', fontWeight: 900, color: '#047857', marginTop: '2px' }}>
                       {telemetryStats.auditor?.total_issues_fixed || 0}
                     </div>
-                    <span style={{ fontSize: '10px', color: '#10b981' }}>تم حلها بنقرة زر</span>
+                    <span style={{ fontSize: '10.5px', color: '#047857', fontWeight: 700 }}>مصلحة تلقائياً</span>
                   </div>
 
-                  <div style={{ background: '#0f172a', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '10px', padding: '12px' }}>
-                    <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700 }}>آخر فحص ساعي آلي</span>
-                    <div style={{ fontSize: '14px', fontWeight: 900, color: '#e2e8f0', marginTop: '4px' }}>
+                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                    <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: 800 }}>آخر فحص ساعي</span>
+                    <div style={{ fontSize: '14px', fontWeight: 900, color: '#0f172a', marginTop: '4px' }}>
                       {telemetryStats.auditor?.last_audit_time ? new Date(telemetryStats.auditor.last_audit_time).toLocaleTimeString('ar-EG') : (auditHistory[0]?.created_at ? new Date(auditHistory[0].created_at).toLocaleTimeString('ar-EG') : 'منذ قليل')}
                     </div>
-                    <span style={{ fontSize: '10px', color: '#38bdf8' }}>تكرار كل 60 دقيقة 24/7</span>
+                    <span style={{ fontSize: '10.5px', color: '#0369a1' }}>تكرار كل 60 دقيقة</span>
                   </div>
                 </div>
 
@@ -4977,34 +5072,35 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                       </thead>
                       <tbody>
                         {affiliates.map((aff) => (
-                          <tr key={aff.id} style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.04)' }}>
-                            <td style={{ padding: '12px 10px', fontWeight: 800, color: '#ffffff' }}>
+                          <tr key={aff.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                            <td style={{ padding: '12px 10px', fontWeight: 800, color: '#0f172a' }}>
                               {aff.name}
                             </td>
-                            <td style={{ padding: '12px 10px', color: '#cbd5e1' }}>
+                            <td style={{ padding: '12px 10px', color: '#334155', fontWeight: 600 }}>
                               {aff.phone}
                             </td>
                             <td style={{ padding: '12px 10px' }}>
-                              <span style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', padding: '4px 10px', borderRadius: '8px', fontWeight: 900, fontSize: '13px' }}>
-                                🏷️ {aff.promo_code}
+                              <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '4px 10px', borderRadius: '8px', fontWeight: 900, fontSize: '13px' }}>
+                                {aff.promo_code}
                               </span>
                             </td>
-                            <td style={{ padding: '12px 10px', fontWeight: 800, color: '#10b981' }}>
+                            <td style={{ padding: '12px 10px', fontWeight: 800, color: '#047857' }}>
                               {aff.commission_percent}%
                             </td>
-                            <td style={{ padding: '12px 10px', fontWeight: 700 }}>
+                            <td style={{ padding: '12px 10px', fontWeight: 700, color: '#0f172a' }}>
                               {aff.companies_count || 0} صيدليات
                             </td>
-                            <td style={{ padding: '12px 10px', fontWeight: 800, color: '#10b981' }}>
+                            <td style={{ padding: '12px 10px', fontWeight: 800, color: '#047857' }}>
                               {Number(aff.total_earned || 0).toLocaleString()} ج.م
                             </td>
-                            <td style={{ padding: '12px 10px', color: '#94a3b8' }}>
+                            <td style={{ padding: '12px 10px', color: '#475569', fontWeight: 700 }}>
                               {Number(aff.total_paid || 0).toLocaleString()} ج.م
                             </td>
                             <td style={{ padding: '12px 10px' }}>
                               <span style={{
-                                background: Number(aff.balance || 0) > 0 ? 'rgba(245, 158, 11, 0.15)' : 'rgba(255,255,255,0.05)',
-                                color: Number(aff.balance || 0) > 0 ? '#f59e0b' : '#94a3b8',
+                                background: Number(aff.balance || 0) > 0 ? '#fffbeb' : '#f1f5f9',
+                                color: Number(aff.balance || 0) > 0 ? '#92400e' : '#475569',
+                                border: `1px solid ${Number(aff.balance || 0) > 0 ? '#fde68a' : '#cbd5e1'}`,
                                 padding: '4px 10px',
                                 borderRadius: '8px',
                                 fontWeight: 900
@@ -5021,7 +5117,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                     setIsPayoutModalOpen(true);
                                   }}
                                   style={{
-                                    background: '#10b981',
+                                    background: '#047857',
                                     color: '#ffffff',
                                     border: 'none',
                                     padding: '5px 10px',
@@ -5041,7 +5137,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                 <button
                                   onClick={() => handleGenerateAffiliateWhatsApp(aff)}
                                   style={{
-                                    background: '#25d366',
+                                    background: '#15803d',
                                     color: '#ffffff',
                                     border: 'none',
                                     padding: '5px 10px',
@@ -5067,25 +5163,62 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                   </div>
                 )}
               </div>
+
+              {/* Affiliate Payouts History Ledger */}
+              <div className="dev-glass-panel" style={{ marginTop: '20px' }}>
+                <h3 style={{ margin: '0 0 12px', fontSize: '16px', fontWeight: 900, color: '#0f172a' }}>
+                  سجل صرف ومخالصات عمولات الوكلاء ({affiliatePayouts.length})
+                </h3>
+                {affiliatePayouts.length === 0 ? (
+                  <div style={{ padding: '20px', textAlign: 'center', color: '#475569', background: '#f8fafc', borderRadius: '10px', fontSize: '13px' }}>
+                    لا توجد حركات صرف مسجلة في السجل بعد.
+                  </div>
+                ) : (
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'right', fontSize: '13px' }}>
+                      <thead>
+                        <tr style={{ background: '#f8fafc', borderBottom: '1px solid #cbd5e1', color: '#334155' }}>
+                          <th style={{ padding: '9px' }}>الوكيل</th>
+                          <th style={{ padding: '9px' }}>الكود</th>
+                          <th style={{ padding: '9px' }}>المبلغ المصروف</th>
+                          <th style={{ padding: '9px' }}>الملاحظات</th>
+                          <th style={{ padding: '9px' }}>تاريخ الصرف</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {affiliatePayouts.map((po) => (
+                          <tr key={po.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                            <td style={{ padding: '9px', fontWeight: 800, color: '#0f172a' }}>{po.affiliate_name || po.affiliate_id}</td>
+                            <td style={{ padding: '9px', color: '#1d4ed8', fontWeight: 800 }}>{po.promo_code || '—'}</td>
+                            <td style={{ padding: '9px', color: '#047857', fontWeight: 900 }}>{Number(po.amount || 0).toLocaleString()} ج.م</td>
+                            <td style={{ padding: '9px', color: '#334155' }}>{po.notes || '—'}</td>
+                            <td style={{ padding: '9px', color: '#475569' }}>{po.created_at ? new Date(po.created_at).toLocaleDateString('ar-EG') : '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          {/* TAB 10: IN-APP SUPPORT TICKETS */}
+          {/* TAB 10: IN-APP SUPPORT TICKETS (Pure Light + SLA + Company Errors Context) */}
           {activeTab === 'tickets' && (
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <LifeBuoy size={22} color="#38bdf8" />
-                    <span>مركز تذاكر ومحادثات الدعم الفني المباشر</span>
+                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <LifeBuoy size={22} color="#1d4ed8" />
+                    <span>مركز تذاكر ومحادثات الدعم الفني المباشر و SLA</span>
                   </h2>
-                  <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#94a3b8' }}>
-                    مراسلة فورية مباشرة لحل مشاكل واستفسارات أصحاب الصيدليات وتحديث الحالات لحظياً
+                  <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#475569' }}>
+                    مراسلة فورية مباشرة مع تتبع زمن الاستجابة الأول (SLA) وسجل آخر أخطاء المؤسسة المرتبطة بالتذكرة
                   </p>
                 </div>
 
                 {/* Filter Tabs */}
-                <div style={{ display: 'flex', gap: '6px', background: 'rgba(15, 23, 42, 0.6)', padding: '4px', borderRadius: '10px', border: '1px solid var(--dev-border)' }}>
+                <div style={{ display: 'flex', gap: '6px', background: '#ffffff', padding: '4px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
                   {[
                     { id: 'all', label: `الكل (${supportTickets.length})` },
                     { id: 'open', label: `مفتوحة (${supportTickets.filter(t => t.status === 'open').length})` },
@@ -5095,16 +5228,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     <button
                       key={f.id}
                       onClick={() => setTicketFilter(f.id)}
-                      style={{
-                        padding: '6px 12px',
-                        borderRadius: '8px',
-                        border: 'none',
-                        background: ticketFilter === f.id ? '#38bdf8' : 'transparent',
-                        color: ticketFilter === f.id ? '#090d16' : '#94a3b8',
-                        fontWeight: 800,
-                        fontSize: '12px',
-                        cursor: 'pointer'
-                      }}
+                      className={`dev-filter-chip ${ticketFilter === f.id ? 'is-active' : ''}`}
+                      style={{ border: 'none' }}
                     >
                       {f.label}
                     </button>
@@ -5113,10 +5238,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               {/* Two-Column Support Desk */}
-              <div style={{ display: 'grid', gridTemplateColumns: selectedTicket ? '360px 1fr' : '1fr', gap: '18px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: selectedTicket ? 'minmax(280px, 360px) 1fr' : '1fr', gap: '18px' }}>
                 {/* Tickets Inbox Column */}
-                <div className="dev-glass-panel" style={{ maxHeight: '720px', overflowY: 'auto' }}>
-                  <div style={{ fontSize: '13px', fontWeight: 800, color: '#94a3b8', marginBottom: '12px' }}>
+                <div className="dev-glass-panel" style={{ maxHeight: '740px', overflowY: 'auto' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 800, color: '#475569', marginBottom: '12px' }}>
                     صندوق التذاكر الواردة ({supportTickets.length})
                   </div>
 
@@ -5124,7 +5249,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     const filtered = supportTickets.filter(t => ticketFilter === 'all' ? true : t.status === ticketFilter);
                     if (filtered.length === 0) {
                       return (
-                        <div style={{ padding: '30px', textAlign: 'center', color: '#94a3b8', fontSize: '13px' }}>
+                        <div style={{ padding: '30px', textAlign: 'center', color: '#475569', fontSize: '13px' }}>
                           لا توجد تذاكر في هذا القسم حالياً.
                         </div>
                       );
@@ -5143,14 +5268,13 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                               style={{
                                 padding: '14px',
                                 borderRadius: '12px',
-                                border: isSelected ? '1.5px solid #38bdf8' : '1px solid var(--dev-border)',
-                                background: isSelected ? 'rgba(56, 189, 248, 0.1)' : 'rgba(15, 23, 42, 0.5)',
-                                cursor: 'pointer',
-                                transition: 'all 0.15s ease'
+                                border: isSelected ? '1.5px solid #1d4ed8' : '1px solid #cbd5e1',
+                                background: isSelected ? '#eff6ff' : '#f8fafc',
+                                cursor: 'pointer'
                               }}
                             >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                                <span style={{ fontWeight: 900, fontSize: '14px', color: '#ffffff' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px' }}>
+                                <span style={{ fontWeight: 900, fontSize: '14px', color: '#0f172a' }}>
                                   {tkt.title}
                                 </span>
                                 <span style={{
@@ -5158,19 +5282,25 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                                   padding: '2px 8px',
                                   borderRadius: '6px',
                                   fontWeight: 800,
-                                  background: tkt.status === 'open' ? 'rgba(16, 185, 129, 0.2)' : tkt.status === 'resolved' ? 'rgba(148, 163, 184, 0.2)' : 'rgba(245, 158, 11, 0.2)',
-                                  color: tkt.status === 'open' ? '#10b981' : tkt.status === 'resolved' ? '#94a3b8' : '#f59e0b'
+                                  background: tkt.status === 'open' ? '#ecfdf5' : tkt.status === 'resolved' ? '#f1f5f9' : '#fffbeb',
+                                  color: tkt.status === 'open' ? '#065f46' : tkt.status === 'resolved' ? '#334155' : '#92400e',
+                                  border: `1px solid ${tkt.status === 'open' ? '#a7f3d0' : tkt.status === 'resolved' ? '#cbd5e1' : '#fde68a'}`
                                 }}>
-                                  {tkt.status === 'open' ? '🟢 مفتوحة' : tkt.status === 'resolved' ? '✅ تم الحل' : '⏳ قيد المتابعة'}
+                                  {tkt.status === 'open' ? 'مفتوحة' : tkt.status === 'resolved' ? 'تم الحل' : 'قيد المتابعة'}
                                 </span>
                               </div>
 
-                              <div style={{ fontSize: '12px', color: '#38bdf8', fontWeight: 700, marginBottom: '4px' }}>
-                                🏢 {tkt.company_name}
+                              <div style={{ fontSize: '12px', color: '#1d4ed8', fontWeight: 800, marginBottom: '4px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span>{tkt.company_name}</span>
+                                <span style={{ fontSize: '11px', color: tkt.sla_first_response_minutes !== null && tkt.sla_first_response_minutes !== undefined ? '#047857' : '#92400e' }}>
+                                  {tkt.sla_first_response_minutes !== null && tkt.sla_first_response_minutes !== undefined
+                                    ? `SLA: ${tkt.sla_first_response_minutes} د`
+                                    : 'بانتظار الرد'}
+                                </span>
                               </div>
 
-                              <div style={{ fontSize: '11px', color: '#94a3b8', display: 'flex', justifyContent: 'space-between' }}>
-                                <span>{tkt.category === 'technical' ? 'عطل تقني' : tkt.category === 'billing' ? 'ماليات' : 'اقتراح ميزة'} · {tkt.priority === 'urgent' ? '🚨 عاجل' : 'عادي'}</span>
+                              <div style={{ fontSize: '11.5px', color: '#475569', display: 'flex', justifyContent: 'space-between' }}>
+                                <span>{tkt.category === 'technical' ? 'عطل تقني' : tkt.category === 'billing' ? 'ماليات' : 'اقتراح ميزة'} · {tkt.priority === 'urgent' ? 'عاجل' : 'عادي'}</span>
                                 <span>{new Date(tkt.last_reply_at || tkt.created_at).toLocaleDateString('ar-EG')}</span>
                               </div>
                             </div>
@@ -5183,15 +5313,20 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
                 {/* Active Ticket Conversation Desk */}
                 {selectedTicket ? (
-                  <div className="dev-glass-panel" style={{ display: 'flex', flexDirection: 'column', height: '720px' }}>
+                  <div className="dev-glass-panel" style={{ display: 'flex', flexDirection: 'column', minHeight: '720px', maxHeight: '820px' }}>
                     {/* Ticket Header */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--dev-border)', paddingBottom: '14px', marginBottom: '14px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: '14px', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
                       <div>
-                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#ffffff' }}>
+                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#0f172a' }}>
                           {selectedTicket.title}
                         </h3>
-                        <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
-                          🏢 الصيدلية: <b style={{ color: '#38bdf8' }}>{selectedTicket.company_name}</b> · تذكرة: #{selectedTicket.id}
+                        <div style={{ fontSize: '12px', color: '#475569', marginTop: '4px', fontWeight: 700 }}>
+                          الصيدلية: <b style={{ color: '#1d4ed8' }}>{selectedTicket.company_name}</b> · تذكرة: #{selectedTicket.id}
+                          {selectedTicket.sla_first_response_minutes !== null && selectedTicket.sla_first_response_minutes !== undefined && (
+                            <span style={{ marginRight: '8px', background: '#ecfdf5', color: '#065f46', padding: '1px 7px', borderRadius: '999px', fontSize: '11px' }}>
+                              زمن الاستجابة الأول: {selectedTicket.sla_first_response_minutes} دقيقة
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -5199,21 +5334,41 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                         <select
                           value={ticketReplyStatus}
                           onChange={(e) => setTicketReplyStatus(e.target.value)}
-                          style={{ background: '#1e293b', color: '#ffffff', border: '1px solid var(--dev-border)', borderRadius: '8px', padding: '6px 10px', fontSize: '12px', fontWeight: 800 }}
+                          className="dev-select-light"
+                          style={{ width: 'auto', padding: '6px 10px', fontSize: '12px' }}
                         >
-                          <option value="open">حالة: مفتوحة 🟢</option>
-                          <option value="in_progress">حالة: قيد المتابعة ⏳</option>
-                          <option value="resolved">حالة: تم الحل ✅</option>
+                          <option value="open">حالة: مفتوحة</option>
+                          <option value="in_progress">حالة: قيد المتابعة</option>
+                          <option value="resolved">حالة: تم الحل</option>
                         </select>
 
                         <button
                           onClick={() => setSelectedTicket(null)}
-                          style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: '18px', padding: '4px 8px' }}
+                          aria-label="إغلاق التذكرة"
+                          style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '8px', color: '#334155', cursor: 'pointer', fontSize: '15px', padding: '4px 9px', fontWeight: 800 }}
                         >
                           ✕
                         </button>
                       </div>
                     </div>
+
+                    {/* Recent Company Errors Context Panel (#4 Strategic Feature) */}
+                    {Array.isArray(selectedTicket.recent_company_errors) && selectedTicket.recent_company_errors.length > 0 && (
+                      <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '12px', padding: '10px 14px', marginBottom: '12px' }}>
+                        <div style={{ fontSize: '12px', fontWeight: 900, color: '#991b1b', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <Bug size={14} />
+                          <span>آخر الأخطاء المرصودة لهذه المؤسسة ({selectedTicket.recent_company_errors.length})</span>
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '110px', overflowY: 'auto' }}>
+                          {selectedTicket.recent_company_errors.map((errRow, idx) => (
+                            <div key={errRow.id || idx} style={{ fontSize: '11.5px', color: '#7f1d1d', display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                              <span><b>[{errRow.error_type || 'ERR'}]</b> {errRow.error_message || errRow.message}</span>
+                              <span style={{ whiteSpace: 'nowrap', color: '#991b1b' }}>{errRow.created_at ? new Date(errRow.created_at).toLocaleDateString('ar-EG') : ''}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Messages Thread Feed */}
                     <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px', padding: '10px 0' }}>
@@ -5227,20 +5382,17 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                               maxWidth: '75%',
                               padding: '12px 16px',
                               borderRadius: '14px',
-                              background: isDev
-                                ? 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)'
-                                : 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
-                              border: isDev ? '1px solid var(--dev-border)' : '1px solid rgba(56, 189, 248, 0.3)',
-                              color: '#ffffff',
-                              boxShadow: '0 4px 15px rgba(0,0,0,0.2)'
+                              background: isDev ? '#eff6ff' : '#f1f5f9',
+                              border: isDev ? '1px solid #bfdbfe' : '1px solid #cbd5e1',
+                              color: '#0f172a'
                             }}
                           >
-                            <div style={{ fontSize: '11px', opacity: 0.85, fontWeight: 800, marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              {isDev ? <span>👑 أنت (مطور المنظومة)</span> : <span>👤 {msg.sender_name || 'العميل'}</span>}
+                            <div style={{ fontSize: '11px', color: '#475569', fontWeight: 800, marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              {isDev ? <span>مطور المنظومة</span> : <span>{msg.sender_name || 'العميل'}</span>}
                               <span>·</span>
                               <span>{new Date(msg.timestamp).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}</span>
                             </div>
-                            <div style={{ fontSize: '13.5px', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
+                            <div style={{ fontSize: '13.5px', lineHeight: 1.6, whiteSpace: 'pre-wrap', color: '#0f172a' }}>
                               {msg.message}
                             </div>
                           </div>
@@ -5249,38 +5401,19 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     </div>
 
                     {/* Reply Input Box */}
-                    <form onSubmit={handleReplyTicket} style={{ borderTop: '1px solid var(--dev-border)', paddingTop: '14px', marginTop: 'auto', display: 'flex', gap: '10px' }}>
+                    <form onSubmit={handleReplyTicket} style={{ borderTop: '1px solid #e2e8f0', paddingTop: '14px', marginTop: 'auto', display: 'flex', gap: '10px' }}>
                       <input
                         type="text"
                         placeholder="اكتب رد الدعم الفني لصاحب الصيدلية هنا..."
                         value={ticketReplyText}
                         onChange={(e) => setTicketReplyText(e.target.value)}
-                        style={{
-                          flex: 1,
-                          padding: '12px 16px',
-                          borderRadius: '10px',
-                          background: '#1e293b',
-                          border: '1px solid var(--dev-border)',
-                          color: '#ffffff',
-                          fontSize: '13.5px'
-                        }}
+                        className="dev-input-light"
+                        style={{ flex: 1 }}
                       />
                       <button
                         type="submit"
                         disabled={!ticketReplyText.trim()}
-                        style={{
-                          background: '#38bdf8',
-                          color: '#090d16',
-                          border: 'none',
-                          padding: '0 20px',
-                          borderRadius: '10px',
-                          fontWeight: 900,
-                          fontSize: '13.5px',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px'
-                        }}
+                        className="dev-btn-cyber"
                       >
                         <Send size={15} />
                         <span>إرسال الرد</span>
@@ -5288,11 +5421,11 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     </form>
                   </div>
                 ) : (
-                  <div className="dev-glass-panel" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '720px', color: '#94a3b8' }}>
+                  <div className="dev-glass-panel" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '720px', color: '#475569' }}>
                     <div style={{ textAlign: 'center' }}>
-                      <div style={{ fontSize: '36px', marginBottom: '10px' }}>🎫</div>
-                      <div style={{ fontSize: '16px', fontWeight: 800, color: '#ffffff' }}>اختر تذكرة لمعاينتها ومراسلة الصيدلية</div>
-                      <div style={{ fontSize: '13px', marginTop: '4px' }}>اضغط على أي تذكرة من الصندوق لعرض سجل المحادثة والرد الفوري</div>
+                      <LifeBuoy size={36} color="#1d4ed8" style={{ margin: '0 auto 10px', display: 'block' }} />
+                      <div style={{ fontSize: '16px', fontWeight: 900, color: '#0f172a' }}>اختر تذكرة لمعاينتها ومراسلة الصيدلية</div>
+                      <div style={{ fontSize: '13px', marginTop: '4px', color: '#475569' }}>اضغط على أي تذكرة من الصندوق لعرض سجل المحادثة والرد الفوري</div>
                     </div>
                   </div>
                 )}
@@ -5494,73 +5627,190 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
           {activeTab === 'backups' && (
             <DeveloperBackupsModule showToast={showToast} />
           )}
+
+          {/* TAB: DEVELOPER SECURITY & PASSWORD ROTATION */}
+          {activeTab === 'security' && (
+            <div>
+              <div style={{ marginBottom: '20px' }}>
+                <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 900, color: '#0f172a' }}>
+                  أمان وحساب مطور المنظومة (Sovereign Credentials)
+                </h2>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#475569' }}>
+                  تدوير كلمة مرور مطور النظام المشفرة بخوارزمية scrypt على الخادم دون أي كلمات مرور محلية
+                </p>
+              </div>
+
+              <div className="dev-glass-panel" style={{ maxWidth: '540px' }}>
+                <form onSubmit={handleUpdateDeveloperSecurity} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, color: '#334155', marginBottom: '5px' }}>
+                      كلمة المرور الحالية
+                    </label>
+                    <input
+                      type="password"
+                      className="dev-input-light"
+                      value={securityForm.current_password}
+                      onChange={(e) => setSecurityForm((p) => ({ ...p, current_password: e.target.value }))}
+                      placeholder="••••••••"
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, color: '#334155', marginBottom: '5px' }}>
+                      اسم المستخدم الجديد (اختياري - افتراضي developer)
+                    </label>
+                    <input
+                      type="text"
+                      className="dev-input-light"
+                      value={securityForm.new_username}
+                      onChange={(e) => setSecurityForm((p) => ({ ...p, new_username: e.target.value }))}
+                      placeholder="developer"
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 800, color: '#334155', marginBottom: '5px' }}>
+                      كلمة المرور الجديدة (8 أحرف على الأقل)
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      className="dev-input-light"
+                      value={securityForm.new_password}
+                      onChange={(e) => setSecurityForm((p) => ({ ...p, new_password: e.target.value }))}
+                      placeholder="أدخل كلمة مرور قوية جديدة"
+                    />
+                  </div>
+                  <button type="submit" disabled={isSavingSecurity} className="dev-btn-cyber" style={{ justifyContent: 'center' }}>
+                    <Lock size={15} />
+                    <span>{isSavingSecurity ? 'جاري التشفير والتحديث...' : 'تحديث كلمة مرور المطور الآمنة'}</span>
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
         </main>
       </div>
 
-      {/* ── Mobile Bottom Navigation Dock ── */}
-      <nav className="dev-mobile-dock">
-        <button className={`dev-mobile-dock-btn ${activeTab === 'overview' ? 'is-active' : ''}`} onClick={() => setActiveTab('overview')}>
-          <TrendingUp size={20} />
+      {/* ── Mobile Bottom Navigation Dock + Full Slide-Over Drawer ── */}
+      <nav className="dev-mobile-dock" aria-label="شريط التنقل السريع للجوال">
+        <button type="button" className={`dev-mobile-dock-btn ${activeTab === 'overview' ? 'is-active' : ''}`} onClick={() => setActiveTab('overview')}>
+          <TrendingUp size={19} />
           <span>النبض</span>
         </button>
-        <button className={`dev-mobile-dock-btn ${activeTab === 'companies' ? 'is-active' : ''}`} onClick={() => setActiveTab('companies')}>
-          <Building2 size={20} />
+        <button type="button" className={`dev-mobile-dock-btn ${activeTab === 'companies' ? 'is-active' : ''}`} onClick={() => setActiveTab('companies')}>
+          <Building2 size={19} />
           <span>الشركات</span>
         </button>
-        <button className={`dev-mobile-dock-btn ${activeTab === 'backups' ? 'is-active' : ''}`} onClick={() => setActiveTab('backups')}>
-          <Database size={20} />
-          <span>النسخ</span>
+        <button type="button" className={`dev-mobile-dock-btn ${activeTab === 'renewals' ? 'is-active' : ''}`} onClick={() => setActiveTab('renewals')}>
+          <Sparkles size={19} />
+          <span>التجديدات{pendingRenewalsCount > 0 ? ` (${pendingRenewalsCount})` : ''}</span>
         </button>
-        <button className={`dev-mobile-dock-btn ${activeTab === 'contracts' ? 'is-active' : ''}`} onClick={() => setActiveTab('contracts')}>
-          <ShieldCheck size={20} />
-          <span>العقود</span>
-        </button>
-        <button className={`dev-mobile-dock-btn ${activeTab === 'discounts' ? 'is-active' : ''}`} onClick={() => setActiveTab('discounts')}>
-          <TicketPercent size={20} />
-          <span>الخصم</span>
-        </button>
-        <button className={`dev-mobile-dock-btn ${activeTab === 'whatsapp' ? 'is-active' : ''}`} onClick={() => setActiveTab('whatsapp')}>
-          <MessageSquare size={20} />
-          <span>واتساب</span>
-        </button>
-        <button className={`dev-mobile-dock-btn ${activeTab === 'financials' ? 'is-active' : ''}`} onClick={() => setActiveTab('financials')}>
-          <DollarSign size={20} />
+        <button type="button" className={`dev-mobile-dock-btn ${activeTab === 'financials' ? 'is-active' : ''}`} onClick={() => setActiveTab('financials')}>
+          <DollarSign size={19} />
           <span>المالية</span>
+        </button>
+        <button type="button" className={`dev-mobile-dock-btn ${isMobileMenuOpen ? 'is-active' : ''}`} onClick={() => setIsMobileMenuOpen(true)}>
+          <Layers size={19} />
+          <span>المزيد</span>
         </button>
       </nav>
 
+      {isMobileMenuOpen && (
+        <div className="dev-mobile-drawer-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setIsMobileMenuOpen(false); }}>
+          <div className="dev-mobile-drawer-panel" role="dialog" aria-modal="true" aria-label="كافة أقسام بوابة المطور">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: '10px' }}>
+              <strong style={{ fontSize: '15px', color: '#0f172a' }}>أقسام بوابة المطور</strong>
+              <button type="button" onClick={() => setIsMobileMenuOpen(false)} style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 9px', fontWeight: 800, cursor: 'pointer', color: '#334155' }}>✕</button>
+            </div>
+            {navGroups.map((group) => (
+              <div key={group.title} className="dev-sidebar-group">
+                <div className="dev-sidebar-group-title">{group.title}</div>
+                {group.items.map((item) => {
+                  const IconComp = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`dev-nav-btn ${activeTab === item.id ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setActiveTab(item.id);
+                        setIsMobileMenuOpen(false);
+                      }}
+                    >
+                      <IconComp size={15} />
+                      <span>{item.label}</span>
+                      {item.badge !== null && item.badge !== undefined && Number(item.badge) > 0 && (
+                        <span className={`dev-btn-badge ${item.isAlert ? 'is-alert' : ''}`}>{item.badge}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* ── MODALS ── */}
 
-      {/* 1. New Company Modal */}
+      {/* 1. Zero-Friction Tenant Provisioning Wizard Modal */}
       {isNewCompanyModalOpen && (
         <div className="dev-modal-overlay">
-          <div className="dev-modal-surface" style={{ maxWidth: '520px', padding: '24px' }}>
+          <div className="dev-modal-surface" style={{ maxWidth: '640px', padding: '24px', maxHeight: '92vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid #e2e8f0', paddingBottom: '12px' }}>
-              <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#0f172a' }}>
-                إضافة شركة جديدة وتجهيز بيئتها المعزولة
-              </h3>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#0f172a' }}>
+                  معالج تأسيس وتجهيز مؤسسة جديدة (Zero-Friction Wizard)
+                </h3>
+                <p style={{ margin: '2px 0 0', fontSize: '12px', color: '#475569' }}>
+                  إنشاء المؤسسة والفروع الابتدائية وحساب المالك والتسعير المعزول في خطوة واحدة
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setIsNewCompanyModalOpen(false)}
-                style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#64748b', width: '32px', height: '32px', borderRadius: '8px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#334155', width: '32px', height: '32px', borderRadius: '8px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}
               >
                 ✕
               </button>
             </div>
 
-            <form onSubmit={handleCreateCompany} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>اسم الصيدلية / الشركة</label>
-                <input
-                  type="text"
-                  required
-                  value={newCompForm.company_name}
-                  onChange={(e) => setNewCompForm({ ...newCompForm, company_name: e.target.value })}
-                  className="dev-input-light"
-                />
+            <form onSubmit={handleCreateCompany} style={{ display: 'flex', flexDirection: 'column', gap: '13px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>اسم الصيدلية / الشركة</label>
+                  <input
+                    type="text"
+                    required
+                    value={newCompForm.company_name}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, company_name: e.target.value })}
+                    placeholder="مثال: مجموعة صيدليات الأمل"
+                    className="dev-input-light"
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>كود المؤسسة (اختياري)</label>
+                  <input
+                    type="text"
+                    value={newCompForm.company_code}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, company_code: e.target.value.toUpperCase() })}
+                    placeholder="AMAL-01"
+                    className="dev-input-light"
+                  />
+                </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>اسم المالك الكامل</label>
+                  <input
+                    type="text"
+                    value={newCompForm.owner_name}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, owner_name: e.target.value })}
+                    placeholder="د. أحمد محمد"
+                    className="dev-input-light"
+                  />
+                </div>
                 <div>
                   <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>اسم مستخدم المالك</label>
                   <input
@@ -5583,31 +5833,155 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
                 <div>
                   <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>رقم الهاتف / الواتساب</label>
                   <input
                     type="text"
                     value={newCompForm.phone}
                     onChange={(e) => setNewCompForm({ ...newCompForm, phone: e.target.value })}
+                    placeholder="010xxxxxxxx"
                     className="dev-input-light"
                   />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>كود الخصم (اختياري)</label>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>البريد الإلكتروني</label>
+                  <input
+                    type="email"
+                    value={newCompForm.email}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, email: e.target.value })}
+                    placeholder="owner@pharmacy.com"
+                    className="dev-input-light"
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>كود الخصم / المسوق</label>
                   <input
                     type="text"
-                    placeholder="مثال: PHARMA50"
+                    placeholder="PHARMA50"
                     value={newCompForm.discount_code}
-                    onChange={(e) => setNewCompForm({ ...newCompForm, discount_code: e.target.value })}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, discount_code: e.target.value.toUpperCase() })}
                     className="dev-input-light"
                   />
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>الباقة</label>
+                  <select
+                    className="dev-select-light"
+                    value={newCompForm.plan_id}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, plan_id: e.target.value })}
+                  >
+                    {plans.filter(p => p.id !== 'custom').map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name_ar} ({p.base_price} ج.م)
+                      </option>
+                    ))}
+                    <option value="free">الباقة المجانية التجريبية (Free)</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>مدة الاشتراك (بالأشهر)</label>
+                  <select
+                    className="dev-select-light"
+                    value={newCompForm.subscription_months}
+                    onChange={(e) => setNewCompForm({ ...newCompForm, subscription_months: parseInt(e.target.value, 10) || 1 })}
+                  >
+                    <option value={1}>شهر واحد</option>
+                    <option value={3}>3 أشهر</option>
+                    <option value={6}>6 أشهر</option>
+                    <option value={12}>12 شهراً (سنوي)</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#334155', display: 'block', marginBottom: '4px' }}>فترة السماح (أيام)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    value={newCompForm.grace_period_days}
+                    onChange={(e) => {
+                      const val = e.target.value === '' ? 0 : parseInt(e.target.value, 10);
+                      setNewCompForm({ ...newCompForm, grace_period_days: Number.isNaN(val) ? 0 : val });
+                    }}
+                    className="dev-input-light"
+                  />
+                </div>
+              </div>
+
+              <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <span style={{ fontSize: '12.5px', fontWeight: 800, color: '#0f172a' }}>الفروع الابتدائية ({(newCompForm.initial_branches || []).length})</span>
+                  <button
+                    type="button"
+                    className="dev-btn-secondary"
+                    style={{ padding: '4px 10px', fontSize: '11.5px' }}
+                    onClick={() => setNewCompForm((prev) => ({
+                      ...prev,
+                      initial_branches: [...(prev.initial_branches || []), { name: `فرع ${(prev.initial_branches || []).length + 1}`, branch_code: `BR-0${(prev.initial_branches || []).length + 1}` }]
+                    }))}
+                  >
+                    + إضافة فرع
+                  </button>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {(newCompForm.initial_branches || []).map((br, idx) => (
+                    <div key={idx} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <input
+                        type="text"
+                        value={br.name}
+                        onChange={(e) => {
+                          const next = [...(newCompForm.initial_branches || [])];
+                          next[idx] = { ...next[idx], name: e.target.value };
+                          setNewCompForm({ ...newCompForm, initial_branches: next });
+                        }}
+                        placeholder="اسم الفرع"
+                        className="dev-input-light"
+                        style={{ flex: 2, padding: '7px 10px' }}
+                      />
+                      <input
+                        type="text"
+                        value={br.branch_code}
+                        onChange={(e) => {
+                          const next = [...(newCompForm.initial_branches || [])];
+                          next[idx] = { ...next[idx], branch_code: e.target.value };
+                          setNewCompForm({ ...newCompForm, initial_branches: next });
+                        }}
+                        placeholder="الكود"
+                        className="dev-input-light"
+                        style={{ flex: 1, padding: '7px 10px' }}
+                      />
+                      {(newCompForm.initial_branches || []).length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setNewCompForm((prev) => ({
+                            ...prev,
+                            initial_branches: (prev.initial_branches || []).filter((_, i) => i !== idx)
+                          }))}
+                          style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', borderRadius: '8px', padding: '7px 10px', cursor: 'pointer', fontWeight: 800 }}
+                        >
+                          حذف
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700, color: '#0f172a', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(newCompForm.send_welcome_whatsapp)}
+                  onChange={(e) => setNewCompForm({ ...newCompForm, send_welcome_whatsapp: e.target.checked })}
+                />
+                <span>إرسال رسالة ترحيب وبيانات الدخول التلقائية عبر واتساب المطور (dev_master)</span>
+              </label>
+
+              <div style={{ display: 'flex', gap: '10px', marginTop: '8px' }}>
                 <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
-                  إنشاء الشركة الآن
+                  إنشاء المؤسسة وتجهيز البيئة المعزولة الآن
                 </button>
                 <button type="button" onClick={() => setIsNewCompanyModalOpen(false)} className="dev-btn-secondary">
                   إلغاء
@@ -5620,21 +5994,21 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 2. Renew Modal */}
       {isRenewModalOpen && selectedCompany && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '440px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '440px' }}>
             <h3 style={{ margin: '0 0 12px', fontSize: '18px', fontWeight: 900 }}>تجديد اشتراك: {selectedCompany.company_name}</h3>
             {selectedCompany.applied_discount_code && selectedCompany.discount_months_remaining > 0 && (
-              <div style={{ background: 'rgba(16, 185, 129, 0.15)', border: '1px solid #10b981', padding: '10px', borderRadius: '10px', fontSize: '12px', color: '#10b981', fontWeight: 700, marginBottom: '14px' }}>
-                🏷️ مفعّل خصم بقيمة {selectedCompany.discount_value}% سارٍ لمدة {selectedCompany.discount_months_remaining} أشهر متبقية! سيتم الخصم تلقائياً.
+              <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '10px', borderRadius: '10px', fontSize: '12px', color: '#065f46', fontWeight: 800, marginBottom: '14px' }}>
+                مفعّل خصم بقيمة {selectedCompany.discount_value}% سارٍ لمدة {selectedCompany.discount_months_remaining} أشهر متبقية! سيتم الخصم تلقائياً.
               </div>
             )}
             <form onSubmit={handleRenewSubscription} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>عدد أشهر التجديد</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>عدد أشهر التجديد</label>
                 <select
                   value={renewForm.months}
                   onChange={(e) => setRenewForm({ ...renewForm, months: parseInt(e.target.value, 10) })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-select-light"
                 >
                   <option value={1}>شهر واحد</option>
                   <option value={3}>3 أشهر</option>
@@ -5644,20 +6018,20 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>المبلغ الأساسي (ج.م)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>المبلغ الأساسي (ج.م)</label>
                 <input
                   type="number"
                   value={renewForm.amount}
                   onChange={(e) => setRenewForm({ ...renewForm, amount: parseFloat(e.target.value) || 0 })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
                   تأكيد التجديد
                 </button>
-                <button type="button" onClick={() => setIsRenewModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsRenewModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -5668,16 +6042,16 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 3. Suspend / Status Modal */}
       {isSuspendModalOpen && selectedCompany && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '480px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '480px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>تعديل حالة حساب: {selectedCompany.company_name}</h3>
             <form onSubmit={handleUpdateStatus} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>الحالة</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الحالة</label>
                 <select
                   value={suspendForm.status}
                   onChange={(e) => setSuspendForm({ ...suspendForm, status: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-select-light"
                 >
                   <option value="active">نشط (سماح كامل بالدخول)</option>
                   <option value="suspended">موقوف (حظر جميع المستخدمين وتوجيههم لشاشة الإيقاف)</option>
@@ -5686,32 +6060,44 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>رسالة شاشة إيقاف الإدارة والمالك</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>رسالة شاشة إيقاف الإدارة والمالك</label>
                 <textarea
                   rows={2}
                   value={suspendForm.custom_admin_msg}
                   onChange={(e) => setSuspendForm({ ...suspendForm, custom_admin_msg: e.target.value })}
                   placeholder="سبب رسمي للإدارة وطريقة السداد والتواصل..."
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>رسالة شاشة إيقاف الموظفين ومديري الفروع (غير محرجة)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>رسالة شاشة إيقاف الموظفين ومديري الفروع (غير محرجة)</label>
                 <textarea
                   rows={2}
                   value={suspendForm.custom_staff_msg}
                   onChange={(e) => setSuspendForm({ ...suspendForm, custom_staff_msg: e.target.value })}
                   placeholder="النظام متوقف حالياً لإجراء مراجعة وتحديثات من قبل إدارة الشركة..."
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: suspendForm.status === 'suspended' ? '#f43f5e' : '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button
+                  type="submit"
+                  style={{
+                    flex: 1,
+                    background: suspendForm.status === 'suspended' ? '#be123c' : '#047857',
+                    color: '#ffffff',
+                    padding: '10px',
+                    borderRadius: '10px',
+                    fontWeight: 800,
+                    border: 'none',
+                    cursor: 'pointer'
+                  }}
+                >
                   حفظ الحالة وشاشات الإيقاف
                 </button>
-                <button type="button" onClick={() => setIsSuspendModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsSuspendModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -5722,64 +6108,64 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 4. New Discount Modal */}
       {isNewDiscountModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '440px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '440px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>إنشاء كود دعوة وخصم لعدة أشهر</h3>
             <form onSubmit={handleCreateDiscount} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>كود الخصم</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>كود الخصم</label>
                 <input
                   type="text"
                   required
                   placeholder="مثال: PHARMA50"
                   value={discountForm.code}
                   onChange={(e) => setDiscountForm({ ...discountForm, code: e.target.value.toUpperCase() })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>عنوان الحملة الترويجية</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>عنوان الحملة الترويجية</label>
                 <input
                   type="text"
                   required
                   placeholder="عرض انطلاقة الصيدليات..."
                   value={discountForm.title}
                   onChange={(e) => setDiscountForm({ ...discountForm, title: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>نوع الخصم</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>نوع الخصم</label>
                   <select
                     value={discountForm.discount_type}
                     onChange={(e) => setDiscountForm({ ...discountForm, discount_type: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-select-light"
                   >
                     <option value="percentage">نسبة مئوية (%)</option>
                     <option value="fixed">مبلغ ثابت (ج.م)</option>
                   </select>
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>القيمة</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>القيمة</label>
                   <input
                     type="number"
                     required
                     value={discountForm.discount_value}
                     onChange={(e) => setDiscountForm({ ...discountForm, discount_value: parseFloat(e.target.value) || 0 })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 800 }}>مدة سريان الخصم بالأشهر (سريان تكراري)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>مدة سريان الخصم بالأشهر (سريان تكراري)</label>
                 <select
                   value={discountForm.duration_months}
                   onChange={(e) => setDiscountForm({ ...discountForm, duration_months: parseInt(e.target.value, 10) })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid #38bdf8', color: '#fff', boxSizing: 'border-box', fontWeight: 700 }}
+                  className="dev-select-light"
                 >
                   <option value={1}>شهر واحد فقط (فاتورة البداية)</option>
                   <option value={3}>3 أشهر متتالية</option>
@@ -5789,10 +6175,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#38bdf8', color: '#090d16', padding: '10px', borderRadius: '10px', fontWeight: 900, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-cyber" style={{ flex: 1, justifyContent: 'center' }}>
                   إنشاء الكود فوراً
                 </button>
-                <button type="button" onClick={() => setIsNewDiscountModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsNewDiscountModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -5803,29 +6189,29 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 5. New Expense Modal */}
       {isNewExpenseModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '420px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '420px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>تسجيل مصروف تشغيلي للمنظومة</h3>
             <form onSubmit={handleCreateExpense} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>بند المصروف</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>بند المصروف</label>
                 <input
                   type="text"
                   required
                   placeholder="مثال: استضافة السيرفر السحابي VPS..."
                   value={expenseForm.title}
                   onChange={(e) => setExpenseForm({ ...expenseForm, title: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>التصنيف</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>التصنيف</label>
                   <select
                     value={expenseForm.category}
                     onChange={(e) => setExpenseForm({ ...expenseForm, category: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-select-light"
                   >
                     <option value="hosting_servers">خوادم واستضافة</option>
                     <option value="apis_whatsapp">بوابات API وواتساب</option>
@@ -5835,22 +6221,22 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                   </select>
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>المبلغ (ج.م)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>المبلغ (ج.م)</label>
                   <input
                     type="number"
                     required
                     value={expenseForm.amount}
                     onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#f43f5e', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" style={{ flex: 1, background: '#be123c', color: '#ffffff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
                   حفظ المصروف
                 </button>
-                <button type="button" onClick={() => setIsNewExpenseModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsNewExpenseModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -5861,28 +6247,27 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 6. Company Snapshot & Restore Modal */}
       {isBackupModalOpen && selectedCompany && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '640px', width: '100%', padding: '24px', maxHeight: '90vh', overflowY: 'auto' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '640px', maxHeight: '90vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid #e2e8f0', paddingBottom: '12px' }}>
               <div>
-                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#ffffff' }}>
-                  💾 محرك النسخ الاحتياطي والاستعادة الفردية
+                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#0f172a' }}>
+                  محرك النسخ الاحتياطي والاستعادة الفردية
                 </h3>
-                <div style={{ fontSize: '12.5px', color: '#38bdf8', marginTop: '3px' }}>
+                <div style={{ fontSize: '12.5px', color: '#0369a1', marginTop: '3px', fontWeight: 700 }}>
                   {selectedCompany.company_name} (كود: {selectedCompany.company_code}) · تخزين معزول: {selectedCompany.storage_key}
                 </div>
               </div>
               <button
                 onClick={() => setIsBackupModalOpen(false)}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: '20px' }}
+                style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '8px', color: '#334155', cursor: 'pointer', fontSize: '16px', padding: '4px 10px', fontWeight: 800 }}
               >
                 ✕
               </button>
             </div>
 
-            {/* Create new snapshot box */}
-            <div style={{ background: 'rgba(30, 41, 59, 0.5)', border: '1px solid var(--dev-border)', borderRadius: '14px', padding: '16px', marginBottom: '20px' }}>
-              <div style={{ fontSize: '13px', fontWeight: 800, color: '#ffffff', marginBottom: '10px' }}>
+            <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '14px', padding: '16px', marginBottom: '20px' }}>
+              <div style={{ fontSize: '13px', fontWeight: 800, color: '#0f172a', marginBottom: '10px' }}>
                 أخذ لقطة فورية (Instant Point-in-Time Snapshot)
               </div>
               <div style={{ display: 'flex', gap: '10px' }}>
@@ -5891,25 +6276,14 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                   placeholder="اسم اللقطة (مثال: قبل تعديل شفتات رمضان)..."
                   value={newBackupName}
                   onChange={(e) => setNewBackupName(e.target.value)}
-                  style={{ flex: 1, padding: '10px 14px', borderRadius: '8px', background: '#020617', border: '1px solid var(--dev-border)', color: '#fff', fontSize: '13px' }}
+                  className="dev-input-light"
+                  style={{ flex: 1 }}
                 />
                 <button
                   type="button"
                   disabled={isCreatingBackup}
                   onClick={handleCreateSnapshot}
-                  style={{
-                    background: '#10b981',
-                    color: '#ffffff',
-                    border: 'none',
-                    padding: '10px 18px',
-                    borderRadius: '8px',
-                    fontWeight: 800,
-                    fontSize: '13px',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px'
-                  }}
+                  className="dev-btn-primary"
                 >
                   <Archive size={14} />
                   <span>{isCreatingBackup ? 'جاري الأخذ...' : 'حفظ لقطة'}</span>
@@ -5917,15 +6291,14 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
             </div>
 
-            {/* Saved snapshots list */}
             <div>
-              <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#ffffff', marginBottom: '10px' }}>
+              <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#0f172a', marginBottom: '10px' }}>
                 أرشيف النسخ الاحتياطية الخاصة بهذه الصيدلية ({selectedCompBackups.length})
               </div>
 
               {selectedCompBackups.length === 0 ? (
-                <div style={{ padding: '24px', textAlign: 'center', color: '#94a3b8', background: 'rgba(255,255,255,0.02)', borderRadius: '10px' }}>
-                  لا توجد لقطات محفوظة لهذه الشركة حتى الآن. قم بالضغط على "حفظ لقطة" أعلاه لإنشاء أول نسخة.
+                <div style={{ padding: '24px', textAlign: 'center', color: '#475569', background: '#f8fafc', border: '1px dashed #cbd5e1', borderRadius: '10px', fontWeight: 600 }}>
+                  لا توجد لقطات محفوظة لهذه الشركة حتى الآن. اضغط على "حفظ لقطة" أعلاه لإنشاء أول نسخة.
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -5933,8 +6306,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     <div
                       key={bk.id}
                       style={{
-                        background: 'rgba(15, 23, 42, 0.7)',
-                        border: '1px solid var(--dev-border)',
+                        background: '#ffffff',
+                        border: '1px solid #cbd5e1',
                         borderRadius: '10px',
                         padding: '12px 14px',
                         display: 'flex',
@@ -5945,11 +6318,11 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                       }}
                     >
                       <div>
-                        <div style={{ fontWeight: 800, fontSize: '13.5px', color: '#ffffff' }}>
+                        <div style={{ fontWeight: 800, fontSize: '13.5px', color: '#0f172a' }}>
                           {bk.snapshot_name}
                         </div>
-                        <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '3px' }}>
-                          📅 {new Date(bk.created_at).toLocaleString('ar-EG')} · الحجم: {Math.round((bk.size_bytes || 0) / 1024)} KB · المنشئ: {bk.created_by}
+                        <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '3px' }}>
+                          {new Date(bk.created_at).toLocaleString('ar-EG')} · الحجم: {Math.round((bk.size_bytes || 0) / 1024)} KB · المنشئ: {bk.created_by}
                         </div>
                       </div>
 
@@ -5957,19 +6330,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                         <button
                           type="button"
                           onClick={() => handleDownloadSnapshot(bk.id)}
-                          style={{
-                            background: 'rgba(255,255,255,0.08)',
-                            color: '#cbd5e1',
-                            border: '1px solid var(--dev-border)',
-                            padding: '6px 12px',
-                            borderRadius: '6px',
-                            fontSize: '11.5px',
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                          }}
+                          className="dev-btn-secondary"
+                          style={{ padding: '6px 12px', fontSize: '11.5px' }}
                         >
                           <Download size={13} />
                           <span>تنزيل JSON</span>
@@ -5980,9 +6342,9 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                           disabled={isRestoringBackup}
                           onClick={() => handleRestoreSnapshot(bk.id, bk.snapshot_name)}
                           style={{
-                            background: 'rgba(244, 63, 94, 0.15)',
-                            color: '#f43f5e',
-                            border: '1px solid rgba(244, 63, 94, 0.3)',
+                            background: '#fef2f2',
+                            color: '#991b1b',
+                            border: '1px solid #fecaca',
                             padding: '6px 12px',
                             borderRadius: '6px',
                             fontSize: '11.5px',
@@ -5994,7 +6356,7 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                           }}
                         >
                           <RotateCcw size={13} />
-                          <span>{isRestoringBackup ? 'جاري الاستعادة...' : 'استعادة 🔄'}</span>
+                          <span>{isRestoringBackup ? 'جاري الاستعادة...' : 'استعادة'}</span>
                         </button>
                       </div>
                     </div>
@@ -6003,12 +6365,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               )}
             </div>
 
-            <div style={{ marginTop: '20px', paddingTop: '14px', borderTop: '1px solid var(--dev-border)', display: 'flex', justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                onClick={() => setIsBackupModalOpen(false)}
-                style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '8px 18px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 700 }}
-              >
+            <div style={{ marginTop: '20px', paddingTop: '14px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="button" onClick={() => setIsBackupModalOpen(false)} className="dev-modal-cancel-btn">
                 إغلاق
               </button>
             </div>
@@ -6018,74 +6376,74 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 7. New Affiliate Modal */}
       {isAffiliateModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '460px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '460px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>إضافة وكيل / شريك مسوق جديد</h3>
             <form onSubmit={handleCreateAffiliate} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>اسم الوكيل / المسوق</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>اسم الوكيل / المسوق</label>
                 <input
                   type="text"
                   required
                   placeholder="مثال: د. طارق محمود..."
                   value={affiliateForm.name}
                   onChange={(e) => setAffiliateForm({ ...affiliateForm, name: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>رقم الهاتف / الواتساب</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>رقم الهاتف / الواتساب</label>
                   <input
                     type="text"
                     required
                     placeholder="01012345678"
                     value={affiliateForm.phone}
                     onChange={(e) => setAffiliateForm({ ...affiliateForm, phone: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>البريد الإلكتروني (اختياري)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>البريد الإلكتروني (اختياري)</label>
                   <input
                     type="email"
                     value={affiliateForm.email}
                     onChange={(e) => setAffiliateForm({ ...affiliateForm, email: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>كود الخصم الترويجي</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>كود الخصم الترويجي</label>
                   <input
                     type="text"
                     required
                     placeholder="مثال: TAREK20"
                     value={affiliateForm.promo_code}
                     onChange={(e) => setAffiliateForm({ ...affiliateForm, promo_code: e.target.value.toUpperCase() })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>نسبة العمولة (%)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>نسبة العمولة (%)</label>
                   <input
                     type="number"
                     required
                     value={affiliateForm.commission_percent}
                     onChange={(e) => setAffiliateForm({ ...affiliateForm, commission_percent: parseFloat(e.target.value) || 0 })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
                   حفظ وتفعيل الوكيل
                 </button>
-                <button type="button" onClick={() => setIsAffiliateModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsAffiliateModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -6096,41 +6454,41 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 8. Affiliate Payout Modal */}
       {isPayoutModalOpen && selectedAffiliate && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border)', borderRadius: '20px', maxWidth: '420px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '420px' }}>
             <h3 style={{ margin: '0 0 12px', fontSize: '18px', fontWeight: 900 }}>صرف عمولة للوكيل: {selectedAffiliate.name}</h3>
-            <div style={{ background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', borderRadius: '10px', padding: '10px 14px', marginBottom: '14px', fontSize: '12.5px', color: '#10b981', fontWeight: 800 }}>
-              💰 الرصيد المستحق حالياً: {Number(selectedAffiliate.balance || 0).toLocaleString()} ج.م
+            <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '10px', padding: '10px 14px', marginBottom: '14px', fontSize: '12.5px', color: '#065f46', fontWeight: 800 }}>
+              الرصيد المستحق حالياً: {Number(selectedAffiliate.balance || 0).toLocaleString()} ج.م
             </div>
 
             <form onSubmit={handleAffiliatePayout} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>المبلغ المراد صرفه (ج.م)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>المبلغ المراد صرفه (ج.م)</label>
                 <input
                   type="number"
                   required
                   value={payoutForm.amount}
                   onChange={(e) => setPayoutForm({ ...payoutForm, amount: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>ملاحظات / وسيلة التحويل</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>ملاحظات / وسيلة التحويل</label>
                 <input
                   type="text"
                   placeholder="مثال: تحويل إنستاباي، كاش، إلخ..."
                   value={payoutForm.notes}
                   onChange={(e) => setPayoutForm({ ...payoutForm, notes: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
                   تأكيد صرف المبلغ
                 </button>
-                <button type="button" onClick={() => setIsPayoutModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsPayoutModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -6467,59 +6825,59 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 10. Edit Discount Modal */}
       {isEditDiscountModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(10px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border-glow)', borderRadius: '20px', maxWidth: '460px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '460px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>تعديل كود الخصم: {editDiscountForm.code}</h3>
             <form onSubmit={handleSaveEditDiscount} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>كود الخصم (Promo Code)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>كود الخصم (Promo Code)</label>
                 <input
                   type="text"
                   required
                   value={editDiscountForm.code}
                   onChange={(e) => setEditDiscountForm({ ...editDiscountForm, code: e.target.value.toUpperCase() })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>عنوان الحملة</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>عنوان الحملة</label>
                 <input
                   type="text"
                   required
                   value={editDiscountForm.title}
                   onChange={(e) => setEditDiscountForm({ ...editDiscountForm, title: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>نوع الخصم</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>نوع الخصم</label>
                   <select
                     value={editDiscountForm.discount_type}
                     onChange={(e) => setEditDiscountForm({ ...editDiscountForm, discount_type: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-select-light"
                   >
                     <option value="percentage">نسبة مئوية (%)</option>
                     <option value="fixed">مبلغ ثابت (ج.م)</option>
                   </select>
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>قيمة الخصم</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>قيمة الخصم</label>
                   <input
                     type="number"
                     required
                     value={editDiscountForm.discount_value}
                     onChange={(e) => setEditDiscountForm({ ...editDiscountForm, discount_value: parseFloat(e.target.value) || 0 })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>مدة السريان (بالأشهر)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>مدة السريان (بالأشهر)</label>
                   <input
                     type="number"
                     min={1}
@@ -6527,23 +6885,23 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     required
                     value={editDiscountForm.duration_months}
                     onChange={(e) => setEditDiscountForm({ ...editDiscountForm, duration_months: parseInt(e.target.value, 10) || 1 })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>الحد الأقصى للمشتركين</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الحد الأقصى للمشتركين</label>
                   <input
                     type="number"
                     required
                     value={editDiscountForm.max_uses}
                     onChange={(e) => setEditDiscountForm({ ...editDiscountForm, max_uses: parseInt(e.target.value, 10) || 0 })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#fff', cursor: 'pointer', marginTop: '6px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#0f172a', cursor: 'pointer', marginTop: '6px' }}>
                   <input
                     type="checkbox"
                     checked={editDiscountForm.is_active}
@@ -6554,10 +6912,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#38bdf8', color: '#090d16', padding: '10px', borderRadius: '10px', fontWeight: 900, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-cyber" style={{ flex: 1, justifyContent: 'center' }}>
                   حفظ تعديل الكود
                 </button>
-                <button type="button" onClick={() => setIsEditDiscountModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsEditDiscountModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -6568,64 +6926,66 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 11. Edit Module Catalog Modal */}
       {isEditModuleModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(10px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border-glow)', borderRadius: '20px', maxWidth: '480px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '480px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>
               تعديل موديول: {editModuleForm.name_ar} ({editModuleForm.module_id})
             </h3>
             <form onSubmit={handleSaveEditModule} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '80px 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>الأيقونة</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الأيقونة</label>
                   <input
                     type="text"
                     value={editModuleForm.icon}
                     onChange={(e) => setEditModuleForm({ ...editModuleForm, icon: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', textAlign: 'center', fontSize: '18px', boxSizing: 'border-box' }}
+                    className="dev-input-light"
+                    style={{ textAlign: 'center', fontSize: '18px' }}
                   />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>اسم الموديول بالعربي</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>اسم الموديول بالعربي</label>
                   <input
                     type="text"
                     required
                     value={editModuleForm.name_ar}
                     onChange={(e) => setEditModuleForm({ ...editModuleForm, name_ar: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>السعر الشهري (ج.م / شهر)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>السعر الشهري (ج.م / شهر)</label>
                 <input
                   type="number"
                   required
                   value={editModuleForm.price_monthly}
                   onChange={(e) => setEditModuleForm({ ...editModuleForm, price_monthly: parseFloat(e.target.value) || 0 })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#10b981', fontWeight: 800, fontSize: '16px', boxSizing: 'border-box' }}
+                  className="dev-input-light"
+                  style={{ color: '#047857', fontWeight: 900, fontSize: '16px' }}
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>الوصف المختصر</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الوصف المختصر</label>
                 <textarea
                   rows={2}
                   value={editModuleForm.description}
                   onChange={(e) => setEditModuleForm({ ...editModuleForm, description: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '6px' }}>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '6px' }}>
                   الترابط البرمجي (الموديولات المشروطة قبل تفعيل هذا الموديول):
                 </label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px', maxHeight: '130px', overflowY: 'auto', background: '#1e293b', padding: '8px', borderRadius: '8px', border: '1px solid var(--dev-border)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px', maxHeight: '130px', overflowY: 'auto', background: '#f8fafc', padding: '10px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
                   {modules.filter(m => m.module_id !== editModuleForm.module_id).map((m) => {
                     const isDep = editModuleForm.required_dependencies.includes(m.module_id);
                     return (
-                      <label key={m.module_id} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: '#cbd5e1', cursor: 'pointer' }}>
+                      <label key={m.module_id} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#0f172a', cursor: 'pointer' }}>
                         <input
                           type="checkbox"
                           checked={isDep}
@@ -6644,10 +7004,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
-                <button type="submit" style={{ flex: 1, background: '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
                   حفظ وتسعير الموديول
                 </button>
-                <button type="button" onClick={() => setIsEditModuleModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsEditModuleModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -6658,31 +7018,31 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 12. Payment Method Modal */}
       {isPaymentMethodModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(10px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border-glow)', borderRadius: '20px', maxWidth: '480px', width: '100%', padding: '24px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '480px' }}>
             <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900 }}>
               {paymentMethodForm.id ? 'تعديل وسيلة الدفع' : 'إضافة وسيلة دفع للمشتركين'}
             </h3>
             <form onSubmit={handleSavePaymentMethod} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>عنوان وسيلة الدفع</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>عنوان وسيلة الدفع</label>
                 <input
                   type="text"
                   required
                   placeholder="مثال: تحويل إنستاباي الفوري (InstaPay)"
                   value={paymentMethodForm.title}
                   onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, title: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>نوع وسيلة الدفع</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>نوع وسيلة الدفع</label>
                   <select
                     value={paymentMethodForm.type}
                     onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, type: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-select-light"
                   >
                     <option value="instapay">إنستاباي (InstaPay)</option>
                     <option value="vodafone_cash">فودافون كاش ومحافظ المحمول</option>
@@ -6692,53 +7052,54 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>شارة مميزة (اختياري)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>شارة مميزة (اختياري)</label>
                   <input
                     type="text"
                     placeholder="مثال: دفع فوري"
                     value={paymentMethodForm.badge_text}
                     onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, badge_text: e.target.value })}
-                    style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>رقم الحساب / IPA / رقم الهاتف</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>رقم الحساب / IPA / رقم الهاتف</label>
                 <input
                   type="text"
                   required
                   placeholder="مثال: user@instapay أو 01012345678 أو EG1200..."
                   value={paymentMethodForm.account_identifier}
                   onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, account_identifier: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#38bdf8', fontWeight: 800, boxSizing: 'border-box' }}
+                  className="dev-input-light"
+                  style={{ color: '#0369a1', fontWeight: 800 }}
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>اسم صاحب الحساب الرسمي</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>اسم صاحب الحساب الرسمي</label>
                 <input
                   type="text"
                   placeholder="اسم المستفيد الثلاثي"
                   value={paymentMethodForm.account_name}
                   onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, account_name: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>تعليمات الإيداع والتأكيد للمشترك</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>تعليمات الإيداع والتأكيد للمشترك</label>
                 <textarea
                   rows={2}
-                  placeholder="مثال: يرجى إرسال صورة إيصال التحويل عبر واتساب المطور لتفعيل الاشتراك فوراً"
+                  placeholder="مثال: يرجى إرسال صورة إيصال التحويل لتفعيل الاشتراك فوراً"
                   value={paymentMethodForm.instructions}
                   onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, instructions: e.target.value })}
-                  style={{ width: '100%', padding: '10px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '6px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#fff', cursor: 'pointer' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#0f172a', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
                     checked={paymentMethodForm.is_active}
@@ -6748,21 +7109,22 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                 </label>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <span style={{ fontSize: '11.5px', color: '#94a3b8' }}>الترتيب:</span>
+                  <span style={{ fontSize: '12px', color: '#475569', fontWeight: 700 }}>الترتيب:</span>
                   <input
                     type="number"
                     value={paymentMethodForm.sort_order}
                     onChange={(e) => setPaymentMethodForm({ ...paymentMethodForm, sort_order: parseInt(e.target.value, 10) || 0 })}
-                    style={{ width: '60px', padding: '6px', borderRadius: '6px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', textAlign: 'center' }}
+                    className="dev-input-light"
+                    style={{ width: '64px', textAlign: 'center', padding: '6px' }}
                   />
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '14px' }}>
-                <button type="submit" style={{ flex: 1, background: '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
                   حفظ وسيلة الدفع
                 </button>
-                <button type="button" onClick={() => setIsPaymentMethodModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsPaymentMethodModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -6773,133 +7135,133 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 13. Edit Invoice Settings Modal */}
       {isEditInvoiceSettingsModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', backdropFilter: 'blur(10px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border-glow)', borderRadius: '20px', maxWidth: '640px', width: '100%', padding: '28px', maxHeight: '92vh', overflowY: 'auto' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid var(--dev-border)', paddingBottom: '12px' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '640px', maxHeight: '92vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid #e2e8f0', paddingBottom: '12px' }}>
               <div>
-                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#38bdf8' }}>⚙️ إعدادات وترويسة فاتورة الشراء والسندات الرسمية</h3>
-                <p style={{ margin: '3px 0 0', fontSize: '12px', color: '#94a3b8' }}>تعديل بيانات الجهة المصدرة، الرقم الضريبي، والعناوين التي تظهر على فواتير المشتركين</p>
+                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#0f172a' }}>إعدادات وترويسة فاتورة الشراء والسندات الرسمية</h3>
+                <p style={{ margin: '3px 0 0', fontSize: '12px', color: '#475569' }}>تعديل بيانات الجهة المصدرة، الرقم الضريبي، والعناوين التي تظهر على فواتير المشتركين</p>
               </div>
-              <button onClick={() => setIsEditInvoiceSettingsModalOpen(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', fontSize: '18px', cursor: 'pointer' }}>✕</button>
+              <button onClick={() => setIsEditInvoiceSettingsModalOpen(false)} style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '8px', color: '#334155', fontSize: '16px', cursor: 'pointer', padding: '4px 10px', fontWeight: 800 }}>✕</button>
             </div>
 
             <form onSubmit={handleSaveInvoiceSettings} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>اسم الجهة المصدرة (الشركة/المؤسسة)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>اسم الجهة المصدرة (الشركة/المؤسسة)</label>
                   <input
                     type="text"
                     required
                     value={invoiceSettingsForm.issuer_name}
                     onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, issuer_name: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>الرقم الضريبي الموحد</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الرقم الضريبي الموحد</label>
                   <input
                     type="text"
                     required
                     value={invoiceSettingsForm.tax_number}
                     onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, tax_number: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>البريد الإلكتروني الرسمي للدعم</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>البريد الإلكتروني الرسمي للدعم</label>
                   <input
                     type="email"
                     required
                     value={invoiceSettingsForm.issuer_email}
                     onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, issuer_email: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>هاتف خدمة العملاء / الدعم الفني (اختياري)</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>هاتف خدمة العملاء / الدعم الفني (اختياري)</label>
                   <input
                     type="text"
                     value={invoiceSettingsForm.issuer_phone}
                     onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, issuer_phone: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>عنوان الفاتورة الرسمي</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>عنوان الفاتورة الرسمي</label>
                   <input
                     type="text"
                     required
                     value={invoiceSettingsForm.invoice_title}
                     onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, invoice_title: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>الوصف الفرعي للفاتورة</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الوصف الفرعي للفاتورة</label>
                   <input
                     type="text"
                     value={invoiceSettingsForm.invoice_subtitle}
                     onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, invoice_subtitle: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>بند الخدمة الافتراضي في جدول الفاتورة</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>بند الخدمة الافتراضي في جدول الفاتورة</label>
                 <input
                   type="text"
                   required
                   value={invoiceSettingsForm.service_title}
                   onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, service_title: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>تفاصيل ومكونات البند الافتراضي</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>تفاصيل ومكونات البند الافتراضي</label>
                 <input
                   type="text"
                   value={invoiceSettingsForm.service_description}
                   onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, service_description: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>ملاحظة تذييل الفاتورة العادية (Footer Note)</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>ملاحظة تذييل الفاتورة العادية (Footer Note)</label>
                 <textarea
                   rows={2}
                   value={invoiceSettingsForm.footer_notice}
                   onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, footer_notice: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#10b981', fontWeight: 800, display: 'block', marginBottom: '4px' }}>💎 نص شهادة ترخيص الباقة المجانية الدائمة (بدون مبالغ)</label>
+                <label style={{ fontSize: '12.5px', color: '#047857', fontWeight: 800, display: 'block', marginBottom: '4px' }}>نص شهادة ترخيص الباقة المجانية الدائمة (بدون مبالغ)</label>
                 <textarea
                   rows={2}
                   value={invoiceSettingsForm.free_license_notice}
                   onChange={(e) => setInvoiceSettingsForm({ ...invoiceSettingsForm, free_license_notice: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid rgba(16, 185, 129, 0.4)', color: '#6ee7b7', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
-                <button type="submit" style={{ flex: 1, background: '#0ea5e9', color: '#fff', padding: '11px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-cyber" style={{ flex: 1, justifyContent: 'center' }}>
                   حفظ إعدادات وترويسة الفاتورة
                 </button>
-                <button type="button" onClick={() => setIsEditInvoiceSettingsModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '11px 18px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsEditInvoiceSettingsModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -6910,26 +7272,27 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
 
       {/* 14. Edit Individual Invoice Modal */}
       {isEditInvoiceModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', backdropFilter: 'blur(10px)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-          <div style={{ background: '#0f172a', border: '1px solid var(--dev-border-glow)', borderRadius: '20px', maxWidth: '480px', width: '100%', padding: '24px' }}>
-            <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900, color: '#38bdf8' }}>
+        <div className="dev-modal-overlay">
+          <div className="dev-modal-box" style={{ maxWidth: '480px' }}>
+            <h3 style={{ margin: '0 0 14px', fontSize: '18px', fontWeight: 900, color: '#0f172a' }}>
               تعديل بيانات الفاتورة الرسمية ({editInvoiceForm.invoice_number})
             </h3>
             <form onSubmit={handleSaveInvoice} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>رقم الفاتورة المرجعي</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>رقم الفاتورة المرجعي</label>
                 <input
                   type="text"
                   required
                   value={editInvoiceForm.invoice_number}
                   onChange={(e) => setEditInvoiceForm({ ...editInvoiceForm, invoice_number: e.target.value })}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#38bdf8', fontWeight: 800, boxSizing: 'border-box' }}
+                  className="dev-input-light"
+                  style={{ color: '#0369a1', fontWeight: 800 }}
                 />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>المبلغ الأصلي</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>المبلغ الأصلي</label>
                   <input
                     type="number"
                     step="0.01"
@@ -6939,12 +7302,12 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                       const disc = parseFloat(editInvoiceForm.discount_amount) || 0;
                       setEditInvoiceForm({ ...editInvoiceForm, amount: amt, net_amount: Math.max(0, amt - disc) });
                     }}
-                    style={{ width: '100%', padding: '8px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>الخصم</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الخصم</label>
                   <input
                     type="number"
                     step="0.01"
@@ -6954,39 +7317,41 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                       const amt = parseFloat(editInvoiceForm.amount) || 0;
                       setEditInvoiceForm({ ...editInvoiceForm, discount_amount: disc, net_amount: Math.max(0, amt - disc) });
                     }}
-                    style={{ width: '100%', padding: '8px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#10b981', boxSizing: 'border-box' }}
+                    className="dev-input-light"
+                    style={{ color: '#047857' }}
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>الصافي المدفوع</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>الصافي المدفوع</label>
                   <input
                     type="number"
                     step="0.01"
                     value={editInvoiceForm.net_amount}
                     onChange={(e) => setEditInvoiceForm({ ...editInvoiceForm, net_amount: parseFloat(e.target.value) || 0 })}
-                    style={{ width: '100%', padding: '8px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#38bdf8', fontWeight: 800, boxSizing: 'border-box' }}
+                    className="dev-input-light"
+                    style={{ color: '#1d4ed8', fontWeight: 800 }}
                   />
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>طريقة السداد</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>طريقة السداد</label>
                   <input
                     type="text"
                     value={editInvoiceForm.payment_method}
                     onChange={(e) => setEditInvoiceForm({ ...editInvoiceForm, payment_method: e.target.value })}
-                    style={{ width: '100%', padding: '8px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-input-light"
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '12px', color: '#94a3b8' }}>حالة الفاتورة</label>
+                  <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>حالة الفاتورة</label>
                   <select
                     value={editInvoiceForm.status}
                     onChange={(e) => setEditInvoiceForm({ ...editInvoiceForm, status: e.target.value })}
-                    style={{ width: '100%', padding: '8px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                    className="dev-select-light"
                   >
                     <option value="approved">معتمدة ومحصلة (Approved)</option>
                     <option value="pending">معلقة للمراجعة (Pending)</option>
@@ -6995,20 +7360,20 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', color: '#94a3b8' }}>ملاحظات الفاتورة</label>
+                <label style={{ fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>ملاحظات الفاتورة</label>
                 <textarea
                   rows={2}
                   value={editInvoiceForm.notes}
                   onChange={(e) => setEditInvoiceForm({ ...editInvoiceForm, notes: e.target.value })}
-                  style={{ width: '100%', padding: '8px', borderRadius: '8px', background: '#1e293b', border: '1px solid var(--dev-border)', color: '#fff', boxSizing: 'border-box' }}
+                  className="dev-input-light"
                 />
               </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
-                <button type="submit" style={{ flex: 1, background: '#10b981', color: '#fff', padding: '10px', borderRadius: '10px', fontWeight: 800, border: 'none', cursor: 'pointer' }}>
+                <button type="submit" className="dev-btn-primary" style={{ flex: 1, justifyContent: 'center' }}>
                   حفظ تعديل الفاتورة
                 </button>
-                <button type="button" onClick={() => setIsEditInvoiceModalOpen(false)} style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', padding: '10px 16px', borderRadius: '10px', border: 'none', cursor: 'pointer' }}>
+                <button type="button" onClick={() => setIsEditInvoiceModalOpen(false)} className="dev-modal-cancel-btn">
                   إلغاء
                 </button>
               </div>
@@ -7154,6 +7519,72 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
           </div>
         </div>
       )}
+      {/* ── مودال التعميمات المباشرة ولوحة الأوامر ومعاينة المؤسسة ── */}
+      <AnnouncementModal
+        isOpen={isAnnouncementModalOpen}
+        onClose={() => {
+          setIsAnnouncementModalOpen(false);
+          fetchData();
+        }}
+        companies={companies}
+        showToast={showToast}
+      />
+
+      <DeveloperCommandPalette
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        navItems={allNavItems}
+        companies={companies}
+        onSelectTab={(tabId) => setActiveTab(tabId)}
+        onSelectCompany={(comp) => {
+          setInspectorCompany(comp);
+        }}
+        onRunAction={(act) => {
+          if (act === 'open_create_company') setIsNewCompanyModalOpen(true);
+          if (act === 'open_announcements') setIsAnnouncementModalOpen(true);
+        }}
+      />
+
+      <CompanyInspectorDrawer
+        company={inspectorCompany}
+        onClose={() => setInspectorCompany(null)}
+        onGhostLogin={(comp) => {
+          setInspectorCompany(null);
+          handleGhostLogin(comp);
+        }}
+        onRenew={(comp) => {
+          setInspectorCompany(null);
+          setSelectedCompany(comp);
+          setRenewForm({ months: 12, amount: comp.plan_id === 'enterprise' ? 1450 : comp.plan_id === 'pro' ? 850 : 450, payment_method: 'instapay', notes: '' });
+          setIsRenewModalOpen(true);
+        }}
+        onChangePlan={(comp) => {
+          setInspectorCompany(null);
+          setSelectedPlanCompany(comp);
+          setIsPlanModalOpen(true);
+        }}
+        onToggleSuspend={(comp) => {
+          setInspectorCompany(null);
+          setSelectedCompany(comp);
+          setSuspendForm({
+            status: comp.status === 'suspended' ? 'active' : 'suspended',
+            suspension_reason: comp.suspension_reason || '',
+            custom_admin_msg: comp.custom_admin_msg || '',
+            custom_staff_msg: comp.custom_staff_msg || ''
+          });
+          setIsSuspendModalOpen(true);
+        }}
+        onOpenAndroidFleet={(comp) => {
+          setInspectorCompany(null);
+          setSelectedFleetCompany(comp);
+          setIsFleetModalOpen(true);
+        }}
+        onSendWhatsApp={(comp) => {
+          setInspectorCompany(null);
+          setActiveTab('whatsapp');
+          setWaDirectPhone(comp.phone || '');
+        }}
+      />
     </div>
   );
 }

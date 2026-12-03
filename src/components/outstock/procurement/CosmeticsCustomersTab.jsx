@@ -4,17 +4,10 @@ import {
   Search,
   Sparkles,
   Phone,
-  Calendar,
-  Building2,
-  Clock,
   History,
   X,
-  FileText,
   RefreshCw,
   ShoppingBag,
-  ExternalLink,
-  Tag,
-  Send,
   CheckSquare,
   Square
 } from 'lucide-react';
@@ -55,8 +48,8 @@ export default function CosmeticsCustomersTab({ showToast }) {
     setIsLoading(true);
     try {
       const [custRes, branchRes] = await Promise.all([
-        outstockGetCustomers({ 
-          category_scope: 'cosmetics', 
+        outstockGetCustomers({
+          category_scope: 'cosmetics',
           search: searchQuery,
           productSearch: productSearch
         }),
@@ -105,6 +98,15 @@ export default function CosmeticsCustomersTab({ showToast }) {
 
   // فلترة العملاء
   const filteredCustomers = useMemo(() => {
+    const getProductName = (p) => {
+      if (!p) return '';
+      if (typeof p === 'string') return p.trim();
+      if (typeof p === 'object') {
+        return String(p.name || p.medicationName || p.medication_name || p.title || '').trim();
+      }
+      return String(p).trim();
+    };
+
     let result = customers;
     if (selectedBranch !== 'all') {
       result = result.filter(c => String(c.primary_branch_id) === String(selectedBranch) || c.branch_name === selectedBranch);
@@ -115,14 +117,20 @@ export default function CosmeticsCustomersTab({ showToast }) {
         const name = String(c.full_name || c.name || '').toLowerCase();
         const phone = String(c.whatsapp_phone || c.phone || '').toLowerCase();
         const code = String(c.customer_code || '').toLowerCase();
-        const productsMatch = Array.isArray(c.requested_products) && c.requested_products.some(p => String(p).toLowerCase().includes(q));
+        const productsMatch = Array.isArray(c.requested_products) && c.requested_products.some(p => {
+          const pName = getProductName(p).toLowerCase();
+          return pName.includes(q);
+        });
         return name.includes(q) || phone.includes(q) || code.includes(q) || productsMatch;
       });
     }
     if (productSearch.trim()) {
       const pq = productSearch.toLowerCase().trim();
       result = result.filter(c => {
-        return Array.isArray(c.requested_products) && c.requested_products.some(p => String(p).toLowerCase().includes(pq));
+        return Array.isArray(c.requested_products) && c.requested_products.some(p => {
+          const pName = getProductName(p).toLowerCase();
+          return pName.includes(pq);
+        });
       });
     }
     return result;
@@ -479,22 +487,36 @@ export default function CosmeticsCustomersTab({ showToast }) {
                       <td style={{ padding: '12px 16px', maxWidth: '240px' }}>
                         {reqProducts.length > 0 ? (
                           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                            {reqProducts.slice(0, 3).map((prod, pIdx) => (
-                              <span
-                                key={pIdx}
-                                style={{
-                                  background: '#fdf2f8',
-                                  color: '#9d174d',
-                                  border: '1px solid #fbcfe8',
-                                  padding: '2px 7px',
-                                  borderRadius: '6px',
-                                  fontSize: '11px',
-                                  fontWeight: '700'
-                                }}
-                              >
-                                {prod}
-                              </span>
-                            ))}
+                            {reqProducts.slice(0, 3).map((prod, pIdx) => {
+                              const prodName = typeof prod === 'object' && prod !== null
+                                ? (prod.name || prod.medicationName || prod.medication_name || '')
+                                : String(prod || '');
+                              if (!prodName) return null;
+                              const prodStatus = typeof prod === 'object' && prod?.status ? prod.status : '';
+                              const isCosmetics = typeof prod === 'object' && prod?.itemType === 'cosmetics';
+
+                              return (
+                                <span
+                                  key={pIdx}
+                                  style={{
+                                    background: '#fdf2f8',
+                                    color: '#9d174d',
+                                    border: '1px solid #fbcfe8',
+                                    padding: '2px 7px',
+                                    borderRadius: '6px',
+                                    fontSize: '11px',
+                                    fontWeight: '700',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '3px'
+                                  }}
+                                  title={prodStatus ? `الحالة: ${prodStatus}` : undefined}
+                                >
+                                  {isCosmetics ? '💄 ' : ''}
+                                  {prodName}
+                                </span>
+                              );
+                            })}
                             {reqProducts.length > 3 && (
                               <span style={{ fontSize: '10.5px', color: '#64748b', alignSelf: 'center' }}>
                                 +{reqProducts.length - 3}
@@ -695,7 +717,11 @@ export default function CosmeticsCustomersTab({ showToast }) {
                             }}
                           >
                             <div>
-                              <strong style={{ color: '#0f172a' }}>{it.medication_name || it.medicationName || it.name}</strong>
+                              <strong style={{ color: '#0f172a' }}>
+                                {typeof it.medication_name === 'object' && it.medication_name !== null
+                                  ? (it.medication_name.name || it.medication_name.medicationName || '')
+                                  : String(it.medication_name || it.medicationName || it.name || '')}
+                              </strong>
                               {it.brand && <span style={{ color: '#9d174d', marginRight: '6px', fontSize: '11px' }}>({it.brand})</span>}
                             </div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>

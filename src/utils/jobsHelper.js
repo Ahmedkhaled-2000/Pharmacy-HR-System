@@ -238,7 +238,7 @@ export function isDualApprovalRequest(reqOrType, state = null) {
   const normType = normalizeRequestType(type);
 
   // 1. Check Higher Management double approval rules in state FIRST (Dynamic & Authoritative)
-  const rules = state?.approvalRules || [];
+  const rules = state?.approvalRules || state?.orgSettings?.approvalRules || [];
   if (Array.isArray(rules) && rules.length > 0) {
     // Specific rule match
     const matched = rules.find((r) => {
@@ -312,6 +312,46 @@ export function isDualApprovalRequest(reqOrType, state = null) {
   ];
 
   return defaultDualTypes.includes(normType);
+}
+
+/**
+ * Determines whether a request requires Higher Management (Admin) final approval
+ * under dynamic org approvalRules. Defaults to true unless explicitly configured reqAdmin: false.
+ */
+export function doesRequestRequireAdminApproval(reqOrType, state = null) {
+  if (!reqOrType) return true;
+  if (typeof reqOrType === 'object' && reqOrType !== null) {
+    if (reqOrType.submittedByBranchManager || reqOrType.targetApproval === 'admin_only' || reqOrType.isExceptional) {
+      return true;
+    }
+  }
+  const type = typeof reqOrType === 'string' ? reqOrType : reqOrType.type;
+  const normType = normalizeRequestType(type);
+  const rules = state?.approvalRules || state?.orgSettings?.approvalRules || [];
+
+  if (Array.isArray(rules) && rules.length > 0) {
+    if (normType === 'leave') {
+      const days = typeof reqOrType === 'object' ? parseFloat(reqOrType.daysCount || reqOrType.days || 1) : 1;
+      const leaveRuleId = days > 3 ? ['rule_leave_over_3_days', 'rule_long_leave'] : ['rule_leave'];
+      const leaveRule = rules.find(r => leaveRuleId.includes(r.id));
+      if (leaveRule) {
+        return leaveRule.reqAdmin !== false && leaveRule.requiresSuperAdmin !== false;
+      }
+    }
+    const matched = rules.find((r) => {
+      const rType = normalizeRequestType(r.requestType || r.id?.replace('rule_', ''));
+      return (
+        rType === normType ||
+        (normType === 'roster_edit' && (r.id === 'rule_roster_edit' || r.requestType === 'roster_update')) ||
+        (normType === 'forgotten_break' && r.id === 'rule_forgotten_break')
+      );
+    });
+    if (matched) {
+      return matched.reqAdmin !== false && matched.requiresSuperAdmin !== false;
+    }
+  }
+
+  return true;
 }
 
 /**

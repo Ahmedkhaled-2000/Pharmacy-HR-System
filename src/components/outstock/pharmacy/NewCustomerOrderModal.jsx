@@ -35,7 +35,9 @@ import {
   Zap,
   Smartphone,
   Clipboard,
-  Upload
+  Upload,
+  Stethoscope,
+  FileText
 } from 'lucide-react';
 import {
   outstockGetCustomers,
@@ -46,7 +48,8 @@ import {
   outstockGetBranchPermissions,
   broadcastOutstockLocalMessage,
   outstockScanPrescriptionAI,
-  outstockGetTransferSuggestions
+  outstockGetTransferSuggestions,
+  ensureValidOutstockToken
 } from '../../../utils/outstockApiClient';
 import MedicationAutocompleteInput from './MedicationAutocompleteInput';
 import AddMedicationModal from '../common/AddMedicationModal';
@@ -233,7 +236,7 @@ export default function NewCustomerOrderModal({
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
-    } catch {}
+    } catch { }
     return [];
   });
   const [deliveryType, setDeliveryType] = useState('branch_pickup'); // 'branch_pickup' | 'home_delivery' | 'other_branch_pickup'
@@ -284,14 +287,14 @@ export default function NewCustomerOrderModal({
           }
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     outstockGetEmployees(branchId)
       .then((res) => {
         if (isMounted && res?.success && Array.isArray(res.employees)) {
           setServerEmployees(res.employees);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
 
     outstockGetBranches()
       .then((res) => {
@@ -300,7 +303,7 @@ export default function NewCustomerOrderModal({
           setAvailableBranches(list);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
 
     return () => {
       isMounted = false;
@@ -719,7 +722,7 @@ export default function NewCustomerOrderModal({
                 }
               }
             })
-            .catch(() => {});
+            .catch(() => { });
         }
       }
 
@@ -1248,7 +1251,7 @@ export default function NewCustomerOrderModal({
       if (!it.itemType) {
         highlightAndScrollTo(
           `field-item-type-${i}`,
-          `يرجى تحديد نوع الصنف #${i + 1} (${it.medicationName || 'الصنف'}) (دوائي 💊 أو مستحضرات 💄) إجبارياً`
+          `يرجى تحديد نوع الصنف #${i + 1} (${it.medicationName || 'الصنف'}) (دواء 💊 أو مستلزمات 🩺 أو ورقيات 📄 أو مستحضرات 💄) إجبارياً`
         );
         return;
       }
@@ -1270,8 +1273,13 @@ export default function NewCustomerOrderModal({
 
     // حساب تصنيف الطلب التراكمي من تصنيفات البنود
     const hasCosmetics = validItems.some((it) => it.itemType === 'cosmetics');
+    const hasSupplies = validItems.some((it) => it.itemType === 'medical_supplies');
+    const hasPaperwork = validItems.some((it) => it.itemType === 'paperwork');
     const hasMeds = validItems.some((it) => it.itemType === 'medication');
-    const computedCategory = hasCosmetics && hasMeds ? 'mixed' : (hasCosmetics ? 'cosmetics' : 'medication');
+    const activeTypeCount = [hasCosmetics, hasSupplies, hasPaperwork, hasMeds].filter(Boolean).length;
+    const computedCategory = activeTypeCount > 1
+      ? 'mixed'
+      : (hasCosmetics ? 'cosmetics' : (hasSupplies ? 'medical_supplies' : (hasPaperwork ? 'paperwork' : 'medication')));
 
     setIsSubmitting(true);
     try {
@@ -1324,6 +1332,7 @@ export default function NewCustomerOrderModal({
       };
 
       const isEditMode = Boolean(editingOrder && editingOrder.id);
+      await ensureValidOutstockToken().catch(() => { });
       const res = isEditMode
         ? await outstockUpdateOrder(editingOrder.id, payload)
         : await outstockCreateOrder(payload);
@@ -1340,7 +1349,7 @@ export default function NewCustomerOrderModal({
           window.dispatchEvent(
             new CustomEvent(isEditMode ? 'outstock:order_updated' : 'outstock:order_created', { detail: orderData })
           );
-        } catch (_) {}
+        } catch (_) { }
 
         if (isEditMode) {
           onOrderUpdated?.(orderData);
@@ -1505,7 +1514,7 @@ export default function NewCustomerOrderModal({
                   }}
                 >
                   <Sparkles size={14} color="#0d9488" />
-                  <span>تصنيف الأصناف: حدد نوع كل صنف بالأسفل (💊 دواء / 💄 مستحضرات)</span>
+                  <span>تصنيف الأصناف: حدد نوع كل صنف بالأسفل (💊 دواء / 🩺 مستلزمات / 💄 مستحضرات)</span>
                 </span>
               </div>
 
@@ -2411,6 +2420,58 @@ export default function NewCustomerOrderModal({
                             >
                               <Pill size={12} />
                               <span>💊 دواء</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleItemChange(idx, 'itemType', 'medical_supplies');
+                                setErrorMsg('');
+                              }}
+                              disabled={it.isLocked}
+                              style={{
+                                padding: '3px 10px',
+                                borderRadius: '6px',
+                                fontSize: '11.5px',
+                                fontWeight: '800',
+                                cursor: it.isLocked ? 'not-allowed' : 'pointer',
+                                border: 'none',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                background: it.itemType === 'medical_supplies' ? '#0284c7' : 'transparent',
+                                color: it.itemType === 'medical_supplies' ? '#ffffff' : '#64748b',
+                                boxShadow: it.itemType === 'medical_supplies' ? '0 1px 3px rgba(2, 132, 199, 0.3)' : 'none',
+                                transition: 'all 0.15s ease'
+                              }}
+                            >
+                              <Stethoscope size={12} />
+                              <span>🩺 مستلزمات</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleItemChange(idx, 'itemType', 'paperwork');
+                                setErrorMsg('');
+                              }}
+                              disabled={it.isLocked}
+                              style={{
+                                padding: '3px 10px',
+                                borderRadius: '6px',
+                                fontSize: '11.5px',
+                                fontWeight: '800',
+                                cursor: it.isLocked ? 'not-allowed' : 'pointer',
+                                border: 'none',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                background: it.itemType === 'paperwork' ? '#d97706' : 'transparent',
+                                color: it.itemType === 'paperwork' ? '#ffffff' : '#64748b',
+                                boxShadow: it.itemType === 'paperwork' ? '0 1px 3px rgba(217, 119, 6, 0.3)' : 'none',
+                                transition: 'all 0.15s ease'
+                              }}
+                            >
+                              <FileText size={12} />
+                              <span>📄 ورقيات</span>
                             </button>
                             <button
                               type="button"

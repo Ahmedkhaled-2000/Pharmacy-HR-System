@@ -10,17 +10,42 @@ import SalaryIncreasesHub from './SalaryIncreasesHub';
 import EmployeeCredentialsModal from './EmployeeCredentialsModal';
 import { getActiveSecondment, formatSecondmentPeriodText } from '../../utils/secondmentEngine';
 
+// ⚡ مؤقت مركزي موحد للورديات النشطة (Single Heartbeat Ticker instead of 30+ setIntervals)
+const shiftHeartbeatSubscribers = new Set();
+let sharedShiftHeartbeatTimer = null;
+
+function subscribeToShiftHeartbeat(cb) {
+  shiftHeartbeatSubscribers.add(cb);
+  if (!sharedShiftHeartbeatTimer && shiftHeartbeatSubscribers.size > 0) {
+    sharedShiftHeartbeatTimer = setInterval(() => {
+      shiftHeartbeatSubscribers.forEach((fn) => {
+        try {
+          fn();
+        } catch {}
+      });
+    }, 1000);
+  }
+  return () => {
+    shiftHeartbeatSubscribers.delete(cb);
+    if (shiftHeartbeatSubscribers.size === 0 && sharedShiftHeartbeatTimer) {
+      clearInterval(sharedShiftHeartbeatTimer);
+      sharedShiftHeartbeatTimer = null;
+    }
+  };
+}
+
 const LiveShiftElapsedBadge = React.memo(function LiveShiftElapsedBadge({ empId, active, isEmpSuspended, getActiveElapsedStr, getActiveBreakStr }) {
   const [elapsed, setElapsed] = useState(() => (active && getActiveElapsedStr ? getActiveElapsedStr(empId) : '—'));
   const [breakStr, setBreakStr] = useState(() => (active && getActiveBreakStr ? getActiveBreakStr(empId) : null));
 
   useEffect(() => {
     if (!active) return;
-    const interval = setInterval(() => {
+    if (getActiveElapsedStr) setElapsed(getActiveElapsedStr(empId));
+    if (getActiveBreakStr) setBreakStr(getActiveBreakStr(empId));
+    return subscribeToShiftHeartbeat(() => {
       if (getActiveElapsedStr) setElapsed(getActiveElapsedStr(empId));
       if (getActiveBreakStr) setBreakStr(getActiveBreakStr(empId));
-    }, 1000);
-    return () => clearInterval(interval);
+    });
   }, [active, empId, getActiveElapsedStr, getActiveBreakStr]);
 
   if (isEmpSuspended) {
@@ -152,18 +177,33 @@ export default function EmployeeCardsGrid({
   const [expandedBranches, setExpandedBranches] = useState({});
 
   const toggleBranchCollapse = (bKey) => {
-    setExpandedBranches((prev) => {
-      const current = prev[bKey] !== undefined ? prev[bKey] : false;
-      return {
-        ...prev,
-        [bKey]: !current
-      };
+    React.startTransition(() => {
+      setExpandedBranches((prev) => {
+        const current = prev[bKey] !== undefined ? prev[bKey] : false;
+        return {
+          ...prev,
+          [bKey]: !current
+        };
+      });
     });
   };
 
   const branches = state.branches || [];
   const employees = state.employees || [];
   const empRequests = state.resignationRequests || [];
+
+  // ⚡ فهرسة سريعة للورديات الحية لمنع المسح الخطي داخل حلقة الموظفين
+  const activeShiftsLookupMap = useMemo(() => {
+    const map = new Map();
+    const raw = state.activeShifts || {};
+    Object.entries(raw).forEach(([key, shift]) => {
+      if (!shift) return;
+      if (key) map.set(String(key), shift);
+      if (shift.employeeId) map.set(String(shift.employeeId), shift);
+      if (shift.employeeCode) map.set(String(shift.employeeCode), shift);
+    });
+    return map;
+  }, [state.activeShifts]);
 
   const empRequestsMap = useMemo(() => {
     const map = new Map();
@@ -205,7 +245,7 @@ export default function EmployeeCardsGrid({
     const eDate = new Date(sDate);
     eDate.setDate(eDate.getDate() + nDays);
     const endDate = `${eDate.getFullYear()}-${String(eDate.getMonth() + 1).padStart(2, '0')}-${String(eDate.getDate()).padStart(2, '0')}`;
-    
+
     const today = parseDateStr(getRealTodayStr());
     const diffMs = eDate.getTime() - today.getTime();
     const remainingDays = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
@@ -283,11 +323,11 @@ export default function EmployeeCardsGrid({
         let belongs = false;
         if (activeMainTab === 'resigned') {
           belongs = (Array.isArray(emp.archivedBranchesDetails) && emp.archivedBranchesDetails.some((ab) => String(ab.branchId) === key)) ||
-                    (!isEmployeeActive(emp) && (String(emp.branchId) === key || emp.branchesDetails?.some((b) => String(b.branchId) === key)));
+            (!isEmployeeActive(emp) && (String(emp.branchId) === key || emp.branchesDetails?.some((b) => String(b.branchId) === key)));
         } else {
-          belongs = (String(emp.branchId) === key && (!emp.branchesDetails || !emp.branchesDetails.some((b) => String(b.branchId) === key && (b.status === 'cycle_terminated' || b.isTerminatedInCycle)))) || 
-                    emp.branchesDetails?.some((b) => String(b.branchId) === key && b.status !== 'cycle_terminated' && !b.isTerminatedInCycle) ||
-                    (activeSec && String(activeSec.targetBranchId) === key);
+          belongs = (String(emp.branchId) === key && (!emp.branchesDetails || !emp.branchesDetails.some((b) => String(b.branchId) === key && (b.status === 'cycle_terminated' || b.isTerminatedInCycle)))) ||
+            emp.branchesDetails?.some((b) => String(b.branchId) === key && b.status !== 'cycle_terminated' && !b.isTerminatedInCycle) ||
+            (activeSec && String(activeSec.targetBranchId) === key);
         }
         if (belongs) {
           if (!grouped[key]) grouped[key] = [];
@@ -376,53 +416,32 @@ export default function EmployeeCardsGrid({
         return;
       }
 
-      // Case A: Single-Branch Termination (Employee stays active in other branches, branch remains in grace period for current cycle)
+      // Case A: Single-Branch Termination (Clean Decoupling to Archived Branches for Payroll Grace)
       if (data.terminationScope === 'single_branch' && data.targetBranchId) {
         const termDate = data.terminationDate || new Date().toISOString().slice(0, 10);
         const termCycleMonth = getActivePayrollMonth(state.orgSettings, new Date(termDate + 'T12:00:00'));
         const termCycleRange = getCycleDateRange(termCycleMonth, state.orgSettings);
-        const todayStr = getRealTodayStr ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
         const activeCycleMonth = getActivePayrollMonth(state.orgSettings);
 
-        // هل انقضت دورة الإنهاء بالفعل؟ (مثال: تاريخ الإنهاء في دورة شهر سابق انتهت، والنظام حالياً في دورة جديدة)
-        const isCycleExpired = activeCycleMonth > termCycleMonth || todayStr > termCycleRange.endDate;
+        // الفصل المعماري الذري (Approach A): إزالة الفرع المنتهي فوراً وبشكل نهائي من قائمة الفروع النشطة
+        const targetBranchDetail = (targetEmp?.branchesDetails || []).find(
+          (b) => String(b.branchId) === String(data.targetBranchId)
+        );
+        const updatedBranchesDetails = (targetEmp?.branchesDetails || []).filter(
+          (b) => String(b.branchId) !== String(data.targetBranchId)
+        );
 
-        let updatedBranchesDetails;
-        if (isCycleExpired) {
-          // دورة الإنهاء انقضت بالفعل: إزالة الفرع فوراً وبشكل نهائي من قائمة الفروع الحالية
-          updatedBranchesDetails = (targetEmp?.branchesDetails || []).filter(
-            (b) => String(b.branchId) !== String(data.targetBranchId)
-          );
-        } else {
-          // دورة الإنهاء لا تزال جارية: وسم الفرع المنتهي بحالة cycle_terminated مع بقائه في branchesDetails حتى نهاية دورة الشهر
-          updatedBranchesDetails = (targetEmp?.branchesDetails || []).map((b) => {
-            if (String(b.branchId) === String(data.targetBranchId)) {
-              return {
-                ...b,
-                status: 'cycle_terminated',
-                isTerminatedInCycle: true,
-                terminationDate: termDate,
-                terminationReason: data.terminationReason || 'إنهاء خدمة من الفرع',
-                terminatedCycleMonth: termCycleMonth,
-                cycleEndDate: termCycleRange.endDate,
-                finalSettlement: data.settlement,
-                clearanceNotes: data.clearanceNotes || '',
-                signedClearanceDoc: data.signedClearanceDoc || null,
-                terminatedAt: new Date().toISOString()
-              };
-            }
-            return b;
-          });
-        }
-
-        // اختيار الفرع الأساسي الجديد من بين الفروع النشطة فعلياً (غير المنتهية)
-        const activeRemainingBranches = updatedBranchesDetails.filter((b) => b.status !== 'cycle_terminated');
-        const newPrimaryBranchId = activeRemainingBranches[0]?.branchId || targetEmp?.branchId || 'main';
-        const newPrimaryRate = activeRemainingBranches[0]?.salary || targetEmp?.salary;
+        // اختيار الفرع الأساسي الجديد من بين الفروع النشطة المتبقية
+        const newPrimaryBranchId = updatedBranchesDetails[0]?.branchId || (String(targetEmp?.branchId) !== String(data.targetBranchId) ? targetEmp?.branchId : 'main');
+        const newPrimaryRate = updatedBranchesDetails[0]?.salary || targetEmp?.salary;
 
         const branchArchiveRecord = {
           branchId: data.targetBranchId,
           branchName: data.targetBranchName || `فرع ${data.targetBranchId}`,
+          salary: targetBranchDetail?.salary || targetEmp?.salary || 0,
+          workHoursPerDay: targetBranchDetail?.workHoursPerDay || targetBranchDetail?.workHours || 8,
+          workDaysPerMonth: targetBranchDetail?.workDaysPerMonth || targetBranchDetail?.workDays || 26,
+          breakHours: targetBranchDetail?.breakHours || 0,
           terminationDate: termDate,
           terminationReason: data.terminationReason || 'إنهاء خدمة من الفرع',
           clearanceNotes: data.clearanceNotes || '',
@@ -430,6 +449,7 @@ export default function EmployeeCardsGrid({
           signedClearanceDoc: data.signedClearanceDoc || null,
           terminatedAt: new Date().toISOString(),
           terminatedCycleMonth: termCycleMonth,
+          payrollGraceCycle: termCycleMonth,
           cycleEndDate: termCycleRange.endDate
         };
 
@@ -1110,282 +1130,318 @@ export default function EmployeeCardsGrid({
               {/* Full Width Horizontal Rectangular Cards (Only visible when expanded) */}
               {isExpanded && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                {branchEmps.map((emp) => {
-                  const active =
-                    state.activeShifts?.[emp.id] ||
-                    state.activeShifts?.[String(emp.id)] ||
-                    (emp.code && state.activeShifts?.[emp.code]) ||
-                    (emp.code && state.activeShifts?.[String(emp.code)]) ||
-                    Object.values(state.activeShifts || {}).find(s =>
-                      s && (
-                        String(s.employeeId) === String(emp.id) ||
-                        (emp.code && (String(s.employeeId) === String(emp.code) || String(s.employeeCode) === String(emp.code)))
-                      )
-                    );
-                  const empIdStr = String(emp.id || '').trim();
-                  const empCodeStr = String(emp.code || '').trim();
-                  const empUserStr = String(emp.username || '').trim();
+                  {branchEmps.map((emp) => {
+                    const empIdStr = String(emp.id || '').trim();
+                    const empCodeStr = String(emp.code || '').trim();
+                    const empUserStr = String(emp.username || '').trim();
+                    const active = activeShiftsLookupMap.get(empIdStr) || (empCodeStr ? activeShiftsLookupMap.get(empCodeStr) : null) || null;
 
-                  // Resignation requests details (< 0.1ms fast-path lookup from pre-indexed Map)
-                  const empReqs = empRequestsMap.get(empIdStr) || (empCodeStr ? empRequestsMap.get(empCodeStr) : null) || (empUserStr ? empRequestsMap.get(empUserStr) : null) || [];
+                    // Resignation requests details (< 0.1ms fast-path lookup from pre-indexed Map)
+                    const empReqs = empRequestsMap.get(empIdStr) || (empCodeStr ? empRequestsMap.get(empCodeStr) : null) || (empUserStr ? empRequestsMap.get(empUserStr) : null) || [];
 
-                  const latestReq = empReqs[0];
-                  const hasApprovedWithdraw = latestReq && latestReq.type === 'withdraw' && (latestReq.adminStatus === 'approved' || latestReq.managerStatus === 'approved');
+                    const latestReq = empReqs[0];
+                    const hasApprovedWithdraw = latestReq && latestReq.type === 'withdraw' && (latestReq.adminStatus === 'approved' || latestReq.managerStatus === 'approved');
 
-                  let resStatusBadge = null;
+                    let resStatusBadge = null;
 
-                  const isArchivedInThisBranch = (emp.archivedBranchesDetails || []).some((ab) => String(ab.branchId) === String(branchKey));
-                  const branchArchiveRecord = (emp.archivedBranchesDetails || []).find((ab) => String(ab.branchId) === String(branchKey));
+                    const isArchivedInThisBranch = (emp.archivedBranchesDetails || []).some((ab) => String(ab.branchId) === String(branchKey));
+                    const branchArchiveRecord = (emp.archivedBranchesDetails || []).find((ab) => String(ab.branchId) === String(branchKey));
 
-                  if (emp.status === 'تم الاستقالة' || emp.is_active === false || (activeMainTab === 'resigned' && isArchivedInThisBranch)) {
-                    const reasonText = branchArchiveRecord?.terminationReason || emp.terminationReason || emp.suspension_reason || 'تم إنهاء الخدمة';
-                    const termDate = branchArchiveRecord?.terminationDate || emp.terminationDate || emp.resignationDate || emp.terminatedAt?.slice(0, 10);
-                    const settlementData = branchArchiveRecord?.finalSettlement || emp.finalSettlement;
+                    if (emp.status === 'تم الاستقالة' || emp.is_active === false || (activeMainTab === 'resigned' && isArchivedInThisBranch)) {
+                      const reasonText = branchArchiveRecord?.terminationReason || emp.terminationReason || emp.suspension_reason || 'تم إنهاء الخدمة';
+                      const termDate = branchArchiveRecord?.terminationDate || emp.terminationDate || emp.resignationDate || emp.terminatedAt?.slice(0, 10);
+                      const settlementData = branchArchiveRecord?.finalSettlement || emp.finalSettlement;
 
-                    resStatusBadge = (
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
-                        <span style={{ background: '#fee2e2', color: '#991b1b', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #fca5a5' }}>
-                          🔴 {isArchivedInThisBranch && isEmployeeActive(emp) ? 'إنهاء خدمة من هذا الفرع' : 'إنهاء الخدمة'}: {reasonText}
-                        </span>
-                        {termDate && (
-                          <span style={{ background: '#f1f5f9', color: '#475569', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', border: '1px solid #cbd5e1' }}>
-                            📅 تاريخ: {termDate}
+                      resStatusBadge = (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
+                          <span style={{ background: '#fee2e2', color: '#991b1b', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #fca5a5' }}>
+                            🔴 {isArchivedInThisBranch && isEmployeeActive(emp) ? 'إنهاء خدمة من هذا الفرع' : 'إنهاء الخدمة'}: {reasonText}
                           </span>
-                        )}
-                        {settlementData && (
-                          <span style={{ background: '#dcfce7', color: '#166534', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #86efac' }}>
-                            💰 صافي المخالصة: {fmt(settlementData.netSettlement || 0)} ج.م
-                          </span>
-                        )}
-                        {isArchivedInThisBranch && isEmployeeActive(emp) && (
-                          <span style={{ background: '#ecfdf5', color: '#047857', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #a7f3d0' }}>
-                            🟢 لا يزال على رأس العمل بالفروع الأخرى
-                          </span>
-                        )}
-                      </div>
-                    );
-                  } else if (!hasApprovedWithdraw && empReqs.length > 0) {
-                    const activeRes = empReqs.find((r) => r.type === 'resignation' && !r.isCancelled && r.adminStatus !== 'cancelled');
-                    if (activeRes) {
-                      if (activeRes.adminStatus === 'approved') {
-                        const { endDate, remainingDays } = getResignationNoticeDetails(activeRes.conditionsStartDate || activeRes.requestDate, activeRes.conditionsDaysRemaining);
-                        if (remainingDays > 0 && activeRes.employeeConditionStatus !== 'rejected') {
-                          resStatusBadge = (
-                            <div style={{ background: 'var(--warning-light, #fef3c7)', color: 'var(--warning-dark, #92400e)', padding: '4px 10px', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', marginTop: '6px', display: 'inline-block', border: '1px solid #fde68a' }}>
-                              ⏳ متبقي على إنهاء الخدمة: {remainingDays} يوم عمل (تاريخ الانتهاء: {endDate})
-                            </div>
-                          );
-                        }
-                      } else if (activeRes.adminStatus === 'pending') {
-                        resStatusBadge = (
-                          <div style={{ background: 'var(--primary-light, #e0f2fe)', color: 'var(--primary-dark, #0369a1)', padding: '4px 10px', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', marginTop: '6px', display: 'inline-block', border: '1px solid #bae6fd' }}>
-                            📝 استقالة قيد المراجعة
-                          </div>
-                        );
-                      }
-                    }
-                  }
-
-                  const isEmpTerminated = activeMainTab === 'resigned'
-                    ? (emp.status === 'تم الاستقالة' || emp.is_active === false || isArchivedInThisBranch)
-                    : (emp.status === 'تم الاستقالة' || emp.is_active === false);
-                  const isEmpSuspended = Boolean(emp.accountSuspended || emp.biometricSuspended || emp.punchDisabled || emp.status === 'معلق');
-
-                  let suspStatusBadge = null;
-                  if (isEmpSuspended && !isEmpTerminated) {
-                    suspStatusBadge = (
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
-                        <span style={{ background: '#fff1f2', color: '#be123c', padding: '3px 9px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #fda4af' }}>
-                          ⏸️ موقوف مؤقتاً وموقوفة بصمته: {emp.suspensionReason || 'إحالة فورية للتحقيق / إيقاف مؤقت'}
-                        </span>
-                        {emp.suspendedBy && (
-                          <span style={{ background: '#f8fafc', color: '#475569', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', border: '1px solid #cbd5e1' }}>
-                            الجهة: {emp.suspendedBy}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={emp.id}
-                      style={{
-                        background: 'var(--surface)',
-                        border: isEmpTerminated ? '1px solid var(--danger-border, #fca5a5)' : isEmpSuspended ? '1.5px solid #fda4af' : '1px solid var(--border)',
-                        borderRadius: '16px',
-                        padding: '18px 22px',
-                        display: 'flex',
-                        flexDirection: 'row',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: '16px',
-                        width: '100%',
-                        boxSizing: 'border-box',
-                        boxShadow: 'var(--shadow-sm)',
-                        transition: 'all 0.2s ease'
-                      }}
-                    >
-                      {/* Left Block: Avatar, Name, Title & Code */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '16px', minWidth: '260px', flex: 1 }}>
-                        <div
-                          className="emp-avatar-circle"
-                          style={{
-                            width: '52px',
-                            height: '52px',
-                            flexShrink: 0,
-                            opacity: isEmpTerminated ? 0.75 : 1,
-                            cursor: (emp.photoUrl || emp.photo) ? 'pointer' : 'default',
-                            transition: 'transform 0.15s ease'
-                          }}
-                          onClick={() => {
-                            if (emp.photoUrl || emp.photo) {
-                              setPreviewPhotoEmp(emp);
-                            }
-                          }}
-                          title={emp.photoUrl || emp.photo ? '🔍 انقر لمعاينة وتكبير صورة الموظف' : ''}
-                        >
-                          {emp.photoUrl || emp.photo ? (
-                            <img src={emp.photoUrl || emp.photo} alt={getEmpDisplayName(emp)} className="emp-img" />
-                          ) : (
-                            <span style={{ fontSize: '20px' }}>{getEmpDisplayName(emp).charAt(0)}</span>
+                          {termDate && (
+                            <span style={{ background: '#f1f5f9', color: '#475569', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', border: '1px solid #cbd5e1' }}>
+                              📅 تاريخ: {termDate}
+                            </span>
                           )}
-                        </div>
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                            <h3 style={{ margin: 0, fontFamily: 'Cairo', fontSize: '17px', color: isEmpTerminated ? 'var(--danger-dark, #dc2626)' : 'var(--text)' }}>
-                              {getEmpDisplayName(emp)}
-                            </h3>
-                            {emp.nickname && emp.nickname.trim() !== emp.name?.trim() && (
-                              <span style={{ fontSize: '11px', color: 'var(--muted)', background: 'var(--surface-muted)', padding: '1px 7px', borderRadius: '4px', border: '1px solid var(--border)' }} title="الاسم الرسمي الكامل">
-                                📋 {emp.name}
-                              </span>
-                            )}
-                            <span className="code-badge">كود: {emp.code}</span>
-                            {emp.devices && emp.devices.some((d) => d.status === 'pending') && (
-                              <span
-                                style={{
-                                  display: 'inline-flex',
-                                  width: '10px',
-                                  height: '10px',
-                                  backgroundColor: '#ef4444',
-                                  borderRadius: '50%',
-                                  boxShadow: '0 0 0 4px #fee2e2'
-                                }}
-                                title="يوجد طلب اعتماد جهاز قيد الانتظار"
-                              ></span>
-                            )}
-                            {emp.noMonthlySchedule && (
-                              <span style={{ background: '#ede9fe', color: '#6d28d9', border: '1px solid #c4b5fd', fontSize: '11px', fontWeight: 700, padding: '1px 7px', borderRadius: '4px', marginRight: '6px' }}>
-                                ⏱️ مواعيد متغيرة
-                              </span>
-                            )}
-                            {(() => {
-                              const sec = getActiveSecondment(emp.id, null, state);
-                              if (!sec) return null;
-                              return (
-                                <span
-                                  style={{
-                                    background: 'rgba(2, 132, 199, 0.15)',
-                                    color: '#0284c7',
-                                    border: '1px solid rgba(2, 132, 199, 0.35)',
-                                    fontSize: '11px',
-                                    fontWeight: 700,
-                                    padding: '2px 8px',
-                                    borderRadius: '6px',
-                                    marginRight: '6px',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '3px'
-                                  }}
-                                  title={`منتدب إلى: ${sec.targetBranchName} (${formatSecondmentPeriodText(sec)})`}
-                                >
-                                  🔀 منتدب: {sec.targetBranchName} ({sec.assignmentType === 'open_ended' ? 'مفتوح' : `حتى ${sec.endDate}`})
-                                </span>
-                              );
-                            })()}
-                          </div>
-                          <span style={{ color: 'var(--muted)', fontSize: '13px', display: 'block' }}>
-                            {emp.jobTitle} {emp.department ? ` · قسم: ${emp.department}` : ''} {(emp.phone || emp.phones?.[0]?.number) ? ` · 📞 ${emp.phone || emp.phones?.[0]?.number}` : ''}
-                          </span>
-                          {resStatusBadge}
-                          {suspStatusBadge}
-                        </div>
-                      </div>
-
-                      {/* Middle Block: Live Punch Clock Status (Only for active tab) */}
-                      {!isEmpTerminated ? (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: '220px' }}>
-                          <span className={`dot ${active ? (active.isPaused ? 'paused' : 'live') : isEmpSuspended ? 'paused' : ''}`}></span>
-                          <LiveShiftElapsedBadge
-                            empId={emp.id}
-                            active={active}
-                            isEmpSuspended={isEmpSuspended}
-                            getActiveElapsedStr={getActiveElapsedStr}
-                            getActiveBreakStr={getActiveBreakStr}
-                          />
-
-                          {active && (
-                            <div style={{ display: 'flex', gap: '6px' }}>
-                              {active.isPaused ? (
-                                <button className="btn btn-resume" style={{ padding: '6px 12px', fontSize: '12px' }} onClick={() => resumeShift(emp.id)}>
-                                  استئناف
-                                </button>
-                              ) : (
-                                <button className="btn btn-pause" style={{ padding: '6px 12px', fontSize: '12px' }} onClick={() => pauseShift(emp.id)}>
-                                  بريك
-                                </button>
-                              )}
-                              <button
-                                className="btn btn-stop"
-                                style={{ padding: '6px 12px', fontSize: '12px', opacity: stoppingEmpIds.has(emp.id) ? 0.6 : 1 }}
-                                disabled={stoppingEmpIds.has(emp.id)}
-                                onClick={() => handleStopShift(emp.id)}
-                              >
-                                {stoppingEmpIds.has(emp.id) ? 'جاري الإنهاء...' : 'إنهاء'}
-                              </button>
-                            </div>
+                          {settlementData && (
+                            <span style={{ background: '#dcfce7', color: '#166534', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #86efac' }}>
+                              💰 صافي المخالصة: {fmt(settlementData.netSettlement || 0)} ج.م
+                            </span>
                           )}
-                        </div>
-                      ) : (
-                        /* Middle Block for Resigned: Archive Summary snippet */
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12px', color: '#64748b', flexWrap: 'wrap' }}>
-                          <span style={{ background: '#f1f5f9', padding: '3px 8px', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                            📁 تاريخ الإنهاء: <strong>{branchArchiveRecord?.terminationDate || emp.terminationDate || emp.resignationDate || '—'}</strong>
-                          </span>
-                          {(branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc) && (
-                            <span
-                              onClick={() => {
-                                setDossierInitialTab('settlement');
-                                setDossierModalEmp({
-                                  ...emp,
-                                  signedClearanceDoc: branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc,
-                                  finalSettlement: branchArchiveRecord?.finalSettlement || emp.finalSettlement
-                                });
-                              }}
-                              style={{ background: '#dcfce7', color: '#166534', border: '1px solid #86efac', padding: '3px 8px', borderRadius: '6px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                              title="اضغط لفتح ومعاينة إخلاء الطرف الموقع"
-                            >
-                              <span>🟢</span> إخلاء طرف موقع
+                          {isArchivedInThisBranch && isEmployeeActive(emp) && (
+                            <span style={{ background: '#ecfdf5', color: '#047857', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #a7f3d0' }}>
+                              🟢 لا يزال على رأس العمل بالفروع الأخرى
                             </span>
                           )}
                         </div>
-                      )}
+                      );
+                    } else if (!hasApprovedWithdraw && empReqs.length > 0) {
+                      const activeRes = empReqs.find((r) => r.type === 'resignation' && !r.isCancelled && r.adminStatus !== 'cancelled');
+                      if (activeRes) {
+                        if (activeRes.adminStatus === 'approved') {
+                          const { endDate, remainingDays } = getResignationNoticeDetails(activeRes.conditionsStartDate || activeRes.requestDate, activeRes.conditionsDaysRemaining);
+                          if (remainingDays > 0 && activeRes.employeeConditionStatus !== 'rejected') {
+                            resStatusBadge = (
+                              <div style={{ background: 'var(--warning-light, #fef3c7)', color: 'var(--warning-dark, #92400e)', padding: '4px 10px', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', marginTop: '6px', display: 'inline-block', border: '1px solid #fde68a' }}>
+                                ⏳ متبقي على إنهاء الخدمة: {remainingDays} يوم عمل (تاريخ الانتهاء: {endDate})
+                              </div>
+                            );
+                          }
+                        } else if (activeRes.adminStatus === 'pending') {
+                          resStatusBadge = (
+                            <div style={{ background: 'var(--primary-light, #e0f2fe)', color: 'var(--primary-dark, #0369a1)', padding: '4px 10px', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', marginTop: '6px', display: 'inline-block', border: '1px solid #bae6fd' }}>
+                              📝 استقالة قيد المراجعة
+                            </div>
+                          );
+                        }
+                      }
+                    }
 
-                      {/* Action Buttons Group */}
-                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                        {/* 1. If Active: End of Service Button & Reactivate Button */}
+                    const isEmpTerminated = activeMainTab === 'resigned'
+                      ? (emp.status === 'تم الاستقالة' || emp.is_active === false || isArchivedInThisBranch)
+                      : (emp.status === 'تم الاستقالة' || emp.is_active === false);
+                    const isEmpSuspended = Boolean(emp.accountSuspended || emp.biometricSuspended || emp.punchDisabled || emp.status === 'معلق');
+
+                    let suspStatusBadge = null;
+                    if (isEmpSuspended && !isEmpTerminated) {
+                      suspStatusBadge = (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
+                          <span style={{ background: '#fff1f2', color: '#be123c', padding: '3px 9px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 'bold', border: '1px solid #fda4af' }}>
+                            ⏸️ موقوف مؤقتاً وموقوفة بصمته: {emp.suspensionReason || 'إحالة فورية للتحقيق / إيقاف مؤقت'}
+                          </span>
+                          {emp.suspendedBy && (
+                            <span style={{ background: '#f8fafc', color: '#475569', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', border: '1px solid #cbd5e1' }}>
+                              الجهة: {emp.suspendedBy}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={emp.id}
+                        style={{
+                          background: 'var(--surface)',
+                          border: isEmpTerminated ? '1px solid var(--danger-border, #fca5a5)' : isEmpSuspended ? '1.5px solid #fda4af' : '1px solid var(--border)',
+                          borderRadius: '16px',
+                          padding: '18px 22px',
+                          display: 'flex',
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '16px',
+                          width: '100%',
+                          boxSizing: 'border-box',
+                          boxShadow: 'var(--shadow-sm)',
+                          transition: 'all 0.2s ease'
+                        }}
+                      >
+                        {/* Left Block: Avatar, Name, Title & Code */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', minWidth: '260px', flex: 1 }}>
+                          <div
+                            className="emp-avatar-circle"
+                            style={{
+                              width: '52px',
+                              height: '52px',
+                              flexShrink: 0,
+                              opacity: isEmpTerminated ? 0.75 : 1,
+                              cursor: (emp.photoUrl || emp.photo) ? 'pointer' : 'default',
+                              transition: 'transform 0.15s ease'
+                            }}
+                            onClick={() => {
+                              if (emp.photoUrl || emp.photo) {
+                                setPreviewPhotoEmp(emp);
+                              }
+                            }}
+                            title={emp.photoUrl || emp.photo ? '🔍 انقر لمعاينة وتكبير صورة الموظف' : ''}
+                          >
+                            {emp.photoUrl || emp.photo ? (
+                              <img src={emp.photoUrl || emp.photo} alt={getEmpDisplayName(emp)} className="emp-img" />
+                            ) : (
+                              <span style={{ fontSize: '20px' }}>{getEmpDisplayName(emp).charAt(0)}</span>
+                            )}
+                          </div>
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                              <h3 style={{ margin: 0, fontFamily: 'Cairo', fontSize: '17px', color: isEmpTerminated ? 'var(--danger-dark, #dc2626)' : 'var(--text)' }}>
+                                {getEmpDisplayName(emp)}
+                              </h3>
+                              {emp.nickname && emp.nickname.trim() !== emp.name?.trim() && (
+                                <span style={{ fontSize: '11px', color: 'var(--muted)', background: 'var(--surface-muted)', padding: '1px 7px', borderRadius: '4px', border: '1px solid var(--border)' }} title="الاسم الرسمي الكامل">
+                                  📋 {emp.name}
+                                </span>
+                              )}
+                              <span className="code-badge">كود: {emp.code}</span>
+                              {emp.devices && emp.devices.some((d) => d.status === 'pending') && (
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    width: '10px',
+                                    height: '10px',
+                                    backgroundColor: '#ef4444',
+                                    borderRadius: '50%',
+                                    boxShadow: '0 0 0 4px #fee2e2'
+                                  }}
+                                  title="يوجد طلب اعتماد جهاز قيد الانتظار"
+                                ></span>
+                              )}
+                              {emp.noMonthlySchedule && (
+                                <span style={{ background: '#ede9fe', color: '#6d28d9', border: '1px solid #c4b5fd', fontSize: '11px', fontWeight: 700, padding: '1px 7px', borderRadius: '4px', marginRight: '6px' }}>
+                                  ⏱️ مواعيد متغيرة
+                                </span>
+                              )}
+                              {(() => {
+                                const sec = getActiveSecondment(emp.id, null, state);
+                                if (!sec) return null;
+                                return (
+                                  <span
+                                    style={{
+                                      background: 'rgba(2, 132, 199, 0.15)',
+                                      color: '#0284c7',
+                                      border: '1px solid rgba(2, 132, 199, 0.35)',
+                                      fontSize: '11px',
+                                      fontWeight: 700,
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      marginRight: '6px',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '3px'
+                                    }}
+                                    title={`منتدب إلى: ${sec.targetBranchName} (${formatSecondmentPeriodText(sec)})`}
+                                  >
+                                    🔀 منتدب: {sec.targetBranchName} ({sec.assignmentType === 'open_ended' ? 'مفتوح' : `حتى ${sec.endDate}`})
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            <span style={{ color: 'var(--muted)', fontSize: '13px', display: 'block' }}>
+                              {emp.jobTitle} {emp.department ? ` · قسم: ${emp.department}` : ''} {(emp.phone || emp.phones?.[0]?.number) ? ` · 📞 ${emp.phone || emp.phones?.[0]?.number}` : ''}
+                            </span>
+                            {resStatusBadge}
+                            {suspStatusBadge}
+                          </div>
+                        </div>
+
+                        {/* Middle Block: Live Punch Clock Status (Only for active tab) */}
                         {!isEmpTerminated ? (
-                          <>
-                            {isEmpSuspended && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: '220px' }}>
+                            <span className={`dot ${active ? (active.isPaused ? 'paused' : 'live') : isEmpSuspended ? 'paused' : ''}`}></span>
+                            <LiveShiftElapsedBadge
+                              empId={emp.id}
+                              active={active}
+                              isEmpSuspended={isEmpSuspended}
+                              getActiveElapsedStr={getActiveElapsedStr}
+                              getActiveBreakStr={getActiveBreakStr}
+                            />
+
+                            {active && (
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                {active.isPaused ? (
+                                  <button className="btn btn-resume" style={{ padding: '6px 12px', fontSize: '12px' }} onClick={() => resumeShift(emp.id)}>
+                                    استئناف
+                                  </button>
+                                ) : (
+                                  <button className="btn btn-pause" style={{ padding: '6px 12px', fontSize: '12px' }} onClick={() => pauseShift(emp.id)}>
+                                    بريك
+                                  </button>
+                                )}
+                                <button
+                                  className="btn btn-stop"
+                                  style={{ padding: '6px 12px', fontSize: '12px', opacity: stoppingEmpIds.has(emp.id) ? 0.6 : 1 }}
+                                  disabled={stoppingEmpIds.has(emp.id)}
+                                  onClick={() => handleStopShift(emp.id)}
+                                >
+                                  {stoppingEmpIds.has(emp.id) ? 'جاري الإنهاء...' : 'إنهاء'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          /* Middle Block for Resigned: Archive Summary snippet */
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12px', color: '#64748b', flexWrap: 'wrap' }}>
+                            <span style={{ background: '#f1f5f9', padding: '3px 8px', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
+                              📁 تاريخ الإنهاء: <strong>{branchArchiveRecord?.terminationDate || emp.terminationDate || emp.resignationDate || '—'}</strong>
+                            </span>
+                            {(branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc) && (
+                              <span
+                                onClick={() => {
+                                  setDossierInitialTab('settlement');
+                                  setDossierModalEmp({
+                                    ...emp,
+                                    signedClearanceDoc: branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc,
+                                    finalSettlement: branchArchiveRecord?.finalSettlement || emp.finalSettlement
+                                  });
+                                }}
+                                style={{ background: '#dcfce7', color: '#166534', border: '1px solid #86efac', padding: '3px 8px', borderRadius: '6px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                title="اضغط لفتح ومعاينة إخلاء الطرف الموقع"
+                              >
+                                <span>🟢</span> إخلاء طرف موقع
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Action Buttons Group */}
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                          {/* 1. If Active: End of Service Button & Reactivate Button */}
+                          {!isEmpTerminated ? (
+                            <>
+                              {isEmpSuspended && (
+                                <button
+                                  type="button"
+                                  className="btn btn-start"
+                                  onClick={() => handleReactivateAccountAndBiometric(emp)}
+                                  title="إعادة تنشيط البصمة وحساب الموظف ورفع الإيقاف المؤقت"
+                                  style={{
+                                    background: '#10b981',
+                                    color: '#fff',
+                                    fontWeight: 'bold',
+                                    fontSize: '12px',
+                                    padding: '6px 12px',
+                                    borderRadius: '8px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    boxShadow: '0 2px 5px rgba(16,185,129,0.25)'
+                                  }}
+                                >
+                                  <span>🟢</span> تنشيط البصمة والحساب
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={() => setTerminationModalEmp({ ...emp, currentSelectedBranchId: branchKey })}
+                                title="إنهاء الخدمة النهائي وتصفية الحساب"
+                                style={{
+                                  background: '#fef2f2',
+                                  color: '#991b1b',
+                                  border: '1px solid #fecaca',
+                                  fontWeight: 'bold',
+                                  fontSize: '12px',
+                                  padding: '6px 12px',
+                                  borderRadius: '8px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                              >
+                                <span>🛑</span> إنهاء الخدمة النهائي
+                              </button>
+                            </>
+                          ) : (
+                            /* 2. If Resigned: Rehire & Dossier Buttons */
+                            <>
                               <button
                                 type="button"
                                 className="btn btn-start"
-                                onClick={() => handleReactivateAccountAndBiometric(emp)}
-                                title="إعادة تنشيط البصمة وحساب الموظف ورفع الإيقاف المؤقت"
+                                onClick={() => openRehireModal(emp)}
+                                title="إعادة الموظف على رأس العمل وتحديد سعر الساعة"
                                 style={{
-                                  background: '#10b981',
+                                  background: '#059669',
                                   color: '#fff',
                                   fontWeight: 'bold',
                                   fontSize: '12px',
@@ -1393,193 +1449,147 @@ export default function EmployeeCardsGrid({
                                   borderRadius: '8px',
                                   display: 'flex',
                                   alignItems: 'center',
-                                  gap: '4px',
-                                  boxShadow: '0 2px 5px rgba(16,185,129,0.25)'
+                                  gap: '4px'
                                 }}
                               >
-                                <span>🟢</span> تنشيط البصمة والحساب
+                                <span>🔄</span> إعادة للعمل
                               </button>
-                            )}
 
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => setTerminationModalEmp({ ...emp, currentSelectedBranchId: branchKey })}
-                              title="إنهاء الخدمة النهائي وتصفية الحساب"
-                              style={{
-                                background: '#fef2f2',
-                                color: '#991b1b',
-                                border: '1px solid #fecaca',
-                                fontWeight: 'bold',
-                                fontSize: '12px',
-                                padding: '6px 12px',
-                                borderRadius: '8px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px'
-                              }}
-                            >
-                              <span>🛑</span> إنهاء الخدمة النهائي
-                            </button>
-                          </>
-                        ) : (
-                          /* 2. If Resigned: Rehire & Dossier Buttons */
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-start"
-                              onClick={() => openRehireModal(emp)}
-                              title="إعادة الموظف على رأس العمل وتحديد سعر الساعة"
-                              style={{
-                                background: '#059669',
-                                color: '#fff',
-                                fontWeight: 'bold',
-                                fontSize: '12px',
-                                padding: '6px 12px',
-                                borderRadius: '8px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px'
-                              }}
-                            >
-                              <span>🔄</span> إعادة للعمل
-                            </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={() => {
+                                  setDossierInitialTab('settlement');
+                                  setDossierModalEmp({
+                                    ...emp,
+                                    signedClearanceDoc: branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc,
+                                    finalSettlement: branchArchiveRecord?.finalSettlement || emp.finalSettlement
+                                  });
+                                }}
+                                title="فتح صفحة المخالصة المالية وإخلاء الطرف"
+                                style={{
+                                  background: '#fef3c7',
+                                  color: '#92400e',
+                                  border: '1px solid #fde68a',
+                                  fontWeight: 'bold',
+                                  fontSize: '12px',
+                                  padding: '6px 12px',
+                                  borderRadius: '8px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                              >
+                                <span>📥</span> إخلاء الطرف
+                              </button>
 
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => {
-                                setDossierInitialTab('settlement');
-                                setDossierModalEmp({
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={() => {
+                                  setDossierInitialTab('summary');
+                                  setDossierModalEmp(emp);
+                                }}
+                                title="فتح السجل الشامل لجميع بيانات وسجلات الموظف"
+                                style={{
+                                  background: '#e0f2fe',
+                                  color: '#0369a1',
+                                  border: '1px solid #bae6fd',
+                                  fontWeight: 'bold',
+                                  fontSize: '12px',
+                                  padding: '6px 12px',
+                                  borderRadius: '8px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                              >
+                                <span>📄</span> السجل الشامل
+                              </button>
+
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                onClick={() => setTerminationModalEmp({
                                   ...emp,
+                                  currentSelectedBranchId: branchKey,
                                   signedClearanceDoc: branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc,
                                   finalSettlement: branchArchiveRecord?.finalSettlement || emp.finalSettlement
-                                });
-                              }}
-                              title="فتح صفحة المخالصة المالية وإخلاء الطرف"
-                              style={{
-                                background: '#fef3c7',
-                                color: '#92400e',
-                                border: '1px solid #fde68a',
-                                fontWeight: 'bold',
-                                fontSize: '12px',
-                                padding: '6px 12px',
-                                borderRadius: '8px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px'
-                              }}
-                            >
-                              <span>📥</span> إخلاء الطرف
-                            </button>
+                                })}
+                                title="إعادة معاينة وطباعة المخالصة المالية"
+                              >
+                                🖨️
+                              </button>
+                            </>
+                          )}
 
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => {
-                                setDossierInitialTab('summary');
-                                setDossierModalEmp(emp);
-                              }}
-                              title="فتح السجل الشامل لجميع بيانات وسجلات الموظف"
-                              style={{
-                                background: '#e0f2fe',
-                                color: '#0369a1',
-                                border: '1px solid #bae6fd',
-                                fontWeight: 'bold',
-                                fontSize: '12px',
-                                padding: '6px 12px',
-                                borderRadius: '8px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px'
-                              }}
-                            >
-                              <span>📄</span> السجل الشامل
-                            </button>
-
-                            <button
-                              type="button"
+                          {emp.driveFolderUrl && (
+                            <a
+                              href={emp.driveFolderUrl}
+                              target="_blank"
+                              rel="noreferrer"
                               className="icon-btn"
-                              onClick={() => setTerminationModalEmp({
-                                ...emp,
-                                currentSelectedBranchId: branchKey,
-                                signedClearanceDoc: branchArchiveRecord?.signedClearanceDoc || emp.signedClearanceDoc,
-                                finalSettlement: branchArchiveRecord?.finalSettlement || emp.finalSettlement
-                              })}
-                              title="إعادة معاينة وطباعة المخالصة المالية"
+                              title="فتح مجلد Google Drive للموظف"
+                              style={{
+                                background: '#eff6ff',
+                                borderColor: '#bfdbfe',
+                                textDecoration: 'none',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center'
+                              }}
                             >
-                              🖨️
-                            </button>
-                          </>
-                        )}
-
-                        {emp.driveFolderUrl && (
-                          <a
-                            href={emp.driveFolderUrl}
-                            target="_blank"
-                            rel="noreferrer"
+                              📁
+                            </a>
+                          )}
+                          {/* 🗂️ زر أيقونة سجل الموظف الشامل 360° (بدون عنوان بجانبه) */}
+                          <button
+                            type="button"
                             className="icon-btn"
-                            title="فتح مجلد Google Drive للموظف"
+                            title="سجل الموظف الشامل 360° (الملف العام، البصمات، الجدول، الإجازات، السلف، الجزاءات، المكافآت)"
                             style={{
                               background: '#eff6ff',
-                              borderColor: '#bfdbfe',
-                              textDecoration: 'none',
+                              borderColor: '#93c5fd',
+                              color: '#1d4ed8',
+                              fontSize: '14px',
                               display: 'inline-flex',
                               alignItems: 'center',
-                              justifyContent: 'center'
+                              justifyContent: 'center',
+                              transition: 'all 0.2s ease'
+                            }}
+                            onClick={() => {
+                              setDossierInitialTab('summary');
+                              setDossierModalEmp(emp);
                             }}
                           >
-                            📁
-                          </a>
-                        )}
-                        {/* 🗂️ زر أيقونة سجل الموظف الشامل 360° (بدون عنوان بجانبه) */}
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="سجل الموظف الشامل 360° (الملف العام، البصمات، الجدول، الإجازات، السلف، الجزاءات، المكافآت)"
-                          style={{
-                            background: '#eff6ff',
-                            borderColor: '#93c5fd',
-                            color: '#1d4ed8',
-                            fontSize: '14px',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            transition: 'all 0.2s ease'
-                          }}
-                          onClick={() => {
-                            setDossierInitialTab('summary');
-                            setDossierModalEmp(emp);
-                          }}
-                        >
-                          🗂️
-                        </button>
-                        <button
-                          className="icon-btn"
-                          title="تفاصيل مفردات المرتب والبدلات التعاقدية"
-                          style={{
-                            background: '#ecfdf5',
-                            borderColor: '#a7f3d0',
-                            color: '#047857'
-                          }}
-                          onClick={() => setSelectedSalaryEmp(emp)}
-                        >
-                          💵
-                        </button>
-                        <button className="icon-btn" title="بطاقة الموظف والـ QR" onClick={() => openEmpCard(emp)}>
-                          🪪 QR
-                        </button>
-                        <button className="icon-btn" title="تعديل بيانات الموظف" onClick={() => openEditEmpModal(emp)}>
-                          ✏️
-                        </button>
-                        <button className="icon-btn danger" title="حذف الموظف نهائياً" onClick={() => handleDeleteEmp(emp.id)}>
-                          🗑️
-                        </button>
+                            🗂️
+                          </button>
+                          <button
+                            className="icon-btn"
+                            title="تفاصيل مفردات المرتب والبدلات التعاقدية"
+                            style={{
+                              background: '#ecfdf5',
+                              borderColor: '#a7f3d0',
+                              color: '#047857'
+                            }}
+                            onClick={() => setSelectedSalaryEmp(emp)}
+                          >
+                            💵
+                          </button>
+                          <button className="icon-btn" title="بطاقة الموظف والـ QR" onClick={() => openEmpCard(emp)}>
+                            🪪 QR
+                          </button>
+                          <button className="icon-btn" title="تعديل بيانات الموظف" onClick={() => openEditEmpModal(emp)}>
+                            ✏️
+                          </button>
+                          <button className="icon-btn danger" title="حذف الموظف نهائياً" onClick={() => handleDeleteEmp(emp.id)}>
+                            🗑️
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           );
@@ -1599,7 +1609,7 @@ export default function EmployeeCardsGrid({
       {/* ── MODAL 2: COMPREHENSIVE DOSSIER MODAL ── */}
       {dossierModalEmp && (
         <EmployeeComprehensiveDossierModal
-          emp={dossierModalEmp}
+          emp={(state?.employees || []).find((e) => String(e.id) === String(dossierModalEmp.id) || (dossierModalEmp.code && String(e.code) === String(dossierModalEmp.code))) || dossierModalEmp}
           state={state}
           setState={setState}
           saveState={saveState}

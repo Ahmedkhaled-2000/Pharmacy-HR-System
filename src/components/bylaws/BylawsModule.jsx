@@ -13,6 +13,7 @@ import { useUI } from '../../context/UIContext';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { canUserModifyOrExemptPenalties } from '../../utils/permissionUtils';
 import { getEmployeeDailyRate } from '../../utils/disciplinaryPenaltyEngine';
+import { nextDecisionRevision, buildWaivedIncidentFields, buildWaivedShiftFields } from '../../utils/penaltyDecisionHelpers';
 
 export default function BylawsModule({
   state,
@@ -62,7 +63,7 @@ export default function BylawsModule({
     try {
       const uStr = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
       if (uStr) return JSON.parse(uStr);
-    } catch {}
+    } catch { }
     return null;
   }, [currentEmpUser, currentEmpId, employees]);
 
@@ -241,7 +242,7 @@ export default function BylawsModule({
       const t = r.type;
       const st = r.subType;
       const idStr = String(r.id || '');
-      
+
       const isLateOrAttendance = (
         idStr.startsWith('req_late_inc_') ||
         idStr.startsWith('req_late_') ||
@@ -687,8 +688,8 @@ export default function BylawsModule({
         newRequest: objReq,
         empName: objectionTargetReq?.employeeName,
         branchName: objectionTargetReq?.branchName
-      })?.catch?.(() => {});
-    } catch {}
+      })?.catch?.(() => { });
+    } catch { }
   };
 
   const handleAdminApproveObjection = async (reqId) => {
@@ -712,25 +713,35 @@ export default function BylawsModule({
         if (isTarget) {
           empId = r.employeeId;
           ruleTitle = r.ruleTitle || r.reason;
+          const nowIso = new Date().toISOString();
           return {
             ...r,
             status: 'cancelled',
             isCancelled: true,
+            waived: true,
+            adminApproved: false,
+            isReactivated: false,
+            reactivatedAt: null,
+            decisionRevision: nextDecisionRevision(r),
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso,
             amount: 0,
             deductionMinutes: 0,
-            cancelledAt: new Date().toISOString(),
+            cancelledAt: nowIso,
+            waivedAt: nowIso,
             cancelledBy: 'الإدارة العليا',
             cancellationReason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
             objection: {
               ...(r.objection || {}),
               status: 'approved',
-              resolvedAt: new Date().toISOString()
+              resolvedAt: nowIso
             }
           };
         }
         return r;
       });
 
+      const objDate = updatedRequests.find((r) => r && String(r.id) === String(reqId))?.date;
       const updatedLateIncidents = (state.lateIncidents || []).map((inc) => {
         const incIdStr = String(inc.id);
         const isTarget =
@@ -740,41 +751,66 @@ export default function BylawsModule({
 
         if (isTarget) {
           if (!empId) empId = inc.employeeId;
+          const nowIso = new Date().toISOString();
           return {
             ...inc,
-            status: 'cancelled',
-            actionType: 'grace',
-            actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
-            deductionMinutes: 0,
-            deductionHours: 0,
-            penaltyAmount: 0,
-            isCancelled: true,
-            cancellationReason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
-            objection: {
-              ...(inc.objection || {}),
-              status: 'approved',
-              resolvedAt: new Date().toISOString()
-            }
+            ...buildWaivedIncidentFields({
+              reason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
+              nowIso,
+              revision: nextDecisionRevision(inc),
+              waiverSource: 'admin_objection_approval',
+              waiverLabel: '👔 إلغاء بقرار الإدارة (قبول تظلم)',
+              actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
+              objection: {
+                ...(inc.objection || {}),
+                status: 'approved',
+                resolvedAt: nowIso
+              }
+            })
           };
         }
         return inc;
       });
 
+      const updatedShifts = (state.shifts || []).map((s) => {
+        if (!s) return s;
+        const isTargetShift =
+          (empId && s.date === objDate && String(s.employeeId) === String(empId)) ||
+          updatedLateIncidents.some((inc) => inc && (inc.id === cleanId || inc.id === `late_inc_${cleanId}`) && inc.shiftId && String(inc.shiftId) === String(s.id));
+        if (isTargetShift) {
+          return {
+            ...s,
+            ...buildWaivedShiftFields({
+              reason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
+              nowIso: new Date().toISOString(),
+              revision: nextDecisionRevision(s),
+              prevStatusLabel: s.statusLabel
+            })
+          };
+        }
+        return s;
+      });
+
       // Automatically remove any corresponding deduction from adjustments
+      const deletedIds = new Set((state._deletedIds || []).map(String));
       const updatedAdjustments = (state.adjustments || []).filter((a) => {
         const aIdStr = String(a.id);
-        if (
+        const matchById =
           aIdStr === String(reqId) ||
           aIdStr === cleanId ||
           aIdStr === `adj_${reqId}` ||
           aIdStr === `adj_${cleanId}` ||
           aIdStr === `adj_penalty_${reqId}` ||
+          aIdStr === `adj_pen_${reqId}` ||
           aIdStr === `adj_disc_${reqId}` ||
           aIdStr === `adj_disc_${cleanId}` ||
           a.requestId === reqId ||
-          a.requestId === cleanId
-        ) return false;
-        if (empId && String(a.employeeId) === String(empId) && (a.type === 'penalty' || a.type === 'deduction') && (a.reason === ruleTitle || a.details === ruleTitle)) return false;
+          a.requestId === cleanId;
+        const matchByEmpRule = empId && String(a.employeeId) === String(empId) && (a.type === 'penalty' || a.type === 'deduction') && (a.reason === ruleTitle || a.details === ruleTitle);
+        if (matchById || matchByEmpRule) {
+          if (a.id) deletedIds.add(String(a.id));
+          return false;
+        }
         return true;
       });
 
@@ -782,10 +818,20 @@ export default function BylawsModule({
         ...state,
         requests: updatedRequests,
         lateIncidents: updatedLateIncidents,
-        adjustments: updatedAdjustments
+        shifts: updatedShifts,
+        adjustments: updatedAdjustments,
+        _deletedIds: Array.from(deletedIds)
       };
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState);
+      if (saveState) {
+        await saveState(updatedState, { entityType: 'requests', entityId: reqId, immediate: true, keepalive: true }, {
+          requests: updatedRequests,
+          lateIncidents: updatedLateIncidents,
+          shifts: updatedShifts,
+          adjustments: updatedAdjustments,
+          _deletedIds: updatedState._deletedIds
+        }, { immediate: true, keepalive: true });
+      }
 
       showToast?.('✅ تم قبول الاعتراض وإلغاء الخصم والجزاء اللائحي تلقائياً');
     };
@@ -808,16 +854,18 @@ export default function BylawsModule({
       return;
     }
     const cleanId = String(reqId).replace(/^(req_|obj_req_|obj_inc_|obj_adj_)/, '');
+    const nowIso = new Date().toISOString();
     const updatedRequests = (state.requests || []).map((r) => {
       const rIdStr = String(r.id);
       if (rIdStr === String(reqId) || rIdStr === cleanId || rIdStr === `req_${cleanId}` || r.penaltyId === reqId || r.penaltyId === cleanId) {
         return {
           ...r,
+          updatedAt: nowIso,
           objection: {
             ...(r.objection || {}),
             status: 'rejected',
             adminReply: reply || 'تمت مراجعة ودراسة الاعتراض وتثبيت الجزاء المالي وفق اللائحة',
-            resolvedAt: new Date().toISOString()
+            resolvedAt: nowIso
           }
         };
       }
@@ -830,11 +878,14 @@ export default function BylawsModule({
         return {
           ...inc,
           status: 'approved',
+          isCancelled: false,
+          waived: false,
+          updatedAt: nowIso,
           objection: {
             ...(inc.objection || {}),
             status: 'rejected',
             adminReply: reply || 'تمت مراجعة ودراسة الاعتراض وتثبيت الجزاء المالي وفق اللائحة',
-            resolvedAt: new Date().toISOString()
+            resolvedAt: nowIso
           }
         };
       }
@@ -843,7 +894,12 @@ export default function BylawsModule({
 
     const updatedState = { ...state, requests: updatedRequests, lateIncidents: updatedLateIncidents };
     if (setState) setState(updatedState);
-    if (saveState) await saveState(updatedState);
+    if (saveState) {
+      await saveState(updatedState, { entityType: 'lateIncidents', entityId: reqId, immediate: true, keepalive: true }, {
+        requests: updatedRequests,
+        lateIncidents: updatedLateIncidents
+      }, { immediate: true, keepalive: true });
+    }
 
     setAdminRejectReplyReq(null);
     setAdminRejectReplyText('');
@@ -926,7 +982,7 @@ export default function BylawsModule({
 
         const emp = employees.find((e) => e && String(e.id) === String(r.employeeId));
         const bObj = branches.find((b) => b && String(b.id) === String(r.branchId || emp?.branchId));
-        
+
         let amount = parseFloat(r.amount) || 0;
         if (!amount && (r.impactType || r.impactVal || r.deductionDays || r.penaltyDays)) {
           if (r.impactType === 'deduction_days' || r.deductionDays || r.penaltyDays) {
@@ -958,18 +1014,18 @@ export default function BylawsModule({
         const isPendingObjection =
           !isApprovedObjection &&
           (r.objection?.status === 'pending' ||
-           r.status === 'objection_pending' ||
-           (state.requests || []).some(
-             (req) =>
-               (req.type === 'penalty_objection' || req.type === 'objection') &&
-               req.status === 'pending' &&
-               (req.penaltyId === r.id || req.id === `obj_inc_${r.id}` || req.id === `obj_req_${r.id}`)
-           ));
+            r.status === 'objection_pending' ||
+            (state.requests || []).some(
+              (req) =>
+                (req.type === 'penalty_objection' || req.type === 'objection') &&
+                req.status === 'pending' &&
+                (req.penaltyId === r.id || req.id === `obj_inc_${r.id}` || req.id === `obj_req_${r.id}`)
+            ));
 
         // matching incident check
-        const matchingInc = isLateReq ? (state.lateIncidents || []).find(inc => 
-          String(inc.id) === cleanId || 
-          `req_${inc.id}` === idStr || 
+        const matchingInc = isLateReq ? (state.lateIncidents || []).find(inc =>
+          String(inc.id) === cleanId ||
+          `req_${inc.id}` === idStr ||
           (String(inc.employeeId) === String(r.employeeId) && inc.date === r.date && (!r.branchId || String(inc.branchId) === String(r.branchId)))
         ) : null;
 
@@ -1098,7 +1154,7 @@ export default function BylawsModule({
       if (!isLinkedToReq && (a.type === 'deduction' || a.type === 'penalty')) {
         const emp = employees.find((e) => e && String(e.id) === String(a.employeeId));
         const bObj = branches.find((b) => b && String(b.id) === String(a.branchId || emp?.branchId));
-        
+
         list.push({
           id: a.id,
           employeeId: a.employeeId,
@@ -2193,7 +2249,7 @@ export default function BylawsModule({
           showToast={showToast}
           userRole={userRole}
           currentEmpId={currentEmpId}
-          currentBranchId={currentBranchId}
+          currentBranchId={userRole === 'branch' ? currentBranchId : null}
           filterFn={filterFn}
           monthPicker={monthPicker}
           customFrom={customFrom}

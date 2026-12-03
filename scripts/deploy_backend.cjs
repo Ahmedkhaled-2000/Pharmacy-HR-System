@@ -8,6 +8,8 @@ const appDir = '/home/admin/hr-system';
 
 console.log('1. Uploading backend files to VPS...');
 execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/hr-backend.js ${host}:${userHome}/hr-backend.js`);
+execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/daily-summary-engine.js ${host}:${userHome}/daily-summary-engine.js`);
+execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/daily-summary-daemon.js ${host}:${userHome}/daily-summary-daemon.js`);
 execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/error-sentinel.js ${host}:${userHome}/error-sentinel.js`);
 execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/biometric-manager.js ${host}:${userHome}/biometric-manager.js`);
 execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/outstock-manager.js ${host}:${userHome}/outstock-manager.js`);
@@ -17,6 +19,8 @@ execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no server/saas-manager.js ${
 console.log('2. Copying into hr-backend-server docker container and restarting...');
 const cmds = [
   `cp ${userHome}/hr-backend.js ${appDir}/server/hr-backend.js 2>/dev/null || true`,
+  `cp ${userHome}/daily-summary-engine.js ${appDir}/server/daily-summary-engine.js 2>/dev/null || true`,
+  `cp ${userHome}/daily-summary-daemon.js ${appDir}/server/daily-summary-daemon.js 2>/dev/null || true`,
   `cp ${userHome}/error-sentinel.js ${appDir}/server/error-sentinel.js 2>/dev/null || true`,
   `cp ${userHome}/biometric-manager.js ${appDir}/server/biometric-manager.js 2>/dev/null || true`,
   `cp ${userHome}/outstock-manager.js ${appDir}/server/outstock-manager.js 2>/dev/null || true`,
@@ -24,6 +28,10 @@ const cmds = [
   `cp ${userHome}/saas-manager.js ${appDir}/server/saas-manager.js 2>/dev/null || true`,
   `sudo docker cp ${userHome}/hr-backend.js hr-backend-server:/app/server/hr-backend.js`,
   `sudo docker cp ${userHome}/hr-backend.js hr-backend-server:/app/hr-backend.js`,
+  `sudo docker cp ${userHome}/daily-summary-engine.js hr-backend-server:/app/server/daily-summary-engine.js`,
+  `sudo docker cp ${userHome}/daily-summary-engine.js hr-backend-server:/app/daily-summary-engine.js`,
+  `sudo docker cp ${userHome}/daily-summary-daemon.js hr-backend-server:/app/server/daily-summary-daemon.js`,
+  `sudo docker cp ${userHome}/daily-summary-daemon.js hr-backend-server:/app/daily-summary-daemon.js`,
   `sudo docker cp ${userHome}/error-sentinel.js hr-backend-server:/app/server/error-sentinel.js`,
   `sudo docker cp ${userHome}/error-sentinel.js hr-backend-server:/app/error-sentinel.js`,
   `sudo docker cp ${userHome}/biometric-manager.js hr-backend-server:/app/server/biometric-manager.js`,

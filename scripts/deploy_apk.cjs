@@ -11,10 +11,12 @@ if (!fs.existsSync(src)) {
 }
 
 const dests = [
+  path.join(rootDir, 'app-release.apk'),
   path.join(rootDir, 'pharma_employee_app.apk'),
   path.join(rootDir, 'pharma_employee_app_release_updated.apk'),
   path.join(rootDir, 'بوابة_الموظف_flutter.apk'),
   path.join(rootDir, 'pharmacy-employee-portal.apk'),
+  path.join(os.homedir(), 'Desktop', 'app-release.apk'),
   path.join(os.homedir(), 'Desktop', 'pharma_employee_app.apk'),
   path.join(os.homedir(), 'Desktop', 'بوابة_الموظف_flutter.apk'),
   path.join(rootDir, 'public', 'downloads', 'pharmacy-employee-portal.apk'),

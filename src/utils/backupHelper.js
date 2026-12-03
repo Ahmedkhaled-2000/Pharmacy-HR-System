@@ -64,49 +64,80 @@ export const pickBackupDirectory = async () => {
   }
 };
 
-// أخذ لقطة احتياطية تلقائية عند أي تعديل في البيانات
+let autoBackupDebounceTimer = null;
+let pendingBackupState = null;
+let pendingBackupTrigger = '';
+
+// أخذ لقطة احتياطية تلقائية عند أي تعديل في البيانات مع تجميع زمني ذكي (Debounced Non-Blocking Snapshot)
 export const saveAutoBackupOnModification = async (currentState, trigger = 'تعديل بيانات المنظومة') => {
   if (!isAutoBackupEnabled()) return;
   if (!currentState || typeof currentState !== 'object') return;
 
-  try {
-    const timestamp = Date.now();
-    const isoDate = new Date(timestamp).toISOString();
+  pendingBackupState = currentState;
+  pendingBackupTrigger = trigger;
 
-    const snapshot = {
-      id: `snap_${timestamp}`,
-      timestamp,
-      isoDate,
-      trigger,
-      stats: {
-        employeesCount: (currentState.employees || []).length,
-        requestsCount: (currentState.requests || []).length,
-        branchesCount: (currentState.branches || []).length,
-        logsCount: (currentState.logs || []).length
-      },
-      appState: currentState
+  if (autoBackupDebounceTimer) {
+    clearTimeout(autoBackupDebounceTimer);
+  }
+
+  // تجميع الحفظ التلقائي بفارق 4 ثوانٍ لمنع تجميد المعالج والـ I/O عند العمليات المتتالية
+  autoBackupDebounceTimer = setTimeout(() => {
+    autoBackupDebounceTimer = null;
+    const stateToSave = pendingBackupState;
+    const triggerToSave = pendingBackupTrigger;
+    pendingBackupState = null;
+    if (!stateToSave) return;
+
+    const doSnapshot = async () => {
+      try {
+        const timestamp = Date.now();
+        const isoDate = new Date(timestamp).toISOString();
+
+        const snapshot = {
+          id: `snap_${timestamp}`,
+          timestamp,
+          isoDate,
+          trigger: triggerToSave,
+          stats: {
+            employeesCount: (stateToSave.employees || []).length,
+            requestsCount: (stateToSave.requests || []).length,
+            branchesCount: (stateToSave.branches || []).length,
+            logsCount: (stateToSave.logs || []).length
+          },
+          appState: stateToSave
+        };
+
+        // 1. الحفظ في IndexedDB للقطات التلقائية
+        await saveBackupSnapshot(snapshot);
+
+        // 2. إذا كان المستخدم قد حدد مجلداً عبر File System Access API
+        if (activeDirectoryHandle) {
+          try {
+            const fileHandle = await activeDirectoryHandle.getFileHandle(`HR_AutoBackup_Live.json`, { create: true });
+            const writable = await fileHandle.createWritable();
+            await writable.write(JSON.stringify(snapshot, null, 2));
+            await writable.close();
+          } catch (fsErr) {
+            console.warn('[AutoBackup] FileSystem write skipped:', fsErr);
+          }
+        }
+
+        // إشعار الواجهة بتحديث سجل النسخ الاحتياطية
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('auto-backup-updated', { detail: snapshot }));
+        }
+      } catch (e) {
+        console.warn('[AutoBackup] Failed to take auto snapshot:', e);
+      }
     };
 
-    // 1. الحفظ في IndexedDB للقطات التلقائية
-    await saveBackupSnapshot(snapshot);
-
-    // 2. إذا كان المستخدم قد حدد مجلداً عبر File System Access API
-    if (activeDirectoryHandle) {
-      try {
-        const fileHandle = await activeDirectoryHandle.getFileHandle(`HR_AutoBackup_Live.json`, { create: true });
-        const writable = await fileHandle.createWritable();
-        await writable.write(JSON.stringify(snapshot, null, 2));
-        await writable.close();
-      } catch (fsErr) {
-        console.warn('[AutoBackup] FileSystem write skipped:', fsErr);
-      }
+    // التنفيذ في فترات خمول المتصفح (Idle Period) لمنع التأثير على سلاسة الـ UI
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      window.requestIdleCallback(() => doSnapshot(), { timeout: 4000 });
+    } else {
+      setTimeout(doSnapshot, 0);
     }
-
-    // إشعار الواجهة بتحديث سجل النسخ الاحتياطية
-    window.dispatchEvent(new CustomEvent('auto-backup-updated', { detail: snapshot }));
-  } catch (e) {
-    console.warn('[AutoBackup] Failed to take auto snapshot:', e);
-  }
+  }, 4000);
 };
 
 // تصدير نسخة احتياطية يدوية كاملة كملف JSON

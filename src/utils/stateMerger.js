@@ -3,6 +3,13 @@
  * دمج ذكي ثنائي وثلاثي الأطراف لحالات التطبيق لمنع مسح أو تداخل البيانات بين الأجهزة المتزامنة
  * مع دعم الحذف النهائي وحظر استرجاع الكيانات المحذوفة (Tombstone & Diff Deletion Tracking)
  */
+import {
+  PENALTY_TERMINAL_STATUSES,
+  compareDecisionAuthority,
+  getDecisionRevision,
+  isIncidentActivelyWaived as isSharedIncidentActivelyWaived,
+  isShiftActivelyWaived as isSharedShiftActivelyWaived
+} from './penaltyDecisionHelpers.js';
 
 // استخراج مفتاح فريد للعنصر
 export function getItemKey(item, fallbackPrefix = 'item') {
@@ -53,6 +60,11 @@ export function getItemTime(item) {
   const timeFields = [
     item.decided_at,
     item.decidedAt,
+    item.decisionUpdatedAt,
+    item.decision_updated_at,
+    item.adminArchivedAt,
+    item.adminUnarchivedAt,
+    item.scheduleUpdatedAt,
     item.approvedAt,
     item.rejectedAt,
     item.branchApprovedAt,
@@ -61,6 +73,13 @@ export function getItemTime(item) {
     item.managerRejectedAt,
     item.updatedAt,
     item.updated_at,
+    item.modifiedAt,
+    item.modified_at,
+    item.reactivatedAt,
+    item.reactivated_at,
+    item.waivedAt,
+    item.waived_at,
+    item.exemptedAt,
     item.reinstatedAt,
     item.terminatedAt,
     item.completed_at,
@@ -521,16 +540,41 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
   }
 
   // 1. معالجة وحسم سجلات السداد والمدفوعات للسلف
+  let mergedDeferralsLog = undefined;
+  const revertedPayIds = new Set();
+  if (Array.isArray(localItem.deferralsLog) || Array.isArray(remoteItem.deferralsLog)) {
+    const defMap = new Map();
+    [...(Array.isArray(remoteItem.deferralsLog) ? remoteItem.deferralsLog : []), ...(Array.isArray(localItem.deferralsLog) ? localItem.deferralsLog : [])]
+      .forEach((d) => {
+        if (d && typeof d === 'object') {
+          if (d.revertedAutoPaymentId) revertedPayIds.add(String(d.revertedAutoPaymentId));
+          const dk = d.id || `${d.fromMonth}_${d.toMonth}_${d.createdAt || ''}`;
+          defMap.set(dk, d);
+        }
+      });
+    mergedDeferralsLog = Array.from(defMap.values());
+  }
+
   let mergedPaymentsHistory = undefined;
   let mergedPaidAmount = undefined;
   if (Array.isArray(localItem.paymentsHistory) || Array.isArray(remoteItem.paymentsHistory) || localItem.paidAmount !== undefined || remoteItem.paidAmount !== undefined) {
     const pLocal = Array.isArray(localItem.paymentsHistory) ? localItem.paymentsHistory : [];
     const pRemote = Array.isArray(remoteItem.paymentsHistory) ? remoteItem.paymentsHistory : [];
     const payMap = new Map();
+    const deletedPayments = options.deletedIds instanceof Set ? options.deletedIds : null;
+    let removedDeletedPayment = false;
     [...pRemote, ...pLocal].forEach((p) => {
       if (p && typeof p === 'object') {
-        // Robust dedup key: prefer unique ID or month for auto deductions
-        const pKey = p.id || (p.month ? `auto_${p.month}_${p.amount}` : `${p.date}_${p.amount}_${p.paidAt || ''}`);
+        const pIdStr = p.id ? String(p.id) : '';
+        if ((deletedPayments && pIdStr && deletedPayments.has(pIdStr)) || (pIdStr && revertedPayIds.has(pIdStr))) {
+          removedDeletedPayment = true;
+          return;
+        }
+        // Robust dedup key: collapse equivalent auto-settlement entries for the same payroll month
+        const isAutoPay = p.type === 'payroll_auto' || p.type === 'auto_payroll' || pIdStr.startsWith('pay_auto_') || pIdStr.startsWith('auto_pay_');
+        const pKey = (isAutoPay && p.month)
+          ? `auto_month_${p.month}`
+          : (p.id || (p.month ? `auto_${p.month}_${p.amount}` : `${p.date}_${p.amount}_${p.paidAt || ''}`));
         payMap.set(pKey, p);
       }
     });
@@ -538,7 +582,7 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
     const totalAmt = parseFloat(localItem.amount || remoteItem.amount || localItem.totalAmount || remoteItem.totalAmount) || 0;
     const totalFromHistory = mergedPaymentsHistory.reduce((acc, p) => acc + (parseFloat(p.amount) || 0), 0);
 
-    if (mergedPaymentsHistory.length > 0) {
+    if (mergedPaymentsHistory.length > 0 || removedDeletedPayment) {
       mergedPaidAmount = totalAmt > 0 ? Math.min(totalAmt, totalFromHistory) : totalFromHistory;
     } else {
       const fallbackPaid = Math.max(parseFloat(localItem.paidAmount) || 0, parseFloat(remoteItem.paidAmount) || 0);
@@ -568,16 +612,72 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
     mergedDevices = Array.from(devMap.values());
   }
 
-  // 4. حسم التعارض العام بناءً على أحدث توقيت تعديل
+  // 4. حسم التعارض العام بناءً على رتب القرار المتزايدة ثم أحدث توقيت تعديل
   const localTime = getItemTime(localItem);
   const remoteTime = getItemTime(remoteItem);
+  const localRev = getDecisionRevision(localItem);
+  const remoteRev = getDecisionRevision(remoteItem);
+  const getScheduleAuthorityMs = (item) => {
+    if (!item || typeof item !== 'object') return 0;
+    let best = item.scheduleUpdatedAt ? (new Date(item.scheduleUpdatedAt).getTime() || 0) : 0;
+    if (Array.isArray(item.deferralsLog)) {
+      for (const d of item.deferralsLog) {
+        if (!d || typeof d !== 'object') continue;
+        const t = new Date(d.deferredAt || d.createdAt || 0).getTime() || 0;
+        if (t > best) best = t;
+      }
+    }
+    return best;
+  };
+  const localSchedMs = getScheduleAuthorityMs(localItem);
+  const remoteSchedMs = getScheduleAuthorityMs(remoteItem);
+  const localWinsBase = (localSchedMs !== remoteSchedMs && (localRev === remoteRev || (localSchedMs > 0 && remoteSchedMs === 0) || (remoteSchedMs > 0 && localSchedMs === 0)))
+    ? (localSchedMs > remoteSchedMs)
+    : (localRev !== remoteRev ? localRev > remoteRev : localTime > remoteTime);
 
-  let mergedBase = localTime > remoteTime
+  let mergedBase = localWinsBase
     ? { ...remoteItem, ...localItem }
     : { ...localItem, ...remoteItem };
 
+  if (remoteSchedMs > localSchedMs && Array.isArray(remoteItem.installmentSchedule)) {
+    mergedBase.installmentSchedule = remoteItem.installmentSchedule;
+    if (remoteItem.dueMonth) mergedBase.dueMonth = remoteItem.dueMonth;
+    if (remoteItem.firstInstallmentMonth !== undefined) mergedBase.firstInstallmentMonth = remoteItem.firstInstallmentMonth;
+    if (remoteItem.startMonth) mergedBase.startMonth = remoteItem.startMonth;
+    if (remoteItem.scheduleUpdatedAt) mergedBase.scheduleUpdatedAt = remoteItem.scheduleUpdatedAt;
+  } else if (localSchedMs > remoteSchedMs && Array.isArray(localItem.installmentSchedule)) {
+    mergedBase.installmentSchedule = localItem.installmentSchedule;
+    if (localItem.dueMonth) mergedBase.dueMonth = localItem.dueMonth;
+    if (localItem.firstInstallmentMonth !== undefined) mergedBase.firstInstallmentMonth = localItem.firstInstallmentMonth;
+    if (localItem.startMonth) mergedBase.startMonth = localItem.startMonth;
+    if (localItem.scheduleUpdatedAt) mergedBase.scheduleUpdatedAt = localItem.scheduleUpdatedAt;
+  }
+
+  if (mergedDeferralsLog !== undefined) mergedBase.deferralsLog = mergedDeferralsLog;
   if (mergedPaymentsHistory !== undefined) mergedBase.paymentsHistory = mergedPaymentsHistory;
-  if (mergedPaidAmount !== undefined) mergedBase.paidAmount = mergedPaidAmount;
+  if (mergedPaidAmount !== undefined) {
+    mergedBase.paidAmount = mergedPaidAmount;
+    const totalAmtCheck = parseFloat(mergedBase.amount || mergedBase.totalAmount) || 0;
+    if (totalAmtCheck > 0) {
+      mergedBase.remainingAmount = Math.max(0, totalAmtCheck - mergedPaidAmount);
+      if (mergedPaidAmount < totalAmtCheck && mergedBase.status === 'paid') {
+        mergedBase.status = mergedPaidAmount > 0 ? 'partial' : 'approved';
+        mergedBase.isPaid = false;
+      }
+    }
+  }
+  if (Array.isArray(mergedBase.installmentSchedule) && (revertedPayIds.size > 0 || mergedPaidAmount === 0)) {
+    const delSetForSched = options.deletedIds instanceof Set ? options.deletedIds : new Set();
+    mergedBase.installmentSchedule = mergedBase.installmentSchedule.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const pId = entry.paymentId ? String(entry.paymentId) : '';
+      const shouldReset = (pId && (revertedPayIds.has(pId) || delSetForSched.has(pId))) || mergedPaidAmount === 0;
+      if (!shouldReset) return entry;
+      const cleanEntry = { ...entry, paidAmount: 0, manualPaidAmount: 0, status: 'scheduled' };
+      delete cleanEntry.paymentId;
+      return cleanEntry;
+    });
+  }
   if (mergedBiometrics !== undefined) mergedBase.biometrics = mergedBiometrics;
   if (mergedDevices !== undefined) mergedBase.devices = mergedDevices;
 
@@ -598,14 +698,23 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
   }
 
   // 5. حماية حالة الاعتماد والرفض والسداد للطلبات من الارتداد لحالة معلقة (Terminal Decision Immunity)
-  const isReqType = ['req', 'leave', 'loan', 'swap', 'perm', 'res'].includes(options.prefix) ||
-    String(localItem.id || remoteItem.id || '').startsWith('req_') ||
-    String(localItem.id || remoteItem.id || '').startsWith('leave_') ||
-    String(localItem.id || remoteItem.id || '').startsWith('loan_') ||
-    String(localItem.id || remoteItem.id || '').startsWith('swap_') ||
-    String(localItem.id || remoteItem.id || '').startsWith('perm_') ||
-    String(localItem.id || remoteItem.id || '').startsWith('res_') ||
-    Boolean(localItem.requestType || remoteItem.requestType || localItem.employeeId || remoteItem.employeeId);
+  const itemIdStr = String(localItem.id || remoteItem.id || '');
+  const isNonRequestEntity = ['late_inc', 'shift', 'adj', 'emp', 'branch', 'notif', 'roster'].includes(options.prefix) ||
+    itemIdStr.startsWith('late_inc_') ||
+    itemIdStr.startsWith('shift_') ||
+    itemIdStr.startsWith('adj_') ||
+    itemIdStr.startsWith('emp_');
+
+  const isReqType = !isNonRequestEntity && (
+    ['req', 'leave', 'loan', 'swap', 'perm', 'res'].includes(options.prefix) ||
+    itemIdStr.startsWith('req_') ||
+    itemIdStr.startsWith('leave_') ||
+    itemIdStr.startsWith('loan_') ||
+    itemIdStr.startsWith('swap_') ||
+    itemIdStr.startsWith('perm_') ||
+    itemIdStr.startsWith('res_') ||
+    Boolean(localItem.requestType || remoteItem.requestType || localItem.employeeId || remoteItem.employeeId)
+  );
 
   if (isReqType) {
     const normalizeStatus = (s) => String(s || '').trim().toLowerCase();
@@ -613,75 +722,172 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
     const rStatus = normalizeStatus(remoteItem.status);
 
     // الحالات الباتة / المعتمدة والنهائية التي لا يجوز ارتدادها لمعلق (Terminal Immunity)
-    const TERMINAL_STATUSES = ['approved', 'rejected', 'paid', 'partial', 'cancelled', 'waived', 'completed'];
-    const isLocalTerminal = TERMINAL_STATUSES.includes(lStatus) || localItem.adminApproved === true;
-    const isRemoteTerminal = TERMINAL_STATUSES.includes(rStatus) || remoteItem.adminApproved === true;
+    const isLocalTerminal = PENALTY_TERMINAL_STATUSES.includes(lStatus) || localItem.adminApproved === true || localItem.isCancelled === true || localItem.waived === true;
+    const isRemoteTerminal = PENALTY_TERMINAL_STATUSES.includes(rStatus) || remoteItem.adminApproved === true || remoteItem.isCancelled === true || remoteItem.waived === true;
+    const isPoisonedBranchSelfApproval = (item) => Boolean(
+      item &&
+      item.adminApproved === true &&
+      (
+        item.submittedByBranchManager === true ||
+        item.targetApproval === 'admin_only' ||
+        item.isExceptional === true ||
+        String(item.id || '').startsWith('perm_exc_')
+      ) &&
+      (item.approvedBy === 'مدير الفرع' || item.approverRole === 'branch')
+    );
 
     if (isLocalTerminal && !isRemoteTerminal) {
-      // المحلي اتخذ قراراً نهائياً بينما السحابة ما زالت معلقة -> القرار المحلي يكسب دائماً
-      mergedBase.status = localItem.status;
-      mergedBase.adminApproved = localItem.adminApproved !== undefined ? localItem.adminApproved : (lStatus === 'approved');
-      if (localItem.branchApproved !== undefined) mergedBase.branchApproved = localItem.branchApproved;
-      if (localItem.branchDecision !== undefined) mergedBase.branchDecision = localItem.branchDecision;
-      if (localItem.branchRejected !== undefined) mergedBase.branchRejected = localItem.branchRejected;
-      if (localItem.branchApprovedAt) mergedBase.branchApprovedAt = localItem.branchApprovedAt;
-      if (localItem.branchRejectedAt) mergedBase.branchRejectedAt = localItem.branchRejectedAt;
-      if (localItem.rejectionReason) mergedBase.rejectionReason = localItem.rejectionReason;
-      if (localItem.rejectedAt) mergedBase.rejectedAt = localItem.rejectedAt;
-      if (localItem.rejectedBy) mergedBase.rejectedBy = localItem.rejectedBy;
-      if (localItem.approvedAt) mergedBase.approvedAt = localItem.approvedAt;
-      if (localItem.approvedBy) mergedBase.approvedBy = localItem.approvedBy;
-      if (localItem.decided_at) mergedBase.decided_at = localItem.decided_at;
-      if (localItem.decided_by) mergedBase.decided_by = localItem.decided_by;
-      if (localItem.decision_reason) mergedBase.decision_reason = localItem.decision_reason;
-      mergedBase.updatedAt = localItem.updatedAt || localItem.approvedAt || localItem.rejectedAt || new Date().toISOString();
+      const serverRevertedHigherRev = remoteRev > localRev && rStatus === 'pending_admin';
+      if (serverRevertedHigherRev || isPoisonedBranchSelfApproval(localItem)) {
+        // السيرفر أبطل اعتماداً غير مصرح به أو أعاد الطلب بقرار أعلى رتبة -> استعادة حالة السيرفر المعلقة
+        mergedBase.status = remoteItem.status || 'pending_admin';
+        mergedBase.adminApproved = Boolean(remoteItem.adminApproved);
+        mergedBase.decisionRevision = Math.max(localRev, remoteRev);
+        mergedBase.decisionUpdatedAt = remoteItem.decisionUpdatedAt || mergedBase.decisionUpdatedAt;
+        mergedBase.approvedAt = remoteItem.approvedAt ?? null;
+        mergedBase.approvedBy = remoteItem.approvedBy ?? null;
+        mergedBase.approverRole = remoteItem.approverRole ?? null;
+        mergedBase.approverId = remoteItem.approverId ?? null;
+        mergedBase.branchAutoApprovedByAdmin = Boolean(remoteItem.branchAutoApprovedByAdmin);
+        mergedBase.updatedAt = remoteItem.updatedAt || remoteItem.decisionUpdatedAt || new Date().toISOString();
+      } else {
+        // المحلي اتخذ قراراً نهائياً بينما السحابة ما زالت معلقة -> القرار المحلي يكسب دائماً
+        mergedBase.status = localItem.status;
+        mergedBase.adminApproved = localItem.adminApproved !== undefined ? localItem.adminApproved : ['approved', 'modified', 'overridden'].includes(lStatus);
+        if (localItem.decisionRevision !== undefined) mergedBase.decisionRevision = localItem.decisionRevision;
+        if (localItem.decisionUpdatedAt) mergedBase.decisionUpdatedAt = localItem.decisionUpdatedAt;
+        if (localItem.branchApproved !== undefined) mergedBase.branchApproved = localItem.branchApproved;
+        if (localItem.branchDecision !== undefined) mergedBase.branchDecision = localItem.branchDecision;
+        if (localItem.branchRejected !== undefined) mergedBase.branchRejected = localItem.branchRejected;
+        if (localItem.branchApprovedAt || remoteItem.branchApprovedAt) mergedBase.branchApprovedAt = localItem.branchApprovedAt || remoteItem.branchApprovedAt;
+        if (localItem.branchRejectedAt || remoteItem.branchRejectedAt) mergedBase.branchRejectedAt = localItem.branchRejectedAt || remoteItem.branchRejectedAt;
+        if (localItem.branchSubmittedAt || remoteItem.branchSubmittedAt) mergedBase.branchSubmittedAt = localItem.branchSubmittedAt || remoteItem.branchSubmittedAt;
+        if (localItem.branchApproverName || remoteItem.branchApproverName) mergedBase.branchApproverName = localItem.branchApproverName || remoteItem.branchApproverName;
+        if (localItem.branchApproverRole || remoteItem.branchApproverRole) mergedBase.branchApproverRole = localItem.branchApproverRole || remoteItem.branchApproverRole;
+        if (localItem.branchAutoApprovedByAdmin !== undefined) mergedBase.branchAutoApprovedByAdmin = localItem.branchAutoApprovedByAdmin;
+        if (localItem.rejectionReason) mergedBase.rejectionReason = localItem.rejectionReason;
+        if (localItem.rejectedAt) mergedBase.rejectedAt = localItem.rejectedAt;
+        if (localItem.rejectedBy) mergedBase.rejectedBy = localItem.rejectedBy;
+        if (localItem.approvedAt) mergedBase.approvedAt = localItem.approvedAt;
+        if (localItem.approvedBy) mergedBase.approvedBy = localItem.approvedBy;
+        if (localItem.decided_at) mergedBase.decided_at = localItem.decided_at;
+        if (localItem.decided_by) mergedBase.decided_by = localItem.decided_by;
+        if (localItem.decision_reason) mergedBase.decision_reason = localItem.decision_reason;
+        mergedBase.updatedAt = localItem.updatedAt || localItem.approvedAt || localItem.rejectedAt || new Date().toISOString();
+      }
     } else if (isRemoteTerminal && !isLocalTerminal) {
-      // السحابة اتخذت قراراً نهائياً بينما المحلي ما زال معلقاً -> قرار السحابة يكسب دائماً
-      mergedBase.status = remoteItem.status;
-      if (remoteItem.adminApproved !== undefined) mergedBase.adminApproved = remoteItem.adminApproved;
-      if (remoteItem.branchApproved !== undefined) mergedBase.branchApproved = remoteItem.branchApproved;
-      if (remoteItem.branchDecision !== undefined) mergedBase.branchDecision = remoteItem.branchDecision;
-      if (remoteItem.branchRejected !== undefined) mergedBase.branchRejected = remoteItem.branchRejected;
-      if (remoteItem.branchApprovedAt) mergedBase.branchApprovedAt = remoteItem.branchApprovedAt;
-      if (remoteItem.branchRejectedAt) mergedBase.branchRejectedAt = remoteItem.branchRejectedAt;
-      if (remoteItem.rejectionReason) mergedBase.rejectionReason = remoteItem.rejectionReason;
-      if (remoteItem.rejectedAt) mergedBase.rejectedAt = remoteItem.rejectedAt;
-      if (remoteItem.rejectedBy) mergedBase.rejectedBy = remoteItem.rejectedBy;
-      if (remoteItem.approvedAt) mergedBase.approvedAt = remoteItem.approvedAt;
-      if (remoteItem.approvedBy) mergedBase.approvedBy = remoteItem.approvedBy;
-      if (remoteItem.decided_at) mergedBase.decided_at = remoteItem.decided_at;
-      if (remoteItem.decided_by) mergedBase.decided_by = remoteItem.decided_by;
-      if (remoteItem.decision_reason) mergedBase.decision_reason = remoteItem.decision_reason;
-      mergedBase.updatedAt = remoteItem.updatedAt || remoteItem.approvedAt || remoteItem.rejectedAt || new Date().toISOString();
+      const localRevertedHigherRev = localRev > remoteRev && lStatus === 'pending_admin';
+      if (localRevertedHigherRev || isPoisonedBranchSelfApproval(remoteItem)) {
+        mergedBase.status = localItem.status || 'pending_admin';
+        mergedBase.adminApproved = Boolean(localItem.adminApproved);
+        mergedBase.decisionRevision = Math.max(localRev, remoteRev);
+        mergedBase.decisionUpdatedAt = localItem.decisionUpdatedAt || mergedBase.decisionUpdatedAt;
+        mergedBase.approvedAt = localItem.approvedAt ?? null;
+        mergedBase.approvedBy = localItem.approvedBy ?? null;
+        mergedBase.approverRole = localItem.approverRole ?? null;
+        mergedBase.approverId = localItem.approverId ?? null;
+        mergedBase.branchAutoApprovedByAdmin = Boolean(localItem.branchAutoApprovedByAdmin);
+        mergedBase.updatedAt = localItem.updatedAt || localItem.decisionUpdatedAt || new Date().toISOString();
+      } else {
+        // السحابة اتخذت قراراً نهائياً بينما المحلي ما زال معلقاً -> قرار السحابة يكسب دائماً
+        mergedBase.status = remoteItem.status;
+        if (remoteItem.adminApproved !== undefined) mergedBase.adminApproved = remoteItem.adminApproved;
+        if (remoteItem.decisionRevision !== undefined) mergedBase.decisionRevision = remoteItem.decisionRevision;
+        if (remoteItem.decisionUpdatedAt) mergedBase.decisionUpdatedAt = remoteItem.decisionUpdatedAt;
+        if (remoteItem.branchApproved !== undefined) mergedBase.branchApproved = remoteItem.branchApproved;
+        if (remoteItem.branchDecision !== undefined) mergedBase.branchDecision = remoteItem.branchDecision;
+        if (remoteItem.branchRejected !== undefined) mergedBase.branchRejected = remoteItem.branchRejected;
+        if (remoteItem.branchApprovedAt || localItem.branchApprovedAt) mergedBase.branchApprovedAt = remoteItem.branchApprovedAt || localItem.branchApprovedAt;
+        if (remoteItem.branchRejectedAt || localItem.branchRejectedAt) mergedBase.branchRejectedAt = remoteItem.branchRejectedAt || localItem.branchRejectedAt;
+        if (remoteItem.branchSubmittedAt || localItem.branchSubmittedAt) mergedBase.branchSubmittedAt = remoteItem.branchSubmittedAt || localItem.branchSubmittedAt;
+        if (remoteItem.branchApproverName || localItem.branchApproverName) mergedBase.branchApproverName = remoteItem.branchApproverName || localItem.branchApproverName;
+        if (remoteItem.branchApproverRole || localItem.branchApproverRole) mergedBase.branchApproverRole = remoteItem.branchApproverRole || localItem.branchApproverRole;
+        if (remoteItem.branchAutoApprovedByAdmin !== undefined) mergedBase.branchAutoApprovedByAdmin = remoteItem.branchAutoApprovedByAdmin;
+        if (remoteItem.rejectionReason) mergedBase.rejectionReason = remoteItem.rejectionReason;
+        if (remoteItem.rejectedAt) mergedBase.rejectedAt = remoteItem.rejectedAt;
+        if (remoteItem.rejectedBy) mergedBase.rejectedBy = remoteItem.rejectedBy;
+        if (remoteItem.approvedAt) mergedBase.approvedAt = remoteItem.approvedAt;
+        if (remoteItem.approvedBy) mergedBase.approvedBy = remoteItem.approvedBy;
+        if (remoteItem.decided_at) mergedBase.decided_at = remoteItem.decided_at;
+        if (remoteItem.decided_by) mergedBase.decided_by = remoteItem.decided_by;
+        if (remoteItem.decision_reason) mergedBase.decision_reason = remoteItem.decision_reason;
+        mergedBase.updatedAt = remoteItem.updatedAt || remoteItem.approvedAt || remoteItem.rejectedAt || new Date().toISOString();
+      }
     } else if (isLocalTerminal && isRemoteTerminal) {
-      // كلاهما قرارات نهائية (مثلاً أحدهما وافق والآخر رفض أو سدد) -> القرار الأحدث زمنياً يحسم
-      const lDecidedTime = Math.max(
-        getItemTime(localItem.decided_at),
-        getItemTime(localItem.approvedAt),
-        getItemTime(localItem.rejectedAt),
-        getItemTime(localItem.updatedAt)
-      );
-      const rDecidedTime = Math.max(
-        getItemTime(remoteItem.decided_at),
-        getItemTime(remoteItem.approvedAt),
-        getItemTime(remoteItem.rejectedAt),
-        getItemTime(remoteItem.updatedAt)
-      );
-      const winner = lDecidedTime >= rDecidedTime ? localItem : remoteItem;
+      // كلاهما قرارات نهائية (مثلاً أحدهما وافق والآخر رفض أو ألغى أو أعاد التفعيل)
+      // يتم الحسم أولاً بالرتبة المتزايدة (decisionRevision) ثم بأحدث طابع زمني
+      const auth = compareDecisionAuthority(localItem, remoteItem);
+      const winner = auth.winner === 'remote' ? remoteItem : localItem;
+      const wStatus = normalizeStatus(winner.status);
       mergedBase.status = winner.status;
-      if (winner.adminApproved !== undefined) mergedBase.adminApproved = winner.adminApproved;
+      if (winner.decisionRevision !== undefined) mergedBase.decisionRevision = winner.decisionRevision;
+      if (winner.decisionUpdatedAt) mergedBase.decisionUpdatedAt = winner.decisionUpdatedAt;
+      mergedBase.adminApproved = winner.adminApproved !== undefined
+        ? winner.adminApproved
+        : (wStatus === 'approved' || wStatus === 'modified' || wStatus === 'overridden' || wStatus === 'paid' || wStatus === 'partial');
       if (winner.branchApproved !== undefined) mergedBase.branchApproved = winner.branchApproved;
       if (winner.branchDecision !== undefined) mergedBase.branchDecision = winner.branchDecision;
       if (winner.branchRejected !== undefined) mergedBase.branchRejected = winner.branchRejected;
+      mergedBase.branchApprovedAt = winner.branchApprovedAt || localItem.branchApprovedAt || remoteItem.branchApprovedAt || mergedBase.branchApprovedAt;
+      mergedBase.branchRejectedAt = winner.branchRejectedAt || localItem.branchRejectedAt || remoteItem.branchRejectedAt || mergedBase.branchRejectedAt;
+      mergedBase.branchSubmittedAt = winner.branchSubmittedAt || localItem.branchSubmittedAt || remoteItem.branchSubmittedAt || mergedBase.branchSubmittedAt;
+      mergedBase.branchApproverName = winner.branchApproverName || localItem.branchApproverName || remoteItem.branchApproverName || mergedBase.branchApproverName;
+      mergedBase.branchApproverRole = winner.branchApproverRole || localItem.branchApproverRole || remoteItem.branchApproverRole || mergedBase.branchApproverRole;
+      mergedBase.branchApproverId = winner.branchApproverId || localItem.branchApproverId || remoteItem.branchApproverId || mergedBase.branchApproverId;
+      if (winner.branchAutoApprovedByAdmin !== undefined) mergedBase.branchAutoApprovedByAdmin = winner.branchAutoApprovedByAdmin;
+      if (winner.compensationType !== undefined) mergedBase.compensationType = winner.compensationType;
+      if (winner.isPaid !== undefined) mergedBase.isPaid = winner.isPaid;
+      if (winner.isUnpaid !== undefined) mergedBase.isUnpaid = winner.isUnpaid;
+      if (winner.hours !== undefined) mergedBase.hours = winner.hours;
+      if (winner.duration !== undefined) mergedBase.duration = winner.duration;
+      if (winner.durationMinutes !== undefined) mergedBase.durationMinutes = winner.durationMinutes;
+      if (winner.durationText !== undefined) mergedBase.durationText = winner.durationText;
+      if (winner.originalHours !== undefined) mergedBase.originalHours = winner.originalHours;
+      if (winner.startTime !== undefined) mergedBase.startTime = winner.startTime;
+      if (winner.endTime !== undefined) mergedBase.endTime = winner.endTime;
+      if (winner.fromTime !== undefined) mergedBase.fromTime = winner.fromTime;
+      if (winner.toTime !== undefined) mergedBase.toTime = winner.toTime;
+      if (winner.leaveType !== undefined) mergedBase.leaveType = winner.leaveType;
+      if (winner.startDate !== undefined) mergedBase.startDate = winner.startDate;
+      if (winner.endDate !== undefined) mergedBase.endDate = winner.endDate;
+      if (winner.daysCount !== undefined) mergedBase.daysCount = winner.daysCount;
+      if (winner.days !== undefined) mergedBase.days = winner.days;
+      if (winner.originalDaysCount !== undefined) mergedBase.originalDaysCount = winner.originalDaysCount;
+      if (winner.originalStartDate !== undefined) mergedBase.originalStartDate = winner.originalStartDate;
+      if (winner.originalEndDate !== undefined) mergedBase.originalEndDate = winner.originalEndDate;
+      if (winner.modifiedByAdmin !== undefined) mergedBase.modifiedByAdmin = winner.modifiedByAdmin;
+      if (Array.isArray(winner.actionHistory)) mergedBase.actionHistory = winner.actionHistory;
       if (winner.rejectionReason) mergedBase.rejectionReason = winner.rejectionReason;
       if (winner.rejectedAt) mergedBase.rejectedAt = winner.rejectedAt;
       if (winner.rejectedBy) mergedBase.rejectedBy = winner.rejectedBy;
       if (winner.approvedAt) mergedBase.approvedAt = winner.approvedAt;
       if (winner.approvedBy) mergedBase.approvedBy = winner.approvedBy;
+      if (wStatus === 'cancelled' || wStatus === 'waived' || winner.isCancelled === true || winner.waived === true) {
+        mergedBase.status = wStatus === 'waived' ? 'waived' : 'cancelled';
+        mergedBase.isCancelled = true;
+        mergedBase.waived = true;
+        mergedBase.adminApproved = false;
+        mergedBase.isReactivated = false;
+        mergedBase.reactivatedAt = null;
+        if (winner.cancelledAt) mergedBase.cancelledAt = winner.cancelledAt;
+        if (winner.cancelledBy) mergedBase.cancelledBy = winner.cancelledBy;
+        if (winner.cancellationReason) mergedBase.cancellationReason = winner.cancellationReason;
+        if (winner.waivedAt) mergedBase.waivedAt = winner.waivedAt;
+      } else if (wStatus === 'approved' || wStatus === 'modified' || wStatus === 'overridden') {
+        mergedBase.isCancelled = false;
+        mergedBase.waived = false;
+        mergedBase.cancelledAt = null;
+        mergedBase.cancelledBy = null;
+        mergedBase.waivedAt = null;
+        mergedBase.cancellationReason = '';
+        mergedBase.objection = winner.objection || null;
+        if (winner.isReactivated) mergedBase.isReactivated = true;
+        if (winner.reactivatedAt) mergedBase.reactivatedAt = winner.reactivatedAt;
+      }
       if (winner.decided_at) mergedBase.decided_at = winner.decided_at;
       if (winner.decided_by) mergedBase.decided_by = winner.decided_by;
       if (winner.decision_reason) mergedBase.decision_reason = winner.decision_reason;
-      mergedBase.updatedAt = winner.updatedAt || winner.approvedAt || winner.rejectedAt || new Date().toISOString();
+      mergedBase.updatedAt = winner.updatedAt || winner.cancelledAt || winner.waivedAt || winner.reactivatedAt || winner.approvedAt || winner.rejectedAt || new Date().toISOString();
     } else {
       // 🛡️ حماية سيادة قرارات مدير الفرع للطلبات غير النهائية (Dual Approval Sovereignty Guard)
       // إذا كان أحد الطرفين يحمل قرار مدير فرع والآخر لم يتخذ قراراً بعد، ولم يتخذ الأدمن قراراً نهائياً
@@ -732,7 +938,8 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
     }
 
     // صيانة السلف والمدفوعات للسلف المعتمدة
-    if (options.prefix === 'loan' || mergedBase.type === 'loan' || mergedBase.requestType === 'loan') {
+    const mergedLoanNormType = String(mergedBase.type || mergedBase.requestType || '').toLowerCase();
+    if (options.prefix === 'loan' || ['loan', 'advance', 'meds', 'credit_medicine'].includes(mergedLoanNormType)) {
       const isApprovedOrPaid = mergedBase.adminApproved === true ||
         ['approved', 'paid', 'partial'].includes(normalizeStatus(mergedBase.status)) ||
         (mergedPaidAmount !== undefined && mergedPaidAmount > 0);
@@ -743,11 +950,233 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
         const paid = mergedPaidAmount !== undefined ? mergedPaidAmount : (parseFloat(mergedBase.paidAmount) || 0);
         if (paid >= totalAmt && totalAmt > 0) {
           mergedBase.status = 'paid';
+          mergedBase.isPaid = true;
         } else if (paid > 0) {
           mergedBase.status = 'partial';
-        } else if (['approved', 'pending'].includes(normalizeStatus(mergedBase.status))) {
+          mergedBase.isPaid = false;
+        } else if (['approved', 'pending', 'paid', 'partial'].includes(normalizeStatus(mergedBase.status))) {
           mergedBase.status = 'approved';
+          mergedBase.isPaid = false;
+          if (mergedBase.settledAt) mergedBase.settledAt = null;
         }
+      }
+    }
+  }
+
+  // 5.5. حماية استثناءات وإلغاءات جزاءات التأخير من الارتداد (Late Penalty Sovereign Waiver Immunity)
+  const isLateIncType = options.prefix === 'late_inc' ||
+    String(localItem.id || remoteItem.id || '').startsWith('late_inc_') ||
+    Boolean(localItem.tierId || remoteItem.tierId || localItem.tierKey || remoteItem.tierKey);
+
+  if (isLateIncType) {
+    const isLocAdminWaived = isSharedIncidentActivelyWaived(localItem);
+    const isRemAdminWaived = isSharedIncidentActivelyWaived(remoteItem);
+
+    const auth = compareDecisionAuthority(localItem, remoteItem);
+    const lTime = getItemTime(localItem);
+    const rTime = getItemTime(remoteItem);
+
+    const lReactTime = Math.max(lTime, getItemTime(localItem.reactivatedAt));
+    const rReactTime = Math.max(rTime, getItemTime(remoteItem.reactivatedAt));
+    const lWaiveTime = Math.max(getItemTime(localItem.waivedAt), getItemTime(localItem.cancelledAt));
+    const rWaiveTime = Math.max(getItemTime(remoteItem.waivedAt), getItemTime(remoteItem.cancelledAt));
+
+    const makeClearedReactivatedFields = (winnerItem, otherItem) => ({
+      isReactivated: true,
+      reactivatedAt: winnerItem.reactivatedAt || winnerItem.decisionUpdatedAt || winnerItem.updatedAt || winnerItem.modifiedAt || new Date().toISOString(),
+      decisionRevision: Math.max(getDecisionRevision(winnerItem), getDecisionRevision(otherItem)),
+      isCancelled: false,
+      waived: false,
+      waiverSource: null,
+      waiverType: null,
+      waiverLabel: null,
+      cancelledBy: null,
+      cancelledAt: null,
+      waivedAt: null,
+      cancellationReason: '',
+      objection: null
+    });
+
+    const makeEnforcedWaivedFields = (winnerItem, otherItem) => ({
+      status: 'cancelled',
+      isCancelled: true,
+      waived: true,
+      isReactivated: false,
+      reactivatedAt: null,
+      decisionRevision: Math.max(getDecisionRevision(winnerItem), getDecisionRevision(otherItem)),
+      actionType: 'grace',
+      actionLabel: winnerItem.actionLabel || 'إلغاء بقرار الإدارة',
+      waiverSource: winnerItem.waiverSource || 'admin_manual_override',
+      waiverType: 'admin',
+      waiverLabel: winnerItem.waiverLabel || '👔 إلغاء بقرار الإدارة (استثناء يدوي)',
+      deductionMinutes: 0,
+      deductionHours: 0,
+      penaltyAmount: 0,
+      cancellationReason: winnerItem.cancellationReason || 'استثناء يدوي بقرار الإدارة',
+      overrideReason: winnerItem.overrideReason || winnerItem.cancellationReason || 'استثناء إداري معتمد',
+      modifiedBy: winnerItem.modifiedBy,
+      modifiedAt: winnerItem.modifiedAt,
+      updatedAt: winnerItem.updatedAt || new Date().toISOString()
+    });
+
+    const isLocReactivated = Boolean(localItem.isReactivated === true && !isLocAdminWaived && (lReactTime > rTime || (localItem.reactivatedAt && lReactTime >= rWaiveTime)));
+    const isRemReactivated = Boolean(remoteItem.isReactivated === true && !isRemAdminWaived && (rReactTime > lTime || (remoteItem.reactivatedAt && rReactTime >= lWaiveTime)));
+
+    // 1. إذا كان أحد الطرفين يحمل رتبة قرار أعلى (decisionRevision)، يسود قراره فوراً وبشكل قاطع حتى مع اختلاف ساعات الأجهزة
+    if (auth.reason === 'revision') {
+      if (auth.winner === 'local') {
+        if (isLocAdminWaived) {
+          mergedBase = { ...remoteItem, ...localItem, ...makeEnforcedWaivedFields(localItem, remoteItem) };
+        } else if (localItem.isReactivated === true) {
+          mergedBase = { ...remoteItem, ...localItem, ...makeClearedReactivatedFields(localItem, remoteItem) };
+        } else {
+          mergedBase = { ...remoteItem, ...localItem };
+        }
+      } else {
+        if (isRemAdminWaived) {
+          mergedBase = { ...localItem, ...remoteItem, ...makeEnforcedWaivedFields(remoteItem, localItem) };
+        } else if (remoteItem.isReactivated === true) {
+          mergedBase = { ...localItem, ...remoteItem, ...makeClearedReactivatedFields(remoteItem, localItem) };
+        } else {
+          mergedBase = { ...localItem, ...remoteItem };
+        }
+      }
+    } else if (isLocReactivated) {
+      mergedBase = { ...remoteItem, ...localItem, ...makeClearedReactivatedFields(localItem, remoteItem) };
+    } else if (isRemReactivated) {
+      mergedBase = { ...localItem, ...remoteItem, ...makeClearedReactivatedFields(remoteItem, localItem) };
+    } else if (isLocAdminWaived && !isRemAdminWaived) {
+      mergedBase = { ...remoteItem, ...localItem, ...makeEnforcedWaivedFields(localItem, remoteItem) };
+    } else if (isRemAdminWaived && !isLocAdminWaived) {
+      mergedBase = { ...localItem, ...remoteItem, ...makeEnforcedWaivedFields(remoteItem, localItem) };
+    }
+  }
+
+  // 5.6. حماية استثناءات ورديات التأخير والورديات اليدوية والمعتمدة من الارتداد (Shift Decision & Manual Immunity)
+  const isShiftType = options.prefix === 'shift' ||
+    String(localItem.id || remoteItem.id || '').startsWith('shift_') ||
+    Boolean((localItem.date && localItem.timeIn) || (remoteItem.date && remoteItem.timeIn));
+
+  if (isShiftType) {
+    const lHasWaiver = isSharedShiftActivelyWaived(localItem);
+    const rHasWaiver = isSharedShiftActivelyWaived(remoteItem);
+    const isShiftManualAuth = (s) => Boolean(s && (s.isManual === true || s.manualPunch === true || s.source === 'manual_admin' || s.appliedRequestId || s.manualApprovedAt));
+    const lIsManual = isShiftManualAuth(localItem);
+    const rIsManual = isShiftManualAuth(remoteItem);
+
+    const auth = compareDecisionAuthority(localItem, remoteItem);
+    const lTime = getItemTime(localItem);
+    const rTime = getItemTime(remoteItem);
+    const lShiftReactTime = Math.max(lTime, getItemTime(localItem.reactivatedAt));
+    const rShiftReactTime = Math.max(rTime, getItemTime(remoteItem.reactivatedAt));
+    const lShiftWaiveTime = Math.max(getItemTime(localItem.waivedAt), getItemTime(localItem.cancelledAt));
+    const rShiftWaiveTime = Math.max(getItemTime(remoteItem.waivedAt), getItemTime(remoteItem.cancelledAt));
+
+    const applyShiftActive = (winner) => {
+      mergedBase.latePenaltyExempt = false;
+      mergedBase.latePenaltyWaived = false;
+      mergedBase.waiveReason = '';
+      mergedBase.waivedAt = null;
+      mergedBase.cancellationReason = '';
+      mergedBase.isReactivated = true;
+      mergedBase.latePenaltyReactivated = true;
+      mergedBase.reactivatedAt = winner.reactivatedAt || winner.updatedAt || new Date().toISOString();
+      mergedBase.decisionRevision = Math.max(getDecisionRevision(localItem), getDecisionRevision(remoteItem));
+    };
+
+    const applyShiftWaived = (winner) => {
+      mergedBase.latePenaltyExempt = true;
+      mergedBase.latePenaltyWaived = true;
+      mergedBase.isReactivated = false;
+      mergedBase.latePenaltyReactivated = false;
+      mergedBase.reactivatedAt = null;
+      mergedBase.waiveReason = winner.waiveReason || 'استثناء لائحي بقرار الإدارة';
+      mergedBase.waivedAt = winner.waivedAt || new Date().toISOString();
+      mergedBase.penaltyAmount = 0;
+      mergedBase.statusLabel = winner.statusLabel || mergedBase.statusLabel;
+      mergedBase.updatedAt = winner.updatedAt || new Date().toISOString();
+      mergedBase.decisionRevision = Math.max(getDecisionRevision(localItem), getDecisionRevision(remoteItem));
+    };
+
+    const isLocReactivated = Boolean((localItem.isReactivated === true || localItem.latePenaltyReactivated === true) && (localItem.latePenaltyExempt === false && localItem.latePenaltyWaived === false) && (lShiftReactTime > rTime || (localItem.reactivatedAt && lShiftReactTime >= rShiftWaiveTime)));
+    const isRemReactivated = Boolean((remoteItem.isReactivated === true || remoteItem.latePenaltyReactivated === true) && (remoteItem.latePenaltyExempt === false && remoteItem.latePenaltyWaived === false) && (rShiftReactTime > lTime || (remoteItem.reactivatedAt && rShiftReactTime >= lShiftWaiveTime)));
+
+    if (auth.reason === 'revision') {
+      const winner = auth.winner === 'remote' ? remoteItem : localItem;
+      const loser = auth.winner === 'remote' ? localItem : remoteItem;
+      mergedBase = { ...loser, ...winner, decisionRevision: Math.max(getDecisionRevision(localItem), getDecisionRevision(remoteItem)) };
+      const wHasWaiver = auth.winner === 'remote' ? rHasWaiver : lHasWaiver;
+      if (wHasWaiver) {
+        applyShiftWaived(winner);
+      } else if (winner.isReactivated === true || winner.latePenaltyReactivated === true || (winner.latePenaltyExempt === false && winner.latePenaltyWaived === false)) {
+        applyShiftActive(winner);
+      }
+    } else {
+      // حماية الوردية اليدوية أو المعتمدة عند تساوي decisionRevision
+      if (rIsManual && !lIsManual && remoteItem.adminApproved !== false) {
+        const rManualTs = Math.max(getItemTime(remoteItem.manualApprovedAt), getItemTime(remoteItem.decisionUpdatedAt), rTime);
+        const lDecTs = Math.max(getItemTime(localItem.decisionUpdatedAt), getItemTime(localItem.manualApprovedAt));
+        if (lDecTs <= rManualTs) {
+          mergedBase = { ...localItem, ...remoteItem };
+        }
+      } else if (lIsManual && !rIsManual && localItem.adminApproved !== false) {
+        const lManualTs = Math.max(getItemTime(localItem.manualApprovedAt), getItemTime(localItem.decisionUpdatedAt), lTime);
+        const rDecTs = Math.max(getItemTime(remoteItem.decisionUpdatedAt), getItemTime(remoteItem.manualApprovedAt));
+        if (rDecTs <= lManualTs) {
+          mergedBase = { ...remoteItem, ...localItem };
+        }
+      }
+
+      // الحفاظ على قرارات الإضافي / البريك / عدم الالتزام / الإذن المعتمدة
+      const otOwner = (remoteItem.overtimeStatus === 'approved' || remoteItem.overtimeStatus === 'rejected') && (localItem.overtimeStatus !== 'approved' && localItem.overtimeStatus !== 'rejected')
+        ? remoteItem
+        : ((localItem.overtimeStatus === 'approved' || localItem.overtimeStatus === 'rejected') && (remoteItem.overtimeStatus !== 'approved' && remoteItem.overtimeStatus !== 'rejected') ? localItem : null);
+      if (otOwner) {
+        mergedBase.overtimeStatus = otOwner.overtimeStatus;
+        mergedBase.isOvertimeApproved = otOwner.overtimeStatus === 'approved';
+        mergedBase.rejectedOvertime = otOwner.overtimeStatus === 'rejected';
+        mergedBase.overtimeHours = otOwner.overtimeHours ?? mergedBase.overtimeHours;
+        mergedBase.appliedRequestId = otOwner.appliedRequestId || mergedBase.appliedRequestId;
+        mergedBase.notes = otOwner.notes || mergedBase.notes;
+      }
+
+      const breakOwner = remoteItem.breakConfirmed === true && localItem.breakConfirmed !== true
+        ? remoteItem
+        : (localItem.breakConfirmed === true && remoteItem.breakConfirmed !== true ? localItem : null);
+      if (breakOwner) {
+        mergedBase.breakHours = breakOwner.breakHours;
+        mergedBase.hours = breakOwner.hours;
+        mergedBase.netHours = breakOwner.netHours;
+        mergedBase.regularHours = breakOwner.regularHours;
+        mergedBase.overtimeHours = breakOwner.overtimeHours;
+        mergedBase.breakConfirmed = true;
+        mergedBase.adminApproved = true;
+      }
+
+      const devOwner = (remoteItem.deviationStatus === 'approved' || remoteItem.deviationStatus === 'rejected') && (localItem.deviationStatus !== 'approved' && localItem.deviationStatus !== 'rejected')
+        ? remoteItem
+        : ((localItem.deviationStatus === 'approved' || localItem.deviationStatus === 'rejected') && (remoteItem.deviationStatus !== 'approved' && remoteItem.deviationStatus !== 'rejected') ? localItem : null);
+      if (devOwner) {
+        mergedBase.deviationStatus = devOwner.deviationStatus;
+        if (devOwner.deviationStatus === 'approved') mergedBase.adminApproved = true;
+        mergedBase.statusLabel = devOwner.statusLabel || mergedBase.statusLabel;
+      }
+
+      if ((localItem.hasApprovedPermission || remoteItem.hasApprovedPermission) && !mergedBase.hasApprovedPermission) {
+        mergedBase.hasApprovedPermission = true;
+        mergedBase.permissionApproved = true;
+        mergedBase.latePenaltyWaived = true;
+        mergedBase.penaltyAmount = 0;
+      }
+
+      if (isLocReactivated) {
+        applyShiftActive(localItem);
+      } else if (isRemReactivated) {
+        applyShiftActive(remoteItem);
+      } else if (lHasWaiver && !rHasWaiver) {
+        applyShiftWaived(localItem);
+      } else if (rHasWaiver && !lHasWaiver) {
+        applyShiftWaived(remoteItem);
       }
     }
   }
@@ -769,6 +1198,65 @@ function resolveItemConflict(localItem, remoteItem, options = {}) {
   // 7. حماية صفة الإخفاء من شاشة الإدارة العليا hiddenFromAdmin
   if (localItem.hiddenFromAdmin || remoteItem.hiddenFromAdmin) {
     mergedBase.hiddenFromAdmin = true;
+  }
+
+  // 8. حماية أرشفة السلف المسددة من القائمة adminArchivedFromList بنفس قواعد الخادم (decisionRevision ثم adminArchivedAt / adminUnarchivedAt)
+  const localHasArchive = localItem.adminArchivedFromList !== undefined;
+  const remoteHasArchive = remoteItem.adminArchivedFromList !== undefined;
+  if (localHasArchive || remoteHasArchive) {
+    const lArchRev = getDecisionRevision(localItem);
+    const rArchRev = getDecisionRevision(remoteItem);
+    const maxArchRev = Math.max(lArchRev, rArchRev, getDecisionRevision(mergedBase));
+    let archWinner = null;
+
+    if (remoteHasArchive && !localHasArchive) {
+      archWinner = remoteItem;
+    } else if (localHasArchive && !remoteHasArchive) {
+      archWinner = localItem;
+    } else if (lArchRev !== rArchRev) {
+      archWinner = lArchRev > rArchRev ? localItem : remoteItem;
+    } else {
+      const lArchState = Boolean(localItem.adminArchivedFromList);
+      const rArchState = Boolean(remoteItem.adminArchivedFromList);
+      if (rArchState && !lArchState) {
+        const lUnarchMs = getItemTime(localItem.adminUnarchivedAt);
+        const rArchMs = getItemTime(remoteItem.adminArchivedAt);
+        if (lUnarchMs > 0 || rArchMs > 0) {
+          archWinner = lUnarchMs > rArchMs ? localItem : remoteItem;
+        } else {
+          const lDecMs = Math.max(getItemTime(localItem.decisionUpdatedAt), getItemTime(localItem.updatedAt));
+          const rDecMs = Math.max(getItemTime(remoteItem.decisionUpdatedAt), getItemTime(remoteItem.updatedAt));
+          archWinner = lDecMs > rDecMs ? localItem : remoteItem;
+        }
+      } else if (!rArchState && lArchState) {
+        const rUnarchMs = getItemTime(remoteItem.adminUnarchivedAt);
+        const lArchMs = getItemTime(localItem.adminArchivedAt);
+        if (rUnarchMs > 0 || lArchMs > 0) {
+          archWinner = rUnarchMs > lArchMs ? remoteItem : localItem;
+        } else {
+          const lDecMs = Math.max(getItemTime(localItem.decisionUpdatedAt), getItemTime(localItem.updatedAt));
+          const rDecMs = Math.max(getItemTime(remoteItem.decisionUpdatedAt), getItemTime(remoteItem.updatedAt));
+          archWinner = rDecMs > lDecMs ? remoteItem : localItem;
+        }
+      } else {
+        const lMs = Math.max(getItemTime(localItem.adminUnarchivedAt), getItemTime(localItem.adminArchivedAt), getItemTime(localItem.decisionUpdatedAt), getItemTime(localItem.updatedAt));
+        const rMs = Math.max(getItemTime(remoteItem.adminUnarchivedAt), getItemTime(remoteItem.adminArchivedAt), getItemTime(remoteItem.decisionUpdatedAt), getItemTime(remoteItem.updatedAt));
+        archWinner = lMs >= rMs ? localItem : remoteItem;
+      }
+    }
+
+    mergedBase.adminArchivedFromList = Boolean(archWinner.adminArchivedFromList);
+    if (archWinner.adminArchivedAt !== undefined) mergedBase.adminArchivedAt = archWinner.adminArchivedAt;
+    if (archWinner.adminArchivedBy !== undefined) mergedBase.adminArchivedBy = archWinner.adminArchivedBy;
+    if (archWinner.adminArchiveReason !== undefined) mergedBase.adminArchiveReason = archWinner.adminArchiveReason;
+    if (archWinner.adminUnarchivedAt !== undefined) mergedBase.adminUnarchivedAt = archWinner.adminUnarchivedAt;
+    if (archWinner.adminUnarchivedBy !== undefined) mergedBase.adminUnarchivedBy = archWinner.adminUnarchivedBy;
+    if (maxArchRev > 0) mergedBase.decisionRevision = maxArchRev;
+    if (archWinner.decisionUpdatedAt !== undefined) {
+      const wDecMs = getItemTime(archWinner.decisionUpdatedAt);
+      const curDecMs = getItemTime(mergedBase.decisionUpdatedAt);
+      if (wDecMs >= curDecMs) mergedBase.decisionUpdatedAt = archWinner.decisionUpdatedAt;
+    }
   }
 
   return mergedBase;
@@ -1318,6 +1806,70 @@ export function smartMergeStates(localState, remoteState) {
         };
       }
 
+      // دمج عميق لسجلات تسوية السلف وتجميد الرواتب لكل شهر مالي على حدة وفقاً لأحدث طابع زمني
+      const mergeMonthlyOrgMap = (localMap, remoteMap, tsKeys) => {
+        if (!localMap && !remoteMap) return undefined;
+        const mergedMap = { ...(remoteMap || {}) };
+        const getEntryTs = (entry) => {
+          if (!entry || typeof entry !== 'object') return 0;
+          let best = 0;
+          for (const k of tsKeys) {
+            if (entry[k]) {
+              const t = new Date(entry[k]).getTime();
+              if (!isNaN(t) && t > best) best = t;
+            }
+          }
+          return best;
+        };
+        Object.keys(localMap || {}).forEach((mKey) => {
+          const locEntry = localMap[mKey];
+          const remEntry = mergedMap[mKey];
+          if (!remEntry) {
+            mergedMap[mKey] = locEntry;
+          } else {
+            const locTs = getEntryTs(locEntry);
+            const remTs = getEntryTs(remEntry);
+            mergedMap[mKey] = locTs >= remTs ? locEntry : remEntry;
+          }
+        });
+        return mergedMap;
+      };
+      const mergedSettlements = mergeMonthlyOrgMap(
+        localSettings.payrollLoanSettlements,
+        remoteSettings.payrollLoanSettlements,
+        ['lastRetroactiveSettledAt', 'revertedAt', 'settledAt']
+      );
+      if (mergedSettlements !== undefined) mergedSettings.payrollLoanSettlements = mergedSettlements;
+      const mergedFrozen = mergeMonthlyOrgMap(
+        localSettings.payrollPeriodFrozen,
+        remoteSettings.payrollPeriodFrozen,
+        ['unfrozenAt', 'frozenAt']
+      );
+      if (mergedFrozen !== undefined) mergedSettings.payrollPeriodFrozen = mergedFrozen;
+
+      // 🛡️ دمج وحماية صلاحيات تطبيق الأندرويد للهواتف الذكية (Mobile Permissions Smart Merge)
+      const localMobilePerms = localSettings.mobileAppPermissions;
+      const remoteMobilePerms = remoteSettings.mobileAppPermissions;
+      if (localMobilePerms && remoteMobilePerms) {
+        const localMPTime = getItemTime(localMobilePerms.updatedAt);
+        const remoteMPTime = getItemTime(remoteMobilePerms.updatedAt);
+        const base = remoteMPTime > localMPTime ? localMobilePerms : remoteMobilePerms;
+        const top = remoteMPTime > localMPTime ? remoteMobilePerms : localMobilePerms;
+        mergedSettings.mobileAppPermissions = {
+          ...base,
+          ...top,
+          global: { ...(base.global || {}), ...(top.global || {}) },
+          branches: { ...(base.branches || {}), ...(top.branches || {}) },
+          employees: { ...(base.employees || {}), ...(top.employees || {}) },
+          displayMode: top.displayMode || base.displayMode || 'locked',
+          updatedAt: top.updatedAt || base.updatedAt || new Date().toISOString()
+        };
+      } else if (localMobilePerms) {
+        mergedSettings.mobileAppPermissions = localMobilePerms;
+      } else if (remoteMobilePerms) {
+        mergedSettings.mobileAppPermissions = remoteMobilePerms;
+      }
+
       // ── مزامنة ذكية لبيانات دخول المالك والأدمن عبر الطوابع الزمنية المستقلة ──
       // 1. كلمة مرور المالك (Owner Password)
       const localOwnerPassTime = getItemTime(localSettings.ownerPasswordUpdatedAt);
@@ -1476,6 +2028,57 @@ export function smartMergeStates(localState, remoteState) {
         mergedSettings.approvedRouters = localRouters.length > 0 ? localRouters : (remoteRouters.length > 0 ? remoteRouters : mergedSettings.approvedRouters);
       } else {
         mergedSettings.approvedRouters = remoteRouters.length > 0 ? remoteRouters : (localRouters.length > 0 ? localRouters : mergedSettings.approvedRouters);
+      }
+
+      // دمج محمي لإعدادات وأرقام طلبات الواتساب (يحترم الحذف والتعديل عبر configRevision دون ارتداد)
+      const localWaReq = localSettings.whatsappRequestsConfig;
+      const remoteWaReq = remoteSettings.whatsappRequestsConfig;
+      if (localWaReq || remoteWaReq) {
+        if (!localWaReq) mergedSettings.whatsappRequestsConfig = remoteWaReq;
+        else if (!remoteWaReq) mergedSettings.whatsappRequestsConfig = localWaReq;
+        else {
+          const lRev = Number(localWaReq.configRevision) || 0;
+          const rRev = Number(remoteWaReq.configRevision) || 0;
+          if (lRev !== rRev) {
+            mergedSettings.whatsappRequestsConfig = lRev > rRev ? localWaReq : remoteWaReq;
+          } else {
+            const lT = getItemTime(localWaReq);
+            const rT = getItemTime(remoteWaReq);
+            mergedSettings.whatsappRequestsConfig = lT >= rT ? localWaReq : remoteWaReq;
+          }
+        }
+      }
+
+      // دمج محمي لقوالب وإعدادات إشعارات حركات البصمة عبر الواتساب (يحترم أحدث revision أو updatedAt)
+      const localBioWa = localSettings.biometricWhatsAppAlerts;
+      const remoteBioWa = remoteSettings.biometricWhatsAppAlerts;
+      if (localBioWa || remoteBioWa) {
+        if (!localBioWa) mergedSettings.biometricWhatsAppAlerts = remoteBioWa;
+        else if (!remoteBioWa) mergedSettings.biometricWhatsAppAlerts = localBioWa;
+        else {
+          const lRev = Number(localBioWa.configRevision) || 0;
+          const rRev = Number(remoteBioWa.configRevision) || 0;
+          let winner = null;
+          if (lRev !== rRev) {
+            winner = lRev > rRev ? localBioWa : remoteBioWa;
+          } else {
+            const lT = getItemTime(localBioWa);
+            const rT = getItemTime(remoteBioWa);
+            winner = lT >= rT ? localBioWa : remoteBioWa;
+          }
+          const loser = winner === localBioWa ? remoteBioWa : localBioWa;
+          mergedSettings.biometricWhatsAppAlerts = {
+            ...(loser || {}),
+            ...(winner || {}),
+            templates: {
+              ...(loser?.templates || {}),
+              ...(winner?.templates || {})
+            },
+            recipientPhones: Array.isArray(winner?.recipientPhones)
+              ? winner.recipientPhones
+              : (Array.isArray(loser?.recipientPhones) ? loser.recipientPhones : [])
+          };
+        }
       }
 
       return mergedSettings;
@@ -1680,6 +2283,16 @@ export function smartMergeStates(localState, remoteState) {
     })(),
     branchDirectives: mergeArrays(effectiveLocal.branchDirectives, effectiveRemote.branchDirectives, { prefix: 'bdir', deletedIds }),
     adminDirectives: mergeArrays(effectiveLocal.adminDirectives, effectiveRemote.adminDirectives, { prefix: 'adir', deletedIds }),
+    permissionPolicy: (() => {
+      const lPol = effectiveLocal.permissionPolicy || effectiveLocal.orgSettings?.permissionPolicy || null;
+      const rPol = effectiveRemote.permissionPolicy || effectiveRemote.orgSettings?.permissionPolicy || null;
+      if (!lPol && !rPol) return undefined;
+      if (!lPol) return rPol;
+      if (!rPol) return lPol;
+      const lT = getItemTime(lPol.updatedAt);
+      const rT = getItemTime(rPol.updatedAt);
+      return lT >= rT ? lPol : rPol;
+    })(),
     _notificationsClearedAt: effectiveLocal._notificationsClearedAt || effectiveRemote._notificationsClearedAt || null,
     _approvalRulesUpdatedAt: (() => {
       const localT = new Date(effectiveLocal._approvalRulesUpdatedAt || 0).getTime();
@@ -1688,6 +2301,192 @@ export function smartMergeStates(localState, remoteState) {
     })(),
     _requestsClearedAt: effectiveReqClearTime > 0 ? (remoteReqClearTime >= localReqClearTime ? effectiveRemote._requestsClearedAt : effectiveLocal._requestsClearedAt) : (effectiveRemote._requestsClearedAt || effectiveLocal._requestsClearedAt || null),
     _wipedAt: isRemoteWipeNewer ? effectiveRemote._wipedAt : (isLocalWipeNewer ? effectiveLocal._wipedAt : (effectiveRemote._wipedAt || effectiveLocal._wipedAt || null)),
-    _deletedIds: Array.from(deletedIds).slice(-10000)
+    adminHiddenRequestIds: (() => {
+      const lTime = getItemTime(effectiveLocal._adminHiddenUpdatedAt);
+      const rTime = getItemTime(effectiveRemote._adminHiddenUpdatedAt);
+      const lArr = toSafeArray(effectiveLocal.adminHiddenRequestIds).map(String);
+      const rArr = toSafeArray(effectiveRemote.adminHiddenRequestIds).map(String);
+      if (lTime > rTime && lArr.length === 0) return [];
+      if (rTime > lTime && rArr.length === 0) return [];
+      return Array.from(new Set([...lArr, ...rArr]));
+    })(),
+    _adminHiddenUpdatedAt: (() => {
+      const lTime = getItemTime(effectiveLocal._adminHiddenUpdatedAt);
+      const rTime = getItemTime(effectiveRemote._adminHiddenUpdatedAt);
+      return (lTime >= rTime ? effectiveLocal._adminHiddenUpdatedAt : effectiveRemote._adminHiddenUpdatedAt) || undefined;
+    })(),
+    _deletedIds: Array.from(deletedIds).slice(-25000)
+  };
+}
+
+/**
+ * دمج إضافي آمن يحفظ السجلات التاريخية والمحلية القائمة مع دمج وتحديث السجلات الواردة بدون حذف أي سجل قديم
+ */
+export function mergeEntitiesPreservingExisting(existingArr = [], incomingArr = [], { prefix = 'shift', deletedIds = new Set() } = {}) {
+  const map = new Map();
+  const delSet = deletedIds instanceof Set ? deletedIds : new Set(toSafeArray(deletedIds).map(String));
+
+  for (const ex of toSafeArray(existingArr)) {
+    if (!ex || typeof ex !== 'object') continue;
+    const k = getItemKey(ex, prefix);
+    if (!k || isItemDeleted(ex, k, delSet, { prefix })) continue;
+    map.set(k, ex);
+  }
+
+  for (const inc of toSafeArray(incomingArr)) {
+    if (!inc || typeof inc !== 'object') continue;
+    const k = getItemKey(inc, prefix);
+    if (!k || isItemDeleted(inc, k, delSet, { prefix })) continue;
+    if (!map.has(k)) {
+      map.set(k, inc);
+      continue;
+    }
+    const existing = map.get(k);
+    // إذا كانت النسخة الواردة مغلقة صراحةً والسابقة ما زالت مفتوحة، الواردة المغلقة لها الأولوية
+    const exOpen = !existing.timeOut || existing.timeOut === '' || existing.timeOut === '—' || existing.isLiveActive;
+    const incClosed = Boolean(inc.timeOut && inc.timeOut !== '' && inc.timeOut !== '—' && inc.timeOut !== '-' && !inc.isLiveActive);
+    if (prefix === 'shift' && exOpen && incClosed) {
+      map.set(k, { ...existing, ...inc });
+      continue;
+    }
+    map.set(k, resolveItemConflict(existing, inc, { prefix }));
+  }
+
+  return Array.from(map.values());
+}
+
+/**
+ * تطبيق آمن لتحديثات Socket الذرية (shift/shifts/activeShift/activeShifts)
+ * يمنع الاستبدال الأعمى للحالة عند وصول بث كامل (entityId === 'all') من جهاز متأخر
+ */
+export function applySafeEntityShiftChange(prev, { entityType, entityId, data, action, timestamp } = {}) {
+  if (!prev || typeof prev !== 'object') return prev;
+  const nowIso = timestamp || new Date().toISOString();
+  const deletedSet = new Set(toSafeArray(prev._deletedIds || []).map(String));
+  const endedSet = new Set(toSafeArray(prev._endedShiftEmpIds || []).map(String));
+
+  if (entityType === 'shift' || entityType === 'shifts') {
+    if (entityId === 'all' || Array.isArray(data)) {
+      if (!Array.isArray(data)) {
+        return { ...prev, _lastDeltaSyncAt: nowIso };
+      }
+      const mergedShiftsList = mergeEntitiesPreservingExisting(prev.shifts || [], data, {
+        prefix: 'shift',
+        deletedIds: deletedSet
+      });
+      return { ...prev, shifts: mergedShiftsList, _lastDeltaSyncAt: nowIso };
+    }
+    const list = Array.isArray(prev.shifts) ? [...prev.shifts] : [];
+    const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+    if (action === 'delete') {
+      const nextDeleted = targetId
+        ? Array.from(new Set([...toSafeArray(prev._deletedIds || []).map(String), targetId])).slice(-25000)
+        : prev._deletedIds;
+      return {
+        ...prev,
+        shifts: list.filter((s) => s && String(s.id) !== targetId),
+        ...(nextDeleted !== undefined ? { _deletedIds: nextDeleted } : {}),
+        _lastDeltaSyncAt: nowIso
+      };
+    }
+    if (targetId && deletedSet.has(targetId)) {
+      return { ...prev, _lastDeltaSyncAt: nowIso };
+    }
+    const idx = list.findIndex((s) => s && String(s.id) === targetId);
+    if (idx >= 0) {
+      const existingShift = list[idx];
+      const merged = resolveItemConflict(existingShift, { ...data, updatedAt: data?.updatedAt || nowIso }, {
+        prefix: 'shift',
+        deletedIds: deletedSet
+      });
+      list[idx] = merged;
+    } else if (data) {
+      list.unshift({ ...data, updatedAt: data.updatedAt || nowIso });
+    }
+    return { ...prev, shifts: list, _lastDeltaSyncAt: nowIso };
+  }
+
+  if (entityType === 'activeShift' || entityType === 'activeShifts') {
+    const active = { ...(prev.activeShifts || {}) };
+    if (entityId === 'all') {
+      if (!data || typeof data !== 'object') {
+        return { ...prev, _lastDeltaSyncAt: nowIso };
+      }
+      const mergedActive = mergeActiveShifts(active, data, prev.shifts || [], {
+        deletedIds: deletedSet,
+        endedEmpIds: endedSet
+      });
+      return { ...prev, activeShifts: mergedActive, _lastDeltaSyncAt: nowIso };
+    }
+    if (action === 'delete' || !data) {
+      const removed = active[entityId];
+      delete active[entityId];
+      const nextEnded = new Set(endedSet);
+      if (entityId) nextEnded.add(String(entityId));
+      if (removed?.employeeId) nextEnded.add(String(removed.employeeId));
+      if (removed?.employeeCode) nextEnded.add(String(removed.employeeCode));
+      return {
+        ...prev,
+        activeShifts: active,
+        _endedShiftEmpIds: Array.from(nextEnded).slice(-1000),
+        _lastDeltaSyncAt: nowIso
+      };
+    }
+    active[entityId] = { ...(active[entityId] || {}), ...data };
+    return { ...prev, activeShifts: active, _lastDeltaSyncAt: nowIso };
+  }
+
+  return prev;
+}
+
+/**
+ * دمج لقطة الحضور الحي الخفيفة (< 25KB) داخل حالة الواجهة دون فقدان أي تعديل أحدث أو مسح بصمات
+ */
+export function mergeLiveAttendanceIntoState(prevState, liveSnapshot) {
+  if (!prevState || typeof prevState !== 'object') return prevState;
+  if (!liveSnapshot || typeof liveSnapshot !== 'object') return prevState;
+
+  const prevDeleted = Array.isArray(prevState._deletedIds) ? prevState._deletedIds : [];
+  const deletedSet = new Set(prevDeleted.map(String));
+
+  const mergedShifts = Array.isArray(liveSnapshot.todayShifts) && liveSnapshot.todayShifts.length > 0
+    ? mergeEntitiesPreservingExisting(prevState.shifts || [], liveSnapshot.todayShifts, { prefix: 'shift', deletedIds: deletedSet })
+    : (prevState.shifts || []);
+
+  const mergedLateIncidents = Array.isArray(liveSnapshot.todayLateIncidents) && liveSnapshot.todayLateIncidents.length > 0
+    ? mergeEntitiesPreservingExisting(prevState.lateIncidents || [], liveSnapshot.todayLateIncidents, { prefix: 'late_inc', deletedIds: deletedSet })
+    : (prevState.lateIncidents || []);
+
+  const endedEmpIdsSet = new Set([
+    ...(Array.isArray(prevState._endedShiftEmpIds) ? prevState._endedShiftEmpIds : []),
+    ...(Array.isArray(liveSnapshot._endedShiftEmpIds) ? liveSnapshot._endedShiftEmpIds : [])
+  ].map(String));
+
+  const mergedActiveShifts = mergeActiveShifts(
+    liveSnapshot.activeShifts || {},
+    prevState.activeShifts || {},
+    mergedShifts,
+    { deletedIds: deletedSet, endedEmpIds: endedEmpIdsSet }
+  );
+
+  const activeKeys = new Set();
+  Object.entries(mergedActiveShifts || {}).forEach(([k, s]) => {
+    activeKeys.add(String(k));
+    if (s?.employeeId) activeKeys.add(String(s.employeeId));
+    if (s?.employeeCode) activeKeys.add(String(s.employeeCode));
+  });
+
+  const cleanedEnded = Array.from(endedEmpIdsSet)
+    .filter((id) => !activeKeys.has(id))
+    .slice(-1000);
+
+  return {
+    ...prevState,
+    shifts: mergedShifts,
+    lateIncidents: mergedLateIncidents,
+    activeShifts: mergedActiveShifts,
+    _endedShiftEmpIds: cleanedEnded,
+    _liveAttendanceVersion: liveSnapshot.version || prevState._liveAttendanceVersion || 0,
+    _liveAttendanceSyncedAt: new Date().toISOString()
   };
 }

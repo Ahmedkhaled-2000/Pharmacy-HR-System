@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useCallback } from 'react';
 import {
   RefreshCw,
   Printer,
@@ -70,6 +70,52 @@ export default function BranchAttendanceTimelineModule({
   // الساعة المحددة في الرسم البياني لتسليط الضوء
   const [selectedHour, setSelectedHour] = useState(null);
 
+  // تصفية الوظيفة في مخطط الكثافة الساعية
+  const [roleFilter, setRoleFilter] = useState('all');
+
+  // مراجع مزامنة التمرير الأفقي بين المخطط الزمني (Gantt) والرسم البياني للكثافة (Density Chart)
+  const ganttScrollRef = useRef(null);
+  const ganttTrackRef = useRef(null);
+  const densityScrollRef = useRef(null);
+  const densityTrackRef = useRef(null);
+  const scrollSyncLockRef = useRef(null);
+
+  const syncTrackScroll = useCallback((source) => {
+    if (scrollSyncLockRef.current && scrollSyncLockRef.current !== source) return;
+
+    const srcScrollEl = source === 'gantt' ? ganttScrollRef.current : densityScrollRef.current;
+    const srcTrackEl = source === 'gantt' ? ganttTrackRef.current : densityTrackRef.current;
+    const dstScrollEl = source === 'gantt' ? densityScrollRef.current : ganttScrollRef.current;
+    const dstTrackEl = source === 'gantt' ? densityTrackRef.current : ganttTrackRef.current;
+    if (!srcScrollEl || !srcTrackEl || !dstScrollEl || !dstTrackEl) return;
+
+    const srcScrollRect = srcScrollEl.getBoundingClientRect();
+    const srcTrackRect = srcTrackEl.getBoundingClientRect();
+    const dstScrollRect = dstScrollEl.getBoundingClientRect();
+    const dstTrackRect = dstTrackEl.getBoundingClientRect();
+    if (srcTrackRect.width <= 0 || dstTrackRect.width <= 0) return;
+
+    const isRTL = timeDirection === 'rtl';
+    const srcCenterX = srcScrollRect.left + srcScrollRect.width / 2;
+    const rawU = isRTL
+      ? (srcTrackRect.right - srcCenterX) / srcTrackRect.width
+      : (srcCenterX - srcTrackRect.left) / srcTrackRect.width;
+    const u = Math.max(0, Math.min(1, rawU));
+
+    const dstCenterX = dstScrollRect.left + dstScrollRect.width / 2;
+    const targetPointX = isRTL
+      ? dstTrackRect.right - u * dstTrackRect.width
+      : dstTrackRect.left + u * dstTrackRect.width;
+    const deltaX = targetPointX - dstCenterX;
+    if (Math.abs(deltaX) < 1) return;
+
+    scrollSyncLockRef.current = source;
+    dstScrollEl.scrollLeft += deltaX;
+    requestAnimationFrame(() => {
+      scrollSyncLockRef.current = null;
+    });
+  }, [timeDirection]);
+
   // حالة تحديث البيانات
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -86,38 +132,169 @@ export default function BranchAttendanceTimelineModule({
     return getBranchOperatingHours(currentBranch);
   }, [currentBranch]);
 
-  // موظفو الفرع المختار
+  // موظفو الفرع المختار (مطابقة شاملة وموحدة 100% تطابق دليل الموظفين ووحدة الحضور وتشمل التعيين الأساسي، المتعدد، الانتداب، الروستر، والبصمات)
   const branchEmployees = useMemo(() => {
     if (!currentBranch) return [];
-    const targetBranchObj = { id: currentBranch.id };
-    return employees.filter((emp) => isBranchMatch(emp.branchId, targetBranchObj));
-  }, [employees, currentBranch]);
+
+    return employees.filter((emp) => {
+      if (!emp || !emp.id) return false;
+
+      // 1. فحص وجود تعيين نشط للموظف في هذا الفرع حالياً (أساسي أو متعدد)
+      const hasActiveInThisBranch = isBranchMatch(emp.branchId || emp.branchCode || emp.branchName || emp.branch, currentBranch) ||
+        (Array.isArray(emp.branchesDetails) && emp.branchesDetails.some((bd) => {
+          if (!bd || bd.status === 'cycle_terminated' || bd.isTerminatedInCycle || bd.status === 'terminated' || bd.isResigned) return false;
+          return isBranchMatch(bd.branchId || bd.id || bd.code || bd.branchName || bd.name, currentBranch);
+        }));
+
+      // 2. فحص الاستقالة أو إنهاء الخدمة أو النقل من هذا الفرع المحدد (Branch-Specific Resignation/Termination)
+      // إذا كان الموظف مسجلاً في الأرشيف التاريخي للفرع أو تم إنهاء خدمته فيه وليس لديه تعيين نشط حالياً بهذا الفرع،
+      // يُستبعد تماماً ولا يظهر إلا إذا سجل بصمة فعلية اليوم بهذا الفرع حصراً
+      const isTerminatedFromThisBranch =
+        (Array.isArray(emp.archivedBranchesDetails) && emp.archivedBranchesDetails.some((ab) => isBranchMatch(ab.branchId, currentBranch))) ||
+        (Array.isArray(emp.branchesDetails) && emp.branchesDetails.some((bd) => isBranchMatch(bd.branchId, currentBranch) && (bd.status === 'cycle_terminated' || bd.isTerminatedInCycle || bd.status === 'terminated' || bd.isResigned)));
+
+      if (!hasActiveInThisBranch && isTerminatedFromThisBranch) {
+        const hasShiftInThisBranchToday = Array.isArray(shifts) && shifts.some((s) => {
+          if (!s || s.status === 'cancelled' || s.isCancelled) return false;
+          const sDate = String(s.date || '').slice(0, 10);
+          if (sDate !== selectedDate) return false;
+          const isEmpMatch = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+          if (!isEmpMatch) return false;
+          return isBranchMatch(s.branchId || s.actualBranchId || s.branchCode || s.branchName, currentBranch);
+        });
+        if (!hasShiftInThisBranchToday) return false;
+        return true;
+      }
+
+      // 3. استبعاد الموظفين المستقيلين أو غير النشطين كلياً في المنظومة ما لم تكن لهم وردية مسجلة اليوم بالفرع
+      if (emp.is_active === false || emp.status === 'تم الاستقالة' || emp.status === 'resigned') {
+        const hasShiftToday = Array.isArray(shifts) && shifts.some((s) => {
+          if (!s || s.status === 'cancelled' || s.isCancelled) return false;
+          const sDate = String(s.date || '').slice(0, 10);
+          if (sDate !== selectedDate) return false;
+          const isEmpMatch = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+          if (!isEmpMatch) return false;
+          return isBranchMatch(s.branchId || s.actualBranchId || s.branchCode || s.branchName, currentBranch);
+        });
+        if (!hasShiftToday) return false;
+      }
+
+      // 4. المطابقة المباشرة للفرع الأساسي بكامل كائن الفرع (معرف، كود، اسم)
+      const matchPrimary = isBranchMatch(emp.branchId || emp.branchCode || emp.branchName || emp.branch, currentBranch);
+      if (matchPrimary) return true;
+
+      // 5. المطابقة عبر التعيينات المتعددة والتاريخية النشطة بالفرع (branchesDetails)
+      const matchDetails = Array.isArray(emp.branchesDetails) && emp.branchesDetails.some((bd) => {
+        if (!bd || bd.status === 'cycle_terminated' || bd.isTerminatedInCycle || bd.status === 'terminated' || bd.isResigned) return false;
+        return isBranchMatch(bd.branchId || bd.id || bd.code || bd.branchName || bd.name, currentBranch);
+      });
+      if (matchDetails) return true;
+
+      // 6. المطابقة عبر الانتداب الساري إلى هذا الفرع (secondments)
+      const isSecondedToBranch = Array.isArray(state?.secondments) && state.secondments.some((sec) => {
+        if (!sec || sec.status === 'RECALLED' || sec.status === 'CANCELLED' || sec.isDeleted) return false;
+        const isEmpMatch = String(sec.employeeId) === String(emp.id) || (emp.code && String(sec.employeeCode) === String(emp.code));
+        if (!isEmpMatch) return false;
+        if (sec.startDate && selectedDate < String(sec.startDate).slice(0, 10)) return false;
+        if (sec.endDate && selectedDate > String(sec.endDate).slice(0, 10)) return false;
+        return isBranchMatch(sec.targetBranchId, currentBranch);
+      });
+      if (isSecondedToBranch) return true;
+
+      // 7. المطابقة عبر الجداول الشهرية المعتمدة (Rosters) لهذا الفرع في تاريخ اليوم حصراً
+      const hasRosterToday = Array.isArray(rosters) && rosters.some((r) => {
+        if (!r || r.isDeleted) return false;
+        const isEmpMatch = String(r.employeeId) === String(emp.id) || (emp.code && String(r.employeeCode) === String(emp.code));
+        if (!isEmpMatch) return false;
+        if (!isBranchMatch(r.branchId || r.branchCode || r.branchName, currentBranch)) return false;
+        if (r.month && String(r.month).slice(0, 7) !== selectedDate.slice(0, 7)) return false;
+        const dayNum = parseInt(selectedDate.slice(8, 10), 10);
+        if (r.shifts && typeof r.shifts === 'object') {
+          const dayVal = r.shifts[dayNum] || r.shifts[String(dayNum)];
+          if (!dayVal || dayVal === 'off' || dayVal.isOff) return false;
+          return true;
+        }
+        return false;
+      });
+      if (hasRosterToday) return true;
+
+      // 8. المطابقة عبر بصمات وورديات الفرع الفعلية لليوم المختار (shifts)
+      const hasShiftInBranchToday = Array.isArray(shifts) && shifts.some((s) => {
+        if (!s || s.status === 'cancelled' || s.isCancelled) return false;
+        const sDate = String(s.date || '').slice(0, 10);
+        if (sDate !== selectedDate) return false;
+        const isEmpMatch = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+        if (!isEmpMatch) return false;
+        return isBranchMatch(s.branchId || s.actualBranchId || s.branchCode || s.branchName, currentBranch);
+      });
+      if (hasShiftInBranchToday) return true;
+
+      // 9. المطابقة عبر الورديات الحية النشطة في الكشك (activeShifts)
+      if (state?.activeShifts && typeof state?.activeShifts === 'object') {
+        const activeShift = state.activeShifts[String(emp.id)] || (emp.code && state.activeShifts[String(emp.code)]);
+        if (activeShift && isBranchMatch(activeShift.branchId || activeShift.actualBranchId, currentBranch)) {
+          return true;
+        }
+      }
+
+      return false;
+    });
+  }, [employees, currentBranch, shifts, rosters, state?.secondments, state?.activeShifts, selectedDate]);
 
   // فترة سماح تسليم وتسلم الوردية بالدقائق (افتراضياً 30 دقيقة - قابلة للتخصيص اليدوي)
   const [handoverGraceMinutes, setHandoverGraceMinutes] = useState(30);
 
-  // حساب حالات الساعات الإضافية المتزامنة مع تطبيق فترة سماح تسليم الوردية
+  // حساب حالات الساعات الإضافية المتزامنة مع تطبيق فترة سماح تسليم الوردية (نفس الوظيفة فقط + استثناء مدير الفرع + الروستر الشهري)
   const simultaneousOvertimeList = useMemo(() => {
     if (!currentBranch) return [];
-    return calcSimultaneousOvertime(shifts, rosters, branchEmployees, selectedDate, currentBranch, liveMinute, handoverGraceMinutes);
-  }, [shifts, rosters, branchEmployees, selectedDate, currentBranch, liveMinute, handoverGraceMinutes]);
+    return calcSimultaneousOvertime(shifts, rosters, branchEmployees, selectedDate, currentBranch, liveMinute, handoverGraceMinutes, state);
+  }, [shifts, rosters, branchEmployees, selectedDate, currentBranch, liveMinute, handoverGraceMinutes, state]);
 
   // تجهيز أسطر الموظفين للمخطط الزمني
   const timelineRows = useMemo(() => {
     return branchEmployees.map((emp) => {
-      return buildEmployeeTimelineData(emp, shifts, rosters, selectedDate, currentBranch, simultaneousOvertimeList, liveMinute);
+      return buildEmployeeTimelineData(emp, shifts, rosters, selectedDate, currentBranch, simultaneousOvertimeList, liveMinute, state);
     });
-  }, [branchEmployees, shifts, rosters, selectedDate, currentBranch, simultaneousOvertimeList, liveMinute]);
+  }, [branchEmployees, shifts, rosters, selectedDate, currentBranch, simultaneousOvertimeList, liveMinute, state]);
 
-  // حساب كثافة وتداخل الموظفين لكل ساعة
-  const hourlyDensity = useMemo(() => {
-    return calcHourlyStaffDensity(shifts, selectedDate, currentBranch, branchEmployees, liveMinute);
+  // ملخص رادار الأدوار المباشر فوق المخطط الزمني
+  const roleRadarSummary = useMemo(() => {
+    const map = new Map();
+    for (const row of timelineRows) {
+      if (!row) continue;
+      const rg = row.roleGroup || { groupKey: 'staff', groupLabel: 'موظف', isExempt: false };
+      if (!map.has(rg.groupKey)) {
+        map.set(rg.groupKey, {
+          groupKey: rg.groupKey,
+          groupLabel: rg.groupLabel,
+          isExempt: Boolean(rg.isExempt || row.isBranchManagerExempt),
+          total: 0,
+          attended: 0,
+          active: 0
+        });
+      }
+      const entry = map.get(rg.groupKey);
+      entry.total += 1;
+      if (row.hasAttendance) entry.attended += 1;
+      if (row.isActive) entry.active += 1;
+    }
+    return Array.from(map.values());
+  }, [timelineRows]);
+
+  // حساب كثافة وتداخل الموظفين لكل ساعة (الكلي للمؤشرات والتصدير + المصفى بالوظيفة للرسم البياني)
+  const baseHourlyDensity = useMemo(() => {
+    return calcHourlyStaffDensity(shifts, selectedDate, currentBranch, branchEmployees, liveMinute, 'all');
   }, [shifts, selectedDate, currentBranch, branchEmployees, liveMinute]);
+
+  const hourlyDensity = useMemo(() => {
+    if (!roleFilter || roleFilter === 'all') return baseHourlyDensity;
+    return calcHourlyStaffDensity(shifts, selectedDate, currentBranch, branchEmployees, liveMinute, roleFilter);
+  }, [baseHourlyDensity, shifts, selectedDate, currentBranch, branchEmployees, liveMinute, roleFilter]);
 
   // مؤشرات الأداء والتغطية
   const coverageMetrics = useMemo(() => {
-    return calcBranchCoverageMetrics(hourlyDensity, shifts, currentBranch, simultaneousOvertimeList);
-  }, [hourlyDensity, shifts, currentBranch, simultaneousOvertimeList]);
+    return calcBranchCoverageMetrics(baseHourlyDensity, shifts, currentBranch, simultaneousOvertimeList);
+  }, [baseHourlyDensity, shifts, currentBranch, simultaneousOvertimeList]);
 
   // التنقل السريع بين الأيام
   const handleShiftDay = (direction) => {
@@ -162,7 +339,7 @@ export default function BranchAttendanceTimelineModule({
     setTimeDirection(next);
     try {
       localStorage.setItem('branch_timeline_direction', next);
-    } catch {}
+    } catch { }
     if (typeof showToast === 'function') {
       showToast(next === 'rtl' ? 'تم ضبط خط الساعات ليبدأ من اليمين (00:00)' : 'تم ضبط خط الساعات ليبدأ من اليسار (00:00)', 'info');
     }
@@ -176,9 +353,12 @@ export default function BranchAttendanceTimelineModule({
         currentBranch,
         selectedDate,
         branchOperatingHours,
-        hourlyDensity,
+        hourlyDensity: baseHourlyDensity,
         coverageMetrics,
         simultaneousOvertimeList,
+        rosters,
+        state,
+        graceMinutes: handoverGraceMinutes,
         orgSettings: state?.orgSettings,
         showToast
       });
@@ -216,44 +396,58 @@ export default function BranchAttendanceTimelineModule({
 
     const rowsHTML = timelineRows.map((r, idx) => {
       const emp = r.employee || {};
-      const intervals = r.intervals || (r.interval ? [r.interval] : []);
+      const segments = Array.isArray(r.segments) && r.segments.length > 0
+        ? r.segments
+        : (r.intervals || (r.interval ? [r.interval] : []));
       const hasAttendance = r.hasAttendance;
       const simOt = r.simultaneousOvertime;
+      const isExempt = Boolean(r.isBranchManagerExempt || r.isExempt);
 
-      const hourlyCells = hoursArray.map(h => {
+      const hourlyCells = hoursArray.map((h) => {
         const sampleMinute = h * 60 + 30;
+        const hourStart = h * 60;
+        const hourEnd = (h + 1) * 60;
         let isPresent = false;
-        let matchedInv = null;
-        if (hasAttendance && intervals.length > 0) {
-          for (const inv of intervals) {
-            if (inv.isOvernight) {
-              if (sampleMinute >= inv.startMin || sampleMinute <= inv.endMin) {
+        let matchedSeg = null;
+        if (hasAttendance && segments.length > 0) {
+          for (const seg of segments) {
+            if (!seg) continue;
+            if (seg.isOvernight && !seg.type && !seg.isCarryOverFromPrevDay && seg.endMin < seg.startMin) {
+              if (sampleMinute >= seg.startMin || sampleMinute <= seg.endMin) {
                 isPresent = true;
-                matchedInv = inv;
+                matchedSeg = seg;
                 break;
               }
-            } else {
-              if (sampleMinute >= inv.startMin && sampleMinute <= inv.endMin) {
+            } else if (seg.isCarryOverFromPrevDay) {
+              const overlap = Math.min(seg.endMin, hourEnd) - Math.max(seg.startMin, hourStart);
+              if (overlap > 0 || (sampleMinute >= seg.startMin && sampleMinute <= seg.endMin)) {
                 isPresent = true;
-                matchedInv = inv;
+                matchedSeg = seg;
                 break;
               }
+            } else if (sampleMinute >= seg.startMin && sampleMinute <= seg.endMin) {
+              isPresent = true;
+              matchedSeg = seg;
+              break;
             }
           }
         }
 
         const isInBranch = branchOperatingHours ? branchOperatingHours.isHourInOperatingWindow(h) : true;
 
-        if (isPresent && matchedInv) {
+        if (isPresent && matchedSeg) {
           let cellBg = '#10b981';
           let label = '✓';
-          if (matchedInv.isActive) {
+          if (matchedSeg.isActive) {
             cellBg = '#0284c7';
             label = 'جاري';
           } else if (simOt) {
             cellBg = '#ea580c';
             label = 'تداخل';
-          } else if (matchedInv.isOvernight) {
+          } else if (matchedSeg.isCarryOverFromPrevDay) {
+            cellBg = '#d97706';
+            label = '◀ ليلي';
+          } else if (matchedSeg.isOvernight || matchedSeg.type?.startsWith('overnight')) {
             cellBg = '#d97706';
             label = 'ليلي';
           }
@@ -264,15 +458,22 @@ export default function BranchAttendanceTimelineModule({
         }
       }).join('');
 
+      const exemptBadgeHTML = isExempt
+        ? `<span style="background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; border-radius: 4px; padding: 0 4px; font-size: 7.5px; font-weight: 800; margin-right: 4px;">🛡️ مستثنى</span>`
+        : '';
+      const rosterHintHTML = r.rosterScheduledLabel
+        ? `<div style="font-size: 7.5px; color: #64748b;">روستر: ${r.rosterScheduledLabel}</div>`
+        : '';
+
       return `
-        <tr style="height: 22px;">
+        <tr style="height: 24px;">
           <td style="font-weight: bold; text-align: center; border: 1px solid #cbd5e1; font-size: 9px;">${idx + 1}</td>
-          <td style="text-align: right; font-weight: bold; padding: 2px 5px; border: 1px solid #cbd5e1; font-size: 9.5px; white-space: nowrap;">${emp.name || 'موظف'}</td>
-          <td style="text-align: right; color: #475569; padding: 2px 4px; border: 1px solid #cbd5e1; font-size: 8.5px; white-space: nowrap;">${emp.jobTitle || emp.role || 'صيدلي'}</td>
+          <td style="text-align: right; font-weight: bold; padding: 2px 5px; border: 1px solid #cbd5e1; font-size: 9.5px; white-space: nowrap;">${emp.name || 'موظف'}${exemptBadgeHTML}</td>
+          <td style="text-align: right; color: #475569; padding: 2px 4px; border: 1px solid #cbd5e1; font-size: 8.5px; white-space: nowrap;"><div>${emp.jobTitle || emp.role || 'موظف'}</div>${rosterHintHTML}</td>
           <td style="text-align: center; border: 1px solid #cbd5e1; font-size: 9px; font-weight: bold; direction: ltr;">${r.firstPunch || '--:--'}</td>
           <td style="text-align: center; border: 1px solid #cbd5e1; font-size: 9px; font-weight: bold; direction: ltr;">${r.lastPunch || '--:--'}</td>
           <td style="text-align: center; border: 1px solid #cbd5e1; font-size: 9px; font-weight: bold; color: #0284c7; direction: ltr;">${r.totalHoursFormatted ? `${r.totalHoursFormatted} س` : '--:--'}</td>
-          <td style="text-align: center; border: 1px solid #cbd5e1; font-size: 8.5px; font-weight: bold; color: ${hasAttendance ? '#15803d' : '#64748b'};">${r.statusLabel}</td>
+          <td style="text-align: center; border: 1px solid #cbd5e1; font-size: 8.5px; font-weight: bold; color: ${isExempt ? '#0369a1' : (hasAttendance ? '#15803d' : '#64748b')};">${r.statusLabel}</td>
           ${hourlyCells}
         </tr>
       `;
@@ -280,26 +481,31 @@ export default function BranchAttendanceTimelineModule({
 
     // سطر كثافة الموظفين بالساعة
     const densityCells = hoursArray.map(h => {
-      const dItem = hourlyDensity.find(d => d.hour === h);
+      const dItem = baseHourlyDensity.find(d => d.hour === h);
       const count = dItem ? dItem.count : 0;
       const isInBranch = branchOperatingHours ? branchOperatingHours.isHourInOperatingWindow(h) : true;
+      const isPharmGap = Boolean(dItem?.isPharmacistGap);
       let bg = '#10b981';
-      let color = '#ffffff';
+      const color = '#ffffff';
       if (!isInBranch) {
         bg = '#94a3b8';
       } else if (count === 0) {
         bg = '#ef4444';
+      } else if (isPharmGap) {
+        bg = '#ea580c';
       } else if (count === 1) {
         bg = '#f59e0b';
       } else if (count >= 4) {
         bg = '#6366f1';
       }
-      return `<td style="background: ${bg}; color: ${color}; font-weight: 900; font-size: 8.5px; text-align: center; border: 1px solid #cbd5e1; padding: 3px 0;">${count}</td>`;
+      return `<td style="background: ${bg}; color: ${color}; font-weight: 900; font-size: 8.5px; text-align: center; border: 1px solid #cbd5e1; padding: 3px 0;" title="${isPharmGap ? 'عجز صيدلي' : ''}">${count}</td>`;
     }).join('');
 
     const covPercent = coverageMetrics?.coveragePercent ?? 0;
     const gapHours = coverageMetrics?.gapHoursCount ?? 0;
-    const peakStaff = coverageMetrics?.peakStaffCount ?? 0;
+    const pharmGapHours = coverageMetrics?.pharmacistGapHoursCount ?? 0;
+    const peakStaff = coverageMetrics?.peakStaffCount ?? coverageMetrics?.maxStaff ?? 0;
+    const maxNonMgr = coverageMetrics?.maxNonManagerStaff ?? peakStaff;
     const presentStaff = timelineRows.filter(r => r.hasAttendance).length;
 
     return `
@@ -310,7 +516,7 @@ export default function BranchAttendanceTimelineModule({
             <div style="font-size: 15px; font-weight: 900; color: #0f766e;">${orgName}</div>
             <div style="font-size: 13px; font-weight: 800; color: #0f172a; margin-top: 2px;">⏱️ تقرير متابعة بصمات الفرع وتداخل الورديات اليومية (24H Timeline Gantt)</div>
             <div style="font-size: 10px; color: #475569; margin-top: 2px;">
-              فرع: <strong style="color: #0f172a;">${bName}</strong> | ساعات العمل المعتمدة: <strong>${opHours}</strong> | تاريخ اليوم: <strong>${exportDateStr}</strong>
+              فرع: <strong style="color: #0f172a;">${bName}</strong> | ساعات العمل المعتمدة: <strong>${opHours}</strong> | تاريخ اليوم: <strong>${exportDateStr}</strong> | التداخل: <strong>نفس الوظيفة فقط (مدير الفرع مستثنى)</strong>
             </div>
           </div>
           <div style="text-align: left; font-size: 9px; color: #64748b;">
@@ -326,16 +532,16 @@ export default function BranchAttendanceTimelineModule({
             <div style="font-size: 8.5px; color: #166534; font-weight: bold;">نسبة التغطية الفعلية</div>
             <div style="font-size: 13px; font-weight: 900; color: #15803d;">${covPercent}% <span style="font-size: 9px; font-weight: normal;">(${presentStaff}/${timelineRows.length})</span></div>
           </div>
-          <div style="border: 1px solid ${gapHours > 0 ? '#fca5a5' : '#86efac'}; background: ${gapHours > 0 ? '#fef2f2' : '#f0fdf4'}; border-radius: 6px; padding: 4px 8px; text-align: center;">
-            <div style="font-size: 8.5px; color: ${gapHours > 0 ? '#991b1b' : '#166534'}; font-weight: bold;">ساعات العجز والخلو</div>
-            <div style="font-size: 13px; font-weight: 900; color: ${gapHours > 0 ? '#dc2626' : '#15803d'};">${gapHours} ساعة</div>
+          <div style="border: 1px solid ${pharmGapHours > 0 || gapHours > 0 ? '#fca5a5' : '#86efac'}; background: ${pharmGapHours > 0 || gapHours > 0 ? '#fef2f2' : '#f0fdf4'}; border-radius: 6px; padding: 4px 8px; text-align: center;">
+            <div style="font-size: 8.5px; color: ${pharmGapHours > 0 || gapHours > 0 ? '#991b1b' : '#166534'}; font-weight: bold;">ساعات عجز الصيادلة والخلو</div>
+            <div style="font-size: 12px; font-weight: 900; color: ${pharmGapHours > 0 || gapHours > 0 ? '#dc2626' : '#15803d'};">${pharmGapHours} س عجز صيادلة <span style="font-size: 8.5px; font-weight: 700;">(خلو: ${gapHours} س)</span></div>
           </div>
           <div style="border: 1px solid #bae6fd; background: #f0f9ff; border-radius: 6px; padding: 4px 8px; text-align: center;">
             <div style="font-size: 8.5px; color: #075985; font-weight: bold;">أعلى ذروة تواجد (Overlap)</div>
-            <div style="font-size: 13px; font-weight: 900; color: #0284c7;">${peakStaff} موظفين</div>
+            <div style="font-size: 12.5px; font-weight: 900; color: #0284c7;">${peakStaff} موظفين <span style="font-size: 8.5px; font-weight: 700;">(غير المدير: ${maxNonMgr})</span></div>
           </div>
           <div style="border: 1px solid #fde68a; background: #fffbeb; border-radius: 6px; padding: 4px 8px; text-align: center;">
-            <div style="font-size: 8.5px; color: #92400e; font-weight: bold;">دليل ألوان الشفتات</div>
+            <div style="font-size: 8.5px; color: #92400e; font-weight: bold;">دليل الألوان (نفس الوظيفة)</div>
             <div style="font-size: 8px; color: #475569; font-weight: bold; margin-top: 2px;">
               <span style="color: #10b981;">■ عادي</span> · <span style="color: #0284c7;">■ جاري</span> · <span style="color: #ea580c;">■ تداخل</span> · <span style="color: #d97706;">■ ليلي</span>
             </div>
@@ -775,17 +981,23 @@ export default function BranchAttendanceTimelineModule({
           </div>
         </div>
 
-        {/* فجوات التغطية / العجز */}
+        {/* فجوات التغطية وعجز الصيادلة */}
         <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px 16px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#64748b', fontWeight: 700 }}>
-            <AlertTriangle size={14} color={coverageMetrics.gapHoursCount > 0 ? '#dc2626' : '#10b981'} />
+            <AlertTriangle size={14} color={coverageMetrics.pharmacistGapHoursCount > 0 || coverageMetrics.gapHoursCount > 0 ? '#dc2626' : '#10b981'} />
             <span>ساعات العجز والخلو</span>
           </div>
-          <div style={{ fontSize: '18px', fontWeight: 900, color: coverageMetrics.gapHoursCount > 0 ? '#dc2626' : '#15803d', marginTop: '4px' }}>
-            {coverageMetrics.gapHoursCount} ساعة
+          <div style={{ fontSize: '17px', fontWeight: 900, color: coverageMetrics.pharmacistGapHoursCount > 0 || coverageMetrics.gapHoursCount > 0 ? '#dc2626' : '#15803d', marginTop: '4px' }}>
+            {coverageMetrics.pharmacistGapHoursCount > 0
+              ? `${coverageMetrics.pharmacistGapHoursCount} ساعة بدون صيدلي`
+              : `${coverageMetrics.gapHoursCount} ساعة`}
           </div>
           <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-            {coverageMetrics.gapHoursCount > 0 ? '⚠️ يوجد ساعات بدون أي صيدلي' : '✅ لا توجد فجوات أثناء عمل الفرع'}
+            {coverageMetrics.pharmacistGapHoursCount > 0
+              ? `⚠️ ${coverageMetrics.pharmacistGapHoursCount} س عجز صيدلي${coverageMetrics.gapHoursCount > 0 ? ` (${coverageMetrics.gapHoursCount} س خلو تام)` : ' (يتواجد طاقم غير صيدلي)'}`
+              : coverageMetrics.gapHoursCount > 0
+              ? `⚠️ يوجد ${coverageMetrics.gapHoursCount} ساعة خلو تام`
+              : '✅ تغطية صيدلانية كاملة أثناء عمل الفرع'}
           </div>
         </div>
 
@@ -796,10 +1008,10 @@ export default function BranchAttendanceTimelineModule({
             <span>أعلى ذروة تواجد (Overlap)</span>
           </div>
           <div style={{ fontSize: '16px', fontWeight: 800, color: '#4338ca', marginTop: '4px' }}>
-            {coverageMetrics.maxStaff} موظفين
+            {coverageMetrics.peakStaffCount ?? coverageMetrics.maxStaff} موظفين
           </div>
           <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-            ساعات الذروة: {coverageMetrics.peakHoursFormatted}
+            الذروة: {coverageMetrics.peakHoursFormatted} • غير المدير: {coverageMetrics.maxNonManagerStaff}
           </div>
         </div>
       </div>
@@ -809,12 +1021,116 @@ export default function BranchAttendanceTimelineModule({
         <MultiBranchMatrixView
           branches={branches}
           shifts={shifts}
+          rosters={rosters}
           employees={employees}
+          state={state}
+          graceMinutes={handoverGraceMinutes}
           defaultDate={selectedDate}
           onSelectBranch={handleSelectBranchFromMatrix}
         />
       ) : (
         <>
+          {/* ── رادار الأدوار المباشر (Live Role Radar) ── */}
+          {roleRadarSummary.length > 0 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '10px',
+                background: '#f8fafc',
+                border: '1px solid #cbd5e1',
+                borderRadius: '10px',
+                padding: '10px 14px',
+                marginBottom: '12px'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '12.5px', fontWeight: 800, color: '#0f172a', marginLeft: '4px' }}>
+                  📡 رادار الأدوار المباشر:
+                </span>
+                {roleRadarSummary.map((rg) => {
+                  const icon = rg.groupKey === 'pharmacist'
+                    ? '💊'
+                    : rg.groupKey === 'assistant_pharmacist'
+                    ? '🧑‍⚕️'
+                    : rg.groupKey === 'delivery'
+                    ? '🛵'
+                    : rg.groupKey === 'cashier'
+                    ? '💳'
+                    : rg.groupKey === 'branch_manager'
+                    ? '🛡️'
+                    : rg.groupKey === 'warehouse'
+                    ? '📦'
+                    : '👤';
+                  const isFiltered = roleFilter === rg.groupKey;
+                  return (
+                    <button
+                      key={rg.groupKey}
+                      type="button"
+                      onClick={() => setRoleFilter(isFiltered ? 'all' : rg.groupKey)}
+                      className="branch-focusable"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        padding: '4px 10px',
+                        borderRadius: '999px',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        background: isFiltered
+                          ? '#0284c7'
+                          : rg.isExempt
+                          ? '#e0f2fe'
+                          : '#ffffff',
+                        color: isFiltered
+                          ? '#ffffff'
+                          : rg.isExempt
+                          ? '#0369a1'
+                          : '#1e293b',
+                        border: `1px solid ${isFiltered ? '#0284c7' : rg.isExempt ? '#7dd3fc' : '#cbd5e1'}`
+                      }}
+                      title={rg.isExempt ? 'مدير فرع مستثنى من قيود التداخل' : 'اضغط لتصفية الرسم البياني الساعي حسب هذه الوظيفة'}
+                    >
+                      <span>{icon}</span>
+                      <span>{rg.groupLabel}:</span>
+                      <span style={{ direction: 'ltr' }}>{rg.attended}/{rg.total}</span>
+                      {rg.active > 0 && (
+                        <span
+                          style={{
+                            width: '7px',
+                            height: '7px',
+                            borderRadius: '50%',
+                            background: isFiltered ? '#bae6fd' : '#10b981'
+                          }}
+                          title={`${rg.active} على رأس العمل الآن`}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {coverageMetrics.pharmacistGapHoursCount > 0 && (
+                <span
+                  style={{
+                    background: '#fef2f2',
+                    color: '#dc2626',
+                    border: '1px solid #fecaca',
+                    borderRadius: '999px',
+                    padding: '4px 10px',
+                    fontSize: '11.5px',
+                    fontWeight: 800
+                  }}
+                >
+                  ⚠️ عجز صيادلة: {coverageMetrics.pharmacistGapHoursCount} ساعة
+                </span>
+              )}
+            </div>
+          )}
+
           {/* المخطط الزمني 24 ساعة لأشرطة الموظفين */}
           <BranchTimelineGantt
             timelineRows={timelineRows}
@@ -823,6 +1139,10 @@ export default function BranchAttendanceTimelineModule({
             highlightSimultaneousOvertime={true}
             liveMinute={liveMinute}
             timeDirection={timeDirection}
+            onSelectHour={setSelectedHour}
+            scrollContainerRef={ganttScrollRef}
+            trackHeaderRef={ganttTrackRef}
+            onTimelineScroll={() => syncTrackScroll('gantt')}
             onRowClick={(emp, row) => {
               setSelectedDrilldown({ employee: emp, rowDetails: row });
             }}
@@ -834,6 +1154,12 @@ export default function BranchAttendanceTimelineModule({
             branchOperatingHours={branchOperatingHours}
             selectedHour={selectedHour}
             timeDirection={timeDirection}
+            roleFilter={roleFilter}
+            onChangeRoleFilter={setRoleFilter}
+            availableRoleGroups={roleRadarSummary}
+            scrollContainerRef={densityScrollRef}
+            trackContainerRef={densityTrackRef}
+            onChartScroll={() => syncTrackScroll('density')}
             onSelectHour={setSelectedHour}
           />
 
@@ -880,7 +1206,11 @@ export default function BranchAttendanceTimelineModule({
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <span style={{ width: '32px', height: '14px', borderRadius: '7px', background: 'linear-gradient(135deg, #ea580c 0%, #c2410c 100%)' }} />
-                  <span>ساعات إضافية متزامنة في وجود زملاء آخرين بالفرع.</span>
+                  <span>تداخل غير مخطط لنفس الوظيفة فقط (خارج الروستر أو إضافي متزامن).</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <span style={{ width: '32px', height: '14px', borderRadius: '7px', background: 'rgba(148, 163, 184, 0.16)', border: '1.5px dashed #64748b' }} />
+                  <span>نطاق الجدول الشهري المجدول بالروستر (Ghost Overlay) مع استثناء مدير الفرع 🛡️.</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <span style={{ width: '32px', height: '14px', borderRadius: '7px', background: '#f1f5f9', border: '1px solid #cbd5e1' }} />
@@ -932,8 +1262,24 @@ export default function BranchAttendanceTimelineModule({
         />
       )}
 
-      {/* ── قواعد عزل وتنسيق الطباعة A4 بالعرض (Landscape Print Isolation Rules) ── */}
+      {/* ── قواعد عزل وتنسيق الطباعة A4 بالعرض وتفضيلات الوصول والحركة ── */}
       <style>{`
+        .branch-focusable:focus-visible,
+        .bylaws-card button:focus-visible,
+        .bylaws-card select:focus-visible,
+        .bylaws-card input:focus-visible {
+          outline: 2px solid #0284c7 !important;
+          outline-offset: 2px !important;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .bylaws-card *,
+          .bylaws-card *::before,
+          .bylaws-card *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+          }
+        }
         @page {
           size: A4 landscape;
           margin: 6mm 8mm;

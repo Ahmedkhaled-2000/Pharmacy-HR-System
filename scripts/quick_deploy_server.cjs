@@ -9,6 +9,7 @@ const files = [
   'hr-backend.js',
   'biometric-manager.js',
   'outstock-manager.js',
+  'loans-settlement-core.js',
   'payroll-loans-daemon.js',
   'saas-manager.js'
 ];

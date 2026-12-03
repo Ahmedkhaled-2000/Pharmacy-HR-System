@@ -24,9 +24,318 @@ class UserModel {
   final String? extraAllowanceTitle;
   final double fixedAllowances;
   final PermissionModel permissions;
+  final bool hasFaceDescriptor;
+  final String? preferredBiometric;
+  final String? outstockRole;
+  final Map<String, dynamic>? unifiedAccess;
+  final bool isOwner;
 
-  bool get isAdmin => code == '00' || code == '0' || jobTitle.contains('مدير') || jobTitle.contains('إدارة') || jobTitle.contains('مالك') || jobTitle.toLowerCase().contains('admin');
-  bool get isSuperAdmin => code == '00' || code == '0' || jobTitle.contains('مالك') || jobTitle.contains('المدير العام');
+  bool get isAdmin =>
+      isOwner ||
+      code.toLowerCase() == 'saif' ||
+      jobTitle.contains('مالك') ||
+      jobTitle.toLowerCase().contains('admin');
+  bool get isSuperAdmin =>
+      isOwner || code.toLowerCase() == 'saif' || jobTitle.contains('مالك');
+
+  bool get isUnifiedAccessEnabled {
+    if (unifiedAccess == null) return false;
+    final enabled = unifiedAccess!['isEnabled'];
+    return enabled == true || enabled == 'true' || enabled == 1;
+  }
+
+  // 🛡️ فحص صلاحية إدارة المشتريات بدقة صارمة وفق مصفوفة صلاحيات المالك الموحدة
+  bool get isProcurementManager {
+    if (isOwner ||
+        code.toLowerCase() == 'saif' ||
+        id == 'owner_master' ||
+        id == 'stock_manager_2806') {
+      return true;
+    }
+    final u = unifiedAccess;
+    if (u != null) {
+      if (u['isEnabled'] == false || u['isEnabled']?.toString() == 'false') {
+        return false; // معطل صراحة من المالك
+      }
+      final p = u['permissions'] is Map
+          ? u['permissions']['outstockHandling']
+          : null;
+      if (p != null) {
+        final enabled = p['enabled'];
+        final isEnabled =
+            enabled == true || enabled?.toString() == 'true' || enabled == 1;
+        if (!isEnabled) return false; // غير مفعل من المالك
+        final r = p['role']?.toString();
+        if (r == 'procurement_manager' || r == 'procurement_team') return true;
+      }
+      return false;
+    }
+    // إذا لم يكن هناك unifiedAccess مصرح به صراحة من المالك، لا يُمنح الدور
+    return false;
+  }
+
+  bool get isProcurementTeamMember => isProcurementManager;
+
+  bool _hasOutstockCustomPerm(String permKey) {
+    if (isOwner ||
+        code.toLowerCase() == 'saif' ||
+        id == 'owner_master' ||
+        id == 'stock_manager_2806') {
+      return true;
+    }
+    if (isCosmeticsOfficer) return false;
+    final u = unifiedAccess;
+    if (u != null && u['permissions'] is Map) {
+      final outPerm = u['permissions']['outstockHandling'];
+      if (outPerm is Map) {
+        final role = outPerm['role']?.toString();
+        if (role == 'procurement_manager') return true;
+        final custom = outPerm['permissions'] ?? outPerm['customPermissions'];
+        if (custom is Map && custom[permKey] != null) {
+          final v = custom[permKey];
+          return v == true || v?.toString() == 'true' || v == 1;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// صلاحية ظهور أصناف المستلزمات الطبية لفريق المشتريات (معلقة افتراضياً وتفعل من مدير المشتريات)
+  bool get canViewMedicalSupplies =>
+      _hasOutstockCustomPerm('can_view_medical_supplies');
+
+  /// صلاحية ظهور أصناف الورقيات لفريق المشتريات (معلقة افتراضياً وتفعل من مدير المشتريات)
+  bool get canViewPaperwork => _hasOutstockCustomPerm('can_view_paperwork');
+
+  // 🛡️ فحص صلاحية مسؤول التجميل بدقة صارمة وفق مصفوفة صلاحيات المالك الموحدة
+  bool get isCosmeticsOfficer {
+    if (isOwner || code.toLowerCase() == 'saif' || id == 'owner_master') {
+      return true;
+    }
+    final u = unifiedAccess;
+    if (u != null) {
+      if (u['isEnabled'] == false || u['isEnabled']?.toString() == 'false') {
+        return false;
+      }
+      final p = u['permissions'] is Map
+          ? u['permissions']['outstockHandling']
+          : null;
+      if (p != null) {
+        final enabled = p['enabled'];
+        final isEnabled =
+            enabled == true || enabled?.toString() == 'true' || enabled == 1;
+        if (!isEnabled) return false;
+        final r = p['role']?.toString();
+        if (r == 'cosmetics' || r == 'cosmetics_officer') return true;
+      }
+      return false;
+    }
+    // إذا لم يكن هناك unifiedAccess مصرح به صراحة من المالك، لا يُمنح الدور
+    return false;
+  }
+
+  // 🛡️ فحص صلاحية صيدلية الفرع من مصفوفة المالك أو يوزر الفرع المباشر
+  bool get isPharmacyOutstockAuthorized {
+    if (isOutstockBranch) return true;
+    if (isOwner || code.toLowerCase() == 'saif' || id == 'owner_master') {
+      return true;
+    }
+    final u = unifiedAccess;
+    if (u != null &&
+        u['isEnabled'] != false &&
+        u['isEnabled']?.toString() != 'false') {
+      final assignedRole = u['assignedRole']?.toString();
+      if (assignedRole == 'branch' || assignedRole == 'pharmacy') return true;
+
+      final p = u['permissions'] is Map
+          ? u['permissions']['outstockHandling']
+          : null;
+      if (p != null) {
+        if (p['enabled'] == true ||
+            p['enabled']?.toString() == 'true' ||
+            p['enabled'] == 1 ||
+            p['canViewOrders'] == true ||
+            p['canCreateOrders'] == true) {
+          final r = p['role']?.toString();
+          if (r == 'branch' ||
+              r == 'pharmacy' ||
+              r == 'pharmacy_hub' ||
+              r == null) {
+            return true;
+          }
+        }
+      }
+    }
+    return outstockRole == 'branch' ||
+        outstockRole == 'pharmacy' ||
+        outstockRole == 'outstock_branch';
+  }
+
+  // 🛡️ فحص صلاحية مدير الفرع من مصفوفة المالك
+  bool get isBranchManagerAuthorized {
+    if (isOwner || code.toLowerCase() == 'saif' || id == 'owner_master') {
+      return true;
+    }
+    final u = unifiedAccess;
+    if (u != null &&
+        u['isEnabled'] != false &&
+        u['isEnabled']?.toString() != 'false') {
+      final p = u['permissions'] is Map
+          ? u['permissions']['branchManager']
+          : null;
+      if (p != null &&
+          (p['enabled'] == true ||
+              p['enabled']?.toString() == 'true' ||
+              p['enabled'] == 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// فحص هل المستخدم هو موظف بشري حقيقي في نظام الـ HR
+  bool get isHumanEmployee {
+    if (isOwner || code.toLowerCase() == 'saif' || id == 'owner_master') {
+      return false;
+    }
+    // 1. المعرفات التي تبدأ بمعرفات الموظفين الرسمية
+    if (id.startsWith('emp_') || id.startsWith('hr_emp_')) {
+      return true;
+    }
+    // 2. إذا كان المعرف يبدأ صراحة بمعرفات الفروع ونقاط البيع المستقلة
+    if (id.startsWith('branch_') ||
+        id.startsWith('branch_user_') ||
+        id.startsWith('outstock_branch_') ||
+        id.startsWith('pos_') ||
+        code.startsWith('br_') ||
+        code == '0' ||
+        code == '00') {
+      return false;
+    }
+    // 3. أي حساب موظف لديه كود وظيفي مسجل
+    if (code.isNotEmpty && code != '0' && code != '00') {
+      return true;
+    }
+    return false;
+  }
+
+  /// فحص هل الحساب هو حساب جهاز طرفي مباشر أو حساب فرع بنظام النواقص والمبيعات (Dedicated POS / OutStock Branch)
+  bool get isDirectBranchTerminal {
+    // 🛡️ الموظف البشري في نظام HR لا يمكن أبداً أن يكون جهازاً طرفياً محجوباً عن بوابته الشخصية
+    if (isHumanEmployee) {
+      return false;
+    }
+
+    final oRole = (outstockRole ?? '').toLowerCase().trim();
+    final job = jobTitle.toLowerCase().trim();
+    final isBranchRole =
+        oRole == 'outstock_branch' ||
+        oRole == 'branch' ||
+        oRole == 'pharmacy' ||
+        oRole == 'outstock_pharmacy' ||
+        job == 'outstock_branch' ||
+        job == 'branch' ||
+        job == 'pharmacy' ||
+        job == 'outstock_pharmacy';
+    final hasTerminalPrefix =
+        id.startsWith('branch_') ||
+        id.startsWith('branch_user_') ||
+        code.startsWith('br_') ||
+        id.startsWith('outstock_branch_') ||
+        id.startsWith('pos_') ||
+        code == '0' ||
+        code == '00';
+
+    return isBranchRole || hasTerminalPrefix;
+  }
+
+  bool get isOutstockBranch => isDirectBranchTerminal;
+  bool get canSwitchWorkspace => !isDirectBranchTerminal;
+  String get role => outstockRole ?? jobTitle;
+
+  /// الحصول على معرف فرع الصيدلية المحدد للموظف من مصفوفة الصلاحيات الموحدة بدقة
+  String? get assignedOutstockBranchId {
+    final u = unifiedAccess;
+    if (u != null &&
+        u['permissions'] is Map &&
+        u['permissions']['outstockHandling'] is Map) {
+      final p = u['permissions']['outstockHandling'];
+      final bId = p['assignedBranchId']?.toString();
+      if (bId != null && bId.trim().isNotEmpty && bId != 'null') {
+        return bId.trim();
+      }
+      if (p['assignedBranchIds'] is List &&
+          (p['assignedBranchIds'] as List).isNotEmpty) {
+        return (p['assignedBranchIds'] as List).first.toString().trim();
+      }
+    }
+    return branchId;
+  }
+
+  Map<String, dynamic> get procurementPermissions {
+    if (unifiedAccess != null) {
+      if (unifiedAccess!['permissions'] is Map &&
+          unifiedAccess!['permissions']['outstockHandling'] is Map) {
+        final oh = unifiedAccess!['permissions']['outstockHandling'] as Map;
+        if (oh['customPermissions'] is Map) {
+          return Map<String, dynamic>.from(oh['customPermissions']);
+        }
+        if (oh['permissions'] is Map) {
+          return Map<String, dynamic>.from(oh['permissions']);
+        }
+      }
+      if (unifiedAccess!['outstockHandling'] is Map) {
+        final oh = unifiedAccess!['outstockHandling'] as Map;
+        if (oh['customPermissions'] is Map) {
+          return Map<String, dynamic>.from(oh['customPermissions']);
+        }
+        if (oh['permissions'] is Map) {
+          return Map<String, dynamic>.from(oh['permissions']);
+        }
+      }
+      if (unifiedAccess!['procurement_permissions'] is Map) {
+        return Map<String, dynamic>.from(
+          unifiedAccess!['procurement_permissions'],
+        );
+      }
+    }
+    return {};
+  }
+
+  bool canAccessProcurementFeature(String key) {
+    if (isOwner || code.toLowerCase() == 'saif' || id == 'owner_master') {
+      return true;
+    }
+    final perms = procurementPermissions;
+    if (perms.isEmpty) {
+      return true; // السماح بالافتراضي في حال عدم وجود تقييد صريح
+    }
+    switch (key) {
+      case 'demands':
+        return perms['can_view_orders'] != false;
+      case 'returns':
+        return perms['can_access_order_returns'] == true;
+      case 'inquiries':
+        return perms['can_edit_items'] == true ||
+            perms['can_access_medications_catalog'] == true;
+      case 'tracking':
+        return perms['can_delivery_tracking'] != false;
+      case 'market_shortages':
+      case 'resolved_archive':
+      case 'restocked':
+        return perms['can_unavailable_items'] != false;
+      case 'suppliers':
+        return perms['can_access_suppliers'] == true;
+      case 'whatsapp':
+        return perms['can_access_procurement_whatsapp'] != false;
+      case 'complaints':
+        return perms['can_access_complaints'] != false;
+      case 'team_permissions':
+        return perms['can_manage_team'] == true;
+      default:
+        return true;
+    }
+  }
 
   const UserModel({
     required this.id,
@@ -50,30 +359,68 @@ class UserModel {
     this.extraAllowanceTitle,
     this.fixedAllowances = 0.0,
     this.permissions = const PermissionModel(),
+    this.hasFaceDescriptor = false,
+    this.preferredBiometric,
+    this.outstockRole,
+    this.unifiedAccess,
+    this.isOwner = false,
   });
 
   factory UserModel.fromMap(Map<String, dynamic> map) {
-    final rawBranches = map['branches'] ?? map['branchesDetails'] ?? [];
-    List<BranchModel> parsedBranches = [];
+    final rawBranches = map['branches'] ?? map['branchesDetails'];
+    final List<BranchModel> parsedBranches = [];
     double multiBranchSalarySum = 0.0;
+
+    void processBranchItem(dynamic b) {
+      if (b is Map<String, dynamic>) {
+        final bm = BranchModel.fromMap(b);
+        if (bm.id.isNotEmpty && !parsedBranches.any((x) => x.id == bm.id)) {
+          parsedBranches.add(bm);
+        }
+        final rawB = double.tryParse(b['salary']?.toString() ?? '0') ?? 0.0;
+        final h =
+            double.tryParse(b['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
+        final monthlyB = (rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB;
+        multiBranchSalarySum += monthlyB;
+      } else if (b is Map) {
+        final m = Map<String, dynamic>.from(b);
+        final bm = BranchModel.fromMap(m);
+        if (bm.id.isNotEmpty && !parsedBranches.any((x) => x.id == bm.id)) {
+          parsedBranches.add(bm);
+        }
+        final rawB = double.tryParse(m['salary']?.toString() ?? '0') ?? 0.0;
+        final h =
+            double.tryParse(m['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
+        final monthlyB = (rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB;
+        multiBranchSalarySum += monthlyB;
+      } else if (b is String && b.trim().isNotEmpty) {
+        final cleanId = b.trim();
+        if (!parsedBranches.any((x) => x.id == cleanId)) {
+          parsedBranches.add(BranchModel(id: cleanId, name: cleanId));
+        }
+      }
+    }
+
     if (rawBranches is List) {
-      for (final b in rawBranches) {
-        if (b is Map<String, dynamic>) {
-          parsedBranches.add(BranchModel.fromMap(b));
-          final rawB = double.tryParse(b['salary']?.toString() ?? '0') ?? 0.0;
-          final h =
-              double.tryParse(b['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
-          // تحويل سعر الساعة الشهري للراتب الشهري الكامل وفق معيار الصيدليات
-          final monthlyB = (rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB;
-          multiBranchSalarySum += monthlyB;
-        } else if (b is Map) {
-          final m = Map<String, dynamic>.from(b);
-          parsedBranches.add(BranchModel.fromMap(m));
-          final rawB = double.tryParse(m['salary']?.toString() ?? '0') ?? 0.0;
-          final h =
-              double.tryParse(m['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
-          final monthlyB = (rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB;
-          multiBranchSalarySum += monthlyB;
+      for (final item in rawBranches) {
+        processBranchItem(item);
+      }
+    } else if (rawBranches is Map) {
+      if (rawBranches.containsKey('id') ||
+          rawBranches.containsKey('branchId')) {
+        processBranchItem(rawBranches);
+      } else {
+        for (final entry in rawBranches.entries) {
+          if (entry.value is Map) {
+            final valMap = Map<String, dynamic>.from(entry.value as Map);
+            valMap['id'] ??= entry.key.toString();
+            processBranchItem(valMap);
+          } else if (entry.value is String) {
+            processBranchItem({
+              'id': entry.key.toString(),
+              'name': entry.value.toString(),
+            });
+          }
         }
       }
     }
@@ -99,13 +446,70 @@ class UserModel {
       finalMonthlySalary = 5200.0;
     }
 
+    final String? explicitBranchId =
+        map['branchId']?.toString() ??
+        (map['branchData'] is Map ? map['branchData']['id']?.toString() : null);
+    String? resolvedBranchName = map['branchName']?.toString();
+
+    // 🏢 استخراج اسم الفرع من كائن branchData أو من اسم حساب الصيدلية المباشر
+    if (resolvedBranchName == null ||
+        resolvedBranchName.trim().isEmpty ||
+        resolvedBranchName == 'null') {
+      if (map['branchData'] is Map &&
+          map['branchData']['name'] != null &&
+          map['branchData']['name'].toString().trim().isNotEmpty) {
+        resolvedBranchName = map['branchData']['name'].toString().trim();
+      }
+    }
+
+    if (resolvedBranchName == null ||
+        resolvedBranchName.trim().isEmpty ||
+        resolvedBranchName == 'null') {
+      final isBranchRole =
+          map['role'] == 'outstock_branch' ||
+          (map['id']?.toString().startsWith('branch_user_') ?? false) ||
+          (map['code']?.toString().startsWith('br_') ?? false);
+      if (isBranchRole) {
+        if (map['name'] != null && map['name'].toString().trim().isNotEmpty) {
+          resolvedBranchName = map['name'].toString().trim();
+        } else if (map['fullName'] != null &&
+            map['fullName'].toString().trim().isNotEmpty) {
+          resolvedBranchName = map['fullName'].toString().trim();
+        }
+      }
+    }
+
+    if (resolvedBranchName == null ||
+        resolvedBranchName.trim().isEmpty ||
+        resolvedBranchName == 'null') {
+      if (explicitBranchId != null && explicitBranchId.isNotEmpty) {
+        final matchedBranch = parsedBranches.firstWhere(
+          (b) => b.id == explicitBranchId || b.code == explicitBranchId,
+          orElse: () => const BranchModel(id: '', name: ''),
+        );
+        if (matchedBranch.name.isNotEmpty &&
+            matchedBranch.name != matchedBranch.id) {
+          resolvedBranchName = matchedBranch.name;
+        }
+      }
+      if (resolvedBranchName == null || resolvedBranchName.isEmpty) {
+        if (parsedBranches.isNotEmpty &&
+            parsedBranches.first.name.isNotEmpty &&
+            parsedBranches.first.name != parsedBranches.first.id) {
+          resolvedBranchName = parsedBranches.first.name;
+        } else {
+          resolvedBranchName = map['name']?.toString() ?? 'فرع الصيدلية';
+        }
+      }
+    }
+
     return UserModel(
       id: map['id']?.toString() ?? '',
       code: map['code']?.toString() ?? '00',
       name: map['name'] ?? map['fullName'] ?? 'موظف',
-      jobTitle: map['jobTitle'] ?? map['job'] ?? 'صيدلي أول',
-      branchId: map['branchId']?.toString(),
-      branchName: map['branchName'] ?? 'الفرع الرئيسي',
+      jobTitle: map['jobTitle'] ?? map['job'] ?? map['role'] ?? 'صيدلي أول',
+      branchId: explicitBranchId,
+      branchName: resolvedBranchName,
       photoUrl:
           map['photoUrl']?.toString() ??
           map['photo']?.toString() ??
@@ -151,6 +555,34 @@ class UserModel {
       permissions: PermissionModel.fromMap(
         map['permissions'] as Map<String, dynamic>?,
       ),
+      hasFaceDescriptor:
+          map['hasFaceDescriptor'] == true ||
+          map['has_face_descriptor'] == true ||
+          (map['face_descriptor'] != null &&
+              map['face_descriptor'].toString().trim().isNotEmpty &&
+              map['face_descriptor'].toString() != 'null' &&
+              map['face_descriptor'].toString() != '[]'),
+      preferredBiometric:
+          map['preferred_biometric']?.toString() ??
+          map['preferredBiometric']?.toString(),
+      outstockRole:
+          map['outstockRole']?.toString() ??
+          map['outstock_role']?.toString() ??
+          (map['role']?.toString().contains('branch') == true ||
+                  map['role']?.toString().startsWith('outstock_') == true
+              ? map['role'].toString()
+              : map['originalRole']?.toString()),
+      unifiedAccess: map['unifiedAccess'] is Map
+          ? Map<String, dynamic>.from(map['unifiedAccess'])
+          : (map['unified_access'] is Map
+                ? Map<String, dynamic>.from(map['unified_access'])
+                : null),
+      isOwner:
+          map['isOwner'] == true ||
+          map['is_owner'] == true ||
+          map['role'] == 'owner' ||
+          map['username'] == 'saif' ||
+          map['code'] == 'saif',
     );
   }
 
@@ -216,6 +648,11 @@ class UserModel {
     String? extraAllowanceTitle,
     double? fixedAllowances,
     PermissionModel? permissions,
+    bool? hasFaceDescriptor,
+    String? preferredBiometric,
+    String? outstockRole,
+    Map<String, dynamic>? unifiedAccess,
+    bool? isOwner,
   }) {
     return UserModel(
       id: id ?? this.id,
@@ -239,6 +676,11 @@ class UserModel {
       extraAllowanceTitle: extraAllowanceTitle ?? this.extraAllowanceTitle,
       fixedAllowances: fixedAllowances ?? this.fixedAllowances,
       permissions: permissions ?? this.permissions,
+      hasFaceDescriptor: hasFaceDescriptor ?? this.hasFaceDescriptor,
+      preferredBiometric: preferredBiometric ?? this.preferredBiometric,
+      outstockRole: outstockRole ?? this.outstockRole,
+      unifiedAccess: unifiedAccess ?? this.unifiedAccess,
+      isOwner: isOwner ?? this.isOwner,
     );
   }
 
@@ -275,6 +717,12 @@ class UserModel {
       'extraAllowance': extraAllowance,
       'extraAllowanceTitle': extraAllowanceTitle,
       'fixedAllowances': fixedAllowances,
+      'hasFaceDescriptor': hasFaceDescriptor,
+      'has_face_descriptor': hasFaceDescriptor,
+      'preferred_biometric': preferredBiometric,
+      'outstockRole': outstockRole,
+      'unifiedAccess': unifiedAccess,
+      'isOwner': isOwner,
     };
   }
 }

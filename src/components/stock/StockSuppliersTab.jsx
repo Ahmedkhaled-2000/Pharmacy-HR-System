@@ -4,6 +4,7 @@ import {
   stockSaveSupplier,
   stockUpdateSupplier
 } from '../../utils/stockApiClient';
+import { CardsGridSkeleton } from '../common/SkeletonLoaders';
 import {
   Users,
   Plus,
@@ -20,7 +21,7 @@ import {
   Building2
 } from 'lucide-react';
 
-export default function StockSuppliersTab({ showToast = () => {} }) {
+export default function StockSuppliersTab({ showToast = () => { } }) {
   const [suppliers, setSuppliers] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -186,7 +187,7 @@ export default function StockSuppliersTab({ showToast = () => {} }) {
 
       {/* Grid of Suppliers */}
       {isLoading && suppliers.length === 0 ? (
-        <div style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>جاري تحميل الموردين...</div>
+        <CardsGridSkeleton cards={6} />
       ) : suppliers.length === 0 ? (
         <div style={{ textAlign: 'center', padding: '40px', background: '#f8fafc', borderRadius: '12px', border: '1px dashed #cbd5e1' }}>
           <Building2 size={40} color="#94a3b8" style={{ margin: '0 auto 10px' }} />

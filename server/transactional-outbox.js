@@ -131,11 +131,12 @@ export class TransactionalOutboxManager {
       client.release();
     }
 
-    if (events.length === 0) return;
+    if (events.length === 0) return 0;
 
     for (const evt of events) {
       await this.dispatchSingleEvent(evt);
     }
+    return events.length;
   }
 
   /**

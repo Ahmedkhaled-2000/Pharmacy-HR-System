@@ -15,7 +15,9 @@ import {
 import {
   outstockCreateOrder,
   broadcastOutstockLocalMessage,
-  outstockVerifyEmployeeCode
+  outstockVerifyEmployeeCode,
+  setOutstockToken,
+  ensureValidOutstockToken
 } from '../../../utils/outstockApiClient';
 import MedicationAutocompleteInput from './MedicationAutocompleteInput';
 import AddMedicationModal from '../common/AddMedicationModal';
@@ -56,6 +58,18 @@ export default function NewBranchStockOrderModal({
   const [isVerifyingCode, setIsVerifyingCode] = useState(false);
   const [codeError, setCodeError] = useState('');
 
+  // 🛡️ صمام أمان الجلسة: التحقق التلقائي الصامت من صلاحية التوكن فور فتح النافذة
+  React.useEffect(() => {
+    ensureValidOutstockToken().catch(() => { });
+    if (senderEmployee?.code) {
+      outstockVerifyEmployeeCode(senderEmployee.code)
+        .then((r) => {
+          if (r?.success && r.token) setOutstockToken(r.token);
+        })
+        .catch(() => { });
+    }
+  }, [senderEmployee?.code]);
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isAddMedModalOpen, setIsAddMedModalOpen] = useState(false);
@@ -75,6 +89,9 @@ export default function NewBranchStockOrderModal({
     try {
       const res = await outstockVerifyEmployeeCode(clean);
       if (res?.success && res.employee) {
+        if (res.token) {
+          setOutstockToken(res.token);
+        }
         setSenderEmployee(res.employee);
         setInlineCode('');
       } else {
@@ -169,7 +186,7 @@ export default function NewBranchStockOrderModal({
     // التحقق من تحديد نوع الصنف لكل صنف
     for (const it of validItems) {
       if (!it.itemType) {
-        setErrorMsg(`يرجى تحديد نوع الصنف (دوائي 💊 أو مستحضرات 💄) للصنف "${it.medicationName}"`);
+        setErrorMsg(`يرجى تحديد نوع الصنف (دوائي 💊 أو مستلزمات 🩺 أو ورقيات 📄 أو مستحضرات 💄) للصنف "${it.medicationName}"`);
         return;
       }
     }
@@ -180,11 +197,19 @@ export default function NewBranchStockOrderModal({
     }
 
     const hasCosmetics = validItems.some((it) => it.itemType === 'cosmetics');
+    const hasSupplies = validItems.some((it) => it.itemType === 'medical_supplies');
+    const hasPaperwork = validItems.some((it) => it.itemType === 'paperwork');
     const hasMeds = validItems.some((it) => it.itemType === 'medication');
-    const computedCategory = hasCosmetics && hasMeds ? 'mixed' : (hasCosmetics ? 'cosmetics' : 'medication');
+    const activeTypeCount = [hasCosmetics, hasSupplies, hasPaperwork, hasMeds].filter(Boolean).length;
+    const computedCategory = activeTypeCount > 1
+      ? 'mixed'
+      : (hasCosmetics ? 'cosmetics' : (hasSupplies ? 'medical_supplies' : (hasPaperwork ? 'paperwork' : 'medication')));
 
     setIsSubmitting(true);
     try {
+      // 🛡️ التحقق من سريان التوكن وتجديده صامتاً قبل إرسال طلب بضاعة الفرع
+      await ensureValidOutstockToken().catch(() => { });
+
       const payload = {
         branchId,
         orderType: 'branch',
@@ -214,7 +239,7 @@ export default function NewBranchStockOrderModal({
             timestamp: new Date().toISOString()
           });
           window.dispatchEvent(new CustomEvent('outstock:order_created', { detail: res.order }));
-        } catch (_) {}
+        } catch (_) { }
 
         if (onOrderCreated) {
           onOrderCreated(res.order);
@@ -622,6 +647,54 @@ export default function NewBranchStockOrderModal({
                           >
                             <Pill size={12} />
                             <span>💊 دواء</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleItemChange(idx, 'itemType', 'medical_supplies');
+                              setErrorMsg('');
+                            }}
+                            style={{
+                              padding: '3px 10px',
+                              borderRadius: '6px',
+                              fontSize: '11.5px',
+                              fontWeight: '800',
+                              cursor: 'pointer',
+                              border: 'none',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              background: it.itemType === 'medical_supplies' ? '#0284c7' : 'transparent',
+                              color: it.itemType === 'medical_supplies' ? '#ffffff' : '#64748b',
+                              boxShadow: it.itemType === 'medical_supplies' ? '0 1px 3px rgba(2, 132, 199, 0.3)' : 'none',
+                              transition: 'all 0.15s ease'
+                            }}
+                          >
+                            <span>🩺 مستلزمات</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleItemChange(idx, 'itemType', 'paperwork');
+                              setErrorMsg('');
+                            }}
+                            style={{
+                              padding: '3px 10px',
+                              borderRadius: '6px',
+                              fontSize: '11.5px',
+                              fontWeight: '800',
+                              cursor: 'pointer',
+                              border: 'none',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              background: it.itemType === 'paperwork' ? '#d97706' : 'transparent',
+                              color: it.itemType === 'paperwork' ? '#ffffff' : '#64748b',
+                              boxShadow: it.itemType === 'paperwork' ? '0 1px 3px rgba(217, 119, 6, 0.3)' : 'none',
+                              transition: 'all 0.15s ease'
+                            }}
+                          >
+                            <span>📄 ورقيات</span>
                           </button>
                           <button
                             type="button"

@@ -1,122 +1,241 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, memo } from 'react';
 import { normalizeDigits } from '../../utils/formatters';
 
 /**
- * ⚡ KioskPinInputSection
- * مكون إدخال كود الموظف المعزول فائق الأداء (Zero Re-render PIN Engine)
+ * ⚡ KioskPinInputSection - محرك إدخال كود الموظف الفوري (Zero-Latency 0ms Touch PIN Engine)
  * 
- * المزايا الهندسية:
- * 1. عزل كود الإدخال وحركات المفاتيح تماماً داخل هذا المكون، مما يمنع إعادة رسم الشجرة الضخمة (3400+ سطر) عند كل ضغطة مفتاح
- * 2. تفعيل inputMode="numeric" لاستدعاء لوحة الأرقام الفورية في أندرويد وiOS دون تشغيل قواميس التصحيح الإملائي الثقيلة
- * 3. لوحة أرقام لمسية مدمجة (Integrated Touch Numpad) للأجهزة اللوحية والكشك بنقرة واحدة و 0ms تأخير
- * 4. تأجيل التركيز (Deferred Soft Focus) بفاصل 300ms لمنع تجمد المتصفح أثناء الرسم الأولي
+ * المزايا الهندسية الفائقة:
+ * 1. الاستجابة اللمسية الفورية (0ms Touch Response via onPointerDown):
+ *    التقاط الضغطة في اللحظة الميكروثانية لملامسة الإصبع لزجاج الشاشة قبل رفع الإصبع،
+ *    مع منع تأخير الـ 300ms الافتراضي في متصفحات الموبايل.
+ * 2. تغذية لمسية اهتزازية خفيفة (Haptic Feedback 10ms) للأجهزة المتوافقة لإحساس الصراف الآلي (ATM feel).
+ * 3. حظر تام وقطعي لصعود كيبورد الهاتف (Zero Virtual Keyboard) عبر readOnly و inputMode="none".
+ * 4. مستمع عالمي مستقر (Zero-Rebind Global Hardware Listener) لقارئ الباركود والكيبورد الخارجي عبر codeRef.
+ * 5. حماية ذرية للكود من المسح العشوائي (Atomic State Shield).
  */
 function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
   const [code, setCode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const inputRef = useRef(null);
+  const codeRef = useRef('');
 
-  // إعادة ضبط الكود عند تلقي إشارة من المكون الأب
+  // مزامنة المرجع دائماً مع القيمة الحالية
+  codeRef.current = code;
+
+  // 1. إعادة ضبط الكود حصرياً عند تلقي إشارة فعلية جديدة من المكون الأب
   useEffect(() => {
     setCode('');
+    codeRef.current = '';
     onTypingStateChange?.(false);
-  }, [resetSignal, onTypingStateChange]);
+  }, [resetSignal]);
 
-  // تركيز ناعم ومؤجل بعد استقرار عناصر الشاشة لتفادي أي ارتداد أو تعليق عند الإقلاع
+  // 2. مستمع عالمي مستقر 100% لا يُعاد بناؤه مع كل ضغطة (Zero-Rebind Event Listener)
   useEffect(() => {
-    const timer = setTimeout(() => {
-      try {
-        if (inputRef.current) {
-          inputRef.current.focus({ preventScroll: true });
+    const handleGlobalKeyDown = (e) => {
+      // إذا كان التركيز في حقل نصي منفصل لا نتدخل
+      if (
+        e.target &&
+        (e.target.tagName === 'TEXTAREA' ||
+          (e.target.tagName === 'INPUT' && e.target !== inputRef.current))
+      ) {
+        return;
+      }
+
+      // أرقام 0-9
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        const current = codeRef.current;
+        if (current.length >= 10) return;
+        const next = current + e.key;
+        codeRef.current = next;
+        setCode(next);
+        onTypingStateChange?.(next.length > 0);
+        return;
+      }
+
+      // مسح رقم (Backspace)
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        const current = codeRef.current;
+        const next = current.slice(0, -1);
+        codeRef.current = next;
+        setCode(next);
+        onTypingStateChange?.(next.length > 0);
+        return;
+      }
+
+      // مسح الكود كاملاً (Escape)
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        codeRef.current = '';
+        setCode('');
+        onTypingStateChange?.(false);
+        return;
+      }
+
+      // تأكيد وإرسال (Enter)
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const current = codeRef.current;
+        if (current && current.trim().length > 0) {
+          onSubmit?.(current.trim());
         }
-      } catch {}
-    }, 350);
-    return () => clearTimeout(timer);
+        return;
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown, { capture: true });
+  }, [onSubmit, onTypingStateChange]);
+
+  // دالة اهتزاز لمسي خفيفة وناعمة (Haptic Pulse)
+  const triggerHaptic = useCallback(() => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate(10);
+      }
+    } catch {}
   }, []);
 
-  const handleInputChange = (e) => {
-    const rawVal = e.target.value;
-    const clean = normalizeDigits(rawVal).replace(/\D/g, '');
-    setCode(clean);
-    onTypingStateChange?.(clean.length > 0);
-  };
-
-  const handleFormSubmit = (e) => {
-    if (e && e.preventDefault) e.preventDefault();
-    if (!code || code.trim().length === 0) return;
-    onSubmit?.(code.trim());
-  };
-
+  // 3. دوال النقر اللمسي الفوري (0ms Instant Pointer Handlers)
   const handleNumpadPress = useCallback((val) => {
-    setCode((prev) => {
-      if (prev.length >= 10) return prev;
-      const next = prev + val;
-      onTypingStateChange?.(next.length > 0);
-      return next;
-    });
-  }, [onTypingStateChange]);
+    triggerHaptic();
+    const current = codeRef.current;
+    if (current.length >= 10) return;
+    const next = current + val;
+    codeRef.current = next;
+    setCode(next);
+    onTypingStateChange?.(true);
+  }, [onTypingStateChange, triggerHaptic]);
 
   const handleNumpadBackspace = useCallback(() => {
-    setCode((prev) => {
-      const next = prev.slice(0, -1);
-      onTypingStateChange?.(next.length > 0);
-      return next;
-    });
-  }, [onTypingStateChange]);
+    triggerHaptic();
+    const current = codeRef.current;
+    const next = current.slice(0, -1);
+    codeRef.current = next;
+    setCode(next);
+    onTypingStateChange?.(next.length > 0);
+  }, [onTypingStateChange, triggerHaptic]);
 
   const handleNumpadClear = useCallback(() => {
+    triggerHaptic();
+    codeRef.current = '';
     setCode('');
     onTypingStateChange?.(false);
-  }, [onTypingStateChange]);
+  }, [onTypingStateChange, triggerHaptic]);
+
+  const handleFormSubmit = useCallback((e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    triggerHaptic();
+    const current = codeRef.current;
+    if (!current || current.trim().length === 0) return;
+    onSubmit?.(current.trim());
+  }, [onSubmit, triggerHaptic]);
+
+  // تنسيق قيمة العرض (تشفير كـ نقاط أو إظهار كأرقام)
+  const displayValue = code
+    ? (showPassword ? code : '● '.repeat(code.length).trim())
+    : '';
 
   return (
-    <div className="kiosk-form" style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '1.25rem', animation: 'fadeIn 0.3s ease-out' }}>
-      <div style={{ fontSize: '3.4rem', textAlign: 'center', filter: 'drop-shadow(0 4px 10px rgba(0,0,0,0.08))' }}>
+    <div
+      className="kiosk-form"
+      style={{
+        width: '100%',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '1.25rem',
+        animation: 'fadeIn 0.3s ease-out'
+      }}
+    >
+      <div
+        style={{
+          fontSize: '3.4rem',
+          textAlign: 'center',
+          filter: 'drop-shadow(0 4px 10px rgba(0,0,0,0.08))'
+        }}
+      >
         🧑‍💼
       </div>
-      <h2 style={{ textAlign: 'center', margin: 0, fontSize: '1.75rem', fontWeight: 800, fontFamily: 'Cairo, sans-serif', color: '#0f172a' }}>
+      <h2
+        style={{
+          textAlign: 'center',
+          margin: 0,
+          fontSize: '1.75rem',
+          fontWeight: 800,
+          fontFamily: 'Cairo, sans-serif',
+          color: '#0f172a'
+        }}
+      >
         تسجيل الحضور والانصراف
       </h2>
-      <p style={{ textAlign: 'center', color: '#64748B', marginTop: '-8px', fontSize: '1rem', fontWeight: 500 }}>
-        يرجى إدخال كود الموظف عبر لوحة الأرقام أو الكيبورد
+      <p
+        style={{
+          textAlign: 'center',
+          color: '#64748B',
+          marginTop: '-8px',
+          fontSize: '1rem',
+          fontWeight: 500
+        }}
+      >
+        يرجى إدخال كود الموظف عبر لوحة الأرقام أدناه
       </p>
 
-      {/* حقل الإدخال الرقمي السريع */}
-      <form onSubmit={handleFormSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem', width: '100%' }}>
+      {/* حقل العرض الرقمي المشفر والمحمي من فتح كيبورد الهاتف */}
+      <form
+        onSubmit={handleFormSubmit}
+        style={{ display: 'flex', flexDirection: 'column', gap: '1rem', width: '100%' }}
+      >
         <div style={{ position: 'relative', width: '100%' }}>
           <input
             ref={inputRef}
-            type={showPassword ? 'text' : 'password'}
-            inputMode="numeric"
-            pattern="[0-9]*"
+            type="text"
+            readOnly={true}
+            inputMode="none"
+            tabIndex={-1}
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
             placeholder="أدخل كود الموظف..."
             className="kiosk-glass-input"
-            value={code}
-            onChange={handleInputChange}
+            value={displayValue}
+            onPointerDown={(e) => {
+              // حظر أي سلوك متصفح يحاول فتح الكيبورد عند لمس الشاشة
+              e.preventDefault();
+            }}
             style={{
               width: '100%',
               boxSizing: 'border-box',
               background: '#f8fafc',
-              border: '2px solid #cbd5e1',
+              border: code ? '2px solid #10b981' : '2px solid #cbd5e1',
               borderRadius: '18px',
               padding: '1.1rem 3.5rem 1.1rem 1.5rem',
-              fontSize: '1.6rem',
+              fontSize: showPassword ? '1.75rem' : '1.85rem',
               fontWeight: 800,
               color: '#0f172a',
               textAlign: 'center',
-              letterSpacing: showPassword ? '4px' : '8px',
+              letterSpacing: showPassword ? '4px' : '6px',
               outline: 'none',
               direction: 'ltr',
-              boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.03)'
+              cursor: 'default',
+              userSelect: 'none',
+              WebkitUserSelect: 'none',
+              boxShadow: code
+                ? '0 0 0 4px rgba(16, 185, 129, 0.15), inset 0 2px 4px rgba(0,0,0,0.03)'
+                : 'inset 0 2px 4px rgba(0,0,0,0.03)',
+              transition: 'all 0.1s ease'
             }}
           />
+
+          {/* زر إظهار/إخفاء الرمز */}
           {code.length > 0 && (
             <button
               type="button"
-              onClick={() => setShowPassword(p => !p)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setShowPassword((p) => !p);
+              }}
+              onClick={(e) => e.preventDefault()}
               style={{
                 position: 'absolute',
                 right: '14px',
@@ -125,12 +244,13 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
                 background: 'transparent',
                 border: 'none',
                 cursor: 'pointer',
-                fontSize: '1.2rem',
+                fontSize: '1.25rem',
                 color: '#64748b',
                 padding: '6px',
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'center'
+                justifyContent: 'center',
+                touchAction: 'manipulation'
               }}
               title={showPassword ? 'إخفاء الرمز' : 'إظهار الرمز'}
             >
@@ -139,7 +259,7 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
           )}
         </div>
 
-        {/* ── لوحة أرقام لمسية مدمجة وشديدة السلاسة (Instant 0ms Touch Numpad) ── */}
+        {/* ── لوحة أرقام لمسية مدمجة وفورية 0ms (Instant Real-time Touch Numpad) ── */}
         <div
           style={{
             display: 'grid',
@@ -156,20 +276,24 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
             <button
               key={digit}
               type="button"
-              onClick={() => handleNumpadPress(digit)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                handleNumpadPress(digit);
+              }}
+              onClick={(e) => e.preventDefault()}
               className="kiosk-numpad-btn"
               style={{
                 background: '#ffffff',
                 border: '1.5px solid #e2e8f0',
                 borderRadius: '16px',
                 padding: '14px 0',
-                fontSize: '1.45rem',
+                fontSize: '1.5rem',
                 fontWeight: 800,
                 color: '#1e293b',
                 fontFamily: 'Cairo, sans-serif',
                 cursor: 'pointer',
                 boxShadow: '0 2px 6px rgba(0,0,0,0.04)',
-                transition: 'all 0.1s ease',
+                transition: 'transform 0.08s ease, background-color 0.08s ease',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -183,8 +307,15 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
           {/* زر المسح السريع */}
           <button
             type="button"
-            onClick={handleNumpadBackspace}
-            onDoubleClick={handleNumpadClear}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              handleNumpadBackspace();
+            }}
+            onClick={(e) => e.preventDefault()}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              handleNumpadClear();
+            }}
             className="kiosk-numpad-btn kiosk-numpad-backspace"
             style={{
               background: '#f1f5f9',
@@ -199,7 +330,8 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
               alignItems: 'center',
               justifyContent: 'center',
               gap: '4px',
-              touchAction: 'manipulation'
+              touchAction: 'manipulation',
+              transition: 'transform 0.08s ease, background-color 0.08s ease'
             }}
             title="مسح رقم (نقر مزدوج للمسح بالكامل)"
           >
@@ -210,20 +342,24 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
           {/* الرقم صفر */}
           <button
             type="button"
-            onClick={() => handleNumpadPress('0')}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              handleNumpadPress('0');
+            }}
+            onClick={(e) => e.preventDefault()}
             className="kiosk-numpad-btn"
             style={{
               background: '#ffffff',
               border: '1.5px solid #e2e8f0',
               borderRadius: '16px',
               padding: '14px 0',
-              fontSize: '1.45rem',
+              fontSize: '1.5rem',
               fontWeight: 800,
               color: '#1e293b',
               fontFamily: 'Cairo, sans-serif',
               cursor: 'pointer',
               boxShadow: '0 2px 6px rgba(0,0,0,0.04)',
-              transition: 'all 0.1s ease',
+              transition: 'transform 0.08s ease, background-color 0.08s ease',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -236,6 +372,12 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
           {/* زر التأكيد والمتابعة السريعة */}
           <button
             type="submit"
+            onPointerDown={(e) => {
+              if (code) {
+                e.preventDefault();
+                handleFormSubmit(e);
+              }
+            }}
             className="kiosk-numpad-btn"
             disabled={!code}
             style={{
@@ -244,7 +386,7 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
               border: 'none',
               borderRadius: '16px',
               padding: '14px 0',
-              fontSize: '1.1rem',
+              fontSize: '1.15rem',
               fontWeight: 800,
               fontFamily: 'Cairo, sans-serif',
               cursor: code ? 'pointer' : 'not-allowed',
@@ -253,7 +395,8 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
               alignItems: 'center',
               justifyContent: 'center',
               gap: '4px',
-              touchAction: 'manipulation'
+              touchAction: 'manipulation',
+              transition: 'transform 0.08s ease, background-color 0.08s ease'
             }}
           >
             <span>دخول</span>
@@ -264,6 +407,12 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
         {/* زر إضافي عريض للمتابعة مع قارئ الباركود أو لوحة المفاتيح الخارجية */}
         <button
           type="submit"
+          onPointerDown={(e) => {
+            if (code) {
+              e.preventDefault();
+              handleFormSubmit(e);
+            }
+          }}
           className="kiosk-glass-submit"
           disabled={!code}
           style={{
@@ -284,7 +433,7 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
             alignItems: 'center',
             justifyContent: 'center',
             gap: '0.75rem',
-            transition: 'all 0.15s ease'
+            transition: 'transform 0.1s ease, background-color 0.1s ease'
           }}
         >
           متابعة لتسجيل البصمة ➔
@@ -294,4 +443,4 @@ function KioskPinInputSection({ onSubmit, onTypingStateChange, resetSignal }) {
   );
 }
 
-export default React.memo(KioskPinInputSection);
+export default memo(KioskPinInputSection);

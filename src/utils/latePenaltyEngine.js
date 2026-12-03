@@ -11,11 +11,22 @@
  */
 
 import { arabicWeekday } from './formatters.js';
-import { getEmployeeDaySchedule } from './rosterEngine.js';
+import { getEmployeeDaySchedule, isNoShiftDayItem, isOffDayItem } from './rosterEngine.js';
 import { getAuthoritativeShiftHours, calculateShiftMetrics } from './workHoursEngine.js';
 import { getActiveSecondment } from './secondmentEngine.js';
 import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
-import { getPayrollMonthForDate } from './periodEngine.js';
+import { getPayrollMonthForDate, createDatePredicate, getCycleDateRange } from './periodEngine.js';
+import { isEmployeeInBranch } from './disciplinaryPenaltyEngine.js';
+import {
+  getDecisionRevision,
+  getDecisionTimestampMs,
+  isIncidentActivelyWaived,
+  nextDecisionRevision
+} from './penaltyDecisionHelpers.js';
+import {
+  formatPermissionDurationArabic,
+  computeSyncedPermissionTimeRange
+} from './requestHistoryHelper.js';
 
 /**
  * فحص ما إذا كان الموظف يعمل بنظام الدوام الحر/المتغير (ليس له جدول شهري ثابت أو منتدب بمواعيد متغيرة)
@@ -224,31 +235,38 @@ export function computeLatenessFinancialAmount(deductionMinutes, employee, branc
 }
 
 /**
- * فحص ما إذا كان هناك إذن معتمد رسمي (تأخير / خروج مبكر / إذن عام / إذن استثنائي) للموظف لتاريخ معين
+ * تجميع كافة الأذونات المطابقة لموظف وتاريخ محدد مع توحيد المصادر وحسم التعارضات بالرتبة والطابع الزمني
  */
-export function isApprovedPermissionForDate(employeeId, dateStr, state) {
-  if (!employeeId || !dateStr || !state) return null;
+function collectDeduplicatedPermissionsForDate(employeeId, dateStr, state) {
+  if (!employeeId || !dateStr || !state) return [];
   const empIdStr = String(employeeId);
   const targetDate = String(dateStr).slice(0, 10);
-  const emp = (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   const empCodeStr = emp?.code ? String(emp.code) : '';
 
-  const allReqs = [
-    ...(state.requests || []),
-    ...(state.permissions || []),
-    ...(state.employeePermissions || [])
-  ];
+  const rawReqs = partition
+    ? (partition.reqBucketsByEmp.get(emp?.id ? String(emp.id) : empIdStr)?.permissionsByDate.get(targetDate) ||
+      (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr)?.permissionsByDate.get(targetDate) : null) ||
+      [])
+    : [
+      ...(state.requests || []),
+      ...(state.permissionRequests || []),
+      ...(state.permissions || []),
+      ...(state.employeePermissions || [])
+    ];
 
-  return allReqs.find((r) => {
-    if (!r) return false;
+  const deduped = new Map();
+  for (const r of rawReqs) {
+    if (!r) continue;
     const rEmpId = String(r.employeeId || r.empId || '');
-    if (rEmpId !== empIdStr && (!empCodeStr || rEmpId !== empCodeStr)) return false;
+    if (rEmpId !== empIdStr && (!empCodeStr || rEmpId !== empCodeStr)) continue;
 
-    // فحص التاريخ بمرونة
     const rDate = String(r.date || r.startDate || r.effectiveDate || r.reqDate || (r.createdAt ? r.createdAt.slice(0, 10) : '')).slice(0, 10);
-    if (rDate !== targetDate) return false;
+    if (rDate !== targetDate) continue;
 
-    // فحص نوع الطلب (أذونات بكافة مسمياتها)
     const t = String(r.type || r.requestType || r.subType || '').toLowerCase();
     const isPermType =
       t.includes('perm') ||
@@ -259,21 +277,49 @@ export function isApprovedPermissionForDate(employeeId, dateStr, state) {
       t === 'late_permission' ||
       t === 'early_leave' ||
       t === 'permission';
-    if (!isPermType) return false;
+    if (!isPermType) continue;
 
-    // فحص حالة الاعتماد
+    const key = r.id ? String(r.id) : `${rEmpId}_${rDate}_${r.startTime || ''}`;
+    const prev = deduped.get(key);
+    if (!prev) {
+      deduped.set(key, r);
+    } else {
+      const pRev = getDecisionRevision(prev);
+      const cRev = getDecisionRevision(r);
+      if (cRev > pRev) {
+        deduped.set(key, { ...prev, ...r });
+      } else if (cRev === pRev) {
+        const pTime = getDecisionTimestampMs(prev);
+        const cTime = getDecisionTimestampMs(r);
+        if (cTime > pTime || (cTime === pTime && (r.isCancelled || r.status === 'cancelled'))) {
+          deduped.set(key, { ...prev, ...r });
+        }
+      }
+    }
+  }
+
+  return Array.from(deduped.values());
+}
+
+/**
+ * فحص ما إذا كان هناك إذن معتمد رسمي (تأخير / خروج مبكر / إذن عام / إذن استثنائي) للموظف لتاريخ معين
+ */
+export function isApprovedPermissionForDate(employeeId, dateStr, state) {
+  const allPerms = collectDeduplicatedPermissionsForDate(employeeId, dateStr, state);
+  return allPerms.find((r) => {
+    const requiresAdminOnly = Boolean(r.isExceptional || r.targetApproval === 'admin_only');
     const isApproved =
       r.status === 'approved' ||
       r.adminApproved === true ||
-      r.branchApproved === true ||
-      r.managerStatus === 'approved' ||
       r.isApproved === true ||
-      r.status === 'approved_permission_exempt';
+      r.status === 'approved_permission_exempt' ||
+      (!requiresAdminOnly && (r.branchApproved === true || r.managerStatus === 'approved'));
 
     const isRejectedOrVoided =
       r.status === 'rejected' ||
       r.isRejected === true ||
       r.status === 'cancelled' ||
+      r.status === 'waived' ||
       r.isCancelled === true ||
       r.decoupledFromPunch === true ||
       r.voidedOnManualPunch === true ||
@@ -286,22 +332,50 @@ export function isApprovedPermissionForDate(employeeId, dateStr, state) {
 }
 
 /**
+ * فحص ما إذا كان هناك إذن ملغى بخيار «إلغاء ساعات فقط دون التأثير على لائحة التأخيرات»
+ * (يُستثنى إذن الانصراف المبكر لأن لائحة التأخير تقيس بصمة الدخول مقارنة بالجدول الشهري)
+ */
+export function findCancelledHoursOnlyPermissionForDate(employeeId, dateStr, state) {
+  const allPerms = collectDeduplicatedPermissionsForDate(employeeId, dateStr, state);
+  return allPerms.find((r) =>
+    (r.status === 'cancelled' || r.isCancelled === true) &&
+    r.cancellationMode === 'hours_only' &&
+    r.permType !== 'early' &&
+    r.waiveLatePenaltyOnCancel !== false
+  ) || null;
+}
+
+/**
  * استخراج بداية الشيفت المجدول للموظف لتاريخ معين من الجداول الشهرية المعتمدة والتبديلات
  */
 export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranchId = null) {
   if (!employeeId || !dateStr || !state) return null;
 
   const empIdStr = String(employeeId);
-  const emp = (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const memoKey = partition ? `${empIdStr}|${dateStr}|${targetBranchId || ''}` : '';
+  if (partition && partition.schedShiftMemo?.has(memoKey)) {
+    return partition.schedShiftMemo.get(memoKey);
+  }
+  const cacheSched = (res) => {
+    if (partition && partition.schedShiftMemo) {
+      partition.schedShiftMemo.set(memoKey, res);
+    }
+    return res;
+  };
+
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   const empCodeStr = emp?.code ? String(emp.code) : '';
 
   // الموظف الذي ليس له جدول شهري أو مواعيد متغيرة لا يمتلك مواعيد شفتات محددة أو ملزمة
-  if (isVariableScheduleEmployee(emp, dateStr, state)) return null;
+  if (isVariableScheduleEmployee(emp, dateStr, state)) return cacheSched(null);
 
   // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف
   const hireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
   if (hireDate && dateStr && dateStr < hireDate) {
-    return {
+    return cacheSched({
       type: 'off',
       isOff: true,
       isPreHire: true,
@@ -309,11 +383,17 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
       end: '',
       branchId: emp?.branchId || '',
       source: 'pre_hire_immunity'
-    };
+    });
   }
 
+  const empBucket = partition ? (partition.reqBucketsByEmp.get(emp?.id ? String(emp.id) : empIdStr) || (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr) : null)) : null;
+  const empAdjReqsSource = partition ? (empBucket?.shiftAdj || []) : (state.requests || []);
+  const empRostersSource = partition
+    ? (partition.rostersByEmp.get(emp?.id ? String(emp.id) : empIdStr) || (empCodeStr ? partition.rostersByEmp.get(empCodeStr) : null) || [])
+    : (state.rosters || []);
+
   // 1. فحص طلبات تعديل الشيفت المعتمدة أولاً (Shift Adjustment Requests)
-  const approvedShiftAdj = (state.requests || []).find((r) => {
+  const approvedShiftAdj = empAdjReqsSource.find((r) => {
     if (!r) return false;
     // 🛡️ استبعاد أي طلب تم إلغاؤه أو تجاوزه إدارياً (Superseded) أو رفضه
     if (r.supersededByAdmin || r.status === 'superseded' || r.status === 'cancelled' || r.isCancelled || r.status === 'rejected' || r.rejected) return false;
@@ -334,7 +414,7 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
     // 🛡️ مقترحات الجداول الشهرية الشاملة القديمة لا تلغي الجداول المعتمدة الرسمية المحفوظة في rosters
     const isWholeRosterProposal = r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request';
     if (isWholeRosterProposal) {
-      const hasActiveApprovedRoster = (state.rosters || []).some(ros =>
+      const hasActiveApprovedRoster = empRostersSource.some(ros =>
         (ros.status === 'approved' || ros.adminApproved || !ros.status) &&
         (String(ros.employeeId) === empIdStr || (empCodeStr && String(ros.employeeCode) === empCodeStr)) &&
         (!effectiveBId || !ros.branchId || String(ros.branchId).trim() === String(effectiveBId).trim()) &&
@@ -356,38 +436,47 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
     const schedItem = (approvedShiftAdj.schedule && approvedShiftAdj.schedule[dateStr]) ||
       (approvedShiftAdj.newSchedule && approvedShiftAdj.newSchedule[dateStr]);
     if (schedItem) {
-      const isOff = schedItem.type === 'off' || schedItem.isOff === true;
-      if (isOff) {
-        return { type: 'off', isOff: true, start: '', end: '', branchId: emp?.branchId || '', source: 'shift_adjustment' };
+      if (isNoShiftDayItem(schedItem)) {
+        return cacheSched({ type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', branchId: emp?.branchId || '', source: 'shift_adjustment' });
       }
-      return {
+      const isOff = isOffDayItem(schedItem);
+      if (isOff) {
+        return cacheSched({ type: 'off', isOff: true, isNoShift: false, start: '', end: '', branchId: emp?.branchId || '', source: 'shift_adjustment' });
+      }
+      return cacheSched({
         start: schedItem.start?.slice(0, 5) || '',
         end: schedItem.end?.slice(0, 5) || '',
         type: schedItem.type || 'work',
         isOff: false,
+        isNoShift: false,
         branchId: approvedShiftAdj.branchId || schedItem.branchId || emp?.branchId || '',
         rosterId: approvedShiftAdj.id,
         source: 'shift_adjustment'
-      };
+      });
+    }
+    if (approvedShiftAdj.actionType === 'set_no_shift') {
+      return cacheSched({ type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', branchId: emp?.branchId || '', source: 'shift_adjustment' });
     }
     if (approvedShiftAdj.actionType === 'set_rest_day' || approvedShiftAdj.replacementRestDate === dateStr) {
-      return { type: 'off', isOff: true, start: '', end: '', branchId: emp?.branchId || '', source: 'shift_adjustment' };
+      return cacheSched({ type: 'off', isOff: true, start: '', end: '', branchId: emp?.branchId || '', source: 'shift_adjustment' });
     }
-    if (approvedShiftAdj.newStartTime) {
-      return {
-        start: approvedShiftAdj.newStartTime?.slice(0, 5),
-        end: approvedShiftAdj.newEndTime?.slice(0, 5) || '',
+    const adjStart = approvedShiftAdj.newStartTime || approvedShiftAdj.startTime || approvedShiftAdj.newStart || approvedShiftAdj.start || approvedShiftAdj.punchIn;
+    const adjEnd = approvedShiftAdj.newEndTime || approvedShiftAdj.endTime || approvedShiftAdj.newEnd || approvedShiftAdj.end || approvedShiftAdj.punchOut;
+    if (adjStart) {
+      return cacheSched({
+        start: adjStart?.slice(0, 5),
+        end: adjEnd?.slice(0, 5) || '',
         type: 'work',
         isOff: false,
         branchId: approvedShiftAdj.branchId || emp?.branchId || '',
         rosterId: approvedShiftAdj.id,
         source: 'shift_adjustment'
-      };
+      });
     }
   }
 
   // 2. فحص طلبات تبديل الورديات المعتمدة (Shift Swaps)
-  const allSwaps = [...(state.shiftSwaps || []), ...(state.requests || [])];
+  const allSwaps = partition ? (empBucket?.swaps || []) : [...(state.shiftSwaps || []), ...(state.requests || [])];
   const approvedSwap = allSwaps.find(
     (s) => (s.type === 'shift_swap' || s.subType === 'shift_swap' || s.type === 'swap') &&
       (s.status === 'approved' || s.adminApproved) &&
@@ -399,14 +488,16 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
     const isRequester = String(approvedSwap.requesterId || approvedSwap.employeeId || approvedSwap.requesterEmpId) === empIdStr;
     const schedObj = isRequester ? (approvedSwap.targetSchedule || approvedSwap.schedule) : (approvedSwap.requesterSchedule || approvedSwap.schedule);
     if (schedObj) {
-      const isOff = schedObj.type === 'off' || schedObj.isOff === true;
-      if (isOff) return { type: 'off', isOff: true, start: '', end: '', source: 'swap' };
+      if (isNoShiftDayItem(schedObj)) return { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', source: 'swap' };
+      const isOff = isOffDayItem(schedObj);
+      if (isOff) return { type: 'off', isOff: true, isNoShift: false, start: '', end: '', source: 'swap' };
       if (schedObj.start) {
         return {
           start: schedObj.start?.slice(0, 5),
           end: schedObj.end?.slice(0, 5) || '',
           type: schedObj.type || 'shift',
           isOff: false,
+          isNoShift: false,
           branchId: approvedSwap.targetBranchId || approvedSwap.branchId || emp?.branchId || '',
           source: 'swap'
         };
@@ -423,11 +514,24 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
       const arDay = AR_DAYS[jsDay];
       const secItem = sec.schedule[dateStr] || sec.schedule[arDay] || sec.schedule[String(jsDay)];
       if (secItem) {
-        const isOff = secItem.type === 'off' || secItem.isOff === true;
+        if (isNoShiftDayItem(secItem)) {
+          return {
+            type: 'no_shift',
+            isNoShift: true,
+            isOff: false,
+            start: '',
+            end: '',
+            branchId: sec.targetBranchId,
+            secondmentId: sec.id,
+            source: 'secondment_fixed_schedule_no_shift'
+          };
+        }
+        const isOff = isOffDayItem(secItem);
         if (isOff) {
           return {
             type: 'off',
             isOff: true,
+            isNoShift: false,
             start: '',
             end: '',
             branchId: sec.targetBranchId,
@@ -454,7 +558,18 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
   try {
     const daySchedule = getEmployeeDaySchedule(empIdStr, dateStr, state, targetBranchId);
     if (daySchedule) {
-      const isOff = daySchedule.type === 'off' || daySchedule.isOff === true;
+      if (isNoShiftDayItem(daySchedule)) {
+        return cacheSched({
+          type: 'no_shift',
+          isNoShift: true,
+          isOff: false,
+          start: '',
+          end: '',
+          branchId: daySchedule.branchId || targetBranchId || emp?.branchId || '',
+          source: 'roster_engine_no_shift'
+        });
+      }
+      const isOff = isOffDayItem(daySchedule);
       if (isOff) {
         // إذا كان الموظف موسوماً كـ "مجدول بفرع آخر" وكان targetBranchId محدداً، نفحص هل الفرع له جدول أصلي في هذا اليوم
         if (targetBranchId) {
@@ -510,7 +625,7 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
           }
 
           // 3. فحص الجداول الشهرية المعتمدة في state.rosters للفرع المستهدف
-          const bRoster = (state.rosters || []).find((r) =>
+          const bRoster = empRostersSource.find((r) =>
             (r.status === 'approved' || r.adminApproved || !r.status) &&
             (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
             String(r.branchId) === String(targetBranchId) &&
@@ -520,7 +635,7 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
             const arDay = arabicWeekday(dateStr);
             const rawItem = bRoster.schedule[dateStr] || bRoster.schedule[arDay];
             if (rawItem && !rawItem.isOff && rawItem.type !== 'off' && rawItem.start) {
-              return {
+              return cacheSched({
                 start: rawItem.start.slice(0, 5),
                 end: rawItem.end ? rawItem.end.slice(0, 5) : '',
                 type: 'work',
@@ -528,22 +643,22 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
                 branchId: targetBranchId,
                 rosterId: bRoster.id,
                 source: 'roster_branch_override'
-              };
+              });
             }
           }
         }
-        return {
+        return cacheSched({
           type: 'off',
           isOff: true,
           start: '',
           end: '',
           branchId: daySchedule.branchId || targetBranchId || emp?.branchId || '',
           source: 'roster_engine_off'
-        };
+        });
       }
       if (daySchedule.variable || daySchedule.isVariable) {
         // دوام متغير / حر بالساعات (انتداب أو موظف حر): لا توجد مواعيد ملزمة لفرض جزاءات تأخير
-        return null;
+        return cacheSched(null);
       }
       if (daySchedule.start) {
         let normStart = daySchedule.start?.slice(0, 5);
@@ -552,14 +667,14 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
         if (normStart === '06:00' && normEnd === '00:00') {
           normStart = '18:00';
         }
-        return {
+        return cacheSched({
           start: normStart,
           end: normEnd,
           type: daySchedule.type || 'work',
           isOff: false,
           branchId: daySchedule.branchId || targetBranchId || emp?.branchId || '',
           source: 'roster_engine'
-        };
+        });
       }
     }
   } catch (e) {
@@ -567,7 +682,7 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
   }
 
   // 4. فحص الجداول المعتمدة مباشرة مع دعم الفرع المستهدف ونطاق التواريخ الكامل
-  const allEmpRosters = (state.rosters || []).filter(
+  const allEmpRosters = empRostersSource.filter(
     (r) => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
       (r.status === 'approved' || r.adminApproved || !r.status) &&
       r.schedule
@@ -602,12 +717,24 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
       )?.[1];
     }
     if (sched) {
-      const isOff = sched.type === 'off' || sched.isOff === true;
+      if (isNoShiftDayItem(sched)) {
+        return cacheSched({
+          type: 'no_shift',
+          isNoShift: true,
+          isOff: false,
+          start: '',
+          end: '',
+          branchId: ros.branchId || sched.branchId || emp?.branchId || '',
+          rosterId: ros.id,
+          source: 'roster_direct_no_shift'
+        });
+      }
+      const isOff = isOffDayItem(sched);
       if (isOff) {
         if (sched.isOtherBranchShift && targetBranchId && String(ros.branchId) === String(targetBranchId)) {
           const arDayItem = ros.schedule[arDay];
           if (arDayItem && !arDayItem.isOff && arDayItem.start) {
-            return {
+            return cacheSched({
               start: arDayItem.start.slice(0, 5),
               end: arDayItem.end ? arDayItem.end.slice(0, 5) : '',
               type: 'work',
@@ -615,10 +742,10 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
               branchId: ros.branchId,
               rosterId: ros.id,
               source: 'roster_branch_override'
-            };
+            });
           }
         }
-        return {
+        return cacheSched({
           type: 'off',
           isOff: true,
           start: '',
@@ -626,10 +753,10 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
           branchId: ros.branchId || sched.branchId || emp?.branchId || '',
           rosterId: ros.id,
           source: 'roster_direct_off'
-        };
+        });
       }
       if (sched.start) {
-        return {
+        return cacheSched({
           start: sched.start?.slice(0, 5),
           end: sched.end?.slice(0, 5) || '',
           type: sched.type || 'work',
@@ -637,13 +764,13 @@ export function getScheduledShiftForDate(employeeId, dateStr, state, targetBranc
           branchId: ros.branchId || sched.branchId || emp?.branchId || '',
           rosterId: ros.id,
           source: 'roster_direct'
-        };
+        });
       }
     }
   }
 
   // إذا لم يتوفر أي جدول إطلاقاً، نرجع null منعاً لفرض جزاء 08:00 تلقائي على الموظف
-  return null;
+  return cacheSched(null);
 }
 
 /**
@@ -729,12 +856,16 @@ export function recalculateEmployeeCycleLateness({
   state,
   payrollCycleId = null,
   changedDates = null,
-  clearPenaltiesOnChangedDates = false
+  clearPenaltiesOnChangedDates = false,
+  skipRequestsRebuild = false
 }) {
   if (!employeeId || !state) return { incidents: [], updatedRequests: state.requests || [] };
 
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
   const empIdStr = String(employeeId);
-  const emp = (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   if (!emp) return { incidents: [], updatedRequests: state.requests || [] };
 
   const empCodeStr = emp?.code ? String(emp.code) : '';
@@ -745,10 +876,70 @@ export function recalculateEmployeeCycleLateness({
   const policy = getEffectiveLatePolicy(state);
   if (!policy.enabled) return { incidents: [], updatedRequests: state.requests || [] };
 
-  // 1. جلب جميع الورديات المسجلة للموظف في الدورة مرتبة تصاعدياً
-  const empShifts = (state.shifts || [])
-    .filter((s) => (String(s.employeeId) === empIdStr || (empCodeStr && (String(s.employeeCode) === empCodeStr || String(s.employeeId) === empCodeStr))) && (!cycleFilterFn || cycleFilterFn(s.date)))
-    .sort((a, b) => (a.date === b.date ? (a.timeIn || '').localeCompare(b.timeIn || '') : a.date.localeCompare(b.date)));
+  // 1. جلب جميع الورديات المسجلة للموظف في الدورة مع استبعاد الملغاة/المرفوضة وتجميع البصمات المكررة بنفس اليوم والفرع
+  const rawShiftsSource = partition
+    ? (partition.shiftsByEmp.get(String(emp.id)) || (empCodeStr ? partition.shiftsByEmp.get(empCodeStr) : null) || [])
+    : (state.shifts || []);
+  const filteredShifts = rawShiftsSource.filter((s) => {
+    if (!s) return false;
+    if (s.status === 'cancelled' || s.status === 'rejected' || s.status === 'rejected_photo' || s.isRejectedPhoto || s.isCancelled || s.rejected) return false;
+    if (typeof s.statusLabel === 'string') {
+      const isOvertimeOnlyRejection = s.rejectedOvertime === true || s.statusLabel.includes('إضافي مرفوض') || s.statusLabel.includes('حضور معتمد');
+      if (!isOvertimeOnlyRejection && (s.statusLabel.includes('ملغي') || s.statusLabel.includes('رفض الصورة') || s.statusLabel.includes('بصمة ملغاة') || s.statusLabel === 'مرفوض')) {
+        return false;
+      }
+    }
+    const isMatch = String(s.employeeId) === empIdStr || (empCodeStr && (String(s.employeeCode) === empCodeStr || String(s.employeeId) === empCodeStr));
+    return isMatch && (!cycleFilterFn || cycleFilterFn(s.date));
+  });
+
+  const getShiftMinsForCluster = (t) => {
+    if (!t) return null;
+    const [h, m] = String(t).slice(0, 5).split(':').map(Number);
+    return isNaN(h) ? null : h * 60 + (m || 0);
+  };
+  const shiftClustersByDateBranch = new Map();
+  filteredShifts.forEach((s) => {
+    const dKey = `${s.date || ''}__${String(s.branchId || '').trim().toLowerCase()}`;
+    if (!shiftClustersByDateBranch.has(dKey)) shiftClustersByDateBranch.set(dKey, []);
+    const dayClusters = shiftClustersByDateBranch.get(dKey);
+    const sInMins = getShiftMinsForCluster(s.timeIn);
+    let found = false;
+    for (const cluster of dayClusters) {
+      const rep = cluster[0];
+      const repInMins = getShiftMinsForCluster(rep.timeIn);
+      const isSameTime = sInMins !== null && repInMins !== null ? Math.abs(sInMins - repInMins) <= 60 : false;
+      if (isSameTime || (s.id && rep.id && s.id === rep.id)) {
+        cluster.push(s);
+        found = true;
+        break;
+      }
+    }
+    if (!found) dayClusters.push([s]);
+  });
+
+  const empShifts = [];
+  for (const dayClusters of shiftClustersByDateBranch.values()) {
+    for (const cluster of dayClusters) {
+      if (cluster.length === 1) {
+        empShifts.push(cluster[0]);
+      } else {
+        cluster.sort((a, b) => {
+          const aIsManual = Boolean(a.isManual || a.manualPunch || a.adminApproved || a.editedByAdmin);
+          const bIsManual = Boolean(b.isManual || b.manualPunch || b.adminApproved || b.editedByAdmin);
+          if (aIsManual && !bIsManual) return -1;
+          if (!aIsManual && bIsManual) return 1;
+          const aHasOut = Boolean(a.timeOut && a.timeOut !== '—' && a.timeOut !== '' && a.timeOut !== 'غير مسجل');
+          const bHasOut = Boolean(b.timeOut && b.timeOut !== '—' && b.timeOut !== '' && b.timeOut !== 'غير مسجل');
+          if (aHasOut && !bHasOut) return -1;
+          if (!aHasOut && bHasOut) return 1;
+          return 0;
+        });
+        empShifts.push(cluster[0]);
+      }
+    }
+  }
+  empShifts.sort((a, b) => (a.date === b.date ? (a.timeIn || '').localeCompare(b.timeIn || '') : a.date.localeCompare(b.date)));
 
   // عدادات تكرار مستقلة تبدأ من صفر لكل فئة
   const tierCounters = {
@@ -758,6 +949,7 @@ export function recalculateEmployeeCycleLateness({
     tier_31_60: 0,
     tier_over_60: 0
   };
+  let totalCycleCounter = 0;
 
   const newIncidents = [];
   const supersededIncidentIds = [];
@@ -765,22 +957,76 @@ export function recalculateEmployeeCycleLateness({
   const existingIncidentsByDate = new Map();
   const existingIncidentsByShift = new Map();
 
-  (state.lateIncidents || []).forEach((inc) => {
+  const empByIdOrCode = partition ? partition.empByKey : new Map();
+  if (!partition) {
+    (state.employees || []).forEach((e) => {
+      if (!e) return;
+      if (e.id) empByIdOrCode.set(String(e.id), e);
+      if (e.code) empByIdOrCode.set(String(e.code), e);
+    });
+  }
+
+  const rawIncidentsSource = partition
+    ? (partition.lateIncidentsByEmp.get(String(emp.id)) || (empCodeStr ? partition.lateIncidentsByEmp.get(empCodeStr) : null) || [])
+    : (state.lateIncidents || []);
+
+  rawIncidentsSource.forEach((inc) => {
     if (!inc || !inc.id) return;
     existingIncidentsMap.set(String(inc.id), inc);
-    const dateKey = `${inc.employeeId}_${inc.date}`;
-    if (!existingIncidentsByDate.has(dateKey)) {
-      existingIncidentsByDate.set(dateKey, inc);
-    }
+
+    const matchedEmp = empByIdOrCode.get(String(inc.employeeId)) || (inc.employeeCode && empByIdOrCode.get(String(inc.employeeCode)));
+    const eId = matchedEmp ? String(matchedEmp.id) : String(inc.employeeId || '');
+    const eCode = matchedEmp?.code ? String(matchedEmp.code) : String(inc.employeeCode || '');
+
+    if (eId && inc.date) existingIncidentsByDate.set(`${eId}_${inc.date}`, inc);
+    if (eCode && inc.date) existingIncidentsByDate.set(`${eCode}_${inc.date}`, inc);
+    if (inc.employeeId && inc.date) existingIncidentsByDate.set(`${inc.employeeId}_${inc.date}`, inc);
+
     if (inc.shiftId) {
-      existingIncidentsByShift.set(`${inc.employeeId}_${inc.shiftId}`, inc);
+      if (eId) existingIncidentsByShift.set(`${eId}_${inc.shiftId}`, inc);
+      if (eCode) existingIncidentsByShift.set(`${eCode}_${inc.shiftId}`, inc);
+      if (inc.employeeId) existingIncidentsByShift.set(`${inc.employeeId}_${inc.shiftId}`, inc);
     }
   });
 
-  // جلب كافة طلبات الأذونات المعتمدة للموظف (إذن تأخير / إذن خروج مبكر / إذن عام)
-  const approvedPermissions = (state.requests || []).filter(
+  // ⚡ تسريع خوارزمي فائق O(1): فلترة وفهرسة طلبات الموظف مسبقاً لمنع 36 مليون دورة بحث متكررة
+  const empRequests = partition
+    ? (partition.reqBucketsByEmp.get(String(emp.id))?.all || (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr)?.all : null) || [])
+    : (state.requests || []).filter(
+      (r) => r && (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr)))
+    );
+
+  const empRequestsByDate = new Map();
+  for (let i = 0; i < empRequests.length; i++) {
+    const r = empRequests[i];
+    const rDate = String(r.date || r.startDate || r.punchDate || '').slice(0, 10);
+    if (rDate) {
+      if (!empRequestsByDate.has(rDate)) empRequestsByDate.set(rDate, []);
+      empRequestsByDate.get(rDate).push(r);
+    }
+    if (Array.isArray(r.dates)) {
+      for (let j = 0; j < r.dates.length; j++) {
+        const dItem = String(r.dates[j]).slice(0, 10);
+        if (dItem && dItem !== rDate) {
+          if (!empRequestsByDate.has(dItem)) empRequestsByDate.set(dItem, []);
+          empRequestsByDate.get(dItem).push(r);
+        }
+      }
+    }
+    if (Array.isArray(r.batchDays)) {
+      for (let j = 0; j < r.batchDays.length; j++) {
+        const bDate = String(r.batchDays[j]?.date || '').slice(0, 10);
+        if (bDate && bDate !== rDate) {
+          if (!empRequestsByDate.has(bDate)) empRequestsByDate.set(bDate, []);
+          empRequestsByDate.get(bDate).push(r);
+        }
+      }
+    }
+  }
+
+  // جلب كافة طلبات الأذونات المعتمدة للموظف (من empRequests مباشرة O(1))
+  const approvedPermissions = empRequests.filter(
     (r) =>
-      (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
       (r.type === 'permission' || r.type === 'إذن' || r.type === 'late_permission' || r.type === 'early_leave') &&
       (r.status === 'approved' || r.adminApproved === true || (r.branchApproved && r.status !== 'rejected' && !r.isRejected)) &&
       r.status !== 'rejected' &&
@@ -811,24 +1057,38 @@ export function recalculateEmployeeCycleLateness({
       tierCounters.tier_16_30 = 0;
       tierCounters.tier_31_60 = 0;
       tierCounters.tier_over_60 = 0;
+      totalCycleCounter = 0;
     }
     lastShiftPayrollCycle = shiftPayrollCycle;
 
-    // 🛡️ حماية حاسمة: إذا كانت الوردية معفاة من جزاء التأخير يدوياً أو بقرار إداري معتمد
-    // لا نحذفها أو نتجاهلها بل نواصل المعالجة لتوثيق الإعفاء رسمياً في newIncidents بدون أي خصم مالي وبدون زيادة عداد التكرارات
-    const isShiftDirectlyExempt = shift.latePenaltyExempt === true || shift.latePenaltyWaived === true;
+    // 🛡️ حماية حاسمة: إذا كانت الوردية معفاة من جزاء التأخير يدوياً أو بقرار إداري معتمد موثق
+    // نواصل المعالجة لتوثيق الإعفاء رسمياً في newIncidents بدون أي خصم مالي مع إثبات وتوثيق رقم التكرار بالدورة
+    const isStalePermOnlyShiftFlag = Boolean(
+      shift.permissionCancelledMode === 'full_recalc' ||
+      (
+        shift.latePenaltyExempt === true &&
+        !shift.latePenaltyWaived &&
+        String(shift.waiveReason || '').includes('إذن معتمد') &&
+        !String(shift.waiveReason || '').includes('إلغاء ساعات الإذن فقط')
+      )
+    );
+    const isShiftDirectlyExempt = !isStalePermOnlyShiftFlag && (
+      shift.latePenaltyWaived === true ||
+      Boolean(shift.latePenaltyExempt === true && (shift.waiveReason || shift.modifiedBy || shift.cancellationReason || shift.waivedAt) && !String(shift.waiveReason || '').includes('سماح تلقائي')) ||
+      Boolean(shift.latePenaltyExempt === true && !shift.isReactivated)
+    );
 
     // استخراج بداية الشيفت المجدول مع مطابقة فرع الوردية الفعلي
     let sched = getScheduledShiftForDate(emp.id, shift.date, state, shift.branchId);
-    if (!sched || sched.isOff || sched.type === 'off' || !sched.start) {
+    if (!sched || isOffDayItem(sched) || isNoShiftDayItem(sched) || !sched.start) {
       const fallbackSched = getScheduledShiftForDate(emp.id, shift.date, state, null);
-      if (fallbackSched && !fallbackSched.isOff && fallbackSched.type !== 'off' && fallbackSched.start) {
+      if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start) {
         sched = fallbackSched;
       }
     }
-    if (!sched || sched.isOff || sched.type === 'off' || !sched.start) {
-      // إذا تحول اليوم إلى راحة أسبوعية أو لا يوجد شيفت مجدول، يتم تصفير أي واقعة تأخير سابقة لهذا اليوم
-      (state.lateIncidents || []).forEach((inc) => {
+    if (!sched || isOffDayItem(sched) || isNoShiftDayItem(sched) || !sched.start) {
+      // إذا تحول اليوم إلى راحة أسبوعية أو بدون وردية، يتم تصفير أي واقعة تأخير سابقة لهذا اليوم
+      rawIncidentsSource.forEach((inc) => {
         if (!inc) return;
         const isEmp = String(inc.employeeId) === empIdStr || (empCodeStr && (String(inc.employeeCode) === empCodeStr || String(inc.employeeId) === empCodeStr));
         if (isEmp && inc.date === shift.date && inc.id) {
@@ -841,7 +1101,7 @@ export function recalculateEmployeeCycleLateness({
     const diffMinutes = calculateLatenessMinutes(sched.start, shift.timeIn);
     if (diffMinutes <= 0) {
       // حضور في الموعد أو مبكر: إلغاء/حذف أي واقعة تأخير سابقة لهذا اليوم
-      (state.lateIncidents || []).forEach((inc) => {
+      rawIncidentsSource.forEach((inc) => {
         if (!inc) return;
         const isEmp = String(inc.employeeId) === empIdStr || (empCodeStr && (String(inc.employeeCode) === empCodeStr || String(inc.employeeId) === empCodeStr));
         if (isEmp && inc.date === shift.date && inc.id) {
@@ -866,70 +1126,176 @@ export function recalculateEmployeeCycleLateness({
     const tier = classifyLateTier(diffMinutes, policy);
     const tierKey = tier.id;
 
-    // فحص ما إذا كان هناك إذن معتمد للموظف في هذا التاريخ
+    // فحص ما إذا كان هناك إذن معتمد للموظف في هذا التاريخ أو إذن ملغى بخيار ساعات فقط
     const approvedPerm = isApprovedPermissionForDate(emp.id, shift.date, state);
+    const hoursOnlyCancelledPerm = !approvedPerm
+      ? findCancelledHoursOnlyPermissionForDate(emp.id, shift.date, state)
+      : null;
 
     const incId = `late_inc_${emp.id}_${shift.date}_${shift.timeIn.replace(':', '')}`;
     const canonicalDateKey = `${emp.id}_${shift.date}`;
+    const codeDateKey = emp.code ? `${emp.code}_${shift.date}` : null;
     const shiftKey = shift.id ? `${emp.id}_${shift.id}` : null;
+    const shiftCodeKey = (shift.id && emp.code) ? `${emp.code}_${shift.id}` : null;
 
     // مطابقة ذكية: البحث عن واقعة سابقة بالمعرف المباشر أولاً، ثم بالوردية، ثم بتاريخ اليوم
-    const prevInc = existingIncidentsMap.get(incId) || (shiftKey && existingIncidentsByShift.get(shiftKey)) || existingIncidentsByDate.get(canonicalDateKey);
+    const prevInc = existingIncidentsMap.get(incId) ||
+      (shiftKey && existingIncidentsByShift.get(shiftKey)) ||
+      (shiftCodeKey && existingIncidentsByShift.get(shiftCodeKey)) ||
+      existingIncidentsByDate.get(canonicalDateKey) ||
+      (codeDateKey && existingIncidentsByDate.get(codeDateKey));
     if (prevInc && prevInc.id && String(prevInc.id) !== incId) {
       supersededIncidentIds.push(String(prevInc.id));
     }
 
     const effectiveShiftBranchId = shift.branchId || sched.branchId || emp.branchId;
-    const branchObj = (state.branches || []).find((b) => b && b.id === effectiveShiftBranchId);
+    const branchObj = partition?.branchLookup
+      ? (effectiveShiftBranchId ? (partition.branchLookup.exactMap.get(String(effectiveShiftBranchId)) || partition.branchLookup.exactMap.get(String(effectiveShiftBranchId).toLowerCase())) : null)
+      : (state.branches || []).find((b) => b && b.id === effectiveShiftBranchId);
     const branchName = branchObj ? branchObj.name : 'الفرع الرئيسي';
 
-    // فحص ما إذا كان هناك تظلم معتمد أو إلغاء رسمي للواقعة
-    const approvedObjReq = (state.requests || []).find(
+    const shiftRequests = empRequestsByDate.get(shift.date) || [];
+
+    // فحص ما إذا كان هناك تظلم معتمد أو إلغاء رسمي للواقعة (O(1) عبر shiftRequests)
+    const approvedObjReq = shiftRequests.find(
       (r) =>
-        (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
-        (r.type === 'penalty_objection' || r.type === 'objection' || r.type === 'penalty') &&
+        (r.type === 'penalty_objection' || r.type === 'objection') &&
+        r.status !== 'cancelled' &&
+        !r.isCancelled &&
+        r.objection?.status !== 'overridden_by_admin' &&
         (r.status === 'approved' || r.adminApproved || r.objection?.status === 'approved') &&
-        (r.penaltyId === incId || r.id === `obj_inc_${incId}` || r.id === `req_${incId}` || (r.date === shift.date && (r.subType === 'lateness' || r.type === 'penalty')))
+        (r.penaltyId === incId || r.id === `obj_inc_${incId}` || r.date === shift.date)
+    ) || empRequests.find(
+      (r) =>
+        (r.type === 'penalty_objection' || r.type === 'objection') &&
+        r.status !== 'cancelled' &&
+        !r.isCancelled &&
+        r.objection?.status !== 'overridden_by_admin' &&
+        (r.penaltyId === incId || r.id === `obj_inc_${incId}`) &&
+        (r.status === 'approved' || r.adminApproved)
+    );
+
+    const reactivatedTime = prevInc?.isReactivated && (prevInc.reactivatedAt || prevInc.decisionUpdatedAt || prevInc.modifiedAt)
+      ? getDecisionTimestampMs(prevInc)
+      : 0;
+    const objResolvedTime = approvedObjReq
+      ? getDecisionTimestampMs(approvedObjReq.objection?.resolvedAt, approvedObjReq.approvedAt, approvedObjReq.updatedAt, approvedObjReq.createdAt)
+      : 0;
+    const isObjectionOverriddenByReactivation = Boolean(
+      prevInc?.isReactivated &&
+      (!approvedObjReq ||
+        getDecisionRevision(prevInc) > getDecisionRevision(approvedObjReq) ||
+        reactivatedTime >= objResolvedTime)
     );
 
     const isObjectionApproved = Boolean(
-      prevInc?.objection?.status === 'approved' ||
-      prevInc?.isCancelled ||
-      prevInc?.status === 'cancelled' ||
-      prevInc?.status === 'waived' ||
-      (approvedObjReq && (approvedObjReq.type === 'penalty_objection' || approvedObjReq.isCancelled || approvedObjReq.status === 'cancelled' || approvedObjReq.objection?.status === 'approved'))
+      !isObjectionOverriddenByReactivation &&
+      (
+        prevInc?.objection?.status === 'approved' ||
+        (approvedObjReq && (approvedObjReq.type === 'penalty_objection' || approvedObjReq.objection?.status === 'approved') && (approvedObjReq.status === 'approved' || approvedObjReq.adminApproved))
+      )
     );
 
-    // 🛡️ فحص حاسم وشامل: هل الوردية أو واقعة التأخير معفاة أو ملغاة صراحة بقرار إداري أو استثناء لائحي معتمد؟
-    const isExplicitlyWaived = Boolean(
-      isShiftDirectlyExempt ||
-      shift.latePenaltyExempt === true ||
-      shift.latePenaltyWaived === true ||
-      prevInc?.waived === true ||
-      prevInc?.isCancelled === true ||
-      prevInc?.status === 'cancelled' ||
-      prevInc?.status === 'waived' ||
-      prevInc?.actionType === 'grace' ||
-      isObjectionApproved ||
-      (state.requests || []).some(
-        (r) =>
-          (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
-          r.date === shift.date &&
-          (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_')) &&
-          (r.status === 'cancelled' || r.isCancelled === true || r.waived === true)
+    // 🛡️ فحص حاسم وشامل: هل الواقعة مجرد سماح تلقائي من النظام للفئة الأولى فقط؟
+    // يُستبعد كلياً وبشكل صارم أي واقعة تم إلغاؤها بقرار إداري، أو كانت حالتها ملغاة (cancelled)،
+    // أو تحمل مصدر إعفاء إداري، حتى لو احتوى سبب الإلغاء على كلمة «سماح»!
+    const isSystemPolicyGrace = Boolean(
+      prevInc &&
+      prevInc.waiverSource !== 'admin_manual_override' &&
+      prevInc.waiverType !== 'admin' &&
+      prevInc.status !== 'cancelled' &&
+      !prevInc.isCancelled &&
+      !prevInc.waived &&
+      (
+        prevInc.waiverSource === 'system_policy' ||
+        prevInc.waiverType === 'system' ||
+        String(prevInc.cancellationReason || '').includes('سماح تلقائي من النظام') ||
+        String(prevInc.overrideReason || '').includes('سماح تلقائي من النظام') ||
+        String(prevInc.actionLabel || '').includes('سماح تلقائي')
       )
+    );
+
+    const isPermExemptPrevInc = Boolean(
+      prevInc && (
+        prevInc.status === 'approved_permission_exempt' ||
+        prevInc.waiverSource === 'system_permission' ||
+        (
+          String(prevInc.cancellationReason || '').includes('إذن معتمد') &&
+          prevInc.waiverSource !== 'admin_manual_override' &&
+          prevInc.waiverSource !== 'admin_perm_cancel_hours_only'
+        )
+      )
+    );
+
+    const isManualAdminOverride = Boolean(
+      prevInc &&
+      !isSystemPolicyGrace &&
+      !isPermExemptPrevInc &&
+      (prevInc.status === 'cancelled' || prevInc.isCancelled === true || prevInc.waived === true || prevInc.waiverSource === 'admin_manual_override' || prevInc.waiverSource === 'admin_perm_cancel_hours_only' || prevInc.actionType === 'grace') &&
+      !prevInc.isReactivated
+    );
+
+    const matchingCancelledReq = shiftRequests.find(
+      (r) =>
+        (r.subType === 'lateness' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_') || (r.type === 'penalty' && (r.penaltyId === incId || r.id === `req_${incId}`))) &&
+        (r.status === 'cancelled' || r.isCancelled === true || r.waived === true) &&
+        r.status !== 'approved_permission_exempt' &&
+        r.waiverSource !== 'system_permission' &&
+        (r.cancelledBy || r.modifiedBy || r.cancelledAt || r.waivedAt || (r.cancellationReason && !r.cancellationReason.includes('سماح تلقائي من النظام') && !r.cancellationReason.includes('إذن معتمد')))
+    );
+
+    const reqOutranksPrevInc = Boolean(
+      matchingCancelledReq && (
+        !prevInc?.isReactivated ||
+        getDecisionRevision(matchingCancelledReq) > getDecisionRevision(prevInc) ||
+        (getDecisionRevision(matchingCancelledReq) === getDecisionRevision(prevInc) && getDecisionTimestampMs(matchingCancelledReq) > reactivatedTime)
+      )
+    );
+
+    const hasAdminCancelledRequest = Boolean(
+      matchingCancelledReq && reqOutranksPrevInc
+    );
+
+    // 🛡️ هل الوردية معفاة بإجراء إداري حقيقي موثق ولم يتم تجاوزها بإعادة تفعيل أحدث؟
+    const shiftRawWaiver = Boolean(
+      shift.latePenaltyWaived === true ||
+      (shift.latePenaltyExempt === true && (shift.waiveReason || shift.modifiedBy || shift.cancellationReason || shift.waivedAt) && !String(shift.waiveReason || '').includes('سماح تلقائي')) ||
+      isShiftDirectlyExempt
+    );
+    const shiftSupersededByIncReactivation = Boolean(
+      prevInc?.isReactivated &&
+      !isIncidentActivelyWaived(prevInc) &&
+      (
+        getDecisionRevision(prevInc) > getDecisionRevision(shift) ||
+        (getDecisionRevision(prevInc) === getDecisionRevision(shift) && reactivatedTime > getDecisionTimestampMs(shift.waivedAt, shift.cancelledAt, shift.updatedAt))
+      )
+    );
+    const hasDocumentedShiftWaiver = shiftRawWaiver && !shiftSupersededByIncReactivation;
+
+    const isReactivatedPermSupersedingWaiver = Boolean(
+      approvedPerm &&
+      approvedPerm.isReactivated === true &&
+      getDecisionRevision(approvedPerm) >= Math.max(getDecisionRevision(prevInc), getDecisionRevision(shift), getDecisionRevision(matchingCancelledReq))
+    );
+
+    const isExplicitlyWaived = !isReactivatedPermSupersedingWaiver && Boolean(
+      hoursOnlyCancelledPerm ||
+      isShiftDirectlyExempt ||
+      hasDocumentedShiftWaiver ||
+      isManualAdminOverride ||
+      isObjectionApproved ||
+      hasAdminCancelledRequest
     );
 
     const isObjectionPending = Boolean(
       !isObjectionApproved &&
       (prevInc?.objection?.status === 'pending' ||
         prevInc?.status === 'objection_pending' ||
-        (state.requests || []).some(
+        shiftRequests.some(
           (r) =>
-            (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
             (r.type === 'penalty_objection' || r.type === 'objection') &&
             r.status === 'pending' &&
-            (r.penaltyId === incId || r.id === `obj_inc_${incId}` || (r.date === shift.date && r.subType === 'lateness'))
+            (r.penaltyId === incId || r.id === `obj_inc_${incId}` || r.subType === 'lateness')
         ))
     );
 
@@ -943,22 +1309,21 @@ export function recalculateEmployeeCycleLateness({
     let isCancelled = false;
     let cancellationReason = '';
     let objectionData = prevInc?.objection || null;
+    let waiverSource = null;
+    let waiverType = null;
+    let waiverLabel = null;
 
-    // فحص ما إذا كان هناك طلب تعديل شيفت معتمد لهذا الموظف وهذا التاريخ
-    const approvedShiftAdj = (state.requests || []).find(
+    // فحص ما إذا كان هناك طلب تعديل شيفت معتمد لهذا الموظف وهذا التاريخ (O(1))
+    const approvedShiftAdj = shiftRequests.find(
       (r) =>
-        (String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) &&
         r.type === 'shift_adjustment' &&
         (r.status === 'approved' || r.adminApproved) &&
         (r.date === shift.date || (Array.isArray(r.dates) && r.dates.includes(shift.date)) || (r.schedule && r.schedule[shift.date]))
     );
 
-    // 🛡️ فحص: هل تقدم الموظف بطلب تعديل بصمة رسمي أو طلب بصمة يدوية لهذا التاريخ؟
-    // عند إرسال تعديل بصمة للموظف في يوم كان واقع عليه جزاء تأخير يتم إسقاط الجزاء
-    const activePunchEditReq = (state.requests || []).find((r) => {
+    // 🛡️ فحص: هل تقدم الموظف بطلب تعديل بصمة رسمي أو طلب بصمة يدوية لهذا التاريخ؟ (O(1))
+    const activePunchEditReq = shiftRequests.find((r) => {
       if (!r || r.status === 'rejected' || r.status === 'cancelled' || r.isCancelled || r.rejected || r.adminRejected) return false;
-      const isReqEmp = String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr));
-      if (!isReqEmp) return false;
       const isPunchEdit = r.type === 'punch_correction' || r.type === 'manual_punch_request' || r.type === 'attendance_punch' || r.subType === 'administrative_punch_request' || r.subType === 'punch_correction';
       if (!isPunchEdit) return false;
       const rDate = String(r.date || r.startDate || r.punchDate || '').slice(0, 10);
@@ -976,7 +1341,7 @@ export function recalculateEmployeeCycleLateness({
     // الجزاءات اليدوية المعدلة صراحة من الإدارة فقط تحتفظ بحصانتها (ما لم يتم تغيير موعد الشيفت أو تعديل اليوم)
     const hasAdminConfirmedPenalty = Boolean(
       prevInc &&
-      (prevInc.status === 'overridden' || prevInc.isManualOverride || prevInc.isConfirmedByAdmin) &&
+      (prevInc.status === 'overridden' || prevInc.status === 'modified' || prevInc.isManualOverride || prevInc.isConfirmedByAdmin) &&
       !isDateExplicitlyChanged &&
       !isScheduleTimeChanged &&
       !clearPenaltiesOnChangedDates &&
@@ -986,91 +1351,168 @@ export function recalculateEmployeeCycleLateness({
       prevInc.objection?.status !== 'approved'
     );
 
+    // 🛡️ احتساب التكرار الزمني الفعلي للفئة وللدورة ككل لجميع وقائع التأخير (بما فيها المستثناة وذات الأذونات)
+    tierCounters[tierKey] = (tierCounters[tierKey] || 0) + 1;
+    occurrenceNumber = tierCounters[tierKey];
+    totalCycleCounter = (totalCycleCounter || 0) + 1;
+    const cycleOccurrenceNumber = totalCycleCounter;
+
     if (isExplicitlyWaived) {
       // 🛡️ صمام الأمان الحاسم: الجزاء معفى أو ملغي رسمياً بقرار إداري ولا يجوز ارتداده إطلاقاً
       actionType = 'grace';
-      actionLabel = prevInc?.actionLabel?.includes('إلغاء') ? prevInc.actionLabel : 'سماح (تم إلغاء الجزاء بقرار الإدارة)';
       deductionMins = 0;
       penaltyAmount = 0;
       status = 'cancelled';
       isCancelled = true;
-      cancellationReason = shift.waiveReason || prevInc?.cancellationReason || prevInc?.overrideReason || 'تم إلغاء الجزاء والخصم بقرار الإدارة العليا';
-      overrideReason = shift.waiveReason || prevInc?.overrideReason || 'إعفاء لائحي معتمد';
-      occurrenceNumber = 0;
+      waiverType = 'admin';
+
+      if (hoursOnlyCancelledPerm) {
+        waiverSource = 'admin_perm_cancel_hours_only';
+        waiverLabel = '👔 إعفاء تأخير (إلغاء ساعات الإذن فقط)';
+        actionLabel = 'إعفاء تأخير (إلغاء ساعات الإذن فقط)';
+        cancellationReason = hoursOnlyCancelledPerm.cancellationReason || 'تم إلغاء ساعات الإذن فقط مع الإبقاء على الإعفاء من لائحة التأخير بقرار الإدارة';
+        overrideReason = 'إلغاء ساعات الإذن فقط دون التأثير على لائحة التأخيرات';
+      } else if (isObjectionApproved) {
+        waiverSource = 'admin_objection_approval';
+        waiverLabel = '👔 إلغاء بقرار الإدارة (قبول تظلم)';
+        actionLabel = 'إلغاء بقرار الإدارة (تظلم)';
+        cancellationReason = prevInc?.cancellationReason || approvedObjReq?.reason || 'تم قبول تظلم الموظف وإلغاء الجزاء والخصم التأديبي بقرار الإدارة';
+        overrideReason = 'تم قبول تظلم الموظف وإلغاء الخصم بقرار الإدارة العليا';
+      } else {
+        waiverSource = 'admin_manual_override';
+        waiverLabel = '👔 إلغاء بقرار الإدارة (استثناء يدوي)';
+        actionLabel = prevInc?.actionLabel?.includes('إلغاء') ? prevInc.actionLabel : 'إلغاء بقرار الإدارة';
+        cancellationReason = shift.waiveReason || prevInc?.cancellationReason || prevInc?.overrideReason || 'تم إلغاء الجزاء والخصم باستثناء إداري يدوي';
+        overrideReason = shift.waiveReason || prevInc?.overrideReason || (prevInc?.modifiedBy ? `استثناء إداري يدوي بواسطة (${typeof prevInc.modifiedBy === 'object' ? prevInc.modifiedBy.userName || prevInc.modifiedBy.name : prevInc.modifiedBy})` : 'استثناء إداري معتمد');
+      }
     } else if (hasAdminConfirmedPenalty) {
-      occurrenceNumber = prevInc.occurrenceNumber || (tierCounters[tierKey] = (tierCounters[tierKey] || 0) + 1);
+      occurrenceNumber = prevInc.occurrenceNumber || occurrenceNumber;
       tierCounters[tierKey] = Math.max(tierCounters[tierKey] || 0, occurrenceNumber);
       actionType = prevInc.actionType || 'deduction';
       actionLabel = prevInc.actionLabel || `خصم ${prevInc.deductionMinutes} دقيقة`;
       deductionMins = parseFloat(prevInc.deductionMinutes) || 0;
       penaltyAmount = parseFloat(prevInc.penaltyAmount) || computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
-      status = 'approved';
+      status = (prevInc.status === 'modified' || prevInc.isManualOverride) ? 'modified' : 'approved';
       overrideReason = prevInc.overrideReason || '';
+      waiverSource = null;
+      waiverType = null;
+      waiverLabel = null;
     } else if (approvedPerm) {
-      // ✅ تم إلغاء الخصم والجزاء لوجود إذن معتمد رسمي
+      // ✅ تم إلغاء الخصم والجزاء لوجود إذن معتمد رسمي مع تثبيت التكرار بالدورة
       actionType = 'grace';
-      actionLabel = `سماح (${approvedPerm.permType === 'early' ? 'إذن خروج مبكر معتمد' : 'إذن تأخير معتمد'})`;
+      actionLabel = `سماح (${approvedPerm.permType === 'early' ? 'إذن خروج مبكر' : 'إذن تأخير'})`;
       deductionMins = 0;
       penaltyAmount = 0;
       status = 'approved_permission_exempt';
+      waiverSource = 'system_permission';
+      waiverType = 'system';
+      waiverLabel = '🤖 سماح تلقائي من النظام (إذن رسمي معتمد)';
       overrideReason = `تم إلغاء الجزاء والخصم تلقائياً لوجود إذن معتمد (${approvedPerm.permType === 'early' ? 'إذن خروج مبكر' : 'إذن تأخير'} من ${approvedPerm.startTime || '—'} إلى ${approvedPerm.endTime || '—'})${approvedPerm.reason ? ' - سبب الإذن: ' + approvedPerm.reason : ''}`;
-      occurrenceNumber = 0;
     } else if (activePunchEditReq) {
       // 🌟 تم إسقاط الجزاء تلقائياً لتقديم طلب تعديل بصمة رسمي
       actionType = 'grace';
-      actionLabel = 'سماح (طلب تعديل بصمة)';
+      actionLabel = 'سماح تلقائي (طلب تعديل بصمة)';
       deductionMins = 0;
       penaltyAmount = 0;
       status = 'cancelled';
       isCancelled = true;
-      cancellationReason = `تم إلغاء الجزاء لتقديم طلب تعديل بصمة رسمي (${activePunchEditReq.id || ''})`;
-      overrideReason = 'تم إلغاء جزاء التأخير لتقديم طلب تعديل بصمة جاري أو معتمد';
-      occurrenceNumber = 0;
-    } else if (approvedShiftAdj) {
-      // ✅ تم إلغاء الجزاء والخصم رسمياً لاعتماد طلب تعديل الشيفت
+      waiverSource = 'system_punch_edit';
+      waiverType = 'system';
+      waiverLabel = '🤖 سماح تلقائي من النظام (طلب تعديل بصمة)';
+      cancellationReason = `تم إلغاء الجزاء تلقائياً لتقديم طلب تعديل بصمة رسمي (${activePunchEditReq.id || ''})`;
+      overrideReason = 'تم إلغاء جزاء التأخير تلقائياً لتقديم طلب تعديل بصمة جاري أو معتمد';
+    } else if (approvedShiftAdj && (approvedShiftAdj.waivePenalty === true || approvedShiftAdj.actionType === 'waive_lateness')) {
+      // 🔄 تم إلغاء الجزاء صراحة بناءً على إعفاء جزاءات خاص بطلب تعديل الشيفت
       actionType = 'grace';
-      actionLabel = 'سماح (تعديل شيفت معتمد)';
+      actionLabel = 'سماح تلقائي (تعديل موعد الشيفت)';
       deductionMins = 0;
       penaltyAmount = 0;
       status = 'cancelled';
       isCancelled = true;
+      waiverSource = 'system_shift_adjustment';
+      waiverType = 'system';
+      waiverLabel = '🤖 سماح تلقائي من النظام (تعديل موعد الشيفت)';
       cancellationReason = `تم إلغاء الجزاء لاعتماد طلب تعديل الشيفت (${approvedShiftAdj.id || ''})`;
       overrideReason = 'تم اعتماد تعديل موعد الشيفت وإلغاء أي جزاء تأخير';
-      occurrenceNumber = 0;
-    } else if (isObjectionApproved) {
-      // ✅ تم قبول التظلم والاعتراض رسمياً من الإدارة العليا وإلغاء الخصم المالي
-      actionType = 'grace';
-      actionLabel = 'سماح (تم قبول التظلم وإلغاء الخصم)';
-      deductionMins = 0;
-      penaltyAmount = 0;
-      status = 'cancelled';
-      isCancelled = true;
-      cancellationReason = prevInc?.cancellationReason || approvedObjReq?.reason || 'تم قبول تظلم الموظف وإلغاء الجزاء والخصم التأديبي';
-      objectionData = {
-        ...(prevInc?.objection || approvedObjReq?.objection || {}),
-        status: 'approved',
-        resolvedAt: prevInc?.objection?.resolvedAt || new Date().toISOString()
-      };
-      occurrenceNumber = 0;
     } else {
-      // زيادة عداد الفئة وتحديد رقم التكرار للوقائع غير المأذونة
-      tierCounters[tierKey] = (tierCounters[tierKey] || 0) + 1;
-      occurrenceNumber = tierCounters[tierKey];
-
-      // جلب قاعدة الجزاء المقابلة
+      // جلب قاعدة الجزاء المقابلة لرقم التكرار الحالي وفق نصوص اللائحة
+      // 🛡️ ملاحظة: في حال وجود طلب تعديل شيفت، تم احتساب diffMinutes مقارنة بموعد الشيفت الموافق عليه
       const rule = getPenaltyForOccurrence(tier, occurrenceNumber);
 
-      const isOverridden = prevInc && (prevInc.status === 'overridden' || prevInc.overrideReason);
+      const isOverridden = Boolean(
+        prevInc &&
+        (prevInc.status === 'overridden' || (prevInc.status === 'modified' && prevInc.isManualOverride)) &&
+        !prevInc.isCancelled &&
+        prevInc.status !== 'cancelled' &&
+        (parseFloat(prevInc.deductionMinutes) > 0 || parseFloat(prevInc.penaltyAmount) > 0)
+      );
       actionType = isOverridden ? prevInc.actionType : rule.action;
-      actionLabel = isOverridden ? prevInc.actionLabel : rule.label;
       deductionMins = isOverridden ? (parseFloat(prevInc.deductionMinutes) || 0) : (rule.deductionMinutes || 0);
-      penaltyAmount = computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
-      status = isObjectionPending ? 'objection_pending' : (prevInc?.status && prevInc.status !== 'pending' ? prevInc.status : 'approved');
-      overrideReason = prevInc?.overrideReason || '';
+
+      if (actionType === 'grace' || deductionMins === 0) {
+        waiverSource = 'system_policy';
+        waiverType = 'system';
+        waiverLabel = '🤖 سماح تلقائي من النظام (وفق اللائحة)';
+        actionLabel = `سماح تلقائي (لائحة - المرة #${occurrenceNumber})`;
+        overrideReason = `سماح تلقائي من النظام وفق نصوص لائحة الجزاءات (المرة #${occurrenceNumber} من فئة ${tier.label} بدون خصم مالي)${approvedShiftAdj ? ` - بعد تعديل الشيفت لموعد (${sched.start})` : ''}`;
+      } else {
+        waiverSource = null;
+        waiverType = null;
+        waiverLabel = null;
+        actionLabel = isOverridden ? prevInc.actionLabel : rule.label;
+        if (approvedShiftAdj) {
+          overrideReason = `تأخير ${diffMinutes} دقيقة عن موعد الشيفت المعتمد (${sched.start}) بعد تعديل الشيفت (${approvedShiftAdj.id || ''})`;
+        } else {
+          overrideReason = prevInc?.overrideReason || '';
+        }
+      }
+
+      if (isOverridden) {
+        penaltyAmount = parseFloat(prevInc.penaltyAmount) || computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
+      } else if (rule.action === 'deduction' && deductionMins > 0) {
+        penaltyAmount = computeLatenessFinancialAmount(deductionMins, emp, effectiveShiftBranchId);
+      } else {
+        penaltyAmount = 0;
+      }
+
+      status = isObjectionPending ? 'objection_pending' : (isOverridden ? 'modified' : (prevInc?.status === 'modified' ? 'modified' : 'approved'));
+      isCancelled = false;
+      cancellationReason = '';
       if (isObjectionPending) {
         objectionData = prevInc?.objection || { status: 'pending', submittedAt: new Date().toISOString() };
       }
     }
+
+    const isIncidentWaived = Boolean(isCancelled || status === 'cancelled' || isExplicitlyWaived);
+    const isIncidentReactivated = Boolean(!isIncidentWaived && prevInc?.isReactivated);
+    const resolvedDecisionSource = isObjectionApproved
+      ? 'admin_objection'
+      : (isManualAdminOverride
+        ? 'admin_manual'
+        : (approvedPerm
+          ? 'system_permission'
+          : (activePunchEditReq
+            ? 'system_punch_edit'
+            : ((approvedShiftAdj && (approvedShiftAdj.waivePenalty === true || approvedShiftAdj.actionType === 'waive_lateness'))
+              ? 'system_shift_adjustment'
+              : (hasAdminConfirmedPenalty || status === 'modified' || prevInc?.isManualOverride
+                ? 'admin_manual'
+                : (isIncidentReactivated ? 'admin_reactivated' : 'system_policy'))))));
+
+    const preservedDecisionRevision = Math.max(
+      getDecisionRevision(prevInc),
+      getDecisionRevision(shift),
+      getDecisionRevision(matchingCancelledReq)
+    );
+    const hasMaterialChange = !prevInc ||
+      prevInc.status !== status ||
+      Boolean(prevInc.isCancelled) !== isCancelled ||
+      Number(prevInc.deductionMinutes || 0) !== deductionMins ||
+      Number(prevInc.penaltyAmount || 0) !== penaltyAmount ||
+      Number(prevInc.occurrenceNumber || 0) !== occurrenceNumber;
+    const preservedUpdatedAt = hasMaterialChange
+      ? (prevInc?.decisionUpdatedAt || prevInc?.updatedAt || new Date().toISOString())
+      : (prevInc?.updatedAt || prevInc?.modifiedAt || prevInc?.createdAt || shift.updatedAt || new Date().toISOString());
 
     const incident = {
       id: incId,
@@ -1090,6 +1532,10 @@ export function recalculateEmployeeCycleLateness({
       tierName: tier.name,
       tierColor: tier.color,
       occurrenceNumber: occurrenceNumber,
+      cycleOccurrenceNumber: cycleOccurrenceNumber,
+      waiverSource: waiverSource,
+      waiverType: waiverType,
+      waiverLabel: waiverLabel,
       actionType: actionType,
       actionLabel: actionLabel,
       deductionMinutes: deductionMins,
@@ -1098,9 +1544,13 @@ export function recalculateEmployeeCycleLateness({
       payrollCycleId: payrollCycleId || shift.date.slice(0, 7),
       status: status,
       isCancelled: isCancelled,
-      waived: Boolean(isCancelled || status === 'cancelled' || shift.latePenaltyWaived || prevInc?.waived || isExplicitlyWaived),
+      waived: Boolean(isCancelled || status === 'cancelled' || shift.latePenaltyWaived || isExplicitlyWaived),
+      isReactivated: isIncidentReactivated,
+      reactivatedAt: isIncidentReactivated ? (prevInc?.reactivatedAt || prevInc?.modifiedAt || null) : null,
+      isManualOverride: Boolean(!isIncidentWaived && (prevInc?.isManualOverride || status === 'modified' || status === 'overridden')),
+      isConfirmedByAdmin: Boolean(!isIncidentWaived && (prevInc?.isConfirmedByAdmin || isIncidentReactivated)),
       cancellationReason: cancellationReason,
-      objection: objectionData,
+      objection: isObjectionOverriddenByReactivation ? null : objectionData,
       overrideReason: overrideReason,
       permissionRequestId: approvedPerm ? approvedPerm.id : null,
       acknowledgedByAdmin: Boolean(prevInc?.acknowledgedByAdmin || shift.isManual || shift.manualPunch || shift.createdBy === 'admin' || shift.creatorRole === 'admin'),
@@ -1110,15 +1560,21 @@ export function recalculateEmployeeCycleLateness({
       readAt: prevInc?.readAt || null,
       modifiedBy: prevInc?.modifiedBy || null,
       modifiedAt: prevInc?.modifiedAt || null,
+      cancelledBy: isIncidentWaived ? (prevInc?.cancelledBy || (!isObjectionApproved && prevInc?.modifiedBy ? prevInc.modifiedBy : null)) : null,
+      cancelledAt: isIncidentWaived ? (prevInc?.cancelledAt || (!isObjectionApproved && prevInc?.modifiedAt ? prevInc.modifiedAt : null)) : null,
+      waivedAt: isIncidentWaived ? (prevInc?.waivedAt || prevInc?.cancelledAt || null) : null,
+      decisionSource: resolvedDecisionSource,
+      ...(preservedDecisionRevision > 0 ? { decisionRevision: preservedDecisionRevision } : {}),
+      ...(prevInc?.decisionUpdatedAt ? { decisionUpdatedAt: prevInc.decisionUpdatedAt } : {}),
       createdAt: prevInc?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      updatedAt: preservedUpdatedAt
     };
 
     newIncidents.push(incident);
   }
 
   // 🛡️ صمام الأمان الذهبي: الحفاظ على أي جزاءات إدارية معتمدة مسبقاً أو ملغاة للموظف لم تتطابق مع شفت جديد
-  (state.lateIncidents || []).forEach((oldInc) => {
+  rawIncidentsSource.forEach((oldInc) => {
     if (!oldInc) return;
     const isEmp = String(oldInc.employeeId) === empIdStr || (empCodeStr && (String(oldInc.employeeCode) === empCodeStr || String(oldInc.employeeId) === empCodeStr));
     if (!isEmp) return;
@@ -1137,16 +1593,23 @@ export function recalculateEmployeeCycleLateness({
 
   newIncidents.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
+  if (skipRequestsRebuild) {
+    return {
+      incidents: newIncidents,
+      updatedRequests: state.requests || []
+    };
+  }
+
   // 2. تحديث الطلبات والتسويات (Requests) لتعكس الجزاءات المحدثة
   const existingReqs = state.requests || [];
   const otherReqs = existingReqs.filter(
     (r) => !((String(r.employeeId) === empIdStr || (empCodeStr && (String(r.employeeCode) === empCodeStr || String(r.employeeId) === empCodeStr))) && (r.subType === 'lateness' || r.type === 'late_penalty' || (r.type === 'penalty' && (String(r.id).startsWith('req_late_') || (typeof r.ruleTitle === 'string' && r.ruleTitle.includes('تأخير'))))) && (!cycleFilterFn || cycleFilterFn(r.date)))
   );
 
-  // تجميع تواريخ الوقائع المعفاة أو الملغاة رسمياً لهذا الموظف
+  // تجميع تواريخ الوقائع المعفاة أو الملغاة رسمياً لهذا الموظف (استبعاد أي سماح لائحي طبيعي غير معفى إدارياً)
   const waivedDates = new Set(
     newIncidents
-      .filter((inc) => inc.status === 'cancelled' || inc.isCancelled || inc.waived || inc.actionType === 'grace')
+      .filter((inc) => (inc.status === 'cancelled' || inc.isCancelled || inc.waived) && inc.waiverSource !== 'system_policy')
       .map((inc) => inc.date)
   );
 
@@ -1171,48 +1634,227 @@ export function recalculateEmployeeCycleLateness({
     return r;
   });
 
+  const existingReqById = new Map();
+  existingReqs.forEach((r) => {
+    if (r && r.id) existingReqById.set(String(r.id), r);
+  });
+
+  // 🛡️ الإبقاء على طلبات الجزاءات الملغاة/المعفاة بالحالة 'cancelled' بدلاً من حذفها صامتاً (لمنع Requests Guard بالسيرفر من إحياء النسخة المعتمدة القديمة!)
   const newLateRequests = newIncidents
-    .filter((inc) => inc.status !== 'approved_permission_exempt' && inc.status !== 'cancelled' && !inc.isCancelled && inc.objection?.status !== 'approved' && inc.actionType !== 'grace' && (inc.deductionMinutes > 0 || inc.penaltyAmount > 0))
-    .map((inc) => ({
-      id: `req_${inc.id}`,
-      employeeId: inc.employeeId,
-      employeeName: inc.employeeName,
-      employeeCode: inc.employeeCode,
-      jobTitle: inc.jobTitle,
-      branchId: inc.branchId,
-      branchName: inc.branchName,
-      type: 'penalty',
-      subType: 'lateness',
-      ruleTitle: `جزاء تأخير: ${inc.tierName} (${inc.lateMinutes} دقيقة - المرة ${inc.occurrenceNumber})`,
-      impactType: 'time_deduction',
-      deductionMinutes: inc.deductionMinutes,
-      impactVal: inc.deductionMinutes,
-      amount: inc.penaltyAmount,
-      scheduledStart: inc.scheduledStartTime,
-      actualIn: inc.actualPunchInTime,
-      latenessMinutes: inc.lateMinutes,
-      occurrenceNumber: inc.occurrenceNumber,
-      suggestedAction: inc.actionLabel,
-      reason: `تأخر الموظف بمقدار ${inc.lateMinutes} دقيقة عن موعد ورديته المحدد (${inc.scheduledStartTime}). المرة رقم ${inc.occurrenceNumber} في ${inc.tierName}.`,
-      details: `${inc.actionLabel} | دقائق الخصم: ${inc.deductionMinutes} دقيقة (${inc.penaltyAmount} ج.م)`,
-      date: inc.date,
-      payrollCycleId: inc.payrollCycleId,
-      createdAt: inc.createdAt,
-      targetApproval: 'admin_only',
-      branchApproved: true,
-      adminApproved: inc.status === 'approved',
-      status: inc.status || 'approved',
-      read: Boolean(inc.read || inc.acknowledgedByAdmin || inc.isAdminCreated),
-      hiddenFromAdmin: Boolean(inc.acknowledgedByAdmin || inc.isAdminCreated),
-      isAdminCreated: Boolean(inc.isAdminCreated),
-      creatorRole: inc.isAdminCreated ? 'admin' : undefined,
-      source: 'late_penalty_engine'
-    }));
+    .filter((inc) => {
+      if (!inc) return false;
+      const isWaivedOrCancelled = inc.status === 'cancelled' || inc.isCancelled || inc.waived || inc.status === 'approved_permission_exempt';
+      if (isWaivedOrCancelled) {
+        const hadPrevReq = existingReqById.has(`req_${inc.id}`);
+        const isExplicitAdminCancel = Boolean(inc.waiverType === 'admin' || inc.waiverSource === 'admin_manual_override' || inc.waiverSource === 'admin_objection_approval' || inc.isCancelled || inc.waived);
+        return hadPrevReq || isExplicitAdminCancel;
+      }
+      return inc.objection?.status !== 'approved' && inc.actionType !== 'grace' && (inc.deductionMinutes > 0 || inc.penaltyAmount > 0);
+    })
+    .map((inc) => {
+      const existingReq = existingReqById.get(`req_${inc.id}`);
+      const isWaivedOrCancelled = Boolean(
+        inc.status === 'cancelled' ||
+        inc.isCancelled ||
+        inc.waived ||
+        inc.status === 'approved_permission_exempt'
+      );
+      const rev = Math.max(getDecisionRevision(inc), getDecisionRevision(existingReq));
+      return {
+        ...(existingReq || {}),
+        id: `req_${inc.id}`,
+        employeeId: inc.employeeId,
+        employeeName: inc.employeeName,
+        employeeCode: inc.employeeCode,
+        jobTitle: inc.jobTitle,
+        branchId: inc.branchId,
+        branchName: inc.branchName,
+        type: 'penalty',
+        subType: 'lateness',
+        ruleTitle: `جزاء تأخير: ${inc.tierName} (${inc.lateMinutes} دقيقة - المرة ${inc.occurrenceNumber})`,
+        impactType: 'time_deduction',
+        deductionMinutes: isWaivedOrCancelled ? 0 : inc.deductionMinutes,
+        impactVal: isWaivedOrCancelled ? 0 : inc.deductionMinutes,
+        amount: isWaivedOrCancelled ? 0 : inc.penaltyAmount,
+        scheduledStart: inc.scheduledStartTime,
+        actualIn: inc.actualPunchInTime,
+        latenessMinutes: inc.lateMinutes,
+        occurrenceNumber: inc.occurrenceNumber,
+        suggestedAction: inc.actionLabel,
+        reason: `تأخر الموظف بمقدار ${inc.lateMinutes} دقيقة عن موعد ورديته المحدد (${inc.scheduledStartTime}). المرة رقم ${inc.occurrenceNumber} في ${inc.tierName}.`,
+        details: `${inc.actionLabel} | دقائق الخصم: ${isWaivedOrCancelled ? 0 : inc.deductionMinutes} دقيقة (${isWaivedOrCancelled ? 0 : inc.penaltyAmount} ج.م)`,
+        date: inc.date,
+        payrollCycleId: inc.payrollCycleId,
+        createdAt: inc.createdAt,
+        updatedAt: inc.updatedAt || existingReq?.updatedAt || inc.createdAt,
+        ...(rev > 0 ? { decisionRevision: rev } : {}),
+        ...(inc.decisionUpdatedAt ? { decisionUpdatedAt: inc.decisionUpdatedAt } : {}),
+        targetApproval: 'admin_only',
+        branchApproved: !isWaivedOrCancelled,
+        adminApproved: !isWaivedOrCancelled && (['approved', 'modified', 'overridden'].includes(inc.status) || Boolean(inc.isReactivated)),
+        status: isWaivedOrCancelled ? 'cancelled' : (inc.status || 'approved'),
+        isCancelled: isWaivedOrCancelled,
+        waived: isWaivedOrCancelled,
+        isReactivated: isWaivedOrCancelled ? false : Boolean(inc.isReactivated),
+        reactivatedAt: isWaivedOrCancelled ? null : (inc.reactivatedAt || null),
+        cancelledAt: isWaivedOrCancelled ? (inc.cancelledAt || inc.waivedAt || existingReq?.cancelledAt || inc.updatedAt) : null,
+        waivedAt: isWaivedOrCancelled ? (inc.waivedAt || inc.cancelledAt || existingReq?.waivedAt || inc.updatedAt) : null,
+        cancelledBy: isWaivedOrCancelled ? (inc.cancelledBy?.userName || inc.cancelledBy || existingReq?.cancelledBy || 'الإدارة العليا') : null,
+        cancellationReason: isWaivedOrCancelled ? (inc.cancellationReason || existingReq?.cancellationReason || 'تم إلغاء الجزاء بقرار الإدارة') : '',
+        objection: isWaivedOrCancelled ? (inc.objection || existingReq?.objection || null) : null,
+        isManualOverride: Boolean(!isWaivedOrCancelled && inc.isManualOverride),
+        modifiedBy: inc.modifiedBy || existingReq?.modifiedBy || null,
+        modifiedAt: inc.modifiedAt || existingReq?.modifiedAt || null,
+        read: Boolean(inc.read || inc.acknowledgedByAdmin || inc.isAdminCreated),
+        hiddenFromAdmin: Boolean(inc.acknowledgedByAdmin || inc.isAdminCreated),
+        isAdminCreated: Boolean(inc.isAdminCreated),
+        creatorRole: inc.isAdminCreated ? 'admin' : undefined,
+        source: 'late_penalty_engine'
+      };
+    });
+
+  // 🛡️ تجميع وتحديث الورديات الخاصة بالموظف لتصفير خصومات الحضور المبكر وتحديث دقائق التأخير
+  const currentShifts = state.shifts || [];
+  const updatedShifts = currentShifts.map((s) => {
+    if (!s) return s;
+    const isEmp = String(s.employeeId) === empIdStr || (empCodeStr && (String(s.employeeCode) === empCodeStr || String(s.employeeId) === empCodeStr));
+    if (!isEmp) return s;
+    if (cycleFilterFn && !cycleFilterFn(s.date)) return s;
+
+    const matchingInc = newIncidents.find(inc => {
+      if (!inc) return false;
+      if (s.id && inc.shiftId && String(inc.shiftId) === String(s.id)) return true;
+      return inc.date === s.date && (!inc.branchId || !s.branchId || String(inc.branchId) === String(s.branchId));
+    });
+
+    if (matchingInc) {
+      const isMatchingWaived = Boolean(
+        (matchingInc.status === 'cancelled' || matchingInc.isCancelled || matchingInc.waived) &&
+        matchingInc.waiverSource !== 'system_policy' &&
+        matchingInc.waiverType !== 'system'
+      );
+      const rev = Math.max(getDecisionRevision(s), getDecisionRevision(matchingInc));
+      return {
+        ...s,
+        scheduledStart: matchingInc.scheduledStartTime || s.scheduledStart,
+        lateMinutes: matchingInc.lateMinutes || 0,
+        latenessMinutes: matchingInc.lateMinutes || 0,
+        penaltyAmount: matchingInc.penaltyAmount || 0,
+        latePenaltyExempt: isMatchingWaived,
+        latePenaltyWaived: isMatchingWaived,
+        ...(rev > 0 ? { decisionRevision: rev } : {}),
+        ...(isMatchingWaived ? {} : { waiveReason: '', waivedAt: null, cancellationReason: '' }),
+        ...(matchingInc.isReactivated && !isMatchingWaived
+          ? { isReactivated: true, latePenaltyReactivated: true, reactivatedAt: matchingInc.reactivatedAt || s.reactivatedAt || matchingInc.modifiedAt || null }
+          : (isMatchingWaived ? { isReactivated: false, latePenaltyReactivated: false, reactivatedAt: null } : {}))
+      };
+    }
+
+    // إذا لم تكن هناك واقعة جديدة للشفت، فإما أنه يوم راحة / بدون وردية أو حضر مبكراً
+    let sched = getScheduledShiftForDate(emp.id, s.date, state, s.branchId);
+    if (!sched || isOffDayItem(sched) || isNoShiftDayItem(sched) || !sched.start) {
+      const fallbackSched = getScheduledShiftForDate(emp.id, s.date, state, null);
+      if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start) {
+        sched = fallbackSched;
+      }
+    }
+
+    const schedStart = sched?.start;
+    const isEarlyOrOnTime = schedStart && s.timeIn && calculateLatenessMinutes(schedStart, s.timeIn) <= 0;
+    const isOff = !sched || isOffDayItem(sched) || isNoShiftDayItem(sched);
+
+    if (isEarlyOrOnTime || isOff) {
+      return {
+        ...s,
+        scheduledStart: schedStart || s.scheduledStart,
+        lateMinutes: 0,
+        latenessMinutes: 0,
+        penaltyAmount: 0,
+        latePenaltyExempt: true
+      };
+    }
+
+    return s;
+  });
 
   return {
     incidents: newIncidents,
     updatedRequests: [...newLateRequests, ...processedOtherReqs],
-    supersededIncidentIds
+    supersededIncidentIds,
+    updatedShifts
+  };
+}
+
+/**
+ * 🌟 إعادة احتساب وتسوية وقائع وجزاءات التأخير لفرع كامل (أو جميع الفروع) لدورة محددة
+ * ومطابقة كافة الجداول الشهرية والبصمات والورديات والطلبات ذرياً
+ */
+export function reconcileBranchCycleLateness({
+  branchId = null,
+  cycleMonth = null,
+  state
+}) {
+  if (!state) return { updatedState: state, count: 0, incidentsCount: 0 };
+
+  const targetCycle = cycleMonth || new Date().toISOString().slice(0, 7);
+  const cycleFilterFn = createDatePredicate({
+    filterMode: 'month',
+    selectedMonth: targetCycle,
+    orgSettings: state.orgSettings
+  });
+
+  const employees = state.employees || [];
+  const targetEmployees = employees.filter((emp) => {
+    if (!emp || isVariableScheduleEmployee(emp)) return false;
+    if (branchId) {
+      const bStr = String(branchId);
+      const hasDirect = String(emp.branchId) === bStr;
+      const hasInBranchesDetails = Array.isArray(emp.branchesDetails) && emp.branchesDetails.some(b => b && (String(b.branchId) === bStr || String(b.id) === bStr));
+      return hasDirect || hasInBranchesDetails;
+    }
+    return true;
+  });
+
+  let currentState = { ...state };
+  let allNewIncidents = [];
+  const otherCyclesIncidents = (state.lateIncidents || []).filter((inc) => {
+    if (!inc || !inc.date) return false;
+    if (cycleFilterFn(inc.date)) {
+      if (branchId && inc.branchId && String(inc.branchId) !== String(branchId)) return true;
+      return false;
+    }
+    return true;
+  });
+
+  targetEmployees.forEach((emp) => {
+    try {
+      const res = recalculateEmployeeCycleLateness({
+        employeeId: emp.id,
+        cycleFilterFn,
+        state: currentState,
+        payrollCycleId: targetCycle
+      });
+      allNewIncidents.push(...(res.incidents || []));
+      currentState = {
+        ...currentState,
+        requests: res.updatedRequests || currentState.requests,
+        shifts: res.updatedShifts || currentState.shifts
+      };
+    } catch (e) {
+      console.warn(`Error reconciling lateness for emp ${emp.id}:`, e);
+    }
+  });
+
+  const finalIncidents = [...otherCyclesIncidents, ...allNewIncidents];
+  const updatedState = {
+    ...currentState,
+    lateIncidents: finalIncidents
+  };
+
+  return {
+    updatedState,
+    count: targetEmployees.length,
+    incidentsCount: allNewIncidents.length
   };
 }
 
@@ -1246,6 +1888,152 @@ export function getShiftHoursMetrics(shift, state) {
   return calculateShiftMetrics(shift, state);
 }
 
+const PERMISSION_NOTE_PREFIXES = ['⏰ تم اعتماد', '⏰ تم تعديل البصمة', '⏰ تم إعادة تفعيل', '🚫 إذن ملغى'];
+
+function stripPermissionShiftNoteSegments(notes) {
+  if (!notes) return '';
+  return String(notes)
+    .split(' | ')
+    .map((s) => s.trim())
+    .filter((seg) => seg && !PERMISSION_NOTE_PREFIXES.some((p) => seg.startsWith(p)))
+    .join(' | ');
+}
+
+function resolvePermissionHoursValue(perm) {
+  if (!perm) return 0;
+  let permHours = parseFloat(perm.hours) || 0;
+  if (!permHours && perm.durationMinutes) {
+    permHours = Math.round((perm.durationMinutes / 60) * 100) / 100;
+  }
+  if (!permHours && perm.startTime && perm.endTime) {
+    const [h1, m1] = String(perm.startTime).split(':').map(Number);
+    const [h2, m2] = String(perm.endTime).split(':').map(Number);
+    if (!isNaN(h1) && !isNaN(h2)) {
+      let diff = (h1 === h2 && (m1 || 0) === (m2 || 0)) ? 0 : ((h2 * 60 + (m2 || 0)) - (h1 * 60 + (m1 || 0)));
+      if (diff < 0) diff += 24 * 60;
+      permHours = Math.round((diff / 60) * 100) / 100;
+    }
+  }
+  return permHours;
+}
+
+function resolvePermissionDateStr(perm) {
+  if (!perm) return '';
+  return String(
+    perm.date || perm.startDate || perm.reqDate || perm.effectiveDate || (perm.createdAt ? perm.createdAt.slice(0, 10) : '')
+  ).slice(0, 10);
+}
+
+function resolveEmployeeIdentityContext(perm, state) {
+  const emp = (state.employees || []).find(
+    (e) =>
+      e &&
+      (String(e.id) === String(perm.employeeId) ||
+        (perm.employeeCode && String(e.code) === String(perm.employeeCode)))
+  );
+  const empIdSet = new Set(
+    [perm.employeeId, perm.employeeCode, emp?.id, emp?.code]
+      .filter(Boolean)
+      .map((v) => String(v).trim())
+  );
+  const isEmpMatch = (itemEmpId, itemEmpCode) => {
+    const a = itemEmpId ? String(itemEmpId).trim() : '';
+    const b = itemEmpCode ? String(itemEmpCode).trim() : '';
+    return (a && empIdSet.has(a)) || (b && empIdSet.has(b));
+  };
+  return { emp, empIdSet, isEmpMatch };
+}
+
+function appendPermissionAuditEntry(record, entry) {
+  const history = Array.isArray(record?.actionHistory) ? record.actionHistory : [];
+  return [...history, entry];
+}
+
+function updatePermissionAcrossAllArrays(state, isTargetPerm, buildPatch) {
+  const mapList = (arr) =>
+    Array.isArray(arr)
+      ? arr.map((r) => (isTargetPerm(r) ? { ...r, ...buildPatch(r) } : r))
+      : arr;
+  return {
+    requests: mapList(state.requests || []),
+    permissionRequests: mapList(state.permissionRequests || []),
+    permissions: mapList(state.permissions || [])
+  };
+}
+
+function rebuildEmployeeLatenessAfterPermissionChange({
+  stateForRecalc,
+  targetEmpId,
+  isEmpMatch,
+  permDate,
+  nextRev,
+  nowIso,
+  markDateAsReactivated = false
+}) {
+  let updatedLateIncidents = stateForRecalc.lateIncidents || [];
+  let updatedRequests = stateForRecalc.requests || [];
+
+  if (!targetEmpId) {
+    return { updatedLateIncidents, updatedRequests };
+  }
+
+  try {
+    const recalcRes = recalculateEmployeeCycleLateness({
+      employeeId: targetEmpId,
+      changedDates: permDate ? [permDate] : null,
+      cycleFilterFn: null,
+      state: stateForRecalc,
+      payrollCycleId: (permDate || new Date().toISOString()).slice(0, 7)
+    });
+
+    let empIncidents = recalcRes.incidents || [];
+    if (markDateAsReactivated && permDate) {
+      empIncidents = empIncidents.map((inc) => {
+        if (!inc || String(inc.date || '').slice(0, 10) !== permDate) return inc;
+        if (inc.status === 'cancelled' || inc.isCancelled || inc.waived) return inc;
+        return {
+          ...inc,
+          isReactivated: true,
+          reactivatedAt: nowIso,
+          decisionRevision: Math.max(getDecisionRevision(inc), nextRev),
+          decisionUpdatedAt: nowIso,
+          decisionSource: inc.waiverType === 'system' ? 'system_policy' : 'admin_reactivated',
+          overrideReason: inc.overrideReason || 'إعادة احتساب التأخير بعد إلغاء الإذن'
+        };
+      });
+    }
+
+    const incidentIds = new Set(empIncidents.map((i) => i.id));
+    updatedLateIncidents = [
+      ...(stateForRecalc.lateIncidents || []).filter(
+        (i) => !incidentIds.has(i.id) && !isEmpMatch(i.employeeId, i.employeeCode)
+      ),
+      ...empIncidents
+    ];
+
+    if (Array.isArray(recalcRes.updatedRequests)) {
+      updatedRequests = recalcRes.updatedRequests.map((r) => {
+        if (!r || !markDateAsReactivated || !permDate) return r;
+        const isLateReq = r.subType === 'lateness' || r.type === 'late_penalty' || String(r.id || '').startsWith('req_late_inc_');
+        if (isLateReq && isEmpMatch(r.employeeId, r.employeeCode) && String(r.date || '').slice(0, 10) === permDate && !r.isCancelled) {
+          return {
+            ...r,
+            isReactivated: true,
+            reactivatedAt: nowIso,
+            decisionRevision: Math.max(getDecisionRevision(r), nextRev),
+            decisionUpdatedAt: nowIso
+          };
+        }
+        return r;
+      });
+    }
+  } catch (err) {
+    console.error('Error recalculating lateness after permission state change:', err);
+  }
+
+  return { updatedLateIncidents, updatedRequests };
+}
+
 /**
  * يقوم بمزامنة الأذونات المعتمدة مع سجل البصمات (shifts):
  * 1. تعويض ساعات الإذن المعتمدة في صافي ساعات العمل لليوم المعني.
@@ -1273,33 +2061,21 @@ export function applyApprovedPermissionsToShifts(stateOrPerms, maybeShifts, mayb
     if (!perm) return shift;
 
     const isUnpaid = perm.compensationType === 'unpaid' || perm.isUnpaid === true || perm.isUnpaidPermission === true;
-
-    // حساب ساعات الإذن
-    let permHours = parseFloat(perm.hours) || 0;
-    if (!permHours && perm.durationMinutes) {
-      permHours = Math.round((perm.durationMinutes / 60) * 100) / 100;
-    }
-    if (!permHours && perm.startTime && perm.endTime) {
-      const [h1, m1] = perm.startTime.split(':').map(Number);
-      const [h2, m2] = perm.endTime.split(':').map(Number);
-      let diff = 0;
-      if (h1 === h2 && (m1 || 0) === (m2 || 0)) {
-        diff = 0;
-      } else {
-        diff = (h2 * 60 + (m2 || 0)) - (h1 * 60 + (m1 || 0));
-        if (diff < 0) diff += 24 * 60;
-      }
-      permHours = Math.round((diff / 60) * 100) / 100;
-    }
+    const permHours = resolvePermissionHoursValue(perm);
 
     const permTypeLabel = perm.permType === 'early' ? 'إذن انصراف مبكر' : (perm.isExceptional ? 'إذن استثنائي معتمد' : 'إذن تأخير عن الوردية');
+    const actionPrefix = perm.isReactivated ? '⏰ تم إعادة تفعيل' : '⏰ تم اعتماد';
     const compLabel = isUnpaid ? ' [غير مدفوع الأجر - إعفاء من الجزاء فقط دون احتساب ساعات]' : ' [مدفوع الأجر ومحتسب ضمن ساعات العمل]';
-    const noteText = `⏰ تم اعتماد ${permTypeLabel}${compLabel} (${perm.startTime || '—'} إلى ${perm.endTime || '—'}) [${permHours} س]${perm.reason ? ' - ' + perm.reason : ''}`;
+    const noteText = `${actionPrefix} ${permTypeLabel}${compLabel} (${perm.startTime || '—'} إلى ${perm.endTime || '—'}) [${permHours} س]${perm.reason ? ' - ' + perm.reason : ''}`;
 
-    const effectiveHours = getEffectiveShiftHours(shift, state);
+    const baseMetrics = calculateShiftMetrics(shift, state);
+    const baseRawHours = shift._baseRawHours !== undefined ? (parseFloat(shift._baseRawHours) || 0) : baseMetrics.actualWorkedHours;
+    const effectiveHours = getEffectiveShiftHours({ ...shift, _baseRawHours: baseRawHours }, state);
+    const preservedNotes = stripPermissionShiftNoteSegments(shift.notes);
 
     return {
       ...shift,
+      _baseRawHours: baseRawHours,
       hours: effectiveHours,
       workHours: effectiveHours,
       netHours: effectiveHours,
@@ -1313,9 +2089,867 @@ export function applyApprovedPermissionsToShifts(stateOrPerms, maybeShifts, mayb
       unpaidPermissionHours: isUnpaid ? permHours : 0,
       permissionTimeRange: `من ${perm.startTime || '—'} إلى ${perm.endTime || '—'}`,
       permissionNotes: noteText,
-      notes: shift.notes && (shift.notes.includes('⏰ تم تعديل البصمة') || shift.notes.includes('⏰ تم اعتماد')) ? shift.notes : `${noteText}${shift.notes ? ' | ' + shift.notes : ''}`
+      permissionCancelledMode: null,
+      notes: preservedNotes ? `${noteText} | ${preservedNotes}` : noteText
     };
   });
+}
+
+/**
+ * إلغاء إذن موظف وفق أحد خيارين محددين بدقة:
+ * - 'hours_only': إلغاء ساعات الإذن من الأجر وساعات العمل فقط دون فرض جزاء تأخير (لأذونات التأخير/الاستثنائي؛ أما إذن الانصراف المبكر فتُطبق لائحة التأخير على بصمة الدخول وفق القاعدة).
+ * - 'full_recalc': إلغاء ساعات الإذن + إعادة مقارنة بصمة الدخول بالجدول الشهري واحتساب لائحة التأخير وتكراراتها والخصم بالرواتب.
+ */
+export function revokePermissionEffectsAndRecalculate({
+  perm,
+  state,
+  actorName = 'الإدارة العليا',
+  reason = '',
+  cancellationMode = 'full_recalc'
+}) {
+  if (!perm || !state) return state;
+
+  const normalizedMode = cancellationMode === 'hours_only' ? 'hours_only' : 'full_recalc';
+  const effectiveWaiveLateness = normalizedMode === 'hours_only' && perm.permType !== 'early';
+  const resolvedReason = (reason && reason.trim()) || (
+    effectiveWaiveLateness
+      ? 'تم إلغاء ساعات الإذن فقط دون التأثير على لائحة التأخيرات بقرار الإدارة'
+      : 'تم إلغاء الإذن وإعادة مقارنة بصمة الدخول بالجدول الشهري واحتساب لائحة التأخير والرواتب'
+  );
+
+  const permIdStr = String(perm.id || '').trim();
+  const rawPermId = permIdStr.replace(/^(req_|perm_)/, '');
+  const nowIso = new Date().toISOString();
+
+  const isTargetPerm = (r) => {
+    if (!r || !r.id) return false;
+    const rId = String(r.id).trim();
+    const rRaw = rId.replace(/^(req_|perm_)/, '');
+    return rId === permIdStr || (rawPermId && rRaw === rawPermId);
+  };
+
+  const { emp, isEmpMatch } = resolveEmployeeIdentityContext(perm, state);
+  const permDate = resolvePermissionDateStr(perm);
+
+  const relatedShifts = (state.shifts || []).filter(
+    (s) => s && isEmpMatch(s.employeeId, s.employeeCode) && (!permDate || String(s.date || '').slice(0, 10) === permDate)
+  );
+  const relatedIncs = (state.lateIncidents || []).filter(
+    (i) => i && isEmpMatch(i.employeeId, i.employeeCode) && (!permDate || String(i.date || '').slice(0, 10) === permDate)
+  );
+  const relatedLateReqs = (state.requests || []).filter(
+    (r) => r && isEmpMatch(r.employeeId, r.employeeCode) && (!permDate || String(r.date || '').slice(0, 10) === permDate) &&
+      (r.subType === 'lateness' || r.type === 'late_penalty' || String(r.id || '').startsWith('req_late_inc_'))
+  );
+
+  const nextRev = nextDecisionRevision(perm, ...relatedShifts, ...relatedIncs, ...relatedLateReqs);
+
+  // 1. تحديث حالة الإذن في كافة مصفوفات الطلبات والأذونات مع سجل التدقيق
+  const patchedArrays = updatePermissionAcrossAllArrays(state, isTargetPerm, (r) => ({
+    status: 'cancelled',
+    isCancelled: true,
+    waived: true,
+    adminApproved: false,
+    branchApproved: false,
+    isApproved: false,
+    isReactivated: false,
+    reactivatedAt: null,
+    cancellationMode: normalizedMode,
+    waiveLatePenaltyOnCancel: effectiveWaiveLateness,
+    cancelledAt: nowIso,
+    cancelledBy: actorName,
+    cancellationReason: resolvedReason,
+    decisionRevision: nextRev,
+    decisionUpdatedAt: nowIso,
+    updatedAt: nowIso,
+    actionHistory: appendPermissionAuditEntry(r, {
+      action: 'cancelled',
+      mode: normalizedMode,
+      effectiveWaiveLateness,
+      actor: actorName,
+      reason: resolvedReason,
+      at: nowIso,
+      revision: nextRev
+    })
+  }));
+
+  // 2. تنظيف طلبات جزاءات التأخير المعفاة سابقاً بسبب الإذن
+  let updatedRequests = patchedArrays.requests.filter((r) => {
+    if (!r) return false;
+    if (!isEmpMatch(r.employeeId, r.employeeCode)) return true;
+    const rDate = String(r.date || r.startDate || '').slice(0, 10);
+    if (permDate && rDate !== permDate) return true;
+    const isLateReq =
+      r.subType === 'lateness' ||
+      r.type === 'late_penalty' ||
+      String(r.id || '').startsWith('req_late_inc_');
+    const wasPermExempt =
+      r.status === 'approved_permission_exempt' ||
+      r.waiverSource === 'system_permission' ||
+      r.waiverSource === 'admin_perm_cancel_hours_only' ||
+      String(r.cancellationReason || '').includes('إذن معتمد');
+    return !(isLateReq && wasPermExempt);
+  });
+
+  const intermediateForPermCheck = {
+    ...state,
+    requests: updatedRequests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions
+  };
+
+  // 3. عكس أثر ساعات الإذن على البصمة (shifts) وتطبيق خيار التأخير
+  let updatedShifts = (state.shifts || []).map((shift) => {
+    if (!shift) return shift;
+    const matchByPermId = shift.permissionId && (
+      String(shift.permissionId) === permIdStr ||
+      (rawPermId && String(shift.permissionId).replace(/^(req_|perm_)/, '') === rawPermId)
+    );
+    const matchByEmpDate = isEmpMatch(shift.employeeId, shift.employeeCode) && (!permDate || String(shift.date || '').slice(0, 10) === permDate);
+    if (!matchByPermId && !matchByEmpDate) return shift;
+
+    const prevPermHours = parseFloat(shift.permissionHours) || 0;
+    const baseNotes = stripPermissionShiftNoteSegments(shift.notes);
+    const cancelShiftNote = effectiveWaiveLateness
+      ? `🚫 إذن ملغى (خصم ساعات فقط - معفى من التأخير بواسطة ${actorName})`
+      : '';
+    const finalNotes = cancelShiftNote
+      ? (baseNotes ? `${cancelShiftNote} | ${baseNotes}` : cancelShiftNote)
+      : baseNotes;
+
+    const cleanedShift = {
+      ...shift,
+      hasApprovedPermission: false,
+      isUnpaidPermission: false,
+      compensationType: null,
+      permissionId: null,
+      permissionType: null,
+      permissionHours: 0,
+      unpaidPermissionHours: 0,
+      permissionTimeRange: null,
+      permissionNotes: null,
+      permissionCancelledMode: normalizedMode,
+      notes: finalNotes,
+      statusLabel: shift.statusLabel ? String(shift.statusLabel).replace(/\s*\(معفى لائحي\)/g, '').trim() : shift.statusLabel,
+      decisionRevision: nextRev,
+      decisionUpdatedAt: nowIso,
+      updatedAt: nowIso,
+      ...(effectiveWaiveLateness
+        ? {
+          latePenaltyExempt: true,
+          latePenaltyWaived: true,
+          isReactivated: false,
+          latePenaltyReactivated: false,
+          reactivatedAt: null,
+          waiveReason: 'إعفاء من لائحة التأخير (إلغاء ساعات الإذن فقط)',
+          cancellationReason: resolvedReason,
+          waivedAt: nowIso,
+          penaltyAmount: 0
+        }
+        : {
+          latePenaltyExempt: false,
+          latePenaltyWaived: false,
+          isReactivated: true,
+          latePenaltyReactivated: true,
+          reactivatedAt: nowIso,
+          waiveReason: '',
+          cancellationReason: '',
+          waivedAt: null
+        })
+    };
+
+    const timeIn = cleanedShift.timeIn || cleanedShift.checkIn || cleanedShift.inTime || cleanedShift.startTime;
+    const timeOut = cleanedShift.timeOut || cleanedShift.checkOut || cleanedShift.outTime || cleanedShift.endTime;
+    const hasRealOut = Boolean(
+      timeOut &&
+      String(timeOut).trim() !== '' &&
+      String(timeOut).trim() !== '—' &&
+      !String(timeOut).includes('قيد العمل') &&
+      !String(timeOut).includes('غير مسجل')
+    );
+
+    if (timeIn && hasRealOut) {
+      const rawMetrics = calculateShiftMetrics(cleanedShift, intermediateForPermCheck);
+      const rawWorked = rawMetrics.actualWorkedHours || 0;
+      return {
+        ...cleanedShift,
+        hours: rawWorked,
+        workHours: rawWorked,
+        netHours: rawWorked,
+        actualWorkedHours: rawWorked
+      };
+    }
+
+    if (prevPermHours > 0) {
+      const prevH = parseFloat(cleanedShift.hours ?? cleanedShift.workHours ?? cleanedShift.netHours ?? 0) || 0;
+      const deductedH = Math.max(0, Math.round((prevH - prevPermHours) * 100) / 100);
+      return {
+        ...cleanedShift,
+        hours: deductedH,
+        workHours: deductedH,
+        netHours: deductedH,
+        actualWorkedHours: deductedH
+      };
+    }
+
+    return cleanedShift;
+  });
+
+  if (permDate && emp?.id && isApprovedPermissionForDate(emp.id, permDate, intermediateForPermCheck)) {
+    updatedShifts = applyApprovedPermissionsToShifts({
+      ...intermediateForPermCheck,
+      shifts: updatedShifts
+    });
+  }
+
+  // 4. تنظيف وقائع التأخير السابقة لهذا اليوم وإعادة الاحتساب طبقاً للخيار المختار
+  const cleanedLateIncidents = (state.lateIncidents || []).filter((inc) => {
+    if (!inc) return false;
+    if (!isEmpMatch(inc.employeeId, inc.employeeCode)) return true;
+    const incDate = String(inc.date || '').slice(0, 10);
+    if (permDate && incDate !== permDate) return true;
+    const isPermRelatedInc =
+      inc.status === 'approved_permission_exempt' ||
+      inc.waiverSource === 'system_permission' ||
+      inc.waiverSource === 'admin_perm_cancel_hours_only' ||
+      String(inc.cancellationReason || '').includes('إذن معتمد') ||
+      String(inc.overrideReason || '').includes('إذن معتمد') ||
+      !effectiveWaiveLateness;
+    return !isPermRelatedInc;
+  });
+
+  const targetEmpId = emp?.id || perm.employeeId;
+  const recalcOut = rebuildEmployeeLatenessAfterPermissionChange({
+    stateForRecalc: {
+      ...intermediateForPermCheck,
+      shifts: updatedShifts,
+      lateIncidents: cleanedLateIncidents
+    },
+    targetEmpId,
+    isEmpMatch,
+    permDate,
+    nextRev,
+    nowIso,
+    markDateAsReactivated: !effectiveWaiveLateness
+  });
+
+  return {
+    ...state,
+    requests: recalcOut.updatedRequests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions,
+    shifts: updatedShifts,
+    lateIncidents: recalcOut.updatedLateIncidents,
+    _requestsUpdatedAt: nowIso
+  };
+}
+
+/**
+ * إعادة تفعيل إذن ملغى بخيار محدد:
+ * - 'unpaid': إعادة التفعيل بدون أجر (لا تُحتسب ساعات الإذن ضمن ساعات عمل اليوم، وتُسقط كافة جزاءات التأخير لليوم).
+ * - 'paid': إعادة التفعيل كإذن مدفوع (تُحتسب ساعات الإذن ضمن ساعات عمل اليوم وأجره، وتُسقط كافة جزاءات التأخير لليوم).
+ */
+export function reactivatePermissionEffectsAndRecalculate({
+  perm,
+  state,
+  actorName = 'الإدارة العليا',
+  reactivationMode = 'paid',
+  reason = '',
+  forceExceptionalOnQuota = true
+}) {
+  if (!perm || !state) return state;
+
+  const mode = reactivationMode === 'unpaid' ? 'unpaid' : 'paid';
+  const isPaid = mode === 'paid';
+  const resolvedReason = (reason && reason.trim()) || (
+    isPaid
+      ? 'إعادة تفعيل الإذن (مدفوع الأجر: احتساب ساعات الإذن ضمن ساعات العمل وإسقاط جزاء التأخير)'
+      : 'إعادة تفعيل الإذن (غير مدفوع الأجر: عدم احتساب ساعات الإذن مع إسقاط جزاء التأخير)'
+  );
+
+  const permIdStr = String(perm.id || '').trim();
+  const rawPermId = permIdStr.replace(/^(req_|perm_)/, '');
+  const nowIso = new Date().toISOString();
+
+  const isTargetPerm = (r) => {
+    if (!r || !r.id) return false;
+    const rId = String(r.id).trim();
+    const rRaw = rId.replace(/^(req_|perm_)/, '');
+    return rId === permIdStr || (rawPermId && rRaw === rawPermId);
+  };
+
+  const { emp, isEmpMatch } = resolveEmployeeIdentityContext(perm, state);
+  const permDate = resolvePermissionDateStr(perm);
+
+  // فحص الرصيد الشهري الحالي للموظف: إذا كان مكتملاً، يُمنح استثناءً إدارياً تلقائياً عند إعادة التفعيل
+  const permPolicy = state.permissionPolicy || state.orgSettings?.permissionPolicy || DEFAULT_PERMISSION_POLICY;
+  const maxPerMonth = parseInt(permPolicy?.maxPermissionsPerMonth, 10) || 2;
+  const effectiveCycleOrg = {
+    ...(state.orgSettings || {}),
+    payrollPayoutStartDay: parseInt(permPolicy?.cycleStartDay || state.orgSettings?.payrollPayoutStartDay, 10) || 21,
+    payrollPayoutEndDay: parseInt(permPolicy?.cycleEndDay || state.orgSettings?.payrollPayoutEndDay, 10) || 20
+  };
+  const cycleMonth = permDate ? getPayrollMonthForDate(permDate, effectiveCycleOrg) : getPayrollMonthForDate(nowIso.slice(0, 10), effectiveCycleOrg);
+  const cycleRange = getCycleDateRange(cycleMonth, effectiveCycleOrg);
+
+  const dedupActiveNormal = new Map();
+  [...(state.requests || []), ...(state.permissionRequests || []), ...(state.permissions || [])].forEach((r) => {
+    if (!r || !isEmpMatch(r.employeeId, r.employeeCode) || isTargetPerm(r)) return;
+    const t = String(r.type || r.requestType || r.subType || '').toLowerCase();
+    const isPermType = t.includes('perm') || t.includes('إذن') || t.includes('اذن') || r.permType === 'late' || r.permType === 'early';
+    if (!isPermType || r.isExceptional) return;
+    if (r.status === 'cancelled' || r.status === 'rejected' || r.status === 'waived' || r.isCancelled || r.isRejected) return;
+    const rDate = resolvePermissionDateStr(r);
+    if (!rDate || rDate < cycleRange.startDate || rDate > cycleRange.endDate) return;
+    dedupActiveNormal.set(String(r.id || rDate), r);
+  });
+
+  const exceededQuotaOnReactivate = !perm.isExceptional && dedupActiveNormal.size >= maxPerMonth;
+  const shouldPromoteExceptional = Boolean(perm.isExceptional || (forceExceptionalOnQuota && exceededQuotaOnReactivate));
+
+  const relatedShifts = (state.shifts || []).filter(
+    (s) => s && isEmpMatch(s.employeeId, s.employeeCode) && (!permDate || String(s.date || '').slice(0, 10) === permDate)
+  );
+  const relatedIncs = (state.lateIncidents || []).filter(
+    (i) => i && isEmpMatch(i.employeeId, i.employeeCode) && (!permDate || String(i.date || '').slice(0, 10) === permDate)
+  );
+  const relatedLateReqs = (state.requests || []).filter(
+    (r) => r && isEmpMatch(r.employeeId, r.employeeCode) && (!permDate || String(r.date || '').slice(0, 10) === permDate) &&
+      (r.subType === 'lateness' || r.type === 'late_penalty' || String(r.id || '').startsWith('req_late_inc_') || r.type === 'penalty_objection' || r.type === 'objection')
+  );
+
+  const nextRev = nextDecisionRevision(perm, ...relatedShifts, ...relatedIncs, ...relatedLateReqs);
+
+  // 1. إعادة تفعيل الإذن في كافة المصادر وتحديث نوع التعويض (مدفوع / غير مدفوع)
+  const patchedArrays = updatePermissionAcrossAllArrays(state, isTargetPerm, (r) => ({
+    status: 'approved',
+    adminApproved: true,
+    branchApproved: true,
+    isApproved: true,
+    isCancelled: false,
+    waived: false,
+    isRejected: false,
+    cancelledAt: null,
+    cancelledBy: null,
+    cancellationReason: '',
+    cancellationMode: null,
+    waiveLatePenaltyOnCancel: false,
+    compensationType: mode,
+    isPaid,
+    isUnpaid: !isPaid,
+    isExceptional: shouldPromoteExceptional,
+    reactivatedAsExceptionalOverride: exceededQuotaOnReactivate || Boolean(r.reactivatedAsExceptionalOverride),
+    isReactivated: true,
+    reactivatedAt: nowIso,
+    reactivatedBy: actorName,
+    reactivationMode: mode,
+    reactivationReason: resolvedReason,
+    approvedAt: r.approvedAt || nowIso,
+    approvedBy: actorName,
+    decisionRevision: nextRev,
+    decisionUpdatedAt: nowIso,
+    updatedAt: nowIso,
+    actionHistory: appendPermissionAuditEntry(r, {
+      action: 'reactivated',
+      mode,
+      promotedToExceptional: exceededQuotaOnReactivate,
+      actor: actorName,
+      reason: resolvedReason,
+      at: nowIso,
+      revision: nextRev
+    })
+  }));
+
+  // 2. إزالة أي استقطاعات أو طلبات جزاءات متأخرة من الإلغاء السابق لهذا اليوم
+  const updatedRequestsCleaned = patchedArrays.requests.filter((r) => {
+    if (!r) return false;
+    if (!isEmpMatch(r.employeeId, r.employeeCode)) return true;
+    const rDate = String(r.date || r.startDate || '').slice(0, 10);
+    if (permDate && rDate !== permDate) return true;
+    const isLateReq =
+      r.subType === 'lateness' ||
+      r.type === 'late_penalty' ||
+      String(r.id || '').startsWith('req_late_inc_');
+    return !isLateReq;
+  });
+
+  const updatedAdjustments = (state.adjustments || []).filter((a) => {
+    if (!a) return false;
+    if (!isEmpMatch(a.employeeId, a.employeeCode)) return true;
+    const aDate = String(a.date || '').slice(0, 10);
+    if (permDate && aDate !== permDate) return true;
+    const isLateAdj =
+      String(a.id || '').startsWith('adj_late_') ||
+      String(a.id || '').startsWith('late_inc_') ||
+      a.source === 'late_penalty_engine' ||
+      a.subType === 'lateness';
+    return !isLateAdj;
+  });
+
+  // 3. تصفية الورديات لليوم المعني وتطبيق الإذن المُعاد تفعيله فوراً (مدفوع أو غير مدفوع)
+  const preppedShifts = (state.shifts || []).map((shift) => {
+    if (!shift) return shift;
+    const matchByEmpDate = isEmpMatch(shift.employeeId, shift.employeeCode) && (!permDate || String(shift.date || '').slice(0, 10) === permDate);
+    if (!matchByEmpDate) return shift;
+    return {
+      ...shift,
+      hasApprovedPermission: false,
+      isUnpaidPermission: !isPaid,
+      compensationType: mode,
+      permissionHours: 0,
+      unpaidPermissionHours: 0,
+      permissionCancelledMode: null,
+      latePenaltyExempt: false,
+      latePenaltyWaived: false,
+      isReactivated: false,
+      latePenaltyReactivated: false,
+      reactivatedAt: null,
+      waiveReason: '',
+      cancellationReason: '',
+      waivedAt: null,
+      penaltyAmount: 0,
+      notes: stripPermissionShiftNoteSegments(shift.notes),
+      decisionRevision: nextRev,
+      decisionUpdatedAt: nowIso,
+      updatedAt: nowIso
+    };
+  });
+
+  const intermediateState = {
+    ...state,
+    requests: updatedRequestsCleaned,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions,
+    adjustments: updatedAdjustments,
+    shifts: preppedShifts
+  };
+
+  const updatedShifts = applyApprovedPermissionsToShifts(intermediateState).map((shift) => {
+    if (!shift) return shift;
+    const matchByEmpDate = isEmpMatch(shift.employeeId, shift.employeeCode) && (!permDate || String(shift.date || '').slice(0, 10) === permDate);
+    if (!matchByEmpDate) return shift;
+    return {
+      ...shift,
+      latePenaltyExempt: true,
+      latePenaltyWaived: false,
+      penaltyAmount: 0,
+      decisionRevision: nextRev,
+      decisionUpdatedAt: nowIso,
+      updatedAt: nowIso
+    };
+  });
+
+  // 4. تنظيف واقعة التأخير السابقة لهذا اليوم وإعادة الحساب لإسقاط الجزاء وترتيب باقي الدورة
+  const cleanedLateIncidents = (state.lateIncidents || []).filter((inc) => {
+    if (!inc) return false;
+    if (!isEmpMatch(inc.employeeId, inc.employeeCode)) return true;
+    const incDate = String(inc.date || '').slice(0, 10);
+    return !permDate || incDate !== permDate;
+  });
+
+  const targetEmpId = emp?.id || perm.employeeId;
+  const recalcOut = rebuildEmployeeLatenessAfterPermissionChange({
+    stateForRecalc: {
+      ...intermediateState,
+      shifts: updatedShifts,
+      lateIncidents: cleanedLateIncidents
+    },
+    targetEmpId,
+    isEmpMatch,
+    permDate,
+    nextRev,
+    nowIso,
+    markDateAsReactivated: false
+  });
+
+  return {
+    ...state,
+    requests: recalcOut.updatedRequests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions,
+    adjustments: updatedAdjustments,
+    shifts: updatedShifts,
+    lateIncidents: recalcOut.updatedLateIncidents,
+    _requestsUpdatedAt: nowIso
+  };
+}
+
+/**
+ * تغيير نمط الاحتساب المالي لإذن (مدفوع الأجر ↔ غير مدفوع الأجر) من نافذة المعاينة
+ * مع تحديث البصمات المرتبطة وإعادة احتساب دورة الرواتب دون المساس بتوقيتات الاعتماد الأصلية.
+ */
+export function changePermissionCompensationAndRecalculate({
+  perm,
+  state,
+  compensationType = 'paid',
+  actorName = 'الإدارة العليا',
+  actorRole = 'admin'
+}) {
+  if (!perm || !state) return state;
+
+  const mode = compensationType === 'unpaid' ? 'unpaid' : 'paid';
+  const isPaid = mode === 'paid';
+  const prevMode = (perm.compensationType === 'unpaid' || perm.isUnpaid === true || perm.isUnpaidPermission === true) ? 'unpaid' : 'paid';
+  const permIdStr = String(perm.id || '').trim();
+  const rawPermId = permIdStr.replace(/^(req_|perm_)/, '');
+  const nowIso = new Date().toISOString();
+
+  const isTargetPerm = (r) => {
+    if (!r || !r.id) return false;
+    const rId = String(r.id).trim();
+    const rRaw = rId.replace(/^(req_|perm_)/, '');
+    return rId === permIdStr || (rawPermId && rRaw === rawPermId);
+  };
+
+  const { emp, isEmpMatch } = resolveEmployeeIdentityContext(perm, state);
+  const permDate = resolvePermissionDateStr(perm);
+  const relatedShifts = (state.shifts || []).filter(
+    (s) => s && isEmpMatch(s.employeeId, s.employeeCode) && (!permDate || String(s.date || '').slice(0, 10) === permDate)
+  );
+  const nextRev = nextDecisionRevision(perm, ...relatedShifts);
+
+  const patchedArrays = updatePermissionAcrossAllArrays(state, isTargetPerm, (r) => ({
+    compensationType: mode,
+    isPaid,
+    isUnpaid: !isPaid,
+    isUnpaidPermission: !isPaid,
+    compensationUpdatedAt: nowIso,
+    compensationUpdatedBy: actorName,
+    decisionRevision: nextRev,
+    decisionUpdatedAt: nowIso,
+    updatedAt: nowIso,
+    actionHistory: appendPermissionAuditEntry(r, {
+      action: 'compensation_changed',
+      fromMode: prevMode,
+      toMode: mode,
+      actor: actorName,
+      actorRole,
+      at: nowIso,
+      revision: nextRev
+    })
+  }));
+
+  const isApproved = perm.status === 'approved' || perm.adminApproved === true || perm.isApproved === true;
+  if (!isApproved) {
+    return {
+      ...state,
+      requests: patchedArrays.requests,
+      permissionRequests: patchedArrays.permissionRequests,
+      permissions: patchedArrays.permissions,
+      _requestsUpdatedAt: nowIso
+    };
+  }
+
+  const intermediateState = {
+    ...state,
+    requests: patchedArrays.requests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions
+  };
+
+  const updatedShifts = applyApprovedPermissionsToShifts(intermediateState).map((shift) => {
+    if (!shift) return shift;
+    const matchByEmpDate = isEmpMatch(shift.employeeId, shift.employeeCode) && (!permDate || String(shift.date || '').slice(0, 10) === permDate);
+    if (!matchByEmpDate) return shift;
+    return {
+      ...shift,
+      decisionRevision: nextRev,
+      decisionUpdatedAt: nowIso,
+      updatedAt: nowIso
+    };
+  });
+
+  const targetEmpId = emp?.id || perm.employeeId;
+  const recalcOut = rebuildEmployeeLatenessAfterPermissionChange({
+    stateForRecalc: {
+      ...intermediateState,
+      shifts: updatedShifts
+    },
+    targetEmpId,
+    isEmpMatch,
+    permDate,
+    nextRev,
+    nowIso,
+    markDateAsReactivated: false
+  });
+
+  return {
+    ...state,
+    requests: recalcOut.updatedRequests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions,
+    shifts: updatedShifts,
+    lateIncidents: recalcOut.updatedLateIncidents,
+    _requestsUpdatedAt: nowIso
+  };
+}
+
+/**
+ * تعديل مدة ساعات الإذن (سواء لطلب قيد الاعتماد أو معتمد) مع مزامنة وقت الإذن وتحديث البصمات ولائحة التأخير
+ * مع الاحتفاظ بالقيم الأصلية (`originalHours`, `originalStartTime`, `originalEndTime`) وطوابع الاعتماد التاريخية.
+ */
+export function changePermissionDurationAndRecalculate({
+  perm,
+  state,
+  newHours,
+  newStartTime = null,
+  newEndTime = null,
+  syncTimeRange = true,
+  compensationType = null,
+  reason = '',
+  actorName = 'الإدارة العليا',
+  actorRole = 'admin'
+}) {
+  if (!perm || !state) return state;
+
+  const prevHours = resolvePermissionHoursValue(perm);
+  const clampedHours = Math.max(0.25, Math.min(24, Math.round((parseFloat(newHours) || prevHours || 1) * 100) / 100));
+  const synced = computeSyncedPermissionTimeRange({
+    perm,
+    targetHours: clampedHours,
+    syncTimeRange,
+    newStartTime,
+    newEndTime
+  });
+  const nextDurationText = formatPermissionDurationArabic(clampedHours);
+  const resolvedMode = compensationType
+    ? (compensationType === 'unpaid' ? 'unpaid' : 'paid')
+    : ((perm.compensationType === 'unpaid' || perm.isUnpaid === true || perm.isUnpaidPermission === true) ? 'unpaid' : 'paid');
+  const isPaid = resolvedMode === 'paid';
+
+  const permIdStr = String(perm.id || '').trim();
+  const rawPermId = permIdStr.replace(/^(req_|perm_)/, '');
+  const nowIso = new Date().toISOString();
+
+  const isTargetPerm = (r) => {
+    if (!r || !r.id) return false;
+    const rId = String(r.id).trim();
+    const rRaw = rId.replace(/^(req_|perm_)/, '');
+    return rId === permIdStr || (rawPermId && rRaw === rawPermId);
+  };
+
+  const { emp, isEmpMatch } = resolveEmployeeIdentityContext(perm, state);
+  const permDate = resolvePermissionDateStr(perm);
+  const relatedShifts = (state.shifts || []).filter(
+    (s) => s && isEmpMatch(s.employeeId, s.employeeCode) && (!permDate || String(s.date || '').slice(0, 10) === permDate)
+  );
+  const nextRev = nextDecisionRevision(perm, ...relatedShifts);
+
+  const resolvedReason = String(reason || '').trim();
+  const prevStart = String(perm.startTime || perm.fromTime || '08:00').slice(0, 5);
+  const prevEnd = String(perm.endTime || perm.toTime || '10:00').slice(0, 5);
+
+  const patchedArrays = updatePermissionAcrossAllArrays(state, isTargetPerm, (r) => ({
+    originalHours: r.originalHours !== undefined && r.originalHours !== null ? r.originalHours : prevHours,
+    originalDurationMinutes: r.originalDurationMinutes !== undefined && r.originalDurationMinutes !== null
+      ? r.originalDurationMinutes
+      : (parseInt(r.durationMinutes, 10) || Math.round(prevHours * 60)),
+    originalStartTime: r.originalStartTime || r.startTime || r.fromTime || prevStart,
+    originalEndTime: r.originalEndTime || r.endTime || r.toTime || prevEnd,
+    hours: clampedHours,
+    duration: clampedHours,
+    durationMinutes: synced.durationMinutes,
+    durationText: nextDurationText,
+    startTime: synced.startTime,
+    fromTime: synced.startTime,
+    endTime: synced.endTime,
+    toTime: synced.endTime,
+    compensationType: resolvedMode,
+    isPaid,
+    isUnpaid: !isPaid,
+    isUnpaidPermission: !isPaid,
+    modifiedByAdmin: true,
+    adminModified: true,
+    durationUpdatedAt: nowIso,
+    durationUpdatedBy: actorName,
+    ...(resolvedReason ? { adminNotes: resolvedReason } : {}),
+    decisionRevision: nextRev,
+    decisionUpdatedAt: nowIso,
+    updatedAt: nowIso,
+    actionHistory: appendPermissionAuditEntry(r, {
+      action: 'duration_changed',
+      fromHours: prevHours,
+      toHours: clampedHours,
+      fromRange: `${prevStart} - ${prevEnd}`,
+      toRange: `${synced.startTime} - ${synced.endTime}`,
+      mode: resolvedMode,
+      actor: actorName,
+      actorRole,
+      reason: resolvedReason || `تعديل مدة الإذن من ${prevHours} س إلى ${clampedHours} س`,
+      at: nowIso,
+      revision: nextRev
+    })
+  }));
+
+  const isApproved = perm.status === 'approved' || perm.adminApproved === true || perm.isApproved === true;
+  if (!isApproved) {
+    return {
+      ...state,
+      requests: patchedArrays.requests,
+      permissionRequests: patchedArrays.permissionRequests,
+      permissions: patchedArrays.permissions,
+      _requestsUpdatedAt: nowIso
+    };
+  }
+
+  const intermediateState = {
+    ...state,
+    requests: patchedArrays.requests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions
+  };
+
+  const updatedShifts = applyApprovedPermissionsToShifts(intermediateState).map((shift) => {
+    if (!shift) return shift;
+    const matchByEmpDate = isEmpMatch(shift.employeeId, shift.employeeCode) && (!permDate || String(shift.date || '').slice(0, 10) === permDate);
+    if (!matchByEmpDate) return shift;
+    return {
+      ...shift,
+      decisionRevision: nextRev,
+      decisionUpdatedAt: nowIso,
+      updatedAt: nowIso
+    };
+  });
+
+  const targetEmpId = emp?.id || perm.employeeId;
+  const recalcOut = rebuildEmployeeLatenessAfterPermissionChange({
+    stateForRecalc: {
+      ...intermediateState,
+      shifts: updatedShifts
+    },
+    targetEmpId,
+    isEmpMatch,
+    permDate,
+    nextRev,
+    nowIso,
+    markDateAsReactivated: false
+  });
+
+  return {
+    ...state,
+    requests: recalcOut.updatedRequests,
+    permissionRequests: patchedArrays.permissionRequests,
+    permissions: patchedArrays.permissions,
+    shifts: updatedShifts,
+    lateIncidents: recalcOut.updatedLateIncidents,
+    _requestsUpdatedAt: nowIso
+  };
+}
+
+/**
+ * محاكاة غير تدميرية (Dry-Run Impact Simulator) قبل تنفيذ الإلغاء أو إعادة التفعيل:
+ * تعيد الأثر الفعلي بالدقائق والساعات والمبلغ المالي وحالة الدورة المغلقة والتعارضات الإدارية.
+ */
+export function simulatePermissionActionImpact({
+  perm,
+  state,
+  actionType = 'cancel', // 'cancel' | 'reactivate'
+  mode = 'full_recalc'   // cancel: 'hours_only'|'full_recalc' | reactivate: 'unpaid'|'paid'
+}) {
+  if (!perm || !state) return null;
+
+  const { emp, isEmpMatch } = resolveEmployeeIdentityContext(perm, state);
+  const permDate = resolvePermissionDateStr(perm);
+
+  const beforeShift = (state.shifts || []).find(
+    (s) => s && isEmpMatch(s.employeeId, s.employeeCode) && (!permDate || String(s.date || '').slice(0, 10) === permDate)
+  ) || null;
+
+  const beforeMetrics = beforeShift ? calculateShiftMetrics(beforeShift, state) : null;
+  const beforeRecalc = (emp?.id || perm.employeeId)
+    ? recalculateEmployeeCycleLateness({
+      employeeId: emp?.id || perm.employeeId,
+      cycleFilterFn: null,
+      state,
+      payrollCycleId: (permDate || new Date().toISOString()).slice(0, 7),
+      skipRequestsRebuild: true
+    })
+    : { incidents: [] };
+  const beforeInc = (beforeRecalc.incidents || []).find((i) => i && String(i.date || '').slice(0, 10) === permDate) || null;
+
+  const simulatedState = actionType === 'reactivate'
+    ? reactivatePermissionEffectsAndRecalculate({ perm, state, reactivationMode: mode })
+    : revokePermissionEffectsAndRecalculate({ perm, state, cancellationMode: mode });
+
+  const afterShift = (simulatedState.shifts || []).find(
+    (s) => s && isEmpMatch(s.employeeId, s.employeeCode) && (!permDate || String(s.date || '').slice(0, 10) === permDate)
+  ) || null;
+  const afterMetrics = afterShift ? calculateShiftMetrics(afterShift, simulatedState) : null;
+  const afterInc = (simulatedState.lateIncidents || []).find(
+    (i) => i && isEmpMatch(i.employeeId, i.employeeCode) && String(i.date || '').slice(0, 10) === permDate
+  ) || null;
+
+  const empRates = emp ? getAuthoritativeEmployeeRates(emp, beforeShift?.branchId || perm.branchId, state) : { hourlyRate: 0 };
+  const beforePayable = beforeMetrics ? (beforeMetrics.payableHours || 0) : 0;
+  const afterPayable = afterMetrics ? (afterMetrics.payableHours || 0) : 0;
+  const hoursDelta = Math.round((afterPayable - beforePayable) * 100) / 100;
+  const wageDeltaAmount = Math.round(hoursDelta * (empRates.hourlyRate || 0) * 100) / 100;
+
+  const existingSavedInc = (state.lateIncidents || []).find(
+    (i) => i && isEmpMatch(i.employeeId, i.employeeCode) && String(i.date || '').slice(0, 10) === permDate
+  );
+  const hasManualOverrideConflict = Boolean(
+    existingSavedInc && (
+      existingSavedInc.isManualOverride ||
+      existingSavedInc.status === 'modified' ||
+      existingSavedInc.status === 'overridden' ||
+      existingSavedInc.waiverSource === 'admin_manual_override' ||
+      existingSavedInc.waiverSource === 'admin_objection_approval' ||
+      existingSavedInc.objection?.status === 'approved'
+    )
+  );
+
+  const permPolicy = state.permissionPolicy || state.orgSettings?.permissionPolicy || DEFAULT_PERMISSION_POLICY;
+  const cycleOrg = {
+    ...(state.orgSettings || {}),
+    payrollPayoutStartDay: parseInt(permPolicy?.cycleStartDay || state.orgSettings?.payrollPayoutStartDay, 10) || 21,
+    payrollPayoutEndDay: parseInt(permPolicy?.cycleEndDay || state.orgSettings?.payrollPayoutEndDay, 10) || 20
+  };
+  const cycleMonth = permDate ? getPayrollMonthForDate(permDate, cycleOrg) : '';
+  const isCycleFrozen = Boolean(cycleMonth && state.orgSettings?.payrollPeriodFrozen?.[cycleMonth]?.isFrozen);
+
+  // رصد التغير في ترتيب التكرارات اللاحقة في نفس الدورة
+  const cycleRange = cycleMonth ? getCycleDateRange(cycleMonth, cycleOrg) : null;
+  const shiftedLaterIncidentsCount = (simulatedState.lateIncidents || []).filter((afterI) => {
+    if (!afterI || !isEmpMatch(afterI.employeeId, afterI.employeeCode)) return false;
+    const d = String(afterI.date || '').slice(0, 10);
+    if (!permDate || d <= permDate) return false;
+    if (cycleRange && (d < cycleRange.startDate || d > cycleRange.endDate)) return false;
+    const beforeI = (beforeRecalc.incidents || []).find((bi) => bi && bi.date === d);
+    return beforeI && (
+      Number(beforeI.occurrenceNumber) !== Number(afterI.occurrenceNumber) ||
+      Number(beforeI.deductionMinutes || 0) !== Number(afterI.deductionMinutes || 0)
+    );
+  }).length;
+
+  const sched = (emp?.id && permDate) ? getScheduledShiftForDate(emp.id, permDate, state, beforeShift?.branchId || perm.branchId) : null;
+  const reactivatedPermObj = simulatedState.requests?.find((r) => r && String(r.id) === String(perm.id));
+
+  return {
+    permDate,
+    cycleMonth,
+    isCycleFrozen,
+    hasShift: Boolean(beforeShift),
+    scheduledStart: sched?.start || beforeShift?.scheduledStart || '—',
+    actualTimeIn: beforeShift?.timeIn || '—',
+    actualTimeOut: beforeShift?.timeOut || '—',
+    beforeWorkedHours: beforeMetrics ? beforeMetrics.actualWorkedHours : 0,
+    afterWorkedHours: afterMetrics ? afterMetrics.actualWorkedHours : 0,
+    beforePayableHours: beforePayable,
+    afterPayableHours: afterPayable,
+    hoursDelta,
+    wageDeltaAmount,
+    beforeIncident: beforeInc,
+    afterIncident: afterInc,
+    beforePenaltyAmount: beforeInc && !beforeInc.isCancelled && beforeInc.status !== 'approved_permission_exempt' ? (parseFloat(beforeInc.penaltyAmount) || 0) : 0,
+    afterPenaltyAmount: afterInc && !afterInc.isCancelled && afterInc.status !== 'approved_permission_exempt' ? (parseFloat(afterInc.penaltyAmount) || 0) : 0,
+    beforeDeductionMinutes: beforeInc && !beforeInc.isCancelled && beforeInc.status !== 'approved_permission_exempt' ? (parseFloat(beforeInc.deductionMinutes) || 0) : 0,
+    afterDeductionMinutes: afterInc && !afterInc.isCancelled && afterInc.status !== 'approved_permission_exempt' ? (parseFloat(afterInc.deductionMinutes) || 0) : 0,
+    hasManualOverrideConflict,
+    conflictReason: existingSavedInc?.overrideReason || existingSavedInc?.cancellationReason || '',
+    shiftedLaterIncidentsCount,
+    promotedToExceptional: Boolean(reactivatedPermObj?.reactivatedAsExceptionalOverride)
+  };
 }
 
 /**
@@ -1579,7 +3213,10 @@ export function reconcileEmployeeScheduleOrPunchChange({
   const tombstoneIds = new Set(Array.isArray(state._deletedIds) ? state._deletedIds : []);
   eliminatedOrWaivedIncidents.forEach((oldInc) => {
     if (oldInc && oldInc.id) {
-      tombstoneIds.add(String(oldInc.id));
+      const isStillActiveIncident = newIncidentsForEmp.some(ni => ni.id === oldInc.id);
+      if (!isStillActiveIncident) {
+        tombstoneIds.add(String(oldInc.id));
+      }
       tombstoneIds.add(`req_${oldInc.id}`);
       tombstoneIds.add(`adj_${oldInc.id}`);
       tombstoneIds.add(`notif_late_${emp.id}_${oldInc.date}`);
@@ -1619,9 +3256,9 @@ export function reconcileEmployeeScheduleOrPunchChange({
 
     try {
       let daySched = getEmployeeDaySchedule(emp.id, s.date, state, s.branchId);
-      if (!daySched || daySched.isOff || daySched.type === 'off' || !daySched.start) {
+      if (!daySched || isOffDayItem(daySched) || isNoShiftDayItem(daySched) || !daySched.start) {
         const fallbackSched = getEmployeeDaySchedule(emp.id, s.date, state, null);
-        if (fallbackSched && !fallbackSched.isOff && fallbackSched.type !== 'off' && fallbackSched.start) {
+        if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start) {
           daySched = fallbackSched;
         }
       }
@@ -1666,8 +3303,8 @@ export function reconcileEmployeeScheduleOrPunchChange({
         : 0;
       const isCleanOnTime = !matchingInc && rawLateMins <= 0;
       const isLateExempt = matchingInc
-        ? Boolean(matchingInc.status === 'approved_permission_exempt' || matchingInc.actionType === 'grace' || matchingInc.isCancelled)
-        : (rawLateMins <= 15 ? true : undefined);
+        ? (matchingInc.status === 'approved' ? false : Boolean(matchingInc.status === 'approved_permission_exempt' || ((matchingInc.isCancelled || matchingInc.waived) && (matchingInc.cancellationReason || matchingInc.isManualOverride || s.latePenaltyWaived))))
+        : Boolean(s.latePenaltyExempt && (s.waiveReason || s.modifiedBy));
       const shiftLateMins = matchingInc ? (matchingInc.lateMinutes !== undefined ? matchingInc.lateMinutes : rawLateMins) : rawLateMins;
 
       return {

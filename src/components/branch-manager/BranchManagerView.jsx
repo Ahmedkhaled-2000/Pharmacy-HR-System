@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { shouldRouteDirectToAdmin, isDualApprovalRequest } from '../../utils/jobsHelper';
+import { shouldRouteDirectToAdmin, isDualApprovalRequest, doesRequestRequireAdminApproval } from '../../utils/jobsHelper';
 import EmployeePermissionsModule from '../employee-portal/EmployeePermissionsModule';
 import EmployeeLoansModule from '../employee-portal/EmployeeLoansModule';
 import EmployeeEvaluationsModule from '../employee-portal/EmployeeEvaluationsModule';
@@ -9,6 +9,8 @@ import { printEmployeePayslipDirect, triggerDirectPrint } from '../../utils/prin
 import BylawsModule from '../bylaws/BylawsModule';
 import IncomeExpensesModule from '../finance/IncomeExpensesModule';
 import { getFormattedRequestBadge } from '../requests/RequestsModule';
+import { ApprovalTimelineStepper, PermissionCycleHistoryAndControls, LeaveCycleHistoryAndControls } from '../requests/RequestCycleContextPanels';
+import { formatArabicDateTime, resolveBranchStageDisplay, resolveHigherMgmtStageTimestamp } from '../../utils/requestAttributionHelper';
 import EvaluationsModule, { getJobEvaluationCriteria } from '../evaluations/EvaluationsModule';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import BranchResignationModule from '../resignation/BranchResignationModule';
@@ -21,7 +23,7 @@ import BranchRecruitmentNeedModal from './BranchRecruitmentNeedModal';
 import BranchEmergencyCoverModal from './BranchEmergencyCoverModal';
 import BranchWhatsAppModule from './BranchWhatsAppModule';
 import DayDetailsModal from '../attendance/DayDetailsModal';
-import { shouldShowRequestToBranch, getEmpDisplayName, isEmployeeActive, getEmployeeManualPunchesCount, isShiftManualPunch, calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, fmt, getRealTodayStr, getRealDate, getRealNowTimeStr } from '../../utils/formatters';
+import { shouldShowRequestToBranch, getEmpDisplayName, isEmployeeActive, getEmployeeManualPunchesCount, isShiftManualPunch, calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, getEmployeeCurrentApprovedLeave, getLeaveTypeBadgeInfo, fmt, getRealTodayStr, getRealDate, getRealNowTimeStr } from '../../utils/formatters';
 import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 import { recalculateEmployeeCycleLateness, reconcileEmployeeScheduleOrPunchChange, applyApprovedPermissionsToShifts, isApprovedPermissionForDate, getEffectiveShiftHours, getShiftHoursMetrics } from '../../utils/latePenaltyEngine';
 import EmployeePermissionsManagementModule from '../permissions/EmployeePermissionsManagementModule';
@@ -31,9 +33,17 @@ import { getBranchIdentifiers, isEmployeeInBranch } from '../../utils/disciplina
 import { triggerAndroidApkDownload } from '../../utils/nativeAppUpdater';
 import { enqueueRequestDecision } from '../../utils/syncEngine';
 import { apiSubmitRequestDecision } from '../../utils/apiClient';
+import { dispatchAtomicRequestDecision } from '../../utils/requestDecisionDispatcher';
 import { emitLiveRequestUpdated } from '../../utils/socketClient';
 import { broadcastStateChange } from '../../utils/offlineSync';
 import { safeStorage } from '../../utils/safeStorage';
+import AdjustmentUnitInputCard from '../common/AdjustmentUnitInputCard';
+import {
+  buildPrivacySafeBranchAdjustmentRequest,
+  formatAdjustmentDisplayForRole,
+  normalizeAdjustmentKind,
+  isPlainAdjustmentRequest
+} from '../../utils/adjustmentCalculationEngine';
 
 const WEEKDAYS_AR = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 
@@ -522,13 +532,27 @@ export default function BranchManagerView({
   const [punchesSearchQuery, setPunchesSearchQuery] = useState('');
   const [selectedDayDetails, setSelectedDayDetails] = useState(null);
 
-  // 2. Bonus Request State
+  // 2. Unified Bonus / Penalty Popup Modal State
   const [showBonusModal, setShowBonusModal] = useState(false);
   const [bonusData, setBonusData] = useState({
     employeeId: '',
-    amount: '',
+    kind: 'bonus', // 'bonus' | 'penalty'
+    unitType: 'fixed', // 'fixed' | 'days' | 'hours'
+    unitValue: '',
+    date: getRealTodayStr(),
     reason: ''
   });
+  const openBranchAdjustmentModal = (defaultKind = 'bonus', defaultEmpId = '') => {
+    setBonusData({
+      employeeId: defaultEmpId || '',
+      kind: normalizeAdjustmentKind(defaultKind),
+      unitType: 'fixed',
+      unitValue: '',
+      date: getRealTodayStr(),
+      reason: ''
+    });
+    setShowBonusModal(true);
+  };
 
   // 3. Leave Request by Manager State
   const [showLeaveModal, setShowLeaveModal] = useState(false);
@@ -545,8 +569,12 @@ export default function BranchManagerView({
   // Propose Employee Adjustment Form state
   const [adjEmpId, setAdjEmpId] = useState('');
   const [adjType, setAdjType] = useState('bonus'); // 'bonus' | 'penalty'
+  const [adjUnitType, setAdjUnitType] = useState('fixed'); // 'fixed' | 'days' | 'hours'
   const [adjAmount, setAdjAmount] = useState('');
+  const [adjDate, setAdjDate] = useState(getRealTodayStr());
   const [adjReason, setAdjReason] = useState('');
+  const [adjViewFilter, setAdjViewFilter] = useState('all'); // 'all' | 'requests' | 'applied'
+  const [adjEmpFilter, setAdjEmpFilter] = useState('all');
 
   // Roster Edit Request to Admin state
   const [showRosterEditModal, setShowRosterEditModal] = useState(false);
@@ -1072,7 +1100,9 @@ export default function BranchManagerView({
       }
       if (branchReqTypeFilter && branchReqTypeFilter !== 'all') {
         if (branchReqTypeFilter === 'leave') {
-          const isLeave = r.type === 'leave' || r.type === 'leave_request' || r.type === 'long_leave' || r.type === 'annual_leave' || r.type === 'sick_leave' || Boolean(r.leaveType);
+          const cType = String(r.type || '').trim().toLowerCase();
+          const cLeaveType = String(r.leaveType || '').trim().toLowerCase();
+          const isLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'annual', 'sick', 'casual', 'casual_leave', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'leave_comp_off', 'weekly_rest'].includes(cType) || Boolean(cLeaveType) || Boolean(r.leaveType) || String(r.id || '').startsWith('req_leave_');
           if (!isLeave) return false;
         } else if (branchReqTypeFilter === 'schedule_deviation') {
           const isDev = r.type === 'schedule_deviation' || r.type === 'deviation' || (typeof r.details === 'string' && r.details.includes('عدم الالتزام بالجدول'));
@@ -1254,7 +1284,10 @@ export default function BranchManagerView({
     if (type.includes('perm') || title.includes('إذن') || title.includes('اذن') || title.includes('استئذان')) {
       return { cat: 'permission', label: '⏰ طلب إذن موظف', icon: '⏰', bg: '#fffbeb', border: '#fde68a', text: '#b45309' };
     }
-    if (type.includes('leave') || title.includes('إجاز') || title.includes('اجاز') || r.leaveType) {
+    const cleanTypeForLabel = String(r.type || '').trim().toLowerCase();
+    const cleanLeaveTypeForLabel = String(r.leaveType || '').trim().toLowerCase();
+    const isLeaveCategory = cleanTypeForLabel.includes('leave') || ['annual', 'sick', 'casual', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'weekly_rest'].includes(cleanTypeForLabel) || title.includes('إجاز') || title.includes('اجاز') || Boolean(cleanLeaveTypeForLabel) || Boolean(r.leaveType) || String(r.id || '').startsWith('req_leave_');
+    if (isLeaveCategory) {
       return { cat: 'leave', label: '🏖️ طلب إجازة موظف', icon: '🏖️', bg: '#f0fdf4', border: '#bbf7d0', text: '#15803d' };
     }
     if (type === 'bonus' || title.includes('مكافأ') || title.includes('مكافأة') || title.includes('حافز')) {
@@ -1424,19 +1457,25 @@ export default function BranchManagerView({
 
     const nowIso = new Date().toISOString();
     const isAdminApproved = Boolean(foundReq.adminApproved);
-    const isFullyApproved = isAdminApproved; // Fully approved if admin already approved
+    const reqNeedsAdmin = doesRequestRequireAdminApproval(foundReq, state);
+    const isFullyApproved = isAdminApproved || !reqNeedsAdmin; // Fully approved only if admin approved OR org approvalRules explicitly do not require admin
+    const branchActorName = managerEmp?.name || currentBranch?.managerName || 'مدير الفرع';
 
     const updatedTargetReq = {
       ...foundReq,
       branchApproved: true,
       branchDecision: 'approved',
       branchRejected: false,
-      branchApprovedAt: nowIso,
+      branchApprovedAt: foundReq.branchApprovedAt || nowIso,
+      branchApproverName: foundReq.branchApproverName || branchActorName,
+      branchApproverRole: foundReq.branchApproverRole || 'مدير فرع',
+      branchApproverId: foundReq.branchApproverId || managerEmp?.id || currentBranch?.managerId || null,
+      adminApproved: isAdminApproved || !reqNeedsAdmin,
       updatedAt: nowIso,
       decided_at: nowIso,
-      decided_by: 'مدير الفرع',
+      decided_by: branchActorName,
       status: isFullyApproved ? 'approved' : 'pending_admin',
-      approvedAt: isFullyApproved ? nowIso : foundReq.approvedAt
+      approvedAt: isFullyApproved ? (foundReq.approvedAt || nowIso) : foundReq.approvedAt
     };
 
     let updatedRequests = [...(state.requests || [])];
@@ -1453,16 +1492,18 @@ export default function BranchManagerView({
     let updatedPermRequests = [...(state.permissionRequests || [])];
     let updatedSwaps = [...(state.shiftSwaps || [])];
 
-    // 1. Roster edit / assignment approval (اعتماد وتحديث الجدول الشهري فورياً عند موافقة مدير الفرع)
+    // 1. Roster edit / assignment approval (اعتماد الجدول الشهري يطبق فقط إذا لم يتطلب اعتماد الإدارة العليا أو كان معتمداً بالفعل)
     const isRosterReq = ['roster_update', 'roster_edit', 'roster_edit_request', 'schedule_edit', 'assign_roster'].includes(updatedTargetReq.type) || updatedTargetReq.requestType === 'roster_update';
-    if (isRosterReq) {
+    const rosterNeedsAdmin = isRosterReq ? doesRequestRequireAdminApproval(updatedTargetReq, state) : reqNeedsAdmin;
+    const allowRosterAutoExecute = isAdminApproved || !rosterNeedsAdmin;
+    if (isRosterReq && allowRosterAutoExecute) {
       updatedTargetReq.status = 'approved';
       updatedTargetReq.branchApproved = true;
       updatedTargetReq.branchDecision = 'approved';
       updatedTargetReq.adminApproved = true;
-      updatedTargetReq.approvedAt = new Date().toISOString();
+      updatedTargetReq.approvedAt = updatedTargetReq.approvedAt || nowIso;
 
-      const targetEmp = (state.employees || []).find(e => 
+      const targetEmp = (state.employees || []).find(e =>
         e && (String(e.id) === String(updatedTargetReq.employeeId) || (updatedTargetReq.employeeCode && String(e.code) === String(updatedTargetReq.employeeCode)))
       );
       const targetBStr = updatedTargetReq.branchId ? String(updatedTargetReq.branchId) : (targetEmp?.branchId ? String(targetEmp.branchId) : (currentBranch?.id ? String(currentBranch.id) : ''));
@@ -1514,9 +1555,9 @@ export default function BranchManagerView({
           if (!ros) return false;
           const isSameId = String(ros.id) === String(updatedTargetReq.id) || String(ros.id) === String(rosterDocId);
           const empMatch = (
-            String(ros.employeeId) === String(updatedTargetReq.employeeId) || 
-            String(ros.employeeId) === String(targetEmp?.id) || 
-            (targetEmp?.code && String(ros.employeeCode) === String(targetEmp.code)) || 
+            String(ros.employeeId) === String(updatedTargetReq.employeeId) ||
+            String(ros.employeeId) === String(targetEmp?.id) ||
+            (targetEmp?.code && String(ros.employeeCode) === String(targetEmp.code)) ||
             (updatedTargetReq.employeeCode && String(ros.employeeCode) === String(updatedTargetReq.employeeCode))
           );
           if (!empMatch && !isSameId) return true;
@@ -1536,18 +1577,32 @@ export default function BranchManagerView({
     }
 
     // 2. If leave request
-    if (updatedTargetReq.type === 'leave' || updatedTargetReq.type === 'leave_request' || updatedTargetReq.leaveType) {
+    const cleanApproveReqType = String(updatedTargetReq.type || '').trim().toLowerCase();
+    const cleanApproveLeaveType = String(updatedTargetReq.leaveType || '').trim().toLowerCase();
+    const isApproveLeaveReq = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'annual', 'sick', 'casual', 'casual_leave', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'leave_comp_off', 'weekly_rest'].includes(cleanApproveReqType) || Boolean(cleanApproveLeaveType) || Boolean(updatedTargetReq.leaveType) || String(updatedTargetReq.id || '').startsWith('req_leave_');
+    if (isApproveLeaveReq) {
       const lIdx = updatedLeaveRequests.findIndex(lr => lr.id === reqId || (String(lr.employeeId) === String(updatedTargetReq.employeeId) && lr.startDate === updatedTargetReq.startDate));
+      const leaveBranchPatch = {
+        branchApproved: true,
+        branchDecision: 'approved',
+        branchRejected: false,
+        branchApprovedAt: updatedTargetReq.branchApprovedAt,
+        branchApproverName: updatedTargetReq.branchApproverName,
+        branchApproverRole: updatedTargetReq.branchApproverRole,
+        branchApproverId: updatedTargetReq.branchApproverId,
+        status: isFullyApproved ? 'approved' : 'pending_admin',
+        updatedAt: nowIso
+      };
       if (lIdx >= 0) {
-        updatedLeaveRequests[lIdx] = { ...updatedLeaveRequests[lIdx], branchApproved: true, status: isFullyApproved ? 'approved' : 'pending' };
+        updatedLeaveRequests[lIdx] = { ...updatedLeaveRequests[lIdx], ...leaveBranchPatch };
       } else {
-        updatedLeaveRequests.unshift({ ...updatedTargetReq, branchApproved: true, status: isFullyApproved ? 'approved' : 'pending' });
+        updatedLeaveRequests.unshift({ ...updatedTargetReq, ...leaveBranchPatch });
       }
     }
 
     // 3. If overtime request (only if admin approved)
     if (isFullyApproved && (updatedTargetReq.type === 'overtime' || updatedTargetReq.type === 'extra_hours' || updatedTargetReq.type === 'طلب اضافي' || updatedTargetReq.type === 'إضافي')) {
-      const targetEmp = (state.employees || []).find(e => 
+      const targetEmp = (state.employees || []).find(e =>
         e && (String(e.id) === String(updatedTargetReq.employeeId) || (updatedTargetReq.employeeCode && String(e.code) === String(updatedTargetReq.employeeCode)))
       );
       const tEmpId = String(updatedTargetReq.employeeId || targetEmp?.id || '');
@@ -1696,10 +1751,20 @@ export default function BranchManagerView({
     // 4. If shift swap request
     if (updatedTargetReq.type === 'swap' || updatedTargetReq.type === 'shift_swap') {
       const sIdx = updatedSwaps.findIndex(s => s.id === reqId);
+      const swapBranchPatch = {
+        branchApproved: true,
+        branchDecision: 'approved',
+        branchRejected: false,
+        branchApprovedAt: updatedTargetReq.branchApprovedAt,
+        branchApproverName: updatedTargetReq.branchApproverName,
+        branchApproverRole: updatedTargetReq.branchApproverRole,
+        status: isFullyApproved ? 'approved' : 'pending_admin',
+        updatedAt: nowIso
+      };
       if (sIdx >= 0) {
-        updatedSwaps[sIdx] = { ...updatedSwaps[sIdx], branchApproved: true, status: isFullyApproved ? 'approved' : 'pending' };
+        updatedSwaps[sIdx] = { ...updatedSwaps[sIdx], ...swapBranchPatch };
       } else {
-        updatedSwaps.unshift({ ...updatedTargetReq, branchApproved: true, status: isFullyApproved ? 'approved' : 'pending' });
+        updatedSwaps.unshift({ ...updatedTargetReq, ...swapBranchPatch });
       }
     }
 
@@ -1707,10 +1772,20 @@ export default function BranchManagerView({
     if (updatedTargetReq.type === 'permission' || updatedTargetReq.type === 'إذن' || updatedTargetReq.type === 'late_permission' || updatedTargetReq.type === 'early_leave' || updatedTargetReq.permType === 'late' || updatedTargetReq.permType === 'early' || updatedTargetReq.type === 'permission_request') {
       const permDate = updatedTargetReq.date || updatedTargetReq.startDate;
       const pIdx = updatedPermRequests.findIndex(p => p.id === reqId || (String(p.employeeId) === String(updatedTargetReq.employeeId) && p.date === permDate));
+      const permBranchPatch = {
+        branchApproved: true,
+        branchDecision: 'approved',
+        branchRejected: false,
+        branchApprovedAt: updatedTargetReq.branchApprovedAt,
+        branchApproverName: updatedTargetReq.branchApproverName,
+        branchApproverRole: updatedTargetReq.branchApproverRole,
+        status: isFullyApproved ? 'approved' : 'pending_admin',
+        updatedAt: nowIso
+      };
       if (pIdx >= 0) {
-        updatedPermRequests[pIdx] = { ...updatedPermRequests[pIdx], branchApproved: true, branchDecision: 'approved', status: isFullyApproved ? 'approved' : 'pending_admin' };
+        updatedPermRequests[pIdx] = { ...updatedPermRequests[pIdx], ...permBranchPatch };
       } else {
-        updatedPermRequests.unshift({ ...updatedTargetReq, branchApproved: true, branchDecision: 'approved', status: isFullyApproved ? 'approved' : 'pending_admin' });
+        updatedPermRequests.unshift({ ...updatedTargetReq, ...permBranchPatch });
       }
 
       updatedRequests = updatedRequests.map((r) => {
@@ -1776,44 +1851,27 @@ export default function BranchManagerView({
       lateIncidents: updatedLateIncidents
     };
 
-    setState(updatedState);
-
-    const affectedSlices = {
-      requests: updatedRequests,
-      rosters: updatedRosters,
-      shifts: updatedShifts,
-      leaveRequests: updatedLeaveRequests,
-      permissionRequests: updatedPermRequests,
-      shiftSwaps: updatedSwaps,
-      notifications: updatedNotifications,
-      lateIncidents: updatedLateIncidents
-    };
-
-    // 🚀 1. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide (< 20ms) بالتوازي مع حفظ الشريحة
-    const atomicDecisionPromise = apiSubmitRequestDecision({
-      requestId: reqId,
-      decision: 'approve',
-      newStatus: isFullyApproved ? 'approved' : 'pending_admin',
-      role: 'branch',
-      actorRole: 'branch',
-      actorName: 'مدير الفرع',
-      branchApproved: true,
-      branchDecision: 'approved',
-      branchApprovedAt: nowIso,
-      request: updatedTargetReq
-    }, { keepalive: true }).catch(apiErr => {
-      console.warn('apiSubmitRequestDecision branch error:', apiErr);
-    });
-
-    const saveSlicePromise = saveState ? saveState(updatedState, { slices: affectedSlices }) : Promise.resolve();
-    await Promise.allSettled([atomicDecisionPromise, saveSlicePromise]);
-
-    try {
-      enqueueRequestDecision({
+    const dispatchRes = await dispatchAtomicRequestDecision({
+      currentState: state,
+      nextState: updatedState,
+      setState,
+      payload: {
         requestId: reqId,
         decision: 'approve',
         newStatus: isFullyApproved ? 'approved' : 'pending_admin',
-        reviewer: { role: 'branch' },
+        role: 'branch',
+        actorRole: 'branch',
+        actorName: branchActorName,
+        branchApproved: true,
+        branchDecision: 'approved',
+        branchApprovedAt: updatedTargetReq.branchApprovedAt,
+        request: updatedTargetReq
+      },
+      offlineOutboxMeta: {
+        requestId: reqId,
+        decision: 'approve',
+        newStatus: isFullyApproved ? 'approved' : 'pending_admin',
+        reviewer: { role: 'branch', name: branchActorName },
         branchId: updatedTargetReq.branchId || currentBranch?.id,
         additionalData: {
           branchApproved: true,
@@ -1821,22 +1879,25 @@ export default function BranchManagerView({
           branchRejected: false,
           branchApprovedAt: nowIso
         }
-      }).catch(err => console.warn('Outbox enqueue decision error:', err));
-      emitLiveRequestUpdated({
-        ...updatedTargetReq,
-        request: updatedTargetReq,
-        requestId: reqId,
-        id: reqId,
-        status: updatedTargetReq.status,
-        branchApproved: true,
-        branchDecision: 'approved',
-        branchRejected: false
-      });
-      broadcastStateChange(updatedState);
-    } catch (syncErr) {
-      console.warn('Sync dispatch error in manager approve:', syncErr);
-    }
+      },
+      showToast,
+      onServerSuccess: (srvRes) => {
+        const finalReq = srvRes?.request || updatedTargetReq;
+        emitLiveRequestUpdated({
+          ...finalReq,
+          request: finalReq,
+          requestId: reqId,
+          id: reqId,
+          status: finalReq.status,
+          branchApproved: true,
+          branchDecision: 'approved',
+          branchRejected: false
+        });
+      }
+    });
 
+    if (!dispatchRes.ok) return;
+    if (dispatchRes.mode === 'offline_queued') return;
     showToast?.(isFullyApproved ? '✅ تم اعتماد وقبول الطلب بنجاح وتطبيقه بالنظام' : '✅ تم توقيع وموافقة مدير الفرع، والطلب الآن بانتظار الاعتماد النهائي من الإدارة العليا');
   };
 
@@ -1853,6 +1914,7 @@ export default function BranchManagerView({
 
     const nowIso = new Date().toISOString();
     const finalReason = rejectReason || foundReq.rejectionReason || 'عدم موافقة مدير الفرع (محال للإدارة العليا)';
+    const branchActorName = managerEmp?.name || currentBranch?.managerName || 'مدير الفرع';
 
     // Branch manager rejection: marks branchApproved: false, branchDecision: 'rejected', and stays 'pending_admin' for Higher Management final review
     const updatedTargetReq = {
@@ -1861,11 +1923,12 @@ export default function BranchManagerView({
       branchDecision: 'rejected',
       branchRejected: true,
       branchRejectedAt: nowIso,
+      branchRejecterName: branchActorName,
+      branchApproverName: branchActorName,
+      branchApproverRole: 'مدير فرع',
       updatedAt: nowIso,
       decided_at: nowIso,
-      decided_by: 'مدير الفرع',
-      rejectedAt: nowIso,
-      rejectedBy: 'مدير الفرع',
+      decided_by: branchActorName,
       rejectionReason: finalReason,
       branchComment: finalReason,
       status: 'pending_admin' // Referred to Higher Management with rejection note
@@ -1880,7 +1943,10 @@ export default function BranchManagerView({
     }
 
     let updatedLeaveRequests = [...(state.leaveRequests || [])];
-    if (updatedTargetReq.type === 'leave' || updatedTargetReq.type === 'leave_request' || updatedTargetReq.leaveType) {
+    const cleanRejectReqType = String(updatedTargetReq.type || '').trim().toLowerCase();
+    const cleanRejectLeaveType = String(updatedTargetReq.leaveType || '').trim().toLowerCase();
+    const isRejectLeaveReq = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'annual', 'sick', 'casual', 'casual_leave', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'leave_comp_off', 'weekly_rest'].includes(cleanRejectReqType) || Boolean(cleanRejectLeaveType) || Boolean(updatedTargetReq.leaveType) || String(updatedTargetReq.id || '').startsWith('req_leave_');
+    if (isRejectLeaveReq) {
       const lIdx = updatedLeaveRequests.findIndex(lr => lr.id === reqId || (String(lr.employeeId) === String(updatedTargetReq.employeeId) && lr.startDate === updatedTargetReq.startDate));
       if (lIdx >= 0) {
         updatedLeaveRequests[lIdx] = { ...updatedLeaveRequests[lIdx], branchApproved: false, branchDecision: 'rejected', branchRejected: true, branchRejectedAt: nowIso, updatedAt: nowIso, rejectionReason: finalReason, status: 'pending_admin' };
@@ -1923,44 +1989,30 @@ export default function BranchManagerView({
       notifications: updatedNotifications
     };
 
-    setState(updatedState);
-
-    const affectedSlices = {
-      requests: updatedRequests,
-      leaveRequests: updatedLeaveRequests,
-      permissionRequests: updatedPermRequests,
-      shiftSwaps: updatedSwaps,
-      notifications: updatedNotifications
-    };
-
-    // 🚀 1. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide (< 20ms) بالتوازي مع حفظ الشريحة
-    const atomicRejectionPromise = apiSubmitRequestDecision({
-      requestId: reqId,
-      decision: 'reject',
-      newStatus: 'pending_admin',
-      role: 'branch',
-      actorRole: 'branch',
-      actorName: 'مدير الفرع',
-      branchApproved: false,
-      branchDecision: 'rejected',
-      branchRejected: true,
-      branchRejectedAt: nowIso,
-      reason: finalReason,
-      comment: finalReason,
-      request: updatedTargetReq
-    }, { keepalive: true }).catch(apiErr => {
-      console.warn('apiSubmitRequestDecision branch rejection error:', apiErr);
-    });
-
-    const saveSlicePromise = saveState ? saveState(updatedState, { slices: affectedSlices }) : Promise.resolve();
-    await Promise.allSettled([atomicRejectionPromise, saveSlicePromise]);
-
-    try {
-      enqueueRequestDecision({
+    const dispatchRejectRes = await dispatchAtomicRequestDecision({
+      currentState: state,
+      nextState: updatedState,
+      setState,
+      payload: {
+        requestId: reqId,
+        decision: 'reject',
+        newStatus: 'pending_admin',
+        role: 'branch',
+        actorRole: 'branch',
+        actorName: branchActorName,
+        branchApproved: false,
+        branchDecision: 'rejected',
+        branchRejected: true,
+        branchRejectedAt: nowIso,
+        reason: finalReason,
+        comment: finalReason,
+        request: updatedTargetReq
+      },
+      offlineOutboxMeta: {
         requestId: reqId,
         decision: 'status_change',
         newStatus: 'pending_admin',
-        reviewer: { role: 'branch' },
+        reviewer: { role: 'branch', name: branchActorName },
         reason: finalReason,
         branchId: updatedTargetReq.branchId || currentBranch?.id,
         additionalData: {
@@ -1969,21 +2021,25 @@ export default function BranchManagerView({
           branchRejected: true,
           branchRejectedAt: nowIso
         }
-      }).catch(err => console.warn('Outbox enqueue rejection error:', err));
-      emitLiveRequestUpdated({
-        ...updatedTargetReq,
-        request: updatedTargetReq,
-        requestId: reqId,
-        id: reqId,
-        status: updatedTargetReq.status,
-        branchApproved: false,
-        branchDecision: 'rejected',
-        branchRejected: true
-      });
-      broadcastStateChange(updatedState);
-    } catch (syncErr) {
-      console.warn('Sync dispatch error in manager reject:', syncErr);
-    }
+      },
+      showToast,
+      onServerSuccess: (srvRes) => {
+        const finalReq = srvRes?.request || updatedTargetReq;
+        emitLiveRequestUpdated({
+          ...finalReq,
+          request: finalReq,
+          requestId: reqId,
+          id: reqId,
+          status: finalReq.status,
+          branchApproved: false,
+          branchDecision: 'rejected',
+          branchRejected: true
+        });
+      }
+    });
+
+    if (!dispatchRejectRes.ok) return;
+    if (dispatchRejectRes.mode === 'offline_queued') return;
 
     showToast?.('⚠️ تم تسجيل عدم موافقة مدير الفرع، وتم تحويل الطلب للإدارة العليا للبت النهائي');
   };
@@ -2100,73 +2156,66 @@ export default function BranchManagerView({
     showToast?.('📤 تم إرسال طلب تعديل الجدول إلى الإدارة العليا بنجاح');
   };
 
-  const handleSubmitEmployeeAdjustment = async (e) => {
-    e.preventDefault();
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const freezeCheck = isPayrollPeriodFrozenForDate(todayStr, state.orgSettings || {});
+  const submitBranchAdjustmentRequest = async ({ employeeId, kind, unitType, unitValue, date, reason, reqIdPrefix = 'req_adj_' }) => {
+    const targetDate = String(date || getRealTodayStr()).slice(0, 10);
+    const freezeCheck = isPayrollPeriodFrozenForDate(targetDate, state.orgSettings || {});
     if (freezeCheck.isFrozen) {
       showToast?.(freezeCheck.reason);
-      return;
+      return false;
     }
 
-    const amount = parseFloat(adjAmount);
-    if (!adjEmpId || !amount || amount <= 0 || !adjReason.trim()) {
-      showToast?.('يرجى ملء بيانات المكافأة/الخصم بشكل صحيح');
-      return;
+    const qty = parseFloat(unitValue);
+    if (!employeeId || !Number.isFinite(qty) || qty <= 0 || !String(reason || '').trim()) {
+      showToast?.('يرجى تحديد الموظف، وطريقة الاحتساب، والقيمة، والسبب بشكل صحيح');
+      return false;
     }
 
-    const emp = branchEmployees.find((e) => e.id === adjEmpId);
-    const newReq = {
-      id: `req_adj_${Date.now()}`,
-      employeeId: adjEmpId,
-      employeeName: emp?.name || '',
-      employeeCode: emp?.code || '',
-      branchId: currentBranch?.id,
-      type: adjType === 'bonus' ? 'bonus' : 'penalty',
-      typeLabel: adjType === 'bonus' ? 'إضافة مكافأة / حافز' : 'خصم / جزاء مالي',
-      amount,
-      reason: adjReason.trim(),
-      details: adjReason.trim(),
-      date: todayStr,
-      status: 'pending_admin',
-      branchApproved: true,
-      adminApproved: false,
-      targetApproval: 'admin_only',
-      submittedByBranchManager: true,
-      createdBy: 'branch',
-      creatorRole: 'branch',
-      createdAt: new Date().toISOString()
-    };
+    const emp = branchEmployees.find((e) => String(e.id) === String(employeeId))
+      || (state.employees || []).find((e) => String(e.id) === String(employeeId));
+    if (!emp) {
+      showToast?.('تعذر العثور على بيانات الموظف المختار');
+      return false;
+    }
 
-    const newAdjNotif = {
-      id: `notif_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
-      requestId: newReq.id,
-      type: adjType === 'bonus' ? 'bonus' : 'penalty',
-      title: `${adjType === 'bonus' ? '🎁 طلب مكافأة' : '⚠️ طلب خصم/جزاء'}: ${emp?.name || ''}`,
-      message: `طلب مدير فرع ${currentBranch?.name || ''} ${adjType === 'bonus' ? 'صرف مكافأة' : 'تطبيق خصم'} بقيمة ${amount} ج.م للموظف ${emp?.name || ''} - السبب: ${adjReason.trim()}`,
-      employeeId: adjEmpId,
-      employeeName: emp?.name,
-      employeeCode: emp?.code,
-      branchId: currentBranch?.id,
-      branchName: currentBranch?.name,
-      date: new Date().toISOString().slice(0, 10),
-      timestamp: new Date().toISOString(),
-      read: false,
-      targetRole: 'admin'
-    };
+    const { request: newReq, notification: newNotif } = buildPrivacySafeBranchAdjustmentRequest({
+      reqId: `${reqIdPrefix}${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      emp,
+      branch: currentBranch,
+      kind,
+      unitType,
+      unitValue: qty,
+      date: targetDate,
+      reason,
+      managerEmp
+    });
 
-    const updatedRequests = [newReq, ...(state.requests || [])];
     const updatedState = {
       ...state,
-      requests: updatedRequests,
-      notifications: [newAdjNotif, ...(state.notifications || [])]
+      requests: [newReq, ...(state.requests || [])],
+      notifications: [newNotif, ...(state.notifications || [])]
     };
     setState(updatedState);
     if (saveState) await saveState(updatedState);
-    notifyAdminOnNewRequest({ state: updatedState, newRequest: newReq, empName: emp?.name, branchName: currentBranch?.name });
-    setAdjAmount('');
-    setAdjReason('');
-    showToast?.('📤 تم رفع طلب المكافأة/الخصم للإدارة العليا (لن يُطبق على أجر الموظف إلا بعد موافقة الإدارة العليا)');
+    notifyAdminOnNewRequest({ state: updatedState, newRequest: newReq, empName: emp.name, branchName: currentBranch?.name });
+    showToast?.('📤 تم رفع الطلب للإدارة العليا للاعتماد بنجاح (لن يُطبق على الأجر إلا بعد موافقة الإدارة العليا)');
+    return true;
+  };
+
+  const handleSubmitEmployeeAdjustment = async (e) => {
+    e.preventDefault();
+    const ok = await submitBranchAdjustmentRequest({
+      employeeId: adjEmpId,
+      kind: adjType,
+      unitType: adjUnitType,
+      unitValue: adjAmount,
+      date: adjDate,
+      reason: adjReason,
+      reqIdPrefix: 'req_adj_'
+    });
+    if (ok) {
+      setAdjAmount('');
+      setAdjReason('');
+    }
   };
 
   // Open Punch Request / Correction Modal with prefilled data (Supports Single-Day and Multi-Day Batch)
@@ -2468,6 +2517,11 @@ export default function BranchManagerView({
         details: `طلب مدير فرع ${currentBranch?.name || ''} تعديل بصمات لعدة أيام (${sortedDays.length} أيام من ${minDate} إلى ${maxDate}) للموظف ${emp.name} (صافي الساعات: ${Math.round(totalNetHours * 100) / 100} س${totalOvertimeHours > 0 ? ` [إضافي: ${Math.round(totalOvertimeHours * 100) / 100} س]` : ''}) | السبب: ${manualPunchData.reason.trim()}`,
         status: 'pending_admin',
         branchApproved: true,
+        branchSubmittedAt: new Date().toISOString(),
+        branchApprovedAt: new Date().toISOString(),
+        branchApproverName: managerEmp?.name || currentBranch?.managerName || 'مدير الفرع',
+        branchApproverRole: 'مدير فرع',
+        branchApproverId: managerEmp?.id || currentBranch?.managerId || null,
         adminApproved: false,
         targetApproval: 'admin_only',
         submittedByBranchManager: true,
@@ -2608,6 +2662,11 @@ export default function BranchManagerView({
         : `${isEdit ? 'طلب تعديل بصمة مسجلة لموظف' : 'طلب تسجيل بصمة يدوي'} من مدير الفرع (${manualPunchData.punchType === 'full' ? 'وردية كاملة' : manualPunchData.punchType === 'out' ? 'انصراف فقط' : 'تعديل بصمة'}) | التاريخ: ${manualPunchData.date} | من ${finalTimeIn || '—'} إلى ${finalTimeOut || '—'} (صافي: ${calcNetHours} س: أساسي ${regularHours} س + إضافي ${overtimeHours} س - بريك: ${bH} س) | السبب: ${manualPunchData.reason.trim()}`,
       status: 'pending_admin',
       branchApproved: true,
+      branchSubmittedAt: new Date().toISOString(),
+      branchApprovedAt: new Date().toISOString(),
+      branchApproverName: managerEmp?.name || currentBranch?.managerName || 'مدير الفرع',
+      branchApproverRole: 'مدير فرع',
+      branchApproverId: managerEmp?.id || currentBranch?.managerId || null,
       adminApproved: false,
       targetApproval: 'admin_only',
       submittedByBranchManager: true,
@@ -2741,77 +2800,29 @@ export default function BranchManagerView({
     triggerDirectPrint(html, `سجل_بصمات_${emp.name}_${selectedMonth}`);
   };
 
-  // Handle Bonus Request Submission
+  // Handle Bonus / Penalty Popup Modal Submission
   const handleSubmitBonusRequest = async (e) => {
     e.preventDefault();
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const freezeCheck = isPayrollPeriodFrozenForDate(todayStr, state.orgSettings || {});
-    if (freezeCheck.isFrozen) {
-      showToast?.(freezeCheck.reason);
-      return;
+    const ok = await submitBranchAdjustmentRequest({
+      employeeId: bonusData.employeeId,
+      kind: bonusData.kind || 'bonus',
+      unitType: bonusData.unitType || 'fixed',
+      unitValue: bonusData.unitValue,
+      date: bonusData.date,
+      reason: bonusData.reason,
+      reqIdPrefix: bonusData.kind === 'penalty' ? 'req_adj_' : 'req_bonus_'
+    });
+    if (ok) {
+      setShowBonusModal(false);
+      setBonusData({
+        employeeId: '',
+        kind: 'bonus',
+        unitType: 'fixed',
+        unitValue: '',
+        date: getRealTodayStr(),
+        reason: ''
+      });
     }
-
-    const amount = parseFloat(bonusData.amount);
-    if (!bonusData.employeeId || !amount || amount <= 0 || !bonusData.reason.trim()) {
-      showToast?.('يرجى تحديد الموظف والمبلغ والسبب بشكل صحيح');
-      return;
-    }
-
-    const emp = (state.employees || []).find((e) => String(e.id) === String(bonusData.employeeId));
-    if (!emp) return;
-
-    const reqId = `req_bonus_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
-    const newReq = {
-      id: reqId,
-      employeeId: emp.id,
-      employeeName: emp.name,
-      employeeCode: emp.code,
-      branchId: currentBranch?.id || emp.branchId,
-      branchName: currentBranch?.name || 'الفرع',
-      type: 'bonus',
-      typeLabel: 'طلب صرف مكافأة / حافز',
-      amount,
-      reason: bonusData.reason.trim(),
-      details: bonusData.reason.trim(),
-      status: 'pending_admin',
-      branchApproved: true,
-      adminApproved: false,
-      targetApproval: 'admin_only',
-      submittedByBranchManager: true,
-      createdAt: new Date().toISOString()
-    };
-
-    const newNotif = {
-      id: `notif_${reqId}`,
-      requestId: reqId,
-      type: 'bonus',
-      title: `🎁 طلب مكافأة موظف: ${emp.name}`,
-      message: `طلب مدير فرع ${currentBranch?.name || ''} صرف مكافأة بقيمة ${amount} ج.م للموظف ${emp.name} - السبب: ${bonusData.reason.trim()}`,
-      employeeId: emp.id,
-      employeeName: emp.name,
-      employeeCode: emp.code,
-      branchId: currentBranch?.id,
-      branchName: currentBranch?.name,
-      date: new Date().toISOString().slice(0, 10),
-      timestamp: new Date().toISOString(),
-      read: false,
-      targetRole: 'admin'
-    };
-
-    const updatedRequests = [newReq, ...(state.requests || [])];
-    const updatedState = {
-      ...state,
-      requests: updatedRequests,
-      notifications: [newNotif, ...(state.notifications || [])]
-    };
-
-    setState(updatedState);
-    if (saveState) await saveState(updatedState);
-    notifyAdminOnNewRequest({ state: updatedState, newRequest: newReq, empName: emp.name, branchName: currentBranch?.name });
-
-    setShowBonusModal(false);
-    setBonusData({ employeeId: '', amount: '', reason: '' });
-    showToast?.('📤 تم إرسال طلب المكافأة إلى الإدارة العليا للاعتماد بنجاح');
   };
 
   // Handle Leave Request Submission by Branch Manager
@@ -2861,6 +2872,11 @@ export default function BranchManagerView({
       details: leaveData.reason.trim(),
       status: 'pending_admin',
       branchApproved: true,
+      branchSubmittedAt: new Date().toISOString(),
+      branchApprovedAt: new Date().toISOString(),
+      branchApproverName: managerEmp?.name || currentBranch?.managerName || 'مدير الفرع',
+      branchApproverRole: 'مدير فرع',
+      branchApproverId: managerEmp?.id || currentBranch?.managerId || null,
       adminApproved: false,
       targetApproval: 'admin_only',
       submittedByBranchManager: true,
@@ -3204,10 +3220,11 @@ export default function BranchManagerView({
               </button>
               <button
                 className="btn btn-start"
-                style={{ padding: isMobileScreen ? '8px 10px' : '8px 16px', fontSize: isMobileScreen ? '12px' : '13px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', background: '#16a34a' }}
-                onClick={() => setShowBonusModal(true)}
+                style={{ padding: isMobileScreen ? '8px 10px' : '8px 16px', fontSize: isMobileScreen ? '12px' : '13px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', background: 'linear-gradient(135deg, #16a34a, #7c3aed)', fontWeight: 800 }}
+                onClick={() => openBranchAdjustmentModal('bonus')}
+                title="فتح نافذة منبثقة لتقديم طلب مكافأة أو خصم بالفرع (أيام / ساعات / مبلغ ثابت)"
               >
-                🎁 طلب مكافأة
+                🎁⚖️ طلب مكافأة / خصم
               </button>
               <button
                 className="btn btn-start"
@@ -3340,10 +3357,8 @@ export default function BranchManagerView({
                   const todayShiftsInThisBranch = (state.shifts || []).filter(
                     (s) => s && String(s.employeeId) === String(emp.id) && s.date === todayStrVal && (String(s.branchId || emp.branchId) === cIdStr)
                   );
-                  const allLeaves = [...(state.leaveRequests || []), ...(state.requests || [])];
-                  const onLeaveToday = allLeaves.some(
-                    (r) => r && String(r.employeeId) === String(emp.id) && (r.status === 'approved' || r.adminApproved) && (r.type === 'leave' || r.type === 'leave_request') && r.startDate <= todayStrVal && r.endDate >= todayStrVal
-                  );
+                  const approvedLeaveObj = getEmployeeCurrentApprovedLeave(emp, todayStrVal, state, cIdStr);
+                  const onLeaveToday = Boolean(approvedLeaveObj);
 
                   const daySched = getEmployeeDaySchedule(emp.id, todayStrVal, state);
                   const isOffToday = daySched && (daySched.type === 'off' || daySched.isOff);
@@ -3393,9 +3408,10 @@ export default function BranchManagerView({
                     statusColor = '#0369a1';
                     statusDotClass = 'offline';
                   } else if (onLeaveToday) {
-                    statusLabel = '🏖️ في إجازة معتمدة';
-                    statusBg = 'rgba(34, 197, 94, 0.08)';
-                    statusColor = '#16a34a';
+                    const leaveBadgeInfo = getLeaveTypeBadgeInfo(approvedLeaveObj);
+                    statusLabel = `${leaveBadgeInfo.icon} في إجازة معتمدة (${leaveBadgeInfo.shortLabel})`;
+                    statusBg = leaveBadgeInfo.bg || 'rgba(34, 197, 94, 0.08)';
+                    statusColor = leaveBadgeInfo.color || '#16a34a';
                   } else if (isSwappedToday && isOffToday) {
                     statusLabel = `🔄 🛋️ راحة متبدلة مع ${daySched.swappedWithName || 'الزميل'}`;
                     statusBg = 'rgba(245, 158, 11, 0.1)';
@@ -3986,6 +4002,27 @@ export default function BranchManagerView({
         const branchObj = (state.branches || []).find(b => b && b.id === (previewModalReq.branchId || empObj?.branchId));
         const targetEmpObj = (state.employees || []).find(e => e && String(e.id) === String(previewModalReq.targetEmpId || previewModalReq.targetEmployeeId || previewModalReq.peerEmployeeId));
 
+        const formatCleanDate = (dateVal) => {
+          if (!dateVal) return '—';
+          return String(dateVal).split('T')[0];
+        };
+
+        const getResolvedLeaveTypeLabel = (req) => {
+          const raw = String(req?.leaveType || req?.type || '').trim().toLowerCase();
+          if (raw === 'annual' || raw === 'annual_leave') return 'إجازة سنوية اعتيادية';
+          if (raw === 'casual' || raw === 'casual_leave') return 'إجازة عارضة';
+          if (raw === 'sick' || raw === 'sick_leave') return 'إجازة مرضية';
+          if (raw === 'unpaid' || raw === 'unpaid_leave') return 'إجازة بدون أجر';
+          if (raw === 'marriage') return 'إجازة زواج';
+          if (raw === 'maternity') return 'إجازة وضع';
+          if (raw === 'paternity') return 'إجازة رعاية طفل / أبوة';
+          if (raw === 'bereavement') return 'إجازة وفاة';
+          if (raw === 'comp_off' || raw === 'leave_comp_off') return 'إجازة بدل راحة (Comp-Off)';
+          if (raw === 'weekly_rest') return 'راحة أسبوعية';
+          if (raw.includes('رسمي') || raw.includes('official') || String(req?.details || '').includes('إجازة رسمية')) return 'إجازة رسمية';
+          return req?.leaveTypeLabel || req?.typeLabel || 'إجازة اعتيادية';
+        };
+
         const calculateLeaveDays = () => {
           if (previewModalReq.startDate && previewModalReq.endDate) {
             return calculateInclusiveLeaveDays(previewModalReq.startDate, previewModalReq.endDate);
@@ -3995,7 +4032,18 @@ export default function BranchManagerView({
           return 1;
         };
 
-        const isLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave'].includes(previewModalReq.type);
+        const cleanReqType = String(previewModalReq.type || previewModalReq.requestType || '').trim().toLowerCase();
+        const cleanLeaveType = String(previewModalReq.leaveType || '').trim().toLowerCase();
+        const isLeave = Boolean(
+          cleanReqType === 'leave' ||
+          cleanReqType === 'leave_request' ||
+          cleanReqType.includes('leave') ||
+          ['annual', 'sick', 'casual', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'weekly_rest'].includes(cleanReqType) ||
+          cleanLeaveType ||
+          previewModalReq.leaveType !== undefined ||
+          String(previewModalReq.id || '').startsWith('req_leave_') ||
+          (previewModalReq.startDate && previewModalReq.endDate && (previewModalReq.daysCount || previewModalReq.days) && !previewModalReq.permType && !previewModalReq.loanType)
+        );
         const isLoan = ['loan', 'advance', 'meds', 'credit_medicine'].includes(previewModalReq.type);
         const isPermission = previewModalReq.type === 'permission' || previewModalReq.type === 'permission_request';
         const isSwap = ['swap', 'shift_swap', 'shift_edit'].includes(previewModalReq.type);
@@ -4093,10 +4141,10 @@ export default function BranchManagerView({
                     previewModalReq.type === 'roster_edit_request' ||
                     (typeof previewModalReq.details === 'string' && (previewModalReq.details.includes('قام مدير فرع') || previewModalReq.details.includes('مدير الفرع')))
                   ) && (
-                    <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontWeight: '800' }}>
-                      🏢 مرسل من مدير الفرع
-                    </span>
-                  )}
+                      <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontWeight: '800' }}>
+                        🏢 مرسل من مدير الفرع
+                      </span>
+                    )}
                   <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '14px' }} onClick={() => setPreviewModalReq(null)}>✕ إغلاق</button>
                 </div>
               </div>
@@ -4146,55 +4194,66 @@ export default function BranchManagerView({
                   </div>
                 </div>
 
-                {/* 2. Approvals Status Bar */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}>
-                  <div style={{ background: '#fff', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>موقف موافقتك (مدير الفرع):</span>
-                    <div style={{ marginTop: '4px', fontWeight: 'bold', fontSize: '13.5px' }}>
-                      {Boolean(
-                        previewModalReq.submittedByBranchManager ||
-                        previewModalReq.createdRole === 'branch' ||
-                        previewModalReq.createdRole === 'branch_manager' ||
-                        previewModalReq.creatorRole === 'branch' ||
-                        previewModalReq.creatorRole === 'branch_manager' ||
-                        previewModalReq.createdBy === 'branch' ||
-                        previewModalReq.senderRole === 'branch' ||
-                        previewModalReq.submittedBy === 'branch_manager' ||
-                        previewModalReq.submittedBy === 'branch' ||
-                        previewModalReq.type === 'roster_update' ||
-                        previewModalReq.type === 'roster_edit' ||
-                        previewModalReq.type === 'roster_edit_request' ||
-                        (typeof previewModalReq.details === 'string' && (previewModalReq.details.includes('قام مدير فرع') || previewModalReq.details.includes('مدير الفرع')))
-                      ) ? (
-                        <span style={{ color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                          <span>🏢</span>
-                          <span>مرسل من طرفك للإدارة العليا</span>
-                        </span>
-                      ) : isBranchNotReq ? (
-                        <span style={{ color: '#475569' }}>🔒 موجهة للإدارة العليا مباشرة</span>
-                      ) : previewModalReq.branchApproved ? (
-                        <span style={{ color: '#16a34a' }}>🟢 معتمد وموافق عليه من طرفك</span>
-                      ) : (previewModalReq.branchRejected || previewModalReq.status === 'rejected') ? (
-                        <span style={{ color: '#dc2626' }}>❌ تم رفضه من طرفك</span>
-                      ) : (
-                        <span style={{ color: '#d97706' }}>⏳ بانتظار قرارك واعتمادك</span>
-                      )}
-                    </div>
-                  </div>
+                {/* 2. Approvals Status Bar & Timeline */}
+                {(() => {
+                  const branchStage = resolveBranchStageDisplay(previewModalReq, state, { isBranchNotReq });
+                  const higherMgmtTs = resolveHigherMgmtStageTimestamp(previewModalReq);
+                  return (
+                    <>
+                      <ApprovalTimelineStepper
+                        req={previewModalReq}
+                        branchStage={branchStage}
+                        higherMgmtTimestamp={higherMgmtTs}
+                      />
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}>
+                        <div style={{ background: '#fff', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border)' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--muted)' }}>موقف موافقتك (مدير الفرع):</span>
+                          <div style={{ marginTop: '4px', fontWeight: 'bold', fontSize: '13.5px' }}>
+                            {branchStage.kind === 'submitted' ? (
+                              <span style={{ color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                                <span>🏢</span>
+                                <span>مرسل من طرفك للإدارة العليا</span>
+                              </span>
+                            ) : isBranchNotReq ? (
+                              <span style={{ color: '#475569' }}>🔒 موجهة للإدارة العليا مباشرة</span>
+                            ) : branchStage.kind === 'auto_admin' ? (
+                              <span style={{ color: '#1d4ed8' }}>⚡ اعتماد مباشر من الإدارة العليا</span>
+                            ) : previewModalReq.branchApproved ? (
+                              <span style={{ color: '#16a34a' }}>🟢 معتمد وموافق عليه من طرفك</span>
+                            ) : (previewModalReq.branchRejected || previewModalReq.status === 'rejected') ? (
+                              <span style={{ color: '#dc2626' }}>❌ تم رفضه من طرفك</span>
+                            ) : (
+                              <span style={{ color: '#d97706' }}>⏳ بانتظار قرارك واعتمادك</span>
+                            )}
+                          </div>
+                          {branchStage.timestamp && (
+                            <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '5px', fontWeight: 700 }}>
+                              ⏱️ {formatArabicDateTime(branchStage.timestamp)}
+                            </div>
+                          )}
+                        </div>
 
-                  <div style={{ background: '#fff', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>موقف اعتماد الإدارة العليا:</span>
-                    <div style={{ marginTop: '4px', fontWeight: 'bold', fontSize: '13.5px' }}>
-                      {previewModalReq.status === 'approved' ? (
-                        <span style={{ color: '#16a34a' }}>🟢 معتمد نهائياً ومطبق بالنظام</span>
-                      ) : previewModalReq.status === 'rejected' ? (
-                        <span style={{ color: '#dc2626' }}>🔴 مرفوض من الإدارة</span>
-                      ) : (
-                        <span style={{ color: '#d97706' }}>🟡 بانتظار قرار واعتماد الإدارة العليا</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                        <div style={{ background: '#fff', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border)' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--muted)' }}>موقف اعتماد الإدارة العليا:</span>
+                          <div style={{ marginTop: '4px', fontWeight: 'bold', fontSize: '13.5px' }}>
+                            {previewModalReq.status === 'approved' ? (
+                              <span style={{ color: '#16a34a' }}>🟢 معتمد نهائياً ومطبق بالنظام</span>
+                            ) : previewModalReq.status === 'rejected' ? (
+                              <span style={{ color: '#dc2626' }}>🔴 مرفوض من الإدارة</span>
+                            ) : (
+                              <span style={{ color: '#d97706' }}>🟡 بانتظار قرار واعتماد الإدارة العليا</span>
+                            )}
+                          </div>
+                          {higherMgmtTs && (
+                            <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '5px', fontWeight: 700 }}>
+                              ⏱️ {formatArabicDateTime(higherMgmtTs)}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
 
                 {/* 3. Type-Specific Details */}
                 {/* ── LEAVE DETAILS ── */}
@@ -4207,19 +4266,19 @@ export default function BranchManagerView({
                       <div>
                         <span style={{ fontSize: '12px', color: '#166534' }}>نوع الإجازة:</span>
                         <div style={{ fontWeight: 'bold', color: '#14532d', fontSize: '14px' }}>
-                          {previewModalReq.leaveType === 'annual' ? 'إجازة سنوية اعتيادية' : previewModalReq.leaveType === 'sick' ? 'إجازة مرضية' : previewModalReq.leaveType === 'unpaid' ? 'إجازة بدون أجر' : 'إجازة رسمية'}
+                          {getResolvedLeaveTypeLabel(previewModalReq)}
                         </div>
                       </div>
                       <div>
                         <span style={{ fontSize: '12px', color: '#166534' }}>تاريخ البدء:</span>
                         <div style={{ fontWeight: 'bold', color: '#14532d' }}>
-                          📅 {previewModalReq.startDate || '—'} {previewModalReq.startDate && `(${getArabicWeekday(previewModalReq.startDate)})`}
+                          📅 {formatCleanDate(previewModalReq.startDate || previewModalReq.date)} {previewModalReq.startDate && `(${getArabicWeekday(previewModalReq.startDate)})`}
                         </div>
                       </div>
                       <div>
                         <span style={{ fontSize: '12px', color: '#166534' }}>تاريخ الانتهاء:</span>
                         <div style={{ fontWeight: 'bold', color: '#14532d' }}>
-                          📅 {previewModalReq.endDate || '—'} {previewModalReq.endDate && `(${getArabicWeekday(previewModalReq.endDate)})`}
+                          📅 {formatCleanDate(previewModalReq.endDate || previewModalReq.date || previewModalReq.startDate)} {previewModalReq.endDate && `(${getArabicWeekday(previewModalReq.endDate)})`}
                         </div>
                       </div>
                       <div style={{ background: '#dcfce7', padding: '8px 12px', borderRadius: '8px', border: '1px solid #86efac' }}>
@@ -4229,6 +4288,13 @@ export default function BranchManagerView({
                         </div>
                       </div>
                     </div>
+
+                    <LeaveCycleHistoryAndControls
+                      req={previewModalReq}
+                      employee={empObj}
+                      state={state}
+                      canEditLeaveType={false}
+                    />
                   </div>
                 )}
 
@@ -4336,6 +4402,12 @@ export default function BranchManagerView({
                         <span style={{ fontSize: '12px', color: '#1e40af' }}>قيمة الخصم الشهري (القسط):</span>
                         <div style={{ fontWeight: 'bold', color: '#1d4ed8', fontSize: '14px' }}>
                           {monthlyDed > 0 ? `${monthlyDed} ج.م / شهر` : `${totalAmount} ج.م`}
+                        </div>
+                      </div>
+                      <div>
+                        <span style={{ fontSize: '12px', color: '#1e40af' }}>شهر الاستحقاق / بدء الخصم:</span>
+                        <div style={{ fontWeight: 'bold', color: '#0f766e', fontSize: '13.5px' }}>
+                          📅 {previewModalReq.dueMonth || previewModalReq.firstInstallmentMonth || previewModalReq.startMonth || String(previewModalReq.date || previewModalReq.createdAt || '').slice(0, 7) || '—'}
                         </div>
                       </div>
                     </div>
@@ -4469,6 +4541,13 @@ export default function BranchManagerView({
                           </div>
                         </div>
                       </div>
+
+                      <PermissionCycleHistoryAndControls
+                        req={previewModalReq}
+                        employee={empObj}
+                        state={state}
+                        canEditCompensation={false}
+                      />
                     </div>
                   );
                 })()}
@@ -4941,29 +5020,33 @@ export default function BranchManagerView({
                                 oldDay = getEmployeeDaySchedule(previewModalReq.employeeId, dayItem.key, state);
                               }
                               if (!oldDay) {
-                                oldDay = { type: dayItem.key === 'الجمعة' ? 'off' : 'shift', start: '08:00', end: '16:00' };
+                                oldDay = { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 };
                               }
 
                               const newDay = newSchedule?.[dayItem.key] || oldDay;
 
-                              const isOldOff = oldDay.type === 'off' || oldDay.isOff === true;
-                              const isNewOff = newDay.type === 'off' || newDay.isOff === true;
+                              const isOldNoShift = oldDay.type === 'no_shift' || oldDay.isNoShift === true;
+                              const isNewNoShift = newDay.type === 'no_shift' || newDay.isNoShift === true;
+                              const isOldOff = !isOldNoShift && (oldDay.type === 'off' || oldDay.isOff === true);
+                              const isNewOff = !isNewNoShift && (newDay.type === 'off' || newDay.isOff === true);
 
-                              const oldStart = oldDay.start || oldDay.checkIn || (isOldOff ? '—' : '08:00');
-                              const oldEnd = oldDay.end || oldDay.checkOut || (isOldOff ? '—' : '16:00');
+                              const oldStart = oldDay.start || oldDay.checkIn || ((isOldOff || isOldNoShift) ? '—' : '—');
+                              const oldEnd = oldDay.end || oldDay.checkOut || ((isOldOff || isOldNoShift) ? '—' : '—');
 
-                              const newStart = newDay.start || newDay.checkIn || (isNewOff ? '—' : '08:00');
-                              const newEnd = newDay.end || newDay.checkOut || (isNewOff ? '—' : '16:00');
+                              const newStart = newDay.start || newDay.checkIn || ((isNewOff || isNewNoShift) ? '—' : '08:00');
+                              const newEnd = newDay.end || newDay.checkOut || ((isNewOff || isNewNoShift) ? '—' : '16:00');
 
-                              const isChanged = (isOldOff !== isNewOff) || (oldStart !== newStart) || (oldEnd !== newEnd);
+                              const isChanged = (isOldOff !== isNewOff) || (isOldNoShift !== isNewNoShift) || (oldStart !== newStart) || (oldEnd !== newEnd);
 
                               return (
                                 <tr key={dayItem.key} style={{ background: isChanged ? '#fffbeb' : '#fff', borderBottom: '1px solid #e2e8f0' }}>
                                   <td style={{ fontWeight: 'bold', color: '#334155' }}>{dayItem.label}</td>
 
                                   {/* Previous Schedule */}
-                                  <td style={{ background: isOldOff ? '#fef2f2' : 'transparent' }}>
-                                    {isOldOff ? (
+                                  <td style={{ background: isOldNoShift ? '#f8fafc' : (isOldOff ? '#fef2f2' : 'transparent') }}>
+                                    {isOldNoShift ? (
+                                      <span className="badge secondary" style={{ fontSize: '11px', color: '#475569' }}>⏸️ ليس له وردية</span>
+                                    ) : isOldOff ? (
                                       <span className="badge badge-danger" style={{ fontSize: '11px' }}>🔴 راحة أسبوعية</span>
                                     ) : (
                                       <div>
@@ -5794,121 +5877,393 @@ export default function BranchManagerView({
       )}
 
       {/* ───────────────────────────────────────────────────────────── */}
-      {/* ── 7. EMPLOYEES ADJUSTMENTS TAB (Manage Staff Bonuses/Penalties) ── */}
+      {/* ── 7. EMPLOYEES ADJUSTMENTS TAB (Finance Dropdown: المكافآت والخصومات) ── */}
       {/* ───────────────────────────────────────────────────────────── */}
-      {activeTab === 'emp-violations' && (
-        <div className="card settings-card fade-in" style={{ padding: '20px' }}>
-          <h3 style={{ margin: '0 0 16px', fontSize: '17px', color: '#1e293b' }}>📑 مكافآت وجزاءات موظفي الفرع (تتطلب موافقة الإدارة العليا)</h3>
+      {activeTab === 'emp-violations' && (() => {
+        const branchEmpIdsSet = new Set(branchEmployees.flatMap((e) => [String(e.id), e.code ? String(e.code) : ''].filter(Boolean)));
+        const currentBranchIdStr = String(currentBranch?.id || '');
 
-          <form onSubmit={handleSubmitEmployeeAdjustment} style={{ background: 'var(--surface-muted)', padding: '16px', borderRadius: '12px', marginBottom: '20px', border: '1px solid var(--border)' }}>
-            <h4 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: '700' }}>➕ تقديم طلب مكافأة أو خصم لموظف</h4>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginBottom: '12px' }}>
-              <div className="field">
-                <label>الموظف</label>
-                <select value={adjEmpId} onChange={(e) => setAdjEmpId(e.target.value)} required>
+        const matchesEmpFilter = (item) => {
+          if (adjEmpFilter === 'all') return true;
+          return String(item?.employeeId) === String(adjEmpFilter);
+        };
+
+        const adjReqMap = new Map();
+        [...(branchSentRequests || []), ...(branchRequests || [])].forEach((r) => {
+          if (!r || !r.id) return;
+          if (!(isPlainAdjustmentRequest(r) || r.type === 'disciplinary_penalty' || r.subType === 'disciplinary_penalty')) return;
+          if (!matchesDateRange(r.date || r.createdAt)) return;
+          if (!matchesEmpFilter(r)) return;
+          const rIdStr = String(r.id);
+          if (!adjReqMap.has(rIdStr)) adjReqMap.set(rIdStr, r);
+        });
+        const sentAdjRequests = Array.from(adjReqMap.values())
+          .sort((a, b) => getRequestSortTime(b) - getRequestSortTime(a));
+
+        const sentReqIdsSet = new Set(sentAdjRequests.map((r) => String(r.id)));
+        const appliedAdjustments = (state.adjustments || [])
+          .filter((a) => {
+            if (!a || !matchesDateRange(a.date || a.createdAt) || !matchesEmpFilter(a)) return false;
+            const belongsToBranchEmp = branchEmpIdsSet.has(String(a.employeeId || '')) || (a.employeeCode && branchEmpIdsSet.has(String(a.employeeCode)));
+            const belongsToBranch = !a.branchId || String(a.branchId) === currentBranchIdStr;
+            if (!belongsToBranchEmp && !belongsToBranch) return false;
+            if (a.requestId && sentReqIdsSet.has(String(a.requestId))) return true;
+            return belongsToBranchEmp;
+          })
+          .sort((a, b) => String(b.date || b.createdAt || '').localeCompare(String(a.date || a.createdAt || '')));
+
+        const pendingCount = sentAdjRequests.filter((r) => r.status === 'pending_admin' || r.status === 'pending_branch' || r.status === 'pending').length;
+        const appliedBonusCount = appliedAdjustments.filter((a) => normalizeAdjustmentKind(a) === 'bonus').length;
+        const appliedPenaltyCount = appliedAdjustments.filter((a) => normalizeAdjustmentKind(a) !== 'bonus').length;
+
+        const renderStatusPill = (r) => {
+          if (r.status === 'modified') {
+            return <span className="approval-status-badge approved">✏️ معتمد بتعديل من الإدارة</span>;
+          }
+          if (r.status === 'approved' || r.adminApproved) {
+            return <span className="approval-status-badge approved">🟢 معتمد وتم تطبيقه على الأجر</span>;
+          }
+          if (r.status === 'pending_admin') {
+            return <span className="approval-status-badge pending">🟡 بانتظار موافقة الإدارة العليا</span>;
+          }
+          if (r.status === 'pending_branch') {
+            return <span className="approval-status-badge pending">🟡 بانتظار موافقة مدير الفرع</span>;
+          }
+          if (r.status === 'pending') {
+            return <span className="approval-status-badge pending">🟡 قيد الاعتماد والمراجعة</span>;
+          }
+          if (r.status === 'rejected') {
+            return <span className="approval-status-badge rejected">🔴 مرفوض من الإدارة العليا</span>;
+          }
+          if (r.status === 'cancelled' || r.isCancelled) {
+            return <span className="approval-status-badge rejected">🚫 ملغى</span>;
+          }
+          return <span className="approval-status-badge pending">⏳ قيد المراجعة</span>;
+        };
+
+        return (
+          <div className="card settings-card fade-in" style={{ padding: isMobileScreen ? '14px' : '20px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
+            {/* Header & Quick Popup Trigger */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+              <div>
+                <h3 style={{ margin: '0 0 4px', fontSize: '17px', color: '#1e293b', fontWeight: 800 }}>
+                  ⚖️ المكافآت والخصومات لموظفي الفرع
+                </h3>
+                <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--muted)' }}>
+                  متابعة جميع المكافآت والخصومات على موظفي الفرع وسجل الطلبات المرسلة وحالتها مع حماية السرية المالية
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-start"
+                style={{ background: 'linear-gradient(135deg, #0d9488, #0f766e)', fontWeight: 800, padding: '8px 16px' }}
+                onClick={() => openBranchAdjustmentModal('bonus')}
+              >
+                ➕ تسجيل طلب مكافأة / خصم (نافذة منبثقة)
+              </button>
+            </div>
+
+            {/* KPI Summary Cards (Zero Salary Leak) */}
+            <div style={{ display: 'grid', gridTemplateColumns: isMobileScreen ? 'repeat(2, 1fr)' : 'repeat(4, 1fr)', gap: '10px' }}>
+              <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '11.5px', color: '#15803d', fontWeight: 700 }}>🎁 مكافآت معتمدة بالفرع</div>
+                <div style={{ fontSize: '20px', fontWeight: 900, color: '#166534', marginTop: '4px' }}>{appliedBonusCount} بند</div>
+              </div>
+              <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '11.5px', color: '#b91c1c', fontWeight: 700 }}>🔻 خصومات معتمدة بالفرع</div>
+                <div style={{ fontSize: '20px', fontWeight: 900, color: '#991b1b', marginTop: '4px' }}>{appliedPenaltyCount} بند</div>
+              </div>
+              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '11.5px', color: '#b45309', fontWeight: 700 }}>🟡 طلبات بانتظار الإدارة</div>
+                <div style={{ fontSize: '20px', fontWeight: 900, color: '#92400e', marginTop: '4px' }}>{pendingCount} طلب</div>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px' }}>
+                <div style={{ fontSize: '11.5px', color: '#334155', fontWeight: 700 }}>📤 إجمالي الطلبات المرسلة</div>
+                <div style={{ fontSize: '20px', fontWeight: 900, color: '#0f172a', marginTop: '4px' }}>{sentAdjRequests.length} طلب</div>
+              </div>
+            </div>
+
+            {/* Inline Request Form with 3 Units & Strict Salary Privacy */}
+            <form onSubmit={handleSubmitEmployeeAdjustment} style={{ background: 'var(--surface-muted)', padding: '16px', borderRadius: '12px', border: '1px solid var(--border)' }}>
+              <h4 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: '800', color: '#0f172a' }}>➕ تقديم طلب مكافأة أو خصم لموظف</h4>
+              <div className="field" style={{ marginBottom: '12px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 800, display: 'block', marginBottom: '4px' }}>👤 الموظف</label>
+                <select value={adjEmpId} onChange={(e) => setAdjEmpId(e.target.value)} required style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)', background: '#fff' }}>
                   <option value="">-- اختر الموظف --</option>
                   {branchEmployees.map((e) => (
                     <option key={e.id} value={e.id}>{e.name} ({e.code})</option>
                   ))}
                 </select>
               </div>
-              <div className="field">
-                <label>نوع الإجراء</label>
-                <select value={adjType} onChange={(e) => setAdjType(e.target.value)}>
-                  <option value="bonus">➕ إضافة مكافأة / حافز</option>
-                  <option value="penalty">➖ خصم / جزاء مالى</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>المبلغ (ج.م)</label>
-                <input type="number" min="1" placeholder="مثال: 100" value={adjAmount} onChange={(e) => setAdjAmount(e.target.value)} required />
-              </div>
-            </div>
-            <div className="field" style={{ marginBottom: '14px' }}>
-              <label>سبب وتفاصيل الطلب</label>
-              <input type="text" placeholder="اكتب السبب بالتفصيل..." value={adjReason} onChange={(e) => setAdjReason(e.target.value)} required />
-            </div>
-            <button type="submit" className="btn btn-start">📤 إرسال الطلب للإدارة العليا للاعتماد</button>
-          </form>
 
-          <h4 style={{ margin: '16px 0 10px', fontSize: '14px' }}>سجل الطلبات المرسلة وحالتها لدى الإدارة العليا</h4>
-          {isMobileScreen ? (
-            /* Mobile Adjustments Cards View */
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {branchRequests.filter((r) => (r.type === 'bonus' || r.type === 'penalty' || r.type === 'adjustment') && matchesDateRange(r.date || r.createdAt)).length === 0 ? (
-                <p style={{ textAlign: 'center', color: 'var(--muted)', padding: '20px', fontSize: '13px' }}>لا توجد طلبات مكافآت أو خصومات مسجلة في هذه الفترة.</p>
-              ) : (
-                branchRequests.filter((r) => (r.type === 'bonus' || r.type === 'penalty' || r.type === 'adjustment') && matchesDateRange(r.date || r.createdAt)).map((r) => (
-                  <div key={r.id} style={{ border: '1px solid var(--border)', borderRadius: '12px', padding: '14px', background: 'var(--surface)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <div>
-                        <h4 style={{ margin: 0, fontSize: '14px', fontWeight: '800' }}>{r.employeeName || 'موظف'}</h4>
-                        <span style={{ fontSize: '11px', color: 'var(--muted)' }}>📅 {r.createdAt ? r.createdAt.slice(0, 10) : '—'}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className={`badge ${r.type === 'bonus' ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '12px', fontWeight: 800 }}>
-                          {r.type === 'bonus' ? '➕ مكافأة' : '➖ خصم'}
-                        </span>
-                        <strong style={{ fontSize: '14px', color: r.type === 'bonus' ? '#16a34a' : '#dc2626' }}>{r.amount} ج.م</strong>
-                      </div>
-                    </div>
-                    {r.reason && (
-                      <div style={{ background: 'var(--surface-muted)', padding: '8px 10px', borderRadius: '8px', fontSize: '12px', marginBottom: '8px' }}>
-                        {r.reason}
-                      </div>
+              <AdjustmentUnitInputCard
+                kind={adjType}
+                onChangeKind={setAdjType}
+                unitType={adjUnitType}
+                onChangeUnitType={(u) => {
+                  setAdjUnitType(u);
+                  setAdjAmount('');
+                }}
+                unitValue={adjAmount}
+                onChangeUnitValue={setAdjAmount}
+                date={adjDate}
+                onChangeDate={setAdjDate}
+                reason={adjReason}
+                onChangeReason={setAdjReason}
+                viewerRole="branch"
+                showQuickReasons
+              />
+
+              <div style={{ marginTop: '14px', display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="submit"
+                  className="btn btn-start"
+                  style={{ background: adjType === 'penalty' ? '#dc2626' : '#16a34a', fontWeight: 800 }}
+                >
+                  📤 إرسال الطلب للإدارة العليا للاعتماد
+                </button>
+              </div>
+            </form>
+
+            {/* View Sub-Filters & Employee Filter */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', background: '#f8fafc', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                {[
+                  { id: 'all', label: `📊 عرض الكل (${sentAdjRequests.length + appliedAdjustments.length})` },
+                  { id: 'requests', label: `📤 الطلبات المرسلة وحالتها (${sentAdjRequests.length})` },
+                  { id: 'applied', label: `✅ المكافآت والخصومات المعتمدة (${appliedAdjustments.length})` }
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setAdjViewFilter(f.id)}
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: '8px',
+                      border: adjViewFilter === f.id ? '1.5px solid #0d9488' : '1px solid var(--border)',
+                      background: adjViewFilter === f.id ? '#ccfbf1' : '#fff',
+                      color: adjViewFilter === f.id ? '#0f766e' : '#475569',
+                      fontWeight: adjViewFilter === f.id ? 800 : 600,
+                      fontSize: '12px',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <select
+                value={adjEmpFilter}
+                onChange={(e) => setAdjEmpFilter(e.target.value)}
+                style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '12px', background: '#fff' }}
+              >
+                <option value="all">👥 جميع موظفي الفرع</option>
+                {branchEmployees.map((e) => (
+                  <option key={e.id} value={e.id}>{e.name} ({e.code})</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Section 1: Sent Requests & Higher Mgmt Status */}
+            {(adjViewFilter === 'all' || adjViewFilter === 'requests') && (
+              <div>
+                <h4 style={{ margin: '4px 0 10px', fontSize: '14.5px', fontWeight: 800, color: '#0f172a' }}>
+                  📤 سجل الطلبات المرسلة وحالتها لدى الإدارة العليا ({sentAdjRequests.length})
+                </h4>
+                {isMobileScreen ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {sentAdjRequests.length === 0 ? (
+                      <p style={{ textAlign: 'center', color: 'var(--muted)', padding: '16px', fontSize: '13px' }}>لا توجد طلبات مكافآت أو خصومات مسجلة في هذه الفترة.</p>
+                    ) : (
+                      sentAdjRequests.map((r) => {
+                        const kind = normalizeAdjustmentKind(r);
+                        const disp = formatAdjustmentDisplayForRole(r, 'branch');
+                        return (
+                          <div key={r.id} style={{ border: '1px solid var(--border)', borderRadius: '12px', padding: '14px', background: 'var(--surface)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
+                              <div>
+                                <h4 style={{ margin: 0, fontSize: '14px', fontWeight: '800' }}>{r.employeeName || 'موظف'}</h4>
+                                <span style={{ fontSize: '11px', color: 'var(--muted)' }}>📅 {String(r.date || r.createdAt || '').slice(0, 10) || '—'}</span>
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                                <span className={`badge ${kind === 'bonus' ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '11.5px', fontWeight: 800 }}>
+                                  {kind === 'bonus' ? '🎁 مكافأة' : '🔻 خصم'}
+                                </span>
+                                <strong style={{ fontSize: '13px', color: kind === 'bonus' ? '#16a34a' : '#dc2626' }}>{disp.primaryText}</strong>
+                              </div>
+                            </div>
+                            {disp.isMasked && (
+                              <div style={{ fontSize: '11px', color: '#475569', background: '#f1f5f9', padding: '4px 8px', borderRadius: '6px', marginBottom: '6px' }}>
+                                {disp.secondaryNote}
+                              </div>
+                            )}
+                            {(r.reason || r.details) && (
+                              <div style={{ background: 'var(--surface-muted)', padding: '8px 10px', borderRadius: '8px', fontSize: '12px', marginBottom: '8px' }}>
+                                {r.reason || r.details}
+                              </div>
+                            )}
+                            {r.adminNotes && (
+                              <div style={{ fontSize: '11.5px', color: '#1d4ed8', background: '#eff6ff', padding: '5px 8px', borderRadius: '6px', marginBottom: '8px' }}>
+                                💬 ملاحظة الإدارة: {r.adminNotes}
+                              </div>
+                            )}
+                            <div style={{ fontSize: '11px', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                              {renderStatusPill(r)}
+                              {r.modifiedByAdmin && (
+                                <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '2px 7px', borderRadius: '6px', fontWeight: 700 }}>
+                                  ✏️ مُعدّل من الإدارة العليا
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
                     )}
-                    <div style={{ fontSize: '11px' }}>
-                      {(r.status === 'approved' || r.adminApproved) && <span className="approval-status-badge approved">🟢 معتمد وتم تطبيقه على الأجر</span>}
-                      {r.status === 'pending_admin' && <span className="approval-status-badge pending">🟡 بانتظار موافقة الإدارة العليا</span>}
-                      {r.status === 'pending_branch' && <span className="approval-status-badge pending">🟡 بانتظار موافقة مدير الفرع</span>}
-                      {r.status === 'pending' && <span className="approval-status-badge pending">🟡 قيد الاعتماد والمراجعة</span>}
-                      {r.status === 'rejected' && <span className="approval-status-badge rejected">🔴 مرفوض من الإدارة العليا</span>}
-                    </div>
                   </div>
-                ))
-              )}
-            </div>
-          ) : (
-            /* Desktop Adjustments Table View */
-            <div className="table-responsive">
-              <table className="bylaws-table">
-                <thead>
-                  <tr>
-                    <th>التاريخ</th>
-                    <th>الموظف</th>
-                    <th>نوع الإجراء</th>
-                    <th>المبلغ</th>
-                    <th>السبب</th>
-                    <th>حالة الإدارة العليا</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {branchRequests.filter((r) => (r.type === 'bonus' || r.type === 'penalty' || r.type === 'adjustment') && matchesDateRange(r.date || r.createdAt)).length === 0 ? (
-                    <tr><td colSpan="6" style={{ textAlign: 'center', padding: '20px' }}>لا توجد طلبات مكافآت أو خصومات مسجلة في هذه الفترة.</td></tr>
-                  ) : (
-                    branchRequests.filter((r) => (r.type === 'bonus' || r.type === 'penalty' || r.type === 'adjustment') && matchesDateRange(r.date || r.createdAt)).map((r) => (
-                      <tr key={r.id}>
-                        <td>{r.createdAt ? r.createdAt.slice(0, 10) : '—'}</td>
-                        <td style={{ fontWeight: '700' }}>{r.employeeName || 'موظف'}</td>
-                        <td><span className={`badge ${r.type === 'bonus' ? 'badge-success' : 'badge-danger'}`}>{r.type === 'bonus' ? 'مكافأة' : 'خصم'}</span></td>
-                        <td style={{ fontWeight: '700' }}>{r.amount} ج.م</td>
-                        <td>{r.reason || r.details || '—'}</td>
-                        <td>
-                          {(r.status === 'approved' || r.adminApproved) && <span className="approval-status-badge approved">🟢 معتمد وتم تطبيقه على الأجر</span>}
-                          {r.status === 'pending_admin' && <span className="approval-status-badge pending">🟡 بانتظار موافقة الإدارة العليا</span>}
-                          {r.status === 'pending_branch' && <span className="approval-status-badge pending">🟡 بانتظار موافقة مدير الفرع</span>}
-                          {r.status === 'pending' && <span className="approval-status-badge pending">🟡 قيد الاعتماد والمراجعة</span>}
-                          {r.status === 'rejected' && <span className="approval-status-badge rejected">🔴 مرفوض من الإدارة العليا</span>}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
+                ) : (
+                  <div className="table-responsive">
+                    <table className="bylaws-table">
+                      <thead>
+                        <tr>
+                          <th>التاريخ</th>
+                          <th>الموظف</th>
+                          <th>نوع الإجراء</th>
+                          <th>القيمة / المدة</th>
+                          <th>السبب وملاحظة الإدارة</th>
+                          <th>حالة الإدارة العليا</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {sentAdjRequests.length === 0 ? (
+                          <tr><td colSpan="6" style={{ textAlign: 'center', padding: '20px' }}>لا توجد طلبات مكافآت أو خصومات مسجلة في هذه الفترة.</td></tr>
+                        ) : (
+                          sentAdjRequests.map((r) => {
+                            const kind = normalizeAdjustmentKind(r);
+                            const disp = formatAdjustmentDisplayForRole(r, 'branch');
+                            return (
+                              <tr key={r.id}>
+                                <td>{String(r.date || r.createdAt || '').slice(0, 10) || '—'}</td>
+                                <td style={{ fontWeight: '700' }}>{r.employeeName || 'موظف'}</td>
+                                <td>
+                                  <span className={`badge ${kind === 'bonus' ? 'badge-success' : 'badge-danger'}`}>
+                                    {kind === 'bonus' ? '🎁 مكافأة' : '🔻 خصم'}
+                                  </span>
+                                  {r.modifiedByAdmin && (
+                                    <span style={{ display: 'inline-block', marginRight: '5px', fontSize: '10.5px', background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 6px', borderRadius: '5px', fontWeight: 700 }}>
+                                      ✏️ مُعدّل
+                                    </span>
+                                  )}
+                                </td>
+                                <td style={{ fontWeight: '700' }}>
+                                  <div>{disp.primaryText}</div>
+                                  {disp.isMasked && <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: 600 }}>🔒 قيمة مالية محجوبة للسرية</div>}
+                                </td>
+                                <td>
+                                  <div>{r.reason || r.details || '—'}</div>
+                                  {r.adminNotes && <div style={{ fontSize: '11px', color: '#1d4ed8', marginTop: '2px' }}>💬 الإدارة: {r.adminNotes}</div>}
+                                </td>
+                                <td>{renderStatusPill(r)}</td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Section 2: Applied Employee Bonuses & Deductions in Branch */}
+            {(adjViewFilter === 'all' || adjViewFilter === 'applied') && (
+              <div>
+                <h4 style={{ margin: '6px 0 10px', fontSize: '14.5px', fontWeight: 800, color: '#0f172a' }}>
+                  ✅ جميع المكافآت والخصومات المعتمدة على موظفي الفرع ({appliedAdjustments.length})
+                </h4>
+                {isMobileScreen ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {appliedAdjustments.length === 0 ? (
+                      <p style={{ textAlign: 'center', color: 'var(--muted)', padding: '16px', fontSize: '13px' }}>لا توجد مكافآت أو خصومات معتمدة في هذه الفترة.</p>
+                    ) : (
+                      appliedAdjustments.map((adj, idx) => {
+                        const kind = normalizeAdjustmentKind(adj);
+                        const disp = formatAdjustmentDisplayForRole(adj, 'branch');
+                        return (
+                          <div key={adj.id || idx} style={{ border: '1px solid var(--border)', borderRadius: '12px', padding: '13px', background: 'var(--surface)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                              <div>
+                                <div style={{ fontWeight: 800, fontSize: '13.5px' }}>{adj.employeeName || 'موظف'}</div>
+                                <div style={{ fontSize: '11px', color: 'var(--muted)' }}>📅 {String(adj.date || adj.createdAt || '').slice(0, 10) || '—'}</div>
+                              </div>
+                              <div style={{ textAlign: 'left' }}>
+                                <span className={`badge ${kind === 'bonus' ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '11px' }}>
+                                  {kind === 'bonus' ? '🎁 مكافأة' : '🔻 خصم'}
+                                </span>
+                                <div style={{ fontWeight: 800, fontSize: '13px', marginTop: '3px', color: kind === 'bonus' ? '#15803d' : '#b91c1c' }}>
+                                  {disp.primaryText}
+                                </div>
+                              </div>
+                            </div>
+                            <div style={{ fontSize: '12px', color: 'var(--text)', background: 'var(--surface-muted)', padding: '6px 9px', borderRadius: '7px' }}>
+                              {adj.reason || adj.description || adj.details || '—'}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : (
+                  <div className="table-responsive">
+                    <table className="bylaws-table">
+                      <thead>
+                        <tr>
+                          <th>التاريخ</th>
+                          <th>الموظف</th>
+                          <th>النوع</th>
+                          <th>القيمة / المدة</th>
+                          <th>السبب / الوصف</th>
+                          <th>المصدر / الاعتماد</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {appliedAdjustments.length === 0 ? (
+                          <tr><td colSpan="6" style={{ textAlign: 'center', padding: '20px' }}>لا توجد مكافآت أو خصومات معتمدة في هذه الفترة.</td></tr>
+                        ) : (
+                          appliedAdjustments.map((adj, idx) => {
+                            const kind = normalizeAdjustmentKind(adj);
+                            const disp = formatAdjustmentDisplayForRole(adj, 'branch');
+                            return (
+                              <tr key={adj.id || idx}>
+                                <td>{String(adj.date || adj.createdAt || '').slice(0, 10) || '—'}</td>
+                                <td style={{ fontWeight: 700 }}>{adj.employeeName || 'موظف'}</td>
+                                <td>
+                                  <span className={`badge ${kind === 'bonus' ? 'badge-success' : 'badge-danger'}`}>
+                                    {kind === 'bonus' ? '🎁 مكافأة' : '🔻 خصم'}
+                                  </span>
+                                </td>
+                                <td style={{ fontWeight: 700 }}>
+                                  <div>{disp.primaryText}</div>
+                                  {disp.isMasked && <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: 600 }}>🔒 قيمة مالية محجوبة للسرية</div>}
+                                </td>
+                                <td>{adj.reason || adj.description || adj.details || '—'}</td>
+                                <td>
+                                  <span className="approval-status-badge approved">
+                                    {adj.requestId ? '🟢 طلب معتمد من الإدارة العليا' : '🏛️ مسجل من الإدارة العليا'}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ───────────────────────────────────────────────────────────── */}
       {/* ── 8. MANAGER LOANS TAB (Personal) ── */}
@@ -7280,11 +7635,10 @@ export default function BranchManagerView({
                 type="button"
                 className="btn btn-start"
                 style={{ padding: '7px 12px', fontSize: '12.5px', background: '#7c3aed', display: 'flex', alignItems: 'center', gap: '5px' }}
-                onClick={() => {
-                  if (setActiveTab) setActiveTab('emp-violations');
-                }}
+                onClick={() => openBranchAdjustmentModal('bonus')}
+                title="فتح نافذة تسجيل طلب مكافأة أو خصم مباشرة دون مغادرة الصفحة"
               >
-                ⚖️ طلب مكافأة / جزاء
+                ⚖️ طلب مكافأة / خصم
               </button>
               <button
                 type="button"
@@ -8932,7 +9286,7 @@ export default function BranchManagerView({
       )}
 
       {/* ───────────────────────────────────────────────────────────── */}
-      {/* ── MODAL 2: BONUS REQUEST MODAL ── */}
+      {/* ── MODAL 2: UNIFIED BONUS / DEDUCTION POPUP MODAL ── */}
       {/* ───────────────────────────────────────────────────────────── */}
       {showBonusModal && renderInPortal(
         <div
@@ -8962,9 +9316,8 @@ export default function BranchManagerView({
             className="modal-content card"
             onClick={(e) => e.stopPropagation()}
             style={{
-              maxWidth: '560px',
-              width: '94%',
-              height: 'calc(100dvh - 28px)',
+              maxWidth: '600px',
+              width: '95%',
               maxHeight: 'calc(100dvh - 28px)',
               display: 'flex',
               flexDirection: 'column',
@@ -8976,22 +9329,38 @@ export default function BranchManagerView({
               boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.5)'
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '16px 20px', borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
-              <h3 style={{ margin: 0, fontSize: '17px', color: '#16a34a', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                🎁 طلب مكافأة / حافز لموظف بالفرع
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '15px 20px',
+              borderBottom: '1px solid var(--border)',
+              background: bonusData.kind === 'penalty' ? '#fef2f2' : '#f0fdf4',
+              flexShrink: 0
+            }}>
+              <h3 style={{
+                margin: 0,
+                fontSize: '16.5px',
+                fontWeight: 800,
+                color: bonusData.kind === 'penalty' ? '#b91c1c' : '#15803d',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px'
+              }}>
+                {bonusData.kind === 'penalty' ? '🔻 تقديم طلب خصم / جزاء لموظف بالفرع' : '🎁 تقديم طلب مكافأة / حافز لموظف بالفرع'}
               </h3>
               <button type="button" className="btn btn-ghost" style={{ padding: '4px 8px' }} onClick={() => setShowBonusModal(false)}>✕</button>
             </div>
 
             <form onSubmit={handleSubmitBonusRequest} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden', margin: 0 }}>
               <div style={{ flex: 1, overflowY: 'auto', padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '14px', WebkitOverflowScrolling: 'touch' }}>
-                <div className="field">
-                  <label style={{ fontWeight: 'bold', fontSize: '13px' }}>اختر الموظف:</label>
+                <div className="field" style={{ margin: 0 }}>
+                  <label style={{ fontWeight: 800, fontSize: '12.5px', display: 'block', marginBottom: '4px' }}>👤 اختر الموظف:</label>
                   <select
                     value={bonusData.employeeId}
                     onChange={(e) => setBonusData({ ...bonusData, employeeId: e.target.value })}
                     required
-                    style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)' }}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--border)', background: '#fff' }}
                   >
                     <option value="">-- اختر موظف من الفرع --</option>
                     {branchEmployees.map((e) => (
@@ -9000,37 +9369,30 @@ export default function BranchManagerView({
                   </select>
                 </div>
 
-                <div className="field">
-                  <label style={{ fontWeight: 'bold', fontSize: '13px' }}>مبلغ المكافأة المقترح (ج.م):</label>
-                  <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    placeholder="مثال: 500"
-                    value={bonusData.amount}
-                    onChange={(e) => setBonusData({ ...bonusData, amount: e.target.value })}
-                    required
-                    style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)' }}
-                  />
-                </div>
-
-                <div className="field">
-                  <label style={{ fontWeight: 'bold', fontSize: '13px' }}>سبب استحقاق المكافأة ومبررات مدير الفرع:</label>
-                  <textarea
-                    rows="3"
-                    placeholder="اكتب أسباب تميز الموظف، تغطية نوبتجية، تحقيق تارجت مبيعات..."
-                    value={bonusData.reason}
-                    onChange={(e) => setBonusData({ ...bonusData, reason: e.target.value })}
-                    required
-                    style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)' }}
-                  />
-                </div>
+                <AdjustmentUnitInputCard
+                  kind={bonusData.kind || 'bonus'}
+                  onChangeKind={(nextKind) => setBonusData((prev) => ({ ...prev, kind: nextKind }))}
+                  unitType={bonusData.unitType || 'fixed'}
+                  onChangeUnitType={(nextUnit) => setBonusData((prev) => ({ ...prev, unitType: nextUnit, unitValue: '' }))}
+                  unitValue={bonusData.unitValue}
+                  onChangeUnitValue={(nextVal) => setBonusData((prev) => ({ ...prev, unitValue: nextVal }))}
+                  date={bonusData.date}
+                  onChangeDate={(nextDate) => setBonusData((prev) => ({ ...prev, date: nextDate }))}
+                  reason={bonusData.reason}
+                  onChangeReason={(nextReason) => setBonusData((prev) => ({ ...prev, reason: nextReason }))}
+                  viewerRole="branch"
+                  showQuickReasons
+                />
               </div>
 
               <div style={{ padding: '14px 20px', borderTop: '1px solid var(--border)', background: 'var(--surface)', flexShrink: 0, display: 'flex', justifyContent: 'flex-end', gap: '10px', boxShadow: '0 -4px 12px rgba(0,0,0,0.03)' }}>
                 <button type="button" className="btn btn-ghost" onClick={() => setShowBonusModal(false)}>إلغاء</button>
-                <button type="submit" className="btn btn-start" style={{ background: '#16a34a' }}>
-                  📤 إرسال طلب المكافأة للإدارة العليا للاعتماد
+                <button
+                  type="submit"
+                  className="btn btn-start"
+                  style={{ background: bonusData.kind === 'penalty' ? '#dc2626' : '#16a34a', fontWeight: 800 }}
+                >
+                  📤 إرسال الطلب للإدارة العليا للاعتماد
                 </button>
               </div>
             </form>

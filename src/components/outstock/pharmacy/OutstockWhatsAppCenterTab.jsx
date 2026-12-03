@@ -24,7 +24,9 @@ import {
   Megaphone,
   Plus,
   Trash2,
-  Crown
+  Crown,
+  Activity,
+  Sliders
 } from 'lucide-react';
 import { getResolvedWhatsAppServerUrl } from '../../../utils/systemUrlHelper';
 import {
@@ -34,9 +36,13 @@ import {
   outstockSaveSettings,
   outstockGetCosmeticsCustomers,
   outstockSendCosmeticsPromoWhatsapp,
-  outstockGetBranches
+  outstockGetBranches,
+  outstockGetWhatsappTemplates
 } from '../../../utils/outstockApiClient';
+import { renderOutstockClientTemplate, setCachedOutstockTemplates } from '../../../utils/outstockWhatsappTemplates';
 import { buildInvoicePdfHtml } from '../../../utils/invoicePdfGenerator';
+import OutstockTemplatesStudioTab from '../owner/OutstockTemplatesStudioTab';
+import OutstockMonitoringTab from '../owner/OutstockMonitoringTab';
 
 /**
  * OutstockWhatsAppCenterTab.jsx
@@ -85,6 +91,10 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
 
   const [isLoadingStatus, setIsLoadingStatus] = useState(false);
   const [isActionLoading, setIsActionLoading] = useState(false);
+
+  // تبويبات المالك الفرعية في مركز الواتساب (البوابة والتوجيه | قوالب OutStock | مراقبة النظام)
+  const [ownerSubTab, setOwnerSubTab] = useState('gateway'); // 'gateway' | 'templates' | 'monitoring'
+  const [templatesVersion, setTemplatesVersion] = useState(0);
 
   // بيانات المراسلة السريعة
   const [selectedRecipientType, setSelectedRecipientType] = useState('recent_orders'); // 'recent_orders' | 'custom'
@@ -219,6 +229,21 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
             setOwnerPhones(res.settings.ownerWhatsappPhones);
           } else if (res.settings.ownerWhatsappPhone) {
             setOwnerPhones([res.settings.ownerWhatsappPhone]);
+          }
+        }
+      })
+      .catch(() => {});
+
+    outstockGetWhatsappTemplates()
+      .then((res) => {
+        if (res?.success && res.config) {
+          setCachedOutstockTemplates(res.config);
+          setTemplatesVersion((v) => v + 1);
+          if (res.config?.templates?.cosmetics_promo_default?.isCustomized) {
+            setCosmPromoMessage(renderOutstockClientTemplate('cosmetics_promo_default', {
+              customer_name: '{customer_name}',
+              customer_code: '{customer_code}'
+            }, res.config));
           }
         }
       })
@@ -609,50 +634,77 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
     }
   };
 
-  // ── 3. قوالب الرسائل التلقائية للنواقص والصيدليات ──────────────────────────
+  // ── 3. قوالب الرسائل التلقائية للنواقص والصيدليات (متصلة باستوديو القوالب) ──
   const messageTemplates = useMemo(() => {
     const bName = branch?.name || 'صيدلية النوبية';
     const cName = recipientName || 'عميلنا العزيز';
     const oNum = selectedOrder?.order_number || selectedOrder?.orderNumber || '0000';
     const remaining = selectedOrder ? parseFloat(selectedOrder.remaining_amount || selectedOrder.remainingAmount || 0).toFixed(2) : '0.00';
+    const paid = selectedOrder ? parseFloat(selectedOrder.paid_amount || selectedOrder.paidAmount || 0).toFixed(2) : '0.00';
+    const total = selectedOrder ? parseFloat(selectedOrder.net_amount || selectedOrder.total_amount || 0).toFixed(2) : '0.00';
     const pickupDate = selectedOrder?.expected_pickup_date || selectedOrder?.expectedPickupDate || 'اليوم';
+    const medName = selectedOrder?.items?.[0]?.medicationName || selectedOrder?.items?.[0]?.medication_name || 'الصنف المطلوب';
 
     return {
       order_confirmation: {
         title: '📦 تأكيد حجز طلب دواء وعربون',
-        text: `السلام عليكم ورحمة الله وبركاته،\n\nأهلاً بك أستاذ/ة *${cName}* 🌸\nنود تأكيد استلام طلب حجز وتوفير الأدوية رقم (*#${oNum}*) لدى *${bName}*.\n\nالمتبقي عند الاستلام: *${remaining} ج.م*\nموعد التوفر المتوقع: *${pickupDate}*\n\nسوف نقوم بإشعاركم فور وصول الدواء للفرع مباشرة. نشكر ثقتكم بنا 💊`
+        text: renderOutstockClientTemplate('order_confirmation', {
+          customer_name: cName,
+          order_number: oNum,
+          branch_name: bName,
+          remaining_amount: remaining,
+          paid_amount: paid,
+          total_amount: total,
+          expected_pickup_date: pickupDate
+        })
       },
       order_arrived: {
         title: '🎉 إشعار توفر الدواء وجاهزيته بالفرع',
-        text: `السلام عليكم ورحمة الله وبركاته،\n\nبشرى سارة أستاذ/ة *${cName}* ✨\nيسعدنا إبلاغك بأن طلبك الدوائي رقم (*#${oNum}*) أصبح متوفراً الآن لدى *${bName}* وجاهز للاستلام في أي وقت!\n\nالمبلغ المتبقي للتحصيل: *${remaining} ج.م*\nيرجى إبراز هذا الإيصال عند الحضور.\n\nدمتم بصحة وعافية دائماً 🌿`
+        text: renderOutstockClientTemplate('order_arrived', {
+          customer_name: cName,
+          order_number: oNum,
+          branch_name: bName,
+          remaining_amount: remaining
+        })
       },
       substitute_suggestion: {
         title: '💡 اقتراح مثائل وبدائل مسجلة (Drug Eye)',
-        text: `السلام عليكم ورحمة الله وبركاته،\n\nأهلاً بك أستاذ/ة *${cName}*،\nبخصوص طلبكم رقم (*#${oNum}*)، نظراً لنقص الصنف الأصلي حالياً لدى الوكلاء والموزعين، نود إحاطتكم بتوفر بدائل رسمية ومثيلة معتمدة من هيئة الدواء بنفس المادة الفعالة والتركيز والفعالية العلاجية تماماً وبسعر مناسب.\n\nيسعدنا تواصلكم معنا لاختيار البديل الأنسب لكم 🏥`
+        text: renderOutstockClientTemplate('substitute_suggestion', {
+          customer_name: cName,
+          order_number: oNum,
+          branch_name: bName,
+          medication_name: medName,
+          substitute_name: 'البديل المعتمد بالصيدلية',
+          substitute_price: '0.00',
+          substitute_company: 'معتمدة من هيئة الدواء'
+        })
       },
       chronic_reminder: {
         title: '⏰ تذكير شهري بتجهيز أدوية الأمراض المزمنة',
-        text: `السلام عليكم ورحمة الله وبركاته،\n\nعزيزنا أستاذ/ة *${cName}*،\nحرصاً من *${bName}* على استمرار ختتكم العلاجية وصحتكم الغالية، نود تذكيركم بقرب موعد تجديد جرعتكم الشهرية من علاجكم الدائم.\n\nتم تجهيز حصتكم مسبقاً في الفرع لتفادي أي نقص في السوق، ويسعدنا زيارتكم أو طلب التوصيل في أي وقت 🩺`
+        text: renderOutstockClientTemplate('chronic_reminder', {
+          customer_name: cName,
+          branch_name: bName
+        })
       },
       // قوالب المالك الخاصة بمراسلة وبث الفروع
       owner_admin_memo: {
         title: '📢 تعميم إداري عاجل للفروع',
-        text: `السادة صيادلة وإدارة فرع {branch_name} المحترمين،\n\nنحيطكم علماً بالتعليمات الإدارية التالية:\nيرجى مراجعة وتدقيق النواقص المحجوزة وتحديث أرصدة الأصناف أولاً بأول والتأكيد على التواصل مع العملاء فور التوريد.\n\nشاكرين حرصكم والتزامكم الدائم 🏛️\nإدارة مجموعة الصيدليات`
+        text: renderOutstockClientTemplate('owner_admin_memo', { branch_name: '{branch_name}' })
       },
       owner_inventory_notice: {
         title: '📝 تعليمات الجرد الدوري للنواقص والأرصدة',
-        text: `السادة الزملاء في فرع {branch_name}،\n\nنظراً لبدء أعمال الجرد الدوري ومطابقة النواقص، يرجى التكرم بحصر جميع الأصناف غير المتوفرة والطلبات المعلقة وتحديث حالتها في النظام قبل نهاية اليوم.\n\nشاكرين حسن تعاونكم ✨\nالإدارة العامة`
+        text: renderOutstockClientTemplate('owner_inventory_notice', { branch_name: '{branch_name}' })
       },
       owner_supply_delivery: {
         title: '📦 إشعار توريد دفعات نواقص جديدة',
-        text: `الزملاء الأعزاء في فرع {branch_name}،\n\nتم الانتهاء من تجهيز وتوريد شحنة جديدة من الأدوية والنواقص المسجلة لفرعكم. يرجى استلام الشحنة ومطابقتها فور وصولها والتواصل المباشر مع المرضى المحجوزة لهم الأدوية.\n\nإدارة المشتريات والتوريدات 🚚`
+        text: renderOutstockClientTemplate('owner_supply_delivery', { branch_name: '{branch_name}' })
       },
       owner_urgent_alert: {
         title: '⚠️ تنبيه إداري عاجل ومهم',
-        text: `تنبيه عاجل لإدارة فرع {branch_name}:\n\nيرجى الالتزام الصارم بتحديث سجلات تسليم الأدوية في النظام وتسجيل كود الموظف المحرر والمستلم بدقة لضمان احتساب حوافز النواقص ومتابعة مؤشرات الأداء.\n\nإدارة التفتيش والمتابعة المركزية 📋`
+        text: renderOutstockClientTemplate('owner_urgent_alert', { branch_name: '{branch_name}' })
       }
     };
-  }, [branch, recipientName, selectedOrder]);
+  }, [branch, recipientName, selectedOrder, templatesVersion]);
 
   // تحديث نص الرسالة عند اختيار القالب
   useEffect(() => {
@@ -737,6 +789,79 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      {/* ── شريط تبويبات المالك المتقدم داخل مركز واتساب OutStock ── */}
+      {isOwner && (
+        <div style={{
+          background: '#ffffff',
+          border: '1.5px solid #cbd5e1',
+          borderRadius: '16px',
+          padding: '8px 10px',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          flexWrap: 'wrap',
+          boxShadow: '0 4px 14px rgba(0,0,0,0.03)'
+        }}>
+          <button
+            type="button"
+            onClick={() => {
+              setOwnerSubTab('gateway');
+              setTemplatesVersion((v) => v + 1);
+            }}
+            className={`outstock-btn ${ownerSubTab === 'gateway' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
+            style={{ fontSize: '13px', fontWeight: '900', padding: '9px 16px', borderRadius: '11px' }}
+          >
+            <MessageSquare size={15} />
+            <span>البوابة والتوجيه وبث الفروع</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOwnerSubTab('templates')}
+            className={`outstock-btn ${ownerSubTab === 'templates' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
+            style={{ fontSize: '13px', fontWeight: '900', padding: '9px 16px', borderRadius: '11px' }}
+          >
+            <Sliders size={15} />
+            <span>📝 قوالب نظام OutStock</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOwnerSubTab('monitoring')}
+            className={`outstock-btn ${ownerSubTab === 'monitoring' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
+            style={{
+              fontSize: '13px',
+              fontWeight: '900',
+              padding: '9px 16px',
+              borderRadius: '11px',
+              background: ownerSubTab === 'monitoring' ? 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)' : undefined,
+              color: ownerSubTab === 'monitoring' ? '#ffffff' : undefined
+            }}
+          >
+            <Activity size={15} />
+            <span>📊 مراقبة النظام والتقرير الشامل</span>
+          </button>
+        </div>
+      )}
+
+      {isOwner && ownerSubTab === 'templates' && (
+        <OutstockTemplatesStudioTab
+          showToast={showToast}
+          ownerPhones={ownerPhones}
+          waStatus={waState.status}
+        />
+      )}
+
+      {isOwner && ownerSubTab === 'monitoring' && (
+        <OutstockMonitoringTab
+          showToast={showToast}
+          branches={branches}
+          ownerRoutingPhones={ownerPhones}
+        />
+      )}
+
+      {(!isOwner || ownerSubTab === 'gateway') && (
+        <>
       {/* ── 1. بطاقة حالة ربط الواتساب والاقتران المباشر بالـ QR ── */}
       <div style={{
         background: '#ffffff',
@@ -1894,6 +2019,8 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

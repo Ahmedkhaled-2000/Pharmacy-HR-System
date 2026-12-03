@@ -69,8 +69,9 @@ export function getAuthoritativeEmployeeRates(employee, branchId = null, state =
       b && (String(b.branchId) === String(branchId) || String(b.id) === String(branchId) || (b.branchName && b.branchName === branchId))
     );
     if (bd) {
-      if (bd.salary !== undefined && bd.salary !== null && bd.salary !== '') {
-        baseSalary = parseFloat(bd.salary) || 0;
+      const bdSal = parseFloat(bd.salary);
+      if (bd.salary !== undefined && bd.salary !== null && bd.salary !== '' && (!isNaN(bdSal) && bdSal > 0 || bd.explicitZeroSalary || baseSalary <= 0)) {
+        baseSalary = bdSal || 0;
       }
       workDays = parseFloat(bd.workDaysPerMonth) || parseFloat(bd.workDays) || workDays;
       workHours = parseFloat(bd.workHoursPerDay) || parseFloat(bd.workHours) || workHours;
@@ -213,7 +214,7 @@ export function getAuthoritativeScheduledShift(employeeId, dateStr, state, targe
           if (bRoster && bRoster.schedule) {
             const arDay = arabicWeekday(dateStr);
             const fallbackDay = bRoster.schedule[arDay] || bRoster.schedule[dateStr];
-            if (fallbackDay && !fallbackDay.isOff && fallbackDay.start) {
+            if (fallbackDay && !fallbackDay.isOff && !fallbackDay.isOtherBranchShift && !fallbackDay.isNoShift && fallbackDay.type !== 'no_shift' && fallbackDay.start) {
               return {
                 start: fallbackDay.start.slice(0, 5),
                 end: fallbackDay.end ? fallbackDay.end.slice(0, 5) : '',
@@ -356,6 +357,8 @@ export function calculateAuthoritativeCycleSummary({
       manualDeductionTotal: 0,
       latePenaltyDeduction: 0,
       loanDeduction: 0,
+      loansBreakdown: [],
+      deferredLoansBreakdown: [],
       absenceDeduction: 0,
       netSalary: 0,
       perBranch: {},
@@ -554,7 +557,22 @@ export function calculateAuthoritativeCycleSummary({
       const isEmp = String(inc.employeeId) === empIdStr || (emp.code && String(inc.employeeCode) === String(emp.code));
       if (!isEmp) return false;
       if (!effectiveFilterFn(inc.date)) return false;
-      if (inc.status === 'cancelled' || inc.isCancelled) return false;
+      if (inc.status === 'cancelled' || inc.isCancelled || inc.waived || inc.actionType === 'grace' || inc.status === 'approved_permission_exempt') return false;
+      if (inc.objection?.status === 'approved') return false;
+
+      // فحص ما إذا كان الشفت معفى أو ملغى جزاؤه صراحة في نفس اليوم
+      const isShiftWaived = (state.shifts || []).some(s =>
+        s && s.date === inc.date && (String(s.employeeId) === empIdStr || (emp.code && String(s.employeeCode) === String(emp.code))) && (s.latePenaltyExempt || s.latePenaltyWaived)
+      );
+      if (isShiftWaived) return false;
+
+      // فحص ما إذا كان هناك تظلم معتمد على هذا الجزاء أو التاريخ في state.requests
+      const isObjApproved = (state.requests || []).some(r =>
+        r && (r.type === 'penalty_objection' || r.type === 'objection') && (r.status === 'approved' || r.adminApproved) &&
+        (r.penaltyId === inc.id || r.id === `obj_inc_${inc.id}` || ((String(r.employeeId) === empIdStr || (emp.code && String(r.employeeCode) === String(emp.code))) && r.date === inc.date))
+      );
+      if (isObjApproved) return false;
+
       if (isMultiBranchFilter) {
         if (inc.branchId) return String(inc.branchId) === String(targetBranchId);
         return isPrimaryBranch;
@@ -569,6 +587,8 @@ export function calculateAuthoritativeCycleSummary({
 
   // 4. استقطاعات السُلف والأقساط (Loans)
   let loanDeduction = 0;
+  let loansBreakdown = [];
+  let deferredLoansBreakdown = [];
   if (!isMultiBranchFilter || isPrimaryBranch) {
     try {
       const activeMonth = monthStr || new Date().toISOString().slice(0, 7);
@@ -576,8 +596,12 @@ export function calculateAuthoritativeCycleSummary({
       loanDeduction = (typeof loanRes === 'object' && loanRes !== null)
         ? (parseFloat(loanRes.totalDeduction) || 0)
         : (parseFloat(loanRes) || 0);
+      loansBreakdown = Array.isArray(loanRes?.items) ? loanRes.items : [];
+      deferredLoansBreakdown = Array.isArray(loanRes?.deferredItems) ? loanRes.deferredItems : [];
     } catch {
       loanDeduction = 0;
+      loansBreakdown = [];
+      deferredLoansBreakdown = [];
     }
   }
 
@@ -703,6 +727,9 @@ export function calculateAuthoritativeCycleSummary({
     manualDeductionTotal,
     latePenaltyDeduction,
     loanDeduction,
+    loansDeduction: loanDeduction,
+    loansBreakdown,
+    deferredLoansBreakdown,
     totalEntitlements: Math.round(totalEntitlements * 100) / 100,
     totalDeductions: Math.round(totalDeductions * 100) / 100,
     netSalary,
@@ -774,14 +801,21 @@ export function generateAuthoritativeAuditDossier(employeeId, monthStr, state) {
 
   // مخالفات التأخير
   const empLates = (state.lateIncidents || [])
-    .filter(inc => inc && (String(inc.employeeId) === empIdStr || (emp.code && String(inc.employeeCode) === String(emp.code))) && effectiveFilterFn(inc.date))
+    .filter(inc => {
+      if (!inc || !effectiveFilterFn(inc.date)) return false;
+      const isEmp = String(inc.employeeId) === empIdStr || (emp.code && String(inc.employeeCode) === String(emp.code));
+      if (!isEmp) return false;
+      if (inc.status === 'cancelled' || inc.isCancelled || inc.waived || inc.actionType === 'grace' || inc.status === 'approved_permission_exempt') return false;
+      if (inc.objection?.status === 'approved') return false;
+      return true;
+    })
     .map(inc => ({
       id: inc.id,
       date: inc.date,
       branchId: inc.branchId,
       branchName: inc.branchName,
-      delayMinutes: inc.delayMinutes,
-      penaltyTier: inc.penaltyTier,
+      delayMinutes: inc.delayMinutes || inc.lateMinutes,
+      penaltyTier: inc.penaltyTier || inc.tierName,
       penaltyDays: inc.penaltyDays,
       penaltyAmount: inc.penaltyAmount,
       ruleTitle: inc.ruleTitle,

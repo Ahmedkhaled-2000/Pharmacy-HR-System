@@ -19,8 +19,10 @@ import '../../data/repositories/employee_repository.dart';
 import '../providers/auth_provider.dart';
 import '../providers/requests_provider.dart';
 import '../providers/employee_data_provider.dart';
+import '../providers/active_branch_provider.dart';
 import '../widgets/bento_action_grid.dart';
 import '../widgets/hero_clock_in_card.dart';
+import '../../main.dart';
 import '../widgets/horizontal_shift_strip.dart';
 import '../widgets/radial_activity_rings.dart';
 import '../widgets/connectivity_banner.dart';
@@ -41,9 +43,16 @@ import 'governance/electronic_biometrics_screen.dart';
 import 'kiosk/biometric_kiosk_screen.dart';
 import 'profile/profile_screen.dart';
 import 'settings/app_settings_screen.dart';
+import '../providers/outstock/outstock_workspace_provider.dart';
 import 'ledger/employee_adjustments_screen.dart';
 import '../widgets/skeletons/dashboard_skeleton.dart';
 import '../widgets/biometrics/face_camera_scanner_modal.dart';
+import '../../core/services/mobile_permission_service.dart';
+import '../widgets/dialogs/access_denied_dialog.dart';
+import '../widgets/in_app_banner_notification.dart';
+import '../widgets/update_download_top_bar.dart';
+import '../../core/services/app_update_service.dart';
+import '../widgets/dialogs/app_update_dialog.dart';
 
 class DashboardScreen extends ConsumerStatefulWidget {
   final UserModel user;
@@ -61,7 +70,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   Timer? _elapsedTicker;
+  final ValueNotifier<String> _elapsedNotifier = ValueNotifier<String>(
+    '00:00:00',
+  );
   bool _isPunching = false;
+
+  /// 🔄 الحصول على أحدث كائن موظف ديناميكياً من الحالة اللحظية لمنع تجمد البيانات
+  UserModel get _effectiveUser {
+    final snapUser = ref.read(employeeDataProvider).snapshot?.user;
+    if (snapUser != null && snapUser.id.isNotEmpty) return snapUser;
+    final authUser = ref.read(authProvider).user;
+    if (authUser != null && authUser.id.isNotEmpty) return authUser;
+    return widget.user;
+  }
 
   @override
   void initState() {
@@ -70,9 +91,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     _selectedBranchId = widget.user.isMultiBranch
         ? ''
         : (widget.user.branchId ?? '');
-    // عداد زمني حي يتجدد كل ثانية لحساب مدة الوردية الحية بدقة تامة
+    // ⏱️ عداد زمني حي فائق الخفة يحدّث فقط نص مدة الوردية دون إعادة بناء شجرة الواجهات (0% UI Jank & 60fps)
     _elapsedTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      final snap = ref.read(employeeDataProvider).snapshot;
+      final newElapsed = _calculateElapsed(snap);
+      if (_elapsedNotifier.value != newElapsed) {
+        _elapsedNotifier.value = newElapsed;
+      }
     });
 
     // 🔔 الاستماع للنقر على إشعارات شريط الهاتف والتوجيه للشاشة المعنية
@@ -80,10 +106,66 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       _onSystemNotificationClicked,
     );
 
-    // 🔔 طلب إذن إشعارات النظام تلقائياً للموظف (POST_NOTIFICATIONS)
+    // 🔔 طلب إذن إشعارات النظام وتفقد التحديثات عند تشغيل التطبيق
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppNotificationService.requestNotificationPermission();
+      _checkForAppUpdate();
     });
+  }
+
+  Future<void> _checkForAppUpdate() async {
+    try {
+      final updateInfo = await AppUpdateService.checkForUpdate();
+      if (updateInfo != null && updateInfo.hasUpdate && mounted) {
+        AppUpdateDialog.show(context, updateInfo);
+      }
+    } catch (e) {
+      debugPrint('⚠️ [Dashboard] Error checking for app update: $e');
+    }
+  }
+
+  Future<void> _manualCheckAppUpdate() async {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Row(
+          children: [
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.white,
+              ),
+            ),
+            SizedBox(width: 12),
+            Text('جارِ فحص وجود تحديثات للمنظومة...'),
+          ],
+        ),
+        duration: Duration(seconds: 1),
+      ),
+    );
+    try {
+      final updateInfo = await AppUpdateService.checkForUpdate();
+      if (!mounted) return;
+      if (updateInfo != null && updateInfo.hasUpdate) {
+        AppUpdateDialog.show(context, updateInfo);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('✅ أنت تستخدم أحدث إصدار معتمد من التطبيق بالفعل.'),
+            backgroundColor: AppColors.primary,
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ تعذر فحص التحديثات حالياً: $e'),
+          backgroundColor: AppColors.danger,
+        ),
+      );
+    }
   }
 
   Future<void> _initNotificationsAndSocket() async {
@@ -99,6 +181,179 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     debugPrint('⚡ [Dashboard Realtime] Received event: $eventName');
     if (!mounted) return;
 
+    // ⚡ 1. معالجة تحديث صلاحيات تطبيق الأندرويد اللحظية (< 0.1ms Instant In-Memory Swap)
+    if (eventName == 'mobile_permissions:updated') {
+      debugPrint(
+        '🛡️ [Dashboard Realtime] Live mobile_permissions:updated payload received',
+      );
+      if (data is Map) {
+        final permsMap = Map<String, dynamic>.from(data);
+        ref
+            .read(employeeDataProvider.notifier)
+            .updateMobilePermissionsInstant(permsMap);
+        _enforceActiveViewPermissions();
+      }
+      return;
+    }
+
+    // ⚡ 1.1 معالجة تحديث صلاحيات الدخول الموحد للموظف لحظياً (Instant Unified Permissions Sync)
+    if (eventName == 'permissions:employee_access_updated') {
+      debugPrint(
+        '🛡️ [Dashboard Realtime] Live permissions:employee_access_updated payload received',
+      );
+      if (data is Map) {
+        final targetEmpId = data['employeeId']?.toString();
+        final currentId = _effectiveUser.id;
+        final currentCode = _effectiveUser.code;
+        if (targetEmpId == currentId || targetEmpId == currentCode) {
+          final accessConfig = data['accessConfig'];
+          if (accessConfig is Map) {
+            final updatedMap = Map<String, dynamic>.from(accessConfig);
+            final updatedUser = _effectiveUser.copyWith(
+              unifiedAccess: updatedMap,
+            );
+            ref.read(authProvider.notifier).updateUser(updatedUser);
+            ref.invalidate(outstockWorkspaceProvider);
+            if (mounted) setState(() {});
+          }
+        }
+      }
+      return;
+    }
+
+    if (eventName == 'entity:changed' && data is Map) {
+      final entityType = data['entityType']?.toString();
+      if (entityType == 'orgSettings' && data['data'] is Map) {
+        final orgMap = Map<String, dynamic>.from(data['data'] as Map);
+        final mobilePerms = orgMap['mobileAppPermissions'];
+        if (mobilePerms is Map) {
+          debugPrint(
+            '🛡️ [Dashboard Realtime] Live orgSettings.mobileAppPermissions updated via entity:changed',
+          );
+          ref
+              .read(employeeDataProvider.notifier)
+              .updateMobilePermissionsInstant(
+                Map<String, dynamic>.from(mobilePerms),
+              );
+          _enforceActiveViewPermissions();
+        }
+      }
+
+      // 🔔 إشعارات لحظية ذكية تطفو داخل التطبيق (Floating In-App Banners)
+      final currentUser = _effectiveUser;
+      final payloadData = data['data'] ?? data['item'];
+
+      if (entityType == 'rosters') {
+        InAppBannerNotification.show(
+          context,
+          title: 'تحديث في الجدول الشهري 📅',
+          message:
+              'قامت الإدارة بتحديث جدول الورديات الشهري وتوزيع ساعات العمل.',
+          type: InAppAlertType.roster,
+          actionLabel: 'عرض الجدول',
+          onAction: () =>
+              _navigate(const MonthlyRosterScreen(), screenKey: 'roster'),
+        );
+      } else if (entityType == 'penalties') {
+        final targetId = (payloadData is Map)
+            ? (payloadData['employeeId'] ??
+                      payloadData['empId'] ??
+                      payloadData['employeeCode'] ??
+                      payloadData['empCode'])
+                  ?.toString()
+            : null;
+        if (targetId == null ||
+            targetId == currentUser.id ||
+            targetId == currentUser.code) {
+          final reason = (payloadData is Map && payloadData['reason'] != null)
+              ? ': ${payloadData['reason']}'
+              : '.';
+          InAppBannerNotification.show(
+            context,
+            title: 'تنبيه إداري / جزاء ⚠️',
+            message: 'تم تسجيل توثيق إداري/جزاء جديد يخصك في المنظومة$reason',
+            type: InAppAlertType.penalty,
+            actionLabel: 'عرض السجل',
+            onAction: () => _navigate(
+              const EmployeePenaltiesScreen(),
+              screenKey: 'penalties',
+            ),
+          );
+        }
+      } else if (entityType == 'employees') {
+        final targetId = (payloadData is Map)
+            ? (payloadData['id'] ??
+                      payloadData['employeeId'] ??
+                      payloadData['code'] ??
+                      payloadData['employeeCode'])
+                  ?.toString()
+            : null;
+        if (targetId == null ||
+            targetId == currentUser.id ||
+            targetId == currentUser.code) {
+          InAppBannerNotification.show(
+            context,
+            title: 'تحديث البيانات الشخصية 👤',
+            message: 'قامت الإدارة بتحديث بياناتك الوظيفية أو الفروع المعينة.',
+            type: InAppAlertType.employee,
+          );
+        }
+      } else if (entityType == 'adjustments' || entityType == 'financial') {
+        final targetId = (payloadData is Map)
+            ? (payloadData['employeeId'] ??
+                      payloadData['empId'] ??
+                      payloadData['employeeCode'] ??
+                      payloadData['empCode'])
+                  ?.toString()
+            : null;
+        if (targetId == null ||
+            targetId == currentUser.id ||
+            targetId == currentUser.code) {
+          InAppBannerNotification.show(
+            context,
+            title: 'تحديث المكافآت والخصومات 💰',
+            message: 'تم تسجيل تعديل مالي أو مستحقات جديدة في سجلك.',
+            type: InAppAlertType.adjustment,
+            actionLabel: 'عرض المستحقات',
+            onAction: () => _navigate(
+              const EmployeeAdjustmentsScreen(),
+              screenKey: 'adjustments',
+            ),
+          );
+        }
+      }
+    }
+
+    if (eventName == 'request:updated' && data is Map) {
+      final status = data['status']?.toString();
+      final type = data['type']?.toString() ?? 'الطلب';
+      if (status == 'approved') {
+        InAppBannerNotification.show(
+          context,
+          title: 'تمت الموافقة على الطلب ✅',
+          message: 'وافقت الإدارة على طلب ($type) بنجاح.',
+          type: InAppAlertType.success,
+          actionLabel: 'مركز الطلبات',
+          onAction: () => _navigate(
+            CategoryRequestsScreen(category: 'all'),
+            screenKey: 'requests',
+          ),
+        );
+      } else if (status == 'rejected') {
+        InAppBannerNotification.show(
+          context,
+          title: 'تم رفض الطلب ❌',
+          message: 'تم رفض طلب ($type) من قبل الإدارة.',
+          type: InAppAlertType.danger,
+          actionLabel: 'مركز الطلبات',
+          onAction: () => _navigate(
+            CategoryRequestsScreen(category: 'all'),
+            screenKey: 'requests',
+          ),
+        );
+      }
+    }
+
     if (eventName == 'request:updated' ||
         eventName == 'request:created' ||
         eventName == 'requests:batch_saved' ||
@@ -106,8 +361,45 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         eventName == 'entity:changed' ||
         eventName == 'state:updated') {
       // ⚡ تحديث فوري لكافة مزامنات وسجلات الموظف في الواجهة بدون إعادة تحميل
-      ref.read(employeeDataProvider.notifier).loadData(widget.user.code);
-      ref.read(requestsProvider.notifier).loadServerRequests(widget.user.code);
+      final code = _effectiveUser.code;
+      ref.read(employeeDataProvider.notifier).loadData(code);
+      ref.read(requestsProvider.notifier).loadServerRequests(code);
+    }
+  }
+
+  /// 🛡️ فحص فوري لحظي للشاشة المفتوحة حالياً عند تعديل الصلاحيات بالخلفية
+  void _enforceActiveViewPermissions() {
+    if (!mounted) return;
+    setState(() {}); // إعادة بناء فورية للواجهة بالصلاحيات الجديدة
+
+    final empState = ref.read(employeeDataProvider);
+    final orgSettings = empState.snapshot?.orgSettings;
+    final currentUser = _effectiveUser;
+
+    // فحص التبويب النشط في شريط التنقل السفلي
+    String? currentKey;
+    switch (_bottomNavIndex) {
+      case 1:
+        currentKey = 'shifts';
+        break;
+      case 2:
+        currentKey = 'requests';
+        break;
+      case 3:
+        currentKey = 'salary';
+        break;
+      case 4:
+        currentKey = 'profile';
+        break;
+    }
+
+    if (currentKey != null &&
+        !MobilePermissionService.canAccess(
+          currentKey,
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+      AccessDeniedDialog.show(context, screenKey: currentKey);
     }
   }
 
@@ -126,6 +418,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       _onSystemNotificationClicked,
     );
     _elapsedTicker?.cancel();
+    _elapsedNotifier.dispose();
     super.dispose();
   }
 
@@ -162,20 +455,38 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   Future<void> _handleClockIn() async {
     if (_isPunching) return;
+
+    final empState = ref.read(employeeDataProvider);
+    final orgSettings = empState.snapshot?.orgSettings;
+    final currentUser = _effectiveUser;
+    if (!MobilePermissionService.canAccess(
+          'kiosk',
+          user: currentUser,
+          orgSettings: orgSettings,
+        ) &&
+        !MobilePermissionService.canAccess(
+          'shifts',
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+      AccessDeniedDialog.show(context, screenKey: 'kiosk');
+      return;
+    }
+
     setState(() => _isPunching = true);
 
     final branchId = _selectedBranchId.isNotEmpty
         ? _selectedBranchId
-        : (widget.user.branchId ??
-              (widget.user.branches.isNotEmpty
-                  ? widget.user.branches.first.id
+        : (currentUser.branchId ??
+              (currentUser.branches.isNotEmpty
+                  ? currentUser.branches.first.id
                   : 'BR-1'));
-    final branchName = widget.user.branches
+    final branchName = currentUser.branches
         .firstWhere(
           (b) => b.id == branchId,
           orElse: () => BranchModel(
             id: branchId,
-            name: widget.user.branchName ?? 'الفرع',
+            name: currentUser.branchName ?? 'الفرع',
           ),
         )
         .name;
@@ -185,7 +496,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         .applyOptimisticClockIn(branchId: branchId, branchName: branchName);
     final repo = ref.read(employeeRepositoryProvider);
     await repo.recordPunch(
-      user: widget.user,
+      user: currentUser,
       actionType: 'start_shift',
       branchId: branchId,
       branchName: branchName,
@@ -199,9 +510,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            isOnline
-                ? '✅ تم بدء الوردية وتوثيق الحضور بالفرع بنجاح'
-                : '⚠️ تم بدء الوردية محلياً وسيتم المزامنة تلقائياً فور عودة الإنترنت 📴',
+            isOnline ? '✅ تم بدء الوردية وتوثيق الحضور بالفرع بنجاح' : '⚠️ تم بدء الوردية محلياً وسيتم المزامنة تلقائياً فور عودة الإنترنت 📴',
           ),
           backgroundColor: AppColors.primary,
         ),
@@ -212,7 +521,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   Future<void> _handleClockOut() async {
     if (_isPunching) return;
 
-    final currentSnap = ref.read(employeeDataProvider).snapshot;
+    final empState = ref.read(employeeDataProvider);
+    final orgSettings = empState.snapshot?.orgSettings;
+    final currentUser = _effectiveUser;
+    if (!MobilePermissionService.canAccess(
+          'kiosk',
+          user: currentUser,
+          orgSettings: orgSettings,
+        ) &&
+        !MobilePermissionService.canAccess(
+          'shifts',
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+      AccessDeniedDialog.show(context, screenKey: 'kiosk');
+      return;
+    }
+
+    final currentSnap = empState.snapshot;
     if (currentSnap?.isOnBreak == true) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -267,8 +593,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final snap = ref.read(employeeDataProvider).snapshot;
     final registeredDesc =
         snap?.faceDescriptor ??
-        snap?.allFaceDescriptors[widget.user.id] ??
-        snap?.allFaceDescriptors[widget.user.code];
+        snap?.allFaceDescriptors[currentUser.id] ??
+        snap?.allFaceDescriptors[currentUser.code];
 
     if (registeredDesc == null || registeredDesc.trim().isEmpty) {
       if (mounted) {
@@ -290,7 +616,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               ElevatedButton(
                 onPressed: () {
                   Navigator.pop(ctx);
-                  _navigate(const ElectronicBiometricsScreen());
+                  _navigate(
+                    const ElectronicBiometricsScreen(),
+                    screenKey: 'biometrics',
+                  );
                 },
                 child: const Text('تسجيل البصمة الآن'),
               ),
@@ -310,7 +639,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         builder: (_) => FaceCameraScannerModal(
           mode: FaceScannerMode.verify,
           registeredDescriptor: registeredDesc,
-          employeeName: widget.user.name,
+          employeeName: currentUser.name,
         ),
       ),
     );
@@ -336,11 +665,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final repo = ref.read(employeeRepositoryProvider);
     await repo.recordPunch(
-      user: widget.user,
+      user: currentUser,
       actionType: 'stop_shift',
       branchId: _selectedBranchId.isNotEmpty
           ? _selectedBranchId
-          : (widget.user.branchId ?? ''),
+          : (currentUser.branchId ?? ''),
       punchType: 'biometric_face',
     );
 
@@ -368,11 +697,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final isOnBreak = snap?.isOnBreak ?? false;
     final action = isOnBreak ? 'break_end' : 'break_start';
     final actionTitle = isOnBreak ? 'استئناف العمل' : 'بدء الاستراحة (البريك)';
+    final currentUser = _effectiveUser;
 
     final registeredDesc =
         snap?.faceDescriptor ??
-        snap?.allFaceDescriptors[widget.user.id] ??
-        snap?.allFaceDescriptors[widget.user.code];
+        snap?.allFaceDescriptors[currentUser.id] ??
+        snap?.allFaceDescriptors[currentUser.code];
 
     if (registeredDesc == null || registeredDesc.trim().isEmpty) {
       if (mounted) {
@@ -394,7 +724,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               ElevatedButton(
                 onPressed: () {
                   Navigator.pop(ctx);
-                  _navigate(const ElectronicBiometricsScreen());
+                  _navigate(
+                    const ElectronicBiometricsScreen(),
+                    screenKey: 'biometrics',
+                  );
                 },
                 child: const Text('تسجيل البصمة الآن'),
               ),
@@ -412,7 +745,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         builder: (_) => FaceCameraScannerModal(
           mode: FaceScannerMode.verify,
           registeredDescriptor: registeredDesc,
-          employeeName: widget.user.name,
+          employeeName: currentUser.name,
         ),
       ),
     );
@@ -434,15 +767,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     setState(() => _isPunching = true);
     // ⚡ تحديث الـ Optimistic UI محلياً فوراً للاستراحة
-    ref.read(employeeDataProvider.notifier).applyOptimisticBreakToggle(isOnBreak: !isOnBreak);
+    ref
+        .read(employeeDataProvider.notifier)
+        .applyOptimisticBreakToggle(isOnBreak: !isOnBreak);
 
     final repo = ref.read(employeeRepositoryProvider);
     await repo.recordPunch(
-      user: widget.user,
+      user: currentUser,
       actionType: action,
       branchId: _selectedBranchId.isNotEmpty
           ? _selectedBranchId
-          : (widget.user.branchId ?? ''),
+          : (currentUser.branchId ?? ''),
       punchType: 'biometric_face',
     );
 
@@ -508,6 +843,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     : null,
                 onTap: () {
                   setState(() => _selectedBranchId = '');
+                  ref
+                      .read(activeBranchFilterProvider.notifier)
+                      .selectAllBranches();
                   Navigator.pop(ctx);
                 },
               ),
@@ -531,6 +869,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       : null,
                   onTap: () {
                     setState(() => _selectedBranchId = b.id);
+                    ref
+                        .read(activeBranchFilterProvider.notifier)
+                        .selectBranch(b.id, b.name);
                     Navigator.pop(ctx);
                   },
                 );
@@ -559,12 +900,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           _handleNotificationNavigation(n.targetTab);
         },
         onNotificationDelete: (id) async {
-          await NotificationPersistenceService.instance.deleteNotification(id, widget.user.code);
+          await NotificationPersistenceService.instance.deleteNotification(
+            id,
+            widget.user.code,
+          );
           if (mounted) setState(() {});
         },
         onClearAll: () async {
           final ids = liveNotifications.map((e) => e.id).toList();
-          await NotificationPersistenceService.instance.deleteAllNotifications(ids, widget.user.code);
+          await NotificationPersistenceService.instance.deleteAllNotifications(
+            ids,
+            widget.user.code,
+          );
           if (mounted) {
             setState(() {});
             Navigator.pop(context);
@@ -729,7 +1076,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         list.add(
           InAppNotificationModel(
             id: nid,
-            title: isApp ? 'تم اعتماد طلب الاستقالة 📄' : 'تم رفض طلب الاستقالة ❌',
+            title: isApp
+                ? 'تم اعتماد طلب الاستقالة 📄'
+                : 'تم رفض طلب الاستقالة ❌',
             body: isApp
                 ? 'وافقت الإدارة على طلب الاستقالة وتاريخ آخر يوم عمل.'
                 : 'تم رفض طلب الاستقالة المقدم.',
@@ -743,34 +1092,45 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     }
 
     // 7. طلبات تعديل واعتماد الجداول الشهرية وبصمات الوجه
-    final rawOrgRequests = snapshot.orgSettings['requests'] as List<dynamic>? ?? [];
+    final rawOrgRequests =
+        snapshot.orgSettings['requests'] as List<dynamic>? ?? [];
     for (final r in rawOrgRequests) {
       if (r is Map) {
         final rType = r['requestType']?.toString() ?? r['type']?.toString();
         final empId = r['employeeId']?.toString();
         final empCode = r['employeeCode']?.toString();
-        final isTargetUser = empId == widget.user.id || empCode == widget.user.code;
+        final isTargetUser =
+            empId == widget.user.id || empCode == widget.user.code;
         if (!isTargetUser) continue;
 
         final statusStr = r['status']?.toString();
-        final isApproved = statusStr == 'approved' || r['adminApproved'] == true;
+        final isApproved =
+            statusStr == 'approved' || r['adminApproved'] == true;
         final isRejected = statusStr == 'rejected';
 
         if (isApproved || isRejected) {
           final rid = r['id']?.toString() ?? 'req_${r.hashCode}';
           if (rType == 'roster_update' || rType == 'roster_approval') {
             final nid = 'roster_${rid}_$statusStr';
-            if (NotificationPersistenceService.instance.isDeleted(nid)) continue;
+            if (NotificationPersistenceService.instance.isDeleted(nid)) {
+              continue;
+            }
 
             list.add(
               InAppNotificationModel(
                 id: nid,
-                title: isApproved ? 'تم اعتماد الجدول الشهري ✅' : 'تم رفض طلب الجدول ❌',
+                title: isApproved
+                    ? 'تم اعتماد الجدول الشهري ✅'
+                    : 'تم رفض طلب الجدول ❌',
                 body: isApproved
                     ? 'وافقت الإدارة على جدول الورديات المقترح لشهرك.'
                     : 'تم رفض طلب تعديل وتوزيع الجدول الشهري.',
-                type: isApproved ? NotificationType.approval : NotificationType.general,
-                timestamp: DateTime.tryParse(r['createdAt']?.toString() ?? '') ?? DateTime.now(),
+                type: isApproved
+                    ? NotificationType.approval
+                    : NotificationType.general,
+                timestamp:
+                    DateTime.tryParse(r['createdAt']?.toString() ?? '') ??
+                    DateTime.now(),
                 isRead: NotificationPersistenceService.instance.isRead(nid),
                 targetTab: 'roster',
               ),
@@ -779,17 +1139,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               rType == 'biometric_registration' ||
               rType == 'biometric_self_registration') {
             final nid = 'bio_${rid}_$statusStr';
-            if (NotificationPersistenceService.instance.isDeleted(nid)) continue;
+            if (NotificationPersistenceService.instance.isDeleted(nid)) {
+              continue;
+            }
 
             list.add(
               InAppNotificationModel(
                 id: nid,
-                title: isApproved ? 'تم اعتماد بصمة الوجه الذكية ✅' : 'تم رفض طلب البصمة ❌',
+                title: isApproved
+                    ? 'تم اعتماد بصمة الوجه الذكية ✅'
+                    : 'تم رفض طلب البصمة ❌',
                 body: isApproved
                     ? 'تم توثيق واعتماد بصمة وجهك الإلكترونية بنجاح في المنظومة.'
                     : 'تم رفض طلب اعتماد بصمة الوجه.',
-                type: isApproved ? NotificationType.approval : NotificationType.general,
-                timestamp: DateTime.tryParse(r['createdAt']?.toString() ?? '') ?? DateTime.now(),
+                type: isApproved
+                    ? NotificationType.approval
+                    : NotificationType.general,
+                timestamp:
+                    DateTime.tryParse(r['createdAt']?.toString() ?? '') ??
+                    DateTime.now(),
                 isRead: NotificationPersistenceService.instance.isRead(nid),
                 targetTab: 'biometric',
               ),
@@ -869,13 +1237,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         final notifTypeStr = sn['type']?.toString() ?? '';
 
         // 🛡️ حماية الصلاحيات: تنبيهات الساعات الإضافية ونسيان البريك لا تُعرض للموظف العادي مطلقاً
-        if (notifTypeStr == 'overtime_alert' || notifTypeStr == 'forgotten_break_alert') {
+        if (notifTypeStr == 'overtime_alert' ||
+            notifTypeStr == 'forgotten_break_alert') {
           if (!widget.user.isAdmin && !widget.user.isSuperAdmin) {
             continue;
           }
           final branchId = sn['branchId']?.toString() ?? '';
           final myBranch = widget.user.branchId ?? '';
-          if (!widget.user.isSuperAdmin && !widget.user.isMultiBranch && myBranch.isNotEmpty && branchId.isNotEmpty && myBranch != branchId) {
+          if (!widget.user.isSuperAdmin &&
+              !widget.user.isMultiBranch &&
+              myBranch.isNotEmpty &&
+              branchId.isNotEmpty &&
+              myBranch != branchId) {
             continue;
           }
         }
@@ -883,28 +1256,45 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         // فحص الاستهداف الصارم: إذا كان الإشعار موجهاً لشخص محدد، يجب أن يطابق المستخدم الحالي فقط
         bool isTargetMe = false;
         if (targetEmpId != null && targetEmpId.isNotEmpty) {
-          isTargetMe = (targetEmpId == widget.user.id || targetEmpId == widget.user.code);
+          isTargetMe =
+              (targetEmpId == widget.user.id ||
+              targetEmpId == widget.user.code);
         } else if (targetEmpCode != null && targetEmpCode.isNotEmpty) {
-          isTargetMe = (targetEmpCode == widget.user.id || targetEmpCode == widget.user.code);
-        } else if (empId != null && (empId == widget.user.id || empId == widget.user.code)) {
-          isTargetMe = (notifTypeStr != 'overtime_alert' && notifTypeStr != 'forgotten_break_alert');
-        } else if (targetRole == 'all' && notifTypeStr != 'overtime_alert' && notifTypeStr != 'forgotten_break_alert') {
+          isTargetMe =
+              (targetEmpCode == widget.user.id ||
+              targetEmpCode == widget.user.code);
+        } else if (((empId != null &&
+                    (empId == widget.user.id || empId == widget.user.code)) ||
+                (empCode != null && empCode == widget.user.code)) &&
+            notifTypeStr != 'overtime_alert' &&
+            notifTypeStr != 'forgotten_break_alert') {
+          isTargetMe = true;
+        } else if (targetRole == 'all' &&
+            notifTypeStr != 'overtime_alert' &&
+            notifTypeStr != 'forgotten_break_alert') {
           isTargetMe = true;
         }
 
         if (!isTargetMe) continue;
 
         final title = sn['title']?.toString() ?? 'إشعار إداري جديد 🔔';
-        final body = sn['message']?.toString() ?? sn['body']?.toString() ?? sn['text']?.toString() ?? '';
+        final body =
+            sn['message']?.toString() ??
+            sn['body']?.toString() ??
+            sn['text']?.toString() ??
+            '';
 
         NotificationType resolvedType = NotificationType.general;
         if (notifTypeStr.contains('bio') || notifTypeStr.contains('face')) {
           resolvedType = NotificationType.approval;
-        } else if (notifTypeStr.contains('penalty') || notifTypeStr.contains('warning')) {
+        } else if (notifTypeStr.contains('penalty') ||
+            notifTypeStr.contains('warning')) {
           resolvedType = NotificationType.penalty;
-        } else if (notifTypeStr.contains('salary') || notifTypeStr.contains('payroll')) {
+        } else if (notifTypeStr.contains('salary') ||
+            notifTypeStr.contains('payroll')) {
           resolvedType = NotificationType.salary;
-        } else if (notifTypeStr.contains('shift') || notifTypeStr.contains('roster')) {
+        } else if (notifTypeStr.contains('shift') ||
+            notifTypeStr.contains('roster')) {
           resolvedType = NotificationType.shift;
         }
 
@@ -914,9 +1304,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             title: title,
             body: body,
             type: resolvedType,
-            timestamp: DateTime.tryParse(sn['createdAt']?.toString() ?? sn['date']?.toString() ?? '') ??
+            timestamp:
+                DateTime.tryParse(
+                  sn['createdAt']?.toString() ?? sn['date']?.toString() ?? '',
+                ) ??
                 DateTime.now(),
-            isRead: NotificationPersistenceService.instance.isRead(nid) || sn['read'] == true,
+            isRead:
+                NotificationPersistenceService.instance.isRead(nid) ||
+                sn['read'] == true,
             targetTab: sn['targetTab']?.toString() ?? sn['action']?.toString(),
           ),
         );
@@ -941,18 +1336,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         if (NotificationPersistenceService.instance.isDeleted(nid)) continue;
 
         final isPermanent = sec['assignmentType'] == 'permanent_transfer';
-        final targetBranch = sec['targetBranchName']?.toString() ?? 'الفرع المحدد';
+        final targetBranch =
+            sec['targetBranchName']?.toString() ?? 'الفرع المحدد';
         final startD = sec['startDate']?.toString() ?? '';
 
         list.add(
           InAppNotificationModel(
             id: nid,
-            title: isPermanent ? 'قرار نقل دائم للفرع 🏢' : 'قرار انتداب فرع جديد 🔄',
+            title: isPermanent
+                ? 'قرار نقل دائم للفرع 🏢'
+                : 'قرار انتداب فرع جديد 🔄',
             body: isPermanent
                 ? 'صدر قرار إداري بنقلك نهائياً إلى $targetBranch اعتباراً من $startD.'
                 : 'صدر قرار إداري بانتدابك للعمل بـ $targetBranch اعتباراً من $startD وحتى ${sec['endDate'] ?? "إشعار آخر"}.',
             type: NotificationType.shift,
-            timestamp: DateTime.tryParse(sec['createdAt']?.toString() ?? '') ?? DateTime.now(),
+            timestamp:
+                DateTime.tryParse(sec['createdAt']?.toString() ?? '') ??
+                DateTime.now(),
             isRead: NotificationPersistenceService.instance.isRead(nid),
             targetTab: 'roster',
           ),
@@ -962,20 +1362,27 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     // 12. 💵 كشوف المرتبات ومسير الأجور المعتمدة
     for (final sal in snapshot.salaries) {
-      final sId = sal['id']?.toString() ?? sal['month']?.toString() ?? 'sal_${list.length}';
+      final sId =
+          sal['id']?.toString() ??
+          sal['month']?.toString() ??
+          'sal_${list.length}';
       final nid = 'sal_$sId';
       if (NotificationPersistenceService.instance.isDeleted(nid)) continue;
 
-      final netAmount = sal['netSalary'] ?? sal['totalNet'] ?? sal['amount'] ?? 0;
+      final netAmount =
+          sal['netSalary'] ?? sal['totalNet'] ?? sal['amount'] ?? 0;
       final mStr = sal['month']?.toString() ?? '';
 
       list.add(
         InAppNotificationModel(
           id: nid,
           title: 'اعتماد مسير الراتب الشهري 💰',
-          body: 'تم اعتماد مفردات راتبك لشهر $mStr بصافي مستحق: $netAmount ج.م.',
+          body:
+              'تم اعتماد مفردات راتبك لشهر $mStr بصافي مستحق: $netAmount ج.م.',
           type: NotificationType.salary,
-          timestamp: DateTime.tryParse(sal['createdAt']?.toString() ?? '') ?? DateTime.now(),
+          timestamp:
+              DateTime.tryParse(sal['createdAt']?.toString() ?? '') ??
+              DateTime.now(),
           isRead: NotificationPersistenceService.instance.isRead(nid),
           targetTab: 'salary',
         ),
@@ -1012,53 +1419,103 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   void _handleNotificationNavigation(String? targetTab) {
     if (targetTab == null) return;
+
+    final empState = ref.read(employeeDataProvider);
+    final orgSettings = empState.snapshot?.orgSettings;
+    final currentUser = _effectiveUser;
+    if (!MobilePermissionService.canAccess(
+      targetTab,
+      user: currentUser,
+      orgSettings: orgSettings,
+    )) {
+      AccessDeniedDialog.show(context, screenKey: targetTab);
+      return;
+    }
+
     switch (targetTab) {
       case 'leaves':
-        _navigate(CategoryRequestsScreen(category: 'leaves'));
+        _navigate(
+          CategoryRequestsScreen(category: 'leaves'),
+          screenKey: 'leaves',
+        );
         break;
       case 'permissions':
-        _navigate(CategoryRequestsScreen(category: 'permissions'));
+        _navigate(
+          CategoryRequestsScreen(category: 'permissions'),
+          screenKey: 'permissions',
+        );
         break;
       case 'loans':
-        _navigate(CategoryRequestsScreen(category: 'loans'));
+        _navigate(
+          CategoryRequestsScreen(category: 'loans'),
+          screenKey: 'loans',
+        );
         break;
       case 'swaps':
-        _navigate(CategoryRequestsScreen(category: 'swaps'));
+        _navigate(
+          CategoryRequestsScreen(category: 'swaps'),
+          screenKey: 'swaps',
+        );
         break;
       case 'missedPunches':
       case 'shift-adjustment':
-        _navigate(CategoryRequestsScreen(category: 'missedPunches'));
+        _navigate(
+          CategoryRequestsScreen(category: 'missedPunches'),
+          screenKey: 'missedPunches',
+        );
         break;
       case 'resignations':
       case 'resignation':
-        _navigate(CategoryRequestsScreen(category: 'resignations'));
+        _navigate(
+          CategoryRequestsScreen(category: 'resignations'),
+          screenKey: 'resignations',
+        );
         break;
       case 'penalties':
-        _navigate(const EmployeePenaltiesScreen());
+        _navigate(const EmployeePenaltiesScreen(), screenKey: 'penalties');
         break;
       case 'salary':
-        _navigate(const SalaryLedgerScreen());
+        _navigate(const SalaryLedgerScreen(), screenKey: 'salary');
         break;
       case 'adjustments':
-        _navigate(const EmployeeAdjustmentsScreen());
+        _navigate(const EmployeeAdjustmentsScreen(), screenKey: 'adjustments');
         break;
       case 'bylaws':
-        _navigate(const BylawsScreen());
+        _navigate(const BylawsScreen(), screenKey: 'bylaws');
         break;
       case 'evaluations':
-        _navigate(const EvaluationsScreen());
+        _navigate(const EvaluationsScreen(), screenKey: 'evaluations');
         break;
       case 'roster':
-        _navigate(const MonthlyRosterScreen());
+        _navigate(const MonthlyRosterScreen(), screenKey: 'roster');
         break;
       case 'biometric':
-        _navigate(const ElectronicBiometricsScreen());
+        _navigate(const ElectronicBiometricsScreen(), screenKey: 'biometrics');
         break;
     }
   }
 
   void _handleDrawerTabSelected(String tabId) {
     Navigator.pop(context); // إغلاق الدرج
+
+    if (tabId == 'check_update') {
+      _manualCheckAppUpdate();
+      return;
+    }
+
+    // 🛡️ فحص الصلاحيات اللحظي لشاشات القائمة الجانبية
+    final empState = ref.read(employeeDataProvider);
+    final orgSettings = empState.snapshot?.orgSettings;
+    final currentUser = _effectiveUser;
+    if (!MobilePermissionService.canAccess(
+      tabId,
+      user: currentUser,
+      orgSettings: orgSettings,
+    )) {
+      AccessDeniedDialog.show(context, screenKey: tabId);
+      return;
+    }
+
     setState(() => _activeTab = tabId);
 
     switch (tabId) {
@@ -1069,79 +1526,156 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         setState(() => _bottomNavIndex = 1);
         break;
       case 'roster':
-        _navigate(const MonthlyRosterScreen());
+        _navigate(const MonthlyRosterScreen(), screenKey: 'roster');
         break;
       case 'requests':
         setState(() => _bottomNavIndex = 2);
         break;
       case 'leaves':
-        _navigate(CategoryRequestsScreen(category: 'leaves'));
+        _navigate(
+          CategoryRequestsScreen(category: 'leaves'),
+          screenKey: 'leaves',
+        );
         break;
       case 'permissions':
-        _navigate(CategoryRequestsScreen(category: 'permissions'));
+        _navigate(
+          CategoryRequestsScreen(category: 'permissions'),
+          screenKey: 'permissions',
+        );
         break;
       case 'loans':
-        _navigate(CategoryRequestsScreen(category: 'loans'));
+        _navigate(
+          CategoryRequestsScreen(category: 'loans'),
+          screenKey: 'loans',
+        );
         break;
       case 'swaps':
-        _navigate(CategoryRequestsScreen(category: 'swaps'));
+        _navigate(
+          CategoryRequestsScreen(category: 'swaps'),
+          screenKey: 'swaps',
+        );
         break;
       case 'shift-adjustment':
-        _navigate(CategoryRequestsScreen(category: 'missedPunches'));
+        _navigate(
+          CategoryRequestsScreen(category: 'missedPunches'),
+          screenKey: 'missedPunches',
+        );
         break;
       case 'resignations':
-        _navigate(CategoryRequestsScreen(category: 'resignations'));
+        _navigate(
+          CategoryRequestsScreen(category: 'resignations'),
+          screenKey: 'resignations',
+        );
         break;
       case 'biometric':
-        _navigate(const ElectronicBiometricsScreen());
+        _navigate(const ElectronicBiometricsScreen(), screenKey: 'biometrics');
         break;
       case 'kiosk':
-        _navigate(const BiometricKioskScreen());
+        _navigate(const BiometricKioskScreen(), screenKey: 'kiosk');
         break;
       case 'salary':
         setState(() => _bottomNavIndex = 3);
         break;
       case 'adjustments':
-        _navigate(const EmployeeAdjustmentsScreen());
+        _navigate(const EmployeeAdjustmentsScreen(), screenKey: 'adjustments');
         break;
       case 'penalties':
-        _navigate(const EmployeePenaltiesScreen());
+        _navigate(const EmployeePenaltiesScreen(), screenKey: 'penalties');
         break;
       case 'bylaws':
-        _navigate(const BylawsScreen());
+        _navigate(const BylawsScreen(), screenKey: 'bylaws');
         break;
       case 'evaluations':
-        _navigate(const EvaluationsScreen());
+        _navigate(const EvaluationsScreen(), screenKey: 'evaluations');
         break;
       case 'addresses':
-        _navigate(const BranchDirectoryScreen());
+        _navigate(const BranchDirectoryScreen(), screenKey: 'branches');
         break;
       case 'profile':
         setState(() => _bottomNavIndex = 4);
         break;
       case 'settings':
-        _navigate(const AppSettingsScreen());
+        _navigate(const AppSettingsScreen(), screenKey: 'settings');
         break;
     }
   }
 
-  void _navigate(Widget screen) {
+  void _navigate(Widget screen, {String? screenKey}) {
+    if (screenKey != null) {
+      final empState = ref.read(employeeDataProvider);
+      final orgSettings = empState.snapshot?.orgSettings;
+      final currentUser = _effectiveUser;
+      if (!MobilePermissionService.canAccess(
+        screenKey,
+        user: currentUser,
+        orgSettings: orgSettings,
+      )) {
+        AccessDeniedDialog.show(context, screenKey: screenKey);
+        return;
+      }
+    }
     Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
   }
 
   void _handleLogout() async {
-    // إغلاق أي شاشات أو نوافذ فرعية والعودة للواجهة الرئيسية، ثم مسح الجلسة بيقين
-    if (_scaffoldKey.currentState?.isDrawerOpen == true) {
-      Navigator.of(context).pop();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.logout_rounded, color: Colors.redAccent, size: 22),
+            SizedBox(width: 8),
+            Text(
+              'تسجيل الخروج',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+            ),
+          ],
+        ),
+        content: const Text(
+          'هل أنت متأكد من تسجيل الخروج من البوابة؟ سيتم إنهاء الجلسة والعودة لبوابة الدخول.',
+          style: TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء', style: TextStyle(color: Colors.grey)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            child: const Text('تأكيد الخروج'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      if (_scaffoldKey.currentState?.isDrawerOpen == true) {
+        Navigator.of(context).pop();
+      }
+      ref.read(outstockWorkspaceProvider.notifier).reset();
+      await ref.read(authProvider.notifier).logout();
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (_) => AppAuthGate()),
+          (route) => false,
+        );
+      }
     }
-    Navigator.of(context).popUntil((route) => route.isFirst);
-    await ref.read(authProvider.notifier).logout();
   }
 
   @override
   Widget build(BuildContext context) {
     final themeSettings = ref.watch(themeSettingsProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final currentUser = _effectiveUser;
 
     // 🔔 المزامنة اللحظية للإشعار الدائم للوردية النشطة بالهاتف
     ref.listen<EmployeeDataState>(employeeDataProvider, (prev, next) {
@@ -1159,7 +1693,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           AppNotificationService.showOngoingShiftNotification(
             branchName:
                 snap.activeShiftBranchName ??
-                widget.user.branchName ??
+                currentUser.branchName ??
                 'الفرع المعتمد',
             startTime: startTime,
             isOnBreak: snap.isOnBreak,
@@ -1172,7 +1706,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final activeBranchName = _selectedBranchId.isEmpty
         ? 'جميع الفروع (شامل)'
-        : (widget.user.branches
+        : (currentUser.branches
               .firstWhere(
                 (b) => b.id == _selectedBranchId,
                 orElse: () => BranchModel(id: '', name: 'الفرع'),
@@ -1182,10 +1716,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     return Scaffold(
       key: _scaffoldKey,
       drawer: EnterpriseDrawer(
-        user: widget.user,
+        user: currentUser,
         activeTab: _activeTab,
         onTabSelected: _handleDrawerTabSelected,
         onLogout: _handleLogout,
+        orgSettings: ref.watch(employeeDataProvider).snapshot?.orgSettings,
       ),
       appBar: AppBar(
         leading: IconButton(
@@ -1278,7 +1813,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           ),
 
           // زر اختيار الفروع للموظفين متعددي الفروع
-          if (widget.user.isMultiBranch)
+          if (currentUser.isMultiBranch)
             TextButton.icon(
               onPressed: _showBranchSelector,
               style: TextButton.styleFrom(
@@ -1308,27 +1843,169 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       ),
       bottomNavigationBar: ModernBottomBar(
         currentIndex: _bottomNavIndex,
-        onIndexChanged: (idx) => setState(() => _bottomNavIndex = idx),
+        onIndexChanged: (idx) {
+          final empState = ref.read(employeeDataProvider);
+          final orgSettings = empState.snapshot?.orgSettings;
+          String? targetKey;
+          switch (idx) {
+            case 0:
+              targetKey = 'dashboard';
+              break;
+            case 1:
+              targetKey = 'shifts';
+              break;
+            case 2:
+              targetKey = 'requests';
+              break;
+            case 3:
+              targetKey = 'salary';
+              break;
+            case 4:
+              targetKey = 'profile';
+              break;
+          }
+          if (targetKey != null &&
+              !MobilePermissionService.canAccess(
+                targetKey,
+                user: currentUser,
+                orgSettings: orgSettings,
+              )) {
+            AccessDeniedDialog.show(context, screenKey: targetKey);
+            return;
+          }
+          setState(() => _bottomNavIndex = idx);
+        },
       ),
-      body: _buildCurrentView(),
+      body: Column(
+        children: [
+          const UpdateDownloadTopBar(),
+          Expanded(child: _buildCurrentView()),
+        ],
+      ),
     );
   }
 
   Widget _buildCurrentView() {
+    final empState = ref.watch(employeeDataProvider);
+    final orgSettings = empState.snapshot?.orgSettings;
+    final currentUser = _effectiveUser;
+
     switch (_bottomNavIndex) {
       case 0:
         return _buildHomeDashboard();
       case 1:
+        if (!MobilePermissionService.canAccess(
+          'shifts',
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+          return _buildAccessDeniedPlaceholder('shifts');
+        }
         return const AttendanceHistoryScreen();
       case 2:
+        if (!MobilePermissionService.canAccess(
+          'requests',
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+          return _buildAccessDeniedPlaceholder('requests');
+        }
         return const RequestsHubScreen();
       case 3:
+        if (!MobilePermissionService.canAccess(
+          'salary',
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+          return _buildAccessDeniedPlaceholder('salary');
+        }
         return const SalaryLedgerScreen();
       case 4:
-        return ProfileScreen(user: widget.user);
+        if (!MobilePermissionService.canAccess(
+          'profile',
+          user: currentUser,
+          orgSettings: orgSettings,
+        )) {
+          return _buildAccessDeniedPlaceholder('profile');
+        }
+        return ProfileScreen(user: currentUser);
       default:
         return _buildHomeDashboard();
     }
+  }
+
+  Widget _buildAccessDeniedPlaceholder(String screenKey) {
+    final title = MobilePermissionService.getScreenTitle(screenKey);
+    final icon = MobilePermissionService.getScreenIcon(screenKey);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: const Color(0xFFEF4444).withValues(alpha: 0.12),
+                border: Border.all(
+                  color: const Color(0xFFEF4444).withValues(alpha: 0.3),
+                ),
+              ),
+              child: Center(
+                child: Text(icon, style: const TextStyle(fontSize: 32)),
+              ),
+            ),
+            const SizedBox(height: 18),
+            const Text(
+              '⛔ هذه الصفحة غير متاحة لحسابك',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w900,
+                color: Color(0xFFDC2626),
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'تم تعطيل صلاحية الدخول إلى [$title] بواسطة الإدارة العليا.',
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: isDark
+                    ? const Color(0xFF9CA3AF)
+                    : const Color(0xFF64748B),
+                height: 1.4,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 20),
+            ElevatedButton.icon(
+              onPressed: () => setState(() => _bottomNavIndex = 0),
+              icon: const Icon(Icons.home_rounded, size: 18),
+              label: const Text(
+                'العودة للرئيسية',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF059669),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 12,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildHomeDashboard() {
@@ -1337,6 +2014,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final empState = ref.watch(employeeDataProvider);
     final snapshot = empState.snapshot;
+    final currentUser = _effectiveUser;
+    final activeBranchState = ref.watch(activeBranchFilterProvider);
+    final effectiveBranchId = activeBranchState.isAllBranches
+        ? ''
+        : activeBranchState.selectedBranchId;
+    if (_selectedBranchId != effectiveBranchId && currentUser.isMultiBranch) {
+      _selectedBranchId = effectiveBranchId;
+    }
 
     // 1. حساب ساعات العمل الفعلية المسجلة في الدورة المحاسبية المعتمدة بدقة تامة وبدون تراكم عشوائي
     final activeCycle =
@@ -1346,7 +2031,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     if (snapshot != null) {
       for (final rec in snapshot.attendanceRecords) {
-        if (activeCycle.containsDateStr(rec.date)) {
+        final matchesBranch =
+            _selectedBranchId.isEmpty ||
+            rec.branchId == _selectedBranchId ||
+            rec.branchName == _selectedBranchId;
+        if (matchesBranch && activeCycle.containsDateStr(rec.date)) {
           workedHours += rec.workedHours;
         }
       }
@@ -1354,13 +2043,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     // 2. رصيد الإجازات الفعلي
     final leaveBalanceDays =
-        snapshot?.user.annualLeaveBalance ?? widget.user.annualLeaveBalance;
+        snapshot?.user.annualLeaveBalance ?? currentUser.annualLeaveBalance;
 
     // 3. ساعات الأذونات المستهلكة في الدورة المحاسبية الحالية
     double usedPermissionHours = 0.0;
     if (snapshot != null) {
       for (final p in snapshot.permissions) {
-        if (activeCycle.containsDate(p.date) &&
+        final matchesBranch =
+            _selectedBranchId.isEmpty || p.branchId == _selectedBranchId;
+        if (matchesBranch &&
+            activeCycle.containsDate(p.date) &&
             p.status == RequestStatus.approved) {
           usedPermissionHours += p.hours;
         }
@@ -1371,7 +2063,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     double loanBalanceUsed = 0.0;
     if (snapshot != null) {
       for (final l in snapshot.loans) {
-        if (l.loanType == LoanType.medicine &&
+        final matchesBranch =
+            _selectedBranchId.isEmpty || l.branchId == _selectedBranchId;
+        if (matchesBranch &&
+            l.loanType == LoanType.medicine &&
             (l.status == RequestStatus.approved ||
                 l.status == RequestStatus.pending)) {
           loanBalanceUsed += l.amount;
@@ -1471,25 +2166,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           child: ClipOval(
                             child:
                                 ((snapshot?.user.fullPhotoUrl ??
-                                            widget.user.fullPhotoUrl) !=
+                                            currentUser.fullPhotoUrl) !=
                                         null &&
                                     (snapshot?.user.fullPhotoUrl ??
-                                            widget.user.fullPhotoUrl)!
+                                            currentUser.fullPhotoUrl)!
                                         .isNotEmpty)
                                 ? CachedNetworkImage(
                                     imageUrl:
                                         (snapshot?.user.fullPhotoUrl ??
-                                        widget.user.fullPhotoUrl)!,
+                                        currentUser.fullPhotoUrl)!,
                                     fit: BoxFit.cover,
                                     placeholder: (_, _) => CircleAvatar(
                                       backgroundColor:
                                           themeSettings.primaryColor,
                                       child: Text(
                                         (snapshot?.user.name ??
-                                                    widget.user.name)
+                                                    currentUser.name)
                                                 .isNotEmpty
                                             ? (snapshot?.user.name ??
-                                                  widget.user.name)[0]
+                                                  currentUser.name)[0]
                                             : 'أ',
                                         style: const TextStyle(
                                           color: Colors.white,
@@ -1503,10 +2198,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                           themeSettings.primaryColor,
                                       child: Text(
                                         (snapshot?.user.name ??
-                                                    widget.user.name)
+                                                    currentUser.name)
                                                 .isNotEmpty
                                             ? (snapshot?.user.name ??
-                                                  widget.user.name)[0]
+                                                  currentUser.name)[0]
                                             : 'أ',
                                         style: const TextStyle(
                                           color: Colors.white,
@@ -1519,10 +2214,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                 : CircleAvatar(
                                     backgroundColor: themeSettings.primaryColor,
                                     child: Text(
-                                      (snapshot?.user.name ?? widget.user.name)
+                                      (snapshot?.user.name ?? currentUser.name)
                                               .isNotEmpty
                                           ? (snapshot?.user.name ??
-                                                widget.user.name)[0]
+                                                currentUser.name)[0]
                                           : 'أ',
                                       style: const TextStyle(
                                         color: Colors.white,
@@ -1539,7 +2234,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                snapshot?.user.name ?? widget.user.name,
+                                snapshot?.user.name ?? currentUser.name,
                                 style: TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.bold,
@@ -1568,7 +2263,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                       ),
                                     ),
                                     child: Text(
-                                      '${widget.user.jobTitle} | كود: ${widget.user.code}',
+                                      '${currentUser.jobTitle} | كود: ${currentUser.code}',
                                       style: TextStyle(
                                         fontSize: 11,
                                         fontWeight: FontWeight.bold,
@@ -1620,22 +2315,55 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   const SizedBox(height: 16),
 
                   // ⏱️ بطاقة البصمة الحية للموظف وحاجز تقييد البصمة
-                  HeroClockInCard(
-                    isShiftActive: snapshot?.isShiftActive ?? false,
-                    isOnBreak: snapshot?.isOnBreak ?? false,
-                    isOffline: !NetworkConnectivityService.instance.isOnline,
-                    activeElapsedStr: _calculateElapsed(snapshot),
-                    permissions: widget.user.permissions,
-                    isMultiBranch: widget.user.isMultiBranch,
-                    activeBranches: widget.user.branches,
-                    selectedBranchId: _selectedBranchId,
-                    onBranchChanged: (bId) =>
-                        setState(() => _selectedBranchId = bId),
-                    onClockIn: _handleClockIn,
-                    onClockOut: _handleClockOut,
-                    onTakeBreak: _handleTakeBreak,
-                    onOpenBiometrics: () =>
-                        _navigate(const BiometricKioskScreen()),
+                  Builder(
+                    builder: (ctx) {
+                      final bool canAccessKiosk =
+                          MobilePermissionService.canAccess(
+                            'kiosk',
+                            user: currentUser,
+                            orgSettings: snapshot?.orgSettings,
+                          );
+                      return HeroClockInCard(
+                        isShiftActive: snapshot?.isShiftActive ?? false,
+                        isOnBreak: snapshot?.isOnBreak ?? false,
+                        isOffline:
+                            !NetworkConnectivityService.instance.isOnline,
+                        activeElapsedStr: _calculateElapsed(snapshot),
+                        activeElapsedNotifier: _elapsedNotifier,
+                        canAccessKiosk: canAccessKiosk,
+                        permissions: currentUser.permissions,
+                        isMultiBranch: currentUser.isMultiBranch,
+                        activeBranches: currentUser.branches,
+                        selectedBranchId: _selectedBranchId,
+                        onBranchChanged: (bId) {
+                          setState(() => _selectedBranchId = bId);
+                          final match = currentUser.branches.where(
+                            (b) => b.id == bId || b.code == bId,
+                          );
+                          final bName = match.isNotEmpty
+                              ? match.first.name
+                              : bId;
+                          if (bId.isEmpty) {
+                            ref
+                                .read(activeBranchFilterProvider.notifier)
+                                .selectAllBranches();
+                          } else {
+                            ref
+                                .read(activeBranchFilterProvider.notifier)
+                                .selectBranch(bId, bName);
+                          }
+                        },
+                        onClockIn: _handleClockIn,
+                        onClockOut: _handleClockOut,
+                        onTakeBreak: _handleTakeBreak,
+                        onOpenBiometrics: canAccessKiosk
+                            ? () => _navigate(
+                                const BiometricKioskScreen(),
+                                screenKey: 'kiosk',
+                              )
+                            : null,
+                      );
+                    },
                   ),
 
                   const SizedBox(height: 16),
@@ -1691,6 +2419,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     loanLimit: loanLimit,
                   ),
 
+                  // 🏢 تفصيل كل فرع على حدة عند اختيار "جميع الفروع (ملخص شامل)" للموظف متعدد الفروع
+                  if (_selectedBranchId.isEmpty &&
+                      currentUser.isMultiBranch &&
+                      currentUser.branches.length > 1) ...[
+                    const SizedBox(height: 16),
+                    _buildMultiBranchBreakdownSection(
+                      snapshot,
+                      currentUser,
+                      isDark,
+                      themeSettings,
+                      activeCycle,
+                    ),
+                  ],
+
                   const SizedBox(height: 16),
 
                   // 📅 شريط الورديات الأسبوعي التفاعلي
@@ -1700,24 +2442,343 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
                   // ⚡ شبكة الخدمات والطلبات السريعة (Bento Grid)
                   BentoActionGrid(
-                    permissions: widget.user.permissions,
-                    onApplyLeave: () =>
-                        _navigate(CategoryRequestsScreen(category: 'leaves')),
-                    onApplySwap: () =>
-                        _navigate(CategoryRequestsScreen(category: 'swaps')),
-                    onApplyLoan: () =>
-                        _navigate(CategoryRequestsScreen(category: 'loans')),
+                    permissions: currentUser.permissions,
+                    onApplyLeave: () => _navigate(
+                      CategoryRequestsScreen(category: 'leaves'),
+                      screenKey: 'leaves',
+                    ),
+                    onApplySwap: () => _navigate(
+                      CategoryRequestsScreen(category: 'swaps'),
+                      screenKey: 'swaps',
+                    ),
+                    onApplyLoan: () => _navigate(
+                      CategoryRequestsScreen(category: 'loans'),
+                      screenKey: 'loans',
+                    ),
                     onMissedPunch: () => _navigate(
                       CategoryRequestsScreen(category: 'missedPunches'),
+                      screenKey: 'missedPunches',
                     ),
-                    onViewSalary: () => setState(() => _bottomNavIndex = 3),
-                    onViewBylaws: () => _navigate(const BylawsScreen()),
+                    onViewSalary: () {
+                      final empState = ref.read(employeeDataProvider);
+                      final orgSettings = empState.snapshot?.orgSettings;
+                      if (!MobilePermissionService.canAccess(
+                        'salary',
+                        user: currentUser,
+                        orgSettings: orgSettings,
+                      )) {
+                        AccessDeniedDialog.show(context, screenKey: 'salary');
+                        return;
+                      }
+                      setState(() => _bottomNavIndex = 3);
+                    },
+                    onViewBylaws: () =>
+                        _navigate(const BylawsScreen(), screenKey: 'bylaws'),
                   ),
 
                   const SizedBox(height: 30),
                 ],
               ),
             ),
+    );
+  }
+
+  /// 🏢 بطاقة تفصيل بيانات كل فرع على حدة للموظف متعدد الفروع عند اختيار "جميع الفروع"
+  Widget _buildMultiBranchBreakdownSection(
+    dynamic snapshot,
+    UserModel currentUser,
+    bool isDark,
+    dynamic themeSettings,
+    dynamic activeCycle,
+  ) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E293B) : Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.2 : 0.04),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(
+                  Icons.account_tree_rounded,
+                  color: AppColors.primary,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'تفاصيل كل فرع على حدة (موزعة ومقسمة)',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '${currentUser.branches.length} فروع نشطة',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'حصر ساعات الدوام، الورديات، والطلبات المقدمة مقسمة لكل فرع:',
+            style: TextStyle(
+              fontSize: 11,
+              color: isDark ? Colors.grey : const Color(0xFF64748B),
+            ),
+          ),
+          const SizedBox(height: 12),
+          ...currentUser.branches.map((branch) {
+            double bHours = 0.0;
+            if (snapshot != null) {
+              try {
+                for (final rec in snapshot.attendanceRecords) {
+                  final matchesBranch =
+                      rec.branchId == branch.id ||
+                      rec.branchName == branch.name;
+                  if (matchesBranch &&
+                      activeCycle != null &&
+                      activeCycle.containsDateStr(rec.date)) {
+                    bHours += rec.workedHours;
+                  }
+                }
+              } catch (_) {}
+            }
+
+            int bShifts = 0;
+            if (snapshot != null) {
+              try {
+                bShifts = snapshot.shifts
+                    .where(
+                      (s) =>
+                          s.branchId == branch.id ||
+                          s.branchName == branch.name,
+                    )
+                    .length;
+              } catch (_) {}
+            }
+
+            int bLeaves = 0;
+            if (snapshot != null) {
+              try {
+                bLeaves = snapshot.leaves
+                    .where((l) => l.branchId == branch.id)
+                    .length;
+              } catch (_) {}
+            }
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? Colors.black.withValues(alpha: 0.25)
+                    : const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: isDark ? Colors.white10 : const Color(0xFFE2E8F0),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.storefront_rounded,
+                            size: 16,
+                            color: AppColors.primary,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            branch.name,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                      InkWell(
+                        onTap: () {
+                          setState(() => _selectedBranchId = branch.id);
+                          ref
+                              .read(activeBranchFilterProvider.notifier)
+                              .selectBranch(branch.id, branch.name);
+                        },
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.primary.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                'تصفية هذا الفرع 🔍',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF1E293B)
+                                : Colors.white,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'ساعات العمل',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  color: Colors.grey,
+                                ),
+                              ),
+                              Text(
+                                '${bHours.toStringAsFixed(1)} ساعة',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF1E293B)
+                                : Colors.white,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'الورديات',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  color: Colors.grey,
+                                ),
+                              ),
+                              Text(
+                                '$bShifts وردية',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.accentCyan,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF1E293B)
+                                : Colors.white,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'طلبات الفرع',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  color: Colors.grey,
+                                ),
+                              ),
+                              Text(
+                                '$bLeaves طلب',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.warning,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
     );
   }
 }

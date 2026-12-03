@@ -1,10 +1,30 @@
-import React from 'react';
-import { AlertOctagon, MessageSquare, LogOut, Clock, ShieldAlert } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { AlertOctagon, MessageSquare, LogOut } from 'lucide-react';
+import { API_BASE_URL } from '../../utils/apiClient';
 
 export default function AdminSuspensionView({ reason, customMessage, onLogout }) {
+  const [supportPhone, setSupportPhone] = useState('201080739315');
+
+  useEffect(() => {
+    fetch(`${API_BASE_URL}/system/payment-methods`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.success && Array.isArray(data.payment_methods)) {
+          const withPhone = data.payment_methods.find(
+            (pm) => pm?.enabled !== false && /^\+?\d{10,15}$/.test(String(pm.account || '').replace(/[\s-]/g, ''))
+          );
+          if (withPhone) {
+            const digits = String(withPhone.account).replace(/\D/g, '');
+            setSupportPhone(digits.startsWith('01') ? `2${digits}` : digits);
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const contactWhatsApp = () => {
     const text = encodeURIComponent('السلام عليكم ورحمة الله، تم إيقاف حساب شركتنا في المنظومة، وأود سداد الاشتراك وتجديد الحساب وتفعيله فوراً.');
-    window.open(`https://api.whatsapp.com/send?phone=201000000000&text=${text}`, '_blank');
+    window.open(`https://api.whatsapp.com/send?phone=${supportPhone}&text=${text}`, '_blank');
   };
 
   return (

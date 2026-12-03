@@ -17,7 +17,10 @@ export default function BranchSimultaneousOvertimeCard({
     return null;
   }
 
-  const totalOtHours = simultaneousOvertimeList.reduce((acc, c) => acc + (Number(c.overtimeHours) || 0), 0);
+  const totalOtHours = simultaneousOvertimeList.reduce(
+    (acc, c) => acc + (Number(c.chargeableOvertimeHours ?? c.overtimeHours) || 0),
+    0
+  );
   const totalCost = simultaneousOvertimeList.reduce((acc, c) => acc + (Number(c.financialCostEstimate) || 0), 0);
 
   return (
@@ -59,9 +62,9 @@ export default function BranchSimultaneousOvertimeCard({
             <AlertTriangle size={20} />
           </div>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#92400e' }}>
-                رصد ساعات إضافية متزامنة في وجود زملاء بالفرع ({simultaneousOvertimeList.length} حالات)
+                تداخل إضافي أو خارج الروستر لنفس الوظيفة فقط — مع استثناء مدير الفرع ({simultaneousOvertimeList.length} حالات)
               </h4>
               <span
                 style={{
@@ -74,7 +77,20 @@ export default function BranchSimultaneousOvertimeCard({
                   fontWeight: 800
                 }}
               >
-                تنبيه تشغيلي ومالي
+                نفس الوظيفة فقط
+              </span>
+              <span
+                style={{
+                  background: '#e0f2fe',
+                  color: '#0369a1',
+                  border: '1px solid #7dd3fc',
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  fontSize: '11px',
+                  fontWeight: 800
+                }}
+              >
+                🛡️ مدير الفرع مستثنى
               </span>
               {graceMinutes > 0 && (
                 <span
@@ -93,7 +109,7 @@ export default function BranchSimultaneousOvertimeCard({
               )}
             </div>
             <p style={{ margin: '2px 0 0 0', fontSize: '12.5px', color: '#b45309' }}>
-              تم رصد تسجيل ساعات إضافية لموظفين بينما كان هناك زملاء آخرون على رأس العمل بنفس الفرع {graceMinutes > 0 ? `(مع استبعاد تداخلات تسليم وتسلم الوردية أقل من ${graceMinutes} دقيقة)` : ''}
+              يتم القياس مقابل الجدول الشهري المعتمد (Monthly Roster) وبالمقارنة مع زملاء نفس الوظيفة فقط — مع استثناء مدير الفرع والتداخلات المجدولة مسبقاً {graceMinutes > 0 ? `(واستبعاد تسليم الوردية ≤ ${graceMinutes} دقيقة)` : ''}
             </p>
           </div>
         </div>
@@ -128,99 +144,124 @@ export default function BranchSimultaneousOvertimeCard({
       {isExpanded && (
         <div style={{ marginTop: '14px', borderTop: '1px solid #fde68a', paddingTop: '14px' }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '12px' }}>
-            {simultaneousOvertimeList.map((item, idx) => (
-              <div
-                key={item.shiftId || idx}
-                style={{
-                  background: '#ffffff',
-                  border: '1px solid #fcd34d',
-                  borderRadius: '10px',
-                  padding: '12px 14px',
-                  boxShadow: '0 1px 2px rgba(0,0,0,0.02)'
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                  <div style={{ fontWeight: 800, color: '#0f172a', fontSize: '13.5px' }}>
-                    {item.employeeName}
-                    <span style={{ fontSize: '11px', color: '#64748b', marginRight: '6px', fontWeight: 600 }}>
-                      ({item.employeeRole})
-                    </span>
-                  </div>
-                  <span
-                    style={{
-                      background: '#fff7ed',
-                      color: '#c2410c',
-                      border: '1px solid #ffedd5',
-                      padding: '2px 8px',
-                      borderRadius: '8px',
-                      fontSize: '11.5px',
-                      fontWeight: 800
-                    }}
-                  >
-                    +{item.overtimeHours} س إضافي
-                  </span>
-                </div>
-
-                <div style={{ fontSize: '12px', color: '#475569', marginBottom: '6px' }}>
-                  <strong>فترة الإضافي المسجلة:</strong> من {item.otStartTime} إلى {item.otEndTime}
-                </div>
-
-                {/* قائمة الزملاء المتواجدين في نفس الوقت */}
+            {simultaneousOvertimeList.map((item, idx) => {
+              const isRosterDeviation = item.overlapKind === 'unplanned_roster_deviation';
+              const displayHours = Number(item.chargeableOvertimeHours ?? item.overtimeHours) || 0;
+              return (
                 <div
+                  key={item.shiftId || idx}
                   style={{
-                    background: '#f8fafc',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: '8px',
-                    padding: '8px 10px',
-                    fontSize: '11.5px',
-                    color: '#334155'
+                    background: '#ffffff',
+                    border: '1px solid #fcd34d',
+                    borderRadius: '10px',
+                    padding: '12px 14px',
+                    boxShadow: '0 1px 2px rgba(0,0,0,0.02)'
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700, color: '#0369a1', marginBottom: '4px' }}>
-                    <Users size={13} />
-                    <span>الزملاء المتواجدون بالفرع في نفس الفترة ({item.simultaneousColleaguesCount}):</span>
-                  </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                    {item.simultaneousColleagues.map((colleague) => (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px', flexWrap: 'wrap' }}>
+                    <div style={{ fontWeight: 800, color: '#0f172a', fontSize: '13.5px' }}>
+                      {item.employeeName}
+                      <span style={{ fontSize: '11px', color: '#64748b', marginRight: '6px', fontWeight: 600 }}>
+                        ({item.roleGroupLabel || item.employeeRole})
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                       <span
-                        key={colleague.id}
                         style={{
-                          background: '#ffffff',
-                          border: '1px solid #cbd5e1',
+                          background: isRosterDeviation ? '#fef2f2' : '#fff7ed',
+                          color: isRosterDeviation ? '#b91c1c' : '#c2410c',
+                          border: `1px solid ${isRosterDeviation ? '#fecaca' : '#fed7aa'}`,
                           padding: '2px 8px',
-                          borderRadius: '6px',
+                          borderRadius: '8px',
                           fontSize: '11px',
-                          fontWeight: 700,
-                          color: '#1e293b'
+                          fontWeight: 800
                         }}
                       >
-                        {colleague.name} ({colleague.role}) - تداخل {colleague.overlapHoursFormatted} س
+                        {isRosterDeviation ? 'خارج الروستر المجدول' : 'إضافي متزامن'}
                       </span>
-                    ))}
+                      <span
+                        style={{
+                          background: '#fff7ed',
+                          color: '#c2410c',
+                          border: '1px solid #ffedd5',
+                          padding: '2px 8px',
+                          borderRadius: '8px',
+                          fontSize: '11.5px',
+                          fontWeight: 800
+                        }}
+                      >
+                        +{displayHours} س
+                      </span>
+                    </div>
+                  </div>
+
+                  <div style={{ fontSize: '12px', color: '#475569', marginBottom: '4px', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                    <span>
+                      <strong>نطاق التداخل:</strong> من {item.otStartTime} إلى {item.otEndTime}
+                    </span>
+                    <span style={{ background: '#f1f5f9', color: '#334155', padding: '1px 7px', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }}>
+                      📅 الروستر: {item.rosterScheduledLabel || 'بدون جدول شهري'}
+                    </span>
+                  </div>
+
+                  {/* قائمة الزملاء المتواجدين في نفس الوظيفة ونفس الوقت */}
+                  <div
+                    style={{
+                      background: '#f8fafc',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: '8px',
+                      padding: '8px 10px',
+                      fontSize: '11.5px',
+                      color: '#334155',
+                      marginTop: '6px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700, color: '#0369a1', marginBottom: '4px' }}>
+                      <Users size={13} />
+                      <span>زملاء نفس الوظيفة المتواجدون بنفس الفترة ({item.simultaneousColleaguesCount}):</span>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                      {item.simultaneousColleagues.map((colleague) => (
+                        <span
+                          key={colleague.id}
+                          style={{
+                            background: '#ffffff',
+                            border: '1px solid #cbd5e1',
+                            padding: '2px 8px',
+                            borderRadius: '6px',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                            color: '#1e293b'
+                          }}
+                        >
+                          {colleague.name} ({colleague.role}) - تداخل {colleague.overlapHoursFormatted} س
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* التكلفة التقديرية */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginTop: '8px',
+                      fontSize: '11.5px',
+                      color: '#64748b'
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <DollarSign size={13} color="#059669" />
+                      التكلفة التقديرية للتداخل:
+                    </span>
+                    <strong style={{ color: '#0f172a', direction: 'ltr' }}>
+                      {Math.round(Number(item.financialCostEstimate) || 0).toLocaleString('ar-EG')} {currency}
+                    </strong>
                   </div>
                 </div>
-
-                {/* التكلفة التقديرية */}
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    marginTop: '8px',
-                    fontSize: '11.5px',
-                    color: '#64748b'
-                  }}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <DollarSign size={13} color="#059669" />
-                    تكلفة الساعات الإضافية:
-                  </span>
-                  <strong style={{ color: '#0f172a', direction: 'ltr' }}>
-                    {item.financialCostEstimate.toLocaleString('ar-EG')} {currency}
-                  </strong>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* توصية ذكية للترشيد */}
@@ -240,7 +281,7 @@ export default function BranchSimultaneousOvertimeCard({
           >
             <Lightbulb size={16} color="#15803d" />
             <span>
-              <strong>توصية الإدارة الذكية:</strong> يمكن توفير ما يصل إلى {totalCost.toLocaleString('ar-EG')} {currency} عبر تعديل مواعيد الورديات أو إلزام الفرع بعدم تشغيل إضافي عند تواجد صيدلي آخر متاح.
+              <strong>توصية الإدارة الذكية:</strong> يمكن توفير ما يصل إلى {Math.round(totalCost).toLocaleString('ar-EG')} {currency} عبر مطابقة الحضور مع الجدول الشهري المعتمد ومنع التداخل غير المخطط ضمن نفس الوظيفة.
             </span>
           </div>
         </div>

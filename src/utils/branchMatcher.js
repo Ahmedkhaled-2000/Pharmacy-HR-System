@@ -197,3 +197,38 @@ export function calculateRatesAndSalaries(input = {}) {
     workDaysPerMonth: days
   };
 }
+
+/**
+ * استخراج الراتب التعاقدي الفعلي للفرع مع تطبيق قاعدة الوراثة من الفرع الأساسي:
+ * إذا كان الراتب بالفرع الثانوي 0 أو فارغاً ولم يُحدد بـ explicitZeroSalary: true، يرث الراتب من الفرع الأساسي/الموظف.
+ */
+export function resolveEffectiveBranchSalary(branchDetail, emp) {
+  const empFallbackSalary = parseFloat(emp?.salary) || 0;
+  if (!branchDetail) {
+    return { salary: empFallbackSalary, inheritedPrimarySalary: false };
+  }
+  const rawBranchSalary = parseFloat(branchDetail.salary);
+  const inheritedPrimarySalary = Boolean(
+    !branchDetail.explicitZeroSalary &&
+    (!rawBranchSalary || rawBranchSalary <= 0) &&
+    empFallbackSalary > 0
+  );
+  const salary = inheritedPrimarySalary ? empFallbackSalary : (rawBranchSalary || 0);
+  return { salary, inheritedPrimarySalary };
+}
+
+/**
+ * البحث المرن في summary.perBranch عن بيانات فرع محدد (يدعم تطابق المعرفات المتباينة)
+ */
+export function findBranchSummaryEntry(perBranch, targetBranchId) {
+  if (!perBranch || !targetBranchId) return null;
+  if (perBranch[targetBranchId]) return perBranch[targetBranchId];
+  const targetStr = String(targetBranchId);
+  if (perBranch[targetStr]) return perBranch[targetStr];
+  for (const [bKey, val] of Object.entries(perBranch)) {
+    if (isBranchMatch(targetBranchId, { id: bKey, branchId: bKey })) {
+      return val;
+    }
+  }
+  return null;
+}

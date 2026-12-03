@@ -141,6 +141,7 @@ class FalconHealthAuditor {
       'stock-manager.js',
       'biometric-manager.js',
       'backup-engine.js',
+      'loans-settlement-core.js',
       'payroll-loans-daemon.js',
       'whatsapp-server.js',
       'error-sentinel.js'
@@ -611,8 +612,8 @@ class FalconHealthAuditor {
         top3.map((iss, i) => ` ${i + 1}. [${iss.severity}] ${iss.description}`).join('\n') + '\n';
     }
 
-    const hostUrl = process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io';
-    const link = `${hostUrl}/#/developer/telemetry?tab=audits`;
+    const hostUrl = (process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io').replace(/\/+$/, '');
+    const link = `${hostUrl}/developer?tab=telemetry&sub=audits`;
 
     return (
       `🦅 *[تقرير الفحص الشامل للأكواد والمخططات - الصقر السيادي]* 🦅\n` +

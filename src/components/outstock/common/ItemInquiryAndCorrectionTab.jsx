@@ -58,6 +58,7 @@ import ProcurementReplyModal from './ProcurementReplyModal';
 import OutstockConfirmModal from './OutstockConfirmModal';
 import { printInquiryReceipt } from '../../../utils/printInquiryReceipt';
 import { useDeliveryZones } from '../../../utils/deliveryZonesService';
+import { getOutstockItemTypeMeta } from '../../../utils/outstockItemTypeHelper';
 
 /**
  * ItemInquiryAndCorrectionTab.jsx
@@ -1188,19 +1189,24 @@ export default function ItemInquiryAndCorrectionTab({
                       {/* الصنف */}
                       <td style={{ padding: '12px 16px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px' }}>
-                          <span
-                            style={{
-                              fontSize: '11px',
-                              fontWeight: '800',
-                              padding: '2px 7px',
-                              borderRadius: '6px',
-                              background: reqItem.item_type === 'cosmetics' ? '#fdf2f8' : '#eff6ff',
-                              color: reqItem.item_type === 'cosmetics' ? '#db2777' : '#0284c7',
-                              border: reqItem.item_type === 'cosmetics' ? '1px solid #fbcfe8' : '1px solid #bfdbfe'
-                            }}
-                          >
-                            {reqItem.item_type === 'cosmetics' ? '💄 تجميل' : '💊 دواء'}
-                          </span>
+                          {(() => {
+                            const tm = getOutstockItemTypeMeta(reqItem.item_type);
+                            return (
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  fontWeight: '800',
+                                  padding: '2px 7px',
+                                  borderRadius: '6px',
+                                  background: tm.bg,
+                                  color: tm.color,
+                                  border: `1px solid ${tm.border}`
+                                }}
+                              >
+                                {tm.badgeLabel}
+                              </span>
+                            );
+                          })()}
                           {reqItem.requested_quantity && (
                             <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 'bold' }}>
                               (الكمية: {reqItem.requested_quantity} {reqItem.requested_unit === 'strip' ? 'شريط' : (reqItem.requested_unit === 'pack' ? 'علبة' : reqItem.requested_unit || 'وحدة')})
@@ -1804,6 +1810,49 @@ export default function ItemInquiryAndCorrectionTab({
 
                       <button
                         type="button"
+                        onClick={() => setItemType('medical_supplies')}
+                        style={{
+                          padding: '9px 12px',
+                          borderRadius: '9px',
+                          fontSize: '12px',
+                          fontWeight: '800',
+                          cursor: 'pointer',
+                          border: itemType === 'medical_supplies' ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                          background: itemType === 'medical_supplies' ? '#e0f2fe' : '#f8fafc',
+                          color: itemType === 'medical_supplies' ? '#0369a1' : '#475569',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <span>مستلزمات طبية 🩺</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setItemType('paperwork')}
+                        style={{
+                          padding: '9px 12px',
+                          borderRadius: '9px',
+                          fontSize: '12px',
+                          fontWeight: '800',
+                          cursor: 'pointer',
+                          border: itemType === 'paperwork' ? '2px solid #d97706' : '1px solid #cbd5e1',
+                          background: itemType === 'paperwork' ? '#fffbeb' : '#f8fafc',
+                          color: itemType === 'paperwork' ? '#b45309' : '#475569',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <FileText size={16} color={itemType === 'paperwork' ? '#d97706' : '#64748b'} />
+                        <span>ورقيات 📄</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setItemType('cosmetics')}
                         style={{
                           padding: '9px 12px',
@@ -2037,7 +2086,47 @@ export default function ItemInquiryAndCorrectionTab({
                       }}
                     >
                       <Pill size={16} color={itemType === 'medication' ? '#b45309' : '#64748b'} />
-                      <span>صنف دوائي (كارتة أدوية) 💊</span>
+                      <span>صنف دوائي 💊</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setItemType('medical_supplies')}
+                      style={{
+                        padding: '9px 12px',
+                        borderRadius: '9px',
+                        fontSize: '12px',
+                        fontWeight: '800',
+                        cursor: 'pointer',
+                        border: itemType === 'medical_supplies' ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                        background: itemType === 'medical_supplies' ? '#e0f2fe' : '#f8fafc',
+                        color: itemType === 'medical_supplies' ? '#0369a1' : '#475569',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <span>مستلزمات طبية 🩺</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setItemType('paperwork')}
+                      style={{
+                        padding: '9px 12px',
+                        borderRadius: '9px',
+                        fontSize: '12px',
+                        fontWeight: '800',
+                        cursor: 'pointer',
+                        border: itemType === 'paperwork' ? '2px solid #d97706' : '1px solid #cbd5e1',
+                        background: itemType === 'paperwork' ? '#fffbeb' : '#f8fafc',
+                        color: itemType === 'paperwork' ? '#b45309' : '#475569',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <span>ورقيات 📄</span>
                     </button>
                     <button
                       type="button"
@@ -2238,8 +2327,8 @@ export default function ItemInquiryAndCorrectionTab({
               {/* ══════════════════════════════════════════════════════════════ */}
               {newRequestType === 'new_item' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                  {/* تبويب التصنيف: دواء أو تجميل */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  {/* تبويب التصنيف: دواء أو مستلزمات طبية أو تجميل */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px' }}>
                     <button
                       type="button"
                       onClick={() => {
@@ -2249,7 +2338,7 @@ export default function ItemInquiryAndCorrectionTab({
                       style={{
                         padding: '10px 14px',
                         borderRadius: '10px',
-                        fontSize: '12.5px',
+                        fontSize: '12px',
                         fontWeight: '800',
                         cursor: 'pointer',
                         border: itemType === 'medication' ? '2px solid #059669' : '1px solid #cbd5e1',
@@ -2262,7 +2351,53 @@ export default function ItemInquiryAndCorrectionTab({
                       }}
                     >
                       <Pill size={16} color={itemType === 'medication' ? '#059669' : '#64748b'} />
-                      <span>صنف دوائي (كارتة أدوية) 💊</span>
+                      <span>صنف دوائي 💊</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setItemType('medical_supplies');
+                        setNewItemCard({ ...newItemCard, item_type: 'medical_supplies', department: 'مستلزمات طبية', category: 'المستلزمات الطبية' });
+                      }}
+                      style={{
+                        padding: '10px 14px',
+                        borderRadius: '10px',
+                        fontSize: '12px',
+                        fontWeight: '800',
+                        cursor: 'pointer',
+                        border: itemType === 'medical_supplies' ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                        background: itemType === 'medical_supplies' ? '#e0f2fe' : '#f8fafc',
+                        color: itemType === 'medical_supplies' ? '#0369a1' : '#475569',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <span>مستلزمات طبية 🩺</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setItemType('paperwork');
+                        setNewItemCard({ ...newItemCard, item_type: 'paperwork', department: 'ورقيات', category: 'الورقيات والمطبوعات' });
+                      }}
+                      style={{
+                        padding: '10px 14px',
+                        borderRadius: '10px',
+                        fontSize: '12px',
+                        fontWeight: '800',
+                        cursor: 'pointer',
+                        border: itemType === 'paperwork' ? '2px solid #d97706' : '1px solid #cbd5e1',
+                        background: itemType === 'paperwork' ? '#fffbeb' : '#f8fafc',
+                        color: itemType === 'paperwork' ? '#b45309' : '#475569',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <span>ورقيات 📄</span>
                     </button>
                     <button
                       type="button"

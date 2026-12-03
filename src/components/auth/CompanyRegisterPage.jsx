@@ -31,19 +31,25 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
     owner_username: '',
     owner_password: '',
     plan_id: 'pro',
+    duration_months: 1,
     selected_modules: ['dashboard', 'branches', 'biometrics', 'payroll', 'requests', 'income_expenses', 'whatsapp_center'],
     discount_code: '',
     payment_method: 'instapay',
+    transaction_reference: '',
     payment_proof_url: ''
   });
 
   const [modules, setModules] = useState([]);
   const [plans, setPlans] = useState([]);
+  const [paymentMethods, setPaymentMethods] = useState([]);
+  const [receiptFileName, setReceiptFileName] = useState('');
   const [discountInfo, setDiscountInfo] = useState(null);
   const [isValidatingCode, setIsValidatingCode] = useState(false);
   const [discountError, setDiscountError] = useState('');
 
-  // Fetch catalog & plans
+  const PLAN_PRICE_FALLBACK = { starter: 450, pro: 850, enterprise: 1450 };
+
+  // Fetch catalog, plans & official payment methods
   useEffect(() => {
     fetch(`${API_BASE_URL}/developer/modules`)
       .then(r => r.json())
@@ -52,7 +58,23 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
 
     fetch(`${API_BASE_URL}/developer/plans`)
       .then(r => r.json())
-      .then(d => { if (d.plans) setPlans(d.plans); })
+      .then(d => {
+        if (d.plans) {
+          setPlans(d.plans.map(p => ({
+            ...p,
+            base_price: (parseFloat(p.base_price) || 0) > 0 ? parseFloat(p.base_price) : (PLAN_PRICE_FALLBACK[p.id] || 0)
+          })));
+        }
+      })
+      .catch(() => {});
+
+    fetch(`${API_BASE_URL}/system/payment-methods`)
+      .then(r => r.json())
+      .then(d => {
+        if (d?.success && Array.isArray(d.payment_methods)) {
+          setPaymentMethods(d.payment_methods.filter(pm => pm && pm.enabled !== false));
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -60,7 +82,8 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
   const baseMonthlyPrice = useMemo(() => {
     if (formData.plan_id !== 'custom') {
       const p = plans.find(item => item.id === formData.plan_id);
-      if (p) return parseFloat(p.base_price) || 0;
+      if (p) return parseFloat(p.base_price) || PLAN_PRICE_FALLBACK[p.id] || 0;
+      return PLAN_PRICE_FALLBACK[formData.plan_id] || 850;
     }
     // Custom calculation by pages
     return formData.selected_modules.reduce((sum, modId) => {
@@ -70,18 +93,19 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
   }, [formData.plan_id, formData.selected_modules, plans, modules]);
 
   // Calculate Discount
+  const totalBaseAmount = baseMonthlyPrice * (Number(formData.duration_months) || 1);
   const calculatedDiscount = useMemo(() => {
     if (!discountInfo) return 0;
     let disc = 0;
     if (discountInfo.discount_type === 'percentage') {
-      disc = (baseMonthlyPrice * (parseFloat(discountInfo.discount_value) || 0)) / 100;
+      disc = (totalBaseAmount * (parseFloat(discountInfo.discount_value) || 0)) / 100;
     } else {
       disc = parseFloat(discountInfo.discount_value) || 0;
     }
-    return Math.min(disc, baseMonthlyPrice);
-  }, [discountInfo, baseMonthlyPrice]);
+    return Math.min(disc, totalBaseAmount);
+  }, [discountInfo, totalBaseAmount]);
 
-  const netMonthlyPrice = Math.max(0, baseMonthlyPrice - calculatedDiscount);
+  const netMonthlyPrice = Math.max(0, totalBaseAmount - calculatedDiscount);
 
   // Handle plan select
   const handleSelectPlan = (plan) => {
@@ -155,11 +179,17 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...formData,
-          calculated_amount: baseMonthlyPrice
+          months: formData.duration_months || 1,
+          calculated_amount: totalBaseAmount
         })
       });
       const data = await res.json();
       if (data.success) {
+        if (data.pending_verification) {
+          showToast?.('تم تسجيل المؤسسة وإرسال إيصال الدفع للمراجعة الفورية! سيتم تفعيل الاشتراك فور التأكيد.');
+          onBackToLogin?.();
+          return;
+        }
         showToast?.('🎉 تم تسجيل شركتك بنجاح! مرحباً بك في المنظومة.');
         if (data.token) {
           localStorage.setItem('app_auth_token', data.token);
@@ -574,8 +604,8 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
               marginBottom: '20px'
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: '13.5px', color: '#94a3b8' }}>
-                <span>قيمة الاشتراك الشهري الأساسي:</span>
-                <span>{baseMonthlyPrice} ج.م</span>
+                <span>قيمة الاشتراك الأساسي ({formData.duration_months} شهر × {baseMonthlyPrice} ج.م):</span>
+                <span>{totalBaseAmount} ج.م</span>
               </div>
 
               {calculatedDiscount > 0 && (
@@ -586,24 +616,129 @@ export default function CompanyRegisterPage({ onLoginSuccess, onBackToLogin, sho
               )}
 
               <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 0 4px', fontSize: '18px', fontWeight: 900, color: '#ffffff', borderTop: '1px solid rgba(255,255,255,0.1)' }}>
-                <span>الإجمالي المستحق للشهر الأول:</span>
+                <span>الإجمالي المستحق للتعاقد:</span>
                 <span style={{ color: '#10b981', fontSize: '22px' }}>{netMonthlyPrice} ج.م</span>
               </div>
             </div>
 
-            {/* Payment Methods & Instructions */}
+            {/* Duration, Payment Methods & Receipt Upload */}
             <div style={{
-              background: 'rgba(30, 41, 59, 0.4)',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
+              background: 'rgba(30, 41, 59, 0.45)',
+              border: '1px solid rgba(255, 255, 255, 0.1)',
               borderRadius: '16px',
               padding: '18px',
-              marginBottom: '24px'
+              marginBottom: '24px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px'
             }}>
-              <h4 style={{ margin: '0 0 10px', fontSize: '14px', fontWeight: 800, color: '#38bdf8' }}>طرق الدفع وسداد الاشتراك المعتمدة:</h4>
-              <div style={{ fontSize: '13px', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <div>💳 <b>إنستاباي (InstaPay):</b> تحويل مباشر لحساب المنظومة عبر المعرف أو الرقم</div>
-                <div>📱 <b>محافظ الكاش (Vodafone Cash):</b> تحويل لرقم المحفظة المعتمد</div>
-                <div>🏦 <b>تحويل بنكي رسمي:</b> متاح بناءً على طلب إشعار الإدارة</div>
+              <div>
+                <h4 style={{ margin: '0 0 8px', fontSize: '13.5px', fontWeight: 800, color: '#38bdf8' }}>مدة التعاقد المطلوبة:</h4>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {[1, 3, 6, 12].map((mCount) => (
+                    <button
+                      key={mCount}
+                      type="button"
+                      onClick={() => setFormData((prev) => ({ ...prev, duration_months: mCount }))}
+                      style={{
+                        padding: '7px 14px',
+                        borderRadius: '10px',
+                        border: formData.duration_months === mCount ? '1.5px solid #38bdf8' : '1px solid rgba(255,255,255,0.15)',
+                        background: formData.duration_months === mCount ? 'rgba(56, 189, 248, 0.2)' : 'rgba(15, 23, 42, 0.5)',
+                        color: '#ffffff',
+                        fontSize: '12.5px',
+                        fontWeight: 800,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {mCount === 1 ? 'شهر واحد' : mCount === 12 ? 'سنة (12 شهراً)' : `${mCount} أشهر`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <h4 style={{ margin: '0 0 8px', fontSize: '13.5px', fontWeight: 800, color: '#38bdf8' }}>طرق الدفع وسداد الاشتراك المعتمدة:</h4>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '8px' }}>
+                  {(paymentMethods.length > 0 ? paymentMethods : [
+                    { id: 'instapay', name: 'إنستاباي (InstaPay)', account: '01080739315', details: 'تحويل مباشر عبر انستاباي' },
+                    { id: 'vodafone_cash', name: 'محافظ الكاش (Vodafone Cash)', account: '01080739315', details: 'تحويل للمحفظة المعتمدة' },
+                    { id: 'bank_transfer', name: 'تحويل بنكي رسمي', account: 'EG1200030000000001080739315', details: 'البنك الأهلي المصري' }
+                  ]).map((pm) => {
+                    const active = formData.payment_method === (pm.id || pm.type);
+                    return (
+                      <button
+                        key={pm.id || pm.name}
+                        type="button"
+                        onClick={() => setFormData((prev) => ({ ...prev, payment_method: pm.id || pm.type || 'instapay' }))}
+                        style={{
+                          textAlign: 'right',
+                          padding: '10px 12px',
+                          borderRadius: '12px',
+                          border: active ? '1.5px solid #10b981' : '1px solid rgba(255,255,255,0.12)',
+                          background: active ? 'rgba(16, 185, 129, 0.14)' : 'rgba(15, 23, 42, 0.4)',
+                          color: '#f8fafc',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        <div style={{ fontWeight: 800, fontSize: '13px' }}>{pm.name}</div>
+                        <div style={{ fontSize: '12px', color: '#38bdf8', direction: 'ltr', textAlign: 'right', marginTop: '3px', fontWeight: 700 }}>{pm.account}</div>
+                        {pm.details && <div style={{ fontSize: '11px', color: '#cbd5e1', marginTop: '2px' }}>{pm.details}</div>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#cbd5e1', marginBottom: '5px' }}>
+                    رقم المرجع / التحويل (اختياري)
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.transaction_reference}
+                    onChange={(e) => setFormData((prev) => ({ ...prev, transaction_reference: e.target.value }))}
+                    placeholder="مثال: REF-994821"
+                    style={{
+                      width: '100%',
+                      boxSizing: 'border-box',
+                      padding: '9px 12px',
+                      borderRadius: '10px',
+                      border: '1px solid rgba(255,255,255,0.18)',
+                      background: 'rgba(15, 23, 42, 0.65)',
+                      color: '#ffffff',
+                      fontSize: '13px'
+                    }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#cbd5e1', marginBottom: '5px' }}>
+                    إرفاق صورة إيصال التحويل (لتسريع التفعيل الآلي)
+                  </label>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      if (f.size > 5 * 1024 * 1024) {
+                        showToast?.('⚠️ حجم صورة الإيصال يجب ألا يتجاوز 5 ميجابايت');
+                        return;
+                      }
+                      setReceiptFileName(f.name);
+                      const reader = new FileReader();
+                      reader.onload = (ev) => setFormData((prev) => ({ ...prev, payment_proof_url: ev.target.result || '' }));
+                      reader.readAsDataURL(f);
+                    }}
+                    style={{ width: '100%', fontSize: '12px', color: '#cbd5e1' }}
+                  />
+                  {receiptFileName && (
+                    <div style={{ fontSize: '11px', color: '#10b981', marginTop: '4px', fontWeight: 700 }}>
+                      تم إرفاق: {receiptFileName}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 

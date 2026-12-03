@@ -11,16 +11,27 @@ import 'core/services/app_notification_service.dart';
 import 'core/services/device_provisioning_service.dart';
 import 'core/services/network_connectivity_service.dart';
 import 'core/services/offline_sync_engine.dart';
+import 'core/services/outstock_offline_sync_service.dart';
+import 'core/services/outstock_realtime_service.dart';
 import 'core/services/shift_persistence_service.dart';
 import 'core/theme/app_theme.dart';
 import 'core/theme/theme_provider.dart';
 import 'presentation/providers/auth_provider.dart';
+import 'presentation/providers/outstock/outstock_workspace_provider.dart';
 import 'presentation/screens/auth/device_provisioning_screen.dart';
 import 'presentation/screens/auth/login_screen.dart';
 import 'presentation/screens/dashboard_screen.dart';
+import 'presentation/screens/outstock/pharmacy/pharmacy_orders_hub_screen.dart';
+import 'presentation/screens/outstock/procurement/procurement_manager_hub_screen.dart';
+import 'presentation/screens/workspace/workspace_selection_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // 🧠 تقنين استهلاك ذاكرة الصور في الذاكرة العشوائية (LRU Memory Cap) لمنع التسريب والـ OOM
+  PaintingBinding.instance.imageCache.maximumSize = 100;
+  PaintingBinding.instance.imageCache.maximumSizeBytes =
+      50 * 1024 * 1024; // 50 MB Max
 
   // 🛡️ حماية متقدمة ضد أخطاء المنصة غير المعالجة
   PlatformDispatcher.instance.onError = (error, stack) {
@@ -120,14 +131,30 @@ void main() async {
     );
   };
 
-  // 🚀 إطلاق التطبيق فورياً دون حظر أول إطار (Sub-Second Cold Start)
-  runApp(const ProviderScope(child: PharmaEmployeeApp()));
+  // ⚡ تهيئة الخدمات الأساسية ومحركات التخزين الآمن قبل انطلاق الواجهة لضمان استعادة الجلسة والبيانات بلا أي Race Condition
+  await _initializeCoreServices();
 
-  // ⚡ تهيئة الخدمات الأساسية ومحركات الأوفلاين في الخلفية بالتوازي
-  unawaited(_initializeCoreServices());
+  // 🚀 إطلاق التطبيق ببيانات موثوقة ومحركات جاهزة
+  runApp(const ProviderScope(child: PharmaEmployeeApp()));
 }
 
 Future<void> _initializeCoreServices() async {
+  try {
+    await Hive.initFlutter();
+    await Future.wait([
+      ShiftPersistenceService.instance.initialize(),
+      OfflineSyncEngine.instance.initialize(),
+      OutstockOfflineSyncService.instance.initialize(),
+    ]);
+  } catch (e) {
+    debugPrint('💾 [Main] Storage init notice: $e');
+  }
+
+  // ⚡ إطلاق الخدمات الشبكية والثانوية في الخلفية دون تعطيل الإطار الأول للتطبيق
+  unawaited(_initializeSecondaryServices());
+}
+
+Future<void> _initializeSecondaryServices() async {
   try {
     await AppNotificationService.initialize();
   } catch (e) {
@@ -135,21 +162,22 @@ Future<void> _initializeCoreServices() async {
   }
 
   try {
-    await Hive.initFlutter();
-    await Future.wait([
-      ShiftPersistenceService.instance.initialize(),
-      OfflineSyncEngine.instance.initialize(),
-      NetworkConnectivityService.instance.initialize(),
-    ]);
-  } catch (e) {
-    debugPrint('💾 [Main] Storage init notice: $e');
-  }
+    await NetworkConnectivityService.instance.initialize();
+  } catch (_) {}
+
+  try {
+    await OutstockRealtimeService.instance.initialize();
+  } catch (_) {}
 
   // ⏱️ استعادة فورية للإشعار الدائم للوردية النشطة في شريط إشعارات الهاتف
   try {
-    final activeShift = ShiftPersistenceService.instance.getShiftStateSync('', '');
+    final activeShift = ShiftPersistenceService.instance.getShiftStateSync(
+      '',
+      '',
+    );
     if (activeShift.isShiftActive) {
-      final startTime = (activeShift.startEpoch != null && activeShift.startEpoch! > 0)
+      final startTime =
+          (activeShift.startEpoch != null && activeShift.startEpoch! > 0)
           ? DateTime.fromMillisecondsSinceEpoch(activeShift.startEpoch!)
           : DateTime.now();
       AppNotificationService.showOngoingShiftNotification(
@@ -285,7 +313,32 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
     }
 
     if (authState.isAuthenticated && authState.user != null) {
-      return DashboardScreen(user: authState.user!);
+      final user = authState.user!;
+      final workspaceState = ref.watch(outstockWorkspaceProvider);
+
+      // 1. الدخول المباشر فقط لحسابات فروع الصيدليات بنظام OutStock وأجهزة POS Terminals الحصرية (غير الموظفين)
+      if (user.isDirectBranchTerminal) {
+        return const PharmacyOrdersHubScreen();
+      }
+
+      // 2. إذا كان لدى المستخدم مساحات عمل متعددة ولم يختر بعد، نعرض بوابة الاختيار
+      if (workspaceState.hasMultipleWorkspaces &&
+          !workspaceState.hasUserExplicitlyChosenWorkspace) {
+        return const WorkspaceSelectionScreen();
+      }
+
+      // 3. التوجيه لمساحة العمل النشطة بعد الاختيار أو عند وجود مسار عمل فردي
+      final activeWsId = workspaceState.currentWorkspace?.id;
+      if (activeWsId == 'procurement_hub' || activeWsId == 'cosmetics_hub') {
+        return const ProcurementManagerHubScreen();
+      } else if (activeWsId == 'pharmacy_hub') {
+        return const PharmacyOrdersHubScreen();
+      } else if (activeWsId == 'hr_portal') {
+        return DashboardScreen(user: user);
+      }
+
+      // 4. التوجيه الافتراضي لبوابة الموظف الشخصية
+      return DashboardScreen(user: user);
     }
 
     // الدخول مباشرة لشاشة تسجيل الدخول عند فتح التطبيق أول مرة أو عدم وجود جلسة

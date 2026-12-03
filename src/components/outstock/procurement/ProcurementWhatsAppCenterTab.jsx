@@ -21,10 +21,16 @@ import {
   Search,
   Users,
   AlertCircle,
-  Copy
+  Copy,
+  BarChart3
 } from 'lucide-react';
 import { getResolvedWhatsAppServerUrl } from '../../../utils/systemUrlHelper';
-import { outstockGetBranches, outstockGetProcurementAggregated } from '../../../utils/outstockApiClient';
+import { outstockGetBranches, outstockGetProcurementAggregated, outstockGetWhatsappTemplates } from '../../../utils/outstockApiClient';
+import { renderOutstockClientTemplate, setCachedOutstockTemplates } from '../../../utils/outstockWhatsappTemplates';
+import ProcurementReportsDispatchPanel from './ProcurementReportsDispatchPanel';
+import ProcurementTeamNumbersPanel from './ProcurementTeamNumbersPanel';
+import ProcurementBotCommandsPanel from './ProcurementBotCommandsPanel';
+import ProcurementReportTemplatesPanel from './ProcurementReportTemplatesPanel';
 
 /**
  * ProcurementWhatsAppCenterTab.jsx
@@ -36,7 +42,8 @@ import { outstockGetBranches, outstockGetProcurementAggregated } from '../../../
  * 4. إمكانية الإرسال لفرع محدد أو التعميم الجماعي لكافة الفروع بضغطة زر
  * 5. محاكاة فاصل زمني بشري (1.2 ثانية) لمنع حظر الرقم أثناء الإرسال الجماعي
  */
-export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤول المشتريات', showToast }) {
+export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤول المشتريات', showToast, currentUser = null, userRole = '' }) {
+  const [activeSubTab, setActiveSubTab] = useState('reports_to_manager'); // 'branches' | 'reports_to_manager' | 'team_numbers'
   // حالة خادم الواتساب
   const [waState, setWaState] = useState({
     status: 'CHECKING', // 'CHECKING' | 'CONNECTED' | 'QR_READY' | 'DISCONNECTED'
@@ -168,68 +175,64 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
     }
   }, [currentSelectedBranch]);
 
-  // ── 3. قوالب الرسائل الاحترافية لمدير المشتريات ─────────────────────────────
+  // ── 3. قوالب الرسائل الاحترافية لمدير المشتريات (مدمجة مع استوديو قوالب المالك) ──
+  const [templatesVersion, setTemplatesVersion] = useState(0);
+  useEffect(() => {
+    outstockGetWhatsappTemplates()
+      .then((res) => {
+        if (res?.success && res.config) {
+          setCachedOutstockTemplates(res.config);
+          setTemplatesVersion((v) => v + 1);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     const bName = currentSelectedBranch?.name || 'الفرع';
     const dateStr = new Date().toLocaleDateString('ar-EG');
     const timeStr = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
 
     let msg = '';
-
     if (selectedTemplate === 'shipment_dispatched') {
-      msg = `🚚 *إشعار شحن وتوريد نواقص أدوية إلى ${bName}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `تحية طيبة زملاءنا الأفاضل بصيدلية *${bName}*،\n` +
-        `نفيدكم بخروج شحنة توريد النواقص المطلوبة لفرعكم وجاري التوصيل الآن.\n\n` +
-        `📋 *بيانات الشحنة:*\n` +
-        `• رقم إذن التوريد: *${shipmentDetails.deliveryReceiptNo || 'DISP-' + Math.floor(1000 + Math.random() * 9000)}*\n` +
-        `• مندوب التوصيل: *${shipmentDetails.driverName || 'مندوب المشتريات'}*\n` +
-        (shipmentDetails.driverPhone ? `• هاتف المندوب: ${shipmentDetails.driverPhone}\n` : '') +
-        `• وقت الوصول المتوقع: *${shipmentDetails.arrivalEstimate || 'خلال ساعتين'}*\n` +
-        (shipmentDetails.medicationsSummary ? `\n📦 *أبرز الأصناف المحملة:*\n${shipmentDetails.medicationsSummary}\n` : '') +
-        `\nيرجى مطابقة الأصناف مع إذن الاستلام وتأكيد الاستلام فور وصول الشحنة.\n\n` +
-        `مع تحيات إدارة المشتريات والتوريدات 🌸\n` +
-        `📅 ${dateStr} - ⏰ ${timeStr}`;
+      msg = renderOutstockClientTemplate('proc_shipment_dispatched', {
+        branch_name: bName,
+        receipt_no: shipmentDetails.deliveryReceiptNo || 'DISP-' + Math.floor(1000 + Math.random() * 9000),
+        driver_name: shipmentDetails.driverName || 'مندوب المشتريات',
+        driver_phone_line: shipmentDetails.driverPhone ? `• هاتف المندوب: ${shipmentDetails.driverPhone}\n` : '',
+        arrival_estimate: shipmentDetails.arrivalEstimate || 'خلال ساعتين',
+        medications_summary_block: shipmentDetails.medicationsSummary ? `\n📦 *أبرز الأصناف المحملة:*\n${shipmentDetails.medicationsSummary}\n` : '',
+        date: dateStr,
+        time: timeStr
+      });
     } else if (selectedTemplate === 'items_available') {
-      msg = `📦 *إشعار توفير وتجهيز نواقص مطلوبة - صيدلية ${bName}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `الزملاء الصيادلة بفرع *${bName}*،\n` +
-        `نود إبلاغكم بنجاح توفير أصناف النواقص التي تم تسجيلها لعملاء فرعكم عبر المنظومة.\n\n` +
-        (shipmentDetails.medicationsSummary ? `💊 *الأصناف التي تم توفيرها:*\n${shipmentDetails.medicationsSummary}\n\n` : '') +
-        `جاري إدراجها ضمن خطة الشحن والتوزيع للفرع.\n` +
-        `يرجى مراجعة شاشة النواقص لتحديث حالة الطلبات.\n\n` +
-        `إدارة المشتريات 🌸`;
+      msg = renderOutstockClientTemplate('proc_items_available', {
+        branch_name: bName,
+        medications_summary_block: shipmentDetails.medicationsSummary ? `💊 *الأصناف التي تم توفيرها:*\n${shipmentDetails.medicationsSummary}\n\n` : ''
+      });
     } else if (selectedTemplate === 'market_shortage') {
-      msg = `⚠️ *تنبيه بنقص صنف دوائي حرج في السوق المصري*\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `عناية السادة الصيادلة بفرع *${bName}*،\n` +
-        `نحيطكم علماً بوجود نقص عام من الشركة الموردة في الصنف:\n` +
-        `👉 *${shortageDetails.medicationName || 'الصنف الدوائي'}*\n` +
-        `• سبب النقص: ${shortageDetails.shortageReason || 'نقص عام من المصدر'}\n` +
-        `• موعد التوريد المتوقع: ${shortageDetails.expectedRestockDate || 'غير محدد حالياً'}\n\n` +
-        (shortageDetails.suggestedSubstitute ? `💡 *البديل الموصى به طبياً (Drug Eye):*\n${shortageDetails.suggestedSubstitute}\n\n` : '') +
-        `⚠️ يُرجى عدم إعطاء مواعيد قريبة للعملاء لحين التأكيد الرسمي من المشتريات.\n\n` +
-        `إدارة المشتريات والتوريدات 🩺`;
+      msg = renderOutstockClientTemplate('proc_market_shortage', {
+        branch_name: bName,
+        medication_name: shortageDetails.medicationName || 'الصنف الدوائي',
+        shortage_reason: shortageDetails.shortageReason || 'نقص عام من المصدر',
+        expected_restock_date: shortageDetails.expectedRestockDate || 'غير محدد حالياً',
+        suggested_substitute_block: shortageDetails.suggestedSubstitute ? `💡 *البديل الموصى به طبياً (Drug Eye):*\n${shortageDetails.suggestedSubstitute}\n\n` : ''
+      });
     } else if (selectedTemplate === 'substitute_advice') {
-      msg = `💡 *تعميم بدائل ومثائل معتمدة متاحة بالمخزن الرئيسي*\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `الزملاء الأعزاء بفرع *${bName}*،\n` +
-        `نظراً لنقص بعض الأصناف، نود إعلامكم بتوفر البدائل والمثائل المعتمدة التالية في المخزن الرئيسي وجاهزة للصرف:\n\n` +
-        `• الصنف الناقص: *${shortageDetails.medicationName || 'الصنف الناقص'}*\n` +
-        `• البديل المتاح: *${shortageDetails.suggestedSubstitute || 'البديل المعتمد بالاسم والتركيز'}*\n\n` +
-        `يمكنكم عرض البديل المعتمد على المرضى لتلبية احتياجاتهم الطبية فوراً.\n\n` +
-        `إدارة المشتريات والتوريدات ✨`;
+      msg = renderOutstockClientTemplate('proc_substitute_advice', {
+        branch_name: bName,
+        medication_name: shortageDetails.medicationName || 'الصنف الناقص',
+        suggested_substitute: shortageDetails.suggestedSubstitute || 'البديل المعتمد بالاسم والتركيز'
+      });
     } else {
-      msg = `📢 *تعميم إداري من إدارة المشتريات*\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `إلى صيدلية *${bName}*،\n\n` +
-        `نرجو من حضراتكم التكرم بمراجعة رصيد النواقص وتأكيد الطلبيات المعلقة قبل موعد التوريد.\n\n` +
-        `شاكرين ومقدرين حسن تعاونكم الدائم.\n` +
-        `إدارة المشتريات والتوريدات - ${currentOfficer}`;
+      msg = renderOutstockClientTemplate('proc_general_announcement', {
+        branch_name: bName,
+        officer_name: currentOfficer
+      });
     }
 
     setCustomMessage(msg);
-  }, [selectedTemplate, currentSelectedBranch, shipmentDetails, shortageDetails, currentOfficer]);
+  }, [selectedTemplate, currentSelectedBranch, shipmentDetails, shortageDetails, currentOfficer, templatesVersion]);
 
   // ── 4. إجراءات الخادم لجلسة المشتريات (إعادة تشغيل / فك الاقتران) ────────
   const handleRestartServer = async () => {
@@ -588,6 +591,67 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
         </div>
       )}
 
+      {/* ── شريط التبويبات الفرعية لمركز واتساب المشتريات ── */}
+      <div style={{
+        display: 'flex',
+        gap: '8px',
+        flexWrap: 'wrap',
+        background: '#f1f5f9',
+        padding: '6px',
+        borderRadius: '14px',
+        border: '1px solid #cbd5e1'
+      }}>
+        {[
+          { id: 'reports_to_manager', label: '📊 تقارير الطلبات والنواقص (نص + Excel)' },
+          { id: 'bot_commands', label: '🎛️ التحكم بالبوت وقائمة الأوامر' },
+          { id: 'report_templates', label: '📝 قوالب تقارير المشتريات' },
+          { id: 'team_numbers', label: '👥 أرقام الفريق والجدولة الآلية' },
+          { id: 'branches', label: '🏥 مراسلة الفروع والتعميم' }
+        ].map((tab) => {
+          const isActive = activeSubTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveSubTab(tab.id)}
+              style={{
+                flex: '1 1 180px',
+                padding: '10px 12px',
+                borderRadius: '10px',
+                border: 'none',
+                cursor: 'pointer',
+                fontWeight: '800',
+                fontSize: '12px',
+                background: isActive ? '#0f766e' : 'transparent',
+                color: isActive ? '#ffffff' : '#475569',
+                boxShadow: isActive ? '0 3px 10px rgba(15, 118, 110, 0.25)' : 'none',
+                transition: 'all 0.2s'
+              }}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeSubTab === 'reports_to_manager' && (
+        <ProcurementReportsDispatchPanel branches={branches} showToast={showToast} />
+      )}
+
+      {activeSubTab === 'bot_commands' && (
+        <ProcurementBotCommandsPanel showToast={showToast} />
+      )}
+
+      {activeSubTab === 'report_templates' && (
+        <ProcurementReportTemplatesPanel showToast={showToast} />
+      )}
+
+      {activeSubTab === 'team_numbers' && (
+        <ProcurementTeamNumbersPanel branches={branches} showToast={showToast} />
+      )}
+
+      {activeSubTab === 'branches' && (
+        <>
       {/* ── 3. جسم الشاشة: دليل الفروع على اليمين + صياغة الرسائل على اليسار ── */}
       <div style={{
         display: 'grid',
@@ -1083,6 +1147,8 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
             ))}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

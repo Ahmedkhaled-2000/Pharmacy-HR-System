@@ -24,6 +24,7 @@ import {
   outstockGetRestockedItems,
   outstockGetUnavailableItems
 } from '../../../utils/outstockApiClient';
+import { getOutstockItemTypeMeta } from '../../../utils/outstockItemTypeHelper';
 
 /**
  * OwnerProcurementRespondedOrdersTab.jsx
@@ -67,7 +68,7 @@ export default function OwnerProcurementRespondedOrdersTab({
         outstockGetOrders({ limit: 1000 }),
         outstockGetBranches().catch(() => null),
         outstockGetRestockedItems().catch(() => null),
-        outstockGetUnavailableItems().catch(() => null)
+        outstockGetUnavailableItems({ category_scope: categoryScope || 'all' }).catch(() => null)
       ]);
 
       if (ordRes?.success && Array.isArray(ordRes.orders)) {
@@ -625,16 +626,21 @@ export default function OwnerProcurementRespondedOrdersTab({
 
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span style={{
-                            fontSize: '10.5px',
-                            background: it.itemType === 'cosmetics' ? '#fce7f3' : '#e0f2fe',
-                            color: it.itemType === 'cosmetics' ? '#be185d' : '#0369a1',
-                            padding: '1px 5px',
-                            borderRadius: '4px',
-                            fontWeight: 'bold'
-                          }}>
-                            {it.itemType === 'cosmetics' ? '💄 مستحضر' : '💊 دواء'}
-                          </span>
+                          {(() => {
+                            const typeMeta = getOutstockItemTypeMeta(it.itemType || it.item_type);
+                            return (
+                              <span style={{
+                                fontSize: '10.5px',
+                                background: typeMeta.bgStrong,
+                                color: typeMeta.darkText,
+                                padding: '1px 5px',
+                                borderRadius: '4px',
+                                fontWeight: 'bold'
+                              }}>
+                                {typeMeta.badgeLabel}
+                              </span>
+                            );
+                          })()}
                           <strong style={{ color: '#0f172a' }}>{it.medicationName}</strong>
                         </div>
                       </td>

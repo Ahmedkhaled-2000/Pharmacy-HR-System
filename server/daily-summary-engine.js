@@ -166,12 +166,305 @@ export function getBranchOperatingHours(branch) {
 
 
 /**
+ * 📦 توليد كائن ملخص النواقص والمشتريات الافتراضي الفارغ
+ */
+export function getEmptyOutstockSummary() {
+  return {
+    hasData: false,
+    orders: {
+      totalOrders: 0,
+      totalAmount: 0,
+      totalDeposits: 0,
+      totalRemaining: 0,
+      deliveredOrders: 0,
+      totalCollectedOnDelivery: 0
+    },
+    procurement: {
+      totalItemsHandled: 0,
+      fulfilledItems: 0,
+      unavailableItems: 0,
+      pendingItems: 0,
+      fulfillmentRate: 100
+    },
+    unavailableItemsList: [],
+    deficiencies: {
+      logged: 0,
+      restocked: 0
+    },
+    suppliers: {
+      invoicesCount: 0,
+      totalInvoicesAmount: 0,
+      totalDiscountsAmount: 0,
+      receiptsCount: 0,
+      totalQuantityReceived: 0,
+      paymentsCount: 0,
+      totalPaymentsAmount: 0
+    },
+    withdrawals: {
+      withdrawalsCount: 0,
+      totalWithdrawalsAmount: 0
+    },
+    complaintsList: [],
+    branchOutstockMap: {}
+  };
+}
+
+/**
+ * 🏛️ استعلام وسحب كافة مؤشرات وحركات نظام النواقص (OutStock) لتاريخ التقرير من PostgreSQL
+ */
+export async function fetchOutstockDailySummaryData(db, targetDate) {
+  if (!db || typeof db.query !== 'function' || !targetDate) {
+    return getEmptyOutstockSummary();
+  }
+
+  const dateStr = String(targetDate).slice(0, 10);
+
+  try {
+    const [
+      ordersRes,
+      deliveredRes,
+      itemsSlaRes,
+      unavailableItemsRes,
+      deficienciesRes,
+      invoicesRes,
+      receiptsRes,
+      paymentsRes,
+      withdrawalsRes,
+      complaintsRes,
+      branchOrdersRes
+    ] = await Promise.all([
+      // 1. طلبات العملاء المنشأة لتاريخ اليوم
+      db.query(`
+        SELECT
+          COUNT(id) as total_orders,
+          COALESCE(SUM(total_amount), 0) as total_amount,
+          COALESCE(SUM(paid_amount), 0) as total_deposits,
+          COALESCE(SUM(remaining_amount), 0) as total_remaining
+        FROM public.outstock_orders
+        WHERE (created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+           OR created_at::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ total_orders: 0, total_amount: 0, total_deposits: 0, total_remaining: 0 }] })),
+
+      // 2. الطلبات المسلمة والتحصيل الميداني بالفرع
+      db.query(`
+        SELECT
+          COUNT(id) as delivered_orders,
+          COALESCE(SUM(net_collected_now), 0) as total_collected_on_delivery
+        FROM public.outstock_branch_sales
+        WHERE (created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+           OR created_at::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ delivered_orders: 0, total_collected_on_delivery: 0 }] })),
+
+      // 3. أداء وكفاءة المشتريات (Procurement SLA) لتاريخ التقرير
+      db.query(`
+        SELECT
+          COUNT(id) as total_items_handled,
+          COUNT(id) FILTER (WHERE item_status = 'available_by_procurement' OR item_status = 'delivered') as fulfilled_items,
+          COUNT(id) FILTER (WHERE item_status = 'unavailable_in_market') as unavailable_items,
+          COUNT(id) FILTER (WHERE item_status = 'pending') as pending_items
+        FROM public.outstock_order_items
+        WHERE (updated_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+           OR (created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ total_items_handled: 0, fulfilled_items: 0, unavailable_items: 0, pending_items: 0 }] })),
+
+      // 4. حصر الأصناف التي تعذر توفيرها في السوق اليوم بالكامل
+      db.query(`
+        SELECT
+          i.id,
+          i.medication_name,
+          i.quantity,
+          i.procurement_notes,
+          o.order_number,
+          o.branch_id,
+          COALESCE(b.name, o.branch_id) as branch_name,
+          COALESCE(c.full_name, 'عميل الصيدلية') as customer_name
+        FROM public.outstock_order_items i
+        JOIN public.outstock_orders o ON i.order_id = o.id
+        LEFT JOIN public.outstock_branches b ON o.branch_id = b.id
+        LEFT JOIN public.outstock_customers c ON o.customer_id = c.id
+        WHERE i.item_status = 'unavailable_in_market'
+          AND ((i.updated_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+            OR (i.created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date)
+        ORDER BY i.created_at DESC
+        LIMIT 60
+      `, [dateStr]).catch(() => ({ rows: [] })),
+
+      // 5. النواقص المسجلة والمحلولة لتاريخ اليوم
+      db.query(`
+        SELECT
+          COUNT(id) as logged_deficiencies,
+          COUNT(id) FILTER (WHERE (restocked_at AT TIME ZONE 'Africa/Cairo')::date = $1::date) as restocked_deficiencies
+        FROM public.outstock_deficiencies
+        WHERE (created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+           OR (restocked_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ logged_deficiencies: 0, restocked_deficiencies: 0 }] })),
+
+      // 6. فواتير الموردين المستلمة اليوم
+      db.query(`
+        SELECT
+          COUNT(inv.id) as invoices_count,
+          COALESCE(SUM(inv.net_total_amount), 0) as total_invoices_amount,
+          COALESCE(SUM(inv.discount_amount), 0) as total_discounts_amount
+        FROM public.outstock_supplier_invoices inv
+        WHERE inv.invoice_date = $1::date
+           OR (inv.created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ invoices_count: 0, total_invoices_amount: 0, total_discounts_amount: 0 }] })),
+
+      // 7. استلامات طلبيات الموردين بالصيدليات اليوم
+      db.query(`
+        SELECT
+          COUNT(rec.id) as receipts_count,
+          COALESCE(SUM(rec.items_count), 0) as total_items_received,
+          COALESCE(SUM(rec.total_quantity), 0) as total_quantity_received
+        FROM public.outstock_order_receipts rec
+        WHERE rec.receipt_date = $1::date
+           OR (rec.created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ receipts_count: 0, total_items_received: 0, total_quantity_received: 0 }] })),
+
+      // 8. سدادات الموردين اليومية
+      db.query(`
+        SELECT
+          COUNT(id) as payments_count,
+          COALESCE(SUM(payment_amount), 0) as total_payments_amount
+        FROM public.outstock_supplier_payments
+        WHERE payment_date = $1::date
+           OR (created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ payments_count: 0, total_payments_amount: 0 }] })),
+
+      // 9. مسحوبات الفروع اليومية
+      db.query(`
+        SELECT
+          COUNT(id) as withdrawals_count,
+          COALESCE(SUM(amount), 0) as total_withdrawals_amount
+        FROM public.outstock_branch_withdrawals
+        WHERE withdrawal_date = $1::date
+           OR (created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+      `, [dateStr]).catch(() => ({ rows: [{ withdrawals_count: 0, total_withdrawals_amount: 0 }] })),
+
+      // 10. شكاوى الفروع المسجلة لتاريخ اليوم
+      db.query(`
+        SELECT
+          c.id,
+          c.order_id,
+          c.order_number,
+          c.branch_id,
+          c.branch_name,
+          c.complaint_type,
+          c.pharmacist_name,
+          c.notes,
+          c.status,
+          c.procurement_reply,
+          c.created_at
+        FROM public.outstock_order_complaints c
+        WHERE (c.created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+           OR c.created_at::date = $1::date
+        ORDER BY c.created_at DESC
+        LIMIT 40
+      `, [dateStr]).catch(() => ({ rows: [] })),
+
+      // 11. توزيع حركات الـ OutStock حسب كل فرع
+      db.query(`
+        SELECT
+          o.branch_id,
+          COUNT(o.id) as branch_orders_count,
+          COALESCE(SUM(o.total_amount), 0) as branch_orders_amount,
+          COALESCE(SUM(o.paid_amount), 0) as branch_deposits_collected
+        FROM public.outstock_orders o
+        WHERE (o.created_at AT TIME ZONE 'Africa/Cairo')::date = $1::date
+           OR o.created_at::date = $1::date
+        GROUP BY o.branch_id
+      `, [dateStr]).catch(() => ({ rows: [] }))
+    ]);
+
+    const ord = ordersRes.rows[0] || {};
+    const deliv = deliveredRes.rows[0] || {};
+    const sla = itemsSlaRes.rows[0] || {};
+    const defic = deficienciesRes.rows[0] || {};
+    const inv = invoicesRes.rows[0] || {};
+    const rec = receiptsRes.rows[0] || {};
+    const pay = paymentsRes.rows[0] || {};
+    const wth = withdrawalsRes.rows[0] || {};
+
+    const totalHandled = parseInt(sla.total_items_handled, 10) || 0;
+    const fulfilled = parseInt(sla.fulfilled_items, 10) || 0;
+    const unavailable = parseInt(sla.unavailable_items, 10) || 0;
+    const pending = parseInt(sla.pending_items, 10) || 0;
+    const fulfillmentRate = totalHandled > 0 ? Math.round((fulfilled / totalHandled) * 100) : (unavailable > 0 ? 0 : 100);
+
+    const branchOutstockMap = {};
+    (branchOrdersRes.rows || []).forEach(row => {
+      const bKey = cleanBranchKey(row.branch_id);
+      if (bKey) {
+        branchOutstockMap[bKey] = {
+          ordersCount: parseInt(row.branch_orders_count, 10) || 0,
+          ordersAmount: parseFloat(row.branch_orders_amount) || 0,
+          depositsCollected: parseFloat(row.branch_deposits_collected) || 0
+        };
+      }
+    });
+
+    return {
+      hasData: true,
+      orders: {
+        totalOrders: parseInt(ord.total_orders, 10) || 0,
+        totalAmount: parseFloat(ord.total_amount) || 0,
+        totalDeposits: parseFloat(ord.total_deposits) || 0,
+        totalRemaining: parseFloat(ord.total_remaining) || 0,
+        deliveredOrders: parseInt(deliv.delivered_orders, 10) || 0,
+        totalCollectedOnDelivery: parseFloat(deliv.total_collected_on_delivery) || 0
+      },
+      procurement: {
+        totalItemsHandled: totalHandled,
+        fulfilledItems: fulfilled,
+        unavailableItems: unavailable,
+        pendingItems: pending,
+        fulfillmentRate
+      },
+      unavailableItemsList: unavailableItemsRes.rows || [],
+      deficiencies: {
+        logged: parseInt(defic.logged_deficiencies, 10) || 0,
+        restocked: parseInt(defic.restocked_deficiencies, 10) || 0
+      },
+      suppliers: {
+        invoicesCount: parseInt(inv.invoices_count, 10) || 0,
+        totalInvoicesAmount: parseFloat(inv.total_invoices_amount) || 0,
+        totalDiscountsAmount: parseFloat(inv.total_discounts_amount) || 0,
+        receiptsCount: parseInt(rec.receipts_count, 10) || 0,
+        totalQuantityReceived: parseInt(rec.total_quantity_received, 10) || 0,
+        paymentsCount: parseInt(pay.payments_count, 10) || 0,
+        totalPaymentsAmount: parseFloat(pay.total_payments_amount) || 0
+      },
+      withdrawals: {
+        withdrawalsCount: parseInt(wth.withdrawals_count, 10) || 0,
+        totalWithdrawalsAmount: parseFloat(wth.total_withdrawals_amount) || 0
+      },
+      complaintsList: (complaintsRes.rows || []).map(c => ({
+        id: c.id,
+        orderNumber: c.order_number,
+        branchName: c.branch_name || c.branch_id,
+        complaintType: c.complaint_type,
+        pharmacistName: c.pharmacist_name,
+        notes: c.notes,
+        status: c.status,
+        procurementReply: c.procurement_reply,
+        createdAt: c.created_at
+      })),
+      branchOutstockMap
+    };
+  } catch (err) {
+    console.error('❌ [OutStock Daily Summary Extractor Error]:', err.message);
+    return getEmptyOutstockSummary();
+  }
+}
+
+/**
  * محرك تجميع وحساب بيانات الملخص الشامل لليوم
  */
 export function compileDailySummaryData(state = {}, targetDate = '', options = {}) {
   const dateStr = targetDate || new Date().toISOString().slice(0, 10);
   const formattedDate = formatArabicDate(dateStr);
   const orgName = state?.orgSettings?.name || state?.orgSettings?.orgName || 'مجموعة الصيدليات';
+  const outstock = options.outstockData || getEmptyOutstockSummary();
 
   const branches = (state?.branches || []).filter((b) => b && b.id);
   const employees = (state?.employees || []).filter((e) => e && (e.id || e.code));
@@ -770,7 +1063,26 @@ export function compileDailySummaryData(state = {}, targetDate = '', options = {
       operations: {
         simultaneousOvertimeHours: simOtHours,
         simultaneousOvertimeCost: simOtCost
-      }
+      },
+      outstock: (outstock && outstock.branchOutstockMap) ? (() => {
+        const mapped = outstock.branchOutstockMap[cleanBranchKey(bId)] ||
+          outstock.branchOutstockMap[cleanBranchKey(bCode)] ||
+          outstock.branchOutstockMap[cleanBranchKey(bName)] ||
+          {};
+        const ordersCount = Number(mapped.ordersCount || 0);
+        const ordersAmount = Number(mapped.ordersAmount || 0);
+        const deposits = Number(mapped.depositsCollected || mapped.deposits || 0);
+        const deliveredOrdersCount = Number(mapped.deliveredOrdersCount || 0);
+        const collectedOnDelivery = Number(mapped.collectedOnDelivery || 0);
+        return {
+          ordersCount,
+          ordersAmount,
+          depositsCollected: deposits,
+          deposits,
+          deliveredOrdersCount,
+          collectedOnDelivery
+        };
+      })() : { ordersCount: 0, ordersAmount: 0, depositsCollected: 0, deposits: 0, deliveredOrdersCount: 0, collectedOnDelivery: 0 }
     };
   });
 
@@ -848,6 +1160,30 @@ export function compileDailySummaryData(state = {}, targetDate = '', options = {
     );
   }
 
+  // إدراج نبذة المشتريات والنواقص في الموجز التنفيذي الذكي
+  if (outstock && outstock.hasData) {
+    if (outstock.orders.totalOrders > 0) {
+      aiBriefPoints.push(
+        `💊 *حركة النواقص والطلبيات:* تسجيل *${outstock.orders.totalOrders} طلب جديد للعملاء* بقيمة *${outstock.orders.totalAmount.toLocaleString('ar-EG')} ج.م* (عربون: ${outstock.orders.totalDeposits.toLocaleString('ar-EG')} ج.م) بنسبة إنجاز مشتريات *${outstock.procurement.fulfillmentRate}%*.`
+      );
+    }
+    if (outstock.procurement.unavailableItems > 0) {
+      aiBriefPoints.push(
+        `🚨 *نواقص متعذرة بالسوق:* رُصد *${outstock.procurement.unavailableItems} أصناف نواقص لم تتوفر في السوق اليوم* تم إدراجها تفصيلياً بجدول الـ PDF المرفق.`
+      );
+    }
+    if (outstock.complaintsList.length > 0) {
+      aiBriefPoints.push(
+        `📢 *شكاوى تشغيلية من الفروع:* وردت *${outstock.complaintsList.length} شكوى من الصيادلة بالفروع* بشأن طلبيات النواقص والتوريد.`
+      );
+    }
+    if (outstock.suppliers.invoicesCount > 0) {
+      aiBriefPoints.push(
+        `🚚 *توريدات الموردين:* استلام *${outstock.suppliers.invoicesCount} فاتورة موردين* بقيمة *${outstock.suppliers.totalInvoicesAmount.toLocaleString('ar-EG')} ج.م* (خصومات: ${outstock.suppliers.totalDiscountsAmount.toLocaleString('ar-EG')} ج.م) و ${outstock.suppliers.receiptsCount} استلامة بضاعة بالصيدليات.`
+      );
+    }
+  }
+
   return {
     dateStr,
     formattedDate,
@@ -882,8 +1218,25 @@ export function compileDailySummaryData(state = {}, targetDate = '', options = {
         prevDayFormatted,
         prevDaySales,
         salesDeltaPct
+      },
+      outstockSummary: {
+        totalOrders: outstock.orders.totalOrders,
+        totalAmount: outstock.orders.totalAmount,
+        totalDeposits: outstock.orders.totalDeposits,
+        totalRemaining: outstock.orders.totalRemaining,
+        deliveredOrders: outstock.orders.deliveredOrders,
+        totalCollectedOnDelivery: outstock.orders.totalCollectedOnDelivery,
+        fulfillmentRate: outstock.procurement.fulfillmentRate,
+        fulfilledItems: outstock.procurement.fulfilledItems,
+        unavailableItems: outstock.procurement.unavailableItems,
+        pendingItems: outstock.procurement.pendingItems,
+        invoicesCount: outstock.suppliers.invoicesCount,
+        totalInvoicesAmount: outstock.suppliers.totalInvoicesAmount,
+        receiptsCount: outstock.suppliers.receiptsCount,
+        complaintsCount: outstock.complaintsList.length
       }
     },
+    outstock,
     pendingRequestsList,
     penaltiesList,
     aiBriefPoints,
@@ -1000,11 +1353,48 @@ export function formatDailySummaryWhatsAppMessage(summary) {
       msg += `   ⚡ *ذروة التواجد:* ${br.coverage.peakStaffCount} موظفين في الساعة ${br.coverage.peakHours[0]}\n`;
     }
 
+    if (br.outstock && (br.outstock.ordersCount > 0 || br.outstock.depositsCollected > 0)) {
+      msg += `   💊 *النواقص بالفرع:* ${br.outstock.ordersCount} طلب جديد (عربون: ${br.outstock.depositsCollected.toLocaleString('ar-EG')} ج.م)\n`;
+    }
+
     msg += `   🔐 *جهاز البصمة:* ${br.hardware.isDeviceOnline ? 'متصل بنجاح 🟢' : 'منقطع Offline 🔴'}\n\n`;
   });
 
   msg += `─────────────────────\n`;
-  msg += `📦 *سادساً: النواقص وأجهزة المنظومة 🌐*\n`;
+  const outstock = summary.outstock || getEmptyOutstockSummary();
+  msg += `📦 *سادساً: حصاد دورة النواقص والمشتريات (OutStock) 💊*\n`;
+  msg += `• *طلبات عملاء النواقص:* ${outstock.orders.totalOrders} طلب جديد (بقيمة ${outstock.orders.totalAmount.toLocaleString('ar-EG')} ج.م | عربون محصل: ${outstock.orders.totalDeposits.toLocaleString('ar-EG')} ج.م | متبقي: ${outstock.orders.totalRemaining.toLocaleString('ar-EG')} ج.م)\n`;
+  msg += `• *تسليمات اليوم بالصيدليات:* ${outstock.orders.deliveredOrders} طلب مسلّم (تحصيل عند الاستلام: ${outstock.orders.totalCollectedOnDelivery.toLocaleString('ar-EG')} ج.م)\n`;
+  msg += `• *أداء المشتريات (SLA):* تم توفير ${outstock.procurement.fulfilledItems} صنف بنجاح | تعذر توفير ${outstock.procurement.unavailableItems} صنف | قيد البحث ${outstock.procurement.pendingItems} صنف (إنجاز: ${outstock.procurement.fulfillmentRate}%)\n`;
+  msg += `• *فواتير واستلامات الموردين:* ${outstock.suppliers.invoicesCount} فاتورة (بقيمة ${outstock.suppliers.totalInvoicesAmount.toLocaleString('ar-EG')} ج.م | خصومات: ${outstock.suppliers.totalDiscountsAmount.toLocaleString('ar-EG')} ج.م) | ${outstock.suppliers.receiptsCount} استلامة بضاعة (${outstock.suppliers.totalQuantityReceived} عبوة)\n`;
+  if (outstock.suppliers.paymentsCount > 0 || outstock.withdrawals.withdrawalsCount > 0) {
+    msg += `• *المدفوعات والمسحوبات:* سداد موردين ${outstock.suppliers.totalPaymentsAmount.toLocaleString('ar-EG')} ج.م (${outstock.suppliers.paymentsCount} دفعة) | مسحوبات فروع ${outstock.withdrawals.totalWithdrawalsAmount.toLocaleString('ar-EG')} ج.م (${outstock.withdrawals.withdrawalsCount} حركة)\n`;
+  }
+
+  // الأصناف التي تعذر توفيرها في السوق
+  if (outstock.unavailableItemsList && outstock.unavailableItemsList.length > 0) {
+    msg += `\n🚨 *أصناف تعذر توفيرها في السوق اليوم (${outstock.unavailableItemsList.length} صنف):*\n`;
+    outstock.unavailableItemsList.slice(0, 8).forEach((item, idx) => {
+      msg += `   ${idx + 1}. *${item.medication_name}* (${item.quantity} علبة) - فرع ${item.branch_name}${item.procurement_notes ? ` [${item.procurement_notes}]` : ''}\n`;
+    });
+    if (outstock.unavailableItemsList.length > 8) {
+      msg += `   ... و ${outstock.unavailableItemsList.length - 8} أصناف أخرى موضحة بملف الـ PDF المرفق.\n`;
+    }
+  }
+
+  // شكاوى الفروع الواردة اليوم
+  msg += `\n📢 *شكاوى الفروع الواردة اليوم (${outstock.complaintsList.length} شكوى):*\n`;
+  if (outstock.complaintsList.length > 0) {
+    outstock.complaintsList.forEach((c, idx) => {
+      msg += `   ${idx + 1}. *فرع ${c.branchName}:* ${c.complaintType} (طلب #${c.orderNumber || 'عام'}) - الصيدلي: ${c.pharmacistName || 'صيدلي'}\n`;
+      msg += `      📝 الشكوى: ${c.notes || '—'}${c.procurementReply ? ` ➔ *رد المشتريات:* ${c.procurementReply}` : ''}\n`;
+    });
+  } else {
+    msg += `   ✅ لم تسجل أي شكاوى من الفروع اليوم بشأن طلبيات النواقص.\n`;
+  }
+
+  msg += `\n─────────────────────\n`;
+  msg += `🌐 *سابعاً: جاهزية أجهزة المنظومة والبصمة 📟*\n`;
   msg += `• أصناف النواقص المسجلة اليوم: ${overallKPIs.todayDeficienciesCount} صنفاً\n`;
   msg += `• جاهزية أجهزة البصمة: ${overallKPIs.onlineDevices}/${overallKPIs.totalDevices} جهاز متصل بنجاح 🟢\n`;
   msg += `═════════════════════════\n`;
@@ -1020,7 +1410,8 @@ export function formatDailySummaryWhatsAppMessage(summary) {
  */
 export function generateDailySummaryPdfHtml(summary) {
   if (!summary) return '<html><body>لا توجد بيانات</body></html>';
-  const { formattedDate, orgName, overallKPIs, aiBriefPoints, pendingRequestsList, penaltiesList, branchReports } = summary;
+  const { formattedDate, orgName, overallKPIs, aiBriefPoints, pendingRequestsList, penaltiesList, branchReports, outstock: summaryOutstock } = summary;
+  const outstock = summaryOutstock || summary.outstock || getEmptyOutstockSummary();
 
   const branchCardsHtml = branchReports.map((br) => {
     const badgeBg = br.trafficLight === 'green' ? '#ecfdf5' : (br.trafficLight === 'yellow' ? '#fefce8' : '#fff1f2');
@@ -1167,6 +1558,12 @@ export function generateDailySummaryPdfHtml(summary) {
 
         ${lateHtml}
         ${absentHtml}
+        ${br.outstock && (br.outstock.ordersCount > 0 || br.outstock.depositsCollected > 0) ? `
+        <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; padding: 4px 8px; margin-top: 6px; font-size: 10.5px; color: #166534; font-weight: 800; display: flex; justify-content: space-between;">
+          <span>💊 حركة النواقص والطلبيات بالفرع: ${br.outstock.ordersCount} طلب جديد</span>
+          <span>عربون محصل: ${br.outstock.depositsCollected.toLocaleString('ar-EG')} ج.م | إجمالي القيمة: ${br.outstock.ordersAmount.toLocaleString('ar-EG')} ج.م</span>
+        </div>
+        ` : ''}
       </div>
     `;
   }).join('');
@@ -1247,6 +1644,138 @@ export function generateDailySummaryPdfHtml(summary) {
               <th style="padding: 6px 8px; text-align: right;">الفرع</th>
               <th style="padding: 6px 8px; text-align: right;">العقوبة / الخصم</th>
               <th style="padding: 6px 8px; text-align: right;">السبب والتفاصيل</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  // ── حصاد دورة النواقص والمشتريات وتوريدات الموردين (OutStock Supply Chain Section) ──
+  const outstockKpisHtml = `
+    <div style="border: 1.5px solid #cbd5e1; background: #f8fafc; border-radius: 10px; padding: 12px; margin-bottom: 14px; break-inside: avoid;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+        <h4 style="margin: 0; font-size: 13.5px; font-weight: 900; color: #0f766e;">
+          📦 حصاد دورة النواقص والمشتريات وتوريدات الموردين (OutStock Supply Chain):
+        </h4>
+        <span style="font-size: 10.5px; background: #e0f2fe; color: #0369a1; padding: 2px 8px; border-radius: 12px; font-weight: 800;">
+          دورة المشتريات والطلبيات
+        </span>
+      </div>
+      <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;">
+        <div style="background: #ffffff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 8px;">
+          <div style="font-size: 10px; color: #1e40af; font-weight: 800;">🛒 طلبات العملاء الجديدة</div>
+          <div style="font-size: 16px; font-weight: 900; color: #1d4ed8;">${outstock.orders.totalOrders} <span style="font-size: 10px;">طلب</span></div>
+          <div style="font-size: 9px; color: #475569;">بقيمة ${outstock.orders.totalAmount.toLocaleString('ar-EG')} ج.م (عربون ${outstock.orders.totalDeposits.toLocaleString('ar-EG')})</div>
+        </div>
+        <div style="background: #ffffff; border: 1px solid #bbf7d0; border-radius: 8px; padding: 8px;">
+          <div style="font-size: 10px; color: #166534; font-weight: 800;">✅ تسليمات الصيدليات</div>
+          <div style="font-size: 16px; font-weight: 900; color: #15803d;">${outstock.orders.deliveredOrders} <span style="font-size: 10px;">مسلّم</span></div>
+          <div style="font-size: 9px; color: #475569;">تحصيل تسليم: ${outstock.orders.totalCollectedOnDelivery.toLocaleString('ar-EG')} ج.م</div>
+        </div>
+        <div style="background: #ffffff; border: 1px solid #e9d5ff; border-radius: 8px; padding: 8px;">
+          <div style="font-size: 10px; color: #6b21a8; font-weight: 800;">🎯 كفاءة المشتريات (SLA)</div>
+          <div style="font-size: 16px; font-weight: 900; color: #7e22ce;">${outstock.procurement.fulfillmentRate}%</div>
+          <div style="font-size: 9px; color: #475569;">تم توفير ${outstock.procurement.fulfilledItems} | تعذر ${outstock.procurement.unavailableItems} صنف</div>
+        </div>
+        <div style="background: #ffffff; border: 1px solid #fed7aa; border-radius: 8px; padding: 8px;">
+          <div style="font-size: 10px; color: #9a3412; font-weight: 800;">🚚 فواتير واستلامات الموردين</div>
+          <div style="font-size: 16px; font-weight: 900; color: #c2410c;">${outstock.suppliers.invoicesCount} <span style="font-size: 10px;">فواتير</span></div>
+          <div style="font-size: 9px; color: #475569;">بقيمة ${outstock.suppliers.totalInvoicesAmount.toLocaleString('ar-EG')} ج.م | ${outstock.suppliers.receiptsCount} استلامة</div>
+        </div>
+      </div>
+      ${(outstock.suppliers.paymentsCount > 0 || outstock.withdrawals.withdrawalsCount > 0) ? `
+      <div style="margin-top: 8px; padding-top: 6px; border-top: 1px dashed #cbd5e1; font-size: 10.5px; color: #334155; display: flex; justify-content: space-between;">
+        <span>💳 سدادات الموردين اليومية: <strong>${outstock.suppliers.totalPaymentsAmount.toLocaleString('ar-EG')} ج.م</strong> (${outstock.suppliers.paymentsCount} دفعة)</span>
+        <span>🏦 مسحوبات الفروع اليومية: <strong>${outstock.withdrawals.totalWithdrawalsAmount.toLocaleString('ar-EG')} ج.م</strong> (${outstock.withdrawals.withdrawalsCount} حركة)</span>
+      </div>
+      ` : ''}
+    </div>
+  `;
+
+  // جدول الأصناف التي تعذر توفيرها في السوق اليوم
+  let unavailableItemsHtml = '';
+  if (outstock && outstock.unavailableItemsList && outstock.unavailableItemsList.length > 0) {
+    const rows = outstock.unavailableItemsList.map((item, idx) => `
+      <tr style="border-bottom: 1px solid #fee2e2;">
+        <td style="padding: 6px 8px; font-weight: 800; color: #0f172a;">${idx + 1}</td>
+        <td style="padding: 6px 8px; font-weight: 900; color: #b91c1c;">${item.medication_name}</td>
+        <td style="padding: 6px 8px; text-align: center; font-weight: 800; color: #0f172a;">${item.quantity}</td>
+        <td style="padding: 6px 8px; font-weight: 700; color: #0284c7;">#${item.order_number || '—'}</td>
+        <td style="padding: 6px 8px; color: #0f766e; font-weight: 700;">${item.branch_name || item.branch_id}</td>
+        <td style="padding: 6px 8px; color: #334155;">${item.customer_name || 'عميل الصيدلية'}</td>
+        <td style="padding: 6px 8px; color: #b45309; font-weight: 700;">${item.procurement_notes || 'تعذر توفيره بالسوق والموزعين'}</td>
+      </tr>
+    `).join('');
+
+    unavailableItemsHtml = `
+      <div style="border: 1.5px solid #fca5a5; background: #fff5f5; border-radius: 10px; padding: 12px; margin-bottom: 14px; break-inside: avoid;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+          <h4 style="margin: 0; font-size: 13.5px; font-weight: 900; color: #991b1b;">
+            🚨 أصناف نواقص تعذر توفيرها في السوق اليوم (${outstock.unavailableItemsList.length} صنف):
+          </h4>
+          <span style="font-size: 10.5px; background: #fee2e2; color: #991b1b; padding: 2px 8px; border-radius: 12px; font-weight: 800;">
+            نقص عام بالموزعين
+          </span>
+        </div>
+        <table style="width: 100%; border-collapse: collapse; font-size: 11px; background: #ffffff; border-radius: 6px; overflow: hidden; border: 1px solid #fecdd3;">
+          <thead>
+            <tr style="background: #fee2e2; color: #7f1d1d; font-weight: 900;">
+              <th style="padding: 6px 8px; text-align: right;">#</th>
+              <th style="padding: 6px 8px; text-align: right;">اسم الدواء / الصنف</th>
+              <th style="padding: 6px 8px; text-align: center;">الكمية</th>
+              <th style="padding: 6px 8px; text-align: right;">رقم الطلب</th>
+              <th style="padding: 6px 8px; text-align: right;">الفرع</th>
+              <th style="padding: 6px 8px; text-align: right;">العميل</th>
+              <th style="padding: 6px 8px; text-align: right;">ملاحظات المشتريات والتوريد</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  // جدول شكاوى الفروع التشغيلية المسجلة اليوم
+  let complaintsHtml = '';
+  if (outstock && outstock.complaintsList && outstock.complaintsList.length > 0) {
+    const rows = outstock.complaintsList.map((c, idx) => `
+      <tr style="border-bottom: 1px solid #fed7aa;">
+        <td style="padding: 6px 8px; font-weight: 800; color: #0f172a;">${idx + 1}</td>
+        <td style="padding: 6px 8px; font-weight: 800; color: #c2410c;">${c.branchName}</td>
+        <td style="padding: 6px 8px; font-weight: 700; color: #0284c7;">#${c.orderNumber || 'عام'}</td>
+        <td style="padding: 6px 8px; font-weight: 800; color: #9a3412;">${c.complaintType}</td>
+        <td style="padding: 6px 8px; color: #334155;">${c.pharmacistName || 'صيدلي'}</td>
+        <td style="padding: 6px 8px; color: #475569;">${c.notes || '—'}</td>
+        <td style="padding: 6px 8px; color: #0f766e; font-weight: 700;">${c.procurementReply || 'قيد المتابعة والحل'}</td>
+      </tr>
+    `).join('');
+
+    complaintsHtml = `
+      <div style="border: 1.5px solid #fed7aa; background: #fffaf0; border-radius: 10px; padding: 12px; margin-bottom: 14px; break-inside: avoid;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+          <h4 style="margin: 0; font-size: 13.5px; font-weight: 900; color: #c2410c;">
+            📢 شكاوى الفروع التشغيلية المسجلة اليوم حول طلبيات النواقص (${outstock.complaintsList.length} شكوى):
+          </h4>
+          <span style="font-size: 10.5px; background: #ffedd5; color: #9a3412; padding: 2px 8px; border-radius: 12px; font-weight: 800;">
+            متابعة المشتريات
+          </span>
+        </div>
+        <table style="width: 100%; border-collapse: collapse; font-size: 11px; background: #ffffff; border-radius: 6px; overflow: hidden; border: 1px solid #fed7aa;">
+          <thead>
+            <tr style="background: #ffedd5; color: #7c2d12; font-weight: 900;">
+              <th style="padding: 6px 8px; text-align: right;">#</th>
+              <th style="padding: 6px 8px; text-align: right;">الفرع</th>
+              <th style="padding: 6px 8px; text-align: right;">رقم الطلب</th>
+              <th style="padding: 6px 8px; text-align: right;">نوع الشكوى</th>
+              <th style="padding: 6px 8px; text-align: right;">الصيدلي الشاكي</th>
+              <th style="padding: 6px 8px; text-align: right;">مضمون الشكوى والملاحظات</th>
+              <th style="padding: 6px 8px; text-align: right;">رد المشتريات والإدارة</th>
             </tr>
           </thead>
           <tbody>
@@ -1421,6 +1950,15 @@ export function generateDailySummaryPdfHtml(summary) {
 
       <!-- جدول الجزاءات التأديبية -->
       ${penaltiesHtml}
+
+      <!-- حصاد دورة النواقص والمشتريات وتوريدات الموردين -->
+      ${outstockKpisHtml}
+
+      <!-- جدول الأصناف التي تعذر توفيرها في السوق اليوم -->
+      ${unavailableItemsHtml}
+
+      <!-- جدول شكاوى الفروع التشغيلية -->
+      ${complaintsHtml}
 
       <!-- التقرير التفصيلي لكل فرع ومخطط بصمات الدوام -->
       <div class="section-title">🏢 تقارير الفروع التفصيلية ومخططات بصمات الدوام (${branchReports.length} فروع):</div>

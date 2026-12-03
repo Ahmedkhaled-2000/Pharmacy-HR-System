@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useLiveRealTime } from '../../hooks/useLiveRealTime';
 import { getCycleDateRange } from '../../utils/periodEngine';
 import { getNotificationTarget, getNotificationTargetTab, isRequestNotification } from '../../utils/notificationEngine';
-import { triggerAndroidApkDownload } from '../../utils/nativeAppUpdater';
+import { collectUnifiedRequests } from '../../utils/requestsSelector';
+import { triggerAndroidApkDownload, getAndroidReleaseConfig } from '../../utils/nativeAppUpdater';
 import { getPublicSystemUrl } from '../../utils/systemUrlHelper';
 import { isModuleAllowed, isUserEligibleForSwitcher } from '../../utils/permissionUtils';
 import AndroidSettingsModal from '../modals/AndroidSettingsModal';
@@ -151,6 +152,7 @@ function DesktopNavDropdownItem({
   useEffect(() => {
     if (!isFlyoutOpen || !itemContainerRef.current) return;
 
+    let rafId = null;
     const calculatePlacement = () => {
       if (!itemContainerRef.current) return;
       const rect = itemContainerRef.current.getBoundingClientRect();
@@ -200,9 +202,17 @@ function DesktopNavDropdownItem({
       });
     };
 
-    calculatePlacement();
-    window.addEventListener('resize', calculatePlacement);
-    return () => window.removeEventListener('resize', calculatePlacement);
+    const schedulePlacement = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(calculatePlacement);
+    };
+
+    schedulePlacement();
+    window.addEventListener('resize', schedulePlacement);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', schedulePlacement);
+    };
   }, [isFlyoutOpen, child.subChildren]);
 
   return (
@@ -404,7 +414,7 @@ function DesktopNavDropdownItem({
                 onMouseEnter={() => {
                   onFlyoutSubHover?.(subIdx);
                 }}
-                onMouseLeave={() => {}}
+                onMouseLeave={() => { }}
               >
                 <span style={{ fontSize: '17px', marginTop: '1px', flexShrink: 0 }}>
                   {subChild.icon}
@@ -505,6 +515,7 @@ function DesktopNavDropdown({
   useEffect(() => {
     if (!isOpen || !dropdownRef.current) return;
 
+    let rafId = null;
     const adjustDropdown = () => {
       if (!dropdownRef.current) return;
       const rect = dropdownRef.current.getBoundingClientRect();
@@ -526,9 +537,17 @@ function DesktopNavDropdown({
       }
     };
 
-    adjustDropdown();
-    window.addEventListener('resize', adjustDropdown);
-    return () => window.removeEventListener('resize', adjustDropdown);
+    const scheduleAdjust = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(adjustDropdown);
+    };
+
+    scheduleAdjust();
+    window.addEventListener('resize', scheduleAdjust);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', scheduleAdjust);
+    };
   }, [isOpen]);
 
   // Scroll active item into view and set focus ONLY if keyboard navigating
@@ -771,6 +790,7 @@ export default function DesktopLayout({
   setAdminCustomFrom,
   adminCustomTo,
   setAdminCustomTo,
+  isNavPending = false,
   children
 }) {
   const { state } = useData();
@@ -779,74 +799,13 @@ export default function DesktopLayout({
     return (state?.finances || state?.transactions || []).filter(t => t && t.approvalStatus === 'pending').length;
   }, [state?.finances, state?.transactions]);
 
-  // حساب أعداد الطلبات قيد الاعتماد لحظياً لكل نوع من أنواع الطلبات
+  // حساب أعداد الطلبات قيد الاعتماد لحظياً عبر المجمع الموحد (100% متطابق مع العداد وجدول الطلبات)
   const pendingCountsByType = useMemo(() => {
-    const deletedIdsSet = new Set((state?._deletedIds || []).map(String));
-    const adminHiddenSet = new Set((state?.adminHiddenRequestIds || []).map(String));
-    const loansList = state?.loans || [];
-
-    const isLoanReconciledApproved = (r, idStr) => {
-      const isLoanType = r.type === 'loan' || r.type === 'meds' || r.type === 'credit_medicine' || r.type === 'advance';
-      if (!isLoanType) return false;
-      const rAmt = parseFloat(r.amount || r.totalAmount) || 0;
-      const matchingLoan = loansList.find((l) => {
-        if (!l) return false;
-        if (String(l.id) === idStr || String(l.requestId) === idStr || String(r.requestId) === String(l.id)) return true;
-        if (String(l.employeeId) === String(r.employeeId)) {
-          const lAmt = parseFloat(l.amount || l.totalAmount) || 0;
-          if (rAmt > 0 && lAmt > 0 && Math.abs(rAmt - lAmt) < 0.01) return true;
-        }
-        return false;
-      });
-      if (matchingLoan) {
-        return (
-          matchingLoan.status === 'approved' ||
-          matchingLoan.status === 'paid' ||
-          matchingLoan.status === 'partial' ||
-          matchingLoan.adminApproved === true ||
-          parseFloat(matchingLoan.paidAmount) > 0 ||
-          (Array.isArray(matchingLoan.paymentsHistory) && matchingLoan.paymentsHistory.length > 0)
-        );
-      }
-      return parseFloat(r.paidAmount) > 0 || (Array.isArray(r.paymentsHistory) && r.paymentsHistory.length > 0);
-    };
-
-    const isBiometricAlreadyResolved = (r) => {
-      const isBio = r.type === 'biometric_verification' || r.type === 'تأكيد بصمة الوجه' || r.type === 'تأكيد بصمة اليد' || r.requestType === 'biometric_verification';
-      if (!isBio) return false;
-      const reqDate = r.date || (r.createdAt ? r.createdAt.slice(0, 10) : '');
-      const actionType = r.targetAction || r.actionType;
-      const empShifts = (state?.shifts || []).filter(s =>
-        (String(s.employeeId) === String(r.employeeId) || (r.employeeCode && String(s.employeeCode) === String(r.employeeCode))) &&
-        s.date === reqDate
-      );
-      if (empShifts.some(s => s.adminApproved === true && (s.id === r.shiftId || (actionType === 'shift_end' && s.timeOut) || (actionType === 'shift_start' && s.timeIn)))) {
-        return true;
-      }
-      return false;
-    };
-
-    const isPending = (r) => {
-      if (!r || !r.id) return false;
-      const idStr = String(r.id);
-      if (deletedIdsSet.has(idStr)) return false;
-      if (r.hiddenFromAdmin || adminHiddenSet.has(idStr)) return false;
-      // Resignations are counted exclusively via resignationCount
-      if (r.type === 'resignation' || r.type === 'withdraw' || r.type === 'resignation_request' || idStr.startsWith('res_')) return false;
-      if (isLoanReconciledApproved(r, idStr)) return false;
-      if (isBiometricAlreadyResolved(r)) return false;
-      if (
-        (r.type === 'penalty' || r.type === 'late_penalty' || r.subType === 'lateness' || idStr.startsWith('req_late_inc_') || idStr.startsWith('req_inc_')) &&
-        (r.source === 'system' || r.source === 'late_penalty_engine' || r.subType === 'lateness' || idStr.startsWith('req_late_inc_') || r.adminApproved || r.status === 'approved') &&
-        r.type !== 'penalty_objection' && !idStr.startsWith('obj_')
-      ) {
-        return false;
-      }
-      if (r.adminApproved === true || r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.status === 'rejected' || r.status === 'cancelled') {
-        return false;
-      }
-      return !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target' || r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-    };
+    const { pendingRequests } = collectUnifiedRequests(state, {
+      authRole: currentRole === 'branch' ? 'branch' : 'admin',
+      currentBranch,
+      includeAdminHidden: false
+    });
 
     const counts = {
       all: 0,
@@ -867,108 +826,47 @@ export default function DesktopLayout({
       complaints: 0
     };
 
-    const seenIds = new Set();
-    const registerCount = (id, key) => {
-      const sId = String(id || '');
-      if (sId && seenIds.has(sId)) return;
-      if (sId) seenIds.add(sId);
-      if (counts[key] !== undefined) counts[key]++;
+    for (let i = 0; i < pendingRequests.length; i++) {
+      const r = pendingRequests[i];
+      if (!r) continue;
       counts.all++;
-    };
-
-    // 1. طلبات الإجازات (كافة أنواع الإجازات موحدة)
-    (state?.leaveRequests || []).forEach(lr => {
-      if (isPending(lr)) {
-        registerCount(lr.id || `leave_${lr.startDate}_${lr.employeeId}`, 'leaves');
-      }
-    });
-
-    // 2. السلف المالية
-    (state?.loans || []).forEach(ln => {
-      if (isPending(ln)) {
-        registerCount(ln.id || `loan_${ln.employeeId}_${ln.amount}`, 'loans');
-      }
-    });
-
-    // 3. تبديل الورديات
-    (state?.shiftSwaps || []).forEach(sw => {
-      if (isPending(sw)) {
-        registerCount(sw.id || `swap_${sw.fromEmployeeId}_${sw.date}`, 'swaps');
-      }
-    });
-
-    // 4. تظلمات الجزاءات من وقائع التأخير
-    (state?.lateIncidents || []).forEach(inc => {
-      if (inc && inc.objection && (inc.objection.status === 'pending' || inc.status === 'objection_pending')) {
-        const oId = `obj_inc_${inc.id}`;
-        if (!deletedIdsSet.has(oId) && !adminHiddenSet.has(oId)) {
-          registerCount(oId, 'penalty_objections');
-        }
-      }
-    });
-
-    // 5. تظلمات الخصومات المالية
-    (state?.adjustments || []).forEach(adj => {
-      if (adj && adj.objection && adj.objection.status === 'pending') {
-        const oId = `obj_adj_${adj.id}`;
-        if (!deletedIdsSet.has(oId) && !adminHiddenSet.has(oId)) {
-          registerCount(oId, 'penalty_objections');
-        }
-      }
-    });
-
-    // 6. فواتير ومصروفات الفروع (تحسب فقط إذا كانت معلقة وتحت الاعتماد)
-    const allFin = [...(state?.finances || []), ...(state?.transactions || [])];
-    allFin.forEach(tx => {
-      if (tx && tx.approvalStatus === 'pending') {
-        const txId = String(tx.id || '');
-        if (!deletedIdsSet.has(txId) && !adminHiddenSet.has(txId)) {
-          registerCount(txId, 'expenses');
-        }
-      }
-    });
-
-    // 7. جدول الطلبات العام
-    (state?.requests || []).forEach(r => {
-      if (!isPending(r)) return;
       const type = r.type;
 
-      // فحص الإجازات بكافة أنواعها
       if (type === 'long_leave' || type === 'leave' || type === 'leave_request' || type === 'annual_leave' || type === 'sick_leave' || type === 'unpaid_leave' || type === 'casual_leave' || String(r.id || '').startsWith('req_leave_') || r.leaveType) {
-        registerCount(r.id, 'leaves');
+        counts.leaves++;
       } else if (type === 'schedule_deviation' || type === 'deviation' || type === 'عدم الالتزام بالجدول' || (r.details && r.details.includes('عدم الالتزام بالجدول'))) {
-        registerCount(r.id, 'schedule_deviations');
+        counts.schedule_deviations++;
       } else if ((r.submittedByBranchManager && (type === 'manual_punch' || type === 'branch_punch_edit' || type === 'punch_correction' || String(r.id || '').startsWith('req_punch_') || r.subType?.includes('punch'))) || r.subType === 'punch_correction' || r.subType === 'manual_punch_request' || String(r.id || '').startsWith('req_punch_') || type === 'branch_punch_edit' || type === 'manual_punch' || type === 'manual_punch_request') {
-        registerCount(r.id, 'manual_punches');
+        counts.manual_punches++;
       } else if (type === 'overtime' || type === 'extra_hours' || type === 'overtime_request' || (parseFloat(r.overtimeHours) > 0)) {
-        registerCount(r.id, 'overtimes');
-      } else if (type === 'permission' || type === 'perm') {
-        registerCount(r.id, 'permissions');
+        counts.overtimes++;
+      } else if (type === 'permission' || type === 'perm' || type === 'late_permission' || type === 'early_leave') {
+        counts.permissions++;
       } else if (type === 'loan' || type === 'advance') {
-        registerCount(r.id, 'loans');
+        counts.loans++;
       } else if (type === 'meds' || type === 'credit_medicine') {
-        registerCount(r.id, 'meds');
-      } else if (type === 'penalty_objection' || type === 'objection' || r.penaltyId) {
-        registerCount(r.id, 'penalty_objections');
+        counts.meds++;
+      } else if (type === 'penalty_objection' || type === 'objection' || r.penaltyId || String(r.id || '').startsWith('obj_')) {
+        counts.penalty_objections++;
       } else if (type === 'swap' || type === 'shift_swap') {
-        registerCount(r.id, 'swaps');
+        counts.swaps++;
       } else if (type === 'shift_adjustment') {
-        registerCount(r.id, 'shift_adjustments');
+        counts.shift_adjustments++;
       } else if (type === 'roster_update' || type === 'roster_edit' || type === 'roster_edit_request') {
-        registerCount(r.id, 'roster_edits');
+        counts.roster_edits++;
       } else if (type === 'biometric_verification' || type === 'biometric_registration' || type === 'biometric_reset' || type === 'تأكيد بصمة الوجه' || type === 'تأكيد بصمة اليد') {
-        registerCount(r.id, 'biometrics');
-      } else if (type === 'expense' || type === 'financial_expense' || type === 'invoice') {
-        registerCount(r.id, 'expenses');
+        counts.biometrics++;
+      } else if (type === 'expense' || type === 'financial_expense' || type === 'invoice' || type === 'income') {
+        counts.expenses++;
       } else if (type === 'comp_off_grant' || type === 'leave_comp_off' || r.leaveType === 'comp_off') {
-        registerCount(r.id, 'comp_offs');
+        counts.comp_offs++;
       } else if (type === 'complaint' || type === 'eval_edit_request') {
-        registerCount(r.id, 'complaints');
+        counts.complaints++;
       }
-    });
+    }
 
     return counts;
-  }, [state?.requests, state?.leaveRequests, state?.shiftSwaps, state?.loans, state?.lateIncidents, state?.adjustments, state?.finances, state?.transactions]);
+  }, [state, currentRole, currentBranch]);
 
   // قائمة العناصر الفرعية المنبثقة لمركز إدارة واعتماد الطلبات
   const requestSubChildren = useMemo(() => [
@@ -1815,7 +1713,7 @@ export default function DesktopLayout({
           downloadAction: 'android-app',
           label: '📱 تنزيل تطبيق الأندرويد (APK)',
           icon: '🤖',
-          badge: 'v1.2.48',
+          badge: `v${getAndroidReleaseConfig(state?.orgSettings).version}`,
           desc: 'تحميل تطبيق الهاتف المحمول للموظفين ومديري الفروع مع التحديث المباشر'
         },
         {
@@ -1967,6 +1865,13 @@ export default function DesktopLayout({
           ]
         },
         {
+          id: 'emp-violations',
+          targetTab: 'emp-violations',
+          label: 'المكافآت والخصومات',
+          icon: '⚖️',
+          desc: 'عرض جميع المكافآت والخصومات على موظفي الفرع والطلبات المرسلة وحالتها'
+        },
+        {
           id: 'income-expenses',
           targetTab: 'income-expenses',
           label: 'المصروفات والإيرادات',
@@ -1986,7 +1891,7 @@ export default function DesktopLayout({
       id: 'download-android-app-branch',
       label: '📱 تحميل تطبيق الأندرويد (APK)',
       icon: '🤖',
-      badge: 'v1.2.48',
+      badge: `v${getAndroidReleaseConfig(state?.orgSettings).version}`,
       isSingle: true,
       downloadAction: 'android-app'
     },
@@ -2265,7 +2170,7 @@ export default function DesktopLayout({
 
   function handleMenuClick(menu) {
     if (menu.downloadAction === 'android-app' || menu.id === 'download-android-app-branch') {
-      triggerAndroidApkDownload();
+      triggerAndroidApkDownload({ orgSettings: state?.orgSettings });
       setOpenDropdown(null);
       setHoveredFlyoutId(null);
       return;
@@ -2318,7 +2223,7 @@ export default function DesktopLayout({
 
   const handleSubItemClick = (subItem) => {
     if (subItem.downloadAction === 'android-app' || subItem.id === 'download-android-app') {
-      triggerAndroidApkDownload();
+      triggerAndroidApkDownload({ orgSettings: state?.orgSettings });
       setOpenDropdown(null);
       setHoveredFlyoutId(null);
       return;
@@ -3791,60 +3696,6 @@ export default function DesktopLayout({
               </div>
             );
           })}
-
-          {/* ── زر تنزيل تطبيق الأندرويد في القائمة العليا بعد أزرار الصفحات مباشرة (مخفي في صفحة مدير الفرع بناءً على الطلب) ── */}
-          {currentRole !== 'branch' && (
-            <div style={{ display: 'flex', alignItems: 'center', marginInlineStart: 'auto', paddingInlineStart: '8px' }}>
-              <button
-                type="button"
-                onClick={triggerAndroidApkDownload}
-                title="تحميل وتحديث تطبيق الأندرويد لهواتف الموظفين ومديري الفروع (بصيغة APK)"
-                className="desktop-menubar-btn topbar-apk-btn"
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '7px',
-                  padding: '7px 15px',
-                  borderRadius: '10px',
-                  border: '1px solid #10b981',
-                  background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(5, 150, 105, 0.22) 100%)',
-                  color: '#059669',
-                  fontSize: '13px',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-                  boxShadow: '0 2px 6px rgba(16, 185, 129, 0.15)',
-                  outline: 'none',
-                  whiteSpace: 'nowrap'
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.background = 'linear-gradient(135deg, #059669 0%, #10b981 100%)';
-                  e.currentTarget.style.color = '#ffffff';
-                  e.currentTarget.style.boxShadow = '0 4px 14px rgba(16, 185, 129, 0.35)';
-                  e.currentTarget.style.transform = 'translateY(-1px)';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background = 'linear-gradient(135deg, rgba(16, 185, 129, 0.12) 0%, rgba(5, 150, 105, 0.22) 100%)';
-                  e.currentTarget.style.color = '#059669';
-                  e.currentTarget.style.boxShadow = '0 2px 6px rgba(16, 185, 129, 0.15)';
-                  e.currentTarget.style.transform = 'translateY(0)';
-                }}
-              >
-                <span style={{ fontSize: '15px' }}>🤖</span>
-                <span>تنزيل تطبيق الأندرويد</span>
-                <span style={{
-                  background: '#10b981',
-                  color: '#ffffff',
-                  fontSize: '10px',
-                  fontWeight: 900,
-                  padding: '1px 6px',
-                  borderRadius: '5px'
-                }}>
-                  APK
-                </span>
-              </button>
-            </div>
-          )}
         </nav>
       )}
 
@@ -4371,8 +4222,26 @@ export default function DesktopLayout({
         flex: 1,
         padding: isMobileScreen ? '12px 10px 85px 10px' : '20px 24px',
         overflowY: 'auto',
-        background: 'var(--background)'
+        background: 'var(--background)',
+        position: 'relative'
       }}>
+        {isNavPending && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              height: '3px',
+              background: 'linear-gradient(90deg, #0d9488 0%, #38bdf8 50%, #0d9488 100%)',
+              backgroundSize: '200% 100%',
+              animation: 'shimmerLoading 1s infinite linear',
+              zIndex: 99999,
+              pointerEvents: 'none'
+            }}
+          />
+        )}
         {/* ── لافتة تحذير وتنبيه اشتراك المنظومة (خاصة بالإدارة العليا والمالك فقط) ── */}
         {subscriptionAlert && !isSubBannerDismissed && (
           <div style={{

@@ -265,9 +265,17 @@ export default function AddMedicationModal({
         unit_price: calculatedUnitPrice ? parseFloat(calculatedUnitPrice) : pubPrice,
         company: form.manufacturer.trim(),
         manufacturer: form.manufacturer.trim(),
-        category: form.category.trim() || 'أدوية علاجية',
-        department: initialData?.item_type === 'cosmetics' ? 'مستحضرات تجميل' : 'أدوية',
-        item_type: initialData?.item_type === 'cosmetics' ? 'cosmetics' : 'medication',
+        category: form.category.trim() || (initialData?.item_type === 'medical_supplies' ? 'المستلزمات الطبية' : (initialData?.item_type === 'paperwork' ? 'الورقيات والمطبوعات' : 'أدوية علاجية')),
+        department: initialData?.item_type === 'cosmetics'
+          ? 'مستحضرات تجميل'
+          : (initialData?.item_type === 'medical_supplies'
+            ? 'مستلزمات طبية'
+            : (initialData?.item_type === 'paperwork' ? 'ورقيات' : 'أدوية')),
+        item_type: initialData?.item_type === 'cosmetics'
+          ? 'cosmetics'
+          : (initialData?.item_type === 'medical_supplies'
+            ? 'medical_supplies'
+            : (initialData?.item_type === 'paperwork' ? 'paperwork' : 'medication')),
         barcode: form.gtin_barcode.trim() || null,
         gtin_barcode: form.gtin_barcode.trim() || null,
         isTableDrug: form.is_table_drug,

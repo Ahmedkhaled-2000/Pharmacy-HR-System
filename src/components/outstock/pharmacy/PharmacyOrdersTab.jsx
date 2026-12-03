@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { renderOutstockClientTemplate } from '../../../utils/outstockWhatsappTemplates';
 import {
   Plus,
   Search,
@@ -155,7 +156,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
           setSlaBusinessHoursConfig(s.procurementSlaWorkingHours || s.procurement_sla_working_hours);
         }
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     const handleSettingsUpdate = (e) => {
       const s = e?.detail?.settings;
@@ -292,7 +293,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
               setTransferredOrders(res.orders);
             }
           })
-          .catch(() => {});
+          .catch(() => { });
       }
       if (activeInnerTab !== 'returns') {
         outstockGetOrderReturns({ branchId })
@@ -301,7 +302,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
               setBranchReturns(res.returns);
             }
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     }
   }, [branchId, activeInnerTab, fetchOrders, fetchTransferredOrders, fetchDeliveredOrders, fetchBranchReturns]);
@@ -438,12 +439,18 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
       statusDetails = `نود إبلاغك بمستجدات طلبك الدوائي (إيصال: #${order.order_number || order.orderNumber}) لدى ${bName}.`;
     }
 
-    const msg = `السلام عليكم ورحمة الله وبركاته،\n\nأهلاً بك أ/ ${custName}\n${statusDetails}\n\nرقم الطلب: #${order.order_number || order.orderNumber}\nالمتبقي عند الاستلام: ${remaining} ج.م\n\nنسعد دائماً بخدمتكم وتوفير كافة احتياجاتكم الطبية.`;
+    const msg = renderOutstockClientTemplate('order_status_manual_followup', {
+      customer_name: custName,
+      branch_name: bName,
+      order_number: order.order_number || order.orderNumber || '',
+      remaining_amount: remaining,
+      status_details: statusDetails
+    });
 
     const url = `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(msg)}`;
     window.open(url, '_blank');
 
-    outstockMarkWhatsappNotified(order.id).catch(() => {});
+    outstockMarkWhatsappNotified(order.id).catch(() => { });
     setOrders((prev) =>
       prev.map((o) => (o.id === order.id ? { ...o, whatsapp_notified_at: new Date().toISOString() } : o))
     );
@@ -499,7 +506,7 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
     }
 
     const items = targetOrder.items || [];
-    const undeliveredAvailable = items.some(i => 
+    const undeliveredAvailable = items.some(i =>
       !i.pruned_from_bill && !i.prunedFromBill &&
       i.item_status !== 'delivered' && i.itemStatus !== 'delivered' &&
       i.item_status !== 'returned' && i.itemStatus !== 'returned' &&
@@ -934,8 +941,8 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
               activeInnerTab === 'active'
                 ? fetchOrders
                 : activeInnerTab === 'transferred'
-                ? fetchTransferredOrders
-                : fetchDeliveredOrders
+                  ? fetchTransferredOrders
+                  : fetchDeliveredOrders
             }
             title="تحديث البيانات"
             style={{ padding: '8px 12px' }}
@@ -1272,519 +1279,613 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
             </div>
           ) : (
             <>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              {filteredActiveOrders.slice(0, visibleActiveCount).map((order) => {
-                const itemsList = order.items || [];
-                const activeItems = itemsList.filter((i) => !i.prunedFromBill && !i.pruned_from_bill && i.itemStatus !== 'returned' && i.item_status !== 'returned');
-                const prunedItems = itemsList.filter((i) => (i.prunedFromBill || i.pruned_from_bill) && i.itemStatus !== 'returned' && i.item_status !== 'returned');
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {filteredActiveOrders.slice(0, visibleActiveCount).map((order) => {
+                  const itemsList = order.items || [];
+                  const activeItems = itemsList.filter((i) => !i.prunedFromBill && !i.pruned_from_bill && i.itemStatus !== 'returned' && i.item_status !== 'returned');
+                  const prunedItems = itemsList.filter((i) => (i.prunedFromBill || i.pruned_from_bill) && i.itemStatus !== 'returned' && i.item_status !== 'returned');
 
-                const hasReplied = isOrderReplied(order);
-                const isAllUnavailable = (activeItems.length === 0 && prunedItems.length > 0) || String(order.order_status || order.status || '').toLowerCase() === 'all_unavailable';
-                const allAvailable = !isAllUnavailable && activeItems.length > 0 && prunedItems.length === 0 && activeItems.every((i) => i.itemStatus === 'available_by_procurement' || i.status === 'available');
-                const isPendingProcurement = !hasReplied && !isAllUnavailable;
-                const hasUnavailableOrPending = itemsList.some((i) => {
-                  const s = String(i.itemStatus || i.item_status || i.status || '').toLowerCase();
-                  const isP = Boolean(i.prunedFromBill || i.pruned_from_bill);
-                  return isP || s === 'unavailable' || s === 'unavailable_in_market' || s === 'pending';
-                });
-                const isPartiallyAvailable = !isAllUnavailable && (activeItems.some((i) => i.itemStatus === 'available_by_procurement' || i.status === 'available') && (prunedItems.length > 0 || activeItems.some((i) => i.status === 'pending' || i.itemStatus === 'pending')));
-                const deliveredItemsList = activeItems.filter((i) => String(i.item_status || i.itemStatus || '').toLowerCase() === 'delivered' || i.is_delivered);
-                const isPartiallyDelivered = String(order.order_status || order.status || '').toLowerCase() === 'partially_delivered' || (deliveredItemsList.length > 0 && activeItems.some((i) => !i.is_delivered && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered'));
-                const hasUnavailableRemaining = (order.items || []).some(
-                  (i) => (i.pruned_from_bill || i.prunedFromBill || i.item_status === 'unavailable_in_market' || i.itemStatus === 'unavailable_in_market' || i.itemStatus === 'unavailable') && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered'
-                );
-                const remainingDeposit = parseFloat(order.paid_amount || order.paidAmount || 0);
-                const hasDeliverableItems = activeItems.some((i) => !i.is_delivered && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered' && (i.itemStatus === 'available_by_procurement' || i.status === 'available' || i.item_status === 'available'));
-                const slaTime = slaMap.get(order.id) || null;
+                  const hasReplied = isOrderReplied(order);
+                  const isAllUnavailable = (activeItems.length === 0 && prunedItems.length > 0) || String(order.order_status || order.status || '').toLowerCase() === 'all_unavailable';
+                  const allAvailable = !isAllUnavailable && activeItems.length > 0 && prunedItems.length === 0 && activeItems.every((i) => i.itemStatus === 'available_by_procurement' || i.status === 'available');
+                  const isPendingProcurement = !hasReplied && !isAllUnavailable;
+                  const hasUnavailableOrPending = itemsList.some((i) => {
+                    const s = String(i.itemStatus || i.item_status || i.status || '').toLowerCase();
+                    const isP = Boolean(i.prunedFromBill || i.pruned_from_bill);
+                    return isP || s === 'unavailable' || s === 'unavailable_in_market' || s === 'pending';
+                  });
+                  const isPartiallyAvailable = !isAllUnavailable && (activeItems.some((i) => i.itemStatus === 'available_by_procurement' || i.status === 'available') && (prunedItems.length > 0 || activeItems.some((i) => i.status === 'pending' || i.itemStatus === 'pending')));
+                  const deliveredItemsList = activeItems.filter((i) => String(i.item_status || i.itemStatus || '').toLowerCase() === 'delivered' || i.is_delivered);
+                  const isPartiallyDelivered = String(order.order_status || order.status || '').toLowerCase() === 'partially_delivered' || (deliveredItemsList.length > 0 && activeItems.some((i) => !i.is_delivered && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered'));
+                  const hasUnavailableRemaining = (order.items || []).some(
+                    (i) => (i.pruned_from_bill || i.prunedFromBill || i.item_status === 'unavailable_in_market' || i.itemStatus === 'unavailable_in_market' || i.itemStatus === 'unavailable') && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered'
+                  );
+                  const remainingDeposit = parseFloat(order.paid_amount || order.paidAmount || 0);
+                  const hasDeliverableItems = activeItems.some((i) => !i.is_delivered && String(i.item_status || i.itemStatus || '').toLowerCase() !== 'delivered' && (i.itemStatus === 'available_by_procurement' || i.status === 'available' || i.item_status === 'available'));
+                  const slaTime = slaMap.get(order.id) || null;
 
-                return (
-                  <div
-                    key={order.id}
-                    className={`outstock-order-card ${allAvailable ? 'ready-state' : ''}`}
-                    style={isAllUnavailable ? { border: '2px solid #ef4444', background: '#fffafa' } : (isPartiallyDelivered && hasUnavailableRemaining ? { border: '1.5px solid #f43f5e', background: '#fffcfc' } : {})}
-                  >
-                    {/* رأس بطاقة الطلب */}
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <span
-                          style={{
-                            background: '#f1f5f9',
-                            padding: '4px 8px',
-                            borderRadius: '6px',
-                            fontWeight: '900',
-                            fontSize: '13px',
-                            color: '#334155'
-                          }}
-                        >
-                          {order.order_number || order.orderNumber}
-                        </span>
-
-                        <span style={{ fontWeight: '900', fontSize: '15.5px', color: '#0f172a' }}>
-                          {order.customer_name || order.customerName}
-                        </span>
-
-                        <span style={{ fontSize: '13px', color: '#0284c7', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                          <Phone size={13} />
-                          <span>{order.customer_phone || order.customerPhone}</span>
-                        </span>
-                      </div>
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        {order.has_complaint && (
+                  return (
+                    <div
+                      key={order.id}
+                      className={`outstock-order-card ${allAvailable ? 'ready-state' : ''}`}
+                      style={isAllUnavailable ? { border: '2px solid #ef4444', background: '#fffafa' } : (isPartiallyDelivered && hasUnavailableRemaining ? { border: '1.5px solid #f43f5e', background: '#fffcfc' } : {})}
+                    >
+                      {/* رأس بطاقة الطلب */}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                           <span
-                            className="outstock-badge"
-                            style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5' }}
-                            title={order.complaint_notes ? `تفاصيل الشكوى: ${order.complaint_notes}` : 'تم تصعيد شكوى للمالك'}
-                          >
-                            <AlertTriangle size={13} color="#b91c1c" />
-                            <span>شكوى مرفوعة للمالك ⚠️</span>
-                          </span>
-                        )}
-
-                        {isPartiallyDelivered ? (
-                          hasUnavailableRemaining ? (
-                            <span className="outstock-badge" style={{ background: '#fef2f2', color: '#b91c1c', border: '1.5px solid #f87171', fontWeight: '900', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                              <AlertTriangle size={13} color="#dc2626" />
-                              <span>⚠️ تسليم جزئي (الصنف الآخر غير متوفر - معلق لتسوية العربون)</span>
-                            </span>
-                          ) : (
-                            <span className="outstock-badge" style={{ background: '#ecfdf5', color: '#15803d', border: '1.5px solid #86efac', fontWeight: '900', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                              <CheckCircle2 size={13} color="#16a34a" />
-                              <span>🟢 تسليم جزئي (متبقي أصناف قيد المشتريات ⏳)</span>
-                            </span>
-                          )
-                        ) : isAllUnavailable ? (
-                          <span className="outstock-badge" style={{ background: '#fee2e2', color: '#b91c1c', border: '1.5px solid #ef4444', fontWeight: '900' }}>
-                            <XCircle size={13} color="#b91c1c" />
-                            <span>🔴 اعتذار المشتريات: الصنف غير متوفر بالأسواق</span>
-                          </span>
-                        ) : allAvailable ? (
-                          <span className="outstock-badge ready">
-                            <CheckCircle size={13} />
-                            <span>متوفر بالكامل - جاهز للتسليم 🟢</span>
-                          </span>
-                        ) : hasReplied ? (
-                          <span className="outstock-badge" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd' }}>
-                            <MessageSquare size={13} />
-                            <span>تم رد مدير المشتريات {isPartiallyAvailable ? '(متوفر جزئياً 🔵)' : '💬'}</span>
-                          </span>
-                        ) : isPendingProcurement ? (
-                          <span className="outstock-badge pending">
-                            <Clock size={13} />
-                            <span>قيد انتظار رد إدارة المشتريات 🟡</span>
-                          </span>
-                        ) : (
-                          <span className="outstock-badge partial">
-                            <span>متوفر جزئياً 🔵</span>
-                          </span>
-                        )}
-
-                        {remainingDeposit > 0 && (
-                          <span
-                            className="outstock-badge"
                             style={{
-                              background: '#fefce8',
-                              color: '#854d0e',
-                              border: '1.5px solid #facc15',
+                              background: '#f1f5f9',
+                              padding: '4px 8px',
+                              borderRadius: '6px',
                               fontWeight: '900',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
+                              fontSize: '13px',
+                              color: '#334155'
                             }}
                           >
-                            <DollarSign size={13} color="#ca8a04" />
-                            <span>عربون معلق: {remainingDeposit.toFixed(2)} ج.م 💵</span>
+                            {order.order_number || order.orderNumber}
                           </span>
-                        )}
 
-                        {order.delivery_type === 'home_delivery' || order.deliveryType === 'home_delivery' ? (
-                          <span className="outstock-badge" style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', fontSize: '11.5px', padding: '3px 8px' }}>
-                            🛵 توصيل منزلي
+                          <span style={{ fontWeight: '900', fontSize: '15.5px', color: '#0f172a' }}>
+                            {order.customer_name || order.customerName}
                           </span>
-                        ) : (
-                          <span className="outstock-badge" style={{ background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', fontSize: '11.5px', padding: '3px 8px' }}>
-                            🏪 بالفرع
+
+                          <span style={{ fontSize: '13px', color: '#0284c7', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <Phone size={13} />
+                            <span>{order.customer_phone || order.customerPhone}</span>
                           </span>
-                        )}
-
-                        <span
-                          style={{
-                            background: '#f8fafc',
-                            border: '1px dashed #cbd5e1',
-                            borderRadius: '6px',
-                            padding: '3px 8px',
-                            fontSize: '11px',
-                            fontWeight: 'bold',
-                            color: '#64748b'
-                          }}
-                        >
-                          <Barcode size={12} style={{ display: 'inline' }} /> {order.barcode_data || order.barcodeData}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* تنبيه بارز في حالة تسليم جزئي ووجود صنف آخر غير متوفر بالأسواق */}
-                    {isPartiallyDelivered && hasUnavailableRemaining && (
-                      <div
-                        style={{
-                          background: '#fff1f2',
-                          border: '1.5px solid #f43f5e',
-                          borderRadius: '8px',
-                          padding: '10px 14px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: '10px',
-                          margin: '6px 0 8px 0'
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ fontSize: '20px' }}>⚠️</span>
-                          <div>
-                            <div style={{ color: '#9f1239', fontWeight: '900', fontSize: '13px' }}>
-                              تسليم جزئي مكتمل، والصنف الآخر غير متوفر بالأسواق حالياً
-                            </div>
-                            <div style={{ color: '#881337', fontSize: '12px', marginTop: '2px' }}>
-                              {remainingDeposit > 0
-                                ? `يوجد عربون متبقي للعميل بقيمة (${remainingDeposit.toFixed(2)} ج.م) يجب استرداده نقداً أو بالمحفظة لإلغاء الصنف غير المتوفر وإتمام الطلب.`
-                                : 'الصنف الآخر غير متوفر بالأسواق، يرجى التواصل مع العميل وإلغاء الصنف لإغلاق الطلب.'}
-                            </div>
-                          </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteOrder(order.id, order.order_number || order.orderNumber)}
-                          className="outstock-btn"
-                          style={{
-                            padding: '7px 14px',
-                            fontSize: '12.5px',
-                            fontWeight: '900',
-                            background: '#e11d48',
-                            color: '#ffffff',
-                            border: 'none',
-                            borderRadius: '8px',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            boxShadow: '0 2px 4px rgba(225, 29, 72, 0.25)',
-                            cursor: 'pointer'
-                          }}
-                          title="تسوية واسترداد العربون للعميل وإلغاء الصنف غير المتوفر رسمياً"
-                        >
-                          <DollarSign size={14} />
-                          <span>{remainingDeposit > 0 ? 'تسوية العربون وإلغاء الصنف غير المتوفر 💵' : 'إلغاء الصنف غير المتوفر وإتمام الطلب ✕'}</span>
-                        </button>
-                      </div>
-                    )}
-
-                    {/* تنبيه بارز في حالة تعذر توفير الصنف من المشتريات */}
-                    {isAllUnavailable && (
-                      <div
-                        style={{
-                          background: '#fef2f2',
-                          border: '1.5px solid #f87171',
-                          borderRadius: '8px',
-                          padding: '10px 14px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: '10px',
-                          margin: '6px 0 8px 0'
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ fontSize: '20px' }}>🔴</span>
-                          <div>
-                            <div style={{ color: '#991b1b', fontWeight: '900', fontSize: '13px' }}>
-                              اعتذار إدارة المشتريات: الصنف غير متوفر بالأسواق والمستودعات حالياً
-                            </div>
-                            {order.procurement_notes && (
-                              <div style={{ color: '#7f1d1d', fontSize: '12px', marginTop: '2px' }}>
-                                💬 ملاحظات المشتريات: <strong>{order.procurement_notes}</strong>
-                              </div>
-                            )}
-                          </div>
-                        </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          {order.items?.length > 0 && (
+                          {order.has_complaint && (
+                            <span
+                              className="outstock-badge"
+                              style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5' }}
+                              title={order.complaint_notes ? `تفاصيل الشكوى: ${order.complaint_notes}` : 'تم تصعيد شكوى للمالك'}
+                            >
+                              <AlertTriangle size={13} color="#b91c1c" />
+                              <span>شكوى مرفوعة للمالك ⚠️</span>
+                            </span>
+                          )}
+
+                          {isPartiallyDelivered ? (
+                            hasUnavailableRemaining ? (
+                              <span className="outstock-badge" style={{ background: '#fef2f2', color: '#b91c1c', border: '1.5px solid #f87171', fontWeight: '900', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                <AlertTriangle size={13} color="#dc2626" />
+                                <span>⚠️ تسليم جزئي (الصنف الآخر غير متوفر - معلق لتسوية العربون)</span>
+                              </span>
+                            ) : (
+                              <span className="outstock-badge" style={{ background: '#ecfdf5', color: '#15803d', border: '1.5px solid #86efac', fontWeight: '900', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                <CheckCircle2 size={13} color="#16a34a" />
+                                <span>🟢 تسليم جزئي (متبقي أصناف قيد المشتريات ⏳)</span>
+                              </span>
+                            )
+                          ) : isAllUnavailable ? (
+                            <span className="outstock-badge" style={{ background: '#fee2e2', color: '#b91c1c', border: '1.5px solid #ef4444', fontWeight: '900' }}>
+                              <XCircle size={13} color="#b91c1c" />
+                              <span>🔴 اعتذار المشتريات: الصنف غير متوفر بالأسواق</span>
+                            </span>
+                          ) : allAvailable ? (
+                            <span className="outstock-badge ready">
+                              <CheckCircle size={13} />
+                              <span>متوفر بالكامل - جاهز للتسليم 🟢</span>
+                            </span>
+                          ) : hasReplied ? (
+                            <span className="outstock-badge" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd' }}>
+                              <MessageSquare size={13} />
+                              <span>تم رد مدير المشتريات {isPartiallyAvailable ? '(متوفر جزئياً 🔵)' : '💬'}</span>
+                            </span>
+                          ) : isPendingProcurement ? (
+                            <span className="outstock-badge pending">
+                              <Clock size={13} />
+                              <span>قيد انتظار رد إدارة المشتريات 🟡</span>
+                            </span>
+                          ) : (
+                            <span className="outstock-badge partial">
+                              <span>متوفر جزئياً 🔵</span>
+                            </span>
+                          )}
+
+                          {remainingDeposit > 0 && (
+                            <span
+                              className="outstock-badge"
+                              style={{
+                                background: '#fefce8',
+                                color: '#854d0e',
+                                border: '1.5px solid #facc15',
+                                fontWeight: '900',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px'
+                              }}
+                            >
+                              <DollarSign size={13} color="#ca8a04" />
+                              <span>عربون معلق: {remainingDeposit.toFixed(2)} ج.م 💵</span>
+                            </span>
+                          )}
+
+                          {order.delivery_type === 'home_delivery' || order.deliveryType === 'home_delivery' ? (
+                            <span className="outstock-badge" style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', fontSize: '11.5px', padding: '3px 8px' }}>
+                              🛵 توصيل منزلي
+                            </span>
+                          ) : (
+                            <span className="outstock-badge" style={{ background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', fontSize: '11.5px', padding: '3px 8px' }}>
+                              🏪 بالفرع
+                            </span>
+                          )}
+
+                          <span
+                            style={{
+                              background: '#f8fafc',
+                              border: '1px dashed #cbd5e1',
+                              borderRadius: '6px',
+                              padding: '3px 8px',
+                              fontSize: '11px',
+                              fontWeight: 'bold',
+                              color: '#64748b'
+                            }}
+                          >
+                            <Barcode size={12} style={{ display: 'inline' }} /> {order.barcode_data || order.barcodeData}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* تنبيه بارز في حالة تسليم جزئي ووجود صنف آخر غير متوفر بالأسواق */}
+                      {isPartiallyDelivered && hasUnavailableRemaining && (
+                        <div
+                          style={{
+                            background: '#fff1f2',
+                            border: '1.5px solid #f43f5e',
+                            borderRadius: '8px',
+                            padding: '10px 14px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '10px',
+                            margin: '6px 0 8px 0'
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ fontSize: '20px' }}>⚠️</span>
+                            <div>
+                              <div style={{ color: '#9f1239', fontWeight: '900', fontSize: '13px' }}>
+                                تسليم جزئي مكتمل، والصنف الآخر غير متوفر بالأسواق حالياً
+                              </div>
+                              <div style={{ color: '#881337', fontSize: '12px', marginTop: '2px' }}>
+                                {remainingDeposit > 0
+                                  ? `يوجد عربون متبقي للعميل بقيمة (${remainingDeposit.toFixed(2)} ج.م) يجب استرداده نقداً أو بالمحفظة لإلغاء الصنف غير المتوفر وإتمام الطلب.`
+                                  : 'الصنف الآخر غير متوفر بالأسواق، يرجى التواصل مع العميل وإلغاء الصنف لإغلاق الطلب.'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteOrder(order.id, order.order_number || order.orderNumber)}
+                            className="outstock-btn"
+                            style={{
+                              padding: '7px 14px',
+                              fontSize: '12.5px',
+                              fontWeight: '900',
+                              background: '#e11d48',
+                              color: '#ffffff',
+                              border: 'none',
+                              borderRadius: '8px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              boxShadow: '0 2px 4px rgba(225, 29, 72, 0.25)',
+                              cursor: 'pointer'
+                            }}
+                            title="تسوية واسترداد العربون للعميل وإلغاء الصنف غير المتوفر رسمياً"
+                          >
+                            <DollarSign size={14} />
+                            <span>{remainingDeposit > 0 ? 'تسوية العربون وإلغاء الصنف غير المتوفر 💵' : 'إلغاء الصنف غير المتوفر وإتمام الطلب ✕'}</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* تنبيه بارز في حالة تعذر توفير الصنف من المشتريات */}
+                      {isAllUnavailable && (
+                        <div
+                          style={{
+                            background: '#fef2f2',
+                            border: '1.5px solid #f87171',
+                            borderRadius: '8px',
+                            padding: '10px 14px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '10px',
+                            margin: '6px 0 8px 0'
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ fontSize: '20px' }}>🔴</span>
+                            <div>
+                              <div style={{ color: '#991b1b', fontWeight: '900', fontSize: '13px' }}>
+                                اعتذار إدارة المشتريات: الصنف غير متوفر بالأسواق والمستودعات حالياً
+                              </div>
+                              {order.procurement_notes && (
+                                <div style={{ color: '#7f1d1d', fontSize: '12px', marginTop: '2px' }}>
+                                  💬 ملاحظات المشتريات: <strong>{order.procurement_notes}</strong>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            {order.items?.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetItem = order.items.find(it => (it.suggested_substitutes?.length > 0) || (it.suggestedSubstitutes?.length > 0)) || order.items[0];
+                                  setSubstitutesModalData({
+                                    medicationName: targetItem.medicationName || targetItem.medication_name || '',
+                                    medicationId: targetItem.medication_id || targetItem.medicationId,
+                                    customerPhone: order.customer_phone || order.customerPhone,
+                                    customerName: order.customer_name || order.customerName,
+                                    branchName: branch?.name,
+                                    procurementSubstitutes: targetItem.suggested_substitutes || targetItem.suggestedSubstitutes || [],
+                                    procurementNotes: targetItem.procurement_notes || targetItem.procurementNotes || order.procurement_notes || ''
+                                  });
+                                }}
+                                className="outstock-btn"
+                                style={{
+                                  background: '#047857',
+                                  color: '#ffffff',
+                                  fontWeight: '900',
+                                  fontSize: '12px',
+                                  padding: '6px 12px',
+                                  border: 'none',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                                title="استعراض البدائل والمثائل المقترحة من إدارة المشتريات (AI Drug Eye)"
+                              >
+                                <span>استعراض البدائل المقترحة 🔄</span>
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => {
-                                const targetItem = order.items.find(it => (it.suggested_substitutes?.length > 0) || (it.suggestedSubstitutes?.length > 0)) || order.items[0];
-                                setSubstitutesModalData({
-                                  medicationName: targetItem.medicationName || targetItem.medication_name || '',
-                                  medicationId: targetItem.medication_id || targetItem.medicationId,
-                                  customerPhone: order.customer_phone || order.customerPhone,
-                                  customerName: order.customer_name || order.customerName,
-                                  branchName: branch?.name,
-                                  procurementSubstitutes: targetItem.suggested_substitutes || targetItem.suggestedSubstitutes || [],
-                                  procurementNotes: targetItem.procurement_notes || targetItem.procurementNotes || order.procurement_notes || ''
-                                });
-                              }}
+                              onClick={() => handleDeleteOrder(order.id, order.order_number || order.orderNumber)}
                               className="outstock-btn"
                               style={{
-                                background: '#047857',
+                                background: '#dc2626',
                                 color: '#ffffff',
                                 fontWeight: '900',
                                 fontSize: '12px',
                                 padding: '6px 12px',
                                 border: 'none',
                                 borderRadius: '6px',
-                                cursor: 'pointer',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px'
+                                cursor: 'pointer'
                               }}
-                              title="استعراض البدائل والمثائل المقترحة من إدارة المشتريات (AI Drug Eye)"
                             >
-                              <span>استعراض البدائل المقترحة 🔄</span>
+                              <span>إلغاء الطلب وتسوية واسترداد العربون 💵</span>
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteOrder(order.id, order.order_number || order.orderNumber)}
-                            className="outstock-btn"
-                            style={{
-                              background: '#dc2626',
-                              color: '#ffffff',
-                              fontWeight: '900',
-                              fontSize: '12px',
-                              padding: '6px 12px',
-                              border: 'none',
-                              borderRadius: '6px',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            <span>إلغاء الطلب وتسوية واسترداد العربون 💵</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* سطر تواريخ الإرسال والرد وتتبع SLA */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: '8px',
-                        background: '#f8fafc',
-                        borderRadius: '8px',
-                        padding: '6px 12px',
-                        fontSize: '11.5px',
-                        color: '#64748b'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-                        <span title="تاريخ ووقت إرسال الطلب للمشتريات">
-                          <Send size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
-                          أُرسل للمشتريات: <strong style={{ color: '#334155' }}>{formatDateTime(order.sent_to_procurement_at || order.created_at)}</strong>
-                        </span>
-
-                        {order.procurement_replied_at && (
-                          <span style={{ color: '#0369a1' }} title="تاريخ ووقت رد المشتريات">
-                            <Clock size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
-                            رد المشتريات: <strong style={{ color: '#0284c7' }}>{formatDateTime(order.procurement_replied_at)}</strong>
-                            {order.procurement_replied_by && ` (${order.procurement_replied_by})`}
-                          </span>
-                        )}
-
-                        {order.procurement_replied_at ? (
-                          slaTime && (
-                            <span style={{ color: '#059669', background: '#dcfce7', border: '1px solid #86efac', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
-                              ⚡ استجابة: {slaTime}
-                            </span>
-                          )
-                        ) : (() => {
-                          const wHours = (Date.now() - new Date(order.sent_to_procurement_at || order.created_at).getTime()) / (1000 * 60 * 60);
-                          if (wHours >= 4) {
-                            return (
-                              <span style={{ color: '#b91c1c', background: '#fee2e2', border: '1px solid #f87171', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
-                                🔴 متأخر عن المهلة (+{Math.floor(wHours)} ساعة)
-                              </span>
-                            );
-                          }
-                          if (wHours >= 2) {
-                            return (
-                              <span style={{ color: '#b45309', background: '#fef3c7', border: '1px solid #fde68a', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
-                                🟡 اقتراب المهلة ({Math.floor(wHours)} ساعة)
-                              </span>
-                            );
-                          }
-                          return (
-                            <span style={{ color: '#047857', background: '#d1fae5', border: '1px solid #a7f3d0', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
-                              🟢 انتظار قياسي ({Math.max(1, Math.floor(wHours * 60))} دقيقة)
-                            </span>
-                          );
-                        })()}
-
-                        {order.items?.some(it => it.procurement_modified_qty || it.procurementModifiedQty) && (
-                          <span style={{ color: '#b45309', background: '#fef3c7', border: '1px solid #fde68a', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
-                            ⚠️ يحتوي على أصناف تم تعديل كميتها من المشتريات
-                          </span>
-                        )}
-                      </div>
-
-                      {order.order_receiver_name && (
-                        <div style={{ color: '#475569' }}>
-                          الصيدلي المحرر: <strong>{order.order_receiver_name}</strong>
+                          </div>
                         </div>
                       )}
-                    </div>
 
-                    {/* 📋 جدول الأصناف المطلوبة وتصنيفها المنظم والاحترافي */}
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: '800', color: '#475569' }}>
-                        <span>📋 الأصناف المطلوبة وتصنيفها بالطلب:</span>
-                        <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>
-                          إجمالي البنود: {activeItems.length + prunedItems.length} صنف
-                        </span>
+                      {/* سطر تواريخ الإرسال والرد وتتبع SLA */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: '8px',
+                          background: '#f8fafc',
+                          borderRadius: '8px',
+                          padding: '6px 12px',
+                          fontSize: '11.5px',
+                          color: '#64748b'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+                          <span title="تاريخ ووقت إرسال الطلب للمشتريات">
+                            <Send size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
+                            أُرسل للمشتريات: <strong style={{ color: '#334155' }}>{formatDateTime(order.sent_to_procurement_at || order.created_at)}</strong>
+                          </span>
+
+                          {order.procurement_replied_at && (
+                            <span style={{ color: '#0369a1' }} title="تاريخ ووقت رد المشتريات">
+                              <Clock size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
+                              رد المشتريات: <strong style={{ color: '#0284c7' }}>{formatDateTime(order.procurement_replied_at)}</strong>
+                              {order.procurement_replied_by && ` (${order.procurement_replied_by})`}
+                            </span>
+                          )}
+
+                          {order.procurement_replied_at ? (
+                            slaTime && (
+                              <span style={{ color: '#059669', background: '#dcfce7', border: '1px solid #86efac', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
+                                ⚡ استجابة: {slaTime}
+                              </span>
+                            )
+                          ) : (() => {
+                            const wHours = (Date.now() - new Date(order.sent_to_procurement_at || order.created_at).getTime()) / (1000 * 60 * 60);
+                            if (wHours >= 4) {
+                              return (
+                                <span style={{ color: '#b91c1c', background: '#fee2e2', border: '1px solid #f87171', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
+                                  🔴 متأخر عن المهلة (+{Math.floor(wHours)} ساعة)
+                                </span>
+                              );
+                            }
+                            if (wHours >= 2) {
+                              return (
+                                <span style={{ color: '#b45309', background: '#fef3c7', border: '1px solid #fde68a', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
+                                  🟡 اقتراب المهلة ({Math.floor(wHours)} ساعة)
+                                </span>
+                              );
+                            }
+                            return (
+                              <span style={{ color: '#047857', background: '#d1fae5', border: '1px solid #a7f3d0', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
+                                🟢 انتظار قياسي ({Math.max(1, Math.floor(wHours * 60))} دقيقة)
+                              </span>
+                            );
+                          })()}
+
+                          {order.items?.some(it => it.procurement_modified_qty || it.procurementModifiedQty) && (
+                            <span style={{ color: '#b45309', background: '#fef3c7', border: '1px solid #fde68a', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
+                              ⚠️ يحتوي على أصناف تم تعديل كميتها من المشتريات
+                            </span>
+                          )}
+                        </div>
+
+                        {order.order_receiver_name && (
+                          <div style={{ color: '#475569' }}>
+                            الصيدلي المحرر: <strong>{order.order_receiver_name}</strong>
+                          </div>
+                        )}
                       </div>
 
-                      <div className="outstock-items-table-container">
-                        <table className="outstock-items-table">
-                          <thead>
-                            <tr>
-                              <th style={{ width: '38px', textAlign: 'center' }}>#</th>
-                              <th style={{ width: '85px', textAlign: 'center' }}>النوع</th>
-                              <th>اسم الصنف والمواصفات</th>
-                              <th style={{ width: '130px' }}>الكمية والوحدة</th>
-                              <th style={{ width: '110px' }}>السعر التقديري</th>
-                              <th style={{ width: '135px', textAlign: 'center' }}>حالة التوفر والرد</th>
-                              <th style={{ minWidth: '150px' }}>ملاحظات المشتريات</th>
-                              <th style={{ width: '140px', textAlign: 'center' }}>الإجراءات</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {activeItems.map((item, idx) => {
-                              const isEst = item.is_price_estimated || item.isPriceEstimated;
-                              const pMin = parseFloat(item.price_min || item.priceMin || 0);
-                              const pMax = parseFloat(item.price_max || item.priceMax || pMin || 0);
-                              const isCosmetics = item.item_type === 'cosmetics';
-                              const itmStatus = String(item.item_status || item.itemStatus || item.status || '').toLowerCase();
-                              const isItemDelivered = itmStatus === 'delivered' || Boolean(item.is_delivered);
-                              const isAvail = !isItemDelivered && (item.status === 'available' || itmStatus === 'available_by_procurement');
-                              const isModified = Boolean(item.procurement_modified_qty || item.procurementModifiedQty);
-                              const unitLabel = item.unitType === 'strip' || item.unit_type === 'strip' ? 'شريط' : 'علبة';
+                      {/* 📋 جدول الأصناف المطلوبة وتصنيفها المنظم والاحترافي */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: '800', color: '#475569' }}>
+                          <span>📋 الأصناف المطلوبة وتصنيفها بالطلب:</span>
+                          <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>
+                            إجمالي البنود: {activeItems.length + prunedItems.length} صنف
+                          </span>
+                        </div>
 
-                              return (
-                                <tr key={`active_${idx}`} className={isItemDelivered ? 'is-delivered' : ''}>
-                                  {/* # */}
-                                  <td style={{ textAlign: 'center', fontWeight: '700', color: '#64748b' }}>
-                                    {idx + 1}
-                                  </td>
+                        <div className="outstock-items-table-container">
+                          <table className="outstock-items-table">
+                            <thead>
+                              <tr>
+                                <th style={{ width: '38px', textAlign: 'center' }}>#</th>
+                                <th style={{ width: '85px', textAlign: 'center' }}>النوع</th>
+                                <th>اسم الصنف والمواصفات</th>
+                                <th style={{ width: '130px' }}>الكمية والوحدة</th>
+                                <th style={{ width: '110px' }}>السعر التقديري</th>
+                                <th style={{ width: '135px', textAlign: 'center' }}>حالة التوفر والرد</th>
+                                <th style={{ minWidth: '150px' }}>ملاحظات المشتريات</th>
+                                <th style={{ width: '140px', textAlign: 'center' }}>الإجراءات</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {activeItems.map((item, idx) => {
+                                const isEst = item.is_price_estimated || item.isPriceEstimated;
+                                const pMin = parseFloat(item.price_min || item.priceMin || 0);
+                                const pMax = parseFloat(item.price_max || item.priceMax || pMin || 0);
+                                const isCosmetics = item.item_type === 'cosmetics';
+                                const itmStatus = String(item.item_status || item.itemStatus || item.status || '').toLowerCase();
+                                const isItemDelivered = itmStatus === 'delivered' || Boolean(item.is_delivered);
+                                const isAvail = !isItemDelivered && (item.status === 'available' || itmStatus === 'available_by_procurement');
+                                const isModified = Boolean(item.procurement_modified_qty || item.procurementModifiedQty);
+                                const unitLabel = item.unitType === 'strip' || item.unit_type === 'strip' ? 'شريط' : 'علبة';
 
-                                  {/* النوع */}
-                                  <td style={{ textAlign: 'center' }}>
-                                    <span
-                                      style={{
-                                        fontSize: '11px',
-                                        fontWeight: '800',
-                                        padding: '2px 7px',
-                                        borderRadius: '6px',
-                                        background: isItemDelivered ? '#dcfce7' : (isCosmetics ? '#fce7f3' : '#e0f2fe'),
-                                        color: isItemDelivered ? '#15803d' : (isCosmetics ? '#be185d' : '#0369a1'),
-                                        display: 'inline-block',
-                                        whiteSpace: 'nowrap'
-                                      }}
-                                    >
-                                      {isItemDelivered ? '✓ مُسلَّم' : (isCosmetics ? '💄 مستحضر' : '💊 دوائي')}
-                                    </span>
-                                  </td>
+                                return (
+                                  <tr key={`active_${idx}`} className={isItemDelivered ? 'is-delivered' : ''}>
+                                    {/* # */}
+                                    <td style={{ textAlign: 'center', fontWeight: '700', color: '#64748b' }}>
+                                      {idx + 1}
+                                    </td>
 
-                                  {/* اسم الصنف والمواصفات */}
-                                  <td>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                      <strong
+                                    {/* النوع */}
+                                    <td style={{ textAlign: 'center' }}>
+                                      <span
                                         style={{
-                                          fontSize: '13px',
-                                          color: isItemDelivered ? '#15803d' : '#0f172a',
-                                          textDecoration: isItemDelivered ? 'line-through' : 'none'
+                                          fontSize: '11px',
+                                          fontWeight: '800',
+                                          padding: '2px 7px',
+                                          borderRadius: '6px',
+                                          background: isItemDelivered ? '#dcfce7' : (isCosmetics ? '#fce7f3' : '#e0f2fe'),
+                                          color: isItemDelivered ? '#15803d' : (isCosmetics ? '#be185d' : '#0369a1'),
+                                          display: 'inline-block',
+                                          whiteSpace: 'nowrap'
                                         }}
                                       >
-                                        {item.medicationName || item.medication_name}
-                                      </strong>
-                                      {item.medication_name_en && item.medication_name_en !== item.medicationName && (
-                                        <span style={{ fontSize: '11px', color: '#64748b', direction: 'ltr', textAlign: 'right' }}>
-                                          {item.medication_name_en}
+                                        {isItemDelivered ? '✓ مُسلَّم' : (isCosmetics ? '💄 مستحضر' : '💊 دوائي')}
+                                      </span>
+                                    </td>
+
+                                    {/* اسم الصنف والمواصفات */}
+                                    <td>
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                        <strong
+                                          style={{
+                                            fontSize: '13px',
+                                            color: isItemDelivered ? '#15803d' : '#0f172a',
+                                            textDecoration: isItemDelivered ? 'line-through' : 'none'
+                                          }}
+                                        >
+                                          {item.medicationName || item.medication_name}
+                                        </strong>
+                                        {item.medication_name_en && item.medication_name_en !== item.medicationName && (
+                                          <span style={{ fontSize: '11px', color: '#64748b', direction: 'ltr', textAlign: 'right' }}>
+                                            {item.medication_name_en}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+
+                                    {/* الكمية والوحدة */}
+                                    <td>
+                                      {isItemDelivered ? (
+                                        <span style={{ fontWeight: '800', color: '#166534' }}>
+                                          {item.quantity} {unitLabel} (تم التسليم)
+                                        </span>
+                                      ) : isModified ? (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                          <span style={{ fontSize: '12px', fontWeight: '800', color: '#1e293b' }}>
+                                            <s style={{ color: '#dc2626' }}>{item.original_quantity || item.originalQuantity}</s> ⬅️ <strong style={{ color: '#0d9488' }}>{item.quantity}</strong> {unitLabel}
+                                          </span>
+                                          <span style={{ fontSize: '10px', color: '#b45309', background: '#fef3c7', padding: '1px 5px', borderRadius: '4px', width: 'fit-content', fontWeight: 'bold' }}>
+                                            ⚠️ عُدلت الكمية
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <span style={{ fontWeight: '700', color: '#334155' }}>
+                                          {item.quantity} {unitLabel}
                                         </span>
                                       )}
+                                    </td>
+
+                                    {/* السعر / التقدير */}
+                                    <td>
+                                      {isEst ? (
+                                        <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', borderRadius: '5px', padding: '2px 6px', fontSize: '11px', fontWeight: 'bold' }}>
+                                          {pMin.toFixed(0)} - {pMax.toFixed(0)} ج.م
+                                        </span>
+                                      ) : (
+                                        <span style={{ fontWeight: '700', color: '#0f172a' }}>
+                                          {parseFloat(item.unit_price || item.unitPrice || item.price || 0) > 0
+                                            ? `${parseFloat(item.unit_price || item.unitPrice || item.price || 0).toFixed(2)} ج.م`
+                                            : 'سعر الكتالوج'}
+                                        </span>
+                                      )}
+                                    </td>
+
+                                    {/* حالة التوفر والرد */}
+                                    <td style={{ textAlign: 'center' }}>
+                                      {isItemDelivered ? (
+                                        <span className="outstock-badge ready" style={{ fontSize: '11px' }}>✓ تم التسليم للعميل</span>
+                                      ) : isAvail ? (
+                                        <span className="outstock-badge available" style={{ fontSize: '11px' }}>✓ متوفر بالفرع</span>
+                                      ) : item.status === 'unavailable' ? (
+                                        <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>✕ غير متوفر بالسوق</span>
+                                      ) : (
+                                        <span className="outstock-badge pending" style={{ fontSize: '11px' }}>⏳ قيد الشراء</span>
+                                      )}
+                                    </td>
+
+                                    {/* ملاحظات المشتريات */}
+                                    <td>
+                                      {Boolean(item.procurement_notes || item.procurementNotes) ? (
+                                        <div style={{
+                                          fontSize: '11.5px',
+                                          color: '#78350f',
+                                          background: 'rgba(254, 243, 199, 0.45)',
+                                          borderRight: '3px solid #f59e0b',
+                                          padding: '3px 8px',
+                                          borderRadius: '4px'
+                                        }}>
+                                          {item.procurement_notes || item.procurementNotes}
+                                        </div>
+                                      ) : (
+                                        <span style={{ color: '#94a3b8', fontSize: '11px' }}>-</span>
+                                      )}
+                                    </td>
+
+                                    {/* الإجراءات */}
+                                    <td style={{ textAlign: 'center' }}>
+                                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                                        <button
+                                          type="button"
+                                          onClick={() => setSubstitutesModalData({
+                                            medicationName: item.medicationName || item.medication_name,
+                                            medicationId: item.medication_id || item.medicationId,
+                                            customerPhone: order.customer_phone || order.customerPhone,
+                                            customerName: order.customer_name || order.customerName,
+                                            branchName: branch?.name,
+                                            procurementSubstitutes: item.suggested_substitutes || item.suggestedSubstitutes || [],
+                                            procurementNotes: item.procurement_notes || item.procurementNotes || order.procurement_notes || ''
+                                          })}
+                                          style={{
+                                            background: '#f0fdfa',
+                                            border: '1px solid #99f6e4',
+                                            borderRadius: '6px',
+                                            color: '#0f766e',
+                                            cursor: 'pointer',
+                                            padding: '3px 8px',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '3px',
+                                            fontSize: '11px',
+                                            fontWeight: '700'
+                                          }}
+                                          title="فحص البدائل والمثائل المعتمدة بنفس المادة الفعالة"
+                                        >
+                                          <span>بدائل 🔄</span>
+                                        </button>
+
+                                        {!hasReplied && activeItems.length > 1 && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteOrderItem(order.id, item.id || idx, item.medicationName || item.medication_name)}
+                                            style={{
+                                              background: '#fee2e2',
+                                              border: '1px solid #fecaca',
+                                              borderRadius: '6px',
+                                              color: '#dc2626',
+                                              cursor: 'pointer',
+                                              padding: '3px 6px',
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              fontSize: '11px'
+                                            }}
+                                            title="حذف هذا الصنف من الطلب قبل رد المشتريات"
+                                          >
+                                            <Trash2 size={12} />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+
+                              {/* الأصناف المشطوبة لعدم التوفر */}
+                              {prunedItems.map((item, idx) => (
+                                <tr key={`pruned_${idx}`} className="is-unavailable">
+                                  <td style={{ textAlign: 'center', fontWeight: '700', color: '#dc2626' }}>
+                                    {activeItems.length + idx + 1}
+                                  </td>
+                                  <td style={{ textAlign: 'center' }}>
+                                    <span style={{ fontSize: '10.5px', background: '#fee2e2', color: '#b91c1c', padding: '2px 6px', borderRadius: '5px', fontWeight: '800' }}>
+                                      مشطوب
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                                      <span style={{ textDecoration: 'line-through', color: '#b91c1c', fontWeight: '700', fontSize: '12.5px' }}>
+                                        {item.medicationName || item.medication_name}
+                                      </span>
+                                      <span style={{ fontSize: '11px', color: '#dc2626' }}>
+                                        (غير متوفر بالسوق والمستودعات حالياً)
+                                      </span>
                                     </div>
                                   </td>
-
-                                  {/* الكمية والوحدة */}
                                   <td>
-                                    {isItemDelivered ? (
-                                      <span style={{ fontWeight: '800', color: '#166534' }}>
-                                        {item.quantity} {unitLabel} (تم التسليم)
-                                      </span>
-                                    ) : isModified ? (
-                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                        <span style={{ fontSize: '12px', fontWeight: '800', color: '#1e293b' }}>
-                                          <s style={{ color: '#dc2626' }}>{item.original_quantity || item.originalQuantity}</s> ⬅️ <strong style={{ color: '#0d9488' }}>{item.quantity}</strong> {unitLabel}
-                                        </span>
-                                        <span style={{ fontSize: '10px', color: '#b45309', background: '#fef3c7', padding: '1px 5px', borderRadius: '4px', width: 'fit-content', fontWeight: 'bold' }}>
-                                          ⚠️ عُدلت الكمية
-                                        </span>
-                                      </div>
-                                    ) : (
-                                      <span style={{ fontWeight: '700', color: '#334155' }}>
-                                        {item.quantity} {unitLabel}
-                                      </span>
-                                    )}
+                                    <span style={{ color: '#64748b', fontSize: '12px' }}>
+                                      {item.quantity} {item.unitType === 'strip' || item.unit_type === 'strip' ? 'شريط' : 'علبة'}
+                                    </span>
                                   </td>
-
-                                  {/* السعر / التقدير */}
                                   <td>
-                                    {isEst ? (
-                                      <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', borderRadius: '5px', padding: '2px 6px', fontSize: '11px', fontWeight: 'bold' }}>
-                                        {pMin.toFixed(0)} - {pMax.toFixed(0)} ج.م
-                                      </span>
-                                    ) : (
-                                      <span style={{ fontWeight: '700', color: '#0f172a' }}>
-                                        {parseFloat(item.unit_price || item.unitPrice || item.price || 0) > 0
-                                          ? `${parseFloat(item.unit_price || item.unitPrice || item.price || 0).toFixed(2)} ج.م`
-                                          : 'سعر الكتالوج'}
-                                      </span>
-                                    )}
+                                    <span style={{ color: '#94a3b8' }}>-</span>
                                   </td>
-
-                                  {/* حالة التوفر والرد */}
                                   <td style={{ textAlign: 'center' }}>
-                                    {isItemDelivered ? (
-                                      <span className="outstock-badge ready" style={{ fontSize: '11px' }}>✓ تم التسليم للعميل</span>
-                                    ) : isAvail ? (
-                                      <span className="outstock-badge available" style={{ fontSize: '11px' }}>✓ متوفر بالفرع</span>
-                                    ) : item.status === 'unavailable' ? (
-                                      <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>✕ غير متوفر بالسوق</span>
-                                    ) : (
-                                      <span className="outstock-badge pending" style={{ fontSize: '11px' }}>⏳ قيد الشراء</span>
-                                    )}
+                                    <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>✕ غير متوفر بالسوق</span>
                                   </td>
-
-                                  {/* ملاحظات المشتريات */}
                                   <td>
-                                    {Boolean(item.procurement_notes || item.procurementNotes) ? (
-                                      <div style={{
-                                        fontSize: '11.5px',
-                                        color: '#78350f',
-                                        background: 'rgba(254, 243, 199, 0.45)',
-                                        borderRight: '3px solid #f59e0b',
-                                        padding: '3px 8px',
-                                        borderRadius: '4px'
-                                      }}>
-                                        {item.procurement_notes || item.procurementNotes}
-                                      </div>
-                                    ) : (
-                                      <span style={{ color: '#94a3b8', fontSize: '11px' }}>-</span>
-                                    )}
+                                    <span style={{ fontSize: '11.5px', color: '#b91c1c' }}>
+                                      {item.procurement_notes || item.procurementNotes || 'تم الاعتذار لعدم توفره لدى الموردين'}
+                                    </span>
                                   </td>
-
-                                  {/* الإجراءات */}
                                   <td style={{ textAlign: 'center' }}>
                                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                                       <button
@@ -1799,333 +1900,252 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                                           procurementNotes: item.procurement_notes || item.procurementNotes || order.procurement_notes || ''
                                         })}
                                         style={{
-                                          background: '#f0fdfa',
-                                          border: '1px solid #99f6e4',
+                                          background: '#ecfdf5',
+                                          border: '1px solid #10b981',
                                           borderRadius: '6px',
-                                          color: '#0f766e',
+                                          color: '#047857',
                                           cursor: 'pointer',
                                           padding: '3px 8px',
+                                          fontSize: '11px',
+                                          fontWeight: '800',
                                           display: 'inline-flex',
                                           alignItems: 'center',
                                           gap: '3px',
-                                          fontSize: '11px',
-                                          fontWeight: '700'
+                                          whiteSpace: 'nowrap'
                                         }}
-                                        title="فحص البدائل والمثائل المعتمدة بنفس المادة الفعالة"
+                                        title="إرسال البدائل والمثائل المعتمدة للعميل عبر الواتساب"
                                       >
-                                        <span>بدائل 🔄</span>
+                                        <span>📱 واتساب البدائل</span>
                                       </button>
-
-                                      {!hasReplied && activeItems.length > 1 && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleDeleteOrderItem(order.id, item.id || idx, item.medicationName || item.medication_name)}
-                                          style={{
-                                            background: '#fee2e2',
-                                            border: '1px solid #fecaca',
-                                            borderRadius: '6px',
-                                            color: '#dc2626',
-                                            cursor: 'pointer',
-                                            padding: '3px 6px',
-                                            display: 'inline-flex',
-                                            alignItems: 'center',
-                                            fontSize: '11px'
-                                          }}
-                                          title="حذف هذا الصنف من الطلب قبل رد المشتريات"
-                                        >
-                                          <Trash2 size={12} />
-                                        </button>
-                                      )}
                                     </div>
                                   </td>
                                 </tr>
-                              );
-                            })}
-
-                            {/* الأصناف المشطوبة لعدم التوفر */}
-                            {prunedItems.map((item, idx) => (
-                              <tr key={`pruned_${idx}`} className="is-unavailable">
-                                <td style={{ textAlign: 'center', fontWeight: '700', color: '#dc2626' }}>
-                                  {activeItems.length + idx + 1}
-                                </td>
-                                <td style={{ textAlign: 'center' }}>
-                                  <span style={{ fontSize: '10.5px', background: '#fee2e2', color: '#b91c1c', padding: '2px 6px', borderRadius: '5px', fontWeight: '800' }}>
-                                    مشطوب
-                                  </span>
-                                </td>
-                                <td>
-                                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ textDecoration: 'line-through', color: '#b91c1c', fontWeight: '700', fontSize: '12.5px' }}>
-                                      {item.medicationName || item.medication_name}
-                                    </span>
-                                    <span style={{ fontSize: '11px', color: '#dc2626' }}>
-                                      (غير متوفر بالسوق والمستودعات حالياً)
-                                    </span>
-                                  </div>
-                                </td>
-                                <td>
-                                  <span style={{ color: '#64748b', fontSize: '12px' }}>
-                                    {item.quantity} {item.unitType === 'strip' || item.unit_type === 'strip' ? 'شريط' : 'علبة'}
-                                  </span>
-                                </td>
-                                <td>
-                                  <span style={{ color: '#94a3b8' }}>-</span>
-                                </td>
-                                <td style={{ textAlign: 'center' }}>
-                                  <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>✕ غير متوفر بالسوق</span>
-                                </td>
-                                <td>
-                                  <span style={{ fontSize: '11.5px', color: '#b91c1c' }}>
-                                    {item.procurement_notes || item.procurementNotes || 'تم الاعتذار لعدم توفره لدى الموردين'}
-                                  </span>
-                                </td>
-                                <td style={{ textAlign: 'center' }}>
-                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                                    <button
-                                      type="button"
-                                      onClick={() => setSubstitutesModalData({
-                                        medicationName: item.medicationName || item.medication_name,
-                                        medicationId: item.medication_id || item.medicationId,
-                                        customerPhone: order.customer_phone || order.customerPhone,
-                                        customerName: order.customer_name || order.customerName,
-                                        branchName: branch?.name,
-                                        procurementSubstitutes: item.suggested_substitutes || item.suggestedSubstitutes || [],
-                                        procurementNotes: item.procurement_notes || item.procurementNotes || order.procurement_notes || ''
-                                      })}
-                                      style={{
-                                        background: '#ecfdf5',
-                                        border: '1px solid #10b981',
-                                        borderRadius: '6px',
-                                        color: '#047857',
-                                        cursor: 'pointer',
-                                        padding: '3px 8px',
-                                        fontSize: '11px',
-                                        fontWeight: '800',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '3px',
-                                        whiteSpace: 'nowrap'
-                                      }}
-                                      title="إرسال البدائل والمثائل المعتمدة للعميل عبر الواتساب"
-                                    >
-                                      <span>📱 واتساب البدائل</span>
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
-                    </div>
 
-                    {/* تفاصيل المبالغ وموعد الاستلام وأزرار الإجراءات */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '10px',
-                        borderTop: '1px solid var(--border-subtle, #f1f5f9)',
-                        paddingTop: '10px'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '13px' }}>
-                        {(() => {
-                          let tMin = 0, tMax = 0, tAvg = 0, hasEst = false;
-                          activeItems.forEach((it) => {
-                            const qty = parseInt(it.quantity || 1, 10);
-                            const isE = it.is_price_estimated || it.isPriceEstimated;
-                            const pMin = parseFloat(it.price_min || it.priceMin || 0);
-                            const pMax = parseFloat(it.price_max || it.priceMax || pMin || 0);
-                            const p = parseFloat(it.unitPrice || it.unit_price || 0);
-                            if (isE && (pMin > 0 || pMax > 0)) {
-                              hasEst = true;
-                              tMin += qty * pMin;
-                              tMax += qty * pMax;
-                              tAvg += qty * ((pMin + pMax) / 2);
-                            } else {
-                              tMin += qty * p;
-                              tMax += qty * p;
-                              tAvg += qty * p;
-                            }
-                          });
+                      {/* تفاصيل المبالغ وموعد الاستلام وأزرار الإجراءات */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px',
+                          borderTop: '1px solid var(--border-subtle, #f1f5f9)',
+                          paddingTop: '10px'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '13px' }}>
+                          {(() => {
+                            let tMin = 0, tMax = 0, tAvg = 0, hasEst = false;
+                            activeItems.forEach((it) => {
+                              const qty = parseInt(it.quantity || 1, 10);
+                              const isE = it.is_price_estimated || it.isPriceEstimated;
+                              const pMin = parseFloat(it.price_min || it.priceMin || 0);
+                              const pMax = parseFloat(it.price_max || it.priceMax || pMin || 0);
+                              const p = parseFloat(it.unitPrice || it.unit_price || 0);
+                              if (isE && (pMin > 0 || pMax > 0)) {
+                                hasEst = true;
+                                tMin += qty * pMin;
+                                tMax += qty * pMax;
+                                tAvg += qty * ((pMin + pMax) / 2);
+                              } else {
+                                tMin += qty * p;
+                                tMax += qty * p;
+                                tAvg += qty * p;
+                              }
+                            });
 
-                          const dVal = parseFloat(order.discount_value || order.discountValue || 0);
-                          const isPct = (order.discount_type || order.discountType) === 'percentage';
-                          const paid = parseFloat(order.paid_amount || order.paidAmount || 0);
-                          const discMin = isPct ? (tMin * dVal) / 100 : dVal;
-                          const discMax = isPct ? (tMax * dVal) / 100 : dVal;
-                          const discAvg = isPct ? (tAvg * dVal) / 100 : dVal;
-                          const netMin = Math.max(0, tMin - discMin);
-                          const netMax = Math.max(0, tMax - discMax);
-                          const netAmount = parseFloat(order.net_amount ?? order.netAmount ?? (tAvg - discAvg) ?? 0);
+                            const dVal = parseFloat(order.discount_value || order.discountValue || 0);
+                            const isPct = (order.discount_type || order.discountType) === 'percentage';
+                            const paid = parseFloat(order.paid_amount || order.paidAmount || 0);
+                            const discMin = isPct ? (tMin * dVal) / 100 : dVal;
+                            const discMax = isPct ? (tMax * dVal) / 100 : dVal;
+                            const discAvg = isPct ? (tAvg * dVal) / 100 : dVal;
+                            const netMin = Math.max(0, tMin - discMin);
+                            const netMax = Math.max(0, tMax - discMax);
+                            const netAmount = parseFloat(order.net_amount ?? order.netAmount ?? (tAvg - discAvg) ?? 0);
 
-                          const rMin = Math.max(0, netMin - paid);
-                          const rMax = Math.max(0, netMax - paid);
-                          const remAmount = Math.max(0, netAmount - paid);
+                            const rMin = Math.max(0, netMin - paid);
+                            const rMax = Math.max(0, netMax - paid);
+                            const remAmount = Math.max(0, netAmount - paid);
 
-                          const refundDue = Math.max(0, paid - netAmount);
-                          const refundMin = Math.max(0, paid - netMax);
-                          const refundMax = Math.max(0, paid - netMin);
+                            const refundDue = Math.max(0, paid - netAmount);
+                            const refundMin = Math.max(0, paid - netMax);
+                            const refundMax = Math.max(0, paid - netMin);
 
-                          return (
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                              <div>
-                                الإجمالي: <strong>
-                                  {hasEst ? `من ${tMin.toFixed(2)} إلى ${tMax.toFixed(2)} ج.م` : `${parseFloat(order.total_amount || order.totalAmount || tAvg || 0).toFixed(2)} ج.م`}
-                                </strong>
-                              </div>
-                              <div>
-                                المدفوع: <strong style={{ color: '#059669' }}>{paid.toFixed(2)} ج.م</strong>
-                              </div>
-                              <div style={{ fontSize: '14px' }}>
-                                المتبقي: <strong style={{ color: '#dc2626' }}>
-                                  {hasEst ? `من ${rMin.toFixed(2)} إلى ${rMax.toFixed(2)} ج.م` : `${parseFloat(order.remaining_amount || order.remainingAmount || remAmount || 0).toFixed(2)} ج.م`}
-                                </strong>
-                              </div>
-                              {((!hasEst && refundDue > 0) || (hasEst && refundMax > 0)) && (
-                                <div style={{ fontSize: '13.5px', background: '#ecfdf5', padding: '2px 8px', borderRadius: '6px', border: '1px solid #a7f3d0' }}>
-                                  المتبقي للعميل (مستحق رده): <strong style={{ color: '#059669' }}>
-                                    {hasEst ? `من ${refundMin.toFixed(2)} إلى ${refundMax.toFixed(2)} ج.م` : `${refundDue.toFixed(2)} ج.م`}
+                            return (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                                <div>
+                                  الإجمالي: <strong>
+                                    {hasEst ? `من ${tMin.toFixed(2)} إلى ${tMax.toFixed(2)} ج.م` : `${parseFloat(order.total_amount || order.totalAmount || tAvg || 0).toFixed(2)} ج.م`}
                                   </strong>
                                 </div>
-                              )}
+                                <div>
+                                  المدفوع: <strong style={{ color: '#059669' }}>{paid.toFixed(2)} ج.م</strong>
+                                </div>
+                                <div style={{ fontSize: '14px' }}>
+                                  المتبقي: <strong style={{ color: '#dc2626' }}>
+                                    {hasEst ? `من ${rMin.toFixed(2)} إلى ${rMax.toFixed(2)} ج.م` : `${parseFloat(order.remaining_amount || order.remainingAmount || remAmount || 0).toFixed(2)} ج.م`}
+                                  </strong>
+                                </div>
+                                {((!hasEst && refundDue > 0) || (hasEst && refundMax > 0)) && (
+                                  <div style={{ fontSize: '13.5px', background: '#ecfdf5', padding: '2px 8px', borderRadius: '6px', border: '1px solid #a7f3d0' }}>
+                                    المتبقي للعميل (مستحق رده): <strong style={{ color: '#059669' }}>
+                                      {hasEst ? `من ${refundMin.toFixed(2)} إلى ${refundMax.toFixed(2)} ج.م` : `${refundDue.toFixed(2)} ج.م`}
+                                    </strong>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+
+                          {order.expected_pickup_date && (
+                            <div style={{ color: '#64748b', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}>
+                              <Calendar size={13} />
+                              <span>الاستلام: {String(order.expected_pickup_date || order.expectedPickupDate).split('T')[0]}</span>
                             </div>
-                          );
-                        })()}
-
-                        {order.expected_pickup_date && (
-                          <div style={{ color: '#64748b', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}>
-                            <Calendar size={13} />
-                            <span>الاستلام: {String(order.expected_pickup_date || order.expectedPickupDate).split('T')[0]}</span>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* أزرار الإجراءات المنظمة هندسياً */}
-                      <div className="outstock-order-actions-bar">
-                        {/* الإجراءات الأساسية السريعة */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          {!isAllUnavailable && hasDeliverableItems && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeliver(order.id)}
-                              className="outstock-btn outstock-btn-success"
-                              style={{ padding: '8px 18px', fontSize: '13px', fontWeight: '800' }}
-                            >
-                              <Check size={16} />
-                              <span>تسليم للعميل</span>
-                            </button>
                           )}
-
-                          {isPartiallyDelivered && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const delivered = activeItems.filter((it) => String(it.item_status || it.itemStatus || '').toLowerCase() === 'delivered' || it.is_delivered);
-                                const remaining = activeItems.filter((it) => {
-                                  const isDel = String(it.item_status || it.itemStatus || '').toLowerCase() === 'delivered' || it.is_delivered;
-                                  return !isDel;
-                                });
-                                setCompletionModalData({
-                                  order,
-                                  deliveredItems: delivered,
-                                  remainingItems: remaining,
-                                  initialReservedDeposit: parseFloat(order.paid_amount || 0)
-                                });
-                              }}
-                              className="outstock-btn"
-                              style={{
-                                padding: '7px 14px',
-                                fontSize: '12px',
-                                fontWeight: '800',
-                                background: '#eff6ff',
-                                color: '#1d4ed8',
-                                border: '1.5px solid #93c5fd',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px'
-                              }}
-                              title="إدارة عربون الأصناف المتبقية أو إلغاء الصنف فورياً من المشتريات أو مراسلة العميل"
-                            >
-                              <FileText size={14} />
-                              <span>استكمال ومتابعة المتبقي 📋</span>
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => handleSendWhatsapp(order)}
-                            className="outstock-btn"
-                            style={{
-                              padding: '7px 12px',
-                              fontSize: '12px',
-                              fontWeight: '700',
-                              background: '#f0fdf4',
-                              color: '#15803d',
-                              border: '1px solid #bbf7d0',
-                              borderRadius: '8px',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '5px',
-                              cursor: 'pointer'
-                            }}
-                            title="إرسال رسالة واتساب للعميل بإشعار التوفر والموقف الدوائي"
-                          >
-                            <MessageSquare size={13} color="#15803d" />
-                            <span>
-                              {order.whatsapp_notified_at || order.whatsappNotifiedAt ? 'واتساب العميل (أُرسل ✅)' : 'واتساب العميل'}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setPrintingOrder(order)}
-                            className="outstock-btn outstock-btn-secondary"
-                            style={{ padding: '7px 11px', fontSize: '12px' }}
-                            title="إرسال أو عرض الفاتورة الرسمية PDF"
-                          >
-                            <FileText size={14} />
-                            <span>فاتورة PDF</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setPrintingOrder(order)}
-                            className="outstock-btn outstock-btn-secondary"
-                            style={{ padding: '7px 11px', fontSize: '12px' }}
-                            title="طباعة إيصال الكاشير نسختين مع قص كل نسخة تلقائياً"
-                          >
-                            <Printer size={14} />
-                            <span>طباعة وقص</span>
-                          </button>
                         </div>
 
-                        {/* قائمة الإجراءات الإضافية الذكية لمنع الازدحام */}
-                        <div className="outstock-dropdown-container">
-                          <button
-                            type="button"
-                            onClick={() => setOpenMoreMenuOrderId(openMoreMenuOrderId === order.id ? null : order.id)}
-                            className="outstock-btn outstock-btn-secondary"
-                            style={{
-                              padding: '7px 12px',
-                              fontSize: '12px',
-                              fontWeight: '800',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}
-                          >
-                            <MoreHorizontal size={15} />
-                            <span>المزيد من الإجراءات</span>
-                            <ChevronDown size={13} />
-                          </button>
+                        {/* أزرار الإجراءات المنظمة هندسياً */}
+                        <div className="outstock-order-actions-bar">
+                          {/* الإجراءات الأساسية السريعة */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            {!isAllUnavailable && hasDeliverableItems && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeliver(order.id)}
+                                className="outstock-btn outstock-btn-success"
+                                style={{ padding: '8px 18px', fontSize: '13px', fontWeight: '800' }}
+                              >
+                                <Check size={16} />
+                                <span>تسليم للعميل</span>
+                              </button>
+                            )}
 
-                          {openMoreMenuOrderId === order.id && (
-                            <div className="outstock-dropdown-menu">
-                              {/* تعديل الطلب أو الصنف */}
-                              {hasReplied ? (
-                                hasUnavailableOrPending && (
+                            {isPartiallyDelivered && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const delivered = activeItems.filter((it) => String(it.item_status || it.itemStatus || '').toLowerCase() === 'delivered' || it.is_delivered);
+                                  const remaining = activeItems.filter((it) => {
+                                    const isDel = String(it.item_status || it.itemStatus || '').toLowerCase() === 'delivered' || it.is_delivered;
+                                    return !isDel;
+                                  });
+                                  setCompletionModalData({
+                                    order,
+                                    deliveredItems: delivered,
+                                    remainingItems: remaining,
+                                    initialReservedDeposit: parseFloat(order.paid_amount || 0)
+                                  });
+                                }}
+                                className="outstock-btn"
+                                style={{
+                                  padding: '7px 14px',
+                                  fontSize: '12px',
+                                  fontWeight: '800',
+                                  background: '#eff6ff',
+                                  color: '#1d4ed8',
+                                  border: '1.5px solid #93c5fd',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px'
+                                }}
+                                title="إدارة عربون الأصناف المتبقية أو إلغاء الصنف فورياً من المشتريات أو مراسلة العميل"
+                              >
+                                <FileText size={14} />
+                                <span>استكمال ومتابعة المتبقي 📋</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleSendWhatsapp(order)}
+                              className="outstock-btn"
+                              style={{
+                                padding: '7px 12px',
+                                fontSize: '12px',
+                                fontWeight: '700',
+                                background: '#f0fdf4',
+                                color: '#15803d',
+                                border: '1px solid #bbf7d0',
+                                borderRadius: '8px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                cursor: 'pointer'
+                              }}
+                              title="إرسال رسالة واتساب للعميل بإشعار التوفر والموقف الدوائي"
+                            >
+                              <MessageSquare size={13} color="#15803d" />
+                              <span>
+                                {order.whatsapp_notified_at || order.whatsappNotifiedAt ? 'واتساب العميل (أُرسل ✅)' : 'واتساب العميل'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setPrintingOrder(order)}
+                              className="outstock-btn outstock-btn-secondary"
+                              style={{ padding: '7px 11px', fontSize: '12px' }}
+                              title="إرسال أو عرض الفاتورة الرسمية PDF"
+                            >
+                              <FileText size={14} />
+                              <span>فاتورة PDF</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setPrintingOrder(order)}
+                              className="outstock-btn outstock-btn-secondary"
+                              style={{ padding: '7px 11px', fontSize: '12px' }}
+                              title="طباعة إيصال الكاشير نسختين مع قص كل نسخة تلقائياً"
+                            >
+                              <Printer size={14} />
+                              <span>طباعة وقص</span>
+                            </button>
+                          </div>
+
+                          {/* قائمة الإجراءات الإضافية الذكية لمنع الازدحام */}
+                          <div className="outstock-dropdown-container">
+                            <button
+                              type="button"
+                              onClick={() => setOpenMoreMenuOrderId(openMoreMenuOrderId === order.id ? null : order.id)}
+                              className="outstock-btn outstock-btn-secondary"
+                              style={{
+                                padding: '7px 12px',
+                                fontSize: '12px',
+                                fontWeight: '800',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px'
+                              }}
+                            >
+                              <MoreHorizontal size={15} />
+                              <span>المزيد من الإجراءات</span>
+                              <ChevronDown size={13} />
+                            </button>
+
+                            {openMoreMenuOrderId === order.id && (
+                              <div className="outstock-dropdown-menu">
+                                {/* تعديل الطلب أو الصنف */}
+                                {hasReplied ? (
+                                  hasUnavailableOrPending && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenMoreMenuOrderId(null);
+                                        setEditingOrder(order);
+                                      }}
+                                      className="outstock-dropdown-item"
+                                    >
+                                      <Edit size={14} />
+                                      <span>تعديل الصنف غير المتوفر ✏️</span>
+                                    </button>
+                                  )
+                                ) : (
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -2135,154 +2155,141 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                                     className="outstock-dropdown-item"
                                   >
                                     <Edit size={14} />
-                                    <span>تعديل الصنف غير المتوفر ✏️</span>
+                                    <span>تعديل الطلب كاملاً ✏️</span>
                                   </button>
-                                )
-                              ) : (
+                                )}
+
+                                {/* تعديل العربون */}
                                 <button
                                   type="button"
                                   onClick={() => {
                                     setOpenMoreMenuOrderId(null);
-                                    setEditingOrder(order);
+                                    handleOpenDepositModal(order);
                                   }}
                                   className="outstock-dropdown-item"
                                 >
-                                  <Edit size={14} />
-                                  <span>تعديل الطلب كاملاً ✏️</span>
+                                  <DollarSign size={14} />
+                                  <span>تعديل العربون 💵</span>
                                 </button>
-                              )}
 
-                              {/* تعديل العربون */}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMoreMenuOrderId(null);
-                                  handleOpenDepositModal(order);
-                                }}
-                                className="outstock-dropdown-item"
-                              >
-                                <DollarSign size={14} />
-                                <span>تعديل العربون 💵</span>
-                              </button>
-
-                              {/* شكوى للمالك */}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMoreMenuOrderId(null);
-                                  setComplaintOrder(order);
-                                }}
-                                className="outstock-dropdown-item"
-                              >
-                                <AlertTriangle size={14} color="#ea580c" />
-                                <span>{order.has_complaint ? 'متابعة الشكوى المرفوعة ⚠️' : 'تصعيد شكوى للمالك ⚠️'}</span>
-                              </button>
-
-                              {/* المرتجع */}
-                              {(() => {
-                                const hasRepliedOrDeliveredItems = itemsList.some(it =>
-                                  Boolean(
-                                    it.procurement_replied_at ||
-                                    it.procurementRepliedAt ||
-                                    it.is_delivered ||
-                                    ['available_by_procurement', 'available', 'delivered', 'unavailable', 'unavailable_in_market'].includes(String(it.item_status || it.itemStatus || '').toLowerCase())
-                                  )
-                                );
-
-                                if (hasRepliedOrDeliveredItems) {
-                                  const replyTime = order.procurement_replied_at || order.created_at;
-                                  const replyDate = replyTime ? new Date(replyTime).getTime() : Date.now();
-                                  const daysSinceReply = (Date.now() - replyDate) / (1000 * 60 * 60 * 24);
-                                  const isReturnExpired = daysSinceReply > allowedReturnDays;
-
-                                  if (!isReturnExpired) {
-                                    return (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setOpenMoreMenuOrderId(null);
-                                          setReturnAuthOrder(order);
-                                        }}
-                                        className="outstock-dropdown-item"
-                                      >
-                                        <RotateCcw size={14} />
-                                        <span>تسجيل مرتجع ↩️</span>
-                                      </button>
-                                    );
-                                  }
-                                }
-                                return null;
-                              })()}
-
-                              {/* حذف الطلب / تسوية العربون */}
-                              {(isAllUnavailable || !hasDeliverableItems || (isPartiallyDelivered && hasUnavailableRemaining) || !hasReplied) && (
+                                {/* شكوى للمالك */}
                                 <button
                                   type="button"
                                   onClick={() => {
                                     setOpenMoreMenuOrderId(null);
-                                    handleDeleteOrder(order.id, order.order_number || order.orderNumber);
+                                    setComplaintOrder(order);
                                   }}
-                                  className="outstock-dropdown-item danger"
+                                  className="outstock-dropdown-item"
                                 >
-                                  <Trash2 size={14} />
-                                  <span>
-                                    {isPartiallyDelivered
-                                      ? (remainingDeposit > 0 ? 'تسوية العربون وإلغاء الصنف 💵' : 'إلغاء الصنف غير المتوفر ✕')
-                                      : 'إلغاء وحذف الطلب 🗑️'}
-                                  </span>
+                                  <AlertTriangle size={14} color="#ea580c" />
+                                  <span>{order.has_complaint ? 'متابعة الشكوى المرفوعة ⚠️' : 'تصعيد شكوى للمالك ⚠️'}</span>
                                 </button>
-                              )}
-                            </div>
-                          )}
+
+                                {/* المرتجع */}
+                                {(() => {
+                                  const hasRepliedOrDeliveredItems = itemsList.some(it =>
+                                    Boolean(
+                                      it.procurement_replied_at ||
+                                      it.procurementRepliedAt ||
+                                      it.is_delivered ||
+                                      ['available_by_procurement', 'available', 'delivered', 'unavailable', 'unavailable_in_market'].includes(String(it.item_status || it.itemStatus || '').toLowerCase())
+                                    )
+                                  );
+
+                                  if (hasRepliedOrDeliveredItems) {
+                                    const replyTime = order.procurement_replied_at || order.created_at;
+                                    const replyDate = replyTime ? new Date(replyTime).getTime() : Date.now();
+                                    const daysSinceReply = (Date.now() - replyDate) / (1000 * 60 * 60 * 24);
+                                    const isReturnExpired = daysSinceReply > allowedReturnDays;
+
+                                    if (!isReturnExpired) {
+                                      return (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenMoreMenuOrderId(null);
+                                            setReturnAuthOrder(order);
+                                          }}
+                                          className="outstock-dropdown-item"
+                                        >
+                                          <RotateCcw size={14} />
+                                          <span>تسجيل مرتجع ↩️</span>
+                                        </button>
+                                      );
+                                    }
+                                  }
+                                  return null;
+                                })()}
+
+                                {/* حذف الطلب / تسوية العربون */}
+                                {(isAllUnavailable || !hasDeliverableItems || (isPartiallyDelivered && hasUnavailableRemaining) || !hasReplied) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMoreMenuOrderId(null);
+                                      handleDeleteOrder(order.id, order.order_number || order.orderNumber);
+                                    }}
+                                    className="outstock-dropdown-item danger"
+                                  >
+                                    <Trash2 size={14} />
+                                    <span>
+                                      {isPartiallyDelivered
+                                        ? (remainingDeposit > 0 ? 'تسوية العربون وإلغاء الصنف 💵' : 'إلغاء الصنف غير المتوفر ✕')
+                                        : 'إلغاء وحذف الطلب 🗑️'}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {filteredActiveOrders.length > visibleActiveCount && (
-              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleActiveCount((prev) => prev + 35)}
-                  style={{
-                    padding: '9px 20px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f8fafc',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#0f172a',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض المزيد (+35 طلب) ⚡</span>
-                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
-                    (المتبقي {filteredActiveOrders.length - visibleActiveCount} من أصل {filteredActiveOrders.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleActiveCount(filteredActiveOrders.length)}
-                  style={{
-                    padding: '9px 16px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f1f5f9',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#475569',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض الكل ({filteredActiveOrders.length})</span>
-                </button>
+                  );
+                })}
               </div>
-            )}
+
+              {filteredActiveOrders.length > visibleActiveCount && (
+                <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleActiveCount((prev) => prev + 35)}
+                    style={{
+                      padding: '9px 20px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f8fafc',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#0f172a',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض المزيد (+35 طلب) ⚡</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                      (المتبقي {filteredActiveOrders.length - visibleActiveCount} من أصل {filteredActiveOrders.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleActiveCount(filteredActiveOrders.length)}
+                    style={{
+                      padding: '9px 16px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f1f5f9',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#475569',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض الكل ({filteredActiveOrders.length})</span>
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -2315,290 +2322,290 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
             </div>
           ) : (
             <>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              {filteredTransferredOrders.slice(0, visibleTransferredCount).map((order) => {
-                const itemsList = order.items || [];
-                const activeItems = itemsList.filter((i) => !i.prunedFromBill && !i.pruned_from_bill && i.itemStatus !== 'returned' && i.item_status !== 'returned');
-                const prunedItems = itemsList.filter((i) => (i.prunedFromBill || i.pruned_from_bill) && i.itemStatus !== 'returned' && i.item_status !== 'returned');
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {filteredTransferredOrders.slice(0, visibleTransferredCount).map((order) => {
+                  const itemsList = order.items || [];
+                  const activeItems = itemsList.filter((i) => !i.prunedFromBill && !i.pruned_from_bill && i.itemStatus !== 'returned' && i.item_status !== 'returned');
+                  const prunedItems = itemsList.filter((i) => (i.prunedFromBill || i.pruned_from_bill) && i.itemStatus !== 'returned' && i.item_status !== 'returned');
 
-                const isTargetBranch = String(order.delivery_target_branch_id) === String(branchId) ||
-                  (order.delivery_target_branch && branch?.name && order.delivery_target_branch === branch.name);
-                const isSourceBranch = String(order.branch_id) === String(branchId);
-                const isDelivered = order.order_status === 'delivered';
+                  const isTargetBranch = String(order.delivery_target_branch_id) === String(branchId) ||
+                    (order.delivery_target_branch && branch?.name && order.delivery_target_branch === branch.name);
+                  const isSourceBranch = String(order.branch_id) === String(branchId);
+                  const isDelivered = order.order_status === 'delivered';
 
-                const hasReplied = isOrderReplied(order);
-                const allAvailable = activeItems.length > 0 && prunedItems.length === 0 && activeItems.every((i) => i.itemStatus === 'available_by_procurement' || i.status === 'available');
+                  const hasReplied = isOrderReplied(order);
+                  const allAvailable = activeItems.length > 0 && prunedItems.length === 0 && activeItems.every((i) => i.itemStatus === 'available_by_procurement' || i.status === 'available');
 
-                return (
-                  <div
-                    key={order.id}
-                    className="outstock-order-card"
-                    style={{
-                      borderRight: isTargetBranch ? '4px solid #16a34a' : '4px solid #d97706',
-                      background: '#ffffff'
-                    }}
-                  >
-                    {/* رأس بطاقة الطلب المحول */}
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <span
-                          style={{
-                            background: '#f1f5f9',
-                            padding: '4px 8px',
-                            borderRadius: '6px',
-                            fontWeight: '900',
-                            fontSize: '13px',
-                            color: '#334155'
-                          }}
-                        >
-                          {order.order_number || order.orderNumber}
-                        </span>
-
-                        {/* شارة اتجاه التحويل */}
-                        {isTargetBranch ? (
-                          <span style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '3px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: '800', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                            <span>📥 وارد للاستلام لدينا</span>
-                            <span style={{ fontSize: '11px', color: '#166534' }}>(من فرع: {order.branch_name || 'الفرع المصدر'})</span>
-                          </span>
-                        ) : (
-                          <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', padding: '3px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: '800', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                            <span>📤 صادر لفرع آخر</span>
-                            <span style={{ fontSize: '11px', color: '#78350f' }}>(إلى فرع: {order.delivery_target_branch || order.target_branch_name || 'فرع الاستلام'})</span>
-                          </span>
-                        )}
-
-                        <span style={{ fontWeight: '900', fontSize: '15.5px', color: '#0f172a' }}>
-                          {order.customer_name || order.customerName}
-                        </span>
-
-                        <span style={{ fontSize: '13px', color: '#0284c7', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                          <Phone size={13} />
-                          <span>{order.customer_phone || order.customerPhone}</span>
-                        </span>
-                      </div>
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        {isDelivered ? (
-                          <span className="outstock-badge" style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac' }}>
-                            تم التسليم بنجاح ✅
-                          </span>
-                        ) : allAvailable ? (
-                          <span className="outstock-badge" style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac' }}>
-                            جاهز للتسليم 📦
-                          </span>
-                        ) : hasReplied ? (
-                          <span className="outstock-badge" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd' }}>
-                            تم رد المشتريات 💬
-                          </span>
-                        ) : (
-                          <span className="outstock-badge" style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d' }}>
-                            بانتظار المشتريات ⏳
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* الأصناف المطلوبة في الطلب المحول */}
-                    <div style={{ margin: '14px 0', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      {itemsList.map((item, idx) => {
-                        const isPruned = Boolean(item.prunedFromBill || item.pruned_from_bill);
-                        const itmStatus = String(item.itemStatus || item.item_status || item.status || '').toLowerCase();
-                        const isAvail = itmStatus === 'available_by_procurement' || itmStatus === 'available';
-
-                        return (
-                          <div
-                            key={item.id || idx}
+                  return (
+                    <div
+                      key={order.id}
+                      className="outstock-order-card"
+                      style={{
+                        borderRight: isTargetBranch ? '4px solid #16a34a' : '4px solid #d97706',
+                        background: '#ffffff'
+                      }}
+                    >
+                      {/* رأس بطاقة الطلب المحول */}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          <span
                             style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              padding: '8px 12px',
-                              borderRadius: '8px',
-                              background: isPruned ? '#f8fafc' : isAvail ? '#f0fdf4' : '#fffbeb',
-                              border: `1px solid ${isPruned ? '#e2e8f0' : isAvail ? '#bbf7d0' : '#fef3c7'}`,
-                              opacity: isPruned ? 0.6 : 1
+                              background: '#f1f5f9',
+                              padding: '4px 8px',
+                              borderRadius: '6px',
+                              fontWeight: '900',
+                              fontSize: '13px',
+                              color: '#334155'
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                              <span style={{ fontWeight: '800', color: isPruned ? '#94a3b8' : '#1e293b', textDecoration: isPruned ? 'line-through' : 'none' }}>
-                                {item.medicationName || item.medication_name}
-                              </span>
-                              {Boolean(item.procurement_modified_qty || item.procurementModifiedQty) ? (
-                                <span style={{ fontSize: '12px', color: '#1e293b', fontWeight: '800' }}>
-                                  (<s style={{ color: '#dc2626' }}>{item.original_quantity || item.originalQuantity}</s> ⬅️ <strong style={{ color: '#0d9488' }}>{item.quantity}</strong> {item.unitType === 'pack' ? 'علبة' : 'شريط'})
-                                </span>
-                              ) : (
-                                <span style={{ fontSize: '12px', color: '#64748b' }}>
-                                  × {item.quantity} {item.unitType === 'pack' ? 'علبة' : 'شريط'}
-                                </span>
-                              )}
-                              {Boolean(item.procurement_modified_qty || item.procurementModifiedQty) && (
-                                <span style={{ fontSize: '10.5px', color: '#92400e', background: '#fef3c7', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontWeight: '800' }}>
-                                  ⚠️ تم تعديل الكمية
-                                </span>
-                              )}
-                              {(item.procurementNotes || item.procurement_notes) && (
-                                <span style={{ fontSize: '11px', color: '#0284c7', background: '#f0f9ff', padding: '1px 6px', borderRadius: '4px' }}>
-                                  ملاحظة المشتريات: {item.procurementNotes || item.procurement_notes}
-                                </span>
-                              )}
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                              <span style={{ fontWeight: '800', color: '#0f172a', fontSize: '13px' }}>
-                                {parseFloat(item.totalPrice || item.total_price || 0).toFixed(2)} ج.م
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                            {order.order_number || order.orderNumber}
+                          </span>
 
-                    {/* المبالغ والتفاصيل المالية */}
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', background: '#f8fafc', padding: '10px 14px', borderRadius: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', fontSize: '13px' }}>
-                        <div>
-                          الإجمالي: <strong>{parseFloat(order.total_amount || order.totalAmount || 0).toFixed(2)} ج.م</strong>
+                          {/* شارة اتجاه التحويل */}
+                          {isTargetBranch ? (
+                            <span style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '3px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: '800', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <span>📥 وارد للاستلام لدينا</span>
+                              <span style={{ fontSize: '11px', color: '#166534' }}>(من فرع: {order.branch_name || 'الفرع المصدر'})</span>
+                            </span>
+                          ) : (
+                            <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', padding: '3px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: '800', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <span>📤 صادر لفرع آخر</span>
+                              <span style={{ fontSize: '11px', color: '#78350f' }}>(إلى فرع: {order.delivery_target_branch || order.target_branch_name || 'فرع الاستلام'})</span>
+                            </span>
+                          )}
+
+                          <span style={{ fontWeight: '900', fontSize: '15.5px', color: '#0f172a' }}>
+                            {order.customer_name || order.customerName}
+                          </span>
+
+                          <span style={{ fontSize: '13px', color: '#0284c7', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <Phone size={13} />
+                            <span>{order.customer_phone || order.customerPhone}</span>
+                          </span>
                         </div>
-                        <div>
-                          المدفوع (العربون): <strong style={{ color: '#059669' }}>{parseFloat(order.paid_amount || order.paidAmount || 0).toFixed(2)} ج.م</strong>
-                        </div>
-                        <div>
-                          المتبقي: <strong style={{ color: '#dc2626' }}>{parseFloat(order.remaining_amount || order.remainingAmount || 0).toFixed(2)} ج.م</strong>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          {isDelivered ? (
+                            <span className="outstock-badge" style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac' }}>
+                              تم التسليم بنجاح ✅
+                            </span>
+                          ) : allAvailable ? (
+                            <span className="outstock-badge" style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac' }}>
+                              جاهز للتسليم 📦
+                            </span>
+                          ) : hasReplied ? (
+                            <span className="outstock-badge" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd' }}>
+                              تم رد المشتريات 💬
+                            </span>
+                          ) : (
+                            <span className="outstock-badge" style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d' }}>
+                              بانتظار المشتريات ⏳
+                            </span>
+                          )}
                         </div>
                       </div>
 
-                      {/* أزرار الإجراءات للطلب المحول */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        {!isDelivered && (
+                      {/* الأصناف المطلوبة في الطلب المحول */}
+                      <div style={{ margin: '14px 0', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        {itemsList.map((item, idx) => {
+                          const isPruned = Boolean(item.prunedFromBill || item.pruned_from_bill);
+                          const itmStatus = String(item.itemStatus || item.item_status || item.status || '').toLowerCase();
+                          const isAvail = itmStatus === 'available_by_procurement' || itmStatus === 'available';
+
+                          return (
+                            <div
+                              key={item.id || idx}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                padding: '8px 12px',
+                                borderRadius: '8px',
+                                background: isPruned ? '#f8fafc' : isAvail ? '#f0fdf4' : '#fffbeb',
+                                border: `1px solid ${isPruned ? '#e2e8f0' : isAvail ? '#bbf7d0' : '#fef3c7'}`,
+                                opacity: isPruned ? 0.6 : 1
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                <span style={{ fontWeight: '800', color: isPruned ? '#94a3b8' : '#1e293b', textDecoration: isPruned ? 'line-through' : 'none' }}>
+                                  {item.medicationName || item.medication_name}
+                                </span>
+                                {Boolean(item.procurement_modified_qty || item.procurementModifiedQty) ? (
+                                  <span style={{ fontSize: '12px', color: '#1e293b', fontWeight: '800' }}>
+                                    (<s style={{ color: '#dc2626' }}>{item.original_quantity || item.originalQuantity}</s> ⬅️ <strong style={{ color: '#0d9488' }}>{item.quantity}</strong> {item.unitType === 'pack' ? 'علبة' : 'شريط'})
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: '12px', color: '#64748b' }}>
+                                    × {item.quantity} {item.unitType === 'pack' ? 'علبة' : 'شريط'}
+                                  </span>
+                                )}
+                                {Boolean(item.procurement_modified_qty || item.procurementModifiedQty) && (
+                                  <span style={{ fontSize: '10.5px', color: '#92400e', background: '#fef3c7', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontWeight: '800' }}>
+                                    ⚠️ تم تعديل الكمية
+                                  </span>
+                                )}
+                                {(item.procurementNotes || item.procurement_notes) && (
+                                  <span style={{ fontSize: '11px', color: '#0284c7', background: '#f0f9ff', padding: '1px 6px', borderRadius: '4px' }}>
+                                    ملاحظة المشتريات: {item.procurementNotes || item.procurement_notes}
+                                  </span>
+                                )}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <span style={{ fontWeight: '800', color: '#0f172a', fontSize: '13px' }}>
+                                  {parseFloat(item.totalPrice || item.total_price || 0).toFixed(2)} ج.م
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* المبالغ والتفاصيل المالية */}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', background: '#f8fafc', padding: '10px 14px', borderRadius: '8px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', fontSize: '13px' }}>
+                          <div>
+                            الإجمالي: <strong>{parseFloat(order.total_amount || order.totalAmount || 0).toFixed(2)} ج.م</strong>
+                          </div>
+                          <div>
+                            المدفوع (العربون): <strong style={{ color: '#059669' }}>{parseFloat(order.paid_amount || order.paidAmount || 0).toFixed(2)} ج.م</strong>
+                          </div>
+                          <div>
+                            المتبقي: <strong style={{ color: '#dc2626' }}>{parseFloat(order.remaining_amount || order.remainingAmount || 0).toFixed(2)} ج.م</strong>
+                          </div>
+                        </div>
+
+                        {/* أزرار الإجراءات للطلب المحول */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          {!isDelivered && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeliver(order.id)}
+                              className="outstock-btn outstock-btn-success"
+                              style={{ padding: '6px 14px', fontSize: '12.5px' }}
+                              title="تسليم الطلب للعميل وتصفية الحساب"
+                            >
+                              <Check size={14} />
+                              <span>تسليم للعميل 📦</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
-                            onClick={() => handleDeliver(order.id)}
-                            className="outstock-btn outstock-btn-success"
-                            style={{ padding: '6px 14px', fontSize: '12.5px' }}
-                            title="تسليم الطلب للعميل وتصفية الحساب"
+                            onClick={() => handleOpenDepositModal(order)}
+                            className="outstock-btn"
+                            style={{
+                              padding: '6px 10px',
+                              fontSize: '12px',
+                              fontWeight: '800',
+                              background: '#f0fdf4',
+                              color: '#15803d',
+                              border: '1px solid #bbf7d0',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px'
+                            }}
+                            title="تعديل مبلغ العربون / المدفوع"
                           >
-                            <Check size={14} />
-                            <span>تسليم للعميل 📦</span>
+                            <DollarSign size={13} />
+                            <span>تعديل العربون</span>
                           </button>
-                        )}
 
-                        <button
-                          type="button"
-                          onClick={() => handleOpenDepositModal(order)}
-                          className="outstock-btn"
-                          style={{
-                            padding: '6px 10px',
-                            fontSize: '12px',
-                            fontWeight: '800',
-                            background: '#f0fdf4',
-                            color: '#15803d',
-                            border: '1px solid #bbf7d0',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                          }}
-                          title="تعديل مبلغ العربون / المدفوع"
-                        >
-                          <DollarSign size={13} />
-                          <span>تعديل العربون</span>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => setPrintingOrder(order)}
+                            className="outstock-btn outstock-btn-whatsapp"
+                            style={{ padding: '6px 10px', fontSize: '12px' }}
+                            title="إرسال الفاتورة الرسمية PDF للعميل عبر الواتساب"
+                          >
+                            <FileText size={13} />
+                            <span>فاتورة PDF</span>
+                          </button>
 
-                        <button
-                          type="button"
-                          onClick={() => setPrintingOrder(order)}
-                          className="outstock-btn outstock-btn-whatsapp"
-                          style={{ padding: '6px 10px', fontSize: '12px' }}
-                          title="إرسال الفاتورة الرسمية PDF للعميل عبر الواتساب"
-                        >
-                          <FileText size={13} />
-                          <span>فاتورة PDF</span>
-                        </button>
+                          {/* زر يدوي يضغط عليه الصيدلي لإرسال رسالة واتساب للعميل */}
+                          <button
+                            type="button"
+                            onClick={() => handleSendWhatsapp(order)}
+                            className="outstock-btn"
+                            style={{
+                              padding: '6px 11px',
+                              fontSize: '12px',
+                              fontWeight: '800',
+                              background: '#10b981',
+                              color: '#ffffff',
+                              border: 'none',
+                              borderRadius: '8px',
+                              boxShadow: '0 2px 6px rgba(16, 185, 129, 0.35)',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              cursor: 'pointer'
+                            }}
+                            title="إرسال رسالة واتساب للعميل بإشعار التوفر والموقف الدوائي (يدوياً بنقرة الصيدلي)"
+                          >
+                            <MessageSquare size={13} color="#ffffff" />
+                            <span>
+                              {order.whatsapp_notified_at || order.whatsappNotifiedAt ? '📱 إرسال واتساب للعميل (أُرسل ✅)' : '📱 إرسال واتساب للعميل'}
+                            </span>
+                          </button>
 
-                        {/* زر يدوي يضغط عليه الصيدلي لإرسال رسالة واتساب للعميل */}
-                        <button
-                          type="button"
-                          onClick={() => handleSendWhatsapp(order)}
-                          className="outstock-btn"
-                          style={{
-                            padding: '6px 11px',
-                            fontSize: '12px',
-                            fontWeight: '800',
-                            background: '#10b981',
-                            color: '#ffffff',
-                            border: 'none',
-                            borderRadius: '8px',
-                            boxShadow: '0 2px 6px rgba(16, 185, 129, 0.35)',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            cursor: 'pointer'
-                          }}
-                          title="إرسال رسالة واتساب للعميل بإشعار التوفر والموقف الدوائي (يدوياً بنقرة الصيدلي)"
-                        >
-                          <MessageSquare size={13} color="#ffffff" />
-                          <span>
-                            {order.whatsapp_notified_at || order.whatsappNotifiedAt ? '📱 إرسال واتساب للعميل (أُرسل ✅)' : '📱 إرسال واتساب للعميل'}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setPrintingOrder(order)}
-                          className="outstock-btn outstock-btn-secondary"
-                          style={{ padding: '6px 10px', fontSize: '12px' }}
-                          title="طباعة إيصال للعميل"
-                        >
-                          <Printer size={13} />
-                          <span>طباعة</span>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => setPrintingOrder(order)}
+                            className="outstock-btn outstock-btn-secondary"
+                            style={{ padding: '6px 10px', fontSize: '12px' }}
+                            title="طباعة إيصال للعميل"
+                          >
+                            <Printer size={13} />
+                            <span>طباعة</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {filteredTransferredOrders.length > visibleTransferredCount && (
-              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleTransferredCount((prev) => prev + 35)}
-                  style={{
-                    padding: '9px 20px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f8fafc',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#0f172a',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض المزيد (+35 طلب محول) ⚡</span>
-                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
-                    (المتبقي {filteredTransferredOrders.length - visibleTransferredCount} من أصل {filteredTransferredOrders.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleTransferredCount(filteredTransferredOrders.length)}
-                  style={{
-                    padding: '9px 16px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f1f5f9',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#475569',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض الكل ({filteredTransferredOrders.length})</span>
-                </button>
+                  );
+                })}
               </div>
-            )}
+
+              {filteredTransferredOrders.length > visibleTransferredCount && (
+                <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleTransferredCount((prev) => prev + 35)}
+                    style={{
+                      padding: '9px 20px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f8fafc',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#0f172a',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض المزيد (+35 طلب محول) ⚡</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                      (المتبقي {filteredTransferredOrders.length - visibleTransferredCount} من أصل {filteredTransferredOrders.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleTransferredCount(filteredTransferredOrders.length)}
+                    style={{
+                      padding: '9px 16px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f1f5f9',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#475569',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض الكل ({filteredTransferredOrders.length})</span>
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -2829,69 +2836,87 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
             </div>
           ) : (
             <>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              {filteredDeliveredOrders.slice(0, visibleDeliveredCount).map((order) => {
-                const itemsList = order.items || [];
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {filteredDeliveredOrders.slice(0, visibleDeliveredCount).map((order) => {
+                  const itemsList = order.items || [];
 
-                // فحص إذا كان الطلب يتضمن أصناف غير متوفرة بالسوق أو تم شطبها ورد عربونها
-                const hasUnavailableItems = itemsList.some((it) => {
-                  const isPruned = Boolean(it.pruned_from_bill || it.prunedFromBill);
-                  const itmStatus = String(it.item_status || it.itemStatus || it.status || '').toLowerCase();
-                  return isPruned || ['unavailable', 'unavailable_in_market', 'cancelled_by_customer', 'cancelled', 'returned'].includes(itmStatus);
-                });
+                  // فحص إذا كان الطلب يتضمن أصناف غير متوفرة بالسوق أو تم شطبها ورد عربونها
+                  const hasUnavailableItems = itemsList.some((it) => {
+                    const isPruned = Boolean(it.pruned_from_bill || it.prunedFromBill);
+                    const itmStatus = String(it.item_status || it.itemStatus || it.status || '').toLowerCase();
+                    return isPruned || ['unavailable', 'unavailable_in_market', 'cancelled_by_customer', 'cancelled', 'returned'].includes(itmStatus);
+                  });
 
-                return (
-                  <div
-                    key={order.id}
-                    style={{
-                      background: '#ffffff',
-                      border: hasUnavailableItems ? '1.5px solid #fed7aa' : '1.5px solid #bbf7d0',
-                      borderRadius: '16px',
-                      padding: '16px 20px',
-                      boxShadow: '0 2px 6px rgba(0,0,0,0.02)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <span style={{ background: '#dcfce7', color: '#15803d', padding: '4px 10px', borderRadius: '8px', fontWeight: '900', fontSize: '13px' }}>
-                          {order.order_number || order.orderNumber}
-                        </span>
+                  return (
+                    <div
+                      key={order.id}
+                      style={{
+                        background: '#ffffff',
+                        border: hasUnavailableItems ? '1.5px solid #fed7aa' : '1.5px solid #bbf7d0',
+                        borderRadius: '16px',
+                        padding: '16px 20px',
+                        boxShadow: '0 2px 6px rgba(0,0,0,0.02)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          <span style={{ background: '#dcfce7', color: '#15803d', padding: '4px 10px', borderRadius: '8px', fontWeight: '900', fontSize: '13px' }}>
+                            {order.order_number || order.orderNumber}
+                          </span>
 
-                        <strong style={{ fontSize: '16px', color: '#0f172a' }}>
-                          {order.customer_name || order.customerName}
-                        </strong>
+                          <strong style={{ fontSize: '16px', color: '#0f172a' }}>
+                            {order.customer_name || order.customerName}
+                          </strong>
 
-                        <span style={{ fontSize: '13px', color: '#0284c7' }}>
-                          ({order.customer_phone || order.customerPhone})
-                        </span>
-                      </div>
+                          <span style={{ fontSize: '13px', color: '#0284c7' }}>
+                            ({order.customer_phone || order.customerPhone})
+                          </span>
+                        </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        {hasUnavailableItems ? (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            <span
-                              style={{
-                                background: '#fef2f2',
-                                color: '#b91c1c',
-                                border: '1px solid #fca5a5',
-                                padding: '4px 10px',
-                                borderRadius: '8px',
-                                fontSize: '12px',
-                                fontWeight: '900',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px'
-                              }}
-                            >
-                              <AlertCircle size={14} color="#b91c1c" />
-                              <span>تسليم جزئي (مع صنف غير متوفر)</span>
-                            </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          {hasUnavailableItems ? (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span
+                                style={{
+                                  background: '#fef2f2',
+                                  color: '#b91c1c',
+                                  border: '1px solid #fca5a5',
+                                  padding: '4px 10px',
+                                  borderRadius: '8px',
+                                  fontSize: '12px',
+                                  fontWeight: '900',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                              >
+                                <AlertCircle size={14} color="#b91c1c" />
+                                <span>تسليم جزئي (مع صنف غير متوفر)</span>
+                              </span>
+                              <span
+                                style={{
+                                  background: '#dcfce7',
+                                  color: '#15803d',
+                                  border: '1px solid #bbf7d0',
+                                  padding: '4px 10px',
+                                  borderRadius: '8px',
+                                  fontSize: '12px',
+                                  fontWeight: '900',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                              >
+                                <CheckCircle2 size={14} color="#15803d" />
+                                <span>تم تسليم الأصناف المتاحة</span>
+                              </span>
+                            </div>
+                          ) : (
                             <span
                               style={{
                                 background: '#dcfce7',
                                 color: '#15803d',
-                                border: '1px solid #bbf7d0',
-                                padding: '4px 10px',
+                                padding: '4px 12px',
                                 borderRadius: '8px',
                                 fontSize: '12px',
                                 fontWeight: '900',
@@ -2900,140 +2925,162 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                                 gap: '4px'
                               }}
                             >
-                              <CheckCircle2 size={14} color="#15803d" />
-                              <span>تم تسليم الأصناف المتاحة</span>
+                              <CheckCircle2 size={14} />
+                              <span>تم التسليم للعميل بالكامل</span>
                             </span>
-                          </div>
-                        ) : (
-                          <span
-                            style={{
-                              background: '#dcfce7',
-                              color: '#15803d',
-                              padding: '4px 12px',
-                              borderRadius: '8px',
-                              fontSize: '12px',
-                              fontWeight: '900',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setPrintingOrder(order)}
+                            className="outstock-btn outstock-btn-secondary"
+                            style={{ padding: '6px 12px', fontSize: '12px' }}
+                            title="إعادة طباعة إيصال الاستلام"
                           >
-                            <CheckCircle2 size={14} />
-                            <span>تم التسليم للعميل بالكامل</span>
-                          </span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => setPrintingOrder(order)}
-                          className="outstock-btn outstock-btn-secondary"
-                          style={{ padding: '6px 12px', fontSize: '12px' }}
-                          title="إعادة طباعة إيصال الاستلام"
-                        >
-                          <Printer size={14} />
-                          <span>طباعة إيصال</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* سطر التوقيتات وتفاصيل التسليم */}
-                    <div
-                      style={{
-                        background: '#f8fafc',
-                        borderRadius: '10px',
-                        padding: '8px 12px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: '10px',
-                        fontSize: '12px',
-                        color: '#64748b',
-                        marginBottom: '10px'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-                        <span>
-                          <Send size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
-                          أُرسل للمشتريات: {formatDateTime(order.sent_to_procurement_at || order.created_at)}
-                        </span>
-
-                        {order.procurement_replied_at && (
-                          <span style={{ color: '#0369a1' }}>
-                            <Clock size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
-                            رد المشتريات: {formatDateTime(order.procurement_replied_at)}
-                          </span>
-                        )}
-
-                        {order.delivered_at && (
-                          <span style={{ color: '#15803d', fontWeight: '800' }}>
-                            <CheckCircle2 size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
-                            تاريخ ووقت التسليم: {formatDateTime(order.delivered_at)}
-                            {order.delivered_by && ` (${order.delivered_by})`}
-                          </span>
-                        )}
-                      </div>
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <div>
-                          المبلغ الإجمالي المسدد: <strong style={{ color: '#0f172a' }}>{parseFloat(order.total_amount || order.totalAmount || 0).toFixed(2)} ج.م</strong>
+                            <Printer size={14} />
+                            <span>طباعة إيصال</span>
+                          </button>
                         </div>
-                        {hasUnavailableItems && (
-                          <span style={{ color: '#b91c1c', fontSize: '11px', fontWeight: '800', background: '#fef2f2', padding: '2px 8px', borderRadius: '5px', border: '1px solid #fecdd3' }}>
-                            (تمت تصفية واسترداد عربون الأصناف غير المتوفرة)
-                          </span>
-                        )}
                       </div>
-                    </div>
 
-                    {/* قائمة الأصناف مع تمييز الأصناف المسلمة بخلفية خضراء والأصناف غير المتوفرة بخط شطب أحمر بارز */}
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-                      {itemsList.map((it, idx) => {
-                        const isPruned = Boolean(it.pruned_from_bill || it.prunedFromBill);
-                        const itmStatus = String(it.item_status || it.itemStatus || it.status || '').toLowerCase();
-                        const isExplicitDelivered = (itmStatus === 'delivered' || it.is_item_delivered === true || it.isItemDelivered === true) && !isPruned;
-                        const isUnavailable = isPruned || 
-                          ['unavailable', 'unavailable_in_market', 'cancelled_by_customer', 'cancelled', 'returned'].includes(itmStatus) || 
-                          (hasUnavailableItems && !isExplicitDelivered);
+                      {/* سطر التوقيتات وتفاصيل التسليم */}
+                      <div
+                        style={{
+                          background: '#f8fafc',
+                          borderRadius: '10px',
+                          padding: '8px 12px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: '10px',
+                          fontSize: '12px',
+                          color: '#64748b',
+                          marginBottom: '10px'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+                          <span>
+                            <Send size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
+                            أُرسل للمشتريات: {formatDateTime(order.sent_to_procurement_at || order.created_at)}
+                          </span>
 
-                        if (isUnavailable) {
+                          {order.procurement_replied_at && (
+                            <span style={{ color: '#0369a1' }}>
+                              <Clock size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
+                              رد المشتريات: {formatDateTime(order.procurement_replied_at)}
+                            </span>
+                          )}
+
+                          {order.delivered_at && (
+                            <span style={{ color: '#15803d', fontWeight: '800' }}>
+                              <CheckCircle2 size={12} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '3px' }} />
+                              تاريخ ووقت التسليم: {formatDateTime(order.delivered_at)}
+                              {order.delivered_by && ` (${order.delivered_by})`}
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          <div>
+                            المبلغ الإجمالي المسدد: <strong style={{ color: '#0f172a' }}>{parseFloat(order.total_amount || order.totalAmount || 0).toFixed(2)} ج.م</strong>
+                          </div>
+                          {hasUnavailableItems && (
+                            <span style={{ color: '#b91c1c', fontSize: '11px', fontWeight: '800', background: '#fef2f2', padding: '2px 8px', borderRadius: '5px', border: '1px solid #fecdd3' }}>
+                              (تمت تصفية واسترداد عربون الأصناف غير المتوفرة)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* قائمة الأصناف مع تمييز الأصناف المسلمة بخلفية خضراء والأصناف غير المتوفرة بخط شطب أحمر بارز */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                        {itemsList.map((it, idx) => {
+                          const isPruned = Boolean(it.pruned_from_bill || it.prunedFromBill);
+                          const itmStatus = String(it.item_status || it.itemStatus || it.status || '').toLowerCase();
+                          const isExplicitDelivered = (itmStatus === 'delivered' || it.is_item_delivered === true || it.isItemDelivered === true) && !isPruned;
+                          const isUnavailable = isPruned ||
+                            ['unavailable', 'unavailable_in_market', 'cancelled_by_customer', 'cancelled', 'returned'].includes(itmStatus) ||
+                            (hasUnavailableItems && !isExplicitDelivered);
+
+                          if (isUnavailable) {
+                            return (
+                              <div
+                                key={it.id || idx}
+                                style={{
+                                  background: '#fef2f2',
+                                  border: '1.5px dashed #f87171',
+                                  borderRadius: '8px',
+                                  padding: '5px 12px',
+                                  fontSize: '12px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '8px',
+                                  boxShadow: '0 1px 3px rgba(220, 38, 38, 0.05)'
+                                }}
+                                title="هذا الصنف لم يتوفر بالسوق وتم استرداد العربون للعميل ولم يُسلَّم"
+                              >
+                                <span style={{ fontSize: '10px', background: '#fee2e2', color: '#991b1b', padding: '1px 5px', borderRadius: '4px', fontWeight: '800' }}>
+                                  {it.item_type === 'cosmetics' ? '💄 مستحضر' : '💊 دواء'}
+                                </span>
+                                <strong
+                                  style={{
+                                    textDecoration: 'line-through',
+                                    textDecorationColor: '#dc2626',
+                                    textDecorationThickness: '2.5px',
+                                    color: '#991b1b',
+                                    fontWeight: '900',
+                                    fontSize: '13px'
+                                  }}
+                                >
+                                  {it.medicationName || it.medication_name}
+                                </strong>
+                                <s style={{ color: '#ef4444', fontSize: '11px' }}>({it.quantity} علبة)</s>
+                                <span
+                                  style={{
+                                    background: '#fee2e2',
+                                    color: '#dc2626',
+                                    border: '1px solid #fca5a5',
+                                    padding: '1px 6px',
+                                    borderRadius: '4px',
+                                    fontSize: '10.5px',
+                                    fontWeight: '800',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '3px'
+                                  }}
+                                >
+                                  <XCircle size={11} color="#dc2626" />
+                                  <span>غير متوفر بالسوق (لم يُسلَّم - تم استرداد العربون)</span>
+                                </span>
+                              </div>
+                            );
+                          }
+
                           return (
                             <div
                               key={it.id || idx}
                               style={{
-                                background: '#fef2f2',
-                                border: '1.5px dashed #f87171',
+                                background: '#f0fdf4',
+                                border: '1px solid #86efac',
                                 borderRadius: '8px',
                                 padding: '5px 12px',
                                 fontSize: '12px',
                                 display: 'flex',
                                 alignItems: 'center',
-                                gap: '8px',
-                                boxShadow: '0 1px 3px rgba(220, 38, 38, 0.05)'
+                                gap: '8px'
                               }}
-                              title="هذا الصنف لم يتوفر بالسوق وتم استرداد العربون للعميل ولم يُسلَّم"
                             >
-                              <span style={{ fontSize: '10px', background: '#fee2e2', color: '#991b1b', padding: '1px 5px', borderRadius: '4px', fontWeight: '800' }}>
+                              <span style={{ fontSize: '10px', background: it.item_type === 'cosmetics' ? '#fce7f3' : '#e0f2fe', color: it.item_type === 'cosmetics' ? '#be185d' : '#0369a1', padding: '1px 5px', borderRadius: '4px', fontWeight: '800' }}>
                                 {it.item_type === 'cosmetics' ? '💄 مستحضر' : '💊 دواء'}
                               </span>
-                              <strong
-                                style={{
-                                  textDecoration: 'line-through',
-                                  textDecorationColor: '#dc2626',
-                                  textDecorationThickness: '2.5px',
-                                  color: '#991b1b',
-                                  fontWeight: '900',
-                                  fontSize: '13px'
-                                }}
-                              >
-                                {it.medicationName || it.medication_name}
-                              </strong>
-                              <s style={{ color: '#ef4444', fontSize: '11px' }}>({it.quantity} علبة)</s>
+                              <strong style={{ color: '#166534', fontSize: '13px' }}>{it.medicationName || it.medication_name}</strong>
+                              <span style={{ color: '#64748b' }}>({it.quantity} علبة)</span>
                               <span
                                 style={{
-                                  background: '#fee2e2',
-                                  color: '#dc2626',
-                                  border: '1px solid #fca5a5',
+                                  background: '#dcfce7',
+                                  color: '#15803d',
+                                  border: '1px solid #bbf7d0',
                                   padding: '1px 6px',
                                   borderRadius: '4px',
                                   fontSize: '10.5px',
@@ -3043,99 +3090,59 @@ export default function PharmacyOrdersTab({ branchId, branch, currentPharmacist 
                                   gap: '3px'
                                 }}
                               >
-                                <XCircle size={11} color="#dc2626" />
-                                <span>غير متوفر بالسوق (لم يُسلَّم - تم استرداد العربون)</span>
+                                <CheckCircle2 size={11} color="#15803d" />
+                                <span>تم التسليم للعميل</span>
                               </span>
                             </div>
                           );
-                        }
-
-                        return (
-                          <div
-                            key={it.id || idx}
-                            style={{
-                              background: '#f0fdf4',
-                              border: '1px solid #86efac',
-                              borderRadius: '8px',
-                              padding: '5px 12px',
-                              fontSize: '12px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '8px'
-                            }}
-                          >
-                            <span style={{ fontSize: '10px', background: it.item_type === 'cosmetics' ? '#fce7f3' : '#e0f2fe', color: it.item_type === 'cosmetics' ? '#be185d' : '#0369a1', padding: '1px 5px', borderRadius: '4px', fontWeight: '800' }}>
-                              {it.item_type === 'cosmetics' ? '💄 مستحضر' : '💊 دواء'}
-                            </span>
-                            <strong style={{ color: '#166534', fontSize: '13px' }}>{it.medicationName || it.medication_name}</strong>
-                            <span style={{ color: '#64748b' }}>({it.quantity} علبة)</span>
-                            <span
-                              style={{
-                                background: '#dcfce7',
-                                color: '#15803d',
-                                border: '1px solid #bbf7d0',
-                                padding: '1px 6px',
-                                borderRadius: '4px',
-                                fontSize: '10.5px',
-                                fontWeight: '800',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '3px'
-                              }}
-                            >
-                              <CheckCircle2 size={11} color="#15803d" />
-                              <span>تم التسليم للعميل</span>
-                            </span>
-                          </div>
-                        );
-                      })}
+                        })}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {filteredDeliveredOrders.length > visibleDeliveredCount && (
-              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleDeliveredCount((prev) => prev + 35)}
-                  style={{
-                    padding: '9px 20px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f8fafc',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#0f172a',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض المزيد (+35 طلب مسلّم) ⚡</span>
-                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
-                    (المتبقي {filteredDeliveredOrders.length - visibleDeliveredCount} من أصل {filteredDeliveredOrders.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleDeliveredCount(filteredDeliveredOrders.length)}
-                  style={{
-                    padding: '9px 16px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f1f5f9',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#475569',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض الكل ({filteredDeliveredOrders.length})</span>
-                </button>
+                  );
+                })}
               </div>
-            )}
+
+              {filteredDeliveredOrders.length > visibleDeliveredCount && (
+                <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleDeliveredCount((prev) => prev + 35)}
+                    style={{
+                      padding: '9px 20px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f8fafc',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#0f172a',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض المزيد (+35 طلب مسلّم) ⚡</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                      (المتبقي {filteredDeliveredOrders.length - visibleDeliveredCount} من أصل {filteredDeliveredOrders.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleDeliveredCount(filteredDeliveredOrders.length)}
+                    style={{
+                      padding: '9px 16px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f1f5f9',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#475569',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض الكل ({filteredDeliveredOrders.length})</span>
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>

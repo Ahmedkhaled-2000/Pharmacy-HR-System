@@ -169,6 +169,8 @@ export async function enqueueKioskPunch(punchData) {
     shiftId: punchData.shiftId || `shift_${punchData.employeeId}_${localEpoch}`,
     shiftData: punchData.shiftData || null,
     shiftRecord: punchData.shiftRecord || null,
+    overtimeRequest: punchData.overtimeRequest || null,
+    overtimeNotification: punchData.overtimeNotification || null,
     source: punchData.source || 'kiosk',
     status: 'pending', // 'pending' | 'syncing' | 'synced'
     retries: 0,

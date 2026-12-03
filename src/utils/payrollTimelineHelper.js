@@ -12,12 +12,17 @@
  */
 
 import { arabicWeekday, fmt, getEmployeeApprovedLeaves, getRealTodayStr } from './formatters.js';
-import { getResolvedEmployeeRoster } from './rosterEngine.js';
+import { getResolvedEmployeeRoster, getEmployeeDaySchedule, isNoShiftDayItem, isOffDayItem } from './rosterEngine.js';
+import { isCancelledOrRejectedShift, deduplicateShiftClusters } from './payrollSummaryEngine.js';
 import { getCycleDateRange } from './periodEngine.js';
-import { getEmployeeDaySchedule } from './rosterEngine.js';
 import { getShiftHoursMetrics, isApprovedPermissionForDate } from './latePenaltyEngine.js';
-import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
+import {
+  calculateRatesAndSalaries,
+  isBranchMatch,
+  resolveEffectiveBranchSalary
+} from './branchMatcher.js';
 import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
+import { buildCycleDataPartition } from './payrollPartitionEngine.js';
 
 export function buildEmployeeMonthTimeline({
   emp,
@@ -37,6 +42,7 @@ export function buildEmployeeMonthTimeline({
         workedShiftsCount: 0,
         restDaysCount: 0,
         restDaysWorkCount: 0,
+        noShiftDaysCount: 0,
         leavesCount: 0,
         unpaidLeavesCount: 0,
         paidLeavesCount: 0,
@@ -77,21 +83,32 @@ export function buildEmployeeMonthTimeline({
   const rawHireDate = emp.hireDate || emp.hiring_date || emp.contractStartDate;
   const hireDate = rawHireDate ? String(rawHireDate).slice(0, 10) : '';
 
-  // 2. تجميع الورديات الخاصة بالموظف في هذا النطاق
-  const allShifts = state.shifts || [];
+  // ⚡ تهيئة مخزن الدورة المفهرس O(1) مرة واحدة ومشاركته مع كل دوال الخط الزمني
+  const partition = state?._payrollPartition?._isPayrollPartition
+    ? state._payrollPartition
+    : buildCycleDataPartition(state, month, { targetBranchId: selectedBranchId });
+  const pState = partition && !state?._payrollPartition ? { ...state, _payrollPartition: partition } : state;
+
+  // 2. تجميع الورديات الخاصة بالموظف في هذا النطاق (O(1) عبر partition)
   const empIdStr = String(emp.id || '');
   const empCodeStr = emp.code ? String(emp.code) : '';
+  const allShifts = partition
+    ? (partition.shiftsByEmp.get(empIdStr) || (empCodeStr ? partition.shiftsByEmp.get(empCodeStr) : null) || [])
+    : (pState.shifts || []);
 
-  const empShifts = allShifts.filter((s) => {
+  const rawEmpShifts = allShifts.filter((s) => {
     if (!s || !s.date) return false;
-    const matchEmp = String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeId) === empCodeStr);
+    if (isCancelledOrRejectedShift(s, { keepRejectedPhoto: true })) return false;
+    const matchEmp = String(s.employeeId) === empIdStr || (empCodeStr && (String(s.employeeId) === empCodeStr || String(s.employeeCode) === empCodeStr));
     if (!matchEmp) return false;
-    if (selectedBranchId && String(s.branchId) !== String(selectedBranchId)) return false;
+    if (selectedBranchId && !isBranchMatch(s.branchId, { id: selectedBranchId, branchId: selectedBranchId })) return false;
     if (cycleStart && cycleEnd) {
       return s.date >= cycleStart && s.date <= cycleEnd;
     }
     return month ? s.date.startsWith(month) : true;
   });
+
+  const empShifts = deduplicateShiftClusters(rawEmpShifts, { windowMinutes: 60, groupByBranch: true });
 
   // فهرسة الورديات حسب التاريخ (مع دعم الورديات المتعددة في نفس اليوم)
   const shiftsByDate = new Map();
@@ -107,7 +124,7 @@ export function buildEmployeeMonthTimeline({
     if (cycleStart && cycleEnd) return d >= cycleStart && d <= cycleEnd;
     return month ? d.startsWith(month) : true;
   };
-  const empApprovedLeaves = getEmployeeApprovedLeaves(emp, state, cycleFilterFn);
+  const empApprovedLeaves = getEmployeeApprovedLeaves(emp, pState, cycleFilterFn);
 
   // فهرسة الإجازات حسب كل تاريخ يقع ضمن فترة الإجازة مع إعطاء الأولوية المطلقة لإجازات الإدارة العليا والأحدث تاريخاً
   const sortedLeaves = [...empApprovedLeaves].sort((a, b) => {
@@ -124,14 +141,16 @@ export function buildEmployeeMonthTimeline({
     // 🛡️ تصفية الإجازات حسب الفرع المحدد إذا كان الموظف متعدد الفروع ومحدد فرع بعينه
     if (selectedBranchId && selectedBranchId !== 'all') {
       const lBranch = l.branchId || emp.branchId;
-      if (l.cancelledBranchIds && l.cancelledBranchIds.includes(String(selectedBranchId))) return;
-      if (lBranch && lBranch !== 'all' && String(lBranch) !== String(selectedBranchId)) {
+      if (Array.isArray(l.cancelledBranchIds) && l.cancelledBranchIds.some((cb) => isBranchMatch(cb, { id: selectedBranchId, branchId: selectedBranchId }))) return;
+      if (lBranch && lBranch !== 'all' && !isBranchMatch(lBranch, { id: selectedBranchId, branchId: selectedBranchId })) {
         return;
       }
     }
 
-    const lStart = l.startDate || l.date;
-    const lEnd = l.endDate || l.date || lStart;
+    const lStartRaw = l.startDate || l.date;
+    const lEndRaw = l.endDate || l.date || lStartRaw;
+    const lStart = lStartRaw ? String(lStartRaw).trim().slice(0, 10) : '';
+    const lEnd = lEndRaw ? String(lEndRaw).trim().slice(0, 10) : lStart;
     if (!lStart || !lEnd) return;
     let cur = new Date(lStart + 'T00:00:00');
     const endD = new Date(lEnd + 'T00:00:00');
@@ -156,9 +175,9 @@ export function buildEmployeeMonthTimeline({
 
   // حساب معدلات الأجر المعتمدة بدقة عبر المحرك المركزي calculateRatesAndSalaries
   const targetBranchDetails = selectedBranchId
-    ? (emp.branchesDetails?.find((b) => String(b.branchId) === String(selectedBranchId)) || null)
+    ? (emp.branchesDetails?.find((b) => isBranchMatch(b.branchId, { id: selectedBranchId, branchId: selectedBranchId })) || null)
     : (emp.branchesDetails?.[0] || null);
-  const baseSalary = targetBranchDetails ? (parseFloat(targetBranchDetails.salary) || 0) : (parseFloat(emp.salary) || 0);
+  const { salary: baseSalary } = resolveEffectiveBranchSalary(targetBranchDetails, emp);
   const workHoursPerDay = targetBranchDetails ? (parseFloat(targetBranchDetails.workHoursPerDay) || 8) : (parseFloat(emp.workHoursPerDay) || 8);
   const workDaysPerMonth = targetBranchDetails ? (parseFloat(targetBranchDetails.workDaysPerMonth) || 26) : (parseFloat(emp.workDaysPerMonth) || 26);
   const breakHours = targetBranchDetails ? (parseFloat(targetBranchDetails.breakHours) || 0) : (parseFloat(emp.breakHours) || 0);
@@ -184,6 +203,7 @@ export function buildEmployeeMonthTimeline({
     workedShiftsCount: 0,
     restDaysCount: 0,
     restDaysWorkCount: 0,
+    noShiftDaysCount: 0,
     leavesCount: 0,
     unpaidLeavesCount: 0,
     paidLeavesCount: 0,
@@ -203,19 +223,31 @@ export function buildEmployeeMonthTimeline({
   const timelineRows = [];
 
   // تسريع فائق: جلب الجدول الشهري المعتمد للموظف مسبقاً لمنع البحث المتكرر O(30 * N)
-  const preResolvedRoster = getResolvedEmployeeRoster(emp, selectedBranchId, month, state);
+  const preResolvedRoster = getResolvedEmployeeRoster(emp, selectedBranchId, month, pState);
 
   // 4. البناء المتسلسل الدقيق لكل يوم من اليوم #1 حتى نهاية الدورة
   cycleDates.forEach((dateStr, index) => {
     const seq = index + 1;
     const dayName = arabicWeekday(dateStr);
-    const daySched = preResolvedRoster?.schedule?.[dateStr] || getEmployeeDaySchedule(emp.id, dateStr, state, selectedBranchId);
+    const daySched = getEmployeeDaySchedule(emp.id, dateStr, pState, selectedBranchId) || preResolvedRoster?.schedule?.[dateStr] || null;
 
-    // فحص الراحة المجدولة (الجدول المعتمد هو صاحب السيادة المطلقة، والراحة الافتراضية بملف الموظف للاحتياط فقط)
+    // فحص الراحة المجدولة و"ليس له وردية" (بدون اعتماد جدول شهري يصبح اليوم افتراضياً ليس له وردية لغير المرن)
+    // 🛡️ استبعاد أيام العمل في فرع آخر (isOtherBranchShift) من اعتبارها راحة أسبوعية مجدولة
+    const isFlexEmpTimeline = Boolean(
+      emp.noMonthlySchedule || emp.isVariableHours || emp.variableHours ||
+      emp.hasNoRoster || emp.scheduleType === 'flexible' || emp.scheduleType === 'variable'
+    );
+    const hasApprovedMonthlyRoster = Boolean(preResolvedRoster && !preResolvedRoster.isFallback);
+    const isOtherBranchSched = Boolean(daySched?.isOtherBranchShift);
+    const isUnscheduledDefaultNoShift = Boolean(!daySched && !isFlexEmpTimeline && !hasApprovedMonthlyRoster);
+    const isScheduledNoShift = Boolean(
+      (daySched && isNoShiftDayItem(daySched) && !daySched.isPreHire) ||
+      isUnscheduledDefaultNoShift
+    );
     let isScheduledOff = false;
     if (daySched) {
-      isScheduledOff = Boolean(daySched.type === 'off' || daySched.isOff);
-    } else {
+      isScheduledOff = Boolean(!isScheduledNoShift && isOffDayItem(daySched) && !isOtherBranchSched && !daySched.isPreHire);
+    } else if (isFlexEmpTimeline) {
       isScheduledOff = Boolean(
         (Array.isArray(emp.weeklyRestDays) && emp.weeklyRestDays.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
         (Array.isArray(emp.weekly_off_days) && emp.weekly_off_days.some((d) => String(d).trim().replace(/[إأآ]/g, 'ا') === dayName.replace(/[إأآ]/g, 'ا'))) ||
@@ -231,8 +263,8 @@ export function buildEmployeeMonthTimeline({
       // نأخذ الوردية الأساسية أو ندمج
       dayShifts.forEach((s, shiftIdx) => {
         const isRejectedPhoto = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
-        const hasPerm = isApprovedPermissionForDate(emp.id, s.date, state);
-        const shiftMetrics = getShiftHoursMetrics(s, state);
+        const hasPerm = isApprovedPermissionForDate(emp.id, s.date, pState);
+        const shiftMetrics = getShiftHoursMetrics(s, pState);
         const effHours = isRejectedPhoto ? 0 : Math.round(((shiftMetrics.regularHours || 0) + (shiftMetrics.permissionHours || 0)) * 100) / 100;
         const otHours = shiftMetrics.overtimeHours;
         const isOtApproved = shiftMetrics.isOvertimeApproved;
@@ -241,7 +273,7 @@ export function buildEmployeeMonthTimeline({
 
         // 🛡️ احتساب سعر الساعة الفعلي الدقيق للوردية وفق فرعها الفعلي وتاريخها
         const bId = s.branchId || selectedBranchId || emp.branchId;
-        const bRates = getAuthoritativeEmployeeRates(emp, bId, state, s.date);
+        const bRates = getAuthoritativeEmployeeRates(emp, bId, pState, s.date);
 
         // فحص ما إذا كانت الوردية تمت خلال فترة انتداب
         const matchingSec = (state?.secondments || []).find(sec => {
@@ -261,6 +293,7 @@ export function buildEmployeeMonthTimeline({
         const shiftRate = bRates.hourlyRate > 0 ? bRates.hourlyRate : hourlyRate;
         const shiftEarnings = Math.round(totalShiftHours * shiftRate * 100) / 100;
         const isSwapped = Boolean(daySched && daySched.isSwapped);
+        const isNoShiftDayWork = Boolean(!isScheduledOff && (shiftMetrics.isNoShiftDayWork || isScheduledNoShift) && !isRejectedPhoto);
 
         stats.workedShiftsCount += 1;
         if (isScheduledOff) {
@@ -284,9 +317,15 @@ export function buildEmployeeMonthTimeline({
         let typeLabel = 'وردية عمل عادية';
         if (isSecondment) {
           const bName = secondmentBranchName || s.branchName || bRates.branchName || 'فرع الانتداب';
-          typeLabel = isScheduledOff ? `🔄 وردية انتداب في يوم راحة (فرع ${bName})` : `🔄 وردية انتداب (فرع ${bName})`;
+          typeLabel = isScheduledOff
+            ? `🔄 وردية انتداب في يوم راحة (فرع ${bName})`
+            : isNoShiftDayWork
+              ? `🔄 وردية انتداب — حضور في يوم بدون وردية (فرع ${bName})`
+              : `🔄 وردية انتداب (فرع ${bName})`;
         } else if (isScheduledOff) {
           typeLabel = 'وردية في يوم راحة أسبوعية (إضافي معتمد)';
+        } else if (isNoShiftDayWork) {
+          typeLabel = '⚠️ حضور في يوم بدون وردية';
         } else if (isSwapped) {
           typeLabel = `وردية متبدلة ${daySched?.swappedWithName ? `(مع ${daySched.swappedWithName})` : ''}`;
         }
@@ -298,6 +337,7 @@ export function buildEmployeeMonthTimeline({
           dayName,
           type: 'shift',
           isRestDayWork: isScheduledOff,
+          isNoShiftDayWork,
           isSwapped,
           swappedWithName: daySched?.swappedWithName || null,
           hasPerm,
@@ -327,8 +367,12 @@ export function buildEmployeeMonthTimeline({
           statusLabel: typeLabel,
           financialStatus: isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`,
           effectLabel: isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`,
-          effectColor: isRejectedPhoto ? '#dc2626' : (isSecondment ? '#1d4ed8' : '#0f766e'),
-          reason: isScheduledOff ? 'عمل خلال يوم راحة أسبوعية مجدولة - احتساب الساعات كإضافي معتمد' : (s.notes || s.details || ''),
+          effectColor: isRejectedPhoto ? '#dc2626' : (isSecondment ? '#1d4ed8' : (isNoShiftDayWork ? '#b45309' : '#0f766e')),
+          reason: isScheduledOff
+            ? 'عمل خلال يوم راحة أسبوعية مجدولة - احتساب الساعات كإضافي معتمد'
+            : isNoShiftDayWork
+              ? '⚠️ حضور في يوم بدون وردية — احتساب ساعات العمل الفعلي كساعات عمل عادية أساسية بسعر الساعة المعتاد'
+              : (s.notes || s.details || ''),
           shiftObj: s,
           daySched
         });
@@ -399,7 +443,7 @@ export function buildEmployeeMonthTimeline({
     }
 
     // حالة 3: الأيام السابقة لتاريخ التعيين الرسمي (خارج العمل)
-    if (hireDate && dateStr < hireDate) {
+    if ((hireDate && dateStr < hireDate) || daySched?.isPreHire) {
       timelineRows.push({
         id: `prehire_${dateStr}`,
         seq,
@@ -423,7 +467,7 @@ export function buildEmployeeMonthTimeline({
         financialStatus: 'غير مدفوعة (قبل مباشرة العمل)',
         effectLabel: 'غير مدفوعة (قبل مباشرة العمل)',
         effectColor: '#64748b',
-        reason: `يوم يسبق تاريخ التعيين الرسمي ومباشرة العمل (${hireDate})`,
+        reason: `يوم يسبق تاريخ التعيين الرسمي ومباشرة العمل (${hireDate || daySched?.hireDate || '—'})`,
         daySched
       });
       return;
@@ -461,6 +505,80 @@ export function buildEmployeeMonthTimeline({
         effectLabel: 'مدفوعة (ضمن الراتب الأساسي)',
         effectColor: isSwapRest ? '#d97706' : '#0284c7',
         reason: daySched?.swapNote || (emp.noMonthlySchedule ? 'يوم راحة أسبوعية محدد للموظف' : 'يوم راحة أسبوعية مجدولة بالجدول الشهري'),
+        daySched
+      });
+      return;
+    }
+
+    // حالة 4.2: يوم مصنف كـ "ليس له وردية" (لا ساعات مدفوعة ولا غياب)
+    if (isScheduledNoShift) {
+      stats.noShiftDaysCount += 1;
+      const isSwapNoShift = Boolean(daySched && daySched.isSwapped);
+      const swapPartner = daySched?.swappedWithName || null;
+
+      timelineRows.push({
+        id: `no_shift_${dateStr}`,
+        seq,
+        date: dateStr,
+        dayName,
+        type: 'no_shift',
+        isNoShift: true,
+        isSwapped: isSwapNoShift,
+        swappedWithName: swapPartner,
+        timeIn: '—',
+        timeOut: '—',
+        breakHours: 0,
+        regularHours: 0,
+        effHours: 0,
+        overtimeHours: 0,
+        otHours: 0,
+        isOtApproved: false,
+        otStatus: 'none',
+        totalHours: 0,
+        totalShiftHours: 0,
+        earnings: 0,
+        typeLabel: '⏸️ ليس له وردية',
+        statusLabel: '⏸️ ليس له وردية',
+        financialStatus: 'لا ساعات مدفوعة ولا غياب (0 س / 0.00 ج.م)',
+        effectLabel: '0 س / 0.00 ج.م (لا غياب)',
+        effectColor: '#475569',
+        reason: daySched?.swapNote || (isUnscheduledDefaultNoShift
+          ? 'لم يُعتمد جدول شهري لهذا الموظف بعد — يُعامل اليوم افتراضياً كـ (ليس له وردية) بدون ساعات مدفوعة أو غياب'
+          : 'يوم مسجل بالجدول الشهري كـ (ليس له وردية) — لا تُحتسب ساعات مدفوعة ولا يُحتسب غياب'),
+        daySched
+      });
+      return;
+    }
+
+    // حالة 4.5: يوم مجدول بفرع آخر عند تصفية فرع محدد (لا يُحسب راحة أسبوعية ولا غياباً عن هذا الفرع)
+    if (selectedBranchId && isOtherBranchSched) {
+      const otherLabel = daySched?.label || 'مجدول بفرع آخر';
+      timelineRows.push({
+        id: `other_branch_${dateStr}`,
+        seq,
+        date: dateStr,
+        dayName,
+        type: 'other_branch',
+        isOtherBranchShift: true,
+        otherBranchShifts: daySched?.otherBranchShifts || [],
+        timeIn: '—',
+        timeOut: '—',
+        breakHours: 0,
+        regularHours: 0,
+        effHours: 0,
+        overtimeHours: 0,
+        otHours: 0,
+        isOtApproved: false,
+        otStatus: 'none',
+        totalHours: 0,
+        totalShiftHours: 0,
+        earnings: 0,
+        typeLabel: otherLabel,
+        statusLabel: otherLabel,
+        financialStatus: 'مجدول بفرع آخر (لا يُحتسب راحة أو غياباً هنا)',
+        effectLabel: 'مجدول بفرع آخر',
+        effectColor: '#b45309',
+        reason: otherLabel,
         daySched
       });
       return;

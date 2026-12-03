@@ -4,8 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/services/app_notification_service.dart';
+import '../../../core/services/app_update_service.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../providers/requests_provider.dart';
+import '../../widgets/dialogs/app_update_dialog.dart';
 
 class AppSettingsScreen extends ConsumerWidget {
   const AppSettingsScreen({super.key});
@@ -228,40 +230,13 @@ class AppSettingsScreen extends ConsumerWidget {
             ),
             const SizedBox(height: 16),
 
-            // 🔒 الأمان وبصمة الإصبع
+            // 🔒 الأمان والخصوصية
             _buildContainer(
               context,
-              title: 'الأمان والدخول البيومتري',
+              title: 'الأمان والخصوصية',
               icon: Icons.security_rounded,
               child: Column(
                 children: [
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(
-                      'تسجيل الدخول ببصمة الإصبع',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                        color: isDark ? Colors.white : const Color(0xFF0F172A),
-                      ),
-                    ),
-                    subtitle: Text(
-                      'استخدام بصمة الإصبع / الوجه للدخول السريع',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: isDark ? Colors.grey : const Color(0xFF64748B),
-                      ),
-                    ),
-                    value: themeSettings.isBiometricsEnabled,
-                    activeThumbColor: AppColors.primary,
-                    onChanged: (val) => themeNotifier.toggleBiometrics(val),
-                  ),
-                  Divider(
-                    height: 10,
-                    color: isDark
-                        ? AppColors.darkBorder
-                        : const Color(0xFFE2E8F0),
-                  ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
@@ -531,6 +506,82 @@ class AppSettingsScreen extends ConsumerWidget {
                       icon: const Icon(Icons.sync, size: 18),
                       label: const Text(
                         'مزامنة فورية الآن مع السيرفر',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            // 🚀 تحديث تطبيق الأندرويد الميداني
+            _buildContainer(
+              context,
+              title: 'تحديث تطبيق الأندرويد الميداني',
+              icon: Icons.system_update_alt_rounded,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'فحص التحديثات الجديدة وتنزيل وتثبيت أحدث إصدار من التطبيق مباشرة دون مغادرة التطبيق:',
+                    style: TextStyle(fontSize: 11.5, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 44,
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'جارِ التحقق من وجود إصدارات أحدث للتطبيق...',
+                            ),
+                            duration: Duration(seconds: 1),
+                          ),
+                        );
+                        try {
+                          final updateInfo =
+                              await AppUpdateService.checkForUpdate();
+                          if (context.mounted) {
+                            if (updateInfo != null && updateInfo.hasUpdate) {
+                              AppUpdateDialog.show(context, updateInfo);
+                            } else {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    '✅ التطبيق محدث إلى أحدث إصدار معتمد.',
+                                  ),
+                                  backgroundColor: AppColors.primary,
+                                ),
+                              );
+                            }
+                          }
+                        } catch (e) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('⚠️ تعذر فحص التحديثات: $e'),
+                                backgroundColor: AppColors.danger,
+                              ),
+                            );
+                          }
+                        }
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.primary,
+                        side: const BorderSide(color: AppColors.primary),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text(
+                        'فحص وتنزيل أحدث إصدار (APK)',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 13,

@@ -13,7 +13,15 @@ import { useData } from '../context/DataContext';
 import { useUI } from '../context/UIContext';
 import { sendEmployeeRequestDecisionWhatsApp } from '../utils/whatsappTemplates';
 import { calculateShiftMetrics } from '../utils/workHoursEngine';
-import { apiSaveSettingsSlice, apiSubmitRequestDecision } from '../utils/apiClient';
+import { apiSaveSettingsSlice, apiSubmitRequestDecision, apiSubmitRequestAtomic } from '../utils/apiClient';
+import { dispatchAtomicRequestDecision } from '../utils/requestDecisionDispatcher';
+import { nextDecisionRevision, buildWaivedIncidentFields, buildWaivedShiftFields } from '../utils/penaltyDecisionHelpers';
+import {
+  computeAdjustmentMonetaryBreakdown,
+  buildAdjustmentPayrollDescription,
+  normalizeAdjustmentUnitType,
+  resolveAdjustmentUnitValue
+} from '../utils/adjustmentCalculationEngine';
 
 export function useRequestsManager() {
   const { state, setState, saveState } = useData();
@@ -53,12 +61,17 @@ export function useRequestsManager() {
       const nowIso = new Date().toISOString();
       let isBranchApproved = target.branchApproved;
       let isAdminApproved = target.adminApproved;
+      let isBranchAutoAdmin = Boolean(target.branchAutoApprovedByAdmin);
 
       if (role === 'admin' || role === 'owner') {
         isAdminApproved = true;
+        if (!target.branchApproved && !target.branchApprovedAt && !target.submittedByBranchManager) {
+          isBranchAutoAdmin = true;
+        }
         isBranchApproved = true;
       } else if (role === 'branch') {
         isBranchApproved = true;
+        isBranchAutoAdmin = false;
       }
 
       const isFullyApproved = role === 'admin' || role === 'owner' || (isBranchApproved && isAdminApproved);
@@ -76,6 +89,8 @@ export function useRequestsManager() {
           return {
             ...r,
             branchApproved: isBranchApproved,
+            branchApprovedAt: role === 'branch' ? (r.branchApprovedAt || nowIso) : r.branchApprovedAt,
+            ...(isBranchAutoAdmin && !r.branchApprovedAt ? { branchAutoApprovedByAdmin: true } : {}),
             adminApproved: isAdminApproved,
             status: isFullyApproved ? 'approved' : 'pending_admin',
             approvedAt: isFullyApproved ? (r.approvedAt || nowIso) : r.approvedAt,
@@ -91,6 +106,8 @@ export function useRequestsManager() {
         updatedRequests.unshift({
           ...target,
           branchApproved: isBranchApproved,
+          branchApprovedAt: role === 'branch' ? (target.branchApprovedAt || nowIso) : target.branchApprovedAt,
+          ...(isBranchAutoAdmin && !target.branchApprovedAt ? { branchAutoApprovedByAdmin: true } : {}),
           adminApproved: isAdminApproved,
           status: isFullyApproved ? 'approved' : 'pending_admin',
           approvedAt: isFullyApproved ? (target.approvedAt || nowIso) : target.approvedAt,
@@ -116,7 +133,7 @@ export function useRequestsManager() {
       if (isFullyApproved) {
         // 0. Overtime Request Approval
         if (target.type === 'overtime' || target.type === 'extra_hours' || target.type === 'طلب اضافي' || target.type === 'إضافي') {
-          const targetEmp = (state.employees || []).find(e => 
+          const targetEmp = (state.employees || []).find(e =>
             e && (String(e.id) === String(target.employeeId) || (target.employeeCode && String(e.code) === String(target.employeeCode)))
           );
           const tEmpId = String(target.employeeId || targetEmp?.id || '');
@@ -347,30 +364,33 @@ export function useRequestsManager() {
           const empBreak = emp?.breakHours || emp?.defaultBreakHours || (emp?.branchesDetails && emp.branchesDetails[0]?.breakHours) || 0;
           const fallbackBreak = Math.max(0, parseFloat(target.breakHours !== undefined && target.breakHours !== null ? target.breakHours : empBreak) || 0);
 
+          const cleanPunchFallback = String(target.date || target.punchDate || target.createdAt || new Date().toISOString()).slice(0, 10);
           const daysToProcess = (Array.isArray(target.batchDays) && target.batchDays.length > 0)
             ? target.batchDays
             : (Array.isArray(target.dates) && target.dates.length > 1)
-              ? target.dates.map(d => ({ date: d }))
+              ? target.dates.map(d => ({ date: String(d).slice(0, 10) }))
               : [{
-                  date: target.date || target.punchDate || new Date().toISOString().slice(0, 10),
-                  timeIn: target.timeIn,
-                  timeOut: target.timeOut,
-                  breakHours: target.breakHours,
-                  shiftId: target.shiftId,
-                  punchType: target.punchType
-                }];
+                date: cleanPunchFallback,
+                timeIn: target.timeIn || target.checkIn,
+                timeOut: target.timeOut || target.checkOut,
+                breakHours: target.breakHours,
+                shiftId: target.shiftId,
+                punchType: target.punchType
+              }];
 
           daysToProcess.forEach((dayItem) => {
-            const punchDate = dayItem.date || target.date || target.punchDate || new Date().toISOString().slice(0, 10);
+            const punchDate = String(dayItem.date || target.date || target.punchDate || cleanPunchFallback).slice(0, 10);
             const itemPunchType = dayItem.punchType || target.punchType;
-            const isCheckInOnly = itemPunchType === 'in' || 
-                                  target.targetAction === 'shift_start' || 
-                                  (!dayItem.timeOut && !target.timeOut && Boolean(dayItem.timeIn || target.timeIn)) ||
-                                  (String(target.details || '').includes('حضور فقط') && !(dayItem.timeOut || target.timeOut));
-            
+            const resolvedIn = dayItem.timeIn || target.timeIn || target.checkIn;
+            const resolvedOut = dayItem.timeOut || target.timeOut || target.checkOut;
+            const isCheckInOnly = itemPunchType === 'in' ||
+              target.targetAction === 'shift_start' ||
+              (!resolvedOut && Boolean(resolvedIn)) ||
+              (String(target.details || '').includes('حضور فقط') && !resolvedOut);
+
             const isCheckOutOnly = itemPunchType === 'out' || target.targetAction === 'shift_end';
-            const timeIn = dayItem.timeIn || target.timeIn || '09:00';
-            const timeOut = isCheckInOnly ? '' : (dayItem.timeOut || target.timeOut || (isCheckOutOnly ? '17:00' : '17:00'));
+            const timeIn = resolvedIn || '09:00';
+            const timeOut = isCheckInOnly ? '' : (resolvedOut || (isCheckOutOnly ? '17:00' : '17:00'));
             const bH = Math.max(0, parseFloat(dayItem.breakHours !== undefined && dayItem.breakHours !== null ? dayItem.breakHours : fallbackBreak) || 0);
 
             let calcGrossHrs = 0;
@@ -433,6 +453,7 @@ export function useRequestsManager() {
 
               if (isCheckInOnly && !hasExistingTimeOut) {
                 // الموظف حالياً في شيفت ولم ينتهِ: تعديل وقت الدخول فقط دون تسجيل خروج ودون إنهاء الوردية
+                const manualNowIso = new Date().toISOString();
                 updatedShifts[existingShiftIndex] = {
                   ...existingShift,
                   timeIn,
@@ -440,10 +461,15 @@ export function useRequestsManager() {
                   isManual: true,
                   manualPunch: true,
                   source: 'manual_admin',
+                  appliedRequestId: target.id,
                   adminApproved: true,
+                  approvedBy: finalApprovedReq?.approvedBy || state.currentUser?.name || 'الإدارة العليا',
+                  manualApprovedAt: manualNowIso,
+                  decisionUpdatedAt: manualNowIso,
+                  decisionRevision: Math.max((Number(existingShift.decisionRevision) || 0) + 1, (Number(target.decisionRevision) || 0) + 1),
                   statusLabel: 'وردية نشطة (بصمة حضور معدلة)',
                   note: `بصمة حضور معدلة ومعتمدة من الإدارة العليا (${target.reason || 'بناءً على طلب مدير الفرع'}) — الوردية مستمرة`,
-                  updatedAt: new Date().toISOString()
+                  updatedAt: manualNowIso
                 };
               } else {
                 const effectiveTimeOut = isCheckInOnly ? existingShift.timeOut : timeOut;
@@ -461,6 +487,7 @@ export function useRequestsManager() {
                 }
                 const finalReg = Math.min(finalNet, schedHours);
                 const finalOt = Math.max(0, Math.round((finalNet - schedHours) * 100) / 100);
+                const manualNowIso = new Date().toISOString();
 
                 updatedShifts[existingShiftIndex] = {
                   ...existingShift,
@@ -484,14 +511,24 @@ export function useRequestsManager() {
                   isManual: true,
                   manualPunch: true,
                   source: 'manual_admin',
+                  appliedRequestId: target.id,
                   adminApproved: true,
+                  approvedBy: finalApprovedReq?.approvedBy || state.currentUser?.name || 'الإدارة العليا',
+                  manualApprovedAt: manualNowIso,
+                  decisionUpdatedAt: manualNowIso,
+                  decisionRevision: Math.max((Number(existingShift.decisionRevision) || 0) + 1, (Number(target.decisionRevision) || 0) + 1),
+                  lateMinutes: 0,
+                  deductionMinutes: 0,
+                  penaltyAmount: 0,
+                  latePenaltyWaived: true,
                   note: finalOt > 0
                     ? `بصمة معدلة ومعتمدة من الإدارة العليا (${target.reason || 'بناءً على طلب مدير الفرع'}) — (أساسي: ${finalReg} س + إضافي معتمد: ${finalOt} س)`
                     : `بصمة معدلة ومعتمدة من الإدارة العليا (${target.reason || 'بناءً على طلب مدير الفرع'})`,
-                  updatedAt: new Date().toISOString()
+                  updatedAt: manualNowIso
                 };
               }
             } else {
+              const manualNowIso = new Date().toISOString();
               updatedShifts.unshift({
                 id: `shift_manual_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
                 employeeId: target.employeeId,
@@ -519,12 +556,22 @@ export function useRequestsManager() {
                 isManual: true,
                 manualPunch: true,
                 source: 'manual_admin',
+                appliedRequestId: target.id,
                 adminApproved: true,
+                approvedBy: finalApprovedReq?.approvedBy || state.currentUser?.name || 'الإدارة العليا',
+                manualApprovedAt: manualNowIso,
+                decisionUpdatedAt: manualNowIso,
+                decisionRevision: Math.max((Number(target.decisionRevision) || 0) + 1, 1),
+                lateMinutes: 0,
+                deductionMinutes: 0,
+                penaltyAmount: 0,
+                latePenaltyWaived: true,
                 statusLabel: isCheckInOnly ? 'وردية نشطة (بصمة حضور معدلة)' : 'بصمة يدوية معتمدة',
                 note: overtimeHours > 0
                   ? `بصمة يدوية معتمدة من الإدارة العليا (${target.reason || 'بناءً على طلب مدير الفرع'}) — (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)`
                   : `بصمة يدوية معتمدة من الإدارة العليا (${target.reason || 'بناءً على طلب مدير الفرع'})`,
-                createdAt: new Date().toISOString()
+                createdAt: manualNowIso,
+                updatedAt: manualNowIso
               });
             }
 
@@ -548,8 +595,8 @@ export function useRequestsManager() {
               if (updatedActiveShifts) {
                 const empIdStr = String(target.employeeId);
                 const empCodeStr = emp?.code ? String(emp.code) : '';
-                const activeKey = updatedActiveShifts[empIdStr] 
-                  ? empIdStr 
+                const activeKey = updatedActiveShifts[empIdStr]
+                  ? empIdStr
                   : (empCodeStr && updatedActiveShifts[empCodeStr] ? empCodeStr : empIdStr);
                 if (updatedActiveShifts[activeKey]) {
                   updatedActiveShifts[activeKey] = {
@@ -672,41 +719,65 @@ export function useRequestsManager() {
         }
 
         // 2. Penalty / Early Exit / Disciplinary Violation Integration
-        if (target.type === 'penalty' || target.type === 'early_exit' || target.type === 'disciplinary_penalty' || target.type === 'violation' || String(target.id || '').startsWith('disc_')) {
+        if (target.type === 'penalty' || target.type === 'early_exit' || target.type === 'disciplinary_penalty' || target.type === 'violation' || target.type === 'deduction' || String(target.id || '').startsWith('disc_')) {
           const emp = (state.employees || []).find((e) => e && String(e.id) === String(target.employeeId));
-          let amount = 0;
-          if (target.impactType === 'deduction_days' || target.deductionDays) {
-            const days = parseFloat(target.impactVal || target.deductionDays || target.penaltyDays) || 1;
-            const salary = emp ? parseFloat(emp.salary) || 0 : 0;
-            const workHours = emp ? parseFloat(emp.workHoursPerDay) || 8 : 8;
-            const workDays = emp ? parseFloat(emp.workDaysPerMonth) || 26 : 26;
-            const dailyRate = target.dailyRate ? parseFloat(target.dailyRate) : (workDays > 0 ? (salary * workHours) / workDays : salary);
-            amount = Math.round(dailyRate * days * 100) / 100;
-          } else if (target.impactType === 'fixed_amount' || target.deductionFixedAmount) {
-            amount = parseFloat(target.impactVal || target.deductionFixedAmount) || 0;
-          } else if (target.amount || target.penaltyAmount) {
-            amount = parseFloat(target.amount || target.penaltyAmount) || 0;
-          }
+          const uType = normalizeAdjustmentUnitType(target);
+          const uVal = resolveAdjustmentUnitValue(target, uType);
+          const breakdown = computeAdjustmentMonetaryBreakdown({
+            emp,
+            employeeId: target.employeeId,
+            branchId: target.targetBranchId || target.branchId,
+            date: target.date || target.startDate,
+            unitType: uType,
+            unitValue: uVal,
+            explicitAmount: uType === 'fixed' ? (target.amount ?? target.penaltyAmount ?? uVal) : null,
+            state
+          });
+          const amount = breakdown.amount;
 
           if (amount > 0) {
+            target.amount = amount;
+            target.unitType = breakdown.unitType;
+            target.unitValue = breakdown.unitValue;
             const ruleTitle = target.ruleTitle || target.violationTitle || target.reason || target.details || 'مخالفة لائحية';
             const actionName = target.actionTitle || target.penaltyAction || 'خصم من الراتب';
-            const penaltyDesc = `خصم جزاء تأديبي لائحى: ${ruleTitle} (${actionName} - ${amount} ج.م)`;
-
-            const existingAdj = updatedAdjs.some(a => a.requestId === target.id || (a.id && a.id === `adj_disc_${target.id}`));
-            if (!existingAdj) {
-              updatedAdjs.push({
-                id: `adj_pen_${target.id || Date.now()}`,
-                requestId: target.id,
-                employeeId: target.employeeId,
-                employeeName: target.employeeName,
-                type: 'deduction',
-                subType: 'disciplinary_penalty',
+            const isDisciplinaryPen = target.type === 'disciplinary_penalty' || target.subType === 'disciplinary_penalty' || String(target.id || '').startsWith('disc_');
+            const penaltyDesc = isDisciplinaryPen
+              ? `خصم جزاء تأديبي لائحى: ${ruleTitle} (${actionName} - ${amount} ج.م)`
+              : buildAdjustmentPayrollDescription({
+                kind: 'penalty',
+                unitType: breakdown.unitType,
+                unitValue: breakdown.unitValue,
                 amount,
-                description: penaltyDesc,
-                notes: penaltyDesc,
-                reason: penaltyDesc,
+                reason: target.reason || target.details || ruleTitle
               });
+
+            const existingIdx = updatedAdjs.findIndex(a => a.requestId === target.id || a.id === `adj_pen_${target.id}` || a.id === `adj_disc_${target.id}`);
+            const adjEntry = {
+              id: existingIdx >= 0 ? updatedAdjs[existingIdx].id : `adj_pen_${target.id || Date.now()}`,
+              requestId: target.id,
+              employeeId: target.employeeId,
+              employeeName: target.employeeName || emp?.name || '',
+              employeeCode: target.employeeCode || emp?.code || '',
+              branchId: target.targetBranchId || target.branchId || emp?.branchId || null,
+              branchName: breakdown.branchName || target.branchName || '',
+              type: 'deduction',
+              subType: isDisciplinaryPen ? 'disciplinary_penalty' : 'manual_penalty',
+              unitType: breakdown.unitType,
+              unitValue: breakdown.unitValue,
+              daysCount: breakdown.unitType === 'days' ? breakdown.unitValue : undefined,
+              hoursCount: breakdown.unitType === 'hours' ? breakdown.unitValue : undefined,
+              hideFinancialEquivalentFromBranch: breakdown.unitType !== 'fixed' || Boolean(target.hideFinancialEquivalentFromBranch),
+              amount,
+              date: target.date || target.startDate || new Date().toISOString().slice(0, 10),
+              description: penaltyDesc,
+              notes: target.adminNotes ? `${penaltyDesc} (${target.adminNotes})` : penaltyDesc,
+              reason: target.reason || target.details || penaltyDesc
+            };
+            if (existingIdx >= 0) {
+              updatedAdjs[existingIdx] = { ...updatedAdjs[existingIdx], ...adjEntry };
+            } else {
+              updatedAdjs.push(adjEntry);
             }
 
             // مزامنة فورية لسجل البصمات والورديات وإزالة نص "قيد الاعتماد"
@@ -777,17 +848,57 @@ export function useRequestsManager() {
 
         // 3. Bonus Integration
         if (target.type === 'bonus') {
-          updatedAdjs.push({
-            id: `adj_${Date.now()}`,
+          const emp = (state.employees || []).find((e) => e && String(e.id) === String(target.employeeId));
+          const uType = normalizeAdjustmentUnitType(target);
+          const uVal = resolveAdjustmentUnitValue(target, uType);
+          const breakdown = computeAdjustmentMonetaryBreakdown({
+            emp,
             employeeId: target.employeeId,
-            type: 'bonus',
-            amount: parseFloat(target.amount) || 0,
-            description: target.details || target.reason || 'مكافأة معتمدة من الإدارة العليا',
-            notes: target.details || target.reason || 'مكافأة معتمدة من الإدارة العليا',
-            reason: target.reason || target.details || 'مكافأة معتمدة من الإدارة العليا',
-            date: target.date || target.startDate || new Date().toISOString().slice(0, 10),
-            createdAt: new Date().toISOString()
+            branchId: target.targetBranchId || target.branchId,
+            date: target.date || target.startDate,
+            unitType: uType,
+            unitValue: uVal,
+            explicitAmount: uType === 'fixed' ? (target.amount ?? uVal) : null,
+            state
           });
+          target.amount = breakdown.amount;
+          target.unitType = breakdown.unitType;
+          target.unitValue = breakdown.unitValue;
+          const desc = buildAdjustmentPayrollDescription({
+            kind: 'bonus',
+            unitType: breakdown.unitType,
+            unitValue: breakdown.unitValue,
+            amount: breakdown.amount,
+            reason: target.reason || target.details || 'مكافأة معتمدة من الإدارة العليا'
+          });
+          const existingIdx = updatedAdjs.findIndex(a => a.requestId === target.id || a.id === `adj_bonus_${target.id}`);
+          const bonusEntry = {
+            id: existingIdx >= 0 ? updatedAdjs[existingIdx].id : `adj_bonus_${target.id || Date.now()}`,
+            requestId: target.id,
+            employeeId: target.employeeId,
+            employeeName: target.employeeName || emp?.name || '',
+            employeeCode: target.employeeCode || emp?.code || '',
+            branchId: target.targetBranchId || target.branchId || emp?.branchId || null,
+            branchName: breakdown.branchName || target.branchName || '',
+            type: 'bonus',
+            subType: 'bonus',
+            unitType: breakdown.unitType,
+            unitValue: breakdown.unitValue,
+            daysCount: breakdown.unitType === 'days' ? breakdown.unitValue : undefined,
+            hoursCount: breakdown.unitType === 'hours' ? breakdown.unitValue : undefined,
+            hideFinancialEquivalentFromBranch: breakdown.unitType !== 'fixed' || Boolean(target.hideFinancialEquivalentFromBranch),
+            amount: breakdown.amount,
+            description: desc,
+            notes: target.adminNotes ? `${desc} (${target.adminNotes})` : desc,
+            reason: target.reason || target.details || desc,
+            date: target.date || target.startDate || new Date().toISOString().slice(0, 10),
+            createdAt: (existingIdx >= 0 ? updatedAdjs[existingIdx].createdAt : null) || new Date().toISOString()
+          };
+          if (existingIdx >= 0) {
+            updatedAdjs[existingIdx] = { ...updatedAdjs[existingIdx], ...bonusEntry };
+          } else {
+            updatedAdjs.push(bonusEntry);
+          }
         }
 
         // 4. Loans & Meds Integration
@@ -798,6 +909,7 @@ export function useRequestsManager() {
 
           const isMeds = target.type === 'meds' || target.type === 'credit_medicine';
           const isInstallment = target.loanType === 'installment' || target.loanType === 'installments' || monthsCount > 1;
+          const resolvedDueMonth = customData?.dueMonth || customData?.firstInstallmentMonth || customData?.startMonth || target.dueMonth || target.firstInstallmentMonth || target.startMonth || null;
 
           const approvedLoanObj = {
             id: target.id,
@@ -813,6 +925,11 @@ export function useRequestsManager() {
             installmentAmount: monthlyInstallment,
             installmentsCount: monthsCount,
             monthsCount: monthsCount,
+            ...(resolvedDueMonth ? {
+              dueMonth: resolvedDueMonth,
+              startMonth: resolvedDueMonth,
+              firstInstallmentMonth: isInstallment ? resolvedDueMonth : null
+            } : {}),
             medicines: target.medicines || target.medsItems || target.items || [],
             medsItems: target.medicines || target.medsItems || target.items || [],
             notes: target.reason || target.details || target.adminNotes || (isMeds ? 'مشتريات أدوية آجل معتمدة' : 'سلفة مالية معتمدة'),
@@ -893,7 +1010,7 @@ export function useRequestsManager() {
           if (normalizedSch && Object.keys(normalizedSch).length > 0) {
             const cleanEmpId = String(target.employeeId || empObj?.id);
             const isMultiBranchTarget = Array.isArray(empObj?.branchesDetails) && empObj.branchesDetails.length > 1;
-            const rosterDocId = isMultiBranchTarget && targetBranch 
+            const rosterDocId = isMultiBranchTarget && targetBranch
               ? `roster_${cleanEmpId}_${targetMonthNorm}_b_${targetBranch}`
               : `roster_${cleanEmpId}_${targetMonthNorm}`;
             const activeRosterObj = {
@@ -921,9 +1038,9 @@ export function useRequestsManager() {
               if (!ros) return false;
               const isSameId = String(ros.id) === String(target.id) || String(ros.id) === String(rosterDocId);
               const empMatch = (
-                String(ros.employeeId) === String(target.employeeId) || 
-                String(ros.employeeId) === String(empObj?.id) || 
-                (empObj?.code && String(ros.employeeCode) === String(empObj.code)) || 
+                String(ros.employeeId) === String(target.employeeId) ||
+                String(ros.employeeId) === String(empObj?.id) ||
+                (empObj?.code && String(ros.employeeCode) === String(empObj.code)) ||
                 (target.employeeCode && String(ros.employeeCode) === String(target.employeeCode))
               );
               if (!empMatch && !isSameId) return true;
@@ -1326,8 +1443,8 @@ export function useRequestsManager() {
                 serial: serial,
                 rawPunchId: target.rawPunchId
               })
-            }).catch(() => {});
-          } catch (_) {}
+            }).catch(() => { });
+          } catch (_) { }
         }
 
         // 7.6. Biometric Self-Registration Approval Integration
@@ -1437,16 +1554,61 @@ export function useRequestsManager() {
             if (String(inc.id) === String(targetPenId) || String(inc.id) === cleanPenId || (String(inc.employeeId) === String(target.employeeId) && inc.date === target.date)) {
               return {
                 ...inc,
-                status: 'cancelled',
-                actionType: 'grace',
-                actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
-                penaltyAmount: 0,
-                deductionMinutes: 0,
-                isCancelled: true,
-                cancellationReason: 'تم قبول تظلم الموظف وإلغاء الجزاء'
+                ...buildWaivedIncidentFields({
+                  reason: 'تم قبول تظلم الموظف وإلغاء الجزاء',
+                  nowIso,
+                  revision: nextDecisionRevision(inc, target),
+                  waiverSource: 'admin_objection_approval',
+                  waiverLabel: '👔 إلغاء بقرار الإدارة (قبول تظلم)',
+                  actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
+                  objection: {
+                    ...(inc.objection || {}),
+                    status: 'approved',
+                    resolvedAt: nowIso
+                  }
+                })
               };
             }
             return inc;
+          });
+
+          // Cancel the penalty in requests
+          updatedRequests = updatedRequests.map((r) => {
+            const rIdStr = String(r.id);
+            const isTarget =
+              rIdStr === String(targetPenId) ||
+              rIdStr === `req_${cleanPenId}` ||
+              rIdStr === cleanPenId ||
+              r.penaltyId === targetPenId ||
+              r.penaltyId === cleanPenId ||
+              (String(r.employeeId) === String(target.employeeId) && r.date === target.date && (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || rIdStr.startsWith('req_late_')));
+
+            if (isTarget && r.id !== target.id) {
+              return {
+                ...r,
+                status: 'cancelled',
+                isCancelled: true,
+                waived: true,
+                adminApproved: false,
+                isReactivated: false,
+                reactivatedAt: null,
+                decisionRevision: nextDecisionRevision(r, target),
+                decisionUpdatedAt: nowIso,
+                updatedAt: nowIso,
+                cancelledAt: nowIso,
+                waivedAt: nowIso,
+                cancelledBy: 'الإدارة العليا',
+                cancellationReason: 'تم قبول تظلم الموظف وإلغاء الجزاء',
+                amount: 0,
+                deductionMinutes: 0,
+                objection: {
+                  ...(r.objection || {}),
+                  status: 'approved',
+                  resolvedAt: nowIso
+                }
+              };
+            }
+            return r;
           });
 
           updatedAdjs = updatedAdjs.filter((a) => {
@@ -1454,7 +1616,30 @@ export function useRequestsManager() {
             if (aIdStr === String(targetPenId) || aIdStr === cleanPenId || aIdStr === `adj_${targetPenId}` || aIdStr === `adj_disc_${targetPenId}` || a.requestId === targetPenId) {
               return false;
             }
+            if (String(a.employeeId) === String(target.employeeId) && a.date === target.date && (a.type === 'penalty' || a.type === 'deduction')) {
+              return false;
+            }
             return true;
+          });
+
+          // Update shift to exempt/waive late penalty and zero out penaltyAmount
+          updatedShifts = updatedShifts.map((s) => {
+            if (!s) return s;
+            const isTargetDate = s.date === target.date;
+            const isTargetEmp = String(s.employeeId) === String(target.employeeId) ||
+              (target.employeeCode && String(s.employeeCode) === String(target.employeeCode));
+            if (isTargetDate && isTargetEmp) {
+              return {
+                ...s,
+                ...buildWaivedShiftFields({
+                  reason: 'تم قبول تظلم الموظف وإلغاء الجزاء',
+                  nowIso,
+                  revision: nextDecisionRevision(s, target),
+                  prevStatusLabel: s.statusLabel
+                })
+              };
+            }
+            return s;
           });
         }
 
@@ -1488,8 +1673,8 @@ export function useRequestsManager() {
         // 11. Shift Adjustment Approval Integration
         if (target.type === 'shift_adjustment') {
           const empObj = (state.employees || []).find(e => e && (String(e.id) === String(target.employeeId) || (target.employeeCode && String(e.code) === String(target.employeeCode))));
-          const datesToAdjust = Array.isArray(target.dates) && target.dates.length > 0 
-            ? target.dates 
+          const datesToAdjust = Array.isArray(target.dates) && target.dates.length > 0
+            ? target.dates
             : (target.date ? [target.date] : []);
 
           if (target.schedule || target.newSchedule) {
@@ -1497,7 +1682,7 @@ export function useRequestsManager() {
             const targetMonth = target.month || (datesToAdjust[0] ? datesToAdjust[0].slice(0, 7) : new Date().toISOString().slice(0, 7));
             const existingRosterIdx = updatedRosters.findIndex(
               (ros) => (String(ros.employeeId) === String(target.employeeId) || (empObj?.code && String(ros.employeeCode) === String(empObj.code))) &&
-                       (ros.month === targetMonth || !ros.month)
+                (ros.month === targetMonth || !ros.month)
             );
 
             if (existingRosterIdx >= 0) {
@@ -1602,88 +1787,71 @@ export function useRequestsManager() {
         notifications: updatedNotifications
       };
 
-      setState(updatedState);
-      showToast('✅ تمت الموافقة على الطلب بنجاح');
-
       const finalApprovedReq = updatedRequests.find(r => r && String(r.id) === String(requestId)) || target;
 
-      // 🚀 1. بث لحظي فوري (< 5ms) لجميع الأجهزة وصفحة الموظف عبر الـ WebSocket والبث المحلي
-      try {
-        emitLiveRequestUpdated({
-          request: finalApprovedReq,
-          notification: decisionNotif,
-          decision: 'approve',
-          requestId,
-          newStatus: isFullyApproved ? 'approved' : 'pending_admin'
-        });
-        broadcastStateChange(updatedState);
-      } catch (broadcastErr) {
-        console.warn('Realtime request broadcast error:', broadcastErr);
-      }
+      const changedShiftsForDecision = updatedShifts !== state.shifts
+        ? updatedShifts.filter((s) => s && !(state.shifts || []).includes(s))
+        : undefined;
+      const changedIncidentsForDecision = updatedLateIncidents !== state.lateIncidents
+        ? updatedLateIncidents.filter((inc) => inc && !(state.lateIncidents || []).includes(inc))
+        : undefined;
+      const changedAdjustmentsForDecision = updatedAdjs !== state.adjustments
+        ? updatedAdjs.filter((a) => a && !(state.adjustments || []).includes(a))
+        : undefined;
+      const changedLeaveHistoryForDecision = updatedLeaveHistory !== state.leaveHistory
+        ? updatedLeaveHistory.filter((lh) => lh && !(state.leaveHistory || []).includes(lh))
+        : undefined;
 
-      // 🚀 2. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide لتحديث Redis وقاعدة البيانات (< 30ms)
-      try {
-        await apiSubmitRequestDecision({
+      const dispatchApproveRes = await dispatchAtomicRequestDecision({
+        currentState: state,
+        nextState: updatedState,
+        setState,
+        payload: {
           requestId: target.id,
           decision: 'approve',
           newStatus: isFullyApproved ? 'approved' : 'pending_admin',
           role,
+          actorName: finalApprovedReq?.approvedBy || finalApprovedReq?.branchApproverName || state.currentUser?.name || '',
           approvedAt: nowIso,
           adminNotes: customData?.adminNotes || target.adminNotes,
           adjustedBreakHours: customData?.breakHours !== undefined ? finalBreakHours : undefined,
-          request: finalApprovedReq
-        });
-      } catch (err) {
-        console.warn('apiSubmitRequestDecision error:', err);
-      }
+          request: finalApprovedReq,
+          ...(isFullyApproved && changedShiftsForDecision?.length ? { shifts: changedShiftsForDecision } : {}),
+          ...(isFullyApproved && changedIncidentsForDecision?.length ? { lateIncidents: changedIncidentsForDecision } : {}),
+          ...(isFullyApproved && changedAdjustmentsForDecision?.length ? { adjustments: changedAdjustmentsForDecision } : {}),
+          ...(isFullyApproved && changedLeaveHistoryForDecision?.length ? { leaveHistory: changedLeaveHistoryForDecision } : {})
+        },
+        offlineOutboxMeta: {
+          requestId,
+          decision: 'approve',
+          newStatus: isFullyApproved ? 'approved' : 'pending_admin',
+          actor_name: finalApprovedReq?.approvedBy || finalApprovedReq?.branchApproverName || state.currentUser?.name || 'الإدارة العليا',
+          reviewer: { role, name: finalApprovedReq?.approvedBy || finalApprovedReq?.branchApproverName || state.currentUser?.name || 'الإدارة العليا' },
+          branchId: target.branchId || target.branch_id
+        },
+        showToast,
+        onServerSuccess: (srvRes) => {
+          emitLiveRequestUpdated({
+            request: srvRes?.request || finalApprovedReq,
+            notification: decisionNotif,
+            decision: 'approve',
+            requestId,
+            newStatus: srvRes?.status || (isFullyApproved ? 'approved' : 'pending_admin')
+          });
+        }
+      });
 
-      // 🚀 3. حفظ ذري سريع للشرائح الأساسية (Slices) دفعة واحدة لتثبيت التعديل في السيرفر (< 25ms)
-      const slicesToSave = { requests: updatedRequests };
-      if (['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'leave_comp_off', 'comp_off'].includes(target.type) || target.leaveType) {
-        slicesToSave.leaveRequests = updatedLeaveRequests;
-      }
-      if (target.type === 'loan' || target.type === 'advance' || target.type === 'meds' || target.type === 'credit_medicine') {
-        slicesToSave.loans = updatedLoans;
-      }
-      if (target.type === 'swap' || target.type === 'shift_swap') {
-        slicesToSave.shiftSwaps = updatedSwaps;
-      }
-      if (target.type === 'resignation') {
-        slicesToSave.resignationRequests = updatedResignations;
-      }
-      if (updatedShifts !== state.shifts) {
-        slicesToSave.shifts = updatedShifts;
-      }
-      if (updatedRosters !== state.rosters) {
-        slicesToSave.rosters = updatedRosters;
-      }
-      if (updatedAdjs !== state.adjustments) {
-        slicesToSave.adjustments = updatedAdjs;
-      }
-      try {
-        await apiSaveSettingsSlice(slicesToSave);
-      } catch (err) {
-        console.warn('apiSaveSettingsSlice batch error:', err);
-      }
+      if (!dispatchApproveRes.ok) return;
+      if (dispatchApproveRes.mode === 'offline_queued') return;
+      showToast('✅ تمت الموافقة على الطلب بنجاح');
 
-      // 🚀 4. تثبيت محلي فوري في IndexedDB لمنع الارتداد عند إعادة التحميل
-      try {
-        await saveStateLocally(updatedState);
-      } catch (err) {
-        console.warn('saveStateLocally error:', err);
+      const newlySpawnedOtReqs = updatedRequests.filter(r =>
+        r && r.id && String(r.id).startsWith('REQ-OT-') &&
+        !currentRequests.some(orig => orig && String(orig.id) === String(r.id))
+      );
+      for (const otReqItem of newlySpawnedOtReqs) {
+        apiSubmitRequestAtomic(otReqItem, null).catch(() => {});
       }
-
-      // 🚀 5. حفظ الحالة كاملة مع التلميح الذري
-      if (saveState) {
-        await saveState(updatedState, { entityType: 'request', entityId: requestId }).catch(err => console.error('Background save error:', err));
-      }
-      enqueueRequestDecision({
-        requestId,
-        decision: 'approve',
-        newStatus: isFullyApproved ? 'approved' : 'pending_admin',
-        reviewer: { role },
-        branchId: target.branchId || target.branch_id
-      }).catch(err => console.warn('Outbox enqueue decision error:', err));
 
       if (isFullyApproved) {
         sendEmployeeRequestDecisionWhatsApp({
@@ -2131,20 +2299,20 @@ export function useRequestsManager() {
       const updatedResignations = (state.resignationRequests || []).map((r) =>
         (String(r.id) === reqIdStr || (targetReq && String(r.id) === String(targetReq.id)))
           ? {
-              ...r,
-              status: 'rejected',
-              adminStatus: 'rejected',
-              adminApproved: false,
-              rejectedAt: nowIso,
-              updatedAt: nowIso
-            }
+            ...r,
+            status: 'rejected',
+            adminStatus: 'rejected',
+            adminApproved: false,
+            rejectedAt: nowIso,
+            updatedAt: nowIso
+          }
           : r
       );
 
       // إذا تم رفض مقترح جزاء تأديبي كان قد تسبب في تعليق الموظف أو بصمته، يتم إعادة تنشيطه فورياً
       let updatedEmps = [...(state.employees || [])];
       if (targetReq && (targetReq.type === 'disciplinary_penalty' || targetReq.type === 'penalty' || targetReq.type === 'violation' || String(targetReq.id || '').startsWith('disc_'))) {
-        const isSevere = 
+        const isSevere =
           targetReq.actionTitle === 'إيقاف مؤقت عن العمل لحين انتهاء التحقيق' ||
           targetReq.penaltyAction === 'إيقاف مؤقت عن العمل لحين انتهاء التحقيق' ||
           targetReq.actionTitle === 'إحالة فورية للتحقيق والشئون القانونية' ||
@@ -2205,78 +2373,40 @@ export function useRequestsManager() {
         resignationRequests: updatedResignations,
         notifications: updatedNotifications
       };
-      setState(updatedState);
-      showToast('❌ تم رفض الطلب وتحديث السجلات بنجاح');
-
-      // 🚀 1. بث لحظي فوري (< 5ms) لجميع الأجهزة وصفحة الموظف عبر الـ WebSocket والبث المحلي
-      try {
-        emitLiveRequestUpdated({
-          request: targetReq,
-          notification: decisionNotif,
-          decision: 'reject',
-          requestId,
-          newStatus: 'rejected'
-        });
-        broadcastStateChange(updatedState);
-      } catch (broadcastErr) {
-        console.warn('Realtime reject broadcast error:', broadcastErr);
-      }
-
-      // 🚀 2. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide لتحديث Redis وقاعدة البيانات (< 30ms)
-      try {
-        await apiSubmitRequestDecision({
+      const dispatchRejectRes = await dispatchAtomicRequestDecision({
+        currentState: state,
+        nextState: updatedState,
+        setState,
+        payload: {
           requestId: targetReq?.id || requestId,
           decision: 'reject',
           newStatus: 'rejected',
           role,
           rejectedAt: nowIso,
           request: targetReq
-        });
-      } catch (err) {
-        console.warn('apiSubmitRequestDecision reject error:', err);
-      }
+        },
+        offlineOutboxMeta: {
+          requestId,
+          decision: 'reject',
+          newStatus: 'rejected',
+          reviewer: { role },
+          branchId: targetReq?.branchId || targetReq?.branch_id
+        },
+        showToast,
+        onServerSuccess: (srvRes) => {
+          emitLiveRequestUpdated({
+            request: srvRes?.request || targetReq,
+            notification: decisionNotif,
+            decision: 'reject',
+            requestId,
+            newStatus: srvRes?.status || 'rejected'
+          });
+        }
+      });
 
-      // 🚀 3. حفظ ذري سريع للشرائح الأساسية (Slices) دفعة واحدة لتثبيت التعديل في السيرفر (< 25ms)
-      const slicesToSave = { requests: updatedRequests };
-      if (['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave'].includes(targetReq?.type)) {
-        slicesToSave.leaveRequests = updatedLeaveRequests;
-      }
-      if (['loan', 'advance', 'meds', 'credit_medicine'].includes(targetReq?.type)) {
-        slicesToSave.loans = updatedLoans;
-      }
-      if (['swap', 'shift_swap'].includes(targetReq?.type)) {
-        slicesToSave.shiftSwaps = updatedSwaps;
-      }
-      if (targetReq?.type === 'resignation') {
-        slicesToSave.resignationRequests = updatedResignations;
-      }
-      if (updatedShifts !== state.shifts) {
-        slicesToSave.shifts = updatedShifts;
-      }
-      try {
-        await apiSaveSettingsSlice(slicesToSave);
-      } catch (err) {
-        console.warn('apiSaveSettingsSlice reject batch error:', err);
-      }
-
-      // 🚀 4. تثبيت محلي فوري في IndexedDB لمنع الارتداد عند إعادة التحميل
-      try {
-        await saveStateLocally(updatedState);
-      } catch (err) {
-        console.warn('saveStateLocally reject error:', err);
-      }
-
-      // 🚀 5. حفظ الحالة كاملة مع التلميح الذري
-      if (saveState) {
-        await saveState(updatedState, { entityType: 'request', entityId: requestId }).catch(err => console.error('Background save error:', err));
-      }
-      enqueueRequestDecision({
-        requestId,
-        decision: 'reject',
-        newStatus: 'rejected',
-        reviewer: { role },
-        branchId: targetReq?.branchId || targetReq?.branch_id
-      }).catch(err => console.warn('Outbox enqueue decision error:', err));
+      if (!dispatchRejectRes.ok) return;
+      if (dispatchRejectRes.mode === 'offline_queued') return;
+      showToast('❌ تم رفض الطلب وتحديث السجلات بنجاح');
 
       sendEmployeeRequestDecisionWhatsApp({
         state: updatedState,

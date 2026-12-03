@@ -33,7 +33,7 @@ import {
   BookmarkPlus
 } from 'lucide-react';
 import { triggerDirectPrint } from '../../utils/printHelper';
-import { API_BASE_URL } from '../../utils/apiClient';
+import { API_BASE_URL, getDeveloperAuthHeaders } from '../../utils/apiClient';
 
 // الصياغة القانونية النموذجية المحكمة للعقد وفق القانون المصري
 export const DEFAULT_LEGAL_ARTICLES = [
@@ -128,44 +128,17 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
   const [isEditingContract, setIsEditingContract] = useState(false);
   const [editingContractId, setEditingContractId] = useState(null);
 
-  // استرجاع العقود المحفوظة من التخزين المحلي كقيمة أولية
   const [savedContracts, setSavedContracts] = useState(() => {
     try {
       const stored = localStorage.getItem('developer_legal_contracts_v1');
-      if (stored) return JSON.parse(stored);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) return parsed;
+      }
     } catch (e) {
       console.warn('Failed to parse saved contracts', e);
     }
-    return [
-      {
-        id: 'cnt_001',
-        contractNumber: 'SaaS-MSA-2026-101',
-        companyId: companies[0]?.id || 'comp_alpha',
-        clientName: companies[0]?.company_name || companies[0]?.name || 'مجموعة صيدليات النخبة والشفاء',
-        commercialRegister: '109842 / جيزة',
-        taxNumber: '482-194-092',
-        representativeName: 'د. خالد عبد الرحمن الشريف',
-        representativeTitle: 'رئيس مجلس الإدارة والعضو المنتدب',
-        clientPhone: '01098765432',
-        clientAddress: '14 شارع التحرير، الدقي، الجيزة، مصر',
-        branchesCount: 6,
-        employeesCount: 54,
-        planType: 'enterprise',
-        planName: 'باقة سلاسل المؤسسات (Enterprise Tier)',
-        subscriptionModel: 'annual',
-        subscriptionPrice: 38000,
-        setupFee: 3000,
-        startDate: '2026-01-01',
-        endDate: '2026-12-31',
-        gracePeriodDays: 5,
-        slaUptime: '99.5%',
-        paymentTerms: 'يُسدد الاشتراك مقدماً سنوياً، مع فترة سماح 5 أيام عمل',
-        customClauses: 'يشمل العقد ربط 6 أجهزة بصمة فيزيائية بالفروع مجاناً مع توفير تدريب ميداني لمشرفي الفروع.',
-        articles: DEFAULT_LEGAL_ARTICLES,
-        status: 'active',
-        createdAt: '2026-01-01T10:00:00Z'
-      }
-    ];
+    return [];
   });
 
   // نموذج محرر ومولد العقد
@@ -197,11 +170,7 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
   });
 
   const getAuthHeaders = useCallback(() => {
-    const token = localStorage.getItem('developer_token') || localStorage.getItem('dev_master_token');
-    return {
-      'Content-Type': 'application/json',
-      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-    };
+    return getDeveloperAuthHeaders({ 'Content-Type': 'application/json' });
   }, []);
 
   // المزامنة الحية لجلب النماذج والعقود من السيرفر السحابي
@@ -216,7 +185,7 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
         setTemplates(tplData.templates);
       }
       const cntData = await cntRes.json();
-      if (cntData.success && Array.isArray(cntData.contracts) && cntData.contracts.length > 0) {
+      if (cntData.success && Array.isArray(cntData.contracts)) {
         const mapped = cntData.contracts.map(c => ({
           id: c.id,
           contractNumber: c.contract_number,
@@ -237,7 +206,7 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
           setupFee: parseFloat(c.setup_fee) || 0,
           startDate: c.start_date ? String(c.start_date).slice(0, 10) : '',
           endDate: c.end_date ? String(c.end_date).slice(0, 10) : '',
-          gracePeriodDays: c.grace_period_days || 5,
+          gracePeriodDays: c.grace_period_days !== undefined && c.grace_period_days !== null ? Number(c.grace_period_days) : 5,
           slaUptime: c.sla_uptime || '99.5%',
           paymentTerms: c.payment_terms || '',
           customClauses: c.custom_clauses || '',
@@ -448,13 +417,19 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
       };
 
       try {
-        await fetch(`${API_BASE_URL}/developer/contracts/${editingContractId}`, {
+        const res = await fetch(`${API_BASE_URL}/developer/contracts/${editingContractId}`, {
           method: 'PUT',
           headers: getAuthHeaders(),
           body: JSON.stringify(formData)
         });
+        const data = await res.json();
+        if (!res.ok || data?.success === false) {
+          showToast?.(`⚠️ ${data?.error || 'تعذر تحديث العقد على الخادم'}`, 'error');
+          return;
+        }
       } catch (err) {
-        console.warn('Backend contract PUT error, state updated locally', err);
+        showToast?.('⚠️ تعذر الاتصال بالخادم لتحديث العقد', 'error');
+        return;
       }
 
       setSavedContracts(prev => prev.map(c => c.id === editingContractId ? { ...c, ...updatedContract } : c));
@@ -473,13 +448,20 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
     };
 
     try {
-      await fetch(`${API_BASE_URL}/developer/contracts`, {
+      const res = await fetch(`${API_BASE_URL}/developer/contracts`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify(formData)
       });
+      const data = await res.json();
+      if (!res.ok || data?.success === false) {
+        showToast?.(`⚠️ ${data?.error || 'تعذر حفظ العقد على الخادم'}`, 'error');
+        return;
+      }
+      if (data?.contract?.id) newContract.id = data.contract.id;
     } catch (err) {
-      console.warn('Backend contract POST error, state updated locally', err);
+      showToast?.('⚠️ تعذر الاتصال بالخادم لحفظ العقد', 'error');
+      return;
     }
 
     setSavedContracts(prev => [newContract, ...prev.filter(c => c.contractNumber !== formData.contractNumber)]);
@@ -491,11 +473,19 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
   const handleDeleteContract = async (id) => {
     if (!window.confirm('هل أنت متأكد من حذف هذا العقد وسجله من المنظومة؟')) return;
     try {
-      await fetch(`${API_BASE_URL}/developer/contracts/${id}`, {
+      const res = await fetch(`${API_BASE_URL}/developer/contracts/${id}`, {
         method: 'DELETE',
         headers: getAuthHeaders()
       });
-    } catch { }
+      const data = await res.json();
+      if (!res.ok || data?.success === false) {
+        showToast?.(`⚠️ ${data?.error || 'فشل حذف العقد من الخادم'}`, 'error');
+        return;
+      }
+    } catch {
+      showToast?.('⚠️ تعذر الاتصال بالخادم لحذف العقد', 'error');
+      return;
+    }
     setSavedContracts(prev => prev.filter(c => c.id !== id));
     showToast?.('تم حذف العقد بنجاح', 'info');
   };
@@ -513,12 +503,20 @@ export default function ContractsManagementModule({ companies = [], plans = [], 
     };
 
     try {
-      await fetch(`${API_BASE_URL}/developer/contracts/${contract.id}`, {
+      const res = await fetch(`${API_BASE_URL}/developer/contracts/${contract.id}`, {
         method: 'PUT',
         headers: getAuthHeaders(),
         body: JSON.stringify({ endDate: newEnd, status: 'active' })
       });
-    } catch { }
+      const data = await res.json();
+      if (!res.ok || data?.success === false) {
+        showToast?.(`⚠️ ${data?.error || 'تعذر تجديد العقد على الخادم'}`, 'error');
+        return;
+      }
+    } catch {
+      showToast?.('⚠️ تعذر الاتصال بالخادم لتجديد العقد', 'error');
+      return;
+    }
 
     setSavedContracts(prev => prev.map(c => c.id === contract.id ? updated : c));
     showToast?.(`✅ تم تجديد اشتراك ${contract.clientName} لمدة عام حتى ${newEnd}`, 'success');

@@ -7,14 +7,20 @@ export default function GhostModeBanner({ onExitGhostMode, companyName, companyC
       onExitGhostMode();
     } else {
       try {
-        const backupDevToken = localStorage.getItem('app_dev_backup_token');
+        const backupDevToken = localStorage.getItem('app_dev_backup_token') || localStorage.getItem('developer_token');
         if (backupDevToken) {
+          localStorage.setItem('developer_token', backupDevToken);
           localStorage.setItem('app_auth_token', backupDevToken);
           localStorage.setItem('app_auth_role', 'developer');
-          localStorage.removeItem('app_dev_backup_token');
-          localStorage.removeItem('app_is_impersonating');
-          localStorage.removeItem('app_impersonated_company');
+        } else {
+          localStorage.removeItem('app_auth_token');
+          localStorage.removeItem('app_auth_role');
         }
+        localStorage.removeItem('app_dev_backup_token');
+        localStorage.removeItem('app_is_impersonating');
+        localStorage.removeItem('app_impersonated_company');
+        localStorage.removeItem('app_tenant_storage_key');
+        localStorage.removeItem('app_tenant_company_id');
         window.location.href = '/developer';
       } catch {
         window.location.href = '/developer';
@@ -29,7 +35,7 @@ export default function GhostModeBanner({ onExitGhostMode, companyName, companyC
       left: 0,
       right: 0,
       zIndex: 999999,
-      background: 'linear-gradient(90deg, #b45309 0%, #d97706 50%, #b45309 100%)',
+      background: 'linear-gradient(90deg, #92400e 0%, #b45309 50%, #92400e 100%)',
       color: '#ffffff',
       padding: '8px 18px',
       display: 'flex',
@@ -38,21 +44,20 @@ export default function GhostModeBanner({ onExitGhostMode, companyName, companyC
       gap: '12px',
       direction: 'rtl',
       fontFamily: "'Cairo', 'Tajawal', sans-serif",
-      boxShadow: '0 4px 20px rgba(180, 83, 9, 0.45)',
-      borderBottom: '2px solid rgba(254, 240, 138, 0.4)'
+      boxShadow: '0 4px 20px rgba(146, 64, 14, 0.35)',
+      borderBottom: '2px solid rgba(254, 240, 138, 0.45)'
     }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
         <div style={{
           width: '30px',
           height: '30px',
           borderRadius: '50%',
-          background: 'rgba(255, 255, 255, 0.25)',
+          background: 'rgba(255, 255, 255, 0.22)',
           display: 'flex',
           alignItems: 'center',
-          justifyContent: 'center',
-          fontSize: '16px'
+          justifyContent: 'center'
         }}>
-          👁️
+          <Eye size={16} />
         </div>
         <div>
           <span style={{ fontWeight: 900, fontSize: '13px', color: '#fef08a' }}>
@@ -61,8 +66,8 @@ export default function GhostModeBanner({ onExitGhostMode, companyName, companyC
           <span style={{ fontSize: '13px', fontWeight: 800 }}>
             {companyName || 'صيدلية العميل'} ({companyCode || '—'})
           </span>
-          <span style={{ fontSize: '11px', opacity: 0.9, marginRight: '10px', display: 'inline-block' }}>
-            ⚡ التعديلات والإجراءات هنا حقيقية ومباشرة على حساب وبيانات هذه الشركة
+          <span style={{ fontSize: '11.5px', opacity: 0.95, marginRight: '10px', display: 'inline-block' }}>
+            التعديلات والإجراءات هنا حقيقية ومباشرة على حساب وبيانات هذه الشركة
           </span>
         </div>
       </div>

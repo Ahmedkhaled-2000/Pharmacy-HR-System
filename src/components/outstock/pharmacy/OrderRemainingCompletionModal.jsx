@@ -20,6 +20,7 @@ import {
 } from '../../../utils/outstockApiClient';
 import { printRemainingDepositReceipt } from '../../../utils/printRemainingDepositReceipt';
 import { getResolvedWhatsAppServerUrl } from '../../../utils/systemUrlHelper';
+import { renderOutstockClientTemplate } from '../../../utils/outstockWhatsappTemplates';
 
 /**
  * OrderRemainingCompletionModal.jsx
@@ -154,14 +155,14 @@ export default function OrderRemainingCompletionModal({
       return `  ${idx + 1}. *${name}* (${q} ${u})`;
     }).join('\n');
 
-    const msg = `أهلاً بك أ/ *${order.customer_name || order.customerName || 'العميل العزيز'}* 🌸\n` +
-      `من *${branch?.name || 'صيدليتنا'}*:\n` +
-      `نحيطكم علماً بأنه تم تسليم الأصناف المتوفرة من طلبكم #${order.order_number || ''} بنجاح.\n\n` +
-      `📦 *الأصناف المتبقية قيد المتابعة مع إدارة المشتريات:*\n` +
-      `${itemsText}\n\n` +
-      `💰 *العربون المحجوز للصنف المتبقي:* ${totalReservedDepositAfterAdd.toFixed(2)} ج.م\n` +
-      `💵 *المبلغ المتبقي المتوقع عند الاستلام:* ${estimatedDueAfterDeposit.toFixed(2)} ج.م\n\n` +
-      `🔔 سيتم إشعاركم فور ورود الصنف المتبقي للصيدلية مباشرة.`;
+    const msg = renderOutstockClientTemplate('order_partial_delivery', {
+      customer_name: order.customer_name || order.customerName || 'العميل العزيز',
+      branch_name: branch?.name || 'صيدليتنا',
+      order_number: order.order_number || '',
+      remaining_items_list: itemsText,
+      reserved_deposit: totalReservedDepositAfterAdd.toFixed(2),
+      remaining_amount: estimatedDueAfterDeposit.toFixed(2)
+    });
 
     setIsSendingWhatsApp(true);
     setWaSentStatus(null);

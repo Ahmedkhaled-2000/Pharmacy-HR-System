@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:local_auth/local_auth.dart';
+
 import '../../core/network/api_client.dart';
+import '../../core/services/app_realtime_socket_service.dart';
 import '../../core/services/network_connectivity_service.dart';
 import '../../core/services/security_service.dart';
 import '../../core/services/shift_persistence_service.dart';
@@ -12,20 +14,18 @@ import '../models/user_model.dart';
 import 'employee_repository.dart';
 
 class AuthRepository {
-  final FlutterSecureStorage _storage;
-  final LocalAuthentication _localAuth;
+  final SecurityService _securityService;
   final EmployeeRepository _employeeRepo;
   final ApiClient _apiClient;
 
   AuthRepository({
     FlutterSecureStorage? storage,
-    LocalAuthentication? localAuth,
+    SecurityService? securityService,
     EmployeeRepository? employeeRepo,
     ApiClient? apiClient,
-  })  : _storage = storage ?? SecurityService.instance.secureStorage,
-        _localAuth = localAuth ?? LocalAuthentication(),
-        _employeeRepo = employeeRepo ?? EmployeeRepository(),
-        _apiClient = apiClient ?? ApiClient();
+  }) : _securityService = securityService ?? SecurityService.instance,
+       _employeeRepo = employeeRepo ?? EmployeeRepository(),
+       _apiClient = apiClient ?? ApiClient();
 
   static const String _keyToken = 'app_auth_token';
   static const String _keyUserCode = 'app_user_code';
@@ -49,8 +49,23 @@ class AuthRepository {
 
   /// استعادة الجلسة والملف الشخصي فورياً من الذاكرة المحلية (< 10ms)
   Future<UserModel?> tryRestoreSessionFast() async {
+    // 0. 🚀 الفحص اللحظي الفوري من كاش الموظف النشط في الذاكرة (0ms Instant Hive Sync)
     try {
-      final cachedJson = await _storage.read(key: _keyCachedUserProfile);
+      final rawSnapMap = ShiftPersistenceService.instance
+          .getCachedEmployeeSnapshotSync('');
+      if (rawSnapMap != null) {
+        final snap = EmployeeRepository.parseSnapshotForTest(
+          val: rawSnapMap,
+          employeeCode: '',
+        );
+        if (snap.user.id.isNotEmpty) {
+          return snap.user;
+        }
+      }
+    } catch (_) {}
+
+    try {
+      final cachedJson = await _securityService.read(_keyCachedUserProfile);
       final user = parseCachedUser(cachedJson);
       if (user != null && user.id.isNotEmpty) {
         return user;
@@ -59,50 +74,28 @@ class AuthRepository {
 
     // 🛡️ استرجاع بديل فائق الأمان من كاش الموظف في Hive
     try {
-      final storedCode = await _storage.read(key: _keyUserCode) ?? '';
-      final cachedSnapMap = ShiftPersistenceService.instance.getCachedEmployeeSnapshotSync(storedCode);
-      if (cachedSnapMap != null) {
-        final snap = EmployeeRepository.parseSnapshotForTest(
-          val: cachedSnapMap,
-          employeeCode: storedCode,
-        );
-        if (snap.user.id.isNotEmpty) {
-          // حفظ الملف الشخصي لسرعة الاسترجاع القادم
-          await _storage.write(
-            key: _keyCachedUserProfile,
-            value: jsonEncode(snap.user.toMap()),
+      final storedCode = await _securityService.read(_keyUserCode) ?? '';
+      if (storedCode.isNotEmpty) {
+        final cachedSnapMap = ShiftPersistenceService.instance
+            .getCachedEmployeeSnapshotSync(storedCode);
+        if (cachedSnapMap != null) {
+          final snap = EmployeeRepository.parseSnapshotForTest(
+            val: cachedSnapMap,
+            employeeCode: storedCode,
           );
-          return snap.user;
+          if (snap.user.id.isNotEmpty) {
+            // حفظ الملف الشخصي لسرعة الاسترجاع القادم
+            await _securityService.write(
+              _keyCachedUserProfile,
+              jsonEncode(snap.user.toMap()),
+            );
+            return snap.user;
+          }
         }
       }
     } catch (_) {}
 
     return null;
-  }
-
-  Future<bool> isBiometricsSupported() async {
-    try {
-      final canCheck = await _localAuth.canCheckBiometrics;
-      final isSupported = await _localAuth.isDeviceSupported();
-      return canCheck || isSupported;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<bool> authenticateBiometric() async {
-    try {
-      final isAvailable = await isBiometricsSupported();
-      if (!isAvailable) return false;
-
-      return await _localAuth.authenticate(
-        localizedReason: 'يرجى تأكيد بصمة الإصبع للوصول إلى بوابتك الشخصية',
-        biometricOnly: true,
-        persistAcrossBackgrounding: true,
-      );
-    } catch (_) {
-      return false;
-    }
   }
 
   /// تطهير وتوحيد الأرقام العربية والإنجليزية
@@ -132,16 +125,20 @@ class AuthRepository {
 
     // 🛡️ دعم الدخول الأوفلاين الموثوق: إذا كان الهاتف غير متصل بالإنترنت، نسمح بالدخول من الكاش للمستخدم المسجل سابقاً
     if (!NetworkConnectivityService.instance.isOnline) {
-      final savedCode = await _storage.read(key: _keyUserCode);
-      final savedPass = await _storage.read(key: _keyUserPass);
+      final savedCode = await _securityService.read(_keyUserCode);
+      final savedPass = await _securityService.read(_keyUserPass);
       if (savedCode != null &&
           savedCode.toLowerCase() == userCode.toLowerCase() &&
           (savedPass == null || savedPass.isEmpty || savedPass == userPass)) {
-        debugPrint('📴 [AuthRepo] تسجيل دخول محلي أوفلاين موثق للموظف $userCode');
+        debugPrint(
+          '📴 [AuthRepo] تسجيل دخول محلي أوفلاين موثق للموظف $userCode',
+        );
         final cached = await tryRestoreSessionFast();
         if (cached != null) return cached;
 
-        final snap = await _employeeRepo.fetchEmployeeData(employeeCode: userCode);
+        final snap = await _employeeRepo.fetchEmployeeData(
+          employeeCode: userCode,
+        );
         return snap.user;
       }
     }
@@ -150,11 +147,10 @@ class AuthRepository {
 
     // 1. التحقق الصارم من صحة الحساب وكلمة المرور عبر نقطة الدخول الرسمية
     try {
-      final res = await _apiClient.post('/auth/login', data: {
-        'username': userCode,
-        'password': userPass,
-        'role': 'auto',
-      });
+      final res = await _apiClient.post(
+        '/auth/login',
+        data: {'username': userCode, 'password': userPass, 'role': 'auto'},
+      );
 
       final data = res.data;
       if (res.statusCode != 200 || data == null || data['success'] != true) {
@@ -164,15 +160,19 @@ class AuthRepository {
 
       final token = data['token']?.toString();
       if (token != null && token.isNotEmpty) {
-        await _storage.write(key: 'jwt_token', value: token);
+        await _securityService.write('jwt_token', token);
       }
 
       // 👤 بناء واستعادة بروفايل الموظف فورياً ومباشرة من استجابة الدخول الرسمية
       if (data['user'] is Map) {
         try {
-          authenticatedUser = UserModel.fromMap(Map<String, dynamic>.from(data['user']));
+          authenticatedUser = UserModel.fromMap(
+            Map<String, dynamic>.from(data['user']),
+          );
         } catch (e) {
-          debugPrint('⚠️ [AuthRepo] تعذر تحليل كائن الموظف من استجابة الدخول: $e');
+          debugPrint(
+            '⚠️ [AuthRepo] تعذر تحليل كائن الموظف من استجابة الدخول: $e',
+          );
         }
       }
     } on DioException catch (dioErr) {
@@ -181,44 +181,52 @@ class AuthRepository {
           dioErr.type == DioExceptionType.receiveTimeout ||
           dioErr.type == DioExceptionType.connectionError ||
           dioErr.type == DioExceptionType.badCertificate) {
-        final savedCode = await _storage.read(key: _keyUserCode);
-        final savedPass = await _storage.read(key: _keyUserPass);
+        final savedCode = await _securityService.read(_keyUserCode);
+        final savedPass = await _securityService.read(_keyUserPass);
         if (savedCode != null &&
             savedCode.toLowerCase() == userCode.toLowerCase() &&
             (savedPass == null || savedPass.isEmpty || savedPass == userPass)) {
-          debugPrint('📴 [AuthRepo] تم التحويل للدخول الأوفلاين بسبب تعذر الوصول للسيرفر للموظف $userCode');
+          debugPrint(
+            '📴 [AuthRepo] تم التحويل للدخول الأوفلاين بسبب تعذر الوصول للسيرفر للموظف $userCode',
+          );
           final cached = await tryRestoreSessionFast();
           if (cached != null) return cached;
-          final snap = await _employeeRepo.fetchEmployeeData(employeeCode: userCode);
+          final snap = await _employeeRepo.fetchEmployeeData(
+            employeeCode: userCode,
+          );
           return snap.user;
         }
 
         // إذا كان خطأ اتصال حقيقي، لا نضلل المستخدم برسالة كلمة مرور خاطئة
-        throw Exception('تعذر الاتصال بسيرفر الصيدليات. يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى.');
+        throw Exception(
+          'تعذر الاتصال بسيرفر الصيدليات. يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى.',
+        );
       }
 
       // معالجة أخطاء الاستجابة من السيرفر
       String msg = 'بيانات الدخول غير صحيحة: تأكد من كود الموظف وكلمة المرور';
-      if (dioErr.response?.data is Map && dioErr.response?.data['error'] != null) {
+      if (dioErr.response?.data is Map &&
+          dioErr.response?.data['error'] != null) {
         msg = dioErr.response!.data['error'].toString();
       } else if (dioErr.response?.statusCode == 401) {
         msg = 'بيانات الدخول غير صحيحة: تأكد من كود الموظف وكلمة المرور';
       } else if (dioErr.response?.statusCode == 403) {
         msg = 'تم إيقاف هذا الحساب أو حظر الجهاز من قبل الإدارة';
-      } else if (dioErr.response?.statusCode != null && dioErr.response!.statusCode! >= 500) {
+      } else if (dioErr.response?.statusCode != null &&
+          dioErr.response!.statusCode! >= 500) {
         msg = 'حدث خطأ مؤقت في خادم الصيدليات. يرجى المحاولة بعد قليل';
       }
       throw Exception(msg);
     }
 
-    await _storage.write(key: _keyUserCode, value: userCode);
-    await _storage.write(key: _keyUserPass, value: userPass);
+    await _securityService.write(_keyUserCode, userCode);
+    await _securityService.write(_keyUserPass, userPass);
 
     if (authenticatedUser != null && authenticatedUser.id.isNotEmpty) {
       try {
-        await _storage.write(
-          key: _keyCachedUserProfile,
-          value: jsonEncode(authenticatedUser.toMap()),
+        await _securityService.write(
+          _keyCachedUserProfile,
+          jsonEncode(authenticatedUser.toMap()),
         );
       } catch (_) {}
     }
@@ -228,15 +236,29 @@ class AuthRepository {
       final snapshot = await _employeeRepo
           .fetchEmployeeData(employeeCode: userCode)
           .timeout(const Duration(seconds: 4));
+
+      final finalUser =
+          (snapshot.user.unifiedAccess == null &&
+              authenticatedUser?.unifiedAccess != null)
+          ? snapshot.user.copyWith(
+              unifiedAccess: authenticatedUser!.unifiedAccess,
+              outstockRole:
+                  snapshot.user.outstockRole ?? authenticatedUser.outstockRole,
+              isOwner: snapshot.user.isOwner || authenticatedUser.isOwner,
+            )
+          : snapshot.user;
+
       try {
-        await _storage.write(
-          key: _keyCachedUserProfile,
-          value: jsonEncode(snapshot.user.toMap()),
+        await _securityService.write(
+          _keyCachedUserProfile,
+          jsonEncode(finalUser.toMap()),
         );
       } catch (_) {}
-      return snapshot.user;
+      return finalUser;
     } catch (snapErr) {
-      debugPrint('ℹ️ [AuthRepo] تم الدخول بالملف المعتمد واستكمال المزامنة الخلفية: $snapErr');
+      debugPrint(
+        'ℹ️ [AuthRepo] تم الدخول بالملف المعتمد واستكمال المزامنة الخلفية: $snapErr',
+      );
       if (authenticatedUser != null && authenticatedUser.id.isNotEmpty) {
         return authenticatedUser;
       }
@@ -251,20 +273,31 @@ class AuthRepository {
 
     // 2. محاولة الاستعادة من السيرفر أو الكاش المحلي الموسع
     try {
-      final code = await _storage.read(key: _keyUserCode);
+      final code = await _securityService.read(_keyUserCode);
       if (code == null || code.trim().isEmpty) return null;
       final snapshot = await _employeeRepo
           .fetchEmployeeData(employeeCode: code.trim())
           .timeout(
-            const Duration(seconds: 4),
-            onTimeout: () => throw TimeoutException('استجابة السيرفر تجاوزت المهلة المحددة'),
+            const Duration(milliseconds: 1500),
+            onTimeout: () =>
+                throw TimeoutException('استجابة السيرفر تجاوزت المهلة المحددة'),
           );
       if (snapshot.user.id.isNotEmpty) {
-        await _storage.write(
-          key: _keyCachedUserProfile,
-          value: jsonEncode(snapshot.user.toMap()),
+        final finalUser =
+            (snapshot.user.unifiedAccess == null &&
+                cached?.unifiedAccess != null)
+            ? snapshot.user.copyWith(
+                unifiedAccess: cached!.unifiedAccess,
+                outstockRole: snapshot.user.outstockRole ?? cached.outstockRole,
+                isOwner: snapshot.user.isOwner || cached.isOwner,
+              )
+            : snapshot.user;
+
+        await _securityService.write(
+          _keyCachedUserProfile,
+          jsonEncode(finalUser.toMap()),
         );
-        return snapshot.user;
+        return finalUser;
       }
     } catch (_) {
       // في حالة الفشل نكرر الاستعادة السريعة
@@ -274,23 +307,56 @@ class AuthRepository {
   }
 
   Future<void> logout() async {
-    await _storage.delete(key: _keyToken);
-    await _storage.delete(key: 'jwt_token');
-    await _storage.delete(key: _keyUserCode);
-    await _storage.delete(key: _keyUserPass);
-    await _storage.delete(key: _keyCachedUserProfile);
+    try {
+      AppRealtimeSocketService.instance.disconnect();
+    } catch (_) {}
+
+    try {
+      await Future.wait([
+        _securityService.delete(_keyToken),
+        _securityService.delete('jwt_token'),
+        _securityService.delete(_keyUserCode),
+        _securityService.delete(_keyUserPass),
+        _securityService.delete(_keyCachedUserProfile),
+        ShiftPersistenceService.instance.clearUserCache(),
+      ]).timeout(
+        const Duration(milliseconds: 2000),
+        onTimeout: () {
+          debugPrint('⏱️ [AuthRepo] Logout cleanup safely timed out');
+          return [];
+        },
+      );
+    } catch (e) {
+      debugPrint('🛡️ [AuthRepo] Error during logout cleanup: $e');
+    }
   }
 
   Future<String?> getStoredUserCode() async {
-    return await _storage.read(key: _keyUserCode);
+    return await _securityService.read(_keyUserCode);
+  }
+
+  Future<String?> getStoredUserPassword() async {
+    return await _securityService.read(_keyUserPass);
   }
 
   Future<bool> isBiometricsEnabled() async {
-    final val = await _storage.read(key: _keyBiometricsEnabled);
+    final val = await _securityService.read(_keyBiometricsEnabled);
     return val == 'true';
   }
 
   Future<void> setBiometricsEnabled(bool enabled) async {
-    await _storage.write(key: _keyBiometricsEnabled, value: enabled ? 'true' : 'false');
+    await _securityService.write(
+      _keyBiometricsEnabled,
+      enabled ? 'true' : 'false',
+    );
+  }
+
+  Future<void> saveCachedUser(UserModel user) async {
+    try {
+      await _securityService.write(
+        _keyCachedUserProfile,
+        jsonEncode(user.toMap()),
+      );
+    } catch (_) {}
   }
 }

@@ -736,6 +736,16 @@ export default function EmployeeLoansModule({
                     </div>
                     <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
                       {r.createdAt ? r.createdAt.slice(0, 10) : (r.date || '—')}
+                      {(r.dueMonth || r.firstInstallmentMonth || r.startMonth) && (
+                        <strong style={{ display: 'block', color: '#0f766e', fontSize: '11px' }}>
+                          📅 استحقاق: {r.dueMonth || r.firstInstallmentMonth || r.startMonth}
+                        </strong>
+                      )}
+                      {Array.isArray(r.deferralsLog) && r.deferralsLog.length > 0 && (
+                        <strong style={{ display: 'block', color: '#b45309', fontSize: '10.5px' }}>
+                          ⏸️ مؤجلة إلى {r.deferralsLog[r.deferralsLog.length - 1].toMonth}
+                        </strong>
+                      )}
                     </span>
                   </div>
 
@@ -846,7 +856,21 @@ export default function EmployeeLoansModule({
                       <td style={{ color: '#16a34a', fontWeight: 'bold' }}>{fmt(paid)} ج.م</td>
                       <td style={{ color: rem > 0 ? '#dc2626' : '#16a34a', fontWeight: '900' }}>{fmt(rem)} ج.م</td>
                       <td>
-                        {(r.status === 'approved' || r.adminApproved) && rem > 0 && <span className="badge warning">⏳ جاري سداد الأقساط</span>}
+                        {(r.status === 'approved' || r.adminApproved) && rem > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'center' }}>
+                            <span className="badge warning">⏳ جاري سداد الأقساط</span>
+                            {(r.dueMonth || r.firstInstallmentMonth || r.startMonth) && (
+                              <small style={{ color: '#0f766e', fontWeight: 'bold', fontSize: '10.5px' }}>
+                                📅 دورة {r.dueMonth || r.firstInstallmentMonth || r.startMonth}
+                              </small>
+                            )}
+                            {Array.isArray(r.deferralsLog) && r.deferralsLog.length > 0 && (
+                              <small style={{ color: '#b45309', fontWeight: 'bold', fontSize: '10.5px', background: '#fffbeb', padding: '1px 5px', borderRadius: '4px', border: '1px solid #fde68a' }}>
+                                ⏸️ مؤجلة من {r.deferralsLog[r.deferralsLog.length - 1].fromMonth} إلى {r.deferralsLog[r.deferralsLog.length - 1].toMonth}
+                              </small>
+                            )}
+                          </div>
+                        )}
                         {(r.status === 'approved' || r.adminApproved) && rem === 0 && <span className="badge success">✅ مسددة بالكامل</span>}
                         {r.status === 'rejected' && <span className="badge danger">❌ مرفوضة</span>}
                         {(r.status === 'pending' || r.status === 'pending_admin' || !r.status) && (

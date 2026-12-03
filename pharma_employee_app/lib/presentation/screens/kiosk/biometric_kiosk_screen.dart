@@ -11,6 +11,8 @@ import '../../../core/constants/app_colors.dart';
 import '../../../core/services/branch_network_auth_service.dart';
 import '../../../core/services/face_embedding_service.dart';
 import '../../../core/services/app_realtime_socket_service.dart';
+import '../../../core/services/mobile_permission_service.dart';
+import '../../widgets/dialogs/access_denied_dialog.dart';
 import '../../../data/models/branch_model.dart';
 import '../../../data/models/user_model.dart';
 import '../../../data/repositories/employee_repository.dart';
@@ -67,8 +69,28 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
         (user?.branches.isNotEmpty == true ? user!.branches.first.id : '');
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      final snap = ref.read(employeeDataProvider).snapshot;
+      final curUser = ref.read(authProvider).user;
+      if (!MobilePermissionService.canAccess('kiosk', user: curUser, orgSettings: snap?.orgSettings)) {
+        if (mounted) {
+          Navigator.of(context).maybePop();
+          AccessDeniedDialog.show(context, screenKey: 'kiosk');
+        }
+        return;
+      }
       _checkBranchIpAuth();
+      _preloadBranchFaceDescriptors();
     });
+  }
+
+  /// 🧬 تحميل واستباق بصمات موظفي الفرع في الخلفية لمنع أي تأخير في ماسح الوجه
+  Future<void> _preloadBranchFaceDescriptors() async {
+    try {
+      final repo = ref.read(employeeRepositoryProvider);
+      await repo.preloadFaceDescriptors(branchId: _selectedKioskBranchId);
+    } catch (e) {
+      debugPrint('[Kiosk] Preload branch face descriptors note: $e');
+    }
   }
 
   @override
@@ -572,6 +594,29 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
       }
     }
 
+    // ⚡ صمام أمان الجلب الفوري عند الطلب (Just-In-Time Biometric Fetch)
+    // إذا لم تكن البصمة موجودة في الكاش المحلي، نفحص الكاش ومسار السيرفر حياً قبل إطلاق رسالة الخطأ
+    if (registeredDescriptor == null ||
+        registeredDescriptor.trim().isEmpty ||
+        registeredDescriptor == 'null' ||
+        registeredDescriptor == '[]') {
+      try {
+        final repo = ref.read(employeeRepositoryProvider);
+        final jitDesc = await repo.getFaceDescriptorForEmployee(
+          targetUser.id,
+          targetUser.code,
+        );
+        if (jitDesc != null &&
+            jitDesc.trim().isNotEmpty &&
+            jitDesc != 'null' &&
+            jitDesc != '[]') {
+          registeredDescriptor = jitDesc;
+        }
+      } catch (jitErr) {
+        debugPrint('[Kiosk] JIT Face Descriptor lookup note: $jitErr');
+      }
+    }
+
     if (registeredDescriptor == null || registeredDescriptor.trim().isEmpty) {
       if (mounted) {
         _showNoFaceEnrolledFallbackDialog(
@@ -772,6 +817,14 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
       }
 
       final reqId = 'req_photo_punch_${DateTime.now().millisecondsSinceEpoch}';
+      final snapshot = ref.read(employeeDataProvider).snapshot;
+      final resolvedBranchName = snapshot?.allBranches
+              .firstWhere(
+                (b) => b.id == _selectedKioskBranchId,
+                orElse: () => BranchModel(id: _selectedKioskBranchId, name: ''),
+              )
+              .name ??
+          '';
 
       await repo.submitRequestToServer(
         user: targetUser,
@@ -780,6 +833,7 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
         reason: 'توثيق حضور بديل بالصورة من كشك البصمة الذكي',
         details: 'تم توثيق الحضور بالصورة نظراً لتعذر مطابقة الوجه آلياً، بانتظار اعتماد مدير الفرع والإدارة.',
         targetBranchId: _selectedKioskBranchId,
+        targetBranchName: resolvedBranchName.isNotEmpty ? resolvedBranchName : null,
         extraPayload: {
           'punchType': 'photo_attendance',
           'photoUrl': photoUrl,
@@ -1436,6 +1490,61 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
     final snapshot = ref.watch(employeeDataProvider).snapshot;
     final allBranches = snapshot?.allBranches ?? [];
     final currentUser = ref.watch(authProvider).user;
+
+    // 🛡️ صمام الأمان الذاتي: التحقق من صلاحية دخول كشك البصمة
+    final orgSettings = snapshot?.orgSettings;
+    if (!MobilePermissionService.canAccess('kiosk', user: currentUser, orgSettings: orgSettings)) {
+      return Scaffold(
+        backgroundColor: isDark ? AppColors.darkBackground : const Color(0xFFF8FAFC),
+        appBar: AppBar(
+          title: const Text('كشك البصمة والدوام الذكي', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+        ),
+        body: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24.0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 88,
+                    height: 88,
+                    decoration: BoxDecoration(
+                      color: AppColors.danger.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.block_rounded, size: 48, color: AppColors.danger),
+                  ),
+                  const SizedBox(height: 20),
+                  const Text(
+                    'غير مصرح بالدخول',
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'تم إيقاف صلاحية الدخول إلى كشك البصمة والدوام الذكي لحسابك من قِبل الإدارة العليا.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 14, color: Colors.grey, height: 1.4),
+                  ),
+                  const SizedBox(height: 28),
+                  ElevatedButton.icon(
+                    onPressed: () => Navigator.of(context).maybePop(),
+                    icon: const Icon(Icons.arrow_back_rounded),
+                    label: const Text('العودة للرئيسية', style: TextStyle(fontWeight: FontWeight.bold)),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.primary,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     // 🔒 حصر الفروع المصرح بها للموظف بدقة لمنع ظهور أي فرع غريب
     List<BranchModel> allowedKioskBranches = [];

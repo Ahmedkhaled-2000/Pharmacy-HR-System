@@ -1,11 +1,19 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { arabicWeekday, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
+import { arabicWeekday, fmt, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import {
   DEFAULT_PERMISSION_POLICY,
   applyApprovedPermissionsToShifts,
-  recalculateEmployeeCycleLateness
+  recalculateEmployeeCycleLateness,
+  revokePermissionEffectsAndRecalculate,
+  reactivatePermissionEffectsAndRecalculate,
+  simulatePermissionActionImpact,
+  changePermissionCompensationAndRecalculate
 } from '../../utils/latePenaltyEngine';
+import { PermissionCycleHistoryAndControls } from '../requests/RequestCycleContextPanels';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
+import { getActivePayrollMonth, getCycleDateRange, getPayrollMonthForDate, isDateInCycleRange, isPayrollMonthFrozen } from '../../utils/periodEngine';
+import { apiSubmitRequestAtomic, apiSubmitRequestDecision } from '../../utils/apiClient';
+import { isDualApprovalRequest } from '../../utils/jobsHelper';
 
 export default function EmployeePermissionsManagementModule({
   state,
@@ -24,26 +32,39 @@ export default function EmployeePermissionsManagementModule({
   executeWithOwnerGuard
 }) {
   const isBranchManager = authRole === 'branch';
+  const canIssueExceptional = authRole === 'admin' || authRole === 'owner' || authRole === 'branch';
+  const canCancelPermission = authRole === 'admin' || authRole === 'owner';
   const effectiveBranchId = isBranchManager ? currentBranch?.id : null;
 
   // ── السياسة الخاصة بالأذونات ──
-  const permPolicy = state.permissionPolicy || DEFAULT_PERMISSION_POLICY;
+  const permPolicy = state.permissionPolicy || state.orgSettings?.permissionPolicy || DEFAULT_PERMISSION_POLICY;
   const [maxHours, setMaxHours] = useState(permPolicy.maxHoursPerPermission || 2);
   const [maxMonthlyCount, setMaxMonthlyCount] = useState(permPolicy.maxPermissionsPerMonth || 2);
   const [cycleStartDay, setCycleStartDay] = useState(permPolicy.cycleStartDay || state.orgSettings?.payrollPayoutStartDay || 21);
   const [cycleEndDay, setCycleEndDay] = useState(permPolicy.cycleEndDay || state.orgSettings?.payrollPayoutEndDay || 20);
   const [isSavingPolicy, setIsSavingPolicy] = useState(false);
 
-  // مزامنة أيام دورة الشهر تلقائياً مع إعدادات المؤسسة أو سياسة الأذونات عند تحديثها
+  // مزامنة إعدادات سياسة الأذونات وأيام دورة الشهر تلقائياً عند تحديثها
   useEffect(() => {
+    setMaxHours(permPolicy.maxHoursPerPermission || 2);
+    setMaxMonthlyCount(permPolicy.maxPermissionsPerMonth || 2);
     const sDay = permPolicy.cycleStartDay || state.orgSettings?.payrollPayoutStartDay || 21;
     const eDay = permPolicy.cycleEndDay || state.orgSettings?.payrollPayoutEndDay || 20;
     setCycleStartDay(sDay);
     setCycleEndDay(eDay);
-  }, [permPolicy.cycleStartDay, permPolicy.cycleEndDay, state.orgSettings?.payrollPayoutStartDay, state.orgSettings?.payrollPayoutEndDay]);
+  }, [permPolicy.maxHoursPerPermission, permPolicy.maxPermissionsPerMonth, permPolicy.cycleStartDay, permPolicy.cycleEndDay, state.orgSettings?.payrollPayoutStartDay, state.orgSettings?.payrollPayoutEndDay]);
+
+  const effectiveCycleOrgSettings = useMemo(() => ({
+    ...(state.orgSettings || {}),
+    payrollPayoutStartDay: parseInt(cycleStartDay, 10) || permPolicy.cycleStartDay || state.orgSettings?.payrollPayoutStartDay || 21,
+    payrollPayoutEndDay: parseInt(cycleEndDay, 10) || permPolicy.cycleEndDay || state.orgSettings?.payrollPayoutEndDay || 20
+  }), [state.orgSettings, cycleStartDay, cycleEndDay, permPolicy.cycleStartDay, permPolicy.cycleEndDay]);
 
   // ── الفلاتر ──
-  const [selectedMonth, setSelectedMonth] = useState(() => monthPicker || new Date().toISOString().slice(0, 7));
+  const [selectedMonth, setSelectedMonth] = useState(() => monthPicker || getActivePayrollMonth(effectiveCycleOrgSettings));
+  const activeCycleRange = useMemo(() => {
+    return getCycleDateRange(selectedMonth, effectiveCycleOrgSettings);
+  }, [selectedMonth, effectiveCycleOrgSettings]);
   const [filterBranch, setFilterBranch] = useState(effectiveBranchId || '');
   const [filterEmployeeId, setFilterEmployeeId] = useState('');
   const [filterStatus, setFilterStatus] = useState('all'); // all | pending | approved | rejected | exceptional
@@ -52,7 +73,99 @@ export default function EmployeePermissionsManagementModule({
 
   // ── النوافذ المنبثقة (Modals) ──
   const [previewReq, setPreviewReq] = useState(null);
+  const [previewPermComp, setPreviewPermComp] = useState('paid');
+  const [isSavingPermComp, setIsSavingPermComp] = useState(false);
+
+  const openPermPreview = (permObj) => {
+    setPreviewReq(permObj);
+    const isUnp = permObj?.compensationType === 'unpaid' || permObj?.isUnpaid === true || permObj?.isUnpaidPermission === true;
+    setPreviewPermComp(isUnp ? 'unpaid' : 'paid');
+  };
+
+  const handleSavePermCompInPreview = async (targetMode) => {
+    if (!previewReq || isBranchManager || isSavingPermComp) return;
+    const pDate = String(previewReq.reqDate || previewReq.date || '').slice(0, 10);
+    const pCycle = pDate ? getPayrollMonthForDate(pDate, state?.orgSettings) : selectedMonth;
+    if (isPayrollMonthFrozen(pCycle, state?.orgSettings) && authRole !== 'owner') {
+      showToast?.('🔒 دورة الراتب مقفلة/مجمدة؛ يتطلب التعديل صلاحية المالك.');
+      return;
+    }
+    const performUpdate = async () => {
+      setIsSavingPermComp(true);
+      try {
+        const actorName = currentEmployee?.name || (authRole === 'owner' ? 'المالك والمدير العام' : 'الإدارة العليا');
+        const nextState = changePermissionCompensationAndRecalculate({
+          perm: previewReq,
+          state,
+          compensationType: targetMode,
+          actorName,
+          actorRole: authRole
+        });
+        const updatedRecord =
+          (nextState.requests || []).find((r) => r && String(r.id) === String(previewReq.id)) ||
+          (nextState.permissionRequests || []).find((r) => r && String(r.id) === String(previewReq.id)) ||
+          { ...previewReq, compensationType: targetMode, isPaid: targetMode === 'paid', isUnpaid: targetMode === 'unpaid' };
+
+        if (setState) setState(nextState);
+        setPreviewReq({ ...previewReq, ...updatedRecord });
+        setPreviewPermComp(targetMode);
+
+        await apiSubmitRequestDecision({
+          requestId: previewReq.id,
+          decision: 'update_attributes',
+          role: authRole,
+          actorRole: authRole,
+          actorName,
+          compensationType: targetMode,
+          isPaid: targetMode === 'paid',
+          isUnpaid: targetMode === 'unpaid',
+          request: updatedRecord,
+          shifts: nextState.shifts,
+          lateIncidents: nextState.lateIncidents
+        }, { keepalive: true }).catch(() => { });
+
+        if (saveState) {
+          await saveState(
+            nextState,
+            { entityType: 'request', entityId: previewReq.id, employeeId: previewReq.employeeId, immediate: true, keepalive: true },
+            {
+              requests: nextState.requests,
+              permissionRequests: nextState.permissionRequests,
+              permissions: nextState.permissions,
+              shifts: nextState.shifts,
+              lateIncidents: nextState.lateIncidents
+            },
+            { immediate: true, keepalive: true }
+          );
+        }
+        showToast?.(`✅ تم تحويل الإذن إلى (${targetMode === 'unpaid' ? 'غير مدفوع الأجر - إعفاء فقط' : 'مدفوع الأجر'}) بنجاح`);
+      } finally {
+        setIsSavingPermComp(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (locks.lockApprovePermissions || locks.lockApproveRequests) {
+      executeWithOwnerGuard?.({
+        lockKey: locks.lockApprovePermissions ? 'lockApprovePermissions' : 'lockApproveRequests',
+        actionTitle: 'تعديل احتساب ساعات الإذن',
+        actionDetails: `${previewReq.employeeName || ''} · ${targetMode === 'unpaid' ? 'غير مدفوع' : 'مدفوع الأجر'}`,
+        onExecute: performUpdate
+      });
+      return;
+    }
+    await performUpdate();
+  };
   const [showExceptionalModal, setShowExceptionalModal] = useState(false);
+  const [cancelModalPerm, setCancelModalPerm] = useState(null);
+  const [cancelMode, setCancelMode] = useState('full_recalc'); // 'hours_only' | 'full_recalc'
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelSubmitting, setCancelSubmitting] = useState(false);
+  const [reactivateModalPerm, setReactivateModalPerm] = useState(null);
+  const [reactivateMode, setReactivateMode] = useState('paid'); // 'unpaid' | 'paid'
+  const [reactivateReason, setReactivateReason] = useState('');
+  const [reactivateSubmitting, setReactivateSubmitting] = useState(false);
+  const [isHealingStale, setIsHealingStale] = useState(false);
 
   // ── نموذج الإذن الاستثنائي ──
   const [excEmpId, setExcEmpId] = useState('');
@@ -122,21 +235,35 @@ export default function EmployeePermissionsManagementModule({
     const performSavePolicy = async () => {
       setIsSavingPolicy(true);
       try {
+        const nowIso = new Date().toISOString();
         const updatedPolicy = {
           ...permPolicy,
           maxHoursPerPermission: parseFloat(maxHours) || 2,
           maxPermissionsPerMonth: parseInt(maxMonthlyCount, 10) || 2,
           cycleStartDay: parseInt(cycleStartDay, 10) || 21,
           cycleEndDay: parseInt(cycleEndDay, 10) || 20,
-          updatedAt: new Date().toISOString()
+          updatedAt: nowIso
+        };
+        const updatedOrgSettings = {
+          ...(state.orgSettings || {}),
+          permissionPolicy: updatedPolicy,
+          updatedAt: nowIso
         };
         const updatedState = {
           ...state,
-          permissionPolicy: updatedPolicy
+          permissionPolicy: updatedPolicy,
+          orgSettings: updatedOrgSettings
         };
         if (setState) setState(updatedState);
-        if (saveState) await saveState(updatedState);
-        showToast?.('✅ تم حفظ ضوابط وسياسة أذونات الموظفين بنجاح');
+        if (saveState) {
+          await saveState(
+            updatedState,
+            { entityType: 'orgSettings', immediate: true, keepalive: true },
+            { permissionPolicy: updatedPolicy, orgSettings: updatedOrgSettings },
+            { immediate: true, keepalive: true }
+          );
+        }
+        showToast?.('✅ تم حفظ ضوابط وسياسة أذونات الموظفين ومزامنتها بنجاح');
       } catch (err) {
         console.error(err);
         showToast?.('❌ حدث خطأ أثناء حفظ السياسة');
@@ -158,15 +285,57 @@ export default function EmployeePermissionsManagementModule({
     await performSavePolicy();
   };
 
-  // ── جميع طلبات الأذونات ──
+  // ── جميع طلبات الأذونات (مدمجة من كافة المصادر بدون تكرار) ──
   const allPermissions = useMemo(() => {
-    return (state.requests || [])
-      .filter((r) => r.type === 'permission' || r.type === 'إذن' || r.type === 'late_permission' || r.type === 'early_leave')
+    const dedup = new Map();
+    const isPermRecord = (r) => {
+      if (!r || typeof r !== 'object') return false;
+      const t = String(r.type || '').toLowerCase();
+      return (
+        t === 'permission' ||
+        t === 'permission_request' ||
+        t === 'إذن' ||
+        t === 'اذن' ||
+        t === 'late_permission' ||
+        t === 'early_permission' ||
+        t === 'early_leave' ||
+        Boolean(r.permType)
+      );
+    };
+
+    const combined = [
+      ...(state.requests || []),
+      ...(state.permissionRequests || []),
+      ...(state.permissions || [])
+    ];
+
+    combined.forEach((r) => {
+      if (!isPermRecord(r)) return;
+      const rId = String(r.id || `${r.employeeId || ''}_${r.date || ''}_${r.startTime || ''}_${r.endTime || ''}`);
+      const prev = dedup.get(rId);
+      if (!prev) {
+        dedup.set(rId, r);
+      } else {
+        const isCancelled = Boolean(r.isCancelled || r.status === 'cancelled' || prev.isCancelled || prev.status === 'cancelled');
+        const isRejected = !isCancelled && Boolean(r.status === 'rejected' || r.isRejected || prev.status === 'rejected' || prev.isRejected);
+        const isApproved = !isCancelled && !isRejected && Boolean(r.status === 'approved' || r.adminApproved || prev.status === 'approved' || prev.adminApproved);
+        dedup.set(rId, {
+          ...prev,
+          ...r,
+          status: isCancelled ? 'cancelled' : (isApproved ? 'approved' : (isRejected ? 'rejected' : (r.status || prev.status || 'pending'))),
+          isCancelled,
+          isRejected,
+          adminApproved: isApproved
+        });
+      }
+    });
+
+    return Array.from(dedup.values())
       .map((r) => {
-        const dur = computeDurationObj(r.startTime || r.fromTime, r.endTime || r.toTime);
-        const emp = (state.employees || []).find((e) => String(e.id) === String(r.employeeId));
+        const dur = computeDurationObj(r.startTime || r.fromTime || r.exitTime, r.endTime || r.toTime || r.returnTime);
+        const emp = (state.employees || []).find((e) => String(e.id) === String(r.employeeId) || (r.employeeCode && String(e.code) === String(r.employeeCode)));
         const branch = (state.branches || []).find((b) => String(b.id) === String(r.branchId || emp?.branchId));
-        const reqDate = r.date || r.startDate || (r.createdAt ? r.createdAt.slice(0, 10) : '');
+        const reqDate = String(r.date || r.startDate || (r.createdAt ? r.createdAt.slice(0, 10) : '')).slice(0, 10);
         return {
           ...r,
           durationObj: dur,
@@ -174,24 +343,53 @@ export default function EmployeePermissionsManagementModule({
           computedHours: r.hours || dur.hours,
           empObj: emp,
           branchName: branch ? branch.name : (r.branchName || 'الفرع الرئيسي'),
-          reqDate: reqDate
+          reqDate
         };
+      })
+      .sort((a, b) => {
+        const dA = String(a.reqDate || '');
+        const dB = String(b.reqDate || '');
+        if (dB !== dA) return dB.localeCompare(dA);
+        return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
       });
-  }, [state.requests, state.employees, state.branches]);
+  }, [state.requests, state.permissionRequests, state.permissions, state.employees, state.branches]);
 
-  // حساب استخدام الموظفين للأذونات في الشهر المختار
+  // حساب استخدام الموظفين للأذونات العادية النشطة في الدورة الشهرية المختارة (من يوم cycleStartDay إلى cycleEndDay)
   const employeeUsageMap = useMemo(() => {
     const map = new Map();
     allPermissions.forEach((p) => {
-      if (p.reqDate && p.reqDate.startsWith(selectedMonth) && p.status === 'approved' && !p.isExceptional) {
-        const count = map.get(String(p.employeeId)) || 0;
-        map.set(String(p.employeeId), count + 1);
+      const s = String(p.status || 'pending').toLowerCase().trim();
+      const isInactive = s === 'rejected' || s === 'cancelled' || s === 'waived' || p.isRejected || p.isCancelled;
+      if (!isInactive && !p.isExceptional && isDateInCycleRange(p.reqDate, activeCycleRange)) {
+        const key = String(p.empObj?.id || p.employeeId || p.employeeCode || '');
+        if (!key) return;
+        map.set(key, (map.get(key) || 0) + 1);
       }
     });
     return map;
-  }, [allPermissions, selectedMonth]);
+  }, [allPermissions, activeCycleRange]);
 
-  // تصفية الأذونات
+  // مواعيد آخر إذنين قام بهما الموظف المختار داخل نافذة الإذن الاستثنائي + استهلاكه في الدورة الحالية
+  const { selectedEmpLastTwoPerms, selectedEmpCycleUsedCount } = useMemo(() => {
+    if (!excEmpId) return { selectedEmpLastTwoPerms: [], selectedEmpCycleUsedCount: 0 };
+    const emp = (state.employees || []).find((e) => String(e.id) === String(excEmpId));
+    const empKeys = new Set([String(excEmpId), emp?.id ? String(emp.id) : '', emp?.code ? String(emp.code) : ''].filter(Boolean));
+
+    const empPerms = allPermissions.filter((p) => {
+      const pId = p.employeeId ? String(p.employeeId) : '';
+      const pCode = p.employeeCode ? String(p.employeeCode) : '';
+      const pObjId = p.empObj?.id ? String(p.empObj.id) : '';
+      return (pId && empKeys.has(pId)) || (pCode && empKeys.has(pCode)) || (pObjId && empKeys.has(pObjId));
+    });
+
+    const usedCount = employeeUsageMap.get(String(emp?.id || excEmpId)) || 0;
+    return {
+      selectedEmpLastTwoPerms: empPerms.slice(0, 2),
+      selectedEmpCycleUsedCount: usedCount
+    };
+  }, [excEmpId, allPermissions, state.employees, employeeUsageMap]);
+
+  // تصفية الأذونات طبقاً للدورة الشهرية الفعلية
   const filteredPermissions = useMemo(() => {
     return allPermissions.filter((p) => {
       if (isBranchManager && effectiveBranchId) {
@@ -200,9 +398,9 @@ export default function EmployeePermissionsManagementModule({
         return false;
       }
 
-      if (filterEmployeeId && String(p.employeeId) !== String(filterEmployeeId)) return false;
+      if (filterEmployeeId && String(p.employeeId) !== String(filterEmployeeId) && String(p.empObj?.id || '') !== String(filterEmployeeId)) return false;
 
-      if (selectedMonth && p.reqDate && !p.reqDate.startsWith(selectedMonth)) return false;
+      if (selectedMonth && (!p.reqDate || !isDateInCycleRange(p.reqDate, activeCycleRange))) return false;
 
       if (filterType !== 'all') {
         if (filterType === 'late' && p.permType !== 'late') return false;
@@ -212,9 +410,13 @@ export default function EmployeePermissionsManagementModule({
       if (filterStatus !== 'all') {
         if (filterStatus === 'exceptional') {
           if (!p.isExceptional) return false;
+        } else if (filterStatus === 'cancelled') {
+          if (p.status !== 'cancelled' && !p.isCancelled) return false;
         } else if (filterStatus === 'pending') {
-          if (p.status !== 'pending' || p.adminApproved || p.branchApproved) return false;
-        } else if (p.status !== filterStatus) {
+          if (p.adminApproved || p.isCancelled || p.isRejected || p.status === 'approved' || p.status === 'rejected') return false;
+          if (isBranchManager && (p.branchApproved || p.submittedByBranchManager || p.status === 'pending_admin')) return false;
+          if (!isBranchManager && p.status !== 'pending' && p.status !== 'pending_admin') return false;
+        } else if (p.status !== filterStatus || p.isCancelled) {
           return false;
         }
       }
@@ -230,11 +432,11 @@ export default function EmployeePermissionsManagementModule({
 
       return true;
     });
-  }, [allPermissions, isBranchManager, effectiveBranchId, filterBranch, filterEmployeeId, selectedMonth, filterType, filterStatus, searchQuery]);
+  }, [allPermissions, isBranchManager, effectiveBranchId, filterBranch, filterEmployeeId, selectedMonth, activeCycleRange, filterType, filterStatus, searchQuery]);
 
-  // الإحصائيات الشهرية
+  // الإحصائيات للدورة المختارة
   const stats = useMemo(() => {
-    const monthPerms = allPermissions.filter((p) => p.reqDate && p.reqDate.startsWith(selectedMonth));
+    const monthPerms = allPermissions.filter((p) => p.reqDate && isDateInCycleRange(p.reqDate, activeCycleRange) && p.status !== 'cancelled' && !p.isCancelled);
     const approved = monthPerms.filter((p) => p.status === 'approved' || p.adminApproved);
     const pending = monthPerms.filter((p) => p.status === 'pending' && !p.adminApproved);
     const exceptional = monthPerms.filter((p) => p.isExceptional);
@@ -247,74 +449,135 @@ export default function EmployeePermissionsManagementModule({
       exceptionalCount: exceptional.length,
       totalHours: Math.round(totalHours * 100) / 100
     };
-  }, [allPermissions, selectedMonth]);
+  }, [allPermissions, activeCycleRange]);
 
-  // ── اعتماد إذن ──
+  // ── اعتماد إذن (مع تطبيق الموافقة المزدوجة الصارمة ومنع تجاوز مدير الفرع) ──
   const handleApprovePermission = async (permId, compensationType = 'paid') => {
     const targetPerm = allPermissions.find((p) => p.id === permId);
     if (!targetPerm) return;
 
+    if (isBranchManager) {
+      if (targetPerm.submittedByBranchManager || targetPerm.targetApproval === 'admin_only' || targetPerm.isExceptional) {
+        showToast?.('⏳ هذا الطلب مرفوع بالفعل إلى الإدارة العليا؛ الاعتماد النهائي من صلاحية الإدارة العليا فقط');
+        return;
+      }
+      if (targetPerm.branchApproved && !targetPerm.adminApproved) {
+        showToast?.('🟡 تم تسجيل موافقة الفرع مسبقاً والطلب بانتظار اعتماد الإدارة العليا');
+        return;
+      }
+    }
+
     const performApprove = async () => {
-      const updatedRequests = (state.requests || []).map((r) => {
-        if (r.id === permId) {
-          return {
-            ...r,
+      const approveNowIso = new Date().toISOString();
+      const actorName = currentEmployee?.name || (authRole === 'owner' ? 'المالك والمدير العام' : (isBranchManager ? (currentBranch?.managerName || 'مدير الفرع') : 'الإدارة العليا'));
+      const permNeedsAdmin = isDualApprovalRequest({ ...targetPerm, type: 'permission' }, state) || Boolean(targetPerm.isExceptional);
+      const isBranchStageOnly = isBranchManager && permNeedsAdmin && !targetPerm.adminApproved;
+
+      const approvePatch = isBranchStageOnly
+        ? {
+            status: 'pending_admin',
+            adminApproved: false,
+            branchApproved: true,
+            branchDecision: 'approved',
+            branchRejected: false,
+            branchApprovedAt: targetPerm.branchApprovedAt || approveNowIso,
+            branchApproverName: targetPerm.branchApproverName || actorName,
+            branchApproverRole: 'مدير فرع',
+            branchApproverId: currentEmployee?.id || currentBranch?.managerId || null,
+            compensationType: compensationType || targetPerm.compensationType || 'paid',
+            isUnpaid: (compensationType || targetPerm.compensationType) === 'unpaid',
+            isPaid: (compensationType || targetPerm.compensationType || 'paid') === 'paid',
+            updatedAt: approveNowIso
+          }
+        : {
             status: 'approved',
             adminApproved: true,
             branchApproved: true,
-            compensationType: compensationType || r.compensationType || 'paid',
+            ...(!targetPerm.branchApprovedAt && !targetPerm.submittedByBranchManager && !isBranchManager ? { branchAutoApprovedByAdmin: true } : {}),
+            compensationType: compensationType || targetPerm.compensationType || 'paid',
             isUnpaid: compensationType === 'unpaid',
             isPaid: compensationType === 'paid',
-            approvedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
+            approvedAt: targetPerm.approvedAt || approveNowIso,
+            approvedBy: targetPerm.approvedBy || actorName,
+            updatedAt: approveNowIso
           };
-        }
-        return r;
-      });
 
-      // 1. مزامنة البصمات (shifts) وتعويض الساعات
-      const updatedShifts = applyApprovedPermissionsToShifts({
-        ...state,
-        requests: updatedRequests
-      });
+      const updatedRequests = (state.requests || []).map((r) => (r.id === permId ? { ...r, ...approvePatch } : r));
+      const updatedPermRequests = (state.permissionRequests || []).map((r) => (r.id === permId ? { ...r, ...approvePatch } : r));
 
-      // 2. إلغاء أي جزاء تأخير أو خصم
+      let updatedShifts = state.shifts || [];
       let updatedLateIncidents = [...(state.lateIncidents || [])];
-      if (targetPerm.employeeId) {
-        try {
-          const { incidents } = recalculateEmployeeCycleLateness({
-            employeeId: targetPerm.employeeId,
-            cycleFilterFn: null,
-            state: { ...state, requests: updatedRequests, shifts: updatedShifts },
-            payrollCycleId: (targetPerm.reqDate || new Date().toISOString()).slice(0, 7)
-          });
-          const incidentIds = new Set(incidents.map((i) => i.id));
-          updatedLateIncidents = [
-            ...updatedLateIncidents.filter((i) => !incidentIds.has(i.id) && String(i.employeeId) !== String(targetPerm.employeeId)),
-            ...incidents
-          ];
-        } catch (e) {
-          console.error('Error recalculating upon permission approval:', e);
+
+      if (!isBranchStageOnly) {
+        updatedShifts = applyApprovedPermissionsToShifts({
+          ...state,
+          requests: updatedRequests,
+          permissionRequests: updatedPermRequests
+        });
+
+        if (targetPerm.employeeId) {
+          try {
+            const { incidents } = recalculateEmployeeCycleLateness({
+              employeeId: targetPerm.employeeId,
+              cycleFilterFn: null,
+              state: { ...state, requests: updatedRequests, shifts: updatedShifts },
+              payrollCycleId: (targetPerm.reqDate || new Date().toISOString()).slice(0, 7)
+            });
+            const incidentIds = new Set(incidents.map((i) => i.id));
+            updatedLateIncidents = [
+              ...updatedLateIncidents.filter((i) => !incidentIds.has(i.id) && String(i.employeeId) !== String(targetPerm.employeeId)),
+              ...incidents
+            ];
+          } catch (e) {
+            console.error('Error recalculating upon permission approval:', e);
+          }
         }
       }
 
       const updatedState = {
         ...state,
         requests: updatedRequests,
+        permissionRequests: updatedPermRequests,
         shifts: updatedShifts,
         lateIncidents: updatedLateIncidents
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState, { entityType: 'request', entityId: permId });
-      showToast?.(`✅ تم اعتماد الإذن (${compensationType === 'unpaid' ? 'غير مدفوع الأجر / إعفاء فقط' : 'مدفوع الأجر / احتساب ساعات'}) وتعديل البصمة بنجاح`);
+      await apiSubmitRequestDecision({
+        requestId: permId,
+        decision: 'approve',
+        newStatus: approvePatch.status,
+        role: isBranchManager ? 'branch' : authRole,
+        actorRole: isBranchManager ? 'branch' : authRole,
+        actorName,
+        ...(isBranchStageOnly ? { branchApproved: true, branchDecision: 'approved', branchApproverName: actorName } : {}),
+        request: { ...targetPerm, ...approvePatch }
+      }, { keepalive: true }).catch(() => {});
+      if (saveState) {
+        await saveState(
+          updatedState,
+          { entityType: 'request', entityId: permId, employeeId: targetPerm.employeeId, immediate: true, keepalive: true },
+          {
+            requests: updatedRequests,
+            permissionRequests: updatedPermRequests,
+            shifts: updatedShifts,
+            lateIncidents: updatedLateIncidents
+          },
+          { immediate: true, keepalive: true }
+        );
+      }
+      showToast?.(
+        isBranchStageOnly
+          ? '📤 تم تسجيل موافقة الفرع ورفع الإذن إلى الإدارة العليا للاعتماد النهائي'
+          : `✅ تم اعتماد الإذن (${compensationType === 'unpaid' ? 'غير مدفوع الأجر / إعفاء فقط' : 'مدفوع الأجر / احتساب ساعات'}) وتعديل البصمة بنجاح`
+      );
       if (previewReq?.id === permId) {
-        setPreviewReq({ ...previewReq, status: 'approved', adminApproved: true, branchApproved: true, compensationType, isUnpaid: compensationType === 'unpaid' });
+        setPreviewReq({ ...previewReq, ...approvePatch });
       }
     };
 
     const locks = state.orgSettings?.ownerModificationLocks || {};
-    if (locks.lockApprovePermissions || locks.lockApproveRequests) {
+    if (!isBranchManager && (locks.lockApprovePermissions || locks.lockApproveRequests)) {
       executeWithOwnerGuard?.({
         lockKey: locks.lockApprovePermissions ? 'lockApprovePermissions' : 'lockApproveRequests',
         actionTitle: `اعتماد إذن (${targetPerm.employeeName || targetPerm.employeeId})`,
@@ -330,37 +593,73 @@ export default function EmployeePermissionsManagementModule({
   // ── رفض إذن ──
   const handleRejectPermission = async (permId) => {
     const targetPerm = allPermissions.find((p) => p.id === permId);
+    if (isBranchManager && (targetPerm?.submittedByBranchManager || targetPerm?.targetApproval === 'admin_only' || targetPerm?.isExceptional)) {
+      showToast?.('⏳ هذا الطلب بيد الإدارة العليا حالياً ولا يمكن رفضه من الفرع');
+      return;
+    }
+
     const performReject = async () => {
-      const updatedRequests = (state.requests || []).map((r) => {
-        if (r.id === permId) {
-          return {
-            ...r,
+      const nowIso = new Date().toISOString();
+      const actorName = currentEmployee?.name || (isBranchManager ? (currentBranch?.managerName || 'مدير الفرع') : 'الإدارة العليا');
+      const permNeedsAdmin = isDualApprovalRequest({ ...(targetPerm || {}), type: 'permission' }, state) || Boolean(targetPerm?.isExceptional);
+      const isBranchStageOnly = isBranchManager && permNeedsAdmin && !targetPerm?.adminApproved;
+
+      const rejectPatch = isBranchStageOnly
+        ? {
+            status: 'pending_admin',
+            branchApproved: false,
+            branchDecision: 'rejected',
+            branchRejected: true,
+            branchRejectedAt: nowIso,
+            branchRejecterName: actorName,
+            adminApproved: false,
+            updatedAt: nowIso
+          }
+        : {
             status: 'rejected',
             isRejected: true,
             adminApproved: false,
             branchApproved: false,
-            rejectedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
+            rejectedAt: nowIso,
+            rejectedBy: actorName,
+            updatedAt: nowIso
           };
-        }
-        return r;
-      });
+      const updatedRequests = (state.requests || []).map((r) => (r.id === permId ? { ...r, ...rejectPatch } : r));
+      const updatedPermRequests = (state.permissionRequests || []).map((r) => (r.id === permId ? { ...r, ...rejectPatch } : r));
 
       const updatedState = {
         ...state,
-        requests: updatedRequests
+        requests: updatedRequests,
+        permissionRequests: updatedPermRequests
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState, { entityType: 'request', entityId: permId });
-      showToast?.('⚠️ تم رفض طلب الإذن');
+      await apiSubmitRequestDecision({
+        requestId: permId,
+        decision: 'reject',
+        newStatus: rejectPatch.status,
+        role: isBranchManager ? 'branch' : authRole,
+        actorRole: isBranchManager ? 'branch' : authRole,
+        actorName,
+        ...(isBranchStageOnly ? { branchApproved: false } : {}),
+        request: { ...(targetPerm || {}), ...rejectPatch }
+      }, { keepalive: true }).catch(() => {});
+      if (saveState) {
+        await saveState(
+          updatedState,
+          { entityType: 'request', entityId: permId, immediate: true, keepalive: true },
+          { requests: updatedRequests, permissionRequests: updatedPermRequests },
+          { immediate: true, keepalive: true }
+        );
+      }
+      showToast?.(isBranchStageOnly ? '📤 تم تسجيل عدم موافقة الفرع ورفع القرار للإدارة العليا' : '⚠️ تم رفض طلب الإذن');
       if (previewReq?.id === permId) {
-        setPreviewReq({ ...previewReq, status: 'rejected', isRejected: true });
+        setPreviewReq({ ...previewReq, ...rejectPatch });
       }
     };
 
     const locks = state.orgSettings?.ownerModificationLocks || {};
-    if (locks.lockRejectRequests) {
+    if (!isBranchManager && locks.lockRejectRequests) {
       executeWithOwnerGuard?.({
         lockKey: 'lockRejectRequests',
         actionTitle: `رفض إذن (${targetPerm?.employeeName || permId})`,
@@ -373,9 +672,314 @@ export default function EmployeePermissionsManagementModule({
     await performReject();
   };
 
-  // ── إصدار إذن استثنائي ──
+  // ── محاكاة فورية غير تدميرية للأثر المالي واللائحي قبل الإلغاء أو إعادة التفعيل ──
+  const cancelSimulation = useMemo(() => {
+    if (!cancelModalPerm) return null;
+    return simulatePermissionActionImpact({
+      perm: cancelModalPerm,
+      state,
+      actionType: 'cancel',
+      mode: cancelMode
+    });
+  }, [cancelModalPerm, cancelMode, state]);
+
+  const reactivateSimulation = useMemo(() => {
+    if (!reactivateModalPerm) return null;
+    return simulatePermissionActionImpact({
+      perm: reactivateModalPerm,
+      state,
+      actionType: 'reactivate',
+      mode: reactivateMode
+    });
+  }, [reactivateModalPerm, reactivateMode, state]);
+
+  // ── رصد الأذونات الملغاة المعلقة التي لم تنعكس آثارها بالكامل على البصمات أو التأخيرات (تنظيف ذاتي آمن) ──
+  const staleCancelledPermissions = useMemo(() => {
+    return allPermissions.filter((p) => {
+      if (!p || (p.status !== 'cancelled' && !p.isCancelled)) return false;
+      const empIdStr = String(p.employeeId || '');
+      const empCodeStr = String(p.employeeCode || p.empObj?.code || '');
+      const pDate = String(p.reqDate || p.date || '').slice(0, 10);
+      if (!pDate) return false;
+      const isSameEmp = (itemEmpId, itemEmpCode) =>
+        (itemEmpId && (String(itemEmpId) === empIdStr || (empCodeStr && String(itemEmpId) === empCodeStr))) ||
+        (itemEmpCode && (String(itemEmpCode) === empIdStr || (empCodeStr && String(itemEmpCode) === empCodeStr)));
+
+      const hasStaleShift = (state.shifts || []).some(
+        (s) => s && isSameEmp(s.employeeId, s.employeeCode) && String(s.date || '').slice(0, 10) === pDate &&
+          (s.hasApprovedPermission === true || (parseFloat(s.permissionHours) || 0) > 0 || String(s.notes || '').includes('⏰ تم اعتماد'))
+      );
+      const hasStaleInc = (state.lateIncidents || []).some(
+        (inc) => inc && isSameEmp(inc.employeeId, inc.employeeCode) && String(inc.date || '').slice(0, 10) === pDate &&
+          (inc.status === 'approved_permission_exempt' || inc.waiverSource === 'system_permission')
+      );
+      return hasStaleShift || hasStaleInc;
+    });
+  }, [allPermissions, state.shifts, state.lateIncidents]);
+
+  const handleHealStaleCancelledPermissions = async () => {
+    if (!canCancelPermission || staleCancelledPermissions.length === 0 || isHealingStale) return;
+    setIsHealingStale(true);
+    try {
+      const actorName = currentEmployee?.name || (authRole === 'owner' ? 'المالك والمدير العام' : 'الإدارة العليا');
+      let workingState = { ...state };
+      for (const stalePerm of staleCancelledPermissions) {
+        const mode = stalePerm.cancellationMode === 'hours_only' ? 'hours_only' : 'full_recalc';
+        workingState = revokePermissionEffectsAndRecalculate({
+          perm: stalePerm,
+          state: workingState,
+          actorName,
+          reason: stalePerm.cancellationReason || 'تنظيف ومزامنة إذن ملغى وإعادة احتساب البصمة ولائحة التأخير',
+          cancellationMode: mode
+        });
+      }
+      if (setState) setState(workingState);
+      if (saveState) {
+        await saveState(
+          workingState,
+          { entityType: 'shift', immediate: true, keepalive: true },
+          {
+            requests: workingState.requests,
+            permissionRequests: workingState.permissionRequests,
+            permissions: workingState.permissions,
+            shifts: workingState.shifts,
+            lateIncidents: workingState.lateIncidents
+          },
+          { immediate: true, keepalive: true }
+        );
+      }
+      showToast?.(`🔧 تم تصحيح ومزامنة ${staleCancelledPermissions.length} إذن ملغى وإعادة احتساب البصمات ولائحة التأخير بنجاح`);
+    } catch (err) {
+      console.error('Heal stale cancelled permissions error:', err);
+      showToast?.('❌ تعذر إتمام المزامنة التلقائية');
+    } finally {
+      setIsHealingStale(false);
+    }
+  };
+
+  // ── فتح نافذة إلغاء الإذن بخيارات الإلغاء الذكية ──
+  const handleCancelPermission = (permId) => {
+    if (!canCancelPermission) return;
+    const targetPerm = allPermissions.find((p) => String(p.id) === String(permId));
+    if (!targetPerm || targetPerm.status === 'cancelled' || targetPerm.isCancelled) return;
+    setCancelMode('full_recalc');
+    setCancelReason('');
+    setCancelModalPerm(targetPerm);
+  };
+
+  const executeCancelPermission = async () => {
+    if (!canCancelPermission || !cancelModalPerm || cancelSubmitting) return;
+    const targetPerm = cancelModalPerm;
+    const selectedMode = cancelMode;
+    const effectiveWaiveLateness = selectedMode === 'hours_only' && targetPerm.permType !== 'early';
+    const actorName = currentEmployee?.name || (authRole === 'owner' ? 'المالك والمدير العام' : 'الإدارة العليا');
+    const resolvedReason = cancelReason.trim() || (
+      effectiveWaiveLateness
+        ? 'تم إلغاء ساعات الإذن فقط دون التأثير على لائحة التأخيرات'
+        : 'تم إلغاء الإذن من الإدارة وإعادة مقارنة بصمة الدخول بالجدول الشهري واحتساب لائحة التأخير والرواتب'
+    );
+
+    const performCancel = async () => {
+      setCancelSubmitting(true);
+      try {
+        const updatedState = revokePermissionEffectsAndRecalculate({
+          perm: targetPerm,
+          state,
+          actorName,
+          reason: resolvedReason,
+          cancellationMode: selectedMode
+        });
+
+        if (setState) setState(updatedState);
+
+        const updatedPermRecord =
+          (updatedState.requests || []).find((r) => r && String(r.id) === String(targetPerm.id)) ||
+          (updatedState.permissionRequests || []).find((r) => r && String(r.id) === String(targetPerm.id)) ||
+          {
+            ...targetPerm,
+            status: 'cancelled',
+            isCancelled: true,
+            adminApproved: false,
+            branchApproved: false,
+            cancellationMode: selectedMode,
+            waiveLatePenaltyOnCancel: effectiveWaiveLateness,
+            cancellationReason: resolvedReason
+          };
+
+        await apiSubmitRequestDecision({
+          requestId: targetPerm.id,
+          decision: 'cancel',
+          newStatus: 'cancelled',
+          role: authRole,
+          actorRole: authRole,
+          actorName,
+          reason: resolvedReason,
+          comment: resolvedReason,
+          cancellationMode: selectedMode,
+          request: updatedPermRecord
+        }, { keepalive: true }).catch((err) => console.warn('apiSubmitRequestDecision cancel error:', err));
+
+        if (saveState) {
+          await saveState(
+            updatedState,
+            { entityType: 'request', entityId: targetPerm.id, employeeId: targetPerm.employeeId, immediate: true, keepalive: true },
+            {
+              requests: updatedState.requests,
+              permissionRequests: updatedState.permissionRequests,
+              permissions: updatedState.permissions,
+              shifts: updatedState.shifts,
+              lateIncidents: updatedState.lateIncidents
+            },
+            { immediate: true, keepalive: true }
+          );
+        }
+
+        showToast?.(
+          effectiveWaiveLateness
+            ? '🚫 تم إلغاء ساعات الإذن فقط مع الإبقاء على الإعفاء من لائحة التأخيرات'
+            : '🚫 تم إلغاء الإذن وإعادة مقارنة البصمة بالجدول واحتساب لائحة التأخير والرواتب بنجاح'
+        );
+
+        if (previewReq?.id === targetPerm.id) {
+          setPreviewReq({ ...previewReq, ...updatedPermRecord });
+        }
+        setCancelModalPerm(null);
+      } finally {
+        setCancelSubmitting(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (locks.lockApprovePermissions || locks.lockRejectRequests) {
+      executeWithOwnerGuard?.({
+        lockKey: locks.lockApprovePermissions ? 'lockApprovePermissions' : 'lockRejectRequests',
+        actionTitle: `إلغاء إذن موظف (${targetPerm.employeeName || targetPerm.employeeId})`,
+        actionDetails: `تاريخ الإذن: ${targetPerm.reqDate || '—'} · الخيار: ${effectiveWaiveLateness ? 'ساعات فقط' : 'تأثير كامل على اللائحة والرواتب'}`,
+        onExecute: performCancel
+      });
+      return;
+    }
+
+    await performCancel();
+  };
+
+  // ── فتح نافذة إعادة تفعيل الإذن الملغى ──
+  const handleReactivatePermission = (permId) => {
+    if (!canCancelPermission) return;
+    const targetPerm = allPermissions.find((p) => String(p.id) === String(permId));
+    if (!targetPerm || (targetPerm.status !== 'cancelled' && !targetPerm.isCancelled)) return;
+    setReactivateMode(targetPerm.compensationType === 'unpaid' || targetPerm.isUnpaid ? 'unpaid' : 'paid');
+    setReactivateReason('');
+    setReactivateModalPerm(targetPerm);
+  };
+
+  const executeReactivatePermission = async () => {
+    if (!canCancelPermission || !reactivateModalPerm || reactivateSubmitting) return;
+    const targetPerm = reactivateModalPerm;
+    const selectedMode = reactivateMode;
+    const actorName = currentEmployee?.name || (authRole === 'owner' ? 'المالك والمدير العام' : 'الإدارة العليا');
+    const resolvedReason = reactivateReason.trim() || (
+      selectedMode === 'paid'
+        ? 'إعادة تفعيل الإذن كإذن مدفوع الأجر وإسقاط أي جزاء لائحة تأخير'
+        : 'إعادة تفعيل الإذن كإذن غير مدفوع الأجر وإسقاط أي جزاء لائحة تأخير'
+    );
+
+    const performReactivate = async () => {
+      setReactivateSubmitting(true);
+      try {
+        const updatedState = reactivatePermissionEffectsAndRecalculate({
+          perm: targetPerm,
+          state,
+          actorName,
+          reactivationMode: selectedMode,
+          reason: resolvedReason,
+          forceExceptionalOnQuota: true
+        });
+
+        if (setState) setState(updatedState);
+
+        const updatedPermRecord =
+          (updatedState.requests || []).find((r) => r && String(r.id) === String(targetPerm.id)) ||
+          (updatedState.permissionRequests || []).find((r) => r && String(r.id) === String(targetPerm.id)) ||
+          {
+            ...targetPerm,
+            status: 'approved',
+            isCancelled: false,
+            adminApproved: true,
+            branchApproved: true,
+            compensationType: selectedMode,
+            reactivationMode: selectedMode,
+            isPaid: selectedMode === 'paid',
+            isUnpaid: selectedMode === 'unpaid',
+            isReactivated: true
+          };
+
+        await apiSubmitRequestDecision({
+          requestId: targetPerm.id,
+          decision: 'reactivate',
+          newStatus: 'approved',
+          role: authRole,
+          actorRole: authRole,
+          actorName,
+          reason: resolvedReason,
+          comment: resolvedReason,
+          reactivationMode: selectedMode,
+          compensationType: selectedMode,
+          request: updatedPermRecord
+        }, { keepalive: true }).catch((err) => console.warn('apiSubmitRequestDecision reactivate error:', err));
+
+        if (saveState) {
+          await saveState(
+            updatedState,
+            { entityType: 'request', entityId: targetPerm.id, employeeId: targetPerm.employeeId, immediate: true, keepalive: true },
+            {
+              requests: updatedState.requests,
+              permissionRequests: updatedState.permissionRequests,
+              permissions: updatedState.permissions,
+              adjustments: updatedState.adjustments,
+              shifts: updatedState.shifts,
+              lateIncidents: updatedState.lateIncidents
+            },
+            { immediate: true, keepalive: true }
+          );
+        }
+
+        showToast?.(
+          selectedMode === 'paid'
+            ? '🔄 تم إعادة تفعيل الإذن (مدفوع الأجر) واحتساب ساعاته وإسقاط جزاء التأخير بنجاح'
+            : '🔄 تم إعادة تفعيل الإذن (غير مدفوع الأجر) وإسقاط جزاء التأخير دون احتساب ساعاته بنجاح'
+        );
+
+        if (previewReq?.id === targetPerm.id) {
+          setPreviewReq({ ...previewReq, ...updatedPermRecord });
+        }
+        setReactivateModalPerm(null);
+      } finally {
+        setReactivateSubmitting(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (locks.lockApprovePermissions || locks.lockApproveRequests) {
+      executeWithOwnerGuard?.({
+        lockKey: locks.lockApprovePermissions ? 'lockApprovePermissions' : 'lockApproveRequests',
+        actionTitle: `إعادة تفعيل إذن (${targetPerm.employeeName || targetPerm.employeeId})`,
+        actionDetails: `تاريخ الإذن: ${targetPerm.reqDate || '—'} · النوع: ${selectedMode === 'paid' ? 'مدفوع الأجر' : 'غير مدفوع الأجر'}`,
+        onExecute: performReactivate
+      });
+      return;
+    }
+
+    await performReactivate();
+  };
+
+  // ── إصدار إذن استثنائي (حصراً لمدير الفرع أو الإدارة العليا) ──
   const handleCreateExceptionalPermission = async (e) => {
     e.preventDefault();
+    if (!canIssueExceptional) {
+      showToast?.('⛔ غير مصرح: إصدار الإذن الاستثنائي متاح لمدير الفرع والإدارة العليا فقط');
+      return;
+    }
     if (!excEmpId) {
       showToast?.('⚠️ يرجى اختيار الموظف أولاً');
       return;
@@ -391,6 +995,8 @@ export default function EmployeePermissionsManagementModule({
       const durObj = computeDurationObj(excStartTime, excEndTime);
       const isAdmin = authRole === 'admin' || authRole === 'owner';
 
+      const nowExcIso = new Date().toISOString();
+      const creatorName = currentEmployee ? currentEmployee.name : (isAdmin ? 'الإدارة العليا' : (currentBranch?.managerName || (currentBranch?.name ? `مدير فرع ${currentBranch.name}` : 'مدير الفرع')));
       const newExcPerm = {
         id: 'perm_exc_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
         employeeId: emp.id,
@@ -410,15 +1016,32 @@ export default function EmployeePermissionsManagementModule({
         durationText: durObj.text,
         reason: `[إذن استثنائي]: ${excReason.trim() || (isAdmin ? 'تم المنح كإذن استثنائي من الإدارة العليا' : 'طلب إذن استثنائي مرفوع من مدير الفرع')}`,
         isExceptional: true,
+        actorRole: authRole,
+        issuedByRole: authRole,
         targetApproval: 'admin_only',
-        status: isAdmin ? 'approved' : 'pending',
+        status: isAdmin ? 'approved' : 'pending_admin',
         adminApproved: isAdmin ? true : false,
         branchApproved: true,
-        createdBy: currentEmployee ? currentEmployee.name : (isAdmin ? 'الإدارة العليا' : (currentBranch?.name ? `مدير فرع ${currentBranch.name}` : 'مدير الفرع')),
-        createdAt: new Date().toISOString()
+        submittedByBranchManager: !isAdmin,
+        ...(isAdmin
+          ? {
+            approvedAt: nowExcIso,
+            approvedBy: creatorName,
+            branchAutoApprovedByAdmin: true
+          }
+          : {
+            branchSubmittedAt: nowExcIso,
+            branchApprovedAt: nowExcIso,
+            branchApproverName: creatorName,
+            branchApproverRole: 'مدير فرع',
+            branchApproverId: currentEmployee?.id || currentBranch?.managerId || null
+          }),
+        createdBy: creatorName,
+        createdAt: nowExcIso
       };
 
       const updatedRequests = [newExcPerm, ...(state.requests || [])];
+      const updatedPermRequests = [newExcPerm, ...(state.permissionRequests || [])];
 
       const performCreateExceptional = async () => {
         if (isAdmin) {
@@ -449,23 +1072,49 @@ export default function EmployeePermissionsManagementModule({
           const updatedState = {
             ...state,
             requests: updatedRequests,
+            permissionRequests: updatedPermRequests,
             shifts: updatedShifts,
             lateIncidents: updatedLateIncidents
           };
 
           if (setState) setState(updatedState);
-          if (saveState) await saveState(updatedState);
+          if (saveState) {
+            await saveState(
+              updatedState,
+              { entityType: 'request', entityId: newExcPerm.id, employeeId: emp.id, immediate: true, keepalive: true },
+              {
+                requests: updatedRequests,
+                permissionRequests: updatedPermRequests,
+                shifts: updatedShifts,
+                lateIncidents: updatedLateIncidents
+              },
+              { immediate: true, keepalive: true }
+            );
+          }
 
           showToast?.(`✅ تم إصدار واعتماد الإذن الاستثنائي للموظف (${emp.name}) وتعديل بصمته فورياً`);
         } else {
           // عند طلبه من مدير الفرع، يتم حفظه كطلب معلق بانتظار موافقة واعتماد الإدارة العليا
+          const submitRes = await apiSubmitRequestAtomic(newExcPerm).catch((err) => ({ success: false, error: err?.message }));
+          if (submitRes && submitRes.success === false) {
+            showToast?.(`⛔ تعذر رفع الإذن الاستثنائي للخادم: ${submitRes.error || 'تحقق من صلاحية الحساب'}`);
+            return;
+          }
           const updatedState = {
             ...state,
-            requests: updatedRequests
+            requests: updatedRequests,
+            permissionRequests: updatedPermRequests
           };
 
           if (setState) setState(updatedState);
-          if (saveState) await saveState(updatedState);
+          if (saveState) {
+            await saveState(
+              updatedState,
+              { entityType: 'request', entityId: newExcPerm.id, employeeId: emp.id, immediate: true, keepalive: true },
+              { requests: updatedRequests, permissionRequests: updatedPermRequests },
+              { immediate: true, keepalive: true }
+            );
+          }
 
           showToast?.(`⏳ تم إرسال طلب الإذن الاستثنائي للموظف (${emp.name}) إلى الإدارة العليا للاعتماد`);
 
@@ -522,27 +1171,54 @@ export default function EmployeePermissionsManagementModule({
         </div>
 
         <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn btn-start"
-            onClick={() => setShowExceptionalModal(true)}
-            style={{
-              background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
-              color: '#fff',
-              border: 'none',
-              padding: '10px 18px',
-              borderRadius: '10px',
-              fontWeight: 800,
-              fontSize: '13.5px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              boxShadow: '0 4px 12px rgba(13, 148, 136, 0.25)',
-              cursor: 'pointer'
-            }}
-          >
-            <span>✨</span> إصدار إذن استثنائي لموظف
-          </button>
+          {canCancelPermission && staleCancelledPermissions.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={isHealingStale}
+              onClick={handleHealStaleCancelledPermissions}
+              title="تصحيح الأذونات الملغاة سابقاً وإعادة احتساب بصماتها ولائحة التأخير"
+              style={{
+                background: '#fef3c7',
+                color: '#92400e',
+                border: '1px solid #f59e0b',
+                padding: '10px 14px',
+                borderRadius: '10px',
+                fontWeight: 800,
+                fontSize: '12.5px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                cursor: 'pointer'
+              }}
+            >
+              <span>🔧</span>
+              {isHealingStale ? 'جاري المزامنة...' : `مزامنة ${staleCancelledPermissions.length} إذن ملغى معلّق`}
+            </button>
+          )}
+          {canIssueExceptional && (
+            <button
+              type="button"
+              className="btn btn-start"
+              onClick={() => setShowExceptionalModal(true)}
+              style={{
+                background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)',
+                color: '#fff',
+                border: 'none',
+                padding: '10px 18px',
+                borderRadius: '10px',
+                fontWeight: 800,
+                fontSize: '13.5px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                boxShadow: '0 4px 12px rgba(13, 148, 136, 0.25)',
+                cursor: 'pointer'
+              }}
+            >
+              <span>✨</span> إصدار إذن استثنائي لموظف
+            </button>
+          )}
         </div>
       </div>
 
@@ -672,13 +1348,16 @@ export default function EmployeePermissionsManagementModule({
       {/* ── Filters & Search Toolbar ── */}
       <div style={{ background: 'var(--surface)', padding: '16px', borderRadius: '14px', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-          <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <input
               type="month"
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
               style={{ padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontWeight: 700, fontSize: '13px' }}
             />
+            <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#0f766e', background: 'rgba(13, 148, 136, 0.08)', border: '1px solid rgba(13, 148, 136, 0.25)', padding: '6px 10px', borderRadius: '8px' }}>
+              🗓️ الدورة: {activeCycleRange.startDate} ➔ {activeCycleRange.endDate}
+            </span>
           </div>
 
           {!isBranchManager && (
@@ -714,6 +1393,7 @@ export default function EmployeePermissionsManagementModule({
             <option value="pending">⏳ قيد الانتظار</option>
             <option value="approved">✅ معتمد</option>
             <option value="rejected">❌ مرفوض</option>
+            <option value="cancelled">🚫 ملغى</option>
             <option value="exceptional">🌟 أذونات استثنائية</option>
           </select>
 
@@ -762,22 +1442,26 @@ export default function EmployeePermissionsManagementModule({
                 <tr>
                   <td colSpan={10} style={{ padding: '40px', textAlign: 'center', color: 'var(--muted)' }}>
                     <div style={{ fontSize: '32px', marginBottom: '8px' }}>⏰</div>
-                    لا توجد أذونات مسجلة مطابقة لمعايير البحث الحالية في شهر {selectedMonth}.
+                    لا توجد أذونات مسجلة مطابقة لمعايير البحث الحالية في دورة {selectedMonth} ({activeCycleRange.startDate} ➔ {activeCycleRange.endDate}).
                   </td>
                 </tr>
               ) : (
                 filteredPermissions.map((perm, idx) => {
-                  const usedCount = employeeUsageMap.get(String(perm.employeeId)) || 0;
-                  const isApproved = perm.status === 'approved' || perm.adminApproved;
-                  const isPending = perm.status === 'pending' && !perm.adminApproved;
-                  const isRejected = perm.status === 'rejected' || perm.isRejected;
+                  const usedCount = employeeUsageMap.get(String(perm.empObj?.id || perm.employeeId || perm.employeeCode || '')) || 0;
+                  const isCancelled = perm.status === 'cancelled' || perm.isCancelled === true;
+                  const isRejected = !isCancelled && (perm.status === 'rejected' || perm.isRejected);
+                  const isApproved = !isCancelled && !isRejected && (perm.status === 'approved' || perm.adminApproved);
+                  const isPending = !isCancelled && !isRejected && !isApproved && (!perm.status || perm.status === 'pending' || perm.status === 'pending_admin');
+                  const isBranchStagePending = isBranchManager && isPending && !perm.branchApproved && !perm.submittedByBranchManager && perm.targetApproval !== 'admin_only' && !perm.isExceptional;
+                  const isAwaitingHigherMgmt = isPending && (perm.status === 'pending_admin' || perm.branchApproved || perm.submittedByBranchManager || perm.targetApproval === 'admin_only' || perm.isExceptional);
 
                   return (
                     <tr
                       key={perm.id || idx}
                       style={{
                         borderBottom: '1px solid var(--border)',
-                        background: perm.isExceptional ? 'rgba(147, 51, 234, 0.03)' : 'transparent',
+                        background: isCancelled ? 'rgba(239, 68, 68, 0.04)' : (perm.isExceptional ? 'rgba(147, 51, 234, 0.03)' : 'transparent'),
+                        opacity: isCancelled ? 0.78 : 1,
                         transition: 'background 0.15s'
                       }}
                     >
@@ -832,15 +1516,20 @@ export default function EmployeePermissionsManagementModule({
                         {isApproved && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
                             <span style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#047857', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 700 }}>
-                              ✅ معتمد ومعدل بالبصمة
+                              {perm.isReactivated ? '🔄 مُعاد تفعيله ومعدل بالبصمة' : '✅ معتمد ومعدل بالبصمة'}
                             </span>
                             {(perm.compensationType === 'unpaid' || perm.isUnpaid) ? (
                               <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                                🚫 إعفاء فقط (غير مدفوع)
+                                🚫 غير مدفوع الأجر (إعفاء تأخير فقط)
                               </span>
                             ) : (
                               <span style={{ background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                                💵 مدفوع الأجر
+                                💵 مدفوع الأجر (ساعات + إعفاء تأخير)
+                              </span>
+                            )}
+                            {perm.reactivatedAsExceptionalOverride && (
+                              <span style={{ background: '#f3e8ff', color: '#7e22ce', border: '1px solid #d8b4fe', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
+                                🌟 استثناء إداري (تجاوز الرصيد)
                               </span>
                             )}
                           </div>
@@ -855,19 +1544,41 @@ export default function EmployeePermissionsManagementModule({
                             ❌ مرفوض
                           </span>
                         )}
+                        {isCancelled && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
+                            <span style={{ background: 'rgba(100, 116, 139, 0.16)', color: '#475569', border: '1px solid rgba(100, 116, 139, 0.35)', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 800 }}>
+                              {perm.cancellationMode === 'hours_only' && perm.permType !== 'early'
+                                ? '🚫 ملغى (خصم ساعات فقط)'
+                                : '🚫 ملغى (أُعيد احتسابه بالكامل)'}
+                            </span>
+                            <span style={{
+                              background: (perm.cancellationMode === 'hours_only' && perm.permType !== 'early') ? '#eef2ff' : '#fef2f2',
+                              color: (perm.cancellationMode === 'hours_only' && perm.permType !== 'early') ? '#4338ca' : '#b91c1c',
+                              border: `1px solid ${(perm.cancellationMode === 'hours_only' && perm.permType !== 'early') ? '#c7d2fe' : '#fecaca'}`,
+                              padding: '1px 6px',
+                              borderRadius: '4px',
+                              fontSize: '10px',
+                              fontWeight: 700
+                            }}>
+                              {(perm.cancellationMode === 'hours_only' && perm.permType !== 'early')
+                                ? '🛡️ معفى من لائحة التأخير'
+                                : '⚖️ خاضع للائحة التأخير والرواتب'}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '12px 14px', textAlign: 'center' }}>
                         <div style={{ display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' }}>
                           <button
                             type="button"
                             className="btn btn-ghost"
-                            onClick={() => setPreviewReq(perm)}
+                            onClick={() => openPermPreview(perm)}
                             title="معاينة تفاصيل الإذن في نافذة منبثقة"
                             style={{ padding: '4px 8px', fontSize: '12px', background: 'var(--background)', border: '1px solid var(--border)' }}
                           >
                             👁️ معاينة
                           </button>
-                          {isPending && (
+                          {isPending && !isBranchManager && (
                             <>
                               <button
                                 type="button"
@@ -898,6 +1609,55 @@ export default function EmployeePermissionsManagementModule({
                               </button>
                             </>
                           )}
+                          {isBranchStagePending && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-start"
+                                onClick={() => handleApprovePermission(perm.id, perm.compensationType || 'paid')}
+                                title="موافقة الفرع ورفع الإذن إلى الإدارة العليا للاعتماد النهائي"
+                                style={{ padding: '4px 8px', fontSize: '11px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 'bold' }}
+                              >
+                                📤 موافقة الفرع ورفع للإدارة
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={() => handleRejectPermission(perm.id)}
+                                title="عدم موافقة الفرع ورفع القرار للإدارة"
+                                style={{ padding: '4px 8px', fontSize: '11px', background: '#f97316', color: '#fff', border: 'none', borderRadius: '6px' }}
+                              >
+                                👎 رفض بالفرع
+                              </button>
+                            </>
+                          )}
+                          {isBranchManager && isAwaitingHigherMgmt && (
+                            <span style={{ padding: '4px 8px', fontSize: '11px', background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', borderRadius: '6px', fontWeight: 700 }}>
+                              🟡 بانتظار الإدارة العليا
+                            </span>
+                          )}
+                          {canCancelPermission && !isCancelled && !isRejected && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              onClick={() => handleCancelPermission(perm.id)}
+                              title="فتح خيارات إلغاء الإذن (ساعات فقط أو تطبيق لائحة التأخير والرواتب)"
+                              style={{ padding: '4px 8px', fontSize: '11px', background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '6px', fontWeight: 800 }}
+                            >
+                              🚫 إلغاء الإذن
+                            </button>
+                          )}
+                          {canCancelPermission && isCancelled && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              onClick={() => handleReactivatePermission(perm.id)}
+                              title="إعادة تفعيل الإذن الملغى (مدفوع أو غير مدفوع الأجر مع إسقاط جزاء التأخير)"
+                              style={{ padding: '4px 8px', fontSize: '11px', background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', borderRadius: '6px', fontWeight: 800 }}
+                            >
+                              🔄 إعادة تفعيل
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -912,7 +1672,7 @@ export default function EmployeePermissionsManagementModule({
       {/* ── Modal: معاينة تفاصيل الإذن في نافذة منبثقة ── */}
       {previewReq && (
         <div className="modal-overlay" onClick={() => setPreviewReq(null)} style={{ zIndex: 1100 }}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '680px', width: '92%', maxHeight: '90vh', overflowY: 'auto', padding: '24px', borderRadius: '16px', border: '1px solid var(--border)' }}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '880px', width: '95%', maxHeight: '92vh', overflowY: 'auto', padding: '24px', borderRadius: '16px', border: '1px solid var(--border)' }}>
             
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', borderBottom: '2px solid var(--border)', paddingBottom: '12px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -1005,14 +1765,84 @@ export default function EmployeePermissionsManagementModule({
             </div>
 
             {/* Punch & Lateness Sync Info */}
-            <div style={{ background: 'rgba(16, 185, 129, 0.06)', border: '1px solid rgba(16, 185, 129, 0.2)', padding: '12px 14px', borderRadius: '10px', marginBottom: '20px' }}>
+            <div style={{ background: 'rgba(16, 185, 129, 0.06)', border: '1px solid rgba(16, 185, 129, 0.2)', padding: '12px 14px', borderRadius: '10px', marginBottom: '16px' }}>
               <div style={{ fontSize: '12.5px', color: '#065f46', fontWeight: 700 }}>
                 💡 الأثر التلقائي على النظام:
               </div>
               <div style={{ fontSize: '12px', color: '#047857', marginTop: '4px' }}>
-                عند اعتماد هذا الإذن، يتم تلقائياً تعديل بصمة يوم {previewReq.reqDate} باحتساب ساعات الإذن وإلغاء أي خصم لائحي ناتج عن التأخير أو الانصراف المبكر بنسبة 100%.
+                عند اعتماد هذا الإذن، يتم تلقائياً تعديل بصمة يوم {previewReq.reqDate} باحتساب ساعات الإذن (في النمط المدفوع) وإسقاط أي خصم لائحي ناتج عن التأخير بنسبة 100%.
               </div>
             </div>
+
+            {/* جدول الأذونات السابقة خلال الدورة + التحكم بنوع احتساب الساعات (للمالك والإدارة العليا فقط) */}
+            <PermissionCycleHistoryAndControls
+              req={previewReq}
+              employee={previewReq.empObj || (state.employees || []).find((e) => String(e.id) === String(previewReq.employeeId))}
+              state={state}
+              canEditCompensation={!isBranchManager}
+              selectedCompensation={previewPermComp}
+              onSelectCompensation={setPreviewPermComp}
+              onSaveCompensation={handleSavePermCompInPreview}
+              isSaving={isSavingPermComp}
+              isCycleFrozen={isPayrollMonthFrozen(getPayrollMonthForDate(String(previewReq.reqDate || previewReq.date || '').slice(0, 10), state?.orgSettings), state?.orgSettings) && authRole !== 'owner'}
+            />
+
+            {/* Genius #4: Permission Lifecycle Timeline */}
+            {(() => {
+              const timelineEvents = Array.isArray(previewReq.actionHistory) && previewReq.actionHistory.length > 0
+                ? previewReq.actionHistory
+                : [
+                  ...(previewReq.createdAt ? [{ action: 'created', actor: previewReq.createdBy || previewReq.employeeName || 'الموظف', at: previewReq.createdAt, reason: previewReq.reason || 'إنشاء طلب الإذن' }] : []),
+                  ...(previewReq.approvedAt ? [{ action: 'approved', mode: previewReq.compensationType || 'paid', actor: previewReq.approvedBy || 'الإدارة العليا', at: previewReq.approvedAt, reason: 'اعتماد الإذن وتطبيقه على البصمة' }] : []),
+                  ...(previewReq.cancelledAt ? [{ action: 'cancelled', mode: previewReq.cancellationMode || 'full_recalc', actor: previewReq.cancelledBy || 'الإدارة العليا', at: previewReq.cancelledAt, reason: previewReq.cancellationReason }] : []),
+                  ...(previewReq.reactivatedAt ? [{ action: 'reactivated', mode: previewReq.reactivationMode || previewReq.compensationType || 'paid', actor: previewReq.reactivatedBy || 'الإدارة العليا', at: previewReq.reactivatedAt, reason: previewReq.reactivationReason }] : [])
+                ];
+
+              if (timelineEvents.length === 0) return null;
+              return (
+                <div style={{ background: 'var(--background)', border: '1px solid var(--border)', borderRadius: '12px', padding: '14px 16px', marginBottom: '18px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 800, color: 'var(--primary-dark)', marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span>🕒</span> السجل الزمني لتحولات الإذن (Audit Lifecycle)
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {timelineEvents.map((ev, eIdx) => {
+                      const icon = ev.action === 'cancelled'
+                        ? '🚫'
+                        : (ev.action === 'reactivated'
+                          ? '🔄'
+                          : (ev.action === 'compensation_changed'
+                            ? '💰'
+                            : (ev.action === 'approved' ? '✅' : '📝')));
+                      const title = ev.action === 'cancelled'
+                        ? (ev.mode === 'hours_only' && ev.effectiveWaiveLateness !== false ? 'إلغاء ساعات فقط (إعفاء التأخير محفوظ)' : 'إلغاء كامل وإعادة احتساب اللائحة والرواتب')
+                        : ev.action === 'reactivated'
+                          ? `إعادة تفعيل (${ev.mode === 'unpaid' ? 'غير مدفوع الأجر - إعفاء فقط' : 'مدفوع الأجر - ساعات + إعفاء'})`
+                          : ev.action === 'compensation_changed'
+                            ? `تحويل الاحتساب المالي (${ev.toMode === 'unpaid' ? 'غير مدفوع الأجر' : 'مدفوع الأجر'})`
+                            : ev.action === 'approved'
+                              ? `اعتماد الإذن (${ev.mode === 'unpaid' ? 'غير مدفوع' : 'مدفوع'})`
+                              : 'تقديم الإذن';
+                      return (
+                        <div key={eIdx} style={{ display: 'flex', gap: '10px', alignItems: 'flex-start', background: '#fff', border: '1px solid var(--border)', padding: '8px 10px', borderRadius: '8px' }}>
+                          <span style={{ fontSize: '16px' }}>{icon}</span>
+                          <div style={{ flex: 1 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                              <strong style={{ fontSize: '12.5px', color: 'var(--text)' }}>{title}</strong>
+                              <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
+                                {ev.at ? new Date(ev.at).toLocaleString('ar-EG') : '—'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '11.5px', color: 'var(--muted)', marginTop: '2px' }}>
+                              بواسطة: <strong>{ev.actor || 'الإدارة'}</strong>{ev.reason ? ` · ${ev.reason}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Actions */}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap' }}>
@@ -1024,35 +1854,83 @@ export default function EmployeePermissionsManagementModule({
               >
                 إغلاق
               </button>
-              {(!previewReq.status || previewReq.status === 'pending') && (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => handleRejectPermission(previewReq.id)}
-                    style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca', fontWeight: 800, padding: '8px 16px' }}
-                  >
-                    ❌ رفض الإذن
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-start"
-                    onClick={() => handleApprovePermission(previewReq.id, 'unpaid')}
-                    style={{ background: '#f59e0b', color: '#fff', border: 'none', fontWeight: 800, padding: '8px 16px' }}
-                    title="إعفاء من وقوعات وجزاء التأخير فقط دون احتساب ساعات عمل إضافية"
-                  >
-                    ⚠️ اعتماد بدون أجر (إعفاء فقط)
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-start"
-                    onClick={() => handleApprovePermission(previewReq.id, 'paid')}
-                    style={{ background: '#10b981', color: '#fff', border: 'none', fontWeight: 800, padding: '8px 20px' }}
-                    title="احتساب ساعات الإذن ضمن ساعات العمل وصرف أجرها بالمرتب"
-                  >
-                    ✅ اعتماد مدفوع الأجر
-                  </button>
-                </>
+              {canCancelPermission && (previewReq.status === 'cancelled' || previewReq.isCancelled) && (
+                <button
+                  type="button"
+                  className="btn btn-start"
+                  onClick={() => handleReactivatePermission(previewReq.id)}
+                  style={{ background: '#10b981', color: '#fff', border: 'none', fontWeight: 800, padding: '8px 18px', borderRadius: '8px' }}
+                >
+                  🔄 إعادة تفعيل الإذن
+                </button>
+              )}
+              {canCancelPermission && previewReq.status !== 'cancelled' && !previewReq.isCancelled && previewReq.status !== 'rejected' && !previewReq.isRejected && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => handleCancelPermission(previewReq.id)}
+                  style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca', fontWeight: 800, padding: '8px 16px' }}
+                >
+                  🚫 إلغاء الإذن وإعادة الاحتساب
+                </button>
+              )}
+              {(!previewReq.status || previewReq.status === 'pending' || previewReq.status === 'pending_admin') && !previewReq.isCancelled && !previewReq.isRejected && !previewReq.adminApproved && (
+                isBranchManager ? (
+                  !previewReq.branchApproved && !previewReq.submittedByBranchManager && previewReq.targetApproval !== 'admin_only' && !previewReq.isExceptional && (!previewReq.status || previewReq.status === 'pending') ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => handleRejectPermission(previewReq.id)}
+                        style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca', fontWeight: 800, padding: '8px 16px' }}
+                      >
+                        👎 رفض بالفرع
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-start"
+                        onClick={() => handleApprovePermission(previewReq.id, 'pending_admin')}
+                        style={{ background: '#0284c7', color: '#fff', border: 'none', fontWeight: 800, padding: '8px 20px' }}
+                        title="موافقة مبدئية من الفرع ورفع الطلب للإدارة العليا للاعتماد النهائي"
+                      >
+                        📤 موافقة الفرع ورفع للإدارة
+                      </button>
+                    </>
+                  ) : (
+                    <span className="badge" style={{ background: '#fef3c7', color: '#92400e', fontWeight: 800, padding: '8px 14px', borderRadius: '8px', border: '1px solid #fde68a' }}>
+                      🟡 بانتظار قرار الإدارة العليا (لا يملك الفرع صلاحية الاعتماد النهائي)
+                    </span>
+                  )
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => handleRejectPermission(previewReq.id)}
+                      style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca', fontWeight: 800, padding: '8px 16px' }}
+                    >
+                      ❌ رفض الإذن
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-start"
+                      onClick={() => handleApprovePermission(previewReq.id, 'unpaid')}
+                      style={{ background: '#f59e0b', color: '#fff', border: 'none', fontWeight: 800, padding: '8px 16px' }}
+                      title="إعفاء من وقوعات وجزاء التأخير فقط دون احتساب ساعات عمل إضافية"
+                    >
+                      ⚠️ اعتماد بدون أجر (إعفاء فقط)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-start"
+                      onClick={() => handleApprovePermission(previewReq.id, 'paid')}
+                      style={{ background: '#10b981', color: '#fff', border: 'none', fontWeight: 800, padding: '8px 20px' }}
+                      title="احتساب ساعات الإذن ضمن ساعات العمل وصرف أجرها بالمرتب"
+                    >
+                      ✅ اعتماد مدفوع الأجر
+                    </button>
+                  </>
+                )
               )}
             </div>
 
@@ -1060,10 +1938,10 @@ export default function EmployeePermissionsManagementModule({
         </div>
       )}
 
-      {/* ── Modal: نموذج إنشاء إذن استثنائي لموظف ── */}
-      {showExceptionalModal && (
+      {/* ── Modal: نموذج إنشاء إذن استثنائي لموظف (حصراً لمدير الفرع والإدارة العليا) ── */}
+      {canIssueExceptional && showExceptionalModal && (
         <div className="modal-overlay" onClick={() => setShowExceptionalModal(false)} style={{ zIndex: 1100 }}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '600px', width: '92%', padding: '24px', borderRadius: '16px', border: '1px solid var(--border)' }}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '600px', width: '92%', maxHeight: '90vh', overflowY: 'auto', padding: '24px', borderRadius: '16px', border: '1px solid var(--border)' }}>
             
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', borderBottom: '2px solid var(--border)', paddingBottom: '12px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -1083,7 +1961,7 @@ export default function EmployeePermissionsManagementModule({
 
             <form onSubmit={handleCreateExceptionalPermission} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               
-              {authRole !== 'admin' && (
+              {authRole !== 'admin' && authRole !== 'owner' && (
                 <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(234, 179, 8, 0.15)', border: '1px solid #eab308', fontSize: '13px', color: '#854d0e', fontWeight: 700 }}>
                   ⚠️ تنبيه: سيتم إرسال هذا الطلب مباشرة إلى <strong>الإدارة العليا</strong>، ولن يتم تفعيل الإذن وتعديل البصمات وإلغاء الخصم إلا بعد موافقة واعتماد الإدارة العليا.
                 </div>
@@ -1108,6 +1986,78 @@ export default function EmployeePermissionsManagementModule({
                   ))}
                 </select>
               </div>
+
+              {/* سجل مواعيد آخر إذنين قام بهما الموظف (يظهر لمدير الفرع والإدارة العليا) */}
+              {excEmpId && (
+                <div style={{
+                  background: 'linear-gradient(135deg, rgba(15, 118, 110, 0.05) 0%, rgba(37, 99, 235, 0.05) 100%)',
+                  border: '1px solid rgba(15, 118, 110, 0.25)',
+                  borderRadius: '12px',
+                  padding: '12px 14px'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 800, color: '#0f766e' }}>
+                      🕒 مواعيد آخر إذنين قام بهما الموظف
+                    </span>
+                    <span style={{
+                      fontSize: '11.5px',
+                      fontWeight: 800,
+                      padding: '3px 8px',
+                      borderRadius: '6px',
+                      background: selectedEmpCycleUsedCount >= maxMonthlyCount ? 'rgba(220, 38, 38, 0.12)' : 'rgba(16, 185, 129, 0.12)',
+                      color: selectedEmpCycleUsedCount >= maxMonthlyCount ? '#b91c1c' : '#047857'
+                    }}>
+                      رصيد الدورة ({activeCycleRange.startDate} ➔ {activeCycleRange.endDate}): {selectedEmpCycleUsedCount} من {maxMonthlyCount}
+                    </span>
+                  </div>
+
+                  {selectedEmpLastTwoPerms.length === 0 ? (
+                    <div style={{ fontSize: '12.5px', color: 'var(--muted)', padding: '6px 0' }}>
+                      لا توجد أذونات سابقة مسجلة لهذا الموظف.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      {selectedEmpLastTwoPerms.map((hp, hIdx) => {
+                        const hpCancelled = hp.status === 'cancelled' || hp.isCancelled;
+                        const hpRejected = !hpCancelled && (hp.status === 'rejected' || hp.isRejected);
+                        const hpApproved = !hpCancelled && !hpRejected && (hp.status === 'approved' || hp.adminApproved);
+                        const hpStatusLabel = hpCancelled ? '🚫 ملغى' : (hpApproved ? '✅ معتمد' : (hpRejected ? '❌ مرفوض' : '⏳ قيد الانتظار'));
+                        const hpStatusColor = hpCancelled ? '#475569' : (hpApproved ? '#047857' : (hpRejected ? '#b91c1c' : '#b45309'));
+
+                        return (
+                          <div
+                            key={hp.id || hIdx}
+                            style={{
+                              background: '#fff',
+                              border: '1px solid var(--border)',
+                              borderRadius: '8px',
+                              padding: '8px 10px',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: '6px'
+                            }}
+                          >
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                              <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#0f172a' }}>
+                                #{hIdx + 1} · 📅 {hp.reqDate || '—'} ({hp.reqDate ? arabicWeekday(hp.reqDate) : '—'})
+                                {hp.isExceptional ? ' · 🌟 استثنائي' : (hp.permType === 'early' ? ' · 🏃 انصراف مبكر' : ' · 🚪 تأخير')}
+                              </div>
+                              <div style={{ fontSize: '12px', color: '#475569', fontWeight: 600 }}>
+                                ⏰ من {hp.startTime || hp.fromTime || hp.exitTime || '—'} إلى {hp.endTime || hp.toTime || hp.returnTime || '—'} ({hp.computedDurationText})
+                              </div>
+                            </div>
+                            <span style={{ fontSize: '11.5px', fontWeight: 800, color: hpStatusColor }}>
+                              {hpStatusLabel}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Date */}
               <div>
@@ -1272,6 +2222,363 @@ export default function EmployeePermissionsManagementModule({
 
             </form>
 
+          </div>
+        </div>
+      )}
+
+      {/* ── Modal: إلغاء الإذن بخيارات الإلغاء الذكية ومحاكاة الأثر الفوري ── */}
+      {canCancelPermission && cancelModalPerm && (
+        <div className="modal-overlay" onClick={() => !cancelSubmitting && setCancelModalPerm(null)} style={{ zIndex: 1150 }}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '640px', width: '94%', maxHeight: '92vh', overflowY: 'auto', padding: '24px', borderRadius: '16px', border: '1px solid var(--border)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '2px solid var(--border)', paddingBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ fontSize: '24px' }}>🚫</span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '18px', color: '#b91c1c', fontWeight: 800 }}>
+                    إلغاء إذن الموظف وإعادة الاحتساب
+                  </h3>
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                    {cancelModalPerm.employeeName || cancelModalPerm.empObj?.name || cancelModalPerm.employeeId} · {cancelModalPerm.reqDate} ({cancelModalPerm.computedDurationText})
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={cancelSubmitting}
+                onClick={() => setCancelModalPerm(null)}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Genius #3: Frozen Payroll Cycle Warning */}
+            {cancelSimulation?.isCycleFrozen && (
+              <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '10px 14px', borderRadius: '10px', marginBottom: '14px', fontSize: '12.5px', fontWeight: 700 }}>
+                🔒 تنبيه دورة مغلقة: دورة رواتب شهر ({cancelSimulation.cycleMonth}) مجمدة/مغلقة حالياً. تعديل هذا الإذن سيؤثر على حسابات الدورة، ويُفضّل مراجعة التسوية أو فك التجميد.
+              </div>
+            )}
+
+            {/* Early Exit Permission Rule Clarification (#2) */}
+            {cancelModalPerm.permType === 'early' && (
+              <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', color: '#92400e', padding: '10px 14px', borderRadius: '10px', marginBottom: '14px', fontSize: '12.5px', fontWeight: 700 }}>
+                🏃 تنبيه إذن انصراف مبكر: عند إلغاء إذن الانصراف المبكر، لا تُحتسب ساعات الإذن في الأجر وتُطبَّق لائحة التأخير تلقائياً على بصمة الدخول ({cancelSimulation?.actualTimeIn || '—'}) مقارنةً بموعد الشيفت الشهري ({cancelSimulation?.scheduledStart || '—'}).
+              </div>
+            )}
+
+            {/* Cancellation Mode Radio Cards */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '16px' }}>
+              <div style={{ fontSize: '13px', fontWeight: 800, color: 'var(--text)' }}>اختر آلية إلغاء الإذن:</div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '10px',
+                  padding: '12px 14px',
+                  borderRadius: '12px',
+                  border: `2px solid ${cancelMode === 'hours_only' ? '#4f46e5' : 'var(--border)'}`,
+                  background: cancelMode === 'hours_only' ? '#eef2ff' : 'var(--surface)',
+                  cursor: 'pointer'
+                }}
+              >
+                <input
+                  type="radio"
+                  name="cancelPermissionMode"
+                  checked={cancelMode === 'hours_only'}
+                  onChange={() => setCancelMode('hours_only')}
+                  style={{ marginTop: '3px' }}
+                />
+                <div>
+                  <div style={{ fontWeight: 800, color: '#3730a3', fontSize: '13.5px' }}>
+                    ⏱️ إلغاء عدد ساعات فقط دون التأثير على لائحة التأخيرات
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '3px' }}>
+                    {cancelModalPerm.permType === 'early'
+                      ? 'لا تُحتسب ساعات الإذن في ساعات العمل والأجر، مع استمرار تطبيق لائحة التأخير على بصمة الدخول مقارنةً بالجدول الشهري.'
+                      : 'تُخصم ساعات الإذن المدفوعة من ساعات عمل اليوم والراتب، مع الإبقاء على إعفاء الموظف من جزاء لائحة التأخير لهذا اليوم.'}
+                  </div>
+                </div>
+              </label>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '10px',
+                  padding: '12px 14px',
+                  borderRadius: '12px',
+                  border: `2px solid ${cancelMode === 'full_recalc' ? '#dc2626' : 'var(--border)'}`,
+                  background: cancelMode === 'full_recalc' ? '#fef2f2' : 'var(--surface)',
+                  cursor: 'pointer'
+                }}
+              >
+                <input
+                  type="radio"
+                  name="cancelPermissionMode"
+                  checked={cancelMode === 'full_recalc'}
+                  onChange={() => setCancelMode('full_recalc')}
+                  style={{ marginTop: '3px' }}
+                />
+                <div>
+                  <div style={{ fontWeight: 800, color: '#991b1b', fontSize: '13.5px' }}>
+                    ⚖️ إلغاء عدد ساعات والتأثير بلائحة التأخيرات والتأثير في الرواتب
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '3px' }}>
+                    تُخصم ساعات الإذن من ساعات العمل والأجر، وتُعاد مقارنة بصمة الدخول بالجدول الشهري لاحتساب مخالفة التأخير وتكرارها وتطبيق الخصم المالي في الرواتب.
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            {/* Genius #1: Dry-Run Live Impact Simulator */}
+            {cancelSimulation && (
+              <div style={{ background: 'var(--background)', border: '1px solid var(--border)', borderRadius: '12px', padding: '14px', marginBottom: '14px' }}>
+                <div style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--primary-dark)', marginBottom: '8px' }}>
+                  📊 محاكاة الأثر الفوري على البصمة والرواتب ولائحة التأخير (قبل التنفيذ):
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px', fontSize: '12px' }}>
+                  <div style={{ background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div style={{ color: 'var(--muted)' }}>مقارنة البصمة بالجدول:</div>
+                    <div style={{ fontWeight: 800, marginTop: '2px' }}>
+                      المجدول: {cancelSimulation.scheduledStart} · الفعلي: {cancelSimulation.actualTimeIn}
+                    </div>
+                  </div>
+                  <div style={{ background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div style={{ color: 'var(--muted)' }}>الساعات المستحقة لليوم:</div>
+                    <div style={{ fontWeight: 800, marginTop: '2px', color: cancelSimulation.hoursDelta < 0 ? '#dc2626' : '#0f766e' }}>
+                      {cancelSimulation.beforePayableHours} س ➔ {cancelSimulation.afterPayableHours} س
+                      {cancelSimulation.wageDeltaAmount !== 0 && ` (${cancelSimulation.wageDeltaAmount > 0 ? '+' : ''}${fmt(cancelSimulation.wageDeltaAmount)} ج.م)`}
+                    </div>
+                  </div>
+                  <div style={{ background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div style={{ color: 'var(--muted)' }}>أثر لائحة التأخير:</div>
+                    <div style={{ fontWeight: 800, marginTop: '2px', color: cancelSimulation.afterPenaltyAmount > 0 || cancelSimulation.afterDeductionMinutes > 0 ? '#dc2626' : '#059669' }}>
+                      {cancelSimulation.afterDeductionMinutes > 0 || cancelSimulation.afterPenaltyAmount > 0
+                        ? `خصم ${cancelSimulation.afterDeductionMinutes} د (${fmt(cancelSimulation.afterPenaltyAmount)} ج.م)`
+                        : (cancelSimulation.afterIncident?.actionLabel || 'بدون خصم مالي')}
+                    </div>
+                  </div>
+                </div>
+                {cancelSimulation.shiftedLaterIncidentsCount > 0 && (
+                  <div style={{ marginTop: '8px', fontSize: '11.5px', fontWeight: 700, color: '#b45309' }}>
+                    ⚠️ ملاحظة ذكية: سيؤدي هذا التغيير إلى إعادة ترتيب وتحديث جزاء ({cancelSimulation.shiftedLaterIncidentsCount}) واقعة تأخير لاحقة في نفس الدورة الشهرية.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Reason */}
+            <div style={{ marginBottom: '16px' }}>
+              <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 700, marginBottom: '6px' }}>
+                📝 سبب الإلغاء (اختياري):
+              </label>
+              <input
+                type="text"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="اكتب سبب إلغاء الإذن لتوثيقه في سجل التدقيق..."
+                style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={cancelSubmitting}
+                onClick={() => setCancelModalPerm(null)}
+              >
+                تراجع
+              </button>
+              <button
+                type="button"
+                disabled={cancelSubmitting}
+                onClick={executeCancelPermission}
+                className="btn btn-start"
+                style={{ background: '#dc2626', color: '#fff', border: 'none', padding: '10px 20px', borderRadius: '8px', fontWeight: 800 }}
+              >
+                {cancelSubmitting ? 'جاري التنفيذ...' : '🚫 تأكيد إلغاء الإذن'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Modal: إعادة تفعيل الإذن الملغى مع خيار مدفوع / غير مدفوع ومحاكاة الأثر ── */}
+      {canCancelPermission && reactivateModalPerm && (
+        <div className="modal-overlay" onClick={() => !reactivateSubmitting && setReactivateModalPerm(null)} style={{ zIndex: 1150 }}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '640px', width: '94%', maxHeight: '92vh', overflowY: 'auto', padding: '24px', borderRadius: '16px', border: '1px solid var(--border)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '2px solid var(--border)', paddingBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ fontSize: '24px' }}>🔄</span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '18px', color: '#047857', fontWeight: 800 }}>
+                    إعادة تفعيل الإذن بعد إلغائه
+                  </h3>
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                    {reactivateModalPerm.employeeName || reactivateModalPerm.empObj?.name || reactivateModalPerm.employeeId} · {reactivateModalPerm.reqDate} ({reactivateModalPerm.computedDurationText})
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={reactivateSubmitting}
+                onClick={() => setReactivateModalPerm(null)}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* User #1: Quota Exhaustion Auto-Exceptional Alert */}
+            {reactivateSimulation?.promotedToExceptional && (
+              <div style={{ background: '#f5f3ff', border: '1px solid #d8b4fe', color: '#6b21a8', padding: '10px 14px', borderRadius: '10px', marginBottom: '12px', fontSize: '12.5px', fontWeight: 700 }}>
+                🌟 تنبيه الرصيد الشهري: الموظف استهلك الحد الشهري المسموح به في هذه الدورة، ولأن الإجراء صادر من الإدارة العليا سيتم السماح بإعادة التفعيل تلقائياً كـ «استثناء إداري».
+              </div>
+            )}
+
+            {/* Genius #2: Conflict Guard Warning */}
+            {reactivateSimulation?.hasManualOverrideConflict && (
+              <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', color: '#92400e', padding: '10px 14px', borderRadius: '10px', marginBottom: '12px', fontSize: '12.5px', fontWeight: 700 }}>
+                ⚠️ تعارض قرار سابق: يوجد تعديل يدوي أو تظلم مسجل على جزاء تأخير هذا اليوم ({reactivateSimulation.conflictReason || 'قرار إداري سابق'}). إعادة التفعيل ستسقط أي جزاء تأخير وتعيد ترتيب الدورة.
+              </div>
+            )}
+
+            {/* Genius #3: Frozen Payroll Cycle Warning */}
+            {reactivateSimulation?.isCycleFrozen && (
+              <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '10px 14px', borderRadius: '10px', marginBottom: '12px', fontSize: '12.5px', fontWeight: 700 }}>
+                🔒 تنبيه دورة مغلقة: دورة رواتب شهر ({reactivateSimulation.cycleMonth}) مجمدة/مغلقة حالياً.
+              </div>
+            )}
+
+            {/* Reactivation Mode Radio Cards */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '16px' }}>
+              <div style={{ fontSize: '13px', fontWeight: 800, color: 'var(--text)' }}>اختر وضع إعادة تفعيل الإذن:</div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '10px',
+                  padding: '12px 14px',
+                  borderRadius: '12px',
+                  border: `2px solid ${reactivateMode === 'unpaid' ? '#d97706' : 'var(--border)'}`,
+                  background: reactivateMode === 'unpaid' ? '#fffbeb' : 'var(--surface)',
+                  cursor: 'pointer'
+                }}
+              >
+                <input
+                  type="radio"
+                  name="reactivatePermissionMode"
+                  checked={reactivateMode === 'unpaid'}
+                  onChange={() => setReactivateMode('unpaid')}
+                  style={{ marginTop: '3px' }}
+                />
+                <div>
+                  <div style={{ fontWeight: 800, color: '#92400e', fontSize: '13.5px' }}>
+                    ⚠️ إعادة تفعيل الإذن ولكن غير مدفوع
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '3px' }}>
+                    لا يتم احتساب عدد ساعات الإذن ضمن ساعات عمل اليوم وأجره، ولكن يتم إسقاط أي جزاء لائحة تأخير مسجل على اليوم وإعادة ترتيب تكرارات الدورة.
+                  </div>
+                </div>
+              </label>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '10px',
+                  padding: '12px 14px',
+                  borderRadius: '12px',
+                  border: `2px solid ${reactivateMode === 'paid' ? '#059669' : 'var(--border)'}`,
+                  background: reactivateMode === 'paid' ? '#ecfdf5' : 'var(--surface)',
+                  cursor: 'pointer'
+                }}
+              >
+                <input
+                  type="radio"
+                  name="reactivatePermissionMode"
+                  checked={reactivateMode === 'paid'}
+                  onChange={() => setReactivateMode('paid')}
+                  style={{ marginTop: '3px' }}
+                />
+                <div>
+                  <div style={{ fontWeight: 800, color: '#065f46', fontSize: '13.5px' }}>
+                    💵 إعادة تفعيل الإذن ويكون مدفوعاً
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '3px' }}>
+                    يتم احتساب عدد ساعات الإذن ضمن ساعات عمل اليوم وأجر الراتب، ويتم إسقاط أي جزاء لائحة تأخير مسجل على اليوم وإعادة ترتيب تكرارات الدورة.
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            {/* Genius #1: Dry-Run Live Impact Simulator */}
+            {reactivateSimulation && (
+              <div style={{ background: 'var(--background)', border: '1px solid var(--border)', borderRadius: '12px', padding: '14px', marginBottom: '14px' }}>
+                <div style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--primary-dark)', marginBottom: '8px' }}>
+                  📊 محاكاة الأثر الفوري بعد إعادة التفعيل:
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px', fontSize: '12px' }}>
+                  <div style={{ background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div style={{ color: 'var(--muted)' }}>الساعات المستحقة لليوم:</div>
+                    <div style={{ fontWeight: 800, marginTop: '2px', color: reactivateSimulation.hoursDelta > 0 ? '#059669' : 'var(--text)' }}>
+                      {reactivateSimulation.beforePayableHours} س ➔ {reactivateSimulation.afterPayableHours} س
+                      {reactivateSimulation.wageDeltaAmount !== 0 && ` (+${fmt(reactivateSimulation.wageDeltaAmount)} ج.م)`}
+                    </div>
+                  </div>
+                  <div style={{ background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div style={{ color: 'var(--muted)' }}>جزاء التأخير لليوم:</div>
+                    <div style={{ fontWeight: 800, marginTop: '2px', color: '#059669' }}>
+                      {reactivateSimulation.beforePenaltyAmount > 0
+                        ? `إسقاط خصم ${fmt(reactivateSimulation.beforePenaltyAmount)} ج.م ➔ 0.00 ج.م`
+                        : 'معفى بالكامل (0.00 ج.م)'}
+                    </div>
+                  </div>
+                </div>
+                {reactivateSimulation.shiftedLaterIncidentsCount > 0 && (
+                  <div style={{ marginTop: '8px', fontSize: '11.5px', fontWeight: 700, color: '#0369a1' }}>
+                    ℹ️ سيتم تلقائياً تحديث وإعادة ترتيب ({reactivateSimulation.shiftedLaterIncidentsCount}) واقعة تأخير لاحقة في نفس الدورة بعد إسقاط جزاء هذا اليوم.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Reason */}
+            <div style={{ marginBottom: '16px' }}>
+              <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 700, marginBottom: '6px' }}>
+                📝 سبب إعادة التفعيل (اختياري):
+              </label>
+              <input
+                type="text"
+                value={reactivateReason}
+                onChange={(e) => setReactivateReason(e.target.value)}
+                placeholder="اكتب سبب إعادة تفعيل الإذن لتوثيقه في سجل التدقيق..."
+                style={{ width: '100%', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={reactivateSubmitting}
+                onClick={() => setReactivateModalPerm(null)}
+              >
+                تراجع
+              </button>
+              <button
+                type="button"
+                disabled={reactivateSubmitting}
+                onClick={executeReactivatePermission}
+                className="btn btn-start"
+                style={{ background: '#059669', color: '#fff', border: 'none', padding: '10px 20px', borderRadius: '8px', fontWeight: 800 }}
+              >
+                {reactivateSubmitting ? 'جاري التنفيذ...' : '🔄 تأكيد إعادة التفعيل'}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -8,6 +8,7 @@
  */
 
 import crypto from 'crypto';
+import { sanitizeSqlIdentifier } from './saas-billing-helpers.js';
 
 export class ConcurrencyConflictError extends Error {
   constructor(message = 'تم تعديل هذا السجل بواسطة مستخدم أو جهاز آخر. يرجى تحديث الصفحة.', details = {}) {
@@ -80,9 +81,11 @@ export async function executeAtomicTransaction(dbPool, workFn, options = {}) {
  * @param {any} idValue قيمة المعرف
  */
 export async function lockRowForUpdate(client, tableName, idColumn, idValue) {
+  const safeTable = sanitizeSqlIdentifier(tableName);
+  const safeIdCol = sanitizeSqlIdentifier(idColumn);
   const query = `
-    SELECT * FROM "${tableName}"
-    WHERE "${idColumn}" = $1
+    SELECT * FROM "${safeTable}"
+    WHERE "${safeIdCol}" = $1
     FOR UPDATE
   `;
   const res = await client.query(query, [idValue]);
@@ -101,18 +104,20 @@ export async function lockRowForUpdate(client, tableName, idColumn, idValue) {
  * @param {Array} extraParams مصفوفة المعاملات الإضافية
  */
 export async function updateWithVersionCheck(client, tableName, idColumn, idValue, expectedVersion, extraSetClause = '', extraParams = []) {
+  const safeTable = sanitizeSqlIdentifier(tableName);
+  const safeIdCol = sanitizeSqlIdentifier(idColumn);
   const expectedVerNum = parseInt(expectedVersion, 10);
   if (isNaN(expectedVerNum)) {
     // إذا لم يرسل العميل إصداراً، نقرأ الإصدار الحالي ونحدثه بأمان
-    const curRes = await client.query(`SELECT version FROM "${tableName}" WHERE "${idColumn}" = $1 LIMIT 1`, [idValue]);
+    const curRes = await client.query(`SELECT version FROM "${safeTable}" WHERE "${safeIdCol}" = $1 LIMIT 1`, [idValue]);
     if (curRes.rows.length === 0) return null;
     const curVer = curRes.rows[0].version || 1;
     const updateSql = `
-      UPDATE "${tableName}"
+      UPDATE "${safeTable}"
       SET version = version + 1,
           updated_at = CURRENT_TIMESTAMP
           ${extraSetClause ? `, ${extraSetClause}` : ''}
-      WHERE "${idColumn}" = $1 AND version = $2
+      WHERE "${safeIdCol}" = $1 AND version = $2
       RETURNING *;
     `;
     const res = await client.query(updateSql, [idValue, curVer, ...extraParams]);
@@ -120,11 +125,11 @@ export async function updateWithVersionCheck(client, tableName, idColumn, idValu
   }
 
   const updateSql = `
-    UPDATE "${tableName}"
+    UPDATE "${safeTable}"
     SET version = version + 1,
         updated_at = CURRENT_TIMESTAMP
         ${extraSetClause ? `, ${extraSetClause}` : ''}
-    WHERE "${idColumn}" = $1 AND version = $2
+    WHERE "${safeIdCol}" = $1 AND version = $2
     RETURNING *;
   `;
 
@@ -132,7 +137,7 @@ export async function updateWithVersionCheck(client, tableName, idColumn, idValu
 
   if (res.rowCount === 0) {
     // السجل موجود ولكن الإصدار اختلف!
-    const checkRes = await client.query(`SELECT version, updated_at FROM "${tableName}" WHERE "${idColumn}" = $1 LIMIT 1`, [idValue]);
+    const checkRes = await client.query(`SELECT version, updated_at FROM "${safeTable}" WHERE "${safeIdCol}" = $1 LIMIT 1`, [idValue]);
     if (checkRes.rows.length > 0) {
       const serverVer = checkRes.rows[0].version;
       throw new ConcurrencyConflictError(
@@ -151,16 +156,18 @@ export async function updateWithVersionCheck(client, tableName, idColumn, idValu
  * يمنع استرجاع السجل المحذوف نهائياً عند مزامنة الأجهزة القديمة
  */
 export async function tombstoneDeleteEntity(client, tableName, idColumn, idValue, deletedBy = 'SYSTEM', tombstoneReason = 'حذف إداري') {
-  const tombstoneHash = crypto.createHash('sha256').update(`${tableName}:${idValue}:${Date.now()}`).digest('hex').substring(0, 32);
+  const safeTable = sanitizeSqlIdentifier(tableName);
+  const safeIdCol = sanitizeSqlIdentifier(idColumn);
+  const tombstoneHash = crypto.createHash('sha256').update(`${safeTable}:${idValue}:${Date.now()}`).digest('hex').substring(0, 32);
   const sql = `
-    UPDATE "${tableName}"
+    UPDATE "${safeTable}"
     SET is_deleted = true,
         deleted_at = CURRENT_TIMESTAMP,
         deleted_by = $2,
         deletion_tombstone = $3,
         updated_at = CURRENT_TIMESTAMP,
         version = version + 1
-    WHERE "${idColumn}" = $1
+    WHERE "${safeIdCol}" = $1
     RETURNING *;
   `;
   const res = await client.query(sql, [idValue, deletedBy, `${tombstoneHash}:${tombstoneReason}`]);

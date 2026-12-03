@@ -28,6 +28,43 @@ export function normalizeDrugSearchText(str) {
     .replace(/\s+/g, ' ');
 }
 
+/**
+ * توحيد تصنيف الصنف المعتمد في منظومة النواقص والكتالوج
+ * القيم القياسية: 'medication' | 'medical_supplies' | 'paperwork' | 'cosmetics'
+ */
+export function normalizeOutstockItemType(rawType, category = '', department = '') {
+  const clean = String(rawType || '').trim().toLowerCase();
+  if (clean === 'cosmetics' || clean === 'cosmetic' || clean.includes('تجميل')) {
+    return 'cosmetics';
+  }
+  if (
+    clean === 'medical_supplies' ||
+    clean === 'medical_supply' ||
+    clean === 'supplies' ||
+    clean.includes('مستلزم')
+  ) {
+    return 'medical_supplies';
+  }
+  if (
+    clean === 'paperwork' ||
+    clean === 'stationery' ||
+    clean === 'paper' ||
+    clean === 'papers' ||
+    clean.includes('ورقي') ||
+    clean.includes('مطبوع')
+  ) {
+    return 'paperwork';
+  }
+  if (clean === 'medication' || clean === 'medicine' || clean === 'drug' || clean.includes('دواء') || clean.includes('دوائ')) {
+    return 'medication';
+  }
+  const catDept = `${String(category || '')} ${String(department || '')}`.toLowerCase();
+  if (catDept.includes('تجميل') || catDept.includes('cosmetic')) return 'cosmetics';
+  if (catDept.includes('مستلزم') || catDept.includes('medical suppl')) return 'medical_supplies';
+  if (catDept.includes('ورقي') || catDept.includes('مطبوع') || catDept.includes('stationery') || catDept.includes('paperwork')) return 'paperwork';
+  return 'medication';
+}
+
 // ── 2. قاعدة بيانات الأدوية المصرية المبدئية (EDA & Drug Eye Seed Dataset) ────
 export const SEED_EDA_DRUG_EYE_MEDICATIONS = [
   // ── المضادات الحيوية (Antibiotics) ──
@@ -1262,6 +1299,14 @@ export async function initEdaMedicationTables(db) {
         ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS target_skin_type VARCHAR(100) NULL;
         ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS usage_instructions TEXT NULL;
         ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS estimated_cost_price NUMERIC(10, 2) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS supply_category VARCHAR(100) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS size_gauge VARCHAR(100) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS is_sterile BOOLEAN DEFAULT false;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS warranty_period VARCHAR(100) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS paper_category VARCHAR(100) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS dimensions_size VARCHAR(100) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS material_weight VARCHAR(100) NULL;
+        ALTER TABLE public.outstock_medications ADD COLUMN IF NOT EXISTS sheets_per_pack VARCHAR(80) NULL;
       `);
     } catch (colErr) {
       console.warn('⚠️ [EDA Alter Column Warning]:', colErr.message);
@@ -1327,6 +1372,28 @@ export async function seedEdaMedications(db, medsList) {
 
 // ── 5. البحث اللحظي السريع في كتالوج الأدوية (Fast Realtime Autocomplete) ──────
 export async function searchEdaMedications(db, queryTerm, limit = 15, itemType = null) {
+  const buildItemTypeClause = (prefix = 'AND') => {
+    if (itemType === 'cosmetics') {
+      return ` ${prefix} (item_type = 'cosmetics' OR item_type = 'cosmetic') `;
+    }
+    if (itemType === 'medical_supplies') {
+      return ` ${prefix} item_type = 'medical_supplies' `;
+    }
+    if (itemType === 'paperwork' || itemType === 'stationery') {
+      return ` ${prefix} item_type = 'paperwork' `;
+    }
+    if (itemType === 'medication_supplies_paperwork') {
+      return ` ${prefix} (item_type IS NULL OR item_type = '' OR item_type IN ('medication', 'medical_supplies', 'paperwork')) `;
+    }
+    if (itemType === 'medication_and_supplies') {
+      return ` ${prefix} (item_type IS NULL OR item_type = '' OR item_type IN ('medication', 'medical_supplies')) `;
+    }
+    if (itemType === 'medication') {
+      return ` ${prefix} (item_type IS NULL OR item_type = '' OR item_type = 'medication') `;
+    }
+    return '';
+  };
+
   const clean = String(queryTerm || '').trim();
   if (!clean) {
     const fetchLimit = Math.min(100, Math.max(1, limit || 40));
@@ -1338,6 +1405,8 @@ export async function searchEdaMedications(db, queryTerm, limit = 15, itemType =
         gtin_barcode, market_status, updated_at, created_at,
         invoice_display_name, active_ingredients_list,
         COALESCE(item_type, 'medication') as item_type, image_url, brand, target_skin_type, usage_instructions, estimated_cost_price,
+        supply_category, size_gauge, is_sterile, warranty_period,
+        paper_category, dimensions_size, material_weight, sheets_per_pack,
         detailed_name, supplier_name, discount_percent, extra_discount_percent,
         apply_vat, department, is_cost_calculated, last_cost_price, max_sale_discount,
         current_stock, avg_cost_price, profit_margin_percent, apply_expiry_date,
@@ -1345,11 +1414,7 @@ export async function searchEdaMedications(db, queryTerm, limit = 15, itemType =
       FROM public.outstock_medications
     `;
     const paramsEmpty = [fetchLimit];
-    if (itemType === 'cosmetics') {
-      sqlEmpty += ` WHERE (item_type = 'cosmetics' OR item_type = 'cosmetic') `;
-    } else if (itemType === 'medication') {
-      sqlEmpty += ` WHERE (item_type IS NULL OR item_type = 'medication') `;
-    }
+    sqlEmpty += buildItemTypeClause('WHERE');
     sqlEmpty += ` ORDER BY trade_name_en ASC LIMIT $1 `;
 
     const res = await db.query(sqlEmpty, paramsEmpty);
@@ -1379,12 +1444,7 @@ export async function searchEdaMedications(db, queryTerm, limit = 15, itemType =
     phoneticPattern = '%فانترن%';
   }
 
-  let itemTypeClause = '';
-  if (itemType === 'cosmetics') {
-    itemTypeClause = ` AND (item_type = 'cosmetics' OR item_type = 'cosmetic') `;
-  } else if (itemType === 'medication') {
-    itemTypeClause = ` AND (item_type IS NULL OR item_type = 'medication') `;
-  }
+  const itemTypeClause = buildItemTypeClause('AND');
 
   const sql = `
     SELECT
@@ -1394,6 +1454,8 @@ export async function searchEdaMedications(db, queryTerm, limit = 15, itemType =
       gtin_barcode, market_status, updated_at, created_at,
       invoice_display_name, active_ingredients_list,
       COALESCE(item_type, 'medication') as item_type, image_url, brand, target_skin_type, usage_instructions, estimated_cost_price,
+      supply_category, size_gauge, is_sterile, warranty_period,
+      paper_category, dimensions_size, material_weight, sheets_per_pack,
       detailed_name, supplier_name, discount_percent, extra_discount_percent,
       apply_vat, department, is_cost_calculated, last_cost_price, max_sale_discount,
       current_stock, avg_cost_price, profit_margin_percent, apply_expiry_date,
@@ -1773,7 +1835,7 @@ export async function bulkUpdateMedicationPrices(db, {
     const manufacturer = String(item.manufacturer || item.company || supplierName || '').trim();
     const isTableDrug = Boolean(item.is_table_drug ?? item.isTableDrug);
     const isRefrigerated = Boolean(item.is_refrigerated ?? item.isRefrigerated);
-    const itemType = (item.item_type || item.itemType || (department.includes('تجميل') || category.includes('تجميل') ? 'cosmetics' : 'medication')).trim();
+    const itemType = normalizeOutstockItemType(item.item_type || item.itemType, category, department);
 
     // إذا لم يكن الصنف موجوداً -> إضافته كصنف جديد كلياً
     if (checkRes.rows.length === 0) {
@@ -2381,12 +2443,20 @@ export async function addNewMedication(db, medData, userRole = 'branch', usernam
     `${finalNameEn} ${nameAr} ${genericName} ${detailedName || ''} ${manufacturer} ${barcode || ''} ${dosageForm}`
   );
 
-  const itemType = (medData.item_type || medData.itemType || (category.includes('تجميل') || department.includes('تجميل') ? 'cosmetics' : 'medication')).trim();
+  const itemType = normalizeOutstockItemType(medData.item_type || medData.itemType, category, department);
   const imageUrl = medData.image_url || medData.imageUrl || null;
   const brand = medData.brand || null;
   const targetSkinType = medData.target_skin_type || medData.skinType || null;
   const usageInstructions = medData.usage_instructions || medData.instructions || null;
   const estimatedCostPrice = lastCostPrice || (medData.estimated_cost_price !== undefined ? parseFloat(medData.estimated_cost_price || 0) : null);
+  const supplyCategory = medData.supply_category || medData.supplyCategory || null;
+  const sizeGauge = medData.size_gauge || medData.sizeGauge || null;
+  const isSterile = Boolean(medData.is_sterile ?? medData.isSterile ?? false);
+  const warrantyPeriod = medData.warranty_period || medData.warrantyPeriod || null;
+  const paperCategory = medData.paper_category || medData.paperCategory || null;
+  const dimensionsSize = medData.dimensions_size || medData.dimensionsSize || null;
+  const materialWeight = medData.material_weight || medData.materialWeight || null;
+  const sheetsPerPack = medData.sheets_per_pack || medData.sheetsPerPack || null;
 
   await db.query(`
     INSERT INTO public.outstock_medications (
@@ -2398,6 +2468,8 @@ export async function addNewMedication(db, medData, userRole = 'branch', usernam
       is_imported, manufacturer, item_type, is_table_drug, is_refrigerated, gtin_barcode,
       market_status, search_normalized, invoice_display_name, active_ingredients_list,
       image_url, brand, target_skin_type, usage_instructions, estimated_cost_price,
+      supply_category, size_gauge, is_sterile, warranty_period,
+      paper_category, dimensions_size, material_weight, sheets_per_pack,
       updated_at, created_at
     ) VALUES (
       $1, $2, $3, $4, $5, $6, $7,
@@ -2408,6 +2480,8 @@ export async function addNewMedication(db, medData, userRole = 'branch', usernam
       $27, $28, $29, $30, $31, $32,
       'available', $33, $34, $35,
       $36, $37, $38, $39, $40,
+      $41, $42, $43, $44,
+      $45, $46, $47, $48,
       CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
     )
   `, [
@@ -2418,7 +2492,9 @@ export async function addNewMedication(db, medData, userRole = 'branch', usernam
     avgCostPrice, profitMarginPercent, applyExpiryDate, printStickers,
     isImported, manufacturer, itemType, isTableDrug, isRefrigerated, barcode,
     normalized, detailedName, activeIngredientsList ? JSON.stringify(activeIngredientsList) : null,
-    imageUrl, brand, targetSkinType, usageInstructions, estimatedCostPrice
+    imageUrl, brand, targetSkinType, usageInstructions, estimatedCostPrice,
+    supplyCategory, sizeGauge, isSterile, warrantyPeriod,
+    paperCategory, dimensionsSize, materialWeight, sheetsPerPack
   ]);
 
   // توثيق إضافة الصنف في سجل الرقابة
@@ -2469,6 +2545,14 @@ export async function addNewMedication(db, medData, userRole = 'branch', usernam
       target_skin_type: targetSkinType,
       usage_instructions: usageInstructions,
       estimated_cost_price: estimatedCostPrice,
+      supply_category: supplyCategory,
+      size_gauge: sizeGauge,
+      is_sterile: isSterile,
+      warranty_period: warrantyPeriod,
+      paper_category: paperCategory,
+      dimensions_size: dimensionsSize,
+      material_weight: materialWeight,
+      sheets_per_pack: sheetsPerPack,
       is_table_drug: isTableDrug,
       is_refrigerated: isRefrigerated,
       gtin_barcode: barcode,
@@ -2572,15 +2656,23 @@ export async function updateMedicationDetails(db, medId, updateData, userRole = 
     ? updateData.active_ingredients_list
     : current.active_ingredients_list;
 
-  const itemType = String(updateData.item_type || updateData.itemType || current.item_type || 'medication').trim();
+  const itemType = normalizeOutstockItemType(updateData.item_type || updateData.itemType || current.item_type || 'medication', newCategory, updateData.department || current.department);
   const imageUrl = updateData.image_url !== undefined ? updateData.image_url : (updateData.imageUrl !== undefined ? updateData.imageUrl : current.image_url);
   const brand = updateData.brand !== undefined ? updateData.brand : current.brand;
   const targetSkinType = updateData.target_skin_type !== undefined ? updateData.target_skin_type : current.target_skin_type;
   const usageInstructions = updateData.usage_instructions !== undefined ? updateData.usage_instructions : current.usage_instructions;
   const estimatedCostPrice = updateData.estimated_cost_price !== undefined ? parseFloat(updateData.estimated_cost_price || 0) : current.estimated_cost_price;
+  const supplyCategory = updateData.supply_category !== undefined ? updateData.supply_category : current.supply_category;
+  const sizeGauge = updateData.size_gauge !== undefined ? updateData.size_gauge : current.size_gauge;
+  const isSterile = updateData.is_sterile !== undefined ? Boolean(updateData.is_sterile) : Boolean(current.is_sterile);
+  const warrantyPeriod = updateData.warranty_period !== undefined ? updateData.warranty_period : current.warranty_period;
+  const paperCategory = updateData.paper_category !== undefined ? updateData.paper_category : current.paper_category;
+  const dimensionsSize = updateData.dimensions_size !== undefined ? updateData.dimensions_size : current.dimensions_size;
+  const materialWeight = updateData.material_weight !== undefined ? updateData.material_weight : current.material_weight;
+  const sheetsPerPack = updateData.sheets_per_pack !== undefined ? updateData.sheets_per_pack : current.sheets_per_pack;
 
   const normalized = normalizeDrugSearchText(
-    `${newNameEn} ${newNameAr} ${newGeneric} ${invoiceDisplayName || ''} ${newManufacturer} ${newBarcode || ''} ${newDosage} ${brand || ''}`
+    `${newNameEn} ${newNameAr} ${newGeneric} ${invoiceDisplayName || ''} ${newManufacturer} ${newBarcode || ''} ${newDosage} ${brand || ''} ${sizeGauge || ''} ${dimensionsSize || ''}`
   );
 
   await db.query(`
@@ -2592,14 +2684,18 @@ export async function updateMedicationDetails(db, medId, updateData, userRole = 
       gtin_barcode = $13, search_normalized = $14, invoice_display_name = $15,
       active_ingredients_list = $16, item_type = $17, image_url = $18, brand = $19,
       target_skin_type = $20, usage_instructions = $21, estimated_cost_price = $22,
+      supply_category = $23, size_gauge = $24, is_sterile = $25, warranty_period = $26,
+      paper_category = $27, dimensions_size = $28, material_weight = $29, sheets_per_pack = $30,
       updated_at = CURRENT_TIMESTAMP
-    WHERE id = $23
+    WHERE id = $31
   `, [
     newNameEn, newNameAr, newGeneric, newDosage, newPackSize, newUnitName,
     newPublic, newUnitPrice, newManufacturer, newCategory, isTableDrug, isRefrigerated,
     newBarcode, normalized, invoiceDisplayName,
     activeIngredientsList ? JSON.stringify(activeIngredientsList) : null,
     itemType, imageUrl, brand, targetSkinType, usageInstructions, estimatedCostPrice,
+    supplyCategory, sizeGauge, isSterile, warrantyPeriod,
+    paperCategory, dimensionsSize, materialWeight, sheetsPerPack,
     medId
   ]);
 
@@ -2635,7 +2731,21 @@ export async function updateMedicationDetails(db, medId, updateData, userRole = 
       is_refrigerated: isRefrigerated,
       gtin_barcode: newBarcode,
       invoice_display_name: invoiceDisplayName,
-      active_ingredients_list: activeIngredientsList || []
+      active_ingredients_list: activeIngredientsList || [],
+      item_type: itemType,
+      image_url: imageUrl,
+      brand,
+      target_skin_type: targetSkinType,
+      usage_instructions: usageInstructions,
+      estimated_cost_price: estimatedCostPrice,
+      supply_category: supplyCategory,
+      size_gauge: sizeGauge,
+      is_sterile: isSterile,
+      warranty_period: warrantyPeriod,
+      paper_category: paperCategory,
+      dimensions_size: dimensionsSize,
+      material_weight: materialWeight,
+      sheets_per_pack: sheetsPerPack
     }
   };
 }
@@ -2777,7 +2887,7 @@ export async function getFinancialReportsData(db, { branchId = null, fromDate = 
       COALESCE(SUM(i.total_price), 0) as lost_revenue_total
     FROM public.outstock_order_items i
     JOIN public.outstock_orders o ON i.order_id = o.id
-    WHERE (i.item_status = 'unavailable' OR o.order_status = 'cancelled')
+    WHERE (i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled')
       ${dateFilter} ${branchFilter}
   `;
   const lostRes = await db.query(lostSql, params);
@@ -2816,7 +2926,7 @@ export async function getFinancialReportsData(db, { branchId = null, fromDate = 
       COUNT(DISTINCT o.id) as orders_count
     FROM public.outstock_order_items i
     JOIN public.outstock_orders o ON i.order_id = o.id
-    WHERE (i.item_status = 'unavailable' OR o.order_status = 'cancelled')
+    WHERE (i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled')
       ${dateFilter} ${branchFilter}
     GROUP BY i.medication_name
     ORDER BY total_lost_amount DESC

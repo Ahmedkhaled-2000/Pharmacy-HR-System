@@ -47,12 +47,16 @@ export default function PendingRosterModal({
     let totalHours = 0;
     let workDays = 0;
     let offDays = 0;
+    let noShiftDays = 0;
 
     const safeSchedule = submittedSchedule || {};
     STANDARD_DAYS.forEach(d => {
       const dayConf = safeSchedule[d.key];
-      const isOff = !dayConf || dayConf.type === 'off' || dayConf.isOff === true;
-      if (isOff) {
+      const isNoShift = dayConf && (dayConf.type === 'no_shift' || dayConf.isNoShift === true);
+      const isOff = !isNoShift && (!dayConf || dayConf.type === 'off' || dayConf.isOff === true);
+      if (isNoShift) {
+        noShiftDays += 1;
+      } else if (isOff) {
         offDays += 1;
       } else if (dayConf.start && dayConf.end) {
         workDays += 1;
@@ -69,7 +73,8 @@ export default function PendingRosterModal({
     return {
       totalHours: Math.round(totalHours * 10) / 10,
       workDays,
-      offDays
+      offDays,
+      noShiftDays
     };
   }, [submittedSchedule]);
 
@@ -91,12 +96,14 @@ export default function PendingRosterModal({
     const safeSchedule = submittedSchedule || {};
     const rowsHTML = STANDARD_DAYS.map(d => {
       const conf = safeSchedule[d.key];
-      const isOff = !conf || conf.type === 'off' || conf.isOff === true;
+      const isNoShift = Boolean(conf && (conf.type === 'no_shift' || conf.isNoShift === true));
+      const isOff = !isNoShift && (!conf || conf.type === 'off' || conf.isOff === true);
+      const isNonWork = isOff || isNoShift;
       const start12 = conf?.start ? formatTime12H(conf.start) : '';
       const end12 = conf?.end ? formatTime12H(conf.end) : '';
 
       let hours = 0;
-      if (!isOff && conf?.start && conf?.end) {
+      if (!isNonWork && conf?.start && conf?.end) {
         const [sh, sm] = conf.start.split(':').map(Number);
         const [eh, em] = conf.end.split(':').map(Number);
         let h = eh - sh + (em - sm) / 60;
@@ -105,19 +112,21 @@ export default function PendingRosterModal({
       }
 
       return `
-        <tr style="border-bottom: 1px solid #e2e8f0; background: ${isOff ? '#fefce8' : '#ffffff'};">
+        <tr style="border-bottom: 1px solid #e2e8f0; background: ${isNoShift ? '#f8fafc' : (isOff ? '#fefce8' : '#ffffff')};">
           <td style="padding: 8px 10px; font-weight: 800; color: #1e293b;">${d.label}</td>
           <td style="padding: 8px 10px; text-align: center;">
-            ${isOff 
-              ? '<span style="background: #fef3c7; color: #92400e; padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">🏖️ راحة أسبوعية (OFF)</span>' 
-              : '<span style="background: #dcfce7; color: #166534; padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">🟢 وردية عمل</span>'
+            ${isNoShift
+              ? '<span style="background: #f1f5f9; color: #334155; padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">⏸️ ليس له وردية</span>'
+              : isOff 
+                ? '<span style="background: #fef3c7; color: #92400e; padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">🏖️ راحة أسبوعية (OFF)</span>' 
+                : '<span style="background: #dcfce7; color: #166534; padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">🟢 وردية عمل</span>'
             }
           </td>
-          <td style="padding: 8px 10px; text-align: center; font-weight: 700; color: ${isOff ? '#94a3b8' : '#0f766e'}; white-space: nowrap; direction: rtl;">
-            ${isOff ? '—' : `من <strong>${start12}</strong> إلى <strong>${end12}</strong>`}
+          <td style="padding: 8px 10px; text-align: center; font-weight: 700; color: ${isNonWork ? '#94a3b8' : '#0f766e'}; white-space: nowrap; direction: rtl;">
+            ${isNonWork ? '—' : `من <strong>${start12}</strong> إلى <strong>${end12}</strong>`}
           </td>
           <td style="padding: 8px 10px; text-align: center; font-weight: 800; color: #0f172a;">
-            ${isOff ? '0 س' : `${hours} س`}
+            ${isNonWork ? '0 س' : `${hours} س`}
           </td>
         </tr>
       `;
@@ -359,7 +368,7 @@ export default function PendingRosterModal({
                   إجمالي الساعات الأسبوعية المخططة: <strong>{stats.totalHours} ساعة</strong>
                 </div>
                 <div style={{ fontSize: '12px', color: '#115e59', marginTop: '1px' }}>
-                  موزعة على <strong>{stats.workDays}</strong> أيام عمل | <strong>{stats.offDays}</strong> أيام راحة أسبوعية
+                  موزعة على <strong>{stats.workDays}</strong> أيام عمل | <strong>{stats.offDays}</strong> أيام راحة أسبوعية{stats.noShiftDays > 0 ? <> | <strong>{stats.noShiftDays}</strong> أيام بدون وردية</> : ''}
                 </div>
               </div>
             </div>
@@ -396,11 +405,13 @@ export default function PendingRosterModal({
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '8px' }}>
               {STANDARD_DAYS.map((day) => {
                 const conf = submittedSchedule[day.key];
-                const isOff = !conf || conf.type === 'off' || conf.isOff === true;
+                const isNoShift = Boolean(conf && (conf.type === 'no_shift' || conf.isNoShift === true));
+                const isOff = !isNoShift && (!conf || conf.type === 'off' || conf.isOff === true);
+                const isNonWork = isOff || isNoShift;
                 const isFriday = day.key === 'الجمعة';
 
                 let shiftHours = 0;
-                if (!isOff && conf?.start && conf?.end) {
+                if (!isNonWork && conf?.start && conf?.end) {
                   const [sh, sm] = conf.start.split(':').map(Number);
                   const [eh, em] = conf.end.split(':').map(Number);
                   let h = eh - sh + (em - sm) / 60;
@@ -412,21 +423,25 @@ export default function PendingRosterModal({
                   <div
                     key={day.key}
                     style={{
-                      background: isOff ? '#fefce8' : '#ffffff',
-                      border: `1.5px solid ${isOff ? '#fde68a' : '#cbd5e1'}`,
+                      background: isNoShift ? '#f8fafc' : (isOff ? '#fefce8' : '#ffffff'),
+                      border: `1.5px solid ${isNoShift ? '#cbd5e1' : (isOff ? '#fde68a' : '#cbd5e1')}`,
                       borderRadius: '10px',
                       padding: '10px 12px',
                       display: 'flex',
                       flexDirection: 'column',
                       justifyContent: 'space-between',
-                      boxShadow: isOff ? 'none' : '0 1px 3px rgba(0,0,0,0.03)'
+                      boxShadow: isNonWork ? 'none' : '0 1px 3px rgba(0,0,0,0.03)'
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                       <span style={{ fontWeight: 800, fontSize: '13.5px', color: isFriday ? '#92400e' : '#1e293b' }}>
                         {isFriday ? '🕌' : '🗓️'} يوم {day.label}
                       </span>
-                      {isOff ? (
+                      {isNoShift ? (
+                        <span style={{ background: '#f1f5f9', color: '#334155', padding: '2px 8px', borderRadius: '6px', fontSize: '10.5px', fontWeight: 800 }}>
+                          ⏸️ ليس له وردية
+                        </span>
+                      ) : isOff ? (
                         <span style={{ background: '#fef3c7', color: '#b45309', padding: '2px 8px', borderRadius: '6px', fontSize: '10.5px', fontWeight: 800 }}>
                           🏖️ راحة (OFF)
                         </span>
@@ -437,7 +452,11 @@ export default function PendingRosterModal({
                       )}
                     </div>
 
-                    {isOff ? (
+                    {isNoShift ? (
+                      <div style={{ fontSize: '12px', color: '#475569', padding: '6px 0' }}>
+                        ليس له وردية (لا ساعات ولا غياب)
+                      </div>
+                    ) : isOff ? (
                       <div style={{ fontSize: '12px', color: '#a16207', padding: '6px 0' }}>
                         عطلة وراحة أسبوعية معتمدة
                       </div>

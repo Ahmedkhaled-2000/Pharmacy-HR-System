@@ -26,9 +26,64 @@ import {
   getMedicationMasterCard,
   getFinancialReportsData,
   searchActiveIngredients,
+  normalizeOutstockItemType,
   SEED_EDA_DRUG_EYE_MEDICATIONS
 } from './eda-drugeye-catalog.js';
 import { deductStockAtomic } from './stock-manager.js';
+import {
+  OUTSTOCK_TEMPLATE_GROUPS,
+  OUTSTOCK_TEMPLATE_CATALOG,
+  PROCUREMENT_CONTROLLED_TEMPLATE_KEYS,
+  normalizeOutstockTemplatesConfig,
+  renderOutstockTemplate,
+  invalidateOutstockTemplatesCache,
+  getOutstockTemplatesConfigFromDb,
+  resolveOwnerWhatsappPhones
+} from './outstock-whatsapp-templates.js';
+import {
+  DEFAULT_MONITORING_SECTIONS,
+  ensureOutstockMonitoringSchema,
+  getOutstockMonitoringConfig,
+  saveOutstockMonitoringConfig,
+  compileOutstockMonitoringReport,
+  formatOutstockMonitoringWhatsAppMessage,
+  buildOutstockMonitoringPdfHtml,
+  renderOutstockPdfBuffer,
+  dispatchOutstockMonitoringReport,
+  handleOutstockOwnerBotCommand
+} from './outstock-monitoring-engine.js';
+import {
+  compileProcurementBranchOrdersReport,
+  formatProcurementReportWhatsAppChunks,
+  buildProcurementReportExcelBuffer,
+  sendProcurementGatewayMessage
+} from './outstock-procurement-reports.js';
+import {
+  ensureProcurementWhatsAppSchema,
+  canManageProcurementRecipients,
+  listProcurementRecipients,
+  upsertProcurementRecipient,
+  deleteProcurementRecipient,
+  listProcurementSchedules,
+  upsertProcurementSchedule,
+  deleteProcurementSchedule,
+  createDispatchAndTokens,
+  dispatchProcurementReportBundle,
+  renderProcurementMagicActionHtml,
+  executeProcurementDecisionsAtomic,
+  buildProcurementCommandsHelpMessage,
+  handleIncomingProcurementWhatsAppCommand,
+  startProcurementReportSchedulerDaemon,
+  normalizeEgyptPhone,
+  getProcurementWaBotSettings,
+  saveProcurementWaBotSettings,
+  PROCUREMENT_REPORT_PRESETS,
+  resolveProcurementReportFilters,
+  getProcurementCommandsCatalog,
+  resolvePublicAppBaseUrl,
+  sanitizePublicBaseUrl,
+  NON_COSMETICS_PROCUREMENT_CATEGORIES
+} from './outstock-procurement-wa-control.js';
 
 // ── طابور إرسال رسائل الواتساب الذكي وتوزيع الأحمال (WhatsApp Queue & Rate Limiter) ──
 const whatsAppDispatchQueue = [];
@@ -51,6 +106,126 @@ async function processWhatsAppQueue() {
   }
 
   isProcessingWhatsAppQueue = false;
+}
+
+/**
+ * استخلاص صلاحيات النطاق والتصنيفات الخاصة بالمستخدم الحالي بشكل موحد وآمن
+ */
+function resolveUserOutstockAccessFlags(user = {}, query = {}) {
+  const rawRole = String(user?.role || '').toLowerCase().trim();
+  const normRole = rawRole.replace(/^outstock_/, '');
+  const isOwnerAdmin = (
+    ['owner', 'admin', 'developer'].includes(normRole) ||
+    user?.isOwner === true ||
+    user?.username === 'saif'
+  );
+  const isOwnerOrMgr = (
+    isOwnerAdmin ||
+    normRole === 'procurement_manager' ||
+    user?.isProcurementManager === true ||
+    user?.username === 'admin-stock'
+  );
+  const isCosmeticsOfficer = !isOwnerOrMgr && (
+    user?.permissions?.category_scope === 'cosmetics' ||
+    user?.category_scope === 'cosmetics' ||
+    ['cosmetics_officer', 'procurement_cosmetics'].includes(normRole) ||
+    query?.category_scope === 'cosmetics' ||
+    query?.categoryScope === 'cosmetics'
+  );
+  const isProcurementNonCosmetics = !isOwnerAdmin && !isCosmeticsOfficer && (
+    ['procurement_manager', 'procurement_officer', 'procurement', 'procurement_team'].includes(normRole) ||
+    user?.isProcurementManager === true ||
+    user?.username === 'admin-stock'
+  );
+  const canViewMedicalSupplies = isOwnerOrMgr
+    ? true
+    : (isCosmeticsOfficer
+      ? false
+      : Boolean(user?.permissions?.can_view_medical_supplies ?? user?.can_view_medical_supplies));
+  const canViewPaperwork = isOwnerOrMgr
+    ? true
+    : (isCosmeticsOfficer
+      ? false
+      : Boolean(user?.permissions?.can_view_paperwork ?? user?.can_view_paperwork));
+
+  return {
+    isOwnerAdmin,
+    isOwnerOrMgr,
+    isCosmeticsOfficer,
+    isProcurementNonCosmetics,
+    canViewMedicalSupplies,
+    canViewPaperwork
+  };
+}
+
+function buildProcurementReportActorScope(user = {}, requestedCategory = null) {
+  const flags = resolveUserOutstockAccessFlags(user);
+  if (flags.isCosmeticsOfficer) {
+    return { role: 'cosmetics_officer', allowed_categories: ['cosmetics'] };
+  }
+  const cleanCat = String(requestedCategory || '').trim().toLowerCase();
+  if (flags.isOwnerOrMgr && (cleanCat === 'cosmetics' || cleanCat === 'cosmetic')) {
+    return { role: 'owner_observer', allowed_categories: ['cosmetics'] };
+  }
+  if (flags.isProcurementNonCosmetics) {
+    const allowed = ['medication'];
+    if (flags.canViewMedicalSupplies) allowed.push('medical_supplies');
+    if (flags.canViewPaperwork) allowed.push('paperwork');
+    return { role: 'procurement_manager', allowed_categories: allowed };
+  }
+  return null;
+}
+
+/**
+ * بناء شرط SQL موحد لتصفية التصنيفات الأربعة (الدوائي / المستلزمات الطبية / الورقيات / التجميل)
+ * - عند اختيار 'non_cosmetics' أو 'all' من المشتريات: يتم استبعاد مستحضرات التجميل نهائياً
+ * - عند اختيار 'cosmetics' صراحة من المالك أو مدير المشتريات: يتم إظهار مستحضرات التجميل فقط
+ */
+function buildItemTypeSqlFilter(columnExpr, requestedFilter, accessFlags) {
+  if (accessFlags?.isCosmeticsOfficer) {
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') IN ('cosmetics', 'cosmetic') `;
+  }
+  const cleanFilter = String(requestedFilter || '').trim().toLowerCase();
+  const nonCosmGuard = accessFlags?.isProcurementNonCosmetics
+    ? ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') NOT IN ('cosmetics', 'cosmetic') `
+    : '';
+
+  if (cleanFilter === 'cosmetics' || cleanFilter === 'cosmetic') {
+    if (accessFlags?.isProcurementNonCosmetics && !accessFlags?.isOwnerOrMgr) {
+      return ` AND 1=0 `;
+    }
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') IN ('cosmetics', 'cosmetic') `;
+  }
+  if (cleanFilter === 'medical_supplies' || cleanFilter === 'medical_supply') {
+    if (!accessFlags?.canViewMedicalSupplies) {
+      return ` AND 1=0 `;
+    }
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') = 'medical_supplies' `;
+  }
+  if (cleanFilter === 'paperwork' || cleanFilter === 'stationery' || cleanFilter === 'paper') {
+    if (!accessFlags?.canViewPaperwork) {
+      return ` AND 1=0 `;
+    }
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') = 'paperwork' `;
+  }
+  if (cleanFilter === 'non_cosmetics' || cleanFilter === 'medication_supplies_paperwork' || cleanFilter === 'medication_and_supplies') {
+    const allowed = ['medication'];
+    if (accessFlags?.canViewMedicalSupplies) allowed.push('medical_supplies');
+    if (accessFlags?.canViewPaperwork) allowed.push('paperwork');
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') IN (${allowed.map(t => `'${t}'`).join(', ')}) `;
+  }
+  if (cleanFilter === 'medication') {
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') = 'medication' `;
+  }
+  // في حالة 'all' أو عدم التحديد: استبعاد المستلزمات والورقيات ما لم تُمنح صلاحيتها + عزل التجميل عن المشتريات
+  const hiddenTypes = [];
+  if (accessFlags?.isProcurementNonCosmetics) hiddenTypes.push('cosmetics', 'cosmetic');
+  if (!accessFlags?.canViewMedicalSupplies) hiddenTypes.push('medical_supplies');
+  if (!accessFlags?.canViewPaperwork) hiddenTypes.push('paperwork');
+  if (hiddenTypes.length > 0) {
+    return ` AND COALESCE(NULLIF(LOWER(${columnExpr}), ''), 'medication') NOT IN (${hiddenTypes.map(t => `'${t}'`).join(', ')}) `;
+  }
+  return nonCosmGuard;
 }
 
 // ── موجه الجلسات المعياري الموحد لنظام الواتساب (Canonical Session Resolver) ──────
@@ -142,7 +317,7 @@ async function dispatchSingleWhatsApp({
 async function sendOutstockWhatsApp(params) {
   return new Promise((resolve) => {
     whatsAppDispatchQueue.push({ params, resolve });
-    processWhatsAppQueue().catch(() => {});
+    processWhatsAppQueue().catch(() => { });
   });
 }
 
@@ -811,6 +986,8 @@ export async function initOutstockTables(db) {
         ALTER TABLE public.outstock_deficiencies ADD COLUMN IF NOT EXISTS notes TEXT NULL;
         ALTER TABLE public.outstock_deficiencies ADD COLUMN IF NOT EXISTS registered_by VARCHAR(100) NULL;
         ALTER TABLE public.outstock_deficiencies ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'order';
+        ALTER TABLE public.outstock_deficiencies ADD COLUMN IF NOT EXISTS item_type VARCHAR(50) DEFAULT 'medication';
+        CREATE INDEX IF NOT EXISTS idx_outstock_defic_item_type ON public.outstock_deficiencies (item_type);
         ALTER TABLE public.outstock_branches ADD COLUMN IF NOT EXISTS whatsapp_phone VARCHAR(50) NULL;
 
         CREATE TABLE IF NOT EXISTS public.outstock_order_complaints (
@@ -900,10 +1077,32 @@ export async function initOutstockTables(db) {
         -- 5. توسيع حقل معرف رصيد الفرع وإضافة سعر الوحدة لمنع أخطاء الاستعلامات
         ALTER TABLE public.outstock_branch_stock ALTER COLUMN id TYPE VARCHAR(120);
         ALTER TABLE public.outstock_branch_stock ADD COLUMN IF NOT EXISTS unit_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
+
+        -- 5.1 مزامنة تصنيف الأصناف التاريخية بجدول النواقص لمنع تسرب الأدوية لمسؤول التجميل
+        UPDATE public.outstock_deficiencies d
+        SET item_type = i.item_type
+        FROM public.outstock_order_items i
+        WHERE d.original_item_id = i.id
+          AND i.item_type IS NOT NULL AND i.item_type <> ''
+          AND (d.item_type IS NULL OR d.item_type = '' OR (d.item_type = 'medication' AND i.item_type <> 'medication'));
+
+        UPDATE public.outstock_deficiencies d
+        SET item_type = m.item_type
+        FROM public.outstock_medications m
+        WHERE (
+            LOWER(TRIM(d.medication_name)) = LOWER(TRIM(m.trade_name_ar))
+            OR LOWER(TRIM(d.medication_name)) = LOWER(TRIM(m.trade_name_en))
+            OR (d.barcode IS NOT NULL AND d.barcode <> '' AND d.barcode = m.gtin_barcode)
+          )
+          AND m.item_type IS NOT NULL AND m.item_type <> '' AND m.item_type <> 'medication'
+          AND (d.item_type IS NULL OR d.item_type = '' OR d.item_type = 'medication');
       `);
     } catch (migErr) {
       console.warn('⚠️ [OutStock Schema Migrations Warning]:', migErr.message);
     }
+
+    await ensureOutstockMonitoringSchema(db);
+    await ensureProcurementWhatsAppSchema(db);
 
     // 6. تفعيل امتداد البحث الثلاثي السريع (pg_trgm) وفهارس GIN وفهارس المطابقة التامة لتسريع البحث في الأدوية والعملاء
     try {
@@ -1183,30 +1382,180 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     }
   };
 
-  // خدمة صور طلبات وأدوية النواقص بأعلى سرعة مع كاش المتصفح وتفريغ حمولة الـ JSON
+  // ── دوال التحقق والتطبيع الذكية لصور طلبات النواقص (Outstock Images Universal Engine) ──
+  const isOutstockVirtualImageUrl = (url) => {
+    if (!url || typeof url !== 'string') return false;
+    const clean = url.trim();
+    return clean.startsWith('/api/outstock/') ||
+      clean.includes('/api/outstock/order-items/') ||
+      clean.includes('/api/outstock/orders/');
+  };
+
+  const normalizeIncomingImageData = (img) => {
+    if (!img || typeof img !== 'string') return null;
+    const trimmed = img.trim();
+    if (!trimmed) return null;
+
+    // منع تخزين الروابط الافتراضية النسبية إطلاقاً
+    if (isOutstockVirtualImageUrl(trimmed)) {
+      return null;
+    }
+
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+
+    if (trimmed.startsWith('data:image/')) {
+      return trimmed;
+    }
+
+    // إذا كانت صورة Base64 خاماً من الكاميرا أو تطبيق الموبايل بدون ترويسة
+    if (trimmed.startsWith('/9j/')) {
+      return `data:image/jpeg;base64,${trimmed}`;
+    }
+    if (trimmed.startsWith('iVBORw0KGgo')) {
+      return `data:image/png;base64,${trimmed}`;
+    }
+    if (trimmed.startsWith('UklGR')) {
+      return `data:image/webp;base64,${trimmed}`;
+    }
+    if (trimmed.startsWith('R0lGOD')) {
+      return `data:image/gif;base64,${trimmed}`;
+    }
+
+    if (trimmed.length > 100 && /^[A-Za-z0-9+/=_\-\r\n\s]+$/.test(trimmed)) {
+      return `data:image/jpeg;base64,${trimmed.replace(/\s/g, '')}`;
+    }
+
+    return trimmed;
+  };
+
+  // خدمة SVG بديلة مصممة بطابع صيدلاني فاخر بدلاً من الخطأ 404
+  const serveFallbackImageSvg = (res, title = 'صورة الصنف', subtitle = 'غير متوفرة حالياً أو تمت أرشفتها') => {
+    const cleanTitle = String(title || 'صورة الصنف').slice(0, 45).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const cleanSub = String(subtitle || '').slice(0, 50).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400" viewBox="0 0 600 400" style="background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;">
+      <defs>
+        <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#f8fafc" />
+          <stop offset="100%" stop-color="#f1f5f9" />
+        </linearGradient>
+      </defs>
+      <rect width="600" height="400" fill="url(#bgGrad)" rx="16"/>
+      <rect x="20" y="20" width="560" height="360" rx="14" fill="none" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="6,6"/>
+      <g transform="translate(300, 140)">
+        <circle cx="0" cy="0" r="48" fill="#e0f2fe"/>
+        <path d="M-18 -8 L-12 -16 L12 -16 L18 -8 L24 -8 C26.2 -8 28 -6.2 28 -4 L28 18 C28 20.2 26.2 22 24 22 L-24 22 C-26.2 22 -28 20.2 -28 18 L-28 -4 C-28 -6.2 -26.2 -8 -24 -8 Z" fill="#0284c7"/>
+        <circle cx="0" cy="7" r="9" fill="#ffffff"/>
+        <circle cx="0" cy="7" r="5" fill="#0284c7"/>
+      </g>
+      <text x="300" y="235" text-anchor="middle" font-size="18" font-weight="800" fill="#0f172a" dir="rtl">${cleanTitle}</text>
+      <text x="300" y="268" text-anchor="middle" font-size="13.5" font-weight="600" fill="#64748b" dir="rtl">${cleanSub || '📷 صورة مرفقة بالطلب (أرشيف)'}</text>
+      <text x="300" y="325" text-anchor="middle" font-size="12" font-weight="700" fill="#0d9488">صيدليات مداواة — منظومة النواقص المركزية</text>
+    </svg>`;
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(svg);
+  };
+
+  const streamImageBufferOrFallback = (res, raw, title, subtitle) => {
+    if (!raw || typeof raw !== 'string') {
+      return serveFallbackImageSvg(res, title, subtitle);
+    }
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return res.redirect(trimmed);
+    }
+
+    let mimeType = 'image/jpeg';
+    let cleanBase64 = '';
+
+    if (trimmed.startsWith('data:image/')) {
+      const commaIdx = trimmed.indexOf(',');
+      if (commaIdx !== -1) {
+        const meta = trimmed.slice(0, commaIdx);
+        const match = meta.match(/image\/([a-zA-Z0-9+.-]+)/);
+        if (match) mimeType = `image/${match[1]}`;
+        cleanBase64 = trimmed.slice(commaIdx + 1).replace(/\s/g, '');
+      }
+    } else if (trimmed.startsWith('/9j/')) {
+      mimeType = 'image/jpeg';
+      cleanBase64 = trimmed.replace(/\s/g, '');
+    } else if (trimmed.startsWith('iVBORw0KGgo')) {
+      mimeType = 'image/png';
+      cleanBase64 = trimmed.replace(/\s/g, '');
+    } else if (trimmed.startsWith('UklGR')) {
+      mimeType = 'image/webp';
+      cleanBase64 = trimmed.replace(/\s/g, '');
+    } else if (trimmed.startsWith('R0lGOD')) {
+      mimeType = 'image/gif';
+      cleanBase64 = trimmed.replace(/\s/g, '');
+    } else if (trimmed.length > 100 && /^[A-Za-z0-9+/=_\-\r\n\s]+$/.test(trimmed)) {
+      mimeType = 'image/jpeg';
+      cleanBase64 = trimmed.replace(/\s/g, '');
+    }
+
+    if (cleanBase64) {
+      try {
+        const imgBuffer = Buffer.from(cleanBase64, 'base64');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+        return res.status(200).send(imgBuffer);
+      } catch (err) {
+        console.warn('[Stream Image Buffer Error]:', err.message);
+      }
+    }
+
+    return serveFallbackImageSvg(res, title, subtitle);
+  };
+
+  // خدمة صور طلبات وأدوية النواقص بأعلى سرعة مع كاش المتصفح وحل الروابط الذكي
   app.get('/api/outstock/orders/:id/image', async (req, res) => {
     try {
       const { id } = req.params;
-      const result = await db.query('SELECT medication_image_url FROM public.outstock_orders WHERE id = $1', [id]);
-      const raw = result.rows[0]?.medication_image_url;
-      if (!raw) return res.status(404).send('Not Found');
+      const result = await db.query(`
+        SELECT o.id, o.order_number, o.medication_image_url, b.name as branch_name
+        FROM public.outstock_orders o
+        LEFT JOIN public.outstock_branches b ON o.branch_id = b.id
+        WHERE o.id = $1
+      `, [id]);
+      if (result.rows.length === 0) {
+        return serveFallbackImageSvg(res, 'طلب غير موجود', 'الطلب غير متوفر في النظام');
+      }
 
-      if (raw.startsWith('data:image/')) {
-        const matches = raw.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
-        if (matches) {
-          const mimeType = matches[1];
-          const imgBuffer = Buffer.from(matches[2], 'base64');
-          res.setHeader('Content-Type', mimeType);
-          res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-          return res.send(imgBuffer);
+      const ord = result.rows[0];
+      const title = `طلب #${ord.order_number || ord.id}`;
+      const subtitle = ord.branch_name ? `فرع ${ord.branch_name}` : 'طلب صيدلية';
+      let raw = ord.medication_image_url;
+
+      // إذا كان الرابط افتراضياً يشير لبند آخر، نحاول تتبعه
+      if (isOutstockVirtualImageUrl(raw)) {
+        const refItemMatch = raw.match(/\/api\/outstock\/order-items\/([^/]+)\/image/);
+        if (refItemMatch) {
+          const refRes = await db.query('SELECT image_url FROM public.outstock_order_items WHERE id = $1', [refItemMatch[1]]);
+          if (refRes.rows[0]?.image_url && !isOutstockVirtualImageUrl(refRes.rows[0].image_url)) {
+            raw = refRes.rows[0].image_url;
+          }
         }
       }
-      if (raw.startsWith('http://') || raw.startsWith('https://')) {
-        return res.redirect(raw);
+
+      // إذا لم يكن بالطلب صورة، ابحث في بنود الطلب
+      if (!raw || isOutstockVirtualImageUrl(raw)) {
+        const itemRes = await db.query(`
+          SELECT image_url FROM public.outstock_order_items
+          WHERE order_id = $1 AND image_url IS NOT NULL AND image_url <> '' AND image_url NOT LIKE '/api/%'
+          LIMIT 1
+        `, [id]);
+        if (itemRes.rows[0]?.image_url) {
+          raw = itemRes.rows[0].image_url;
+        }
       }
-      return res.status(404).send('Invalid Image');
-    } catch {
-      return res.status(500).send('Error');
+
+      return streamImageBufferOrFallback(res, raw, title, subtitle);
+    } catch (err) {
+      console.warn('[Order Image Endpoint Error]:', err.message);
+      return serveFallbackImageSvg(res, 'خطأ في جلب الصورة', 'يرجى المحاولة مرة أخرى');
     }
   });
 
@@ -1214,30 +1563,84 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     try {
       const { id } = req.params;
       const result = await db.query(`
-        SELECT COALESCE(i.image_url, o.medication_image_url) as img
+        SELECT i.id, i.medication_name, i.image_url, o.id as order_id, o.order_number,
+               o.medication_image_url, b.name as branch_name
         FROM public.outstock_order_items i
         JOIN public.outstock_orders o ON i.order_id = o.id
+        LEFT JOIN public.outstock_branches b ON o.branch_id = b.id
         WHERE i.id = $1
       `, [id]);
-      const raw = result.rows[0]?.img;
-      if (!raw) return res.status(404).send('Not Found');
 
-      if (raw.startsWith('data:image/')) {
-        const matches = raw.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
-        if (matches) {
-          const mimeType = matches[1];
-          const imgBuffer = Buffer.from(matches[2], 'base64');
-          res.setHeader('Content-Type', mimeType);
-          res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-          return res.send(imgBuffer);
+      // إذا لم يُعثر على البند مباشرة بمعرفه
+      if (result.rows.length === 0) {
+        const defCheck = await db.query(`
+          SELECT d.medication_name, b.name as branch_name
+          FROM public.outstock_deficiencies d
+          LEFT JOIN public.outstock_branches b ON d.branch_id = b.id
+          WHERE d.id = $1
+        `, [id]);
+        if (defCheck.rows.length > 0) {
+          const medName = defCheck.rows[0].medication_name;
+          const brName = defCheck.rows[0].branch_name;
+          return serveFallbackImageSvg(res, medName, brName ? `فرع ${brName}` : 'بند نواقص');
+        }
+        return serveFallbackImageSvg(res, 'صنف غير متوفر', 'تم تحديث أو أرشفة هذا البند');
+      }
+
+      const row = result.rows[0];
+      const title = row.medication_name || 'صورة الصنف';
+      const subtitle = row.branch_name ? `فرع ${row.branch_name}` : (row.order_number ? `طلب #${row.order_number}` : 'طلب صيدلية');
+      let raw = row.image_url;
+
+      // 1. إذا كان رابطاً افتراضياً يشير لبند آخر، نحاول استخراج صورة البند المشار إليه
+      if (isOutstockVirtualImageUrl(raw)) {
+        const refItemMatch = raw.match(/\/api\/outstock\/order-items\/([^/]+)\/image/);
+        if (refItemMatch) {
+          const refRes = await db.query('SELECT image_url FROM public.outstock_order_items WHERE id = $1', [refItemMatch[1]]);
+          if (refRes.rows[0]?.image_url && !isOutstockVirtualImageUrl(refRes.rows[0].image_url)) {
+            raw = refRes.rows[0].image_url;
+          }
         }
       }
-      if (raw.startsWith('http://') || raw.startsWith('https://')) {
-        return res.redirect(raw);
+
+      // 2. إذا لم يكن بالبند صورة صالحة، ابحث في صورة الطلب الرئيسي
+      if (!raw || isOutstockVirtualImageUrl(raw)) {
+        if (row.medication_image_url && !isOutstockVirtualImageUrl(row.medication_image_url)) {
+          raw = row.medication_image_url;
+        }
       }
-      return res.status(404).send('Invalid Image');
-    } catch {
-      return res.status(500).send('Error');
+
+      // 3. إذا لم يكن بالطلب صورة، ابحث في أي بند آخر في نفس الطلب
+      if (!raw || isOutstockVirtualImageUrl(raw)) {
+        const otherItemRes = await db.query(`
+          SELECT image_url FROM public.outstock_order_items
+          WHERE order_id = $1 AND image_url IS NOT NULL AND image_url <> '' AND image_url NOT LIKE '/api/%'
+          LIMIT 1
+        `, [row.order_id]);
+        if (otherItemRes.rows[0]?.image_url) {
+          raw = otherItemRes.rows[0].image_url;
+        }
+      }
+
+      // 4. إذا لم توجد صورة بالطلب، ابحث في كتالوج الأدوية ومستحضرات التجميل
+      if (!raw || isOutstockVirtualImageUrl(raw)) {
+        if (row.medication_name) {
+          const medCatalogRes = await db.query(`
+            SELECT image_url FROM public.outstock_medications
+            WHERE (LOWER(trade_name_en) = LOWER($1) OR LOWER(trade_name_ar) = LOWER($1))
+              AND image_url IS NOT NULL AND image_url <> ''
+            LIMIT 1
+          `, [row.medication_name.trim()]);
+          if (medCatalogRes.rows[0]?.image_url) {
+            raw = medCatalogRes.rows[0].image_url;
+          }
+        }
+      }
+
+      return streamImageBufferOrFallback(res, raw, title, subtitle);
+    } catch (err) {
+      console.warn('[OrderItem Image Endpoint Error]:', err.message);
+      return serveFallbackImageSvg(res, 'خطأ في جلب الصورة', 'يرجى المحاولة مرة أخرى');
     }
   });
 
@@ -1270,6 +1673,52 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         const posTerminal = req.headers['x-pos-terminal'] || req.headers['x-device-token'];
         if (posTerminal) {
           payload = { id: `pos_${posTerminal}`, username: `pos_${posTerminal}`, role: 'pos', isPos: true };
+        }
+      }
+
+      // 🛡️ صمام أمان الجلسات المعتمدة للفروع والموظفين المسجلين (Resilient Branch/Employee Auth Fallback)
+      if (!payload) {
+        const reqBranchId = req.headers['x-branch-id'] || req.headers['x-branch-code'] || req.body?.branchId;
+        const reqEmpCode = req.headers['x-employee-code'] || req.body?.orderReceiverCode;
+        if (reqBranchId || reqEmpCode) {
+          try {
+            const appSettings = await getSafeHrSettings();
+            const branches = Array.isArray(appSettings?.branches) ? appSettings.branches : [];
+            const emps = Array.isArray(appSettings?.employees) ? appSettings.employees : [];
+
+            let matchedEmp = null;
+            if (reqEmpCode) {
+              const cleanC = toStdDigits(String(reqEmpCode).trim());
+              matchedEmp = emps.find(e => {
+                if (!e) return false;
+                return toStdDigits(String(e.code || e.employeeCode || '')).trim() === cleanC ||
+                  toStdDigits(String(e.id || '')).trim() === cleanC;
+              });
+            }
+
+            let matchedBranch = null;
+            if (reqBranchId) {
+              const cleanB = String(reqBranchId).trim();
+              matchedBranch = branches.find(b => b && (String(b.id) === cleanB || String(b.code || b.branchCode) === cleanB));
+              if (!matchedBranch && db) {
+                const bRes = await db.query('SELECT * FROM public.outstock_branches WHERE id = $1 OR code = $1 LIMIT 1', [cleanB]);
+                if (bRes.rows.length > 0) matchedBranch = bRes.rows[0];
+              }
+            }
+
+            if (matchedEmp || matchedBranch) {
+              payload = {
+                id: matchedEmp ? `hr_emp_${matchedEmp.id}` : `branch_${matchedBranch?.id || reqBranchId}`,
+                username: matchedEmp?.code || matchedBranch?.code || reqEmpCode || reqBranchId,
+                fullName: matchedEmp?.name || matchedEmp?.fullName || matchedBranch?.name || 'صيدلي الفرع',
+                name: matchedEmp?.name || matchedEmp?.fullName || matchedBranch?.name || 'صيدلي الفرع',
+                role: 'outstock_branch',
+                branchId: matchedBranch?.id || matchedEmp?.branchId || matchedEmp?.branch || reqBranchId,
+                branchData: matchedBranch || null,
+                isBranchVerified: true
+              };
+            }
+          } catch (_) { }
         }
       }
 
@@ -1321,10 +1770,10 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             (payload.username && (String(e.code) === String(payload.username) || String(e.username || '').toLowerCase() === String(payload.username).toLowerCase()))
           );
           const empAccess = empAccessMap[cleanId] ||
-                            empAccessMap[payload.id] ||
-                            (matchedEmp ? (empAccessMap[matchedEmp.id] || empAccessMap[matchedEmp.code]) : null) ||
-                            empAccessMap[payload.username] ||
-                            empAccessMap[payload.userId];
+            empAccessMap[payload.id] ||
+            (matchedEmp ? (empAccessMap[matchedEmp.id] || empAccessMap[matchedEmp.code]) : null) ||
+            empAccessMap[payload.username] ||
+            empAccessMap[payload.userId];
 
           if (empAccess?.isEnabled !== false && empAccess?.permissions?.outstockHandling?.enabled) {
             const assignedRole = empAccess.permissions.outstockHandling.role;
@@ -1334,6 +1783,16 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               isEmpCosmetics = true;
             } else if (assignedRole === 'procurement_team' || assignedRole === 'procurement_officer') {
               isEmpProcTeam = true;
+            } else if (assignedRole === 'branch' || assignedRole === 'pharmacy' || assignedRole === 'pharmacy_hub') {
+              cleanRole = 'branch';
+              const explicitBranch = empAccess.permissions.outstockHandling.assignedBranchId ||
+                (Array.isArray(empAccess.permissions.outstockHandling.assignedBranchIds) && empAccess.permissions.outstockHandling.assignedBranchIds.length > 0
+                  ? empAccess.permissions.outstockHandling.assignedBranchIds[0]
+                  : null);
+              if (explicitBranch) {
+                payload.branchId = explicitBranch;
+                payload.allowedBranches = [explicitBranch];
+              }
             }
             hrEmpCustomPerms = empAccess.permissions.outstockHandling.customPermissions || empAccess.permissions.outstockHandling.permissions;
 
@@ -1388,6 +1847,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           can_access_medications_catalog: true,
           can_access_complaints: true,
           can_access_cosmetics_customers: true,
+          can_view_medical_supplies: true,
+          can_view_paperwork: true,
           can_manage_team: true
         };
         Object.assign(payload, payload.permissions);
@@ -1422,6 +1883,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           can_access_complaints: true,
           ...(payload.permissions || {}),
           category_scope: 'cosmetics',
+          can_view_medical_supplies: false,
+          can_view_paperwork: false,
           can_access_suppliers: Boolean(payload.permissions?.can_access_suppliers),
           can_access_supplier_accounts: Boolean(payload.permissions?.can_access_supplier_accounts),
           can_access_order_receiving: Boolean(payload.permissions?.can_access_order_receiving),
@@ -1565,7 +2028,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           const u = String(o.username || '').trim().toLowerCase();
           const p = String(o.password || '').trim();
           return (u === cleanUser || (stdUser && toStdDigits(u) === stdUser)) &&
-                 (cleanPass === p || (stdPass && toStdDigits(p) === stdPass));
+            (cleanPass === p || (stdPass && toStdDigits(p) === stdPass));
         });
         if (found) {
           matchedOwner = {
@@ -1646,12 +2109,15 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
           const isCosmetics = user.role === 'cosmetics_officer' || userPermissions.category_scope === 'cosmetics';
           const effectiveCategoryScope = isCosmetics ? 'cosmetics' : (userPermissions.category_scope || 'all');
-          if (isCosmetics) {
-            userPermissions = {
-              ...userPermissions,
-              category_scope: 'cosmetics'
-            };
-          }
+          const isMgrOrOwner = user.role === 'procurement_manager' || user.role === 'owner' || user.username === 'admin-stock' || user.username === 'saif';
+          const canViewMedicalSupplies = isMgrOrOwner ? true : (isCosmetics ? false : Boolean(userPermissions.can_view_medical_supplies));
+          const canViewPaperwork = isMgrOrOwner ? true : (isCosmetics ? false : Boolean(userPermissions.can_view_paperwork));
+          userPermissions = {
+            ...userPermissions,
+            can_view_medical_supplies: canViewMedicalSupplies,
+            can_view_paperwork: canViewPaperwork,
+            ...(isCosmetics ? { category_scope: 'cosmetics' } : {})
+          };
 
           const userPayload = {
             id: user.id,
@@ -1743,11 +2209,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           const ePass = String(matchedEmp.password || '').trim();
           const uPass = uAccess?.password ? String(uAccess.password).trim() : '';
 
-          const isPassOk = cleanPass === ePass || 
-                           (uPass && cleanPass === uPass) ||
-                           (stdPass && toStdDigits(ePass) === stdPass) || 
-                           (uPass && stdPass && toStdDigits(uPass) === stdPass) ||
-                           (!ePass && !uPass && (cleanPass === '123' || stdPass === '123'));
+          const isPassOk = cleanPass === ePass ||
+            (uPass && cleanPass === uPass) ||
+            (stdPass && toStdDigits(ePass) === stdPass) ||
+            (uPass && stdPass && toStdDigits(uPass) === stdPass) ||
+            (!ePass && !uPass && (cleanPass === '123' || stdPass === '123'));
 
           if (isPassOk && uAccess?.isEnabled !== false && uAccess?.permissions?.outstockHandling?.enabled) {
             const outstockPerm = uAccess.permissions.outstockHandling;
@@ -1777,6 +2243,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               can_access_medications_catalog: Boolean(savedPerms.can_access_medications_catalog),
               can_access_complaints: savedPerms.can_access_complaints !== undefined ? Boolean(savedPerms.can_access_complaints) : true,
               can_access_cosmetics_customers: savedPerms.can_access_cosmetics_customers !== undefined ? Boolean(savedPerms.can_access_cosmetics_customers) : (role === 'cosmetics_officer' || isProcMgr),
+              can_view_medical_supplies: isProcMgr ? true : (role === 'cosmetics_officer' ? false : Boolean(savedPerms.can_view_medical_supplies)),
+              can_view_paperwork: isProcMgr ? true : (role === 'cosmetics_officer' ? false : Boolean(savedPerms.can_view_paperwork)),
               can_manage_team: savedPerms.can_manage_team !== undefined ? Boolean(savedPerms.can_manage_team) : isProcMgr,
               category_scope: role === 'cosmetics_officer' ? 'cosmetics' : (savedPerms.category_scope || 'all')
             };
@@ -1947,11 +2415,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.post('/api/outstock/medications/update-price', authMiddleware, async (req, res) => {
     try {
       const isOwnerOrMgr = req.outstockUser?.role === 'owner' ||
-                           req.outstockUser?.role === 'procurement_manager' ||
-                           req.outstockUser?.role === 'outstock_procurement_manager' ||
-                           req.outstockUser?.isProcurementManager ||
-                           req.outstockUser?.username === 'saif' ||
-                           req.outstockUser?.username === 'admin-stock';
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.role === 'outstock_procurement_manager' ||
+        req.outstockUser?.isProcurementManager ||
+        req.outstockUser?.username === 'saif' ||
+        req.outstockUser?.username === 'admin-stock';
       if (!isOwnerOrMgr && req.outstockUser?.permissions?.can_edit_items === false) {
         return res.status(403).json({ success: false, error: 'غير مصرح - ليس لديك صلاحية تعديل بيانات أو أسعار الأصناف' });
       }
@@ -2005,7 +2473,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       const result = await syncCatalogFromCloud(db, (progress) => {
         try {
           broadcastOutstock('outstock:cloud_sync_progress', progress);
-        } catch {}
+        } catch { }
       });
       if (result.success) {
         broadcastOutstock('outstock:cloud_sync_completed', result);
@@ -2056,11 +2524,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.put('/api/outstock/medications/:id', authMiddleware, async (req, res) => {
     try {
       const isOwnerOrMgr = req.outstockUser?.role === 'owner' ||
-                           req.outstockUser?.role === 'procurement_manager' ||
-                           req.outstockUser?.role === 'outstock_procurement_manager' ||
-                           req.outstockUser?.isProcurementManager ||
-                           req.outstockUser?.username === 'saif' ||
-                           req.outstockUser?.username === 'admin-stock';
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.role === 'outstock_procurement_manager' ||
+        req.outstockUser?.isProcurementManager ||
+        req.outstockUser?.username === 'saif' ||
+        req.outstockUser?.username === 'admin-stock';
       if (!isOwnerOrMgr && req.outstockUser?.permissions?.can_edit_items === false) {
         return res.status(403).json({ success: false, error: 'غير مصرح - ليس لديك صلاحية تعديل بيانات أو أسعار الأصناف' });
       }
@@ -2080,9 +2548,9 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.delete('/api/outstock/medications/:id', authMiddleware, async (req, res) => {
     try {
       const canDelete = req.outstockUser?.role === 'owner' ||
-                        req.outstockUser?.role === 'procurement_manager' ||
-                        req.outstockUser?.username === 'admin-stock' ||
-                        Boolean(req.outstockUser?.permissions?.can_edit_items);
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.username === 'admin-stock' ||
+        Boolean(req.outstockUser?.permissions?.can_edit_items);
       if (!canDelete) {
         return res.status(403).json({ success: false, error: 'غير مصرح بحذف الأصناف من كتالوج الأدوية' });
       }
@@ -2196,6 +2664,344 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     }
   });
 
+  // ── 1.5 استوديو قوالب واتساب نظام OutStock (قراءة / تعديل / استعادة / اختبار) ──
+  app.get('/api/outstock/whatsapp-templates', authMiddleware, async (req, res) => {
+    try {
+      const config = await getOutstockTemplatesConfigFromDb(db, true);
+      res.json({
+        success: true,
+        groups: OUTSTOCK_TEMPLATE_GROUPS,
+        catalog: OUTSTOCK_TEMPLATE_CATALOG,
+        config
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/outstock/whatsapp-templates', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح — تعديل قوالب نظام OutStock متاح للمالك فقط 🔒' });
+      }
+      const { templates = {}, templateKey = null, text = null, enabled = true } = req.body || {};
+      const current = await getOutstockTemplatesConfigFromDb(db, true);
+      const nextRaw = {
+        configRevision: Number(current.configRevision || 0) + 1,
+        updatedAt: new Date().toISOString(),
+        updatedBy: req.outstockUser?.fullName || req.outstockUser?.username || 'owner',
+        templates: { ...current.templates }
+      };
+
+      if (templateKey && typeof text === 'string') {
+        const existingParts = nextRaw.templates[templateKey]?.parts;
+        nextRaw.templates[templateKey] = {
+          key: templateKey,
+          text,
+          enabled: enabled !== false,
+          ...(req.body?.parts && typeof req.body.parts === 'object' ? { parts: req.body.parts } : (existingParts ? { parts: existingParts } : {})),
+          updatedAt: nextRaw.updatedAt
+        };
+      } else if (templates && typeof templates === 'object') {
+        for (const [k, v] of Object.entries(templates)) {
+          if (typeof v === 'string') {
+            nextRaw.templates[k] = { key: k, text: v, enabled: true, parts: nextRaw.templates[k]?.parts, updatedAt: nextRaw.updatedAt };
+          } else if (v && typeof v === 'object') {
+            nextRaw.templates[k] = {
+              key: k,
+              text: typeof v.text === 'string' ? v.text : (nextRaw.templates[k]?.text || ''),
+              enabled: v.enabled !== false,
+              parts: v.parts && typeof v.parts === 'object' ? v.parts : nextRaw.templates[k]?.parts,
+              updatedAt: nextRaw.updatedAt
+            };
+          }
+        }
+      }
+
+      const normalized = normalizeOutstockTemplatesConfig(nextRaw);
+      await db.query(`
+        INSERT INTO public.outstock_settings (setting_key, setting_value, updated_at)
+        VALUES ('outstock_whatsapp_templates', $1::jsonb, CURRENT_TIMESTAMP)
+        ON CONFLICT (setting_key) DO UPDATE SET
+          setting_value = EXCLUDED.setting_value,
+          updated_at = CURRENT_TIMESTAMP
+      `, [JSON.stringify(normalized)]);
+
+      invalidateOutstockTemplatesCache();
+      broadcastOutstock('outstock:templates_updated', { config: normalized });
+      res.json({ success: true, config: normalized, message: '✅ تم حفظ وتعميم قوالب OutStock بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/whatsapp-templates/reset', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح — استعادة القوالب متاح للمالك فقط 🔒' });
+      }
+      const { templateKey = null } = req.body || {};
+      const current = await getOutstockTemplatesConfigFromDb(db, true);
+      let nextRaw;
+      if (templateKey) {
+        const nextTemplates = { ...current.templates };
+        delete nextTemplates[templateKey];
+        nextRaw = {
+          configRevision: Number(current.configRevision || 0) + 1,
+          updatedAt: new Date().toISOString(),
+          updatedBy: req.outstockUser?.fullName || req.outstockUser?.username || 'owner',
+          templates: nextTemplates
+        };
+      } else {
+        nextRaw = {
+          configRevision: Number(current.configRevision || 0) + 1,
+          updatedAt: new Date().toISOString(),
+          updatedBy: req.outstockUser?.fullName || req.outstockUser?.username || 'owner',
+          templates: {}
+        };
+      }
+
+      const normalized = normalizeOutstockTemplatesConfig(nextRaw);
+      await db.query(`
+        INSERT INTO public.outstock_settings (setting_key, setting_value, updated_at)
+        VALUES ('outstock_whatsapp_templates', $1::jsonb, CURRENT_TIMESTAMP)
+        ON CONFLICT (setting_key) DO UPDATE SET
+          setting_value = EXCLUDED.setting_value,
+          updated_at = CURRENT_TIMESTAMP
+      `, [JSON.stringify(normalized)]);
+
+      invalidateOutstockTemplatesCache();
+      broadcastOutstock('outstock:templates_updated', { config: normalized });
+      res.json({
+        success: true,
+        config: normalized,
+        message: templateKey ? '🔄 تم استعادة القالب للنص الافتراضي بنجاح' : '🔄 تم استعادة كافة القوالب الافتراضية بنجاح'
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/whatsapp-templates/test-send', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح' });
+      }
+      const { templateKey, text = null, phone = null } = req.body || {};
+      const def = OUTSTOCK_TEMPLATE_CATALOG.find((t) => t.key === templateKey);
+      if (!def) {
+        return res.status(404).json({ success: false, error: 'القالب غير موجود' });
+      }
+
+      const cfg = await getOutstockTemplatesConfigFromDb(db, true);
+      const overrideCfg = typeof text === 'string'
+        ? { ...cfg, templates: { ...cfg.templates, [templateKey]: { key: templateKey, text, enabled: true } } }
+        : cfg;
+      const rendered = renderOutstockTemplate(templateKey, def.sampleData || {}, overrideCfg);
+
+      let targetPhones = phone ? [String(phone).trim()] : await resolveOwnerWhatsappPhones(db, getSafeHrSettings);
+      targetPhones = targetPhones.filter(Boolean);
+      if (targetPhones.length === 0) {
+        return res.status(400).json({ success: false, error: 'يرجى تحديد رقم هاتف أو إضافة رقم للمالك أولاً' });
+      }
+
+      const testMsg = `🧪 *معاينة تجريبية لقالب: ${def.title}*\n━━━━━━━━━━━━━━━━━━\n${rendered}`;
+      const sent = await sendOutstockWhatsApp({ phone: targetPhones[0], message: testMsg });
+      res.json({
+        success: Boolean(sent),
+        phone: targetPhones[0],
+        message: sent ? `✅ تم إرسال الرسالة التجريبية إلى ${targetPhones[0]}` : '⚠️ تعذر التسليم عبر خادم الواتساب، تأكد من اقتران الجلسة'
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── 1.6 تبويب مراقبة النظام والتقرير الشامل (تقارير + PDF + جدولة + سجل) ──
+  app.get('/api/outstock/monitoring/comprehensive-report', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح — مراقبة النظام الشاملة متاحة للمالك فقط 🔒' });
+      }
+      const { fromDate, toDate, rangeMode = 'today', branchId = 'all', sections } = req.query || {};
+      let includedSections = DEFAULT_MONITORING_SECTIONS;
+      if (sections) {
+        try {
+          includedSections = { ...DEFAULT_MONITORING_SECTIONS, ...JSON.parse(sections) };
+        } catch { }
+      }
+
+      const [reportData, templatesConfig] = await Promise.all([
+        compileOutstockMonitoringReport(db, {
+          fromDate,
+          toDate,
+          rangeMode,
+          branchId,
+          includedSections,
+          getSettingsFromStorage: getSafeHrSettings
+        }),
+        getOutstockTemplatesConfigFromDb(db)
+      ]);
+
+      const whatsappMessage = formatOutstockMonitoringWhatsAppMessage(reportData, templatesConfig);
+      const pdfHtml = buildOutstockMonitoringPdfHtml(reportData);
+
+      res.json({
+        success: true,
+        report: reportData,
+        whatsappMessage,
+        pdfHtml
+      });
+    } catch (err) {
+      console.error('[OutStock Monitoring Report Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/outstock/monitoring/comprehensive-report/pdf', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).send('غير مصرح');
+      }
+      const { fromDate, toDate, rangeMode = 'today', branchId = 'all', sections } = req.query || {};
+      let includedSections = DEFAULT_MONITORING_SECTIONS;
+      if (sections) {
+        try {
+          includedSections = { ...DEFAULT_MONITORING_SECTIONS, ...JSON.parse(sections) };
+        } catch { }
+      }
+
+      const reportData = await compileOutstockMonitoringReport(db, {
+        fromDate,
+        toDate,
+        rangeMode,
+        branchId,
+        includedSections,
+        getSettingsFromStorage: getSafeHrSettings
+      });
+      const pdfHtml = buildOutstockMonitoringPdfHtml(reportData);
+      const pdfBuffer = await renderOutstockPdfBuffer(pdfHtml);
+      if (!pdfBuffer) {
+        return res.status(502).send('تعذر توليد ملف PDF عبر خادم الطباعة');
+      }
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="OutStock_Monitoring_${reportData.meta.fromDate}_to_${reportData.meta.toDate}.pdf"`);
+      res.setHeader('Content-Length', pdfBuffer.length);
+      res.end(pdfBuffer);
+    } catch (err) {
+      res.status(500).send(err.message);
+    }
+  });
+
+  app.post('/api/outstock/monitoring/send-report', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح — متاح للمالك فقط 🔒' });
+      }
+      const {
+        fromDate = null,
+        toDate = null,
+        rangeMode = 'today',
+        branchId = 'all',
+        includedSections = DEFAULT_MONITORING_SECTIONS,
+        customPhones = null,
+        attachPdf = true
+      } = req.body || {};
+
+      const result = await dispatchOutstockMonitoringReport(db, {
+        fromDate,
+        toDate,
+        rangeMode,
+        branchId,
+        includedSections,
+        customPhones,
+        attachPdf: attachPdf !== false,
+        dispatchType: 'manual',
+        createdBy: req.outstockUser?.fullName || req.outstockUser?.username || 'owner',
+        getSettingsFromStorage: getSafeHrSettings
+      });
+
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+
+      res.json({
+        success: true,
+        message: `✅ تم إرسال التقرير الشامل (${attachPdf !== false ? 'رسالة + PDF احترافي' : 'رسالة نصية'}) إلى ${result.sentCount} من أصل ${result.results.length} رقم بنجاح!`,
+        ...result
+      });
+    } catch (err) {
+      console.error('[OutStock Monitoring Send Error]:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/outstock/monitoring/config', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح' });
+      }
+      const [config, ownerRoutingPhones] = await Promise.all([
+        getOutstockMonitoringConfig(db, getSafeHrSettings),
+        resolveOwnerWhatsappPhones(db, getSafeHrSettings)
+      ]);
+      res.json({ success: true, config, ownerRoutingPhones });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/monitoring/config', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح — تعديل جدولة المراقبة للمالك فقط 🔒' });
+      }
+      const saved = await saveOutstockMonitoringConfig(
+        db,
+        req.body || {},
+        req.outstockUser?.fullName || req.outstockUser?.username || 'owner'
+      );
+      broadcastOutstock('outstock:monitoring_config_updated', { config: saved });
+      res.json({ success: true, config: saved, message: '✅ تم حفظ إعدادات الجدولة وأرقام المالك بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/outstock/monitoring/history', authMiddleware, async (req, res) => {
+    try {
+      if (req.outstockUser?.role !== 'owner') {
+        return res.status(403).json({ success: false, error: 'غير مصرح' });
+      }
+      await ensureOutstockMonitoringSchema(db);
+    await ensureProcurementWhatsAppSchema(db);
+      const rowsRes = await db.query(
+        'SELECT * FROM public.outstock_monitoring_dispatches ORDER BY dispatched_at DESC LIMIT 30'
+      );
+      res.json({ success: true, history: rowsRes.rows || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/whatsapp/owner-command', async (req, res) => {
+    try {
+      const { senderPhone, message } = req.body || {};
+      const botRes = await handleOutstockOwnerBotCommand(db, {
+        senderPhone,
+        message,
+        getSettingsFromStorage: getSafeHrSettings
+      });
+      if (!botRes) {
+        return res.json({ success: true, handled: false });
+      }
+      return res.json({ success: true, handled: true, ...botRes });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // ───────────────────────────────────────────────────────────────────────────
   // 2. إدارة الفروع ومزامنتها من منظومة الرواتب
   // ───────────────────────────────────────────────────────────────────────────
@@ -2262,8 +3068,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       if (branchId) {
         const branchMatched = eligible.filter((emp) => {
           return String(emp.branchId) === String(branchId) ||
-                 String(emp.branch) === String(branchId) ||
-                 String(emp.workplace) === String(branchId);
+            String(emp.branch) === String(branchId) ||
+            String(emp.workplace) === String(branchId);
         });
         if (branchMatched.length > 0) {
           eligible = branchMatched;
@@ -2834,7 +3640,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         const userRoleNorm = String(req.outstockUser.role || '').replace('outstock_', '');
         const isBranchUser = userRoleNorm === 'branch';
         const isRestrictedOfficer = (userRoleNorm === 'procurement_officer' || userRoleNorm === 'procurement' || userRoleNorm === 'cosmetics_officer') &&
-                                    Array.isArray(req.outstockUser.allowedBranches) && req.outstockUser.allowedBranches.length > 0;
+          Array.isArray(req.outstockUser.allowedBranches) && req.outstockUser.allowedBranches.length > 0;
 
         if (isBranchUser) {
           const rawBId = branchId || req.outstockUser.branchId || req.outstockUser.id;
@@ -3082,6 +3888,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         }
       }
 
+      const cleanOrderMedicationImage = normalizeIncomingImageData(medicationImageUrl);
+
       // إدراج رأس الطلب مع التصنيف ونوع الطلب والتوقيت
       await db.query(`
         INSERT INTO public.outstock_orders (
@@ -3102,7 +3910,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         orderReceiverCode || null,
         orderReceiverName || null,
         paymentSplits ? JSON.stringify(paymentSplits) : null,
-        medicationImageUrl || null,
+        cleanOrderMedicationImage || null,
         orderType || 'customer',
         branchRequestReason || null
       ]);
@@ -3120,8 +3928,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           price = (pMin + (pMax || pMin)) / 2;
         }
         const total = qty * price;
-        const itemType = it.itemType || it.item_type || 'medication';
-        const imgUrl = it.imageUrl || it.image_url || null;
+        const itemType = normalizeOutstockItemType(it.itemType || it.item_type || 'medication');
+        const imgUrl = normalizeIncomingImageData(it.imageUrl || it.image_url) || (cleanOrderMedicationImage || null);
         const itmLink = it.itemLink || it.item_link || null;
 
         await db.query(`
@@ -3219,81 +4027,154 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         });
       }
 
-      // إرسال إشعار واتساب تلقائي لإدارة المشتريات ومسؤول مستحضرات التجميل بالطلب الجديد مع صيانة الخصوصية
+      // إرسال إشعار واتساب تلقائي لإدارة المشتريات وفريقها ومسؤول مستحضرات التجميل (متعدد الأرقام + روابط القرار السريع)
       (async () => {
         try {
+          const procBotSettings = await getProcurementWaBotSettings(db).catch(() => ({ realtimeOrderAlertsEnabled: true }));
+          if (procBotSettings.realtimeOrderAlertsEnabled === false) {
+            return; // إشعارات الطلبات الفورية للمشتريات موقوفة عبر إعدادات البوت/الأوامر
+          }
           const setRow = await db.query("SELECT setting_value FROM public.outstock_settings WHERE setting_key = 'general_settings'");
           const generalSettings = setRow.rows[0]?.setting_value || {};
           const procPhone = generalSettings.procurementWhatsappPhone;
           const cosmPhone = generalSettings.cosmeticsWhatsappPhone;
 
-          // فرز دقيق وصارم: فصل أصناف مستحضرات التجميل عن الأدوية العلاجية
+          // جلب كافة مستلمي الواتساب المفعلين من جدول تعدد الأرقام
+          const allRecipients = await listProcurementRecipients(db).catch(() => []);
+          const realtimeRecipients = allRecipients.filter((r) => r.is_active !== false && r.can_receive_realtime_orders !== false);
+
           const cosmItems = insertedItems.filter(it => it.itemType === 'cosmetics' || it.item_type === 'cosmetics');
           const medItems = insertedItems.filter(it => it.itemType !== 'cosmetics' && it.item_type !== 'cosmetics');
 
           const targets = [];
+          const seenTargetKeys = new Set();
 
-          // 1) إذا كان الطلب يحتوي على أصناف مستحضرات تجميل، ترسل لمسؤول التجميل فقط وحصراً تلك الأصناف وصورها
+          const pushTarget = (rcp, roleType, itemsSubset) => {
+            if (!itemsSubset || itemsSubset.length === 0) return;
+            const normPhone = normalizeEgyptPhone(rcp.phone);
+            if (!normPhone || normPhone.length < 10) return;
+            // التحقق من نطاق الفروع للمستلم
+            if (Array.isArray(rcp.allowed_branches) && rcp.allowed_branches.length > 0 && !rcp.allowed_branches.map(String).includes(String(branchId))) {
+              return;
+            }
+            const tKey = `${roleType}__${normPhone}`;
+            if (seenTargetKeys.has(tKey)) return;
+            seenTargetKeys.add(tKey);
+
+            const imgs = [];
+            if (roleType === 'procurement' && medicationImageUrl) imgs.push(medicationImageUrl);
+            itemsSubset.forEach((it) => {
+              if (it.imageUrl && !imgs.includes(it.imageUrl)) imgs.push(it.imageUrl);
+            });
+            targets.push({
+              recipient: rcp,
+              roleType,
+              phone: normPhone,
+              items: itemsSubset,
+              images: imgs
+            });
+          };
+
+          // 1) مطابقة المستلمين المسجلين في جدول تعدد الأرقام (مع عزل تام للتجميل عن المشتريات)
+          for (const rcp of realtimeRecipients) {
+            const allowedCats = Array.isArray(rcp.allowed_categories) && rcp.allowed_categories.length > 0
+              ? rcp.allowed_categories.map((x) => String(x).toLowerCase())
+              : [...NON_COSMETICS_PROCUREMENT_CATEGORIES];
+
+            if (rcp.role === 'cosmetics_officer') {
+              pushTarget(rcp, 'cosmetics', cosmItems);
+            } else {
+              const matchedMedSide = medItems.filter((it) => allowedCats.includes(String(it.itemType || it.item_type || 'medication').toLowerCase()));
+              pushTarget(rcp, 'procurement', matchedMedSide);
+              if (rcp.role === 'owner_observer' && allowedCats.includes('cosmetics') && cosmItems.length > 0) {
+                pushTarget(rcp, 'cosmetics', cosmItems);
+              }
+            }
+          }
+
+          // 2) Fallback للإعدادات القديمة إن لم يغطّها الجدول
           if (cosmItems.length > 0 && cosmPhone) {
-            const cosmImages = [];
-            cosmItems.forEach(it => {
-              if (it.imageUrl && !cosmImages.includes(it.imageUrl)) cosmImages.push(it.imageUrl);
-            });
-            targets.push({
-              roleType: 'cosmetics',
-              phone: cosmPhone,
-              title: '💄 *طلب نواقص مستحضرات تجميل جديد وارد!*',
-              items: cosmItems,
-              images: cosmImages
-            });
+            pushTarget({ id: null, label: 'مسؤول التجميل', phone: cosmPhone, allowed_branches: [] }, 'cosmetics', cosmItems);
           }
-
-          // 2) إذا كان الطلب يحتوي على أدوية، ترسل فقط الأصناف الدوائية وصورها لإدارة المشتريات
           if (medItems.length > 0 && procPhone) {
-            const medImages = [];
-            if (medicationImageUrl) medImages.push(medicationImageUrl);
-            medItems.forEach(it => {
-              if (it.imageUrl && !medImages.includes(it.imageUrl)) medImages.push(it.imageUrl);
-            });
-            targets.push({
-              roleType: 'procurement',
-              phone: procPhone,
-              title: '💊 *طلب نواقص أدوية جديد وارد لإدارة المشتريات!*',
-              items: medItems,
-              images: medImages
-            });
+            pushTarget({ id: null, label: 'مدير المشتريات', phone: procPhone, allowed_branches: [] }, 'procurement', medItems);
           }
 
-          // جلسة الواتساب المعتمدة للإرسال (جلسة الفرع المقترن أولاً ثم الإدارة كـ Fallback)
           const branchSession = resolveCanonicalBranchSessionId(branchId);
           const sessionsToTry = branchSession && branchSession !== 'hr_main' ? [branchSession, 'hr_main'] : ['hr_main'];
+          const publicBase = await resolvePublicAppBaseUrl(db);
 
           for (const target of targets) {
-            let cleanPhone = String(target.phone).replace(/\D/g, '');
-            if (cleanPhone.length < 9) continue;
-            const normalizedPhone = (cleanPhone.startsWith('01') && cleanPhone.length === 11) ? ('2' + cleanPhone) : cleanPhone;
+            const normalizedPhone = target.phone;
+
+            // إنشاء أكواد قصيرة وروابط قرار سريع لبنود الطلب
+            const mockReportData = {
+              allItems: target.items.map((it) => ({
+                itemId: it.id,
+                branchId,
+                medicationName: it.medicationName,
+                normalizedStatus: 'pending'
+              }))
+            };
+            const tokMeta = await createDispatchAndTokens(db, {
+              recipient: target.recipient,
+              source: 'realtime_order',
+              filters: { branchId, orderId: fullOrder.id },
+              reportData: mockReportData,
+              hasExcel: false,
+              baseUrl: publicBase,
+              createdBy: 'realtime_order'
+            }).catch(() => ({ shortCodeByItemId: {}, batchPortalUrl: '' }));
 
             const itmsSummary = target.items.map((it, idx) => {
               const unitLabel = it.unitType === 'strip' ? 'شريط' : 'علبة';
-              const typeBadge = (it.itemType === 'cosmetics' || it.item_type === 'cosmetics') ? ' [مستحضر تجميل]' : '';
-              return `  ${idx + 1}. ${it.medicationName} (${it.quantity} ${unitLabel})${typeBadge}`;
+              const rawT = it.itemType || it.item_type;
+              const typeBadge = rawT === 'cosmetics'
+                ? ' [مستحضر تجميل]'
+                : (rawT === 'medical_supplies'
+                  ? ' [مستلزمات طبية 🩺]'
+                  : (rawT === 'paperwork' ? ' [ورقيات 📄]' : ''));
+              const sc = tokMeta.shortCodeByItemId?.[String(it.id)];
+              const scPrefix = sc ? `[\`${sc}\`] ` : '';
+              return `  ${idx + 1}. ${scPrefix}${it.medicationName} (${it.quantity} ${unitLabel})${typeBadge}`;
             }).join('\n');
 
             const paidNum = parseFloat(fullOrder.paidAmount || 0);
             const remainingNum = parseFloat(fullOrder.remainingAmount || 0);
             const totalNum = parseFloat(fullOrder.netAmount || fullOrder.totalAmount || 0);
 
-            // صياغة الرسالة الخالية تماماً من بيانات العميل الحساسة مع إبراز العربون والفرع
-            const waMsg = `${target.title}\n` +
-              `🏢 *الفرع:* ${currentBranchName}\n` +
-              `📋 *رقم الطلب:* #${fullOrder.orderNumber}\n` +
-              `👤 *الصيدلي المسجل:* ${fullOrder.orderReceiverName || fullOrder.responsiblePharmacist || 'صيدلي الفرع'}\n` +
-              `📦 *الأصناف المطلوبة:*\n${itmsSummary}\n` +
-              `💰 *العربون المدفوع:* ${paidNum.toFixed(2)} ج.م\n` +
-              `💵 *المبلغ المتبقي:* ${remainingNum.toFixed(2)} ج.م\n` +
-              `🏷️ *إجمالي الطلب:* ${totalNum.toFixed(2)} ج.م\n` +
-              (fullOrder.customerNotes ? `📝 *ملاحظات الطلب:* ${fullOrder.customerNotes}\n` : '') +
-              `⏰ *التوقيت:* ${new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`;
+            const tplCfg = await getOutstockTemplatesConfigFromDb(db);
+            const tplKey = target.roleType === 'cosmetics' ? 'new_cosmetics_order_to_officer' : 'new_med_order_to_procurement';
+            const tplParts = tplCfg?.templates?.[tplKey]?.parts || {};
+            const itmsSummaryWithParts = target.items.map((it, idx) => {
+              const unitLabel = it.unitType === 'strip' ? 'شريط' : 'علبة';
+              const rawT = it.itemType || it.item_type;
+              const typeBadge = rawT === 'cosmetics'
+                ? ' [مستحضر تجميل]'
+                : (rawT === 'medical_supplies'
+                  ? ' [مستلزمات طبية 🩺]'
+                  : (rawT === 'paperwork' ? ' [ورقيات 📄]' : ''));
+              const sc = tokMeta.shortCodeByItemId?.[String(it.id)];
+              const scPrefix = (tplParts.showShortCode !== false && sc) ? `[\`${sc}\`] ` : '';
+              return `  ${idx + 1}. ${scPrefix}${it.medicationName} (${it.quantity} ${unitLabel})${typeBadge}`;
+            }).join('\n');
+
+            let waMsg = renderOutstockTemplate(tplKey, {
+              branch_name: currentBranchName,
+              order_number: fullOrder.orderNumber,
+              pharmacist_name: fullOrder.orderReceiverName || fullOrder.responsiblePharmacist || 'صيدلي الفرع',
+              items_list: itmsSummaryWithParts,
+              paid_amount: paidNum.toFixed(2),
+              remaining_amount: remainingNum.toFixed(2),
+              total_amount: totalNum.toFixed(2),
+              notes_line: fullOrder.customerNotes ? `📝 *ملاحظات الطلب:* ${fullOrder.customerNotes}\n` : '',
+              time: new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })
+            }, tplCfg);
+            if (!waMsg) continue;
+
+            if (tplParts.showPortalLink !== false && tokMeta.batchPortalUrl) {
+              waMsg += `\n\n⚡ *رابط القرار السريع (متوفر / تعديل كمية / قيد التجهيز / غير متوفر):*\n${tokMeta.batchPortalUrl}\n💡 أو أرسل بالرد: \`متوفر P...\` | \`اوامر المشتريات\``;
+            }
 
             const waUrls = ['http://hr-whatsapp-server:3100/send', 'http://127.0.0.1:3100/send'];
 
@@ -3325,6 +4206,9 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                     const resData = await wRes.json().catch(() => ({}));
                     if (resData?.success) {
                       sentSuccessfully = true;
+                      if (resData.messageId && tokMeta.dispatchId) {
+                        await db.query('UPDATE public.outstock_procurement_wa_dispatches SET wa_message_id = $1 WHERE id = $2', [resData.messageId, tokMeta.dispatchId]).catch(() => {});
+                      }
                       break;
                     }
                   }
@@ -3845,6 +4729,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         return;
       }
 
+      const procBotSettings = await getProcurementWaBotSettings(db).catch(() => ({ realtimeOrderAlertsEnabled: true }));
+      if (procBotSettings.realtimeOrderAlertsEnabled === false) {
+        return;
+      }
+
       const setRow = await db.query("SELECT setting_value FROM public.outstock_settings WHERE setting_key = 'general_settings'");
       const generalSettings = setRow.rows[0]?.setting_value || {};
       const procPhone = generalSettings.procurementWhatsappPhone;
@@ -3906,8 +4795,13 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         // صياغة تفاصيل البنود المعدلة الخاصة بهذا الهدف فقط
         const modifiedDetails = target.modified.map((it, idx) => {
           const unitLabel = it.unitType === 'strip' ? 'شريط' : 'علبة';
-          const typeBadge = (it.itemType === 'cosmetics' || it.item_type === 'cosmetics') ? ' [مستحضر تجميل]' : '';
-          
+          const rawT = it.itemType || it.item_type;
+          const typeBadge = rawT === 'cosmetics'
+            ? ' [مستحضر تجميل]'
+            : (rawT === 'medical_supplies'
+              ? ' [مستلزمات طبية 🩺]'
+              : (rawT === 'paperwork' ? ' [ورقيات 📄]' : ''));
+
           if (it.changeType === 'removed') {
             return `  ${idx + 1}. ❌ *تم حذف هذا الصنف من الطلب:* ~${it.medicationName}~ (${it.quantity} ${unitLabel})`;
           }
@@ -3933,26 +4827,30 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         // ملخص أصناف هذا الهدف بعد التعديل
         const currentItemsSummary = (Array.isArray(target.currentList) && target.currentList.length > 0)
           ? target.currentList.map((it, idx) => {
-              const uLabel = it.unitType === 'strip' ? 'شريط' : 'علبة';
-              return `  ${idx + 1}. ${it.medicationName} (${it.quantity} ${uLabel})`;
-            }).join('\n')
+            const uLabel = it.unitType === 'strip' ? 'شريط' : 'علبة';
+            return `  ${idx + 1}. ${it.medicationName} (${it.quantity} ${uLabel})`;
+          }).join('\n')
           : '  (لا توجد أصناف)';
 
-        const waMsg = `${target.title}\n` +
-          `━━━━━━━━━━━━━━━━━━━\n` +
-          `🏢 *الفرع:* ${branchName || branchId}\n` +
-          `📋 *رقم الطلب:* #${order.order_number || order.orderNumber}\n` +
-          `👤 *الصيدلي المسؤول:* ${responsiblePharmacist || 'صيدلي الفرع'}\n` +
-          `⏰ *وقت التعديل:* ${new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })} (${new Date().toLocaleDateString('ar-EG')})\n` +
-          (order.delivery_type === 'other_branch_pickup' && order.delivery_target_branch ? `🔄 *التسليم في فرع:* ${order.delivery_target_branch}\n` : '') +
-          `━━━━━━━━━━━━━━━━━━━\n` +
-          `✏️ *بيانات الصنف الذي تم تغييره / تعديله:*\n${modifiedDetails}\n` +
-          `━━━━━━━━━━━━━━━━━━━\n` +
-          `📦 *قائمة أصناف ${target.roleType === 'cosmetics' ? 'مستحضرات التجميل' : 'الأدوية'} بالطلب:*\n${currentItemsSummary}\n` +
-          `💰 *العربون:* ${paidNum.toFixed(2)} ج.م | *المتبقي:* ${remainingNum.toFixed(2)} ج.م | *الإجمالي:* ${totalNum.toFixed(2)} ج.م\n` +
-          (customerNotes ? `📝 *ملاحظات الطلب:* ${customerNotes}\n` : '') +
-          `━━━━━━━━━━━━━━━━━━━\n` +
-          `${target.alertFooter}`;
+        const tplCfgMod = await getOutstockTemplatesConfigFromDb(db);
+        const modTplKey = target.roleType === 'cosmetics' ? 'order_item_modified_cosmetics' : 'order_item_modified_procurement';
+        const waMsg = renderOutstockTemplate(modTplKey, {
+          branch_name: branchName || branchId,
+          order_number: order.order_number || order.orderNumber,
+          pharmacist_name: responsiblePharmacist || 'صيدلي الفرع',
+          time: new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }),
+          date: new Date().toLocaleDateString('ar-EG'),
+          pickup_branch_line: (order.delivery_type === 'other_branch_pickup' && order.delivery_target_branch)
+            ? `🔄 *التسليم في فرع:* ${order.delivery_target_branch}\n`
+            : '',
+          modified_details: modifiedDetails,
+          current_items_list: currentItemsSummary,
+          paid_amount: paidNum.toFixed(2),
+          remaining_amount: remainingNum.toFixed(2),
+          total_amount: totalNum.toFixed(2),
+          notes_line: customerNotes ? `📝 *ملاحظات الطلب:* ${customerNotes}\n` : ''
+        }, tplCfgMod);
+        if (!waMsg) continue;
 
         const waUrls = ['http://hr-whatsapp-server:3100/send', 'http://127.0.0.1:3100/send'];
 
@@ -4067,13 +4965,30 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               price = (pMin + (pMax || pMin)) / 2;
             }
             const total = qty * price;
-            const itemType = it.itemType || it.item_type || 'medication';
-            const imgUrl = it.imageUrl || it.image_url || null;
+            const itemType = normalizeOutstockItemType(it.itemType || it.item_type || 'medication');
+            const rawImg = it.imageUrl || it.image_url || null;
+            let imgUrl = normalizeIncomingImageData(rawImg);
             const itmLink = it.itemLink || it.item_link || null;
 
             if (it.id) {
               const matchedExisting = existingItems.find((ex) => String(ex.id) === String(it.id));
               if (matchedExisting) {
+                // الحفاظ على الصورة الحقيقية السابقة إذا كان المدخل فارغاً أو رابطاً افتراضياً
+                if (!imgUrl && matchedExisting.image_url && !isOutstockVirtualImageUrl(matchedExisting.image_url)) {
+                  imgUrl = matchedExisting.image_url;
+                }
+                if (!imgUrl && isOutstockVirtualImageUrl(rawImg)) {
+                  const refItemMatch = rawImg.match(/\/api\/outstock\/order-items\/([^/]+)\/image/);
+                  if (refItemMatch) {
+                    const foundPrev = existingItems.find((ex) => String(ex.id) === String(refItemMatch[1]));
+                    if (foundPrev && foundPrev.image_url && !isOutstockVirtualImageUrl(foundPrev.image_url)) {
+                      imgUrl = foundPrev.image_url;
+                    }
+                  }
+                }
+                if (!imgUrl && existingOrder.medication_image_url && !isOutstockVirtualImageUrl(existingOrder.medication_image_url)) {
+                  imgUrl = existingOrder.medication_image_url;
+                }
                 const oldName = String(matchedExisting.medication_name || '').trim();
                 const newName = String(it.medicationName || '').trim();
                 const oldQty = parseInt(matchedExisting.quantity || 1, 10);
@@ -4147,6 +5062,18 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               }
             } else {
               // صنف بديل جديد أضيف في الطلب
+              if (!imgUrl && isOutstockVirtualImageUrl(rawImg)) {
+                const refItemMatch = rawImg.match(/\/api\/outstock\/order-items\/([^/]+)\/image/);
+                if (refItemMatch) {
+                  const foundPrev = existingItems.find((ex) => String(ex.id) === String(refItemMatch[1]));
+                  if (foundPrev && foundPrev.image_url && !isOutstockVirtualImageUrl(foundPrev.image_url)) {
+                    imgUrl = foundPrev.image_url;
+                  }
+                }
+              }
+              if (!imgUrl && existingOrder.medication_image_url && !isOutstockVirtualImageUrl(existingOrder.medication_image_url)) {
+                imgUrl = existingOrder.medication_image_url;
+              }
               const newId = `item_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
               modifiedItems.push({
                 changeType: 'substitute',
@@ -4488,7 +5415,37 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         }
         const total = qty * price;
         const itemType = it.itemType || it.item_type || 'medication';
-        const imgUrl = it.imageUrl || it.image_url || null;
+        let rawImg = it.imageUrl || it.image_url || null;
+        let imgUrl = normalizeIncomingImageData(rawImg);
+
+        // إذا كانت الصورة فارغة أو كانت رابطاً افتراضياً، استرجع الصورة الحقيقية السابقة
+        if (!imgUrl) {
+          if (isOutstockVirtualImageUrl(rawImg)) {
+            const refMatch = rawImg.match(/\/api\/outstock\/order-items\/([^/]+)\/image/);
+            if (refMatch) {
+              const matchedRef = previousItems.find(p => String(p.id) === String(refMatch[1]));
+              if (matchedRef && matchedRef.image_url && !isOutstockVirtualImageUrl(matchedRef.image_url)) {
+                imgUrl = matchedRef.image_url;
+              }
+            }
+          }
+          if (!imgUrl && it.id) {
+            const matchedById = previousItems.find(p => String(p.id) === String(it.id));
+            if (matchedById && matchedById.image_url && !isOutstockVirtualImageUrl(matchedById.image_url)) {
+              imgUrl = matchedById.image_url;
+            }
+          }
+          if (!imgUrl && it.medicationName) {
+            const normName = String(it.medicationName).trim().toLowerCase();
+            const matchedByName = previousItems.find(p => String(p.medication_name || '').trim().toLowerCase() === normName && p.image_url && !isOutstockVirtualImageUrl(p.image_url));
+            if (matchedByName) {
+              imgUrl = matchedByName.image_url;
+            }
+          }
+          if (!imgUrl && existingOrder.medication_image_url && !isOutstockVirtualImageUrl(existingOrder.medication_image_url)) {
+            imgUrl = existingOrder.medication_image_url;
+          }
+        }
         const itmLink = it.itemLink || it.item_link || null;
 
         await db.query(`
@@ -4606,19 +5563,19 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       // فحص هل قامت المشتريات بتوفير أصناف متوفرة وجاهزة للتسليم بالفرع ولم تسلَّم بعد
       const itemsRes = await db.query("SELECT * FROM public.outstock_order_items WHERE order_id = $1", [orderId]);
       const allItems = itemsRes.rows;
-      
-      const undeliveredAvailableItems = allItems.filter(i => 
-        !i.pruned_from_bill && 
-        i.item_status !== 'delivered' && 
+
+      const undeliveredAvailableItems = allItems.filter(i =>
+        !i.pruned_from_bill &&
+        i.item_status !== 'delivered' &&
         i.item_status !== 'returned' &&
         (i.item_status === 'available_by_procurement' || i.item_status === 'available')
       );
 
       // إذا كانت هناك أصناف وفرتها المشتريات بالفعل وجاهزة للتسليم بالفرع ولم تسلم بعد، يُمنع الحذف ويُطلب تسليمها أو عمل مرتجع للأصناف المتوفرة
       if (undeliveredAvailableItems.length > 0) {
-        return res.status(400).json({ 
-          success: false, 
-          error: 'لا يمكن حذف الطلب بعد أن قامت إدارة المشتريات بتوفيره بالفرع، يرجى تسليمه للعميل أو عمل مرتجع للأصناف المتوفرة' 
+        return res.status(400).json({
+          success: false,
+          error: 'لا يمكن حذف الطلب بعد أن قامت إدارة المشتريات بتوفيره بالفرع، يرجى تسليمه للعميل أو عمل مرتجع للأصناف المتوفرة'
         });
       }
 
@@ -4716,8 +5673,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         broadcastOutstock('outstock:order_updated', { orderId, branchId: order.branch_id });
         broadcastOutstock('outstock:order_delivered', { orderId, branchId: order.branch_id, isSettled: true });
 
-        return res.json({ 
-          success: true, 
+        return res.json({
+          success: true,
           message: 'تم تسوية واسترداد العربون وإلغاء الصنف غير المتوفر بنجاح، وتثبيت الأصناف المستلمة للعميل',
           refundAmount: paidAmount,
           refundDestination,
@@ -4732,8 +5689,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       }
 
       broadcastOutstock('outstock:order_deleted', { orderId, branchId: order.branch_id });
-      res.json({ 
-        success: true, 
+      res.json({
+        success: true,
         message: 'تم إلغاء وحذف الطلب وتسوية العربون بنجاح',
         refundAmount: paidAmount,
         refundDestination,
@@ -4821,39 +5778,33 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       // 🚨 إرسال تنبيه سيادي فوري عبر الواتساب للمالك لتأخر الرد على الاستعلام
       (async () => {
         try {
-          let ownerPhone = null;
-          if (typeof getSettingsFromStorage === 'function') {
-            const mainState = await getSettingsFromStorage('pharmacy-tracker-data');
-            const alertsConfig = mainState?.orgSettings?.biometricWhatsAppAlerts || {};
-            ownerPhone = alertsConfig.ownerWhatsAppNumber || mainState?.orgSettings?.ownerPhone;
-          }
-          if (!ownerPhone) {
-            const sRes = await db.query("SELECT * FROM public.outstock_settings WHERE key = 'owner_whatsapp_phone'");
-            ownerPhone = sRes.rows[0]?.value;
-          }
-
-          if (ownerPhone) {
+          const ownerPhonesList = await resolveOwnerWhatsappPhones(db, getSafeHrSettings);
+          if (ownerPhonesList.length > 0) {
+            const tplCfg = await getOutstockTemplatesConfigFromDb(db);
             const dateStr = new Date().toLocaleDateString('ar-EG');
             const timeStr = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-            const ownerMsg = `🚨 *تنبيه سيادي - تصعيد شكوى تأخر رد المشتريات*\n` +
-              `🏢 *الفرع المُصعّد:* ${inq.branch_name || inq.branch_id}\n` +
-              `💊 *اسم الصنف المستعلم عنه:* *${inq.medication_name}*\n` +
-              `👤 *الصيدلي محرر الشكوى:* ${pharmacistName || inq.pharmacist_name || 'صيدلي الفرع'}\n` +
-              `📅 *تاريخ إنشاء الاستعلام الأصلي:* ${new Date(inq.created_at).toLocaleString('ar-EG')}\n` +
-              `⏰ *وقت التصعيد:* ${dateStr} - ${timeStr}\n` +
-              `📝 *تفاصيل وملاحظات الصيدلي:*\n` +
-              `"${notes || 'تأخر غير مبرر في مراجعة وتوفير أو تسعير الصنف من قبل المشتريات'}"\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              `يرجى التوجيه العاجل لإدارة المشتريات لحسم الاستعلام بالمنظومة.`;
+            const ownerMsg = renderOutstockTemplate('inquiry_complaint_to_owner', {
+              branch_name: inq.branch_name || inq.branch_id,
+              medication_name: inq.medication_name,
+              pharmacist_name: pharmacistName || inq.pharmacist_name || 'صيدلي الفرع',
+              created_at: new Date(inq.created_at).toLocaleString('ar-EG'),
+              date: dateStr,
+              time: timeStr,
+              notes: notes || 'تأخر غير مبرر في مراجعة وتوفير أو تسعير الصنف من قبل المشتريات'
+            }, tplCfg);
 
-            await sendOutstockWhatsApp({
-              phone: ownerPhone,
-              message: ownerMsg,
-              branchName: inq.branch_name,
-              branchId: inq.branch_id,
-              preferredSessionId: resolveCanonicalBranchSessionId(inq.branch_id),
-              strictSession: true
-            });
+            if (ownerMsg) {
+              for (const ownerPhone of ownerPhonesList) {
+                await sendOutstockWhatsApp({
+                  phone: ownerPhone,
+                  message: ownerMsg,
+                  branchName: inq.branch_name,
+                  branchId: inq.branch_id,
+                  preferredSessionId: resolveCanonicalBranchSessionId(inq.branch_id),
+                  strictSession: false
+                });
+              }
+            }
           }
         } catch (waEscErr) {
           console.warn('[Inquiry Complaint Owner WA Alert Warn]:', waEscErr.message);
@@ -4903,16 +5854,22 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
       try {
         const amtStr = parseFloat(amount || 0) > 0 ? `المبلغ المطلوب سحبه: *${parseFloat(amount).toFixed(2)} ج.م*\n` : '';
-        const waMsg = isQr
-          ? `🔐 *رمز QR المعتمد للسحب من محفظتك الدوائية:*\n\nأهلاً بك أ/ ${cust.full_name}\n${amtStr}كود الرمز المباشر: *${qrToken}*\n\nيرجى إبراز رمز الـ QR للصيدلي لمسحه بجهاز الباركود بالفرع لتأكيد صرف الرصيد بأمان.\n⏱️ هذا الرمز صالح لمدة 10 دقائق فقط.`
-          : `🔐 *كود الأمان للتحقق من عملية السحب من محفظتك الدوائية:*\n\nأهلاً بك أ/ ${cust.full_name}\n${amtStr}كود الـ OTP الخاص بك: *${otp}*\n\nيرجى تزويد الصيدلي بهذا الكود لتأكيد عملية السحب بأمان.\n⏱️ هذا الرمز صالح لمدة 10 دقائق فقط.`;
+        const tplCfg = await getOutstockTemplatesConfigFromDb(db);
+        const waMsg = renderOutstockTemplate(isQr ? 'wallet_qr_code' : 'wallet_otp_code', {
+          customer_name: cust.full_name,
+          amount_line: amtStr,
+          otp_code: otp,
+          qr_token: qrToken
+        }, tplCfg);
 
-        await sendOutstockWhatsApp({
-          phone,
-          message: waMsg,
-          imageUrl: qrDataUrl,
-          branchName: req.outstockUser?.branchData?.name || null
-        });
+        if (waMsg) {
+          await sendOutstockWhatsApp({
+            phone,
+            message: waMsg,
+            imageUrl: qrDataUrl,
+            branchName: req.outstockUser?.branchData?.name || null
+          });
+        }
       } catch (waErr) {
         console.warn('[Wallet OTP WA Warn]:', waErr.message);
       }
@@ -5066,12 +6023,25 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         const cleanPhone = cust.whatsapp_phone;
         if (cleanPhone) {
           const actionText = isDeposit ? 'تم إيداع مبلغ' : 'تم خصم / سحب مبلغ';
-          const waText = `🧾 *إشعار محفظة العميل - ${effBranchName}*\n\nأهلاً بك أ/ ${cust.full_name}\n${actionText}: *${delta.toFixed(2)} ج.م*\nوسيلة المعاملة: *${paymentMethod || 'نقدي'}*\nالرصيد السابق: ${prevBal.toFixed(2)} ج.م\nالرصيد الحالي بالمحفظة: *${newBal.toFixed(2)} ج.م*\nرقم الإيصال: ${genReceiptNum}\nالموظف المسؤول: ${effEmpName}\n\nنسعد دائماً بخدمتكم وتوفير كافة احتياجاتكم!`;
-          sendOutstockWhatsApp({
-            phone: cleanPhone,
-            message: waText,
-            branchName: effBranchName
-          }).catch((err) => console.warn('[Wallet Adjust WA Warn]:', err?.message));
+          const tplCfg = await getOutstockTemplatesConfigFromDb(db);
+          const waText = renderOutstockTemplate('wallet_adjust_notice', {
+            branch_name: effBranchName,
+            customer_name: cust.full_name,
+            action_text: actionText,
+            amount: delta.toFixed(2),
+            payment_method: paymentMethod || 'نقدي',
+            previous_balance: prevBal.toFixed(2),
+            new_balance: newBal.toFixed(2),
+            receipt_number: genReceiptNum,
+            employee_name: effEmpName
+          }, tplCfg);
+          if (waText) {
+            sendOutstockWhatsApp({
+              phone: cleanPhone,
+              message: waText,
+              branchName: effBranchName
+            }).catch((err) => console.warn('[Wallet Adjust WA Warn]:', err?.message));
+          }
         }
       } catch (_) { /* intentional: safe fallback */ }
 
@@ -5210,7 +6180,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       let walletTxId = null;
       let walletCredited = false;
       const orderPaidAmount = parseFloat(order.paid_amount || 0);
-      const customerRefundAmt = orderPaidAmount > 0 
+      const customerRefundAmt = orderPaidAmount > 0
         ? Math.min(orderPaidAmount, parseFloat(downPaymentRefund > 0 ? downPaymentRefund : orderPaidAmount))
         : 0;
 
@@ -5248,22 +6218,26 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
             // إرسال رسالة واتساب فورية لرقم العميل
             if (cust.whatsapp_phone) {
-              const custMsg = `🧾 *إشعار استرداد مالي لمحفظتك الدوائية - ${effBranchName}*\n\n` +
-                `أهلاً بك أ/ ${cust.full_name}\n` +
-                `تمت إضافة مبلغ العربون المسترد: *${customerRefundAmt.toFixed(2)} ج.م* إلى محفظتك الإلكترونية بنجاح.\n` +
-                `بناءً على طلب مرتجع للطلب رقم: *#${order.order_number}*\n` +
-                `سبب الإرجاع: ${generalReturnReason.trim()}\n` +
-                `الرصيد السابق: ${prevB.toFixed(2)} ج.م\n` +
-                `الرصيد الحالي بالمحفظة: *${newB.toFixed(2)} ج.م*\n` +
-                `رقم الإيصال: ${genReceiptNum}\n` +
-                `الموظف المسؤول: ${effEmpName}\n\n` +
-                `نسعد دائماً بخدمتكم وتوفير كافة احتياجاتكم!`;
+              const tplCfgRet = await getOutstockTemplatesConfigFromDb(db);
+              const custMsg = renderOutstockTemplate('return_wallet_refund', {
+                branch_name: effBranchName,
+                customer_name: cust.full_name,
+                refund_amount: customerRefundAmt.toFixed(2),
+                order_number: order.order_number,
+                return_reason: generalReturnReason.trim(),
+                previous_balance: prevB.toFixed(2),
+                new_balance: newB.toFixed(2),
+                receipt_number: genReceiptNum,
+                employee_name: effEmpName
+              }, tplCfgRet);
 
-              sendOutstockWhatsApp({
-                phone: cust.whatsapp_phone,
-                message: custMsg,
-                branchName: effBranchName
-              }).catch((e) => console.warn('[Return Customer WA Warn]:', e.message));
+              if (custMsg) {
+                sendOutstockWhatsApp({
+                  phone: cust.whatsapp_phone,
+                  message: custMsg,
+                  branchName: effBranchName
+                }).catch((e) => console.warn('[Return Customer WA Warn]:', e.message));
+              }
             }
           }
         } catch (wErr) {
@@ -5416,21 +6390,25 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             WHERE role IN ('procurement_manager', 'procurement') AND is_active = true AND phone IS NOT NULL AND phone <> ''
           `);
 
+          const tplCfgPm = await getOutstockTemplatesConfigFromDb(db);
           const itmsList = items.map((it, idx) => `${idx + 1}. ${it.medicationName || it.name} (${it.quantity || 1} وحدة) - السبب: ${it.returnReason || generalReturnReason}`).join('\n');
-          const pmAlert = `🚨 *طلب مرتجع جديد قيد الاعتماد من الفرع*\n\n` +
-            `🏢 *الفرع:* ${effBranchName}\n` +
-            `📋 *رقم الطلب:* #${order.order_number}\n` +
-            `👤 *الصيدلي المسجل:* ${effEmpName} (كود: ${employeeCode.trim()})\n` +
-            `📦 *الأصناف المرتجعة:*\n${itmsList}\n\n` +
-            `💰 *إجمالي قيمة المرتجع:* ${parseFloat(totalRefundAmount || 0).toFixed(2)} ج.م\n` +
-            `🔄 *طريقة الاسترداد:* ${refundDestination === 'wallet' ? 'محفظة العميل' : (refundDestination === 'cash' ? 'نقدي' : refundDestination)}\n` +
-            `📝 *السبب العام للمرتجع:* ${generalReturnReason.trim()}\n` +
-            `⏰ *التاريخ والتوقيت:* ${new Date().toLocaleString('ar-EG')}\n\n` +
-            `يرجى مراجعة تفاصيل المرتجع واعتماده أو رفضه في لوحة تحكم المشتريات.`;
+          const pmAlert = renderOutstockTemplate('return_created_to_procurement', {
+            branch_name: effBranchName,
+            order_number: order.order_number,
+            employee_name: effEmpName,
+            employee_code: employeeCode.trim(),
+            items_list: itmsList,
+            refund_amount: parseFloat(totalRefundAmount || 0).toFixed(2),
+            refund_destination: refundDestination === 'wallet' ? 'محفظة العميل' : (refundDestination === 'cash' ? 'نقدي' : refundDestination),
+            return_reason: generalReturnReason.trim(),
+            datetime: new Date().toLocaleString('ar-EG')
+          }, tplCfgPm);
 
-          for (const pm of pmRes.rows) {
-            if (pm.phone) {
-              sendOutstockWhatsApp({ phone: pm.phone, message: pmAlert, branchName: effBranchName }).catch(() => {});
+          if (pmAlert) {
+            for (const pm of pmRes.rows) {
+              if (pm.phone) {
+                sendOutstockWhatsApp({ phone: pm.phone, message: pmAlert, branchName: effBranchName }).catch(() => { });
+              }
             }
           }
         } catch (pmWaErr) {
@@ -5454,7 +6432,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     try {
       const { branchId, status, search, dateFrom, dateTo } = req.query || {};
       const user = req.outstockUser;
-      const isCosmeticsOfficer = 
+      const isCosmeticsOfficer =
         req.query.category_scope === 'cosmetics' ||
         req.query.categoryScope === 'cosmetics' ||
         user.permissions?.category_scope === 'cosmetics' ||
@@ -5537,10 +6515,10 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       const user = req.outstockUser;
       const isCosmeticsOfficer = user.role === 'cosmetics_officer';
       const isProcOrOwner = user.role === 'owner' ||
-                            user.role === 'procurement_manager' ||
-                            user.role === 'procurement_officer' ||
-                            user.role === 'procurement' ||
-                            isCosmeticsOfficer;
+        user.role === 'procurement_manager' ||
+        user.role === 'procurement_officer' ||
+        user.role === 'procurement' ||
+        isCosmeticsOfficer;
       if (!isProcOrOwner) {
         return res.status(403).json({ success: false, error: 'غير مصرح - اعتماد أو رفض المرتجعات متاح لإدارة المشتريات والمالك فقط' });
       }
@@ -5678,19 +6656,21 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               const u = it.unitType === 'strip' ? 'شريط' : 'علبة';
               returnItemsList += `  ${idx + 1}. *${it.medicationName || it.name}* (${it.quantity} ${u})\n`;
             });
-            const branchMsg = `↩️ *إشعار اعتماد مرتجع طلب عميل*\n` +
-              `🏢 *صيدلية:* ${branchInfo.name}\n` +
-              `📦 *رقم الطلب:* #${returnRecord.order_number}\n` +
-              `👤 *العميل:* ${returnRecord.customer_name || 'عميل نقدي'}\n` +
-              `💰 *المبلغ المسترد:* ${returnRecord.total_refund_amount} ج.م\n` +
-              `${walletCredited ? `💳 *تسوية العربون:* تم إيداع (${returnRecord.down_payment_refund || 0} ج.م) بمحفظة العميل بنجاح\n` : ''}` +
-              `👨‍💼 *المعتمد:* ${responderName}\n` +
-              `📅 ${dateStr} - ⏰ ${timeStr}\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              `📋 *الأصناف المرتجعة:*\n${returnItemsList || '  • تفاصيل الأصناف مسجلة بالمنظومة\n'}` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              `تم اعتماد المرتجع وتعديل العهدة والحسابات رسمياً بالمنظومة.`;
-            await sendOutstockWhatsApp({ phone: branchInfo.phone, message: branchMsg, branchName: branchInfo.name });
+            const tplCfgRetApp = await getOutstockTemplatesConfigFromDb(db);
+            const branchMsg = renderOutstockTemplate('return_approved_to_branch', {
+              branch_name: branchInfo.name,
+              order_number: returnRecord.order_number,
+              customer_name: returnRecord.customer_name || 'عميل نقدي',
+              refund_amount: returnRecord.total_refund_amount,
+              wallet_line: walletCredited ? `💳 *تسوية العربون:* تم إيداع (${returnRecord.down_payment_refund || 0} ج.م) بمحفظة العميل بنجاح\n` : '',
+              responder_name: responderName,
+              date: dateStr,
+              time: timeStr,
+              items_list: returnItemsList || '  • تفاصيل الأصناف مسجلة بالمنظومة\n'
+            }, tplCfgRetApp);
+            if (branchMsg) {
+              await sendOutstockWhatsApp({ phone: branchInfo.phone, message: branchMsg, branchName: branchInfo.name });
+            }
           }
         } catch (waRetErr) {
           console.warn('[Branch Return Approval WA Warn]:', waRetErr.message);
@@ -5717,12 +6697,22 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         `, [responderName, rejectionReason.trim(), returnId]);
 
         try {
-          const ownerMsg = `🚨 *تنبيه سيادي - رفض طلب مرتجع عميل*\n\nالطلب: *#${returnRecord.order_number}*\nالفرع: *${returnRecord.branch_name}*\nالمبلغ المرتجع: ${returnRecord.total_refund_amount} ج.م\nالمسؤول القائم بالرفض: *${responderName}*\n\n*سبب الرفض المدون:*\n"${rejectionReason.trim()}"`;
-          const sRes = await db.query("SELECT * FROM public.outstock_settings WHERE key = 'owner_whatsapp_phone'");
-          const ownerPhone = sRes.rows[0]?.value;
-          if (ownerPhone) {
-            await sendOutstockWhatsApp({ phone: ownerPhone, message: ownerMsg });
-            await db.query('UPDATE public.outstock_order_returns SET whatsapp_owner_notified_at = CURRENT_TIMESTAMP WHERE id = $1', [returnId]);
+          const ownerPhonesList = await resolveOwnerWhatsappPhones(db, getSafeHrSettings);
+          if (ownerPhonesList.length > 0) {
+            const tplCfgRej = await getOutstockTemplatesConfigFromDb(db);
+            const ownerMsg = renderOutstockTemplate('return_rejected_to_owner', {
+              order_number: returnRecord.order_number,
+              branch_name: returnRecord.branch_name,
+              refund_amount: returnRecord.total_refund_amount,
+              responder_name: responderName,
+              rejection_reason: rejectionReason.trim()
+            }, tplCfgRej);
+            if (ownerMsg) {
+              for (const ownerPhone of ownerPhonesList) {
+                await sendOutstockWhatsApp({ phone: ownerPhone, message: ownerMsg });
+              }
+              await db.query('UPDATE public.outstock_order_returns SET whatsapp_owner_notified_at = CURRENT_TIMESTAMP WHERE id = $1', [returnId]);
+            }
           }
         } catch (waOwnerErr) {
           console.warn('[Notify Owner Return Rejection WA Warn]:', waOwnerErr.message);
@@ -5746,21 +6736,35 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     }
   });
 
-  // ── تحويل نوع الصنف (دواء <-> مستحضر تجميل) ──
+  // ── تحويل نوع الصنف (دواء <-> مستلزمات طبية <-> مستحضر تجميل) ──
   app.post('/api/outstock/medications/:id/convert-type', authMiddleware, async (req, res) => {
     try {
       const medId = req.params.id;
       const { itemType = 'cosmetics' } = req.body || {};
-      const targetType = itemType === 'cosmetics' ? 'cosmetics' : 'medication';
-      const targetCategory = targetType === 'cosmetics' ? 'مستحضرات تجميل' : 'أدوية';
+      const targetType = normalizeOutstockItemType(itemType);
+      const targetCategory = targetType === 'cosmetics'
+        ? 'مستحضرات تجميل'
+        : (targetType === 'medical_supplies'
+          ? 'المستلزمات الطبية'
+          : (targetType === 'paperwork' ? 'الورقيات والمطبوعات' : 'أدوية'));
+      const targetDepartment = targetType === 'cosmetics'
+        ? 'مستحضرات تجميل'
+        : (targetType === 'medical_supplies'
+          ? 'مستلزمات طبية'
+          : (targetType === 'paperwork' ? 'ورقيات' : 'أدوية'));
+      const targetLabel = targetType === 'cosmetics'
+        ? 'مستحضر تجميل'
+        : (targetType === 'medical_supplies'
+          ? 'مستلزمات طبية'
+          : (targetType === 'paperwork' ? 'ورقيات' : 'دواء'));
 
       await db.query(`
         UPDATE public.outstock_medications
-        SET item_type = $1, category = $2, updated_at = CURRENT_TIMESTAMP
-        WHERE id = $3
-      `, [targetType, targetCategory, medId]);
+        SET item_type = $1, category = $2, department = $3, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $4
+      `, [targetType, targetCategory, targetDepartment, medId]);
 
-      res.json({ success: true, message: `تم تحويل الصنف بنجاح إلى ${targetType === 'cosmetics' ? 'مستحضر تجميل' : 'دواء'}`, itemType: targetType });
+      res.json({ success: true, message: `تم تحويل الصنف بنجاح إلى ${targetLabel}`, itemType: targetType });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -5804,7 +6808,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
            END
            LIMIT 1`,
           [
-            searchName, 
+            searchName,
             `%${searchName}%`,
             cleanAr,
             `%${cleanAr.split(' ')[0] || ''}%`,
@@ -6803,6 +7807,202 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     }
   });
 
+  // ── 5.1 بوابة إرسال رسائل الواتساب المباشرة للفرع مع عزل الجلسات ──
+  app.post(['/api/outstock/whatsapp/send', '/api/whatsapp/send'], authMiddleware, async (req, res) => {
+    try {
+      const { phone, message, branchId, orderId, requestId, imageUrl, images } = req.body || {};
+      if (!phone || !message) {
+        return res.status(400).json({ success: false, error: 'رقم الهاتف ونص الرسالة مطلوبان' });
+      }
+
+      const targetBranchId = branchId || req.user?.branchId || req.user?.branch_id || req.user?.assignedBranchId;
+      const sId = resolveCanonicalBranchSessionId(targetBranchId);
+
+      const sent = await dispatchSingleWhatsApp({
+        phone,
+        message,
+        imageUrl,
+        images,
+        branchId: targetBranchId,
+        preferredSessionId: sId,
+        strictSession: false
+      });
+
+      if (sent) {
+        if (orderId) {
+          await db.query('UPDATE public.outstock_orders SET whatsapp_notified_at = CURRENT_TIMESTAMP WHERE id = $1', [orderId]).catch(() => {});
+        }
+        if (requestId) {
+          await db.query('UPDATE public.outstock_medication_requests SET whatsapp_notified_at = CURRENT_TIMESTAMP WHERE id = $1', [requestId]).catch(() => {});
+        }
+        return res.json({
+          success: true,
+          message: 'تم إرسال رسالة الواتساب بنجاح عبر خادم الفرع المعتمد',
+          sessionId: sId
+        });
+      } else {
+        return res.status(502).json({
+          success: false,
+          error: 'تعذر تسليم الرسالة عبر خادم الواتساب، يرجى التأكد من تشغيل جلسة الفرع'
+        });
+      }
+    } catch (err) {
+      console.error('[OutStock WhatsApp API Error]:', err);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── 5.2 استعلام حالة اتصال جلسة واتساب الفرع المخصصة ──
+  app.get(['/api/outstock/whatsapp/status', '/api/whatsapp/status'], authMiddleware, async (req, res) => {
+    try {
+      const targetBranchId = req.query.branchId || req.user?.branchId || req.user?.branch_id || req.user?.assignedBranchId;
+      const sId = resolveCanonicalBranchSessionId(targetBranchId);
+
+      const waUrls = [
+        process.env.WHATSAPP_SERVER_URL ? `${process.env.WHATSAPP_SERVER_URL.replace(/\/send$/, '')}/status` : null,
+        'http://hr-whatsapp-server:3100/status',
+        'http://hr-whatsapp:3100/status',
+        'http://127.0.0.1:3100/status'
+      ].filter(Boolean);
+
+      for (const u of waUrls) {
+        try {
+          const fetchRes = await fetch(`${u}?sessionId=${encodeURIComponent(sId)}`, {
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(3000)
+          });
+          if (fetchRes.ok) {
+            const data = await fetchRes.json().catch(() => ({}));
+            return res.json({
+              success: true,
+              connected: data.connected === true,
+              sessionId: sId,
+              branchId: targetBranchId,
+              phone: data.phone || data.user || null,
+              qr: data.qr || null,
+              status: data.status || (data.connected ? 'connected' : 'disconnected')
+            });
+          }
+        } catch (_) {}
+      }
+
+      return res.json({
+        success: true,
+        connected: false,
+        sessionId: sId,
+        branchId: targetBranchId,
+        message: 'خادم الواتساب قيد الاستجابة'
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── 5.3 التحقق من اتصال جهاز الصيدلية براوتر الفرع المعتمد في نظام الـ HR ──
+  app.get('/api/outstock/branch/verify-ip', authMiddleware, async (req, res) => {
+    try {
+      // 1. استثناء المالك والمشرف العام
+      if (req.user?.isOwner || req.user?.username === 'saif' || req.user?.code === 'saif' || req.user?.role === 'owner') {
+        return res.json({
+          success: true,
+          isAuthorized: true,
+          isOwnerBypass: true,
+          message: 'تم السماح بالدخول بصلاحية المالك والمشرف العام'
+        });
+      }
+
+      const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '';
+      const targetBranchId = req.query.branchId || req.user?.branchId || req.user?.branch_id || req.user?.assignedBranchId;
+
+      const hrSettings = await getSafeHrSettings();
+      const branchesList = Array.isArray(hrSettings?.branches) ? hrSettings.branches : [];
+
+      const branchObj = branchesList.find(b =>
+        b && (String(b.id) === String(targetBranchId) || String(b.code || b.branchCode) === String(targetBranchId))
+      );
+
+      if (!branchObj) {
+        return res.json({
+          success: true,
+          isAuthorized: true,
+          currentIp: clientIp,
+          message: 'الفرع غير مقيد بشبكة راوتر محددة'
+        });
+      }
+
+      const branchAllowed = branchObj.allowedIps || branchObj.routerIPs || [];
+      const isIpRestrictionEnabled = branchObj.ipRestrictionEnabled !== false && Array.isArray(branchAllowed) && branchAllowed.length > 0;
+
+      if (!isIpRestrictionEnabled) {
+        return res.json({
+          success: true,
+          isAuthorized: true,
+          currentIp: clientIp,
+          targetBranchName: branchObj.name,
+          message: 'تقييد الـ IP غير مفعل لهذا الفرع'
+        });
+      }
+
+      const allowedIpStrings = branchAllowed.map(e => (typeof e === 'string' ? e : e?.ip || '').trim()).filter(Boolean);
+      const isMatch = allowedIpStrings.some(allowed => {
+        if (allowed === clientIp) return true;
+        if (allowed.endsWith('.*')) return clientIp.startsWith(allowed.slice(0, -2));
+        return false;
+      });
+
+      if (isMatch) {
+        return res.json({
+          success: true,
+          isAuthorized: true,
+          currentIp: clientIp,
+          targetBranchName: branchObj.name,
+          message: 'متصل بشبكة راوتر الفرع المعتمدة بنجاح'
+        });
+      }
+
+      // كشف محاولة الفتح من فرع آخر
+      const otherBranch = branchesList.find(b => {
+        if (!b || String(b.id) === String(branchObj.id)) return false;
+        const otherList = b.allowedIps || b.routerIPs || [];
+        return otherList.some(e => {
+          const oIp = (typeof e === 'string' ? e : e?.ip || '').trim();
+          if (oIp === clientIp) return true;
+          if (oIp.endsWith('.*')) return clientIp.startsWith(oIp.slice(0, -2));
+          return false;
+        });
+      });
+
+      const routerLabels = branchAllowed.map(e => (typeof e === 'string' ? '' : e?.label)).filter(Boolean).join(' / ');
+
+      if (otherBranch) {
+        return res.json({
+          success: true,
+          isAuthorized: false,
+          reason: 'wrong_branch_ip',
+          currentIp: clientIp,
+          targetBranchName: branchObj.name,
+          detectedBranchName: otherBranch.name,
+          emergencyPin: branchObj.emergencyPin || '',
+          message: `🚫 لا يمكنك فتح منظومة صيدلية [${branchObj.name}] أثناء التواجد في فرع [${otherBranch.name}].\nأنت متصل حالياً من شبكة راوتر: [${otherBranch.name}].`
+        });
+      }
+
+      return res.json({
+        success: true,
+        isAuthorized: false,
+        reason: 'unauthorized_branch_ip',
+        currentIp: clientIp,
+        targetBranchName: branchObj.name,
+        emergencyPin: branchObj.emergencyPin || '',
+        allowedRouters: routerLabels,
+        message: `❌ غير مصرح بفتح منظومة صيدلية [${branchObj.name}] من هذه الشبكة.\nعنوان الـ IP الحالي (${clientIp}) غير مسجل في شبكة راوتر هذا الفرع.${routerLabels ? `\nالراوتر المعتمد: ${routerLabels}` : ''}`
+      });
+    } catch (err) {
+      console.error('[Verify Branch IP Error]:', err);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // ── 6. تصعيد شكوى تأخير الرد أو الصنف لم يتوفر للمالك مباشرة (Req 6) ──
   app.post('/api/outstock/orders/:id/complaint', authMiddleware, async (req, res) => {
     try {
@@ -6933,24 +8133,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       // 3. 📲 إرسال إشعار فوري لهاتف المالك عبر واتساب إذا كانت الميزة مفعلة
       (async () => {
         try {
-          // جلب أرقام المالك المتعددة من إعدادات المنظومة
-          const setRow = await db.query("SELECT setting_value FROM public.outstock_settings WHERE setting_key = 'general_settings'");
-          const generalSettings = setRow.rows[0]?.setting_value || {};
-          const ownerPhonesList = [];
-          if (Array.isArray(generalSettings.ownerWhatsappPhones)) {
-            ownerPhonesList.push(...generalSettings.ownerWhatsappPhones);
-          } else if (typeof generalSettings.ownerWhatsappPhones === 'string' && generalSettings.ownerWhatsappPhones.trim()) {
-            ownerPhonesList.push(...generalSettings.ownerWhatsappPhones.split(/[,;\n]/).map(p => p.trim()).filter(Boolean));
-          }
-
-          if (typeof getSettingsFromStorage === 'function') {
-            const mainState = await getSettingsFromStorage('pharmacy-tracker-data');
-            const alertsConfig = mainState?.orgSettings?.biometricWhatsAppAlerts || {};
-            const legacyPhone = alertsConfig.ownerWhatsAppNumber || mainState?.orgSettings?.ownerPhone;
-            if (legacyPhone && !ownerPhonesList.includes(legacyPhone)) {
-              ownerPhonesList.push(legacyPhone);
-            }
-          }
+          const ownerPhonesList = await resolveOwnerWhatsappPhones(db, getSafeHrSettings);
 
           if (ownerPhonesList.length > 0) {
             const complaintTypeLabel = complaintType === 'delayed_response'
@@ -6959,23 +8142,26 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
 
             const itmsSummary = (Array.isArray(itemsRes.rows) && itemsRes.rows.length > 0)
               ? itemsRes.rows.map((it, idx) => {
-                  const uLabel = it.unit_type === 'strip' ? 'شريط' : 'علبة';
-                  return `  ${idx + 1}. ${it.medication_name} (${it.quantity} ${uLabel})`;
-                }).join('\n')
+                const uLabel = it.unit_type === 'strip' ? 'شريط' : 'علبة';
+                return `  ${idx + 1}. ${it.medication_name} (${it.quantity} ${uLabel})`;
+              }).join('\n')
               : '  (لا توجد أصناف مسجلة)';
 
             const paidNum = parseFloat(order.paid_amount || 0);
             const remainingNum = parseFloat(order.remaining_amount || 0);
 
-            const waMsg = `🚨 *تنبيه شكوى عاجلة مصعدة من فرع (${order.branch_name})*\n` +
-                          `📋 *رقم الطلب:* #${order.order_number}\n` +
-                          `👤 *الصيدلي محرر الشكوى:* ${reporter}\n` +
-                          `⚠️ *نوع الشكوى:* ${complaintTypeLabel}\n` +
-                          `💊 *الأصناف المطلوبة بالطلب:*\n${itmsSummary}\n` +
-                          `💰 *العربون المدفوع:* ${paidNum.toFixed(2)} ج.م\n` +
-                          `💵 *المبلغ المتبقي:* ${remainingNum.toFixed(2)} ج.م\n` +
-                          `📝 *ملاحظات وتفاصيل الشكوى:* ${notes || 'لا يوجد تفاصيل إضافية'}\n` +
-                          `⏳ *الحالة:* بانتظار رد وتوضيح مسؤول المشتريات وتوجيهاتكم بالمنظومة.`;
+            const tplCfgComp = await getOutstockTemplatesConfigFromDb(db);
+            const waMsg = renderOutstockTemplate('complaint_to_owner', {
+              branch_name: order.branch_name,
+              order_number: order.order_number,
+              reporter_name: reporter,
+              complaint_type_label: complaintTypeLabel,
+              items_list: itmsSummary,
+              paid_amount: paidNum.toFixed(2),
+              remaining_amount: remainingNum.toFixed(2),
+              notes: notes || 'لا يوجد تفاصيل إضافية'
+            }, tplCfgComp);
+            if (!waMsg) return;
 
             const branchSession = order.branch_id ? (order.branch_id.startsWith('branch_') ? order.branch_id : `branch_${order.branch_id}`) : 'hr_main';
             const sessionsToTry = [branchSession, 'hr_main'];
@@ -7004,7 +8190,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                         break;
                       }
                     }
-                  } catch {}
+                  } catch { }
                 }
               }
             }
@@ -7065,40 +8251,40 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       // 📲 إرسال إشعار فوري لهاتف المالك عبر واتساب برد وتوضيح إدارة المشتريات
       (async () => {
         try {
-          if (typeof getSettingsFromStorage === 'function') {
-            const mainState = await getSettingsFromStorage('pharmacy-tracker-data');
-            const alertsConfig = mainState?.orgSettings?.biometricWhatsAppAlerts || {};
-            const ownerPhone = alertsConfig.ownerWhatsAppNumber || mainState?.orgSettings?.ownerPhone;
+          const ownerPhonesList = await resolveOwnerWhatsappPhones(db, getSafeHrSettings);
+          if (ownerPhonesList.length > 0) {
+            let itmsSummary = '';
+            try {
+              const itmRes = await db.query(
+                'SELECT medication_name, quantity, unit_type FROM public.outstock_order_items WHERE order_id = $1 ORDER BY created_at ASC',
+                [updatedComplaint.order_id]
+              );
+              if (itmRes.rows.length > 0) {
+                itmsSummary = itmRes.rows.map((it, idx) => {
+                  const uLabel = it.unit_type === 'strip' ? 'شريط' : 'علبة';
+                  return `  ${idx + 1}. ${it.medication_name} (${it.quantity} ${uLabel})`;
+                }).join('\n');
+              }
+            } catch (_) { /* intentional: safe fallback */ }
 
-            if (ownerPhone) {
-              let itmsSummary = '';
-              try {
-                const itmRes = await db.query(
-                  'SELECT medication_name, quantity, unit_type FROM public.outstock_order_items WHERE order_id = $1 ORDER BY created_at ASC',
-                  [updatedComplaint.order_id]
-                );
-                if (itmRes.rows.length > 0) {
-                  itmsSummary = itmRes.rows.map((it, idx) => {
-                    const uLabel = it.unit_type === 'strip' ? 'شريط' : 'علبة';
-                    return `  ${idx + 1}. ${it.medication_name} (${it.quantity} ${uLabel})`;
-                  }).join('\n');
-                }
-              } catch (_) { /* intentional: safe fallback */ }
+            const tplCfgCompReply = await getOutstockTemplatesConfigFromDb(db);
+            const waMsg = renderOutstockTemplate('complaint_proc_reply_to_owner', {
+              branch_name: updatedComplaint.branch_name,
+              order_number: updatedComplaint.order_number,
+              responder_name: responderName || req.user?.fullName || req.user?.name || 'مدير المشتريات',
+              items_block: itmsSummary ? `💊 *الأصناف المطلوبة:*\n${itmsSummary}\n` : '',
+              procurement_reply: procurementReply.trim()
+            }, tplCfgCompReply);
+            if (!waMsg) return;
 
-              const waMsg = `💬 *رد وتوضيح إدارة المشتريات على شكوى الفرع*\n` +
-                            `🏢 *الفرع المصعد:* ${updatedComplaint.branch_name}\n` +
-                            `📋 *رقم الطلب:* #${updatedComplaint.order_number}\n` +
-                            `👤 *مسؤول المشتريات المجيب:* ${responderName || req.user?.fullName || req.user?.name || 'مدير المشتريات'}\n` +
-                            (itmsSummary ? `💊 *الأصناف المطلوبة:*\n${itmsSummary}\n` : '') +
-                            `📝 *رد وتوضيح المشتريات:*\n"${procurementReply.trim()}"\n` +
-                            `⚖️ *الحالة الآن:* الشكوى بانتظار قراركم النهائي كمالك للمنظومة.`;
+            const branchSession = updatedComplaint.branch_id ? (updatedComplaint.branch_id.startsWith('branch_') ? updatedComplaint.branch_id : `branch_${updatedComplaint.branch_id}`) : 'hr_main';
+            const sessionsToTry = [branchSession, 'hr_main'];
+            const waUrls = ['http://hr-whatsapp-server:3100/send', 'http://127.0.0.1:3100/send'];
 
+            for (const ownerPhone of ownerPhonesList) {
               const cleanPh = String(ownerPhone).replace(/\D/g, '');
+              if (!cleanPh) continue;
               const normalizedPhone = (cleanPh.startsWith('01') && cleanPh.length === 11) ? ('2' + cleanPh) : cleanPh;
-              const branchSession = updatedComplaint.branch_id ? (updatedComplaint.branch_id.startsWith('branch_') ? updatedComplaint.branch_id : `branch_${updatedComplaint.branch_id}`) : 'hr_main';
-
-              const sessionsToTry = [branchSession, 'hr_main'];
-              const waUrls = ['http://hr-whatsapp-server:3100/send', 'http://127.0.0.1:3100/send'];
               let sent = false;
               for (const sId of sessionsToTry) {
                 if (sent) break;
@@ -7117,7 +8303,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                         break;
                       }
                     }
-                  } catch {}
+                  } catch { }
                 }
               }
             }
@@ -7142,7 +8328,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     try {
       const { status, branchId } = req.query;
       const user = req.outstockUser;
-      const isCosmeticsOfficer = 
+      const isCosmeticsOfficer =
         req.query.category_scope === 'cosmetics' ||
         req.query.categoryScope === 'cosmetics' ||
         user.permissions?.category_scope === 'cosmetics' ||
@@ -7323,24 +8509,23 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       const user = req.outstockUser;
       const branchId = req.query.branchId || req.query.branch_id || user?.branchId || null;
 
-      // فحص إذا كان المستخدم مسؤول مستحضرات تجميل
-      const isCosmeticsOfficer = 
-        req.query.category_scope === 'cosmetics' ||
-        req.query.categoryScope === 'cosmetics' ||
-        user.permissions?.category_scope === 'cosmetics' ||
-        user.category_scope === 'cosmetics' ||
-        ['cosmetics_officer', 'outstock_cosmetics_officer', 'procurement_cosmetics'].includes(user.role);
+      // فحص النطاق والصلاحيات بشكل موحد
+      const accessFlags = resolveUserOutstockAccessFlags(user, req.query);
+      const isCosmeticsOfficer = accessFlags.isCosmeticsOfficer;
+      const requestedScope = req.query.category_scope || req.query.categoryScope || (
+        isCosmeticsOfficer
+          ? 'cosmetics'
+          : (['procurement_manager', 'procurement_officer', 'procurement'].includes(String(user.role || '').replace(/^outstock_/, ''))
+            ? ((accessFlags.canViewMedicalSupplies || accessFlags.canViewPaperwork) ? 'medication_supplies_paperwork' : 'medication')
+            : null)
+      );
 
-      let pendingItemsFilter = '';
-      let pendingInquiriesFilter = '';
-
-      if (isCosmeticsOfficer) {
-        pendingItemsFilter = ` AND i.item_type = 'cosmetics'`;
-        pendingInquiriesFilter = ` AND COALESCE(r.item_type, 'medication') = 'cosmetics'`;
-      } else if (['procurement_manager', 'procurement_officer', 'procurement'].includes(user.role) || req.query.category_scope === 'medication' || req.query.categoryScope === 'medication') {
-        pendingItemsFilter = ` AND COALESCE(i.item_type, 'medication') = 'medication'`;
-        pendingInquiriesFilter = ` AND COALESCE(r.item_type, 'medication') = 'medication'`;
-      }
+      const pendingItemsFilter = requestedScope
+        ? buildItemTypeSqlFilter('i.item_type', requestedScope, accessFlags)
+        : buildItemTypeSqlFilter('i.item_type', 'all', accessFlags);
+      const pendingInquiriesFilter = requestedScope
+        ? buildItemTypeSqlFilter('r.item_type', requestedScope, accessFlags)
+        : buildItemTypeSqlFilter('r.item_type', 'all', accessFlags);
 
       // 1. عدد طلبات الفروع المجمعة التي لم يتم الرد عليها من المشتريات
       const pendingOrdersRes = await db.query(`
@@ -7482,21 +8667,20 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         console.warn('[Pending Returns Count Warn]:', retErr?.message);
       }
 
-      // 8. عدد الأصناف غير المتوفرة بالسوق حالياً (عجز سوقي)
+      // 8. عدد الأصناف غير المتوفرة بالسوق حالياً (عجز سوقي مطابق لجدول النواقص بالنظام)
       let marketUnavailableItemsCount = 0;
       try {
-        let unavailSql = `
-          SELECT COUNT(DISTINCT i.id) as count
-          FROM public.outstock_order_items i
-          JOIN public.outstock_orders o ON i.order_id = o.id
-          WHERE i.item_status = 'unavailable'
-            AND COALESCE(i.pruned_from_bill, false) = false
+        const resolvedDefTypeExpr = `COALESCE(NULLIF(LOWER(d.item_type), ''), NULLIF(LOWER(oi.item_type), ''), 'medication')`;
+        const unavailTypeFilter = requestedScope
+          ? buildItemTypeSqlFilter(resolvedDefTypeExpr, requestedScope, accessFlags)
+          : buildItemTypeSqlFilter(resolvedDefTypeExpr, 'all', accessFlags);
+        const unavailSql = `
+          SELECT COUNT(DISTINCT (LOWER(TRIM(d.medication_name)) || '::' || COALESCE(d.branch_id, 'all') || '::' || COALESCE(NULLIF(LOWER(d.unit_type), ''), 'pack'))) as count
+          FROM public.outstock_deficiencies d
+          LEFT JOIN public.outstock_order_items oi ON d.original_item_id = oi.id
+          WHERE d.status = 'market_shortage'
+            ${unavailTypeFilter}
         `;
-        if (isCosmeticsOfficer) {
-          unavailSql += ` AND i.item_type = 'cosmetics'`;
-        } else if (['procurement_manager', 'procurement_officer', 'procurement'].includes(user.role) || req.query.category_scope === 'medication' || req.query.categoryScope === 'medication') {
-          unavailSql += ` AND COALESCE(i.item_type, 'medication') = 'medication'`;
-        }
         const unavailRes = await db.query(unavailSql);
         marketUnavailableItemsCount = parseInt(unavailRes.rows[0]?.count || 0, 10);
       } catch (uErr) {
@@ -7558,18 +8742,10 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         branchFilter = ` AND (CASE WHEN o.delivery_type = 'other_branch_pickup' AND o.delivery_target_branch_id IS NOT NULL THEN o.delivery_target_branch_id ELSE o.branch_id END) = $${params.length}`;
       }
 
-      // فلترة نوع الصنف (دوائي / مستحضرات تجميل)
+      // فلترة نوع الصنف (دوائي / مستلزمات طبية / مستحضرات تجميل / دواء ومستلزمات)
       const categoryParam = req.query.category || req.query.itemType || null;
-      const isCosmeticsOfficer = user.permissions?.category_scope === 'cosmetics' ||
-        user.category_scope === 'cosmetics' ||
-        user.role === 'cosmetics_officer' ||
-        user.role === 'procurement_cosmetics';
-      let categoryFilter = '';
-      if (isCosmeticsOfficer || categoryParam === 'cosmetics') {
-        categoryFilter = ` AND i.item_type = 'cosmetics'`;
-      } else if (categoryParam === 'medication') {
-        categoryFilter = ` AND (i.item_type = 'medication' OR i.item_type IS NULL OR i.item_type = '')`;
-      }
+      const accessFlags = resolveUserOutstockAccessFlags(user, req.query);
+      const categoryFilter = buildItemTypeSqlFilter('i.item_type', categoryParam, accessFlags);
 
       // فلترة حالة البنود المعلقة وقيد التجهيز
       const statusParam = req.query.status || 'all_active';
@@ -7891,14 +9067,14 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.post('/api/outstock/procurement/convert-item-type', authMiddleware, async (req, res) => {
     try {
       const user = req.outstockUser;
-      const canConvert = user.role === 'owner' || 
-                         user.role === 'procurement_manager' || 
-                         user.role === 'procurement_cosmetics' || 
-                         user.role === 'cosmetics_officer' || 
-                         user.role === 'procurement' || 
-                         user.role === 'procurement_officer' || 
-                         user.username === 'admin-stock' || 
-                         user.permissions?.can_change_status;
+      const canConvert = user.role === 'owner' ||
+        user.role === 'procurement_manager' ||
+        user.role === 'procurement_cosmetics' ||
+        user.role === 'cosmetics_officer' ||
+        user.role === 'procurement' ||
+        user.role === 'procurement_officer' ||
+        user.username === 'admin-stock' ||
+        user.permissions?.can_change_status;
       if (!canConvert) {
         return res.status(403).json({ success: false, error: 'غير مصرح - ليس لديك صلاحية تعديل تصنيف الأصناف' });
       }
@@ -7909,8 +9085,22 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         return res.status(400).json({ success: false, error: 'اسم الصنف والتصنيف الجديد مطلوبان' });
       }
 
-      const cleanTargetType = targetItemType === 'cosmetics' ? 'cosmetics' : 'medication';
-      const typeLabelAr = cleanTargetType === 'cosmetics' ? 'مستحضرات تجميل' : 'صنف دوائي';
+      const cleanTargetType = normalizeOutstockItemType(targetItemType);
+      const typeLabelAr = cleanTargetType === 'cosmetics'
+        ? 'مستحضرات تجميل'
+        : (cleanTargetType === 'medical_supplies'
+          ? 'مستلزمات طبية'
+          : (cleanTargetType === 'paperwork' ? 'ورقيات' : 'صنف دوائي'));
+      const targetCatalogCategory = cleanTargetType === 'cosmetics'
+        ? 'مستحضرات تجميل'
+        : (cleanTargetType === 'medical_supplies'
+          ? 'المستلزمات الطبية'
+          : (cleanTargetType === 'paperwork' ? 'الورقيات والمطبوعات' : 'أدوية'));
+      const targetCatalogDept = cleanTargetType === 'cosmetics'
+        ? 'مستحضرات تجميل'
+        : (cleanTargetType === 'medical_supplies'
+          ? 'مستلزمات طبية'
+          : (cleanTargetType === 'paperwork' ? 'ورقيات' : 'أدوية'));
       const replierName = await resolveEmployeeCleanName(db, user, 'إدارة المشتريات');
 
       let updatedCount = 0;
@@ -7970,14 +9160,24 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         (updateRes.rows || []).forEach(r => { if (r.branch_id) affectedBranchIds.add(r.branch_id); });
       }
 
-      // 2. تحديث كتالوج الأدوية والمستحضرات الرئيسي لتصحيح التصنيف التلقائي مستقبلاً
+      // 2. تحديث كتالوج الأدوية والمستحضرات الرئيسي وجدول النواقص لتصحيح التصنيف التلقائي مستقبلاً
       if (updateCatalog !== false) {
         try {
           await db.query(
             `UPDATE public.outstock_medications
              SET item_type = $1,
+                 category = $2,
+                 department = $3,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE name ILIKE $2 OR name = $2`,
+             WHERE LOWER(TRIM(trade_name_ar)) = LOWER(TRIM($4))
+                OR LOWER(TRIM(trade_name_en)) = LOWER(TRIM($4))`,
+            [cleanTargetType, targetCatalogCategory, targetCatalogDept, medicationName]
+          );
+          await db.query(
+            `UPDATE public.outstock_deficiencies
+             SET item_type = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE LOWER(TRIM(medication_name)) = LOWER(TRIM($2))`,
             [cleanTargetType, medicationName]
           );
         } catch (catErr) {
@@ -8036,12 +9236,12 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.post('/api/outstock/procurement/item-action', authMiddleware, async (req, res) => {
     try {
       const isOwnerOrMgr = req.outstockUser.role === 'owner' ||
-                           req.outstockUser.role === 'procurement_manager' ||
-                           req.outstockUser.role === 'outstock_procurement_manager' ||
-                           req.outstockUser.isProcurementManager ||
-                           req.outstockUser.isOwner ||
-                           req.outstockUser.username === 'saif' ||
-                           req.outstockUser.username === 'admin-stock';
+        req.outstockUser.role === 'procurement_manager' ||
+        req.outstockUser.role === 'outstock_procurement_manager' ||
+        req.outstockUser.isProcurementManager ||
+        req.outstockUser.isOwner ||
+        req.outstockUser.username === 'saif' ||
+        req.outstockUser.username === 'admin-stock';
 
       if (!isOwnerOrMgr && req.outstockUser.permissions?.can_change_status === false) {
         return res.status(403).json({ success: false, error: 'غير مصرح - تم إلغاء صلاحية اتخاذ القرار وتوريد الأصناف وتغيير الحالات لحسابك' });
@@ -8245,8 +9445,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       const user = req.outstockUser;
       const { branchId, status = 'all', category, itemType, dateFrom, dateTo } = req.query;
 
-      const isCosmeticsOfficer = user.permissions?.category_scope === 'cosmetics' || ['cosmetics_officer', 'outstock_cosmetics_officer', 'procurement_cosmetics'].includes(user.role);
-      const catFilterVal = isCosmeticsOfficer ? 'cosmetics' : (category || itemType || null);
+      const accessFlags = resolveUserOutstockAccessFlags(user, req.query);
+      const catFilterVal = accessFlags.isCosmeticsOfficer ? 'cosmetics' : (category || itemType || null);
 
       let itemStatusCondition = `(i.item_status = 'available_by_procurement' OR i.item_status = 'delivered')`;
       if (status === 'pending') {
@@ -8263,11 +9463,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         extraWhere += ` AND b.id = $${params.length}`;
       }
 
-      if (catFilterVal === 'cosmetics') {
-        extraWhere += ` AND i.item_type = 'cosmetics'`;
-      } else if (catFilterVal === 'medication') {
-        extraWhere += ` AND (i.item_type = 'medication' OR i.item_type IS NULL OR i.item_type = '')`;
-      }
+      extraWhere += buildItemTypeSqlFilter('i.item_type', catFilterVal, accessFlags);
 
       if (dateFrom) {
         params.push(dateFrom);
@@ -8332,10 +9528,16 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   // شاشة الأصناف غير المتوفرة وإشعار الفرع عند توفرها مع استرجاع العملاء
   app.get('/api/outstock/procurement/unavailable-items', authMiddleware, async (req, res) => {
     try {
-      const { search = '', branchId = '' } = req.query || {};
+      const { search = '', branchId = '', category = '', category_scope = '', categoryScope = '', itemType = '' } = req.query || {};
+      const accessFlags = resolveUserOutstockAccessFlags(req.outstockUser, req.query);
+      const requestedCategory = category || itemType || category_scope || categoryScope || 'all';
 
       let whereClause = `WHERE d.status = 'market_shortage'`;
       const queryParams = [];
+
+      // فرض عزل التصنيف الصارم (مسؤول التجميل يرى مستحضرات التجميل فقط + احترام صلاحية المستلزمات الطبية)
+      const resolvedItemTypeExpr = `COALESCE(NULLIF(d.item_type, ''), NULLIF(oi.item_type, ''), 'medication')`;
+      whereClause += buildItemTypeSqlFilter(resolvedItemTypeExpr, requestedCategory, accessFlags);
 
       if (branchId && branchId !== 'all') {
         queryParams.push(branchId);
@@ -8348,9 +9550,10 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       }
 
       const result = await db.query(`
-        SELECT d.medication_name,
-               d.unit_type,
+        SELECT MAX(TRIM(d.medication_name)) as medication_name,
+               COALESCE(NULLIF(LOWER(d.unit_type), ''), 'pack') as unit_type,
                d.branch_id,
+               ${resolvedItemTypeExpr} as item_type,
                COALESCE(b.name, CASE WHEN d.branch_id = 'all' THEN 'كافة الفروع / الإدارة العامة' ELSE 'الفرع الرئيسي' END) as branch_name,
                MAX(d.barcode) as barcode,
                MAX(d.notes) as notes,
@@ -8368,16 +9571,18 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
                      'customerAddress', c.address,
                      'requestedQuantity', d.requested_quantity,
                      'createdAt', d.created_at,
-                     'notes', d.notes
+                     'notes', d.notes,
+                     'itemType', ${resolvedItemTypeExpr}
                    )
                  ) FILTER (WHERE c.id IS NOT NULL),
                  '[]'::json
                ) as waiting_customers
         FROM public.outstock_deficiencies d
+        LEFT JOIN public.outstock_order_items oi ON d.original_item_id = oi.id
         LEFT JOIN public.outstock_branches b ON d.branch_id = b.id
         LEFT JOIN public.outstock_customers c ON d.customer_id = c.id
         ${whereClause}
-        GROUP BY d.medication_name, d.unit_type, d.branch_id, b.name
+        GROUP BY LOWER(TRIM(d.medication_name)), COALESCE(NULLIF(LOWER(d.unit_type), ''), 'pack'), d.branch_id, b.name, ${resolvedItemTypeExpr}
         ORDER BY customers_waiting_count DESC, total_wanted_qty DESC
       `, queryParams);
 
@@ -8393,23 +9598,35 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     try {
       const {
         medicationName,
+        medication_name,
         barcode = null,
-        unitType = 'pack',
-        requestedQuantity = 1,
-        branchId = 'all',
-        notes = null
+        unitType,
+        unit_type = 'pack',
+        requestedQuantity,
+        requested_quantity = 1,
+        branchId,
+        branch_id = 'all',
+        notes = null,
+        itemType,
+        item_type
       } = req.body || {};
 
-      if (!medicationName || !String(medicationName).trim()) {
+      const resolvedName = medicationName || medication_name;
+      if (!resolvedName || !String(resolvedName).trim()) {
         return res.status(400).json({ success: false, error: 'اسم الصنف أو الدواء مطلوب' });
       }
 
-      const cleanMedName = String(medicationName).trim();
-      const cleanQty = Math.max(1, parseInt(requestedQuantity, 10) || 1);
-      const cleanUnit = unitType === 'strip' ? 'strip' : 'pack';
-      const cleanBranch = branchId && String(branchId).trim() ? String(branchId).trim() : 'all';
+      const accessFlags = resolveUserOutstockAccessFlags(req.outstockUser, req.query);
+      const cleanMedName = String(resolvedName).trim();
+      const cleanQty = Math.max(1, parseInt(requestedQuantity ?? requested_quantity ?? 1, 10) || 1);
+      const cleanUnit = (unitType || unit_type) === 'strip' ? 'strip' : 'pack';
+      const rawBranch = branchId ?? branch_id;
+      const cleanBranch = rawBranch && String(rawBranch).trim() ? String(rawBranch).trim() : 'all';
       const cleanBarcode = barcode && String(barcode).trim() ? String(barcode).trim() : null;
       const cleanNotes = notes && String(notes).trim() ? String(notes).trim() : null;
+      const cleanItemType = accessFlags.isCosmeticsOfficer
+        ? 'cosmetics'
+        : normalizeOutstockItemType(itemType || item_type || 'medication');
       const registeredBy = req.user?.full_name || req.user?.name || req.user?.username || 'مسؤول المشتريات';
 
       const defId = 'def_man_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
@@ -8417,25 +9634,27 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       await db.query(`
         INSERT INTO public.outstock_deficiencies (
           id, branch_id, medication_name, unit_type, requested_quantity,
-          status, barcode, notes, registered_by, source, created_at, updated_at
+          status, barcode, notes, registered_by, source, item_type, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5,
-          'market_shortage', $6, $7, $8, 'manual', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+          'market_shortage', $6, $7, $8, 'manual', $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
         )
-      `, [defId, cleanBranch, cleanMedName, cleanUnit, cleanQty, cleanBarcode, cleanNotes, registeredBy]);
+      `, [defId, cleanBranch, cleanMedName, cleanUnit, cleanQty, cleanBarcode, cleanNotes, registeredBy, cleanItemType]);
 
       // بث عبر السوكيت لإشعار شاشات المشتريات والفروع
       broadcastOutstock('outstock:unavailable_items_updated', {
         medicationName: cleanMedName,
         branchId: cleanBranch,
         unitType: cleanUnit,
-        requestedQuantity: cleanQty
+        requestedQuantity: cleanQty,
+        itemType: cleanItemType
       });
 
       res.json({
         success: true,
         message: 'تم تسجيل الصنف الناقص بالسوق بنجاح',
-        deficiencyId: defId
+        deficiencyId: defId,
+        itemType: cleanItemType
       });
     } catch (err) {
       console.error('Error adding manual unavailable item:', err);
@@ -8446,36 +9665,40 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   // استيراد مجمع لأصناف نواقص السوق من شيت إكسل
   app.post('/api/outstock/procurement/unavailable-items/import', authMiddleware, async (req, res) => {
     try {
-      const { items = [], defaultBranchId = 'all' } = req.body || {};
+      const { items = [], defaultBranchId = 'all', fallbackBranchId } = req.body || {};
 
       if (!Array.isArray(items) || items.length === 0) {
         return res.status(400).json({ success: false, error: 'لم يتم توفير أصناف للاستيراد' });
       }
 
+      const accessFlags = resolveUserOutstockAccessFlags(req.outstockUser, req.query);
       const registeredBy = req.user?.full_name || req.user?.name || req.user?.username || 'استيراد إكسل';
       let insertedCount = 0;
 
       for (const it of items) {
-        const medName = String(it.medicationName || it.name || it.item_name || '').trim();
+        const medName = String(it.medicationName || it.medication_name || it.name || it.item_name || '').trim();
         if (!medName) continue;
 
-        const branchId = it.branchId || defaultBranchId || 'all';
-        const unitType = it.unitType === 'strip' ? 'strip' : 'pack';
-        const qty = Math.max(1, parseInt(it.requestedQuantity || it.qty || 1, 10) || 1);
+        const branchId = it.branchId || it.branch_id || fallbackBranchId || defaultBranchId || 'all';
+        const unitType = (it.unitType || it.unit_type) === 'strip' ? 'strip' : 'pack';
+        const qty = Math.max(1, parseInt(it.requestedQuantity || it.requested_quantity || it.qty || 1, 10) || 1);
         const barcode = it.barcode ? String(it.barcode).trim() : null;
         const notes = it.notes ? String(it.notes).trim() : (it.reason || null);
+        const itemType = accessFlags.isCosmeticsOfficer
+          ? 'cosmetics'
+          : normalizeOutstockItemType(it.itemType || it.item_type || 'medication', it.category || '', it.department || '');
 
         const defId = 'def_imp_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7) + '_' + insertedCount;
 
         await db.query(`
           INSERT INTO public.outstock_deficiencies (
             id, branch_id, medication_name, unit_type, requested_quantity,
-            status, barcode, notes, registered_by, source, created_at, updated_at
+            status, barcode, notes, registered_by, source, item_type, created_at, updated_at
           ) VALUES (
             $1, $2, $3, $4, $5,
-            'market_shortage', $6, $7, $8, 'excel_import', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            'market_shortage', $6, $7, $8, 'excel_import', $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
           )
-        `, [defId, branchId, medName, unitType, qty, barcode, notes, registeredBy]);
+        `, [defId, branchId, medName, unitType, qty, barcode, notes, registeredBy, itemType]);
 
         insertedCount++;
       }
@@ -8554,20 +9777,20 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             const timeStr = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
             const unitName = unitType === 'strip' ? 'شريط' : 'علبة';
 
-            const restockMsg = `🔔 *إشعار إعادة توفير صنف ناقص من إدارة المشتريات*\n` +
-              `🏢 *صيدلية:* ${branchInfo.name}\n` +
-              `💊 *الصنف:* ${medicationName}\n` +
-              `📦 *الوحدة:* (${unitName})\n` +
-              `👤 *المسؤول:* ${cleanReplier}\n` +
-              `📅 ${dateStr} - ⏰ ${timeStr}\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              `تحية طيبة زملاءنا الأعزاء،\n` +
-              `نفيدكم بأنه قد تم إعادة توفير الصنف المذكور أعلاه في المستودعات والأسواق بعد أن كان مسجلاً كـ "غير متوفر" في طلبات فرعكم سابقاً.\n` +
-              (waitingCustomers.length > 0 ? `👥 يوجد (${waitingCustomers.length}) عميل مسجل بانتظار هذا الصنف بفرعكم.\n` : '') +
-              `يرجى فتح شاشة الأصناف المعاد توفيرها بالمنظومة لمراجعة القائمة والتواصل مع العملاء لحجز وصرف طلباتهم.\n` +
-              `مع تحيات إدارة المشتريات والتوريدات 🌸`;
+            const tplCfgRestock = await getOutstockTemplatesConfigFromDb(db);
+            const restockMsg = renderOutstockTemplate('restocked_item_branch_alert', {
+              branch_name: branchInfo.name,
+              medication_name: medicationName,
+              unit_name: unitName,
+              replier_name: cleanReplier,
+              date: dateStr,
+              time: timeStr,
+              waiting_customers_line: waitingCustomers.length > 0 ? `👥 يوجد (${waitingCustomers.length}) عميل مسجل بانتظار هذا الصنف بفرعكم.\n` : ''
+            }, tplCfgRestock);
 
-            await sendGenericOutstockWhatsApp({ phone: branchInfo.phone, message: restockMsg });
+            if (restockMsg) {
+              await sendGenericOutstockWhatsApp({ phone: branchInfo.phone, message: restockMsg });
+            }
           }
         }
       } catch (waErr) {
@@ -8791,7 +10014,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             general.pharmacyLogo = fallbackLogo;
             general.logoUrl = fallbackLogo;
           }
-        } catch {}
+        } catch { }
       }
 
       res.json({
@@ -8938,13 +10161,29 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         return res.status(404).json({ success: false, error: 'كود الموظف غير صحيح أو غير مسجل بالنظام' });
       }
 
+      // 🛡️ إصدار توكن مصادقة رسمي فوري للموظف المصرح له لضمان اعتماد طلبات النواقص
+      const empBranchId = emp.branchId || emp.branch || null;
+      const tokenPayload = {
+        id: `hr_emp_${emp.id}`,
+        userId: emp.id,
+        username: emp.code || emp.employeeCode || emp.id,
+        fullName: emp.name || emp.fullName,
+        name: emp.name || emp.fullName,
+        role: 'outstock_branch',
+        branchId: empBranchId,
+        employeeCode: emp.code || cleanCode,
+        isEmployeeVerified: true
+      };
+      const token = generateToken(tokenPayload, JWT_SECRET);
+
       res.json({
         success: true,
+        token,
         employee: {
           id: emp.id,
           code: emp.code || emp.employeeCode,
           name: emp.name || emp.fullName,
-          branchId: emp.branchId || emp.branch,
+          branchId: empBranchId,
           jobTitle: emp.jobTitle || emp.role
         }
       });
@@ -9047,8 +10286,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               : []);
 
           const allBranches = outstockPerm.assignedBranchId === 'ALL' ||
-                              outstockPerm.assignedBranchId === 'all' ||
-                              outstockPerm.allBranchesAccess === true;
+            outstockPerm.assignedBranchId === 'all' ||
+            outstockPerm.allBranchesAccess === true;
 
           const customPerms = outstockPerm.permissions || outstockPerm.customPermissions || {};
 
@@ -9081,6 +10320,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               can_access_medications_catalog: Boolean(customPerms.can_access_medications_catalog),
               can_access_complaints: customPerms.can_access_complaints !== undefined ? Boolean(customPerms.can_access_complaints) : true,
               can_access_cosmetics_customers: customPerms.can_access_cosmetics_customers !== undefined ? Boolean(customPerms.can_access_cosmetics_customers) : (role === 'cosmetics_officer'),
+              can_view_medical_supplies: role === 'cosmetics_officer' ? false : Boolean(customPerms.can_view_medical_supplies),
+              can_view_paperwork: role === 'cosmetics_officer' ? false : Boolean(customPerms.can_view_paperwork),
               can_manage_team: Boolean(customPerms.can_manage_team),
               category_scope: role === 'cosmetics_officer' ? 'cosmetics' : (customPerms.category_scope || 'all')
             },
@@ -9177,6 +10418,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         can_access_medications_catalog: Boolean(permsSource.can_access_medications_catalog),
         can_access_complaints: permsSource.can_access_complaints !== undefined ? Boolean(permsSource.can_access_complaints) : true,
         can_access_cosmetics_customers: Boolean(permsSource.can_access_cosmetics_customers),
+        can_view_medical_supplies: isCosmetics ? false : Boolean(permsSource.can_view_medical_supplies),
+        can_view_paperwork: isCosmetics ? false : Boolean(permsSource.can_view_paperwork),
         can_manage_team: Boolean(permsSource.can_manage_team),
         category_scope: effectiveCategoryScope
       };
@@ -9245,7 +10488,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         let matchedEmp = emps.find(e => String(e.id) === String(empId) || String(e.code) === String(empId));
         if (!empAccess && matchedEmp) {
           empAccess = settings.orgSettings.employeeUnifiedAccess[String(matchedEmp.id)] ||
-                      settings.orgSettings.employeeUnifiedAccess[String(matchedEmp.code)];
+            settings.orgSettings.employeeUnifiedAccess[String(matchedEmp.code)];
         }
         if (!empAccess) {
           empAccess = {
@@ -9332,6 +10575,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
           can_access_medications_catalog: Boolean(permsSource.can_access_medications_catalog),
           can_access_complaints: permsSource.can_access_complaints !== undefined ? Boolean(permsSource.can_access_complaints) : true,
           can_access_cosmetics_customers: Boolean(permsSource.can_access_cosmetics_customers),
+          can_view_medical_supplies: isCosmetics ? false : Boolean(permsSource.can_view_medical_supplies),
+          can_view_paperwork: isCosmetics ? false : Boolean(permsSource.can_view_paperwork),
           can_manage_team: Boolean(permsSource.can_manage_team),
           category_scope: isCosmetics ? 'cosmetics' : 'all'
         };
@@ -9509,6 +10754,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         can_access_medications_catalog: permsSource.can_access_medications_catalog !== undefined ? Boolean(permsSource.can_access_medications_catalog) : Boolean(existingUser.permissions?.can_access_medications_catalog),
         can_access_complaints: permsSource.can_access_complaints !== undefined ? Boolean(permsSource.can_access_complaints) : (existingUser.permissions?.can_access_complaints !== false),
         can_access_cosmetics_customers: permsSource.can_access_cosmetics_customers !== undefined ? Boolean(permsSource.can_access_cosmetics_customers) : Boolean(existingUser.permissions?.can_access_cosmetics_customers),
+        can_view_medical_supplies: isCosmetics ? false : (permsSource.can_view_medical_supplies !== undefined ? Boolean(permsSource.can_view_medical_supplies) : Boolean(existingUser.permissions?.can_view_medical_supplies)),
+        can_view_paperwork: isCosmetics ? false : (permsSource.can_view_paperwork !== undefined ? Boolean(permsSource.can_view_paperwork) : Boolean(existingUser.permissions?.can_view_paperwork)),
         can_manage_team: permsSource.can_manage_team !== undefined ? Boolean(permsSource.can_manage_team) : Boolean(existingUser.permissions?.can_manage_team),
         category_scope: effectiveCategoryScope
       };
@@ -9731,8 +10978,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   // ───────────────────────────────────────────────────────────────────────────
   app.get('/api/outstock/medication-requests', authMiddleware, async (req, res) => {
     try {
+      const accessFlags = resolveUserOutstockAccessFlags(req.outstockUser, req.query);
       const { branchId, status, requestType, categoryScope, category_scope } = req.query;
-      const targetScope = categoryScope || category_scope || req.outstockUser?.permissions?.category_scope || (['cosmetics_officer', 'outstock_cosmetics_officer', 'procurement_cosmetics'].includes(req.outstockUser?.role) ? 'cosmetics' : null);
+      const targetScope = accessFlags.isCosmeticsOfficer
+        ? 'cosmetics'
+        : (categoryScope || category_scope || req.outstockUser?.permissions?.category_scope || 'all');
 
       let query = `
         SELECT r.*, b.name as branch_name
@@ -9763,11 +11013,7 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         query += ` AND r.request_type = $${params.length}`;
       }
 
-      if (targetScope === 'cosmetics') {
-        query += ` AND COALESCE(r.item_type, 'medication') = 'cosmetics'`;
-      } else if (targetScope === 'medication') {
-        query += ` AND COALESCE(r.item_type, 'medication') = 'medication'`;
-      }
+      query += buildItemTypeSqlFilter('r.item_type', targetScope, accessFlags);
 
       query += ' ORDER BY r.created_at DESC LIMIT 200';
       const result = await db.query(query, params);
@@ -9976,12 +11222,12 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       const itemsList = Array.isArray(replyData.items) && replyData.items.length > 0
         ? replyData.items
         : [{
-            medicationName: medName,
-            quantity: qty,
-            unit: unit,
-            price: replyData.approvedPrice || replyData.price || replyData.current_price || null,
-            isAvailable: replyData.isAvailable !== false
-          }];
+          medicationName: medName,
+          quantity: qty,
+          unit: unit,
+          price: replyData.approvedPrice || replyData.price || replyData.current_price || null,
+          isAvailable: replyData.isAvailable !== false
+        }];
 
       const approvedPrice = replyData.approvedPrice || replyData.price || replyData.current_price || (itemsList[0]?.price ? parseFloat(itemsList[0].price) : null);
       const isAvailable = replyData.isAvailable !== undefined ? replyData.isAvailable : (itemsList[0]?.isAvailable !== false);
@@ -10029,19 +11275,18 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         waMessage = String(customMsg).trim();
       } else {
         const dateStr = new Date().toLocaleDateString('ar-EG');
-        waMessage = `🔔 *إشعار استعلام وتوفير صنف*\n` +
-          `🏢 *${branchName}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          `مرحباً بك أستاذ/ة *${custName}* 🌹\n` +
-          `بخصوص استفساركم عن الصنف:\n` +
-          `💊 *الصنف:* *${medName}*\n` +
-          `📦 *الكمية:* ${qty} ${unit}\n` +
-          `📊 *الحالة:* ${replyStatus}\n` +
-          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          (replySection ? `${replySection}━━━━━━━━━━━━━━━━━━━━━━━━━━\n` : '') +
-          (depositSection ? `${depositSection}━━━━━━━━━━━━━━━━━━━━━━━━━━\n` : '') +
-          `💬 *لتأكيد حجز الصنف أو لأي استفسار آخر، يسعدنا تواصلكم أو زيارة الصيدلية.*\n` +
-          `📅 ${dateStr} - نسعد دائماً بخدمتكم! ✨`;
+        const tplCfgInq = await getOutstockTemplatesConfigFromDb(db);
+        waMessage = renderOutstockTemplate('inquiry_customer_notify', {
+          customer_name: custName,
+          branch_name: branchName,
+          medication_name: medName,
+          quantity: String(qty),
+          unit,
+          reply_status: replyStatus,
+          reply_section: replySection ? `${replySection}━━━━━━━━━━━━━━━━━━━━━━━━━━\n` : '',
+          deposit_section: depositSection ? `${depositSection}━━━━━━━━━━━━━━━━━━━━━━━━━━\n` : '',
+          date: dateStr
+        }, tplCfgInq) || '';
       }
 
       // إرسال عبر خادم الواتساب مع توجيه صارم ومباشر لجلسة الفرع المقترن
@@ -10107,15 +11352,16 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
     }
   });
 
-  // 💄 تحويل نوع الصنف بالاستعلام/المعاملة بين أدوية ومستحضرات تجميل
+  // 💄 تحويل نوع الصنف بالاستعلام/المعاملة بين أدوية ومستلزمات طبية ومستحضرات تجميل
   app.put('/api/outstock/medication-requests/:id/convert-type', authMiddleware, async (req, res) => {
     try {
       const reqId = req.params.id;
       const { targetItemType = 'cosmetics', updateCatalog = true } = req.body || {};
 
-      if (!['cosmetics', 'medication'].includes(targetItemType)) {
+      if (!['cosmetics', 'medication', 'medical_supplies', 'paperwork'].includes(targetItemType)) {
         return res.status(400).json({ success: false, error: 'نوع الصنف المستهدف غير صالح' });
       }
+      const cleanTargetType = normalizeOutstockItemType(targetItemType);
 
       const qRes = await db.query('SELECT * FROM public.outstock_medication_requests WHERE id = $1', [reqId]);
       if (qRes.rows.length === 0) {
@@ -10129,29 +11375,38 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         SET item_type = $1,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = $2
-      `, [targetItemType, reqId]);
+      `, [cleanTargetType, reqId]);
 
       if (updateCatalog && reqRow.medication_name) {
         try {
           await db.query(`
-            UPDATE public.outstock_catalog
+            UPDATE public.outstock_medications
             SET item_type = $1,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE LOWER(trade_name) = LOWER($2) OR LOWER(scientific_name) = LOWER($2)
-          `, [targetItemType, reqRow.medication_name.trim()]);
+            WHERE LOWER(TRIM(trade_name_ar)) = LOWER(TRIM($2))
+               OR LOWER(TRIM(trade_name_en)) = LOWER(TRIM($2))
+          `, [cleanTargetType, reqRow.medication_name.trim()]);
         } catch (_) { /* intentional: safe fallback */ }
       }
 
       broadcastOutstock('outstock:requests_updated', {
         id: reqId,
-        itemType: targetItemType
+        itemType: cleanTargetType
       });
       broadcastOutstock('outstock:refresh_notifications', {});
 
+      const msgLabel = cleanTargetType === 'cosmetics'
+        ? 'تم تحويل المعاملة بنجاح إلى مسؤول مستحضرات التجميل 💄'
+        : (cleanTargetType === 'medical_supplies'
+          ? 'تم تحويل المعاملة (مستلزمات طبية) بنجاح إلى مدير المشتريات 🩺'
+          : (cleanTargetType === 'paperwork'
+            ? 'تم تحويل المعاملة (ورقيات) بنجاح إلى مدير المشتريات 📄'
+            : 'تم تحويل المعاملة بنجاح إلى مدير المشتريات 💊'));
+
       res.json({
         success: true,
-        message: targetItemType === 'cosmetics' ? 'تم تحويل المعاملة بنجاح إلى مسؤول مستحضرات التجميل 💄' : 'تم تحويل المعاملة بنجاح إلى مدير المشتريات 💊',
-        itemType: targetItemType
+        message: msgLabel,
+        itemType: cleanTargetType
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -10218,13 +11473,13 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         : (Array.isArray(procurementReply.items) && procurementReply.items.length > 0
           ? procurementReply.items
           : [{
-              medicationName: reqItem?.medication_name || 'الصنف المطلوب',
-              quantity: reqItem?.requested_quantity || 1,
-              unit: reqItem?.requested_unit || 'علبة',
-              price: approvedPrice !== null && approvedPrice !== undefined ? approvedPrice : (procurementReply.approvedPrice || procurementReply.price || null),
-              isAvailable: isAvailable !== undefined ? isAvailable : (procurementReply.isAvailable !== false),
-              notes: ''
-            }]);
+            medicationName: reqItem?.medication_name || 'الصنف المطلوب',
+            quantity: reqItem?.requested_quantity || 1,
+            unit: reqItem?.requested_unit || 'علبة',
+            price: approvedPrice !== null && approvedPrice !== undefined ? approvedPrice : (procurementReply.approvedPrice || procurementReply.price || null),
+            isAvailable: isAvailable !== undefined ? isAvailable : (procurementReply.isAvailable !== false),
+            notes: ''
+          }]);
 
       const effectiveApprovedPrice = approvedPrice !== null && approvedPrice !== undefined && approvedPrice !== ''
         ? parseFloat(approvedPrice)
@@ -10279,28 +11534,29 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               }).join('\n') + `\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
             }
 
-            const waMsg = `💬 *إشعار رد إدارة المشتريات على استفسار/طلب صنف*\n` +
-              `🏢 *صيدلية:* ${branchInfo.name}\n` +
-              `💊 *الصنف:* *${reqItem.medication_name}*\n` +
-              `📋 *نوع المعاملة:* ${reqTypeLabel}\n` +
-              `👤 *مسؤول المشتريات:* ${replier}\n` +
-              `📅 ${dateStr} - ⏰ ${timeStr}\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              (itemsSummary ? itemsSummary : '') +
-              `📝 *رد المشتريات وتفاصيل التوجيه:*\n` +
-              `"${replyNotes}"\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              `يرجى مراجعة تبويب استعلامات وتصحيح الأصناف بالمنظومة لمزيد من التفاصيل.`;
+            const tplCfgReqReply = await getOutstockTemplatesConfigFromDb(db);
+            const waMsg = renderOutstockTemplate('medication_request_reply', {
+              branch_name: branchInfo.name,
+              medication_name: reqItem.medication_name,
+              request_type_label: reqTypeLabel,
+              replier_name: replier,
+              date: dateStr,
+              time: timeStr,
+              items_summary: itemsSummary || '',
+              reply_notes: replyNotes
+            }, tplCfgReqReply);
 
             // إرسال الإشعار عبر جلسة المشتريات (procurement: 01124633223)
-            await sendOutstockWhatsApp({
-              phone: branchInfo.phone,
-              message: waMsg,
-              branchName: branchInfo.name,
-              branchId: reqItem.branch_id,
-              preferredSessionId: 'procurement',
-              senderRole: 'procurement'
-            });
+            if (waMsg) {
+              await sendOutstockWhatsApp({
+                phone: branchInfo.phone,
+                message: waMsg,
+                branchName: branchInfo.name,
+                branchId: reqItem.branch_id,
+                preferredSessionId: 'procurement',
+                senderRole: 'procurement'
+              });
+            }
           }
         } catch (waInqErr) {
           console.warn('[Medication Request Reply WA Warn]:', waInqErr.message);
@@ -10369,23 +11625,26 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
             const timeStr = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
             const finalMedName = addRes.medication?.tradeName || rData.medication_name;
             const finalPrice = addRes.medication?.price || payloadData.price || 'محدد بالكتالوج';
-            const waMsg = `⭐ *إشعار اعتماد صنف وإدراجه بالكتالوج الرسمي*\n` +
-              `🏢 *صيدلية:* ${branchInfo.name}\n` +
-              `💊 *اسم الصنف المعتمد:* *${finalMedName}*\n` +
-              `💵 *السعر المعتمد:* ${finalPrice} ج.م\n` +
-              `👤 *المعتمد:* ${replier}\n` +
-              `📅 ${dateStr} - ⏰ ${timeStr}\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-              `✅ تم إدراج الصنف بنجاح في قاعدة بيانات الأدوية الرسمية، وأصبح متاحاً للطلب بالاسم التجاري والسعر المعتمد.`;
-            await sendOutstockWhatsApp({
-              phone: branchInfo.phone,
-              message: waMsg,
-              branchName: branchInfo.name,
-              branchId: rData.branch_id,
-              preferredSessionId: 'procurement',
-              senderRole: 'procurement',
-              strictSession: true
-            });
+            const tplCfgApprove = await getOutstockTemplatesConfigFromDb(db);
+            const waMsg = renderOutstockTemplate('new_item_approved_branch', {
+              branch_name: branchInfo.name,
+              medication_name: finalMedName,
+              approved_price: String(finalPrice),
+              replier_name: replier,
+              date: dateStr,
+              time: timeStr
+            }, tplCfgApprove);
+            if (waMsg) {
+              await sendOutstockWhatsApp({
+                phone: branchInfo.phone,
+                message: waMsg,
+                branchName: branchInfo.name,
+                branchId: rData.branch_id,
+                preferredSessionId: 'procurement',
+                senderRole: 'procurement',
+                strictSession: true
+              });
+            }
           }
         } catch (waApproveErr) {
           console.warn('[Medication Request Approve WA Warn]:', waApproveErr.message);
@@ -10405,13 +11664,13 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.get('/api/outstock/suppliers', authMiddleware, async (req, res) => {
     try {
       const canAccess = req.outstockUser?.role === 'owner' ||
-                        req.outstockUser?.role === 'procurement_manager' ||
-                        req.outstockUser?.role === 'procurement_officer' ||
-                        req.outstockUser?.username === 'admin-stock' ||
-                        Boolean(req.outstockUser?.permissions?.can_access_suppliers) ||
-                        Boolean(req.outstockUser?.permissions?.can_access_supplier_accounts) ||
-                        Boolean(req.outstockUser?.permissions?.can_access_supplier_invoices) ||
-                        Boolean(req.outstockUser?.permissions?.can_access_order_receiving);
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.role === 'procurement_officer' ||
+        req.outstockUser?.username === 'admin-stock' ||
+        Boolean(req.outstockUser?.permissions?.can_access_suppliers) ||
+        Boolean(req.outstockUser?.permissions?.can_access_supplier_accounts) ||
+        Boolean(req.outstockUser?.permissions?.can_access_supplier_invoices) ||
+        Boolean(req.outstockUser?.permissions?.can_access_order_receiving);
       if (!canAccess) {
         return res.status(403).json({ success: false, error: 'غير مصرح بالوصول لحسابات وبيانات الموردين' });
       }
@@ -10662,9 +11921,9 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
       ]);
 
       const totalRelated = parseInt(invCount.rows[0]?.count || 0, 10) +
-                           parseInt(receiptCount.rows[0]?.count || 0, 10) +
-                           parseInt(withCount.rows[0]?.count || 0, 10) +
-                           parseInt(ordCount.rows[0]?.count || 0, 10);
+        parseInt(receiptCount.rows[0]?.count || 0, 10) +
+        parseInt(withCount.rows[0]?.count || 0, 10) +
+        parseInt(ordCount.rows[0]?.count || 0, 10);
 
       if (totalRelated > 0) {
         await db.query('UPDATE public.outstock_suppliers SET is_active = false, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [sId]);
@@ -11445,9 +12704,9 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.put('/api/outstock/supplier-invoices/:id', authMiddleware, async (req, res) => {
     try {
       const canAccess = req.outstockUser.role === 'owner' ||
-                        req.outstockUser.role === 'procurement_manager' ||
-                        req.outstockUser.permissions?.can_access_suppliers ||
-                        req.outstockUser.permissions?.can_access_supplier_invoices;
+        req.outstockUser.role === 'procurement_manager' ||
+        req.outstockUser.permissions?.can_access_suppliers ||
+        req.outstockUser.permissions?.can_access_supplier_invoices;
       if (!canAccess) {
         return res.status(403).json({ success: false, error: 'غير مصرح بتعديل فواتير الموردين' });
       }
@@ -11765,11 +13024,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.get('/api/outstock/suppliers/discounts-comparison', authMiddleware, async (req, res) => {
     try {
       const canAccess = req.outstockUser?.role === 'owner' ||
-                        req.outstockUser?.role === 'procurement_manager' ||
-                        req.outstockUser?.role === 'procurement_officer' ||
-                        req.outstockUser?.username === 'admin-stock' ||
-                        Boolean(req.outstockUser?.permissions?.can_access_suppliers) ||
-                        Boolean(req.outstockUser?.permissions?.can_view_orders);
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.role === 'procurement_officer' ||
+        req.outstockUser?.username === 'admin-stock' ||
+        Boolean(req.outstockUser?.permissions?.can_access_suppliers) ||
+        Boolean(req.outstockUser?.permissions?.can_view_orders);
       if (!canAccess) {
         return res.status(403).json({ success: false, error: 'غير مصرح بالوصول لمقارنة الخصومات' });
       }
@@ -12040,8 +13299,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.post('/api/outstock/isupply/config', authMiddleware, async (req, res) => {
     try {
       const canAccess = req.outstockUser?.role === 'owner' ||
-                        req.outstockUser?.role === 'procurement_manager' ||
-                        req.outstockUser?.username === 'admin-stock';
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.username === 'admin-stock';
       if (!canAccess) {
         return res.status(403).json({ success: false, error: 'صلاحية الإعدادات للمالك ومدير المشتريات فقط' });
       }
@@ -12345,10 +13604,10 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.post('/api/outstock/order-receipts', authMiddleware, async (req, res) => {
     try {
       const canAccess = req.outstockUser?.role === 'owner' ||
-                        req.outstockUser?.role === 'procurement_manager' ||
-                        req.outstockUser?.role === 'procurement_officer' ||
-                        req.outstockUser?.username === 'admin-stock' ||
-                        Boolean(req.outstockUser?.permissions?.can_access_suppliers);
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.role === 'procurement_officer' ||
+        req.outstockUser?.username === 'admin-stock' ||
+        Boolean(req.outstockUser?.permissions?.can_access_suppliers);
       if (!canAccess) {
         return res.status(403).json({ success: false, error: 'غير مصرح باستلام طلبيات الموردين' });
       }
@@ -12604,11 +13863,11 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
   app.put('/api/outstock/order-receipts/:id', authMiddleware, async (req, res) => {
     try {
       const canAccess = req.outstockUser?.role === 'owner' ||
-                        req.outstockUser?.role === 'procurement_manager' ||
-                        req.outstockUser?.role === 'procurement_officer' ||
-                        req.outstockUser?.username === 'admin-stock' ||
-                        Boolean(req.outstockUser?.permissions?.can_access_suppliers) ||
-                        Boolean(req.outstockUser?.permissions?.can_access_order_receiving);
+        req.outstockUser?.role === 'procurement_manager' ||
+        req.outstockUser?.role === 'procurement_officer' ||
+        req.outstockUser?.username === 'admin-stock' ||
+        Boolean(req.outstockUser?.permissions?.can_access_suppliers) ||
+        Boolean(req.outstockUser?.permissions?.can_access_order_receiving);
       if (!canAccess) {
         return res.status(403).json({ success: false, error: 'غير مصرح بتعديل طلبيات الموردين' });
       }
@@ -13395,8 +14654,8 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
               const baseQty = (unitType === 'strip' || unitType === 'sub')
                 ? soldQty / packSize
                 : (unitType === 'piece')
-                ? soldQty / (packSize * 10)
-                : soldQty;
+                  ? soldQty / (packSize * 10)
+                  : soldQty;
 
               if (medicationId) {
                 let targetBatchId = item.chosenBatchId || item.selectedBatch?.id || item.batchId || null;
@@ -14080,7 +15339,6 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         )
       `, [itemId, orderId, medicationName, qty, unitType || 'علبة', itemType || 'medication']);
 
-      const io = getIO();
       if (io) {
         io.emit('outstock:order_created', {
           orderId,
@@ -14098,6 +15356,454 @@ export function registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromS
         orderNumber,
         message: `تم إنشاء طلب التوريد الاستباقي برقم #${orderNumber} بنجاح وإرساله للمشتريات ⚡`
       });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════════════
+  // مسارات تقارير واتساب المشتريات، تعدد الأرقام، الإكسل الفاخر، والروابط السريعة
+  // ══════════════════════════════════════════════════════════════════════════════
+  const resolveRequestPublicBase = async (req) => {
+    return await resolvePublicAppBaseUrl(db, req);
+  };
+
+  app.get('/api/outstock/procurement/whatsapp/recipients', authMiddleware, async (req, res) => {
+    try {
+      const recipients = await listProcurementRecipients(db);
+      res.json({
+        success: true,
+        recipients,
+        canManage: canManageProcurementRecipients(req.outstockUser)
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/recipients', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({
+          success: false,
+          error: 'غير مصرح — إضافة وإدارة أرقام مدير وفريق المشتريات متاحة للمالك ومدير المشتريات فقط 🔒'
+        });
+      }
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const result = await upsertProcurementRecipient(db, req.body || {}, actorName);
+      broadcastOutstock('outstock:procurement_wa_recipients_updated', { configRevision: result.configRevision });
+      res.json({ success: true, ...result, message: 'تم حفظ رقم المشتريات بنجاح ✅' });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/outstock/procurement/whatsapp/recipients/:id', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح — التعديل متاح للمالك ومدير المشتريات فقط 🔒' });
+      }
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const result = await upsertProcurementRecipient(db, { ...(req.body || {}), id: req.params.id }, actorName);
+      broadcastOutstock('outstock:procurement_wa_recipients_updated', { configRevision: result.configRevision });
+      res.json({ success: true, ...result, message: 'تم تحديث بيانات الرقم بنجاح ✅' });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/outstock/procurement/whatsapp/recipients/:id', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح — الحذف متاح للمالك ومدير المشتريات فقط 🔒' });
+      }
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const result = await deleteProcurementRecipient(db, req.params.id, actorName);
+      broadcastOutstock('outstock:procurement_wa_recipients_updated', { configRevision: result.configRevision });
+      res.json({ success: true, ...result, message: 'تم حذف الرقم بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/recipients/:id/send-help', authMiddleware, async (req, res) => {
+    try {
+      const recipients = await listProcurementRecipients(db);
+      const rcp = recipients.find((r) => String(r.id) === String(req.params.id));
+      if (!rcp) return res.status(404).json({ success: false, error: 'المستلم غير موجود' });
+      const tplCfg = await getOutstockTemplatesConfigFromDb(db);
+      const helpMsg = buildProcurementCommandsHelpMessage(rcp, tplCfg);
+      const sendRes = await sendProcurementGatewayMessage({ phone: rcp.phone, message: helpMsg });
+      if (!sendRes.success) {
+        return res.status(503).json({ success: false, error: sendRes.error || 'تعذر إرسال رسالة الأوامر' });
+      }
+      res.json({ success: true, message: `تم إرسال دليل أوامر الواتساب إلى ${rcp.label} بنجاح ✅` });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/reports/preview', authMiddleware, async (req, res) => {
+    try {
+      const rawFilters = req.body || {};
+      const filters = resolveProcurementReportFilters(rawFilters.reportType || 'custom', rawFilters);
+      const actorScope = buildProcurementReportActorScope(req.outstockUser, filters.category || filters.itemType);
+      const reportData = await compileProcurementBranchOrdersReport(db, filters, actorScope);
+      const previewChunks = await formatProcurementReportWhatsAppChunks(db, reportData, {
+        splitByStatus: Boolean(filters.splitByStatus),
+        includeDeficienciesMessage: Boolean(filters.includeDeficiencies),
+        includeIndividualBranchList: Boolean(filters.includeIndividualBranchList),
+        individualOnly: Boolean(filters.individualOnly),
+        deficienciesOnly: Boolean(filters.deficienciesOnly),
+        batchCode: 'PREVIEW'
+      });
+      const publicBaseUrl = await resolveRequestPublicBase(req);
+      res.json({
+        success: true,
+        summary: reportData.summary,
+        branchScopeLabel: reportData.branchScopeLabel,
+        categoryScopeLabel: reportData.categoryScopeLabel,
+        previewChunks,
+        deficienciesCount: reportData.deficiencies.length,
+        publicBaseUrl
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/reports/export-excel', authMiddleware, async (req, res) => {
+    try {
+      const rawFilters = req.body || {};
+      const filters = resolveProcurementReportFilters(rawFilters.reportType || 'custom', rawFilters);
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'إدارة المشتريات');
+      const actorScope = buildProcurementReportActorScope(req.outstockUser, filters.category || filters.itemType);
+      const reportData = await compileProcurementBranchOrdersReport(db, filters, actorScope);
+      const excelRes = await buildProcurementReportExcelBuffer(reportData, {
+        actorName,
+        splitByStatus: filters.splitByStatus !== false,
+        includeDeficienciesSheet: Boolean(filters.includeDeficiencies),
+        includeIndividualSheet: filters.includeIndividualExcelSheet !== false,
+        deficienciesOnly: Boolean(filters.deficienciesOnly)
+      });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${excelRes.fileName}"`);
+      res.send(excelRes.buffer);
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/reports/send', authMiddleware, async (req, res) => {
+    try {
+      const { filters = {}, format = 'both', recipientIds = [], customPhones = [] } = req.body || {};
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'إدارة المشتريات');
+      const result = await dispatchProcurementReportBundle(db, {
+        filters,
+        format,
+        recipientIds,
+        customPhones,
+        source: 'manual_ui',
+        actorName,
+        baseUrl: await resolveRequestPublicBase(req)
+      });
+      if (!result.success && (!result.results || result.results.length === 0)) {
+        return res.status(400).json(result);
+      }
+      res.json({
+        success: result.success,
+        results: result.results,
+        message: result.success
+          ? 'تم إرسال تقرير طلبات الفروع والإكسل عبر الواتساب بنجاح ✅'
+          : 'تعذر إرسال التقرير للأرقام المختارة (تحقق من اتصال خادم الواتساب)'
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── إعدادات التحكم في بوت وأوامر الواتساب للمشتريات وقائمة الأوامر ──────────
+  app.get('/api/outstock/procurement/whatsapp/bot-settings', authMiddleware, async (req, res) => {
+    try {
+      const settings = await getProcurementWaBotSettings(db, true);
+      const publicBaseUrl = await resolveRequestPublicBase(req);
+      res.json({
+        success: true,
+        settings,
+        publicBaseUrl,
+        canManage: canManageProcurementRecipients(req.outstockUser),
+        presets: PROCUREMENT_REPORT_PRESETS
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/outstock/procurement/whatsapp/bot-settings', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح — التحكم في بوت المشتريات للمالك ومدير المشتريات فقط 🔒' });
+      }
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const settings = await saveProcurementWaBotSettings(db, req.body || {}, actorName);
+      broadcastOutstock('outstock:procurement_wa_bot_settings_updated', { settings });
+      res.json({ success: true, settings, message: '✅ تم حفظ إعدادات التحكم في بوت ورسائل المشتريات بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/outstock/procurement/whatsapp/commands-catalog', authMiddleware, async (req, res) => {
+    try {
+      const settings = await getProcurementWaBotSettings(db);
+      res.json({
+        success: true,
+        catalog: getProcurementCommandsCatalog(),
+        settings,
+        canManage: canManageProcurementRecipients(req.outstockUser)
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── قوالب تقارير المشتريات الخاصة بمدير المشتريات (تفعيل/إزالة أجزاء + حفظ + استعادة الأصل) ──
+  app.get('/api/outstock/procurement/whatsapp/report-templates', authMiddleware, async (req, res) => {
+    try {
+      const config = await getOutstockTemplatesConfigFromDb(db, true);
+      const catalog = OUTSTOCK_TEMPLATE_CATALOG.filter((t) => PROCUREMENT_CONTROLLED_TEMPLATE_KEYS.includes(t.key));
+      res.json({
+        success: true,
+        catalog,
+        config,
+        canManage: canManageProcurementRecipients(req.outstockUser)
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/outstock/procurement/whatsapp/report-templates', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح — تعديل قوالب تقارير المشتريات للمالك ومدير المشتريات فقط 🔒' });
+      }
+      const { templateKey, text, enabled = true, parts = null } = req.body || {};
+      if (!templateKey || !PROCUREMENT_CONTROLLED_TEMPLATE_KEYS.includes(templateKey)) {
+        return res.status(400).json({ success: false, error: 'مفتاح القالب غير مسموح بتعديله من هذه الشاشة' });
+      }
+      const current = await getOutstockTemplatesConfigFromDb(db, true);
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const existingEntry = current.templates?.[templateKey] || {};
+      const nextRaw = {
+        configRevision: Number(current.configRevision || 0) + 1,
+        updatedAt: new Date().toISOString(),
+        updatedBy: actorName,
+        templates: {
+          ...current.templates,
+          [templateKey]: {
+            key: templateKey,
+            text: typeof text === 'string' && text.trim() ? text : existingEntry.text,
+            enabled: enabled !== false,
+            parts: parts && typeof parts === 'object' ? parts : (existingEntry.parts || {}),
+            updatedAt: new Date().toISOString()
+          }
+        }
+      };
+
+      const normalized = normalizeOutstockTemplatesConfig(nextRaw);
+      await db.query(`
+        INSERT INTO public.outstock_settings (setting_key, setting_value, updated_at)
+        VALUES ('outstock_whatsapp_templates', $1::jsonb, CURRENT_TIMESTAMP)
+        ON CONFLICT (setting_key) DO UPDATE SET
+          setting_value = EXCLUDED.setting_value,
+          updated_at = CURRENT_TIMESTAMP
+      `, [JSON.stringify(normalized)]);
+      invalidateOutstockTemplatesCache();
+      broadcastOutstock('outstock:templates_updated', { config: normalized });
+      res.json({ success: true, config: normalized, message: '✅ تم حفظ قالب التقرير وتفعيل أجزائه بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/report-templates/reset', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح' });
+      }
+      const { templateKey = null } = req.body || {};
+      if (templateKey && !PROCUREMENT_CONTROLLED_TEMPLATE_KEYS.includes(templateKey)) {
+        return res.status(400).json({ success: false, error: 'مفتاح القالب غير مسموح' });
+      }
+      const current = await getOutstockTemplatesConfigFromDb(db, true);
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const nextTemplates = { ...current.templates };
+      if (templateKey) {
+        delete nextTemplates[templateKey];
+      } else {
+        PROCUREMENT_CONTROLLED_TEMPLATE_KEYS.forEach((k) => { delete nextTemplates[k]; });
+      }
+      const normalized = normalizeOutstockTemplatesConfig({
+        configRevision: Number(current.configRevision || 0) + 1,
+        updatedAt: new Date().toISOString(),
+        updatedBy: actorName,
+        templates: nextTemplates
+      });
+      await db.query(`
+        INSERT INTO public.outstock_settings (setting_key, setting_value, updated_at)
+        VALUES ('outstock_whatsapp_templates', $1::jsonb, CURRENT_TIMESTAMP)
+        ON CONFLICT (setting_key) DO UPDATE SET
+          setting_value = EXCLUDED.setting_value,
+          updated_at = CURRENT_TIMESTAMP
+      `, [JSON.stringify(normalized)]);
+      invalidateOutstockTemplatesCache();
+      broadcastOutstock('outstock:templates_updated', { config: normalized });
+      res.json({ success: true, config: normalized, message: '🔄 تم استعادة القالب الأصلي بجميع أجزائه الافتراضية بنجاح' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/outstock/procurement/whatsapp/schedules', authMiddleware, async (req, res) => {
+    try {
+      const schedules = await listProcurementSchedules(db);
+      res.json({ success: true, schedules });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/schedules', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح — إدارة الجدولة للمالك ومدير المشتريات فقط' });
+      }
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const schedules = await upsertProcurementSchedule(db, req.body || {}, actorName);
+      res.json({ success: true, schedules, message: 'تم حفظ الجدولة التلقائية بنجاح ⏰' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/outstock/procurement/whatsapp/schedules/:id/run-now', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح' });
+      }
+      const schedules = await listProcurementSchedules(db);
+      const sch = schedules.find((s) => String(s.id) === String(req.params.id));
+      if (!sch) return res.status(404).json({ success: false, error: 'الجدولة غير موجودة' });
+      const actorName = await resolveEmployeeCleanName(db, req.outstockUser, 'مدير المشتريات');
+      const schFilters = resolveProcurementReportFilters(
+        sch.report_type || sch.filters_json?.reportType || 'all_active_orders',
+        sch.filters_json || {}
+      );
+      const dispRes = await dispatchProcurementReportBundle(db, {
+        filters: schFilters,
+        format: sch.output_format || 'both',
+        recipientIds: Array.isArray(sch.recipient_ids) ? sch.recipient_ids : [],
+        source: 'scheduled_manual_run',
+        actorName: `تشغيل يدوي (${sch.name} - ${actorName})`,
+        baseUrl: await resolveRequestPublicBase(req)
+      });
+      res.json({
+        success: dispRes.success,
+        results: dispRes.results,
+        message: dispRes.success ? `✅ تم تشغيل جدولة "${sch.name}" وإرسال التقرير بنجاح` : '⚠️ تعذر إرسال التقرير'
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/outstock/procurement/whatsapp/schedules/:id', authMiddleware, async (req, res) => {
+    try {
+      if (!canManageProcurementRecipients(req.outstockUser)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح' });
+      }
+      const schedules = await deleteProcurementSchedule(db, req.params.id);
+      res.json({ success: true, schedules });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // بوابة استقبال أوامر وقرارات الواتساب الواردة من whatsapp-server.js
+  app.post('/api/outstock/whatsapp/inbound-decision', async (req, res) => {
+    try {
+      const { senderPhone, senderLid, quotedMessageId, message } = req.body || {};
+      const botRes = await handleIncomingProcurementWhatsAppCommand(
+        db,
+        io,
+        { senderPhone, senderLid, quotedMessageId, message },
+        {
+          baseUrl: await resolveRequestPublicBase(req),
+          executeSingleItemProcurementAction,
+          sendProcurementDecisionWhatsAppToBranch,
+          getDrugEyeSubstitutes
+        }
+      );
+      res.json({ success: true, ...botRes });
+    } catch (err) {
+      res.status(500).json({ success: false, handled: false, error: err.message });
+    }
+  });
+
+  // عرض بطاقة القرار التفاعلية (GET غير مُغيّر للحالة لحمايتها من معاينة الروابط)
+  app.get('/api/outstock/wa-action/view/:token', async (req, res) => {
+    try {
+      const html = await renderProcurementMagicActionHtml(db, req.params.token, { getDrugEyeSubstitutes });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(html);
+    } catch (err) {
+      res.status(500).send(`تعذر تحميل البطاقة: ${err.message}`);
+    }
+  });
+
+  // جلب بدائل Drug Eye للصنف داخل بطاقة القرار السريع (مقيد بتوكن صالح)
+  app.get('/api/outstock/wa-action/substitutes/:token', async (req, res) => {
+    try {
+      const tokHash = crypto.createHash('sha256').update(String(req.params.token || '').trim()).digest('hex');
+      const tRes = await db.query('SELECT id, expires_at, status FROM public.outstock_procurement_wa_tokens WHERE token_hash = $1 LIMIT 1', [tokHash]);
+      if (tRes.rows.length === 0) return res.status(404).json({ success: false, error: 'رابط غير صالح' });
+      const med = String(req.query.med || '').trim();
+      if (!med) return res.json({ success: true, substitutes: [] });
+      const subRes = await getDrugEyeSubstitutes(db, med);
+      res.json({ success: true, substitutes: Array.isArray(subRes?.substitutes) ? subRes.substitutes.slice(0, 5) : [] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // تنفيذ القرار من البطاقة التفاعلية عبر POST ذري
+  app.post('/api/outstock/wa-action/execute', async (req, res) => {
+    try {
+      const { token, pin = '', actions = [] } = req.body || {};
+      if (!token) return res.status(400).json({ success: false, error: 'التوكن مطلوب' });
+      const tokHash = crypto.createHash('sha256').update(String(token).trim()).digest('hex');
+      const tRes = await db.query('SELECT * FROM public.outstock_procurement_wa_tokens WHERE token_hash = $1 LIMIT 1', [tokHash]);
+      if (tRes.rows.length === 0) return res.status(404).json({ success: false, error: 'رابط غير صالح' });
+      const tok = tRes.rows[0];
+      if (new Date(tok.expires_at).getTime() < Date.now() && tok.status === 'active') {
+        return res.status(410).json({ success: false, error: 'انتهت صلاحية رابط القرار السريع' });
+      }
+      const execRes = await executeProcurementDecisionsAtomic(
+        db,
+        io,
+        {
+          actions,
+          via: 'wa_magic_link',
+          tokenRow: tok,
+          pin
+        },
+        { executeSingleItemProcurementAction, sendProcurementDecisionWhatsAppToBranch }
+      );
+      if (!execRes.success) {
+        return res.status(execRes.alreadyDecided ? 409 : 400).json(execRes);
+      }
+      res.json(execRes);
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -14396,66 +16102,70 @@ async function sendProcurementDecisionWhatsAppToBranch({ db, branchId, replierNa
     // استخراج الاسم النظيف للمسؤول بدون أي أكواد
     const cleanReplier = await resolveEmployeeCleanName(db, replierName, 'إدارة المشتريات والتوريدات');
 
-    let msg = `📋 *إشعار قرارات إدارة المشتريات والتوريدات*\n` +
-      `🏢 *صيدلية:* ${branchInfo.name}\n` +
-      `👤 *المسؤول:* ${cleanReplier}\n` +
-      `📅 ${dateStr} - ⏰ ${timeStr}\n` +
-      `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `تحية طيبة زملاءنا الأفاضل،\n` +
-      `نفيدكم بنتائج فحص واعتماد طلبات النواقص المحولة لإدارة المشتريات:\n\n`;
+    let decisionsSections = '';
 
     if (suppliedItems.length > 0) {
-      msg += `✅ *أولاً: الأصناف التي تم توفيرها (مشحونة لرصيد الفرع):*\n`;
+      decisionsSections += `✅ *أولاً: الأصناف التي تم توفيرها (مشحونة لرصيد الفرع):*\n`;
       suppliedItems.forEach((it, idx) => {
         const unit = it.unitType === 'strip' ? 'شريط' : 'علبة';
         const orderTxt = it.orderNumber ? ` [طلب #${it.orderNumber}]` : '';
-        msg += `  ${idx + 1}. *${it.medicationName}* - الكمية: (${it.quantity} ${unit})${orderTxt}\n`;
+        decisionsSections += `  ${idx + 1}. *${it.medicationName}* - الكمية: (${it.quantity} ${unit})${orderTxt}\n`;
       });
-      msg += `\n`;
+      decisionsSections += `\n`;
     }
 
     if (modifiedItems.length > 0) {
-      msg += `⚠️ *ثانياً: الأصناف التي تم تعديل كمياتها من المشتريات:*\n`;
+      decisionsSections += `⚠️ *ثانياً: الأصناف التي تم تعديل كمياتها من المشتريات:*\n`;
       modifiedItems.forEach((it, idx) => {
         const unit = it.unitType === 'strip' ? 'شريط' : 'علبة';
         const orderTxt = it.orderNumber ? ` [طلب #${it.orderNumber}]` : '';
-        msg += `  ${idx + 1}. *${it.medicationName}*${orderTxt}\n`;
-        msg += `     • الكمية المطلوبة سابقاً: ~${it.originalQuantity}~ ⬅️ المعتمدة: *(${it.quantity} ${unit})*\n`;
+        decisionsSections += `  ${idx + 1}. *${it.medicationName}*${orderTxt}\n`;
+        decisionsSections += `     • الكمية المطلوبة سابقاً: ~${it.originalQuantity}~ ⬅️ المعتمدة: *(${it.quantity} ${unit})*\n`;
         if (it.notes) {
-          msg += `     • 💬 ملحوظة المشتريات: "${it.notes}"\n`;
+          decisionsSections += `     • 💬 ملحوظة المشتريات: "${it.notes}"\n`;
         }
       });
-      msg += `\n`;
+      decisionsSections += `\n`;
     }
 
     if (unavailableItems.length > 0) {
-      msg += `❌ *ثالثاً: الأصناف غير المتوفرة بالسوق (نواقص عامة):*\n`;
+      decisionsSections += `❌ *ثالثاً: الأصناف غير المتوفرة بالسوق (نواقص عامة):*\n`;
       unavailableItems.forEach((it, idx) => {
         const unit = it.unitType === 'strip' ? 'شريط' : 'علبة';
         const orderTxt = it.orderNumber ? ` [طلب #${it.orderNumber}]` : '';
         const notesTxt = it.notes ? ` (${it.notes})` : '';
-        msg += `  ${idx + 1}. *${it.medicationName}* - الكمية: (${it.quantity} ${unit})${orderTxt}${notesTxt}\n`;
+        decisionsSections += `  ${idx + 1}. *${it.medicationName}* - الكمية: (${it.quantity} ${unit})${orderTxt}${notesTxt}\n`;
 
         // إرفاق البدائل الذكية المقترحة لواتساب الفرع فقط (لتوجيه الصيادلة)
         if (Array.isArray(it.substitutes) && it.substitutes.length > 0) {
-          msg += `     • 🔄 *البدائل والمثائل المقترحة بالأسواق (للصيدلية فقط):*\n`;
+          decisionsSections += `     • 🔄 *البدائل والمثائل المقترحة بالأسواق (للصيدلية فقط):*\n`;
           it.substitutes.forEach((sub) => {
             const sName = typeof sub === 'object' ? (sub.name || sub.trade_name_ar || sub.trade_name_en || sub.invoice_display_name) : sub;
             const sPrice = typeof sub === 'object' && sub.price ? ` - السعر: ${sub.price} ج.م` : '';
-            msg += `        - ${sName}${sPrice}\n`;
+            decisionsSections += `        - ${sName}${sPrice}\n`;
           });
         }
       });
-      msg += `\n`;
+      decisionsSections += `\n`;
     }
 
-    if (hasPendingItems) {
-      msg += `⏳ *تنبيه:* باقي أصناف الطلب ما زالت معلقة وقيد المتابعة والتوفير لدى إدارة المشتريات.\n\n`;
-    }
+    const pendingNotice = hasPendingItems
+      ? `⏳ *تنبيه:* باقي أصناف الطلب ما زالت معلقة وقيد المتابعة والتوفير لدى إدارة المشتريات.\n\n`
+      : '';
 
-    msg += `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `يرجى فتح شاشة الطلبات والنواقص بالمنظومة لمطابقة الأرصدة وتحديث بيانات المرضى.\n` +
-      `مع تحيات إدارة المشتريات والتوريدات 🌸`;
+    const tplCfgDecision = await getOutstockTemplatesConfigFromDb(db);
+    const msg = renderOutstockTemplate('procurement_decision_report', {
+      branch_name: branchInfo.name,
+      replier_name: cleanReplier,
+      date: dateStr,
+      time: timeStr,
+      decisions_sections: decisionsSections,
+      pending_notice: pendingNotice
+    }, tplCfgDecision);
+
+    if (!msg) {
+      return { success: false, reason: 'template_disabled', branchName: branchInfo.name };
+    }
 
     const sessionsToTry = ['procurement'];
     const waUrls = [
@@ -14677,11 +16387,12 @@ async function executeSingleItemProcurementAction(db, {
         ? item.delivery_target_branch_id
         : item.branch_id;
 
+      const defItemType = normalizeOutstockItemType(item.item_type || item.itemType || 'medication');
       await db.query(`
         INSERT INTO public.outstock_deficiencies (
-          id, branch_id, medication_name, unit_type, customer_id, original_order_id, original_item_id, requested_quantity, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'market_shortage')
-      `, [defId, defBranchId, item.medication_name, item.unit_type, item.customer_id, item.order_id, item.id, item.quantity]);
+          id, branch_id, medication_name, unit_type, customer_id, original_order_id, original_item_id, requested_quantity, status, item_type
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'market_shortage', $9)
+      `, [defId, defBranchId, item.medication_name, item.unit_type, item.customer_id, item.order_id, item.id, item.quantity, defItemType]);
 
       unavailable.push({
         itemId: item.id,

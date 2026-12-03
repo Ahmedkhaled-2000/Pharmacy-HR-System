@@ -9,7 +9,7 @@
  * 4. توزيع الساعات (أساسي، إضافي معتمد، معلق، مرفوض) ومنع تسمم الحسابات بقيم غير رقمية (NaN).
  */
 
-import { findEmployeeRoster, getEmployeeDaySchedule } from './rosterEngine.js';
+import { findEmployeeRoster, getEmployeeDaySchedule, isOffDayItem, isNoShiftDayItem } from './rosterEngine.js';
 import { isBranchMatch } from './branchMatcher.js';
 import { getCycleDateRange, buildCycleAttendanceTimeline } from './periodEngine.js';
 import { getEmployeeCurrentApprovedLeave, getRealTodayStr } from './formatters.js';
@@ -19,9 +19,13 @@ export { buildCycleAttendanceTimeline };
 /**
  * فحص ما إذا كان للموظف جدول شهري معتمد رسمي
  */
-export function hasEmployeeApprovedRoster(employeeId, dateStr, state) {
+export function hasEmployeeApprovedRoster(employeeId, dateStr, state, targetBranchId = null) {
   if (!employeeId || !state) return false;
-  const emp = (state.employees || []).find((e) => e && (String(e.id) === String(employeeId) || (e.code && String(e.code) === String(employeeId))));
+  const empIdStr = String(employeeId);
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   if (!emp) return false;
 
   // إذا كان الموظف مصنفاً كدوام مرن أو بدون جدول شهري
@@ -29,9 +33,13 @@ export function hasEmployeeApprovedRoster(employeeId, dateStr, state) {
     return false;
   }
 
-  // البحث عن جدول معتمد رسمي لهذا الموظف
-  const roster = findEmployeeRoster(emp.id, dateStr, state);
-  return Boolean(roster && (roster.status === 'approved' || roster.adminApproved === true || roster.isApproved === true || roster.branchApproved === true));
+  // البحث عن جدول معتمد رسمي لهذا الموظف والفرع المحدد دون الجداول التوليدية الافتراضية
+  const roster = findEmployeeRoster(emp.id, dateStr, state, targetBranchId);
+  return Boolean(
+    roster &&
+    !roster.isFallback &&
+    (roster.status === 'approved' || roster.adminApproved === true || roster.isApproved === true || roster.branchApproved === true)
+  );
 }
 
 /**
@@ -41,14 +49,45 @@ export function findApprovedPermission(employeeId, dateStr, state) {
   if (!employeeId || !dateStr || !state) return null;
   const empIdStr = String(employeeId);
   const targetDate = String(dateStr).slice(0, 10);
-  const emp = (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state.employees || []).find((e) => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   const empCodeStr = emp?.code ? String(emp.code) : '';
 
-  const allReqs = [
-    ...(state.requests || []),
-    ...(state.permissions || []),
-    ...(state.employeePermissions || [])
-  ];
+  const rawReqs = partition
+    ? (partition.reqBucketsByEmp.get(emp?.id ? String(emp.id) : empIdStr)?.permissionsByDate.get(targetDate) ||
+      (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr)?.permissionsByDate.get(targetDate) : null) ||
+      [])
+    : [
+      ...(state.requests || []),
+      ...(state.permissionRequests || []),
+      ...(state.permissions || []),
+      ...(state.employeePermissions || [])
+    ];
+
+  const dedupedById = new Map();
+  for (const r of rawReqs) {
+    if (!r) continue;
+    const key = r.id ? String(r.id) : `${r.employeeId || ''}_${r.date || ''}_${r.startTime || ''}`;
+    const prev = dedupedById.get(key);
+    if (!prev) {
+      dedupedById.set(key, r);
+    } else {
+      const pRev = Number(prev.decisionRevision) || 0;
+      const cRev = Number(r.decisionRevision) || 0;
+      if (cRev > pRev) {
+        dedupedById.set(key, { ...prev, ...r });
+      } else if (cRev === pRev) {
+        const pTime = new Date(prev.decisionUpdatedAt || prev.reactivatedAt || prev.cancelledAt || prev.updatedAt || prev.approvedAt || 0).getTime() || 0;
+        const cTime = new Date(r.decisionUpdatedAt || r.reactivatedAt || r.cancelledAt || r.updatedAt || r.approvedAt || 0).getTime() || 0;
+        if (cTime > pTime || (cTime === pTime && (r.isCancelled || r.status === 'cancelled'))) {
+          dedupedById.set(key, { ...prev, ...r });
+        }
+      }
+    }
+  }
+  const allReqs = Array.from(dedupedById.values());
 
   return allReqs.find((r) => {
     if (!r) return false;
@@ -70,9 +109,10 @@ export function findApprovedPermission(employeeId, dateStr, state) {
       t === 'permission';
 
     if (!isPermType) return false;
-    if (r.voidedOnShiftDelete || r.isCancelled || r.status === 'cancelled' || r.status === 'rejected') return false;
+    if (r.voidedOnShiftDelete || r.isCancelled || r.status === 'cancelled' || r.status === 'waived' || r.status === 'rejected' || r.isRejected) return false;
 
-    return r.status === 'approved' || r.adminApproved || r.managerApproved;
+    const requiresAdminOnly = Boolean(r.isExceptional || r.targetApproval === 'admin_only');
+    return r.status === 'approved' || r.adminApproved === true || (!requiresAdminOnly && (r.branchApproved === true || r.managerApproved));
   }) || null;
 }
 
@@ -202,6 +242,11 @@ export function calculateShiftMetrics(shift, state) {
     };
   }
 
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  if (partition && partition.shiftMetricsMemo?.has(shift)) {
+    return partition.shiftMetricsMemo.get(shift);
+  }
+
   // 1. فحص حالات الإلغاء والرفض الصريح للبصمة / الوردية بأكملها (وليس مجرد رفض الساعات الإضافية)
   const statusLabelStr = typeof shift.statusLabel === 'string' ? shift.statusLabel : '';
   const isOvertimeOnlyRejection = Boolean(
@@ -246,9 +291,11 @@ export function calculateShiftMetrics(shift, state) {
   }
 
   // 2. البحث عن الموظف
-  const emp = (state?.employees || []).find(
-    (e) => e && (String(e.id) === String(shift.employeeId) || (shift.employeeCode && String(e.code) === String(shift.employeeCode)))
-  );
+  const emp = partition
+    ? (partition.empByKey.get(String(shift.employeeId || '')) || (shift.employeeCode ? partition.empByKey.get(String(shift.employeeCode)) : null))
+    : (state?.employees || []).find(
+      (e) => e && (String(e.id) === String(shift.employeeId) || (shift.employeeCode && String(e.code) === String(shift.employeeCode)))
+    );
 
   const timeIn = shift.timeIn || shift.checkIn || shift.inTime || shift.startTime;
   const timeOut = shift.timeOut || shift.checkOut || shift.outTime || shift.endTime;
@@ -315,8 +362,8 @@ export function calculateShiftMetrics(shift, state) {
   if (!shouldDecouplePerm) {
     try {
       const perm = findApprovedPermission(shift.employeeId, shift.date, state);
-      if (perm && (perm.compensationType === 'unpaid' || perm.isUnpaid === true || perm.isUnpaidPermission === true)) {
-        isUnpaidPerm = true;
+      if (perm) {
+        isUnpaidPerm = Boolean(perm.compensationType === 'unpaid' || perm.isUnpaid === true || perm.isUnpaidPermission === true);
       }
       if (perm && !perm.decoupledFromPunch && !perm.voidedOnManualPunch) {
         if (!isUnpaidPerm) {
@@ -329,8 +376,28 @@ export function calculateShiftMetrics(shift, state) {
             permHours = Math.round((pMins / 60) * 100) / 100;
           }
         }
-      } else if (shift.permissionHours && !isUnpaidPerm) {
-        permHours = parseFloat(shift.permissionHours) || 0;
+      } else if (shift.permissionHours && !isUnpaidPerm && shift.hasApprovedPermission !== false) {
+        // تحقق احترازي: لا تُحتسب ساعات إذن قديمة مخزنة على البصمة إذا تم إلغاء الإذن المرتبط بها
+        const empIdStr = String(shift.employeeId || '');
+        const targetDate = String(shift.date || '').slice(0, 10);
+        const allReqs = [
+          ...(state?.requests || []),
+          ...(state?.permissionRequests || []),
+          ...(state?.permissions || [])
+        ];
+        const isLinkedPermCancelled = allReqs.some((r) => {
+          if (!r) return false;
+          if (shift.permissionId && String(r.id) === String(shift.permissionId)) {
+            return r.status === 'cancelled' || r.isCancelled === true || r.status === 'rejected' || r.isRejected === true;
+          }
+          const rEmp = String(r.employeeId || r.empId || '');
+          const rDate = String(r.date || r.startDate || '').slice(0, 10);
+          const isPerm = String(r.type || '').toLowerCase().includes('perm') || Boolean(r.permType);
+          return isPerm && rEmp === empIdStr && rDate === targetDate && (r.status === 'cancelled' || r.isCancelled === true);
+        });
+        if (!isLinkedPermCancelled) {
+          permHours = parseFloat(shift.permissionHours) || 0;
+        }
       }
     } catch {
       permHours = (!isUnpaidPerm && shift.permissionHours) ? parseFloat(shift.permissionHours) || 0 : 0;
@@ -355,36 +422,35 @@ export function calculateShiftMetrics(shift, state) {
   );
 
   let branchProfileHours = null;
-  if (shift.branchId && Array.isArray(emp?.branchesDetails)) {
-    const bd = emp.branchesDetails.find(b => String(b.branchId) === String(shift.branchId));
+  if (shift.branchId) {
+    const branchPool = [
+      ...(Array.isArray(emp?.branchesDetails) ? emp.branchesDetails : []),
+      ...(Array.isArray(emp?.archivedBranchesDetails) ? emp.archivedBranchesDetails : [])
+    ];
+    const shiftBranchObj = (state?.branches || []).find((b) => b && isBranchMatch(shift.branchId, b)) || { id: shift.branchId, branchId: shift.branchId };
+    const bd = branchPool.find((b) => b && isBranchMatch(b.branchId || b.id, shiftBranchObj));
     if (bd && bd.workHoursPerDay) branchProfileHours = parseFloat(bd.workHoursPerDay);
   }
   const profileHours = branchProfileHours || parseFloat(emp?.workHoursPerDay || emp?.workHours || (emp?.branchesDetails && emp.branchesDetails[0]?.workHoursPerDay) || 8);
 
-  // فحص ما إذا كان للموظف جدول شهري معتمد رسمي لهذا اليوم
-  const hasApprovedRoster = !isFlexibleSchedule && hasEmployeeApprovedRoster(shift.employeeId || emp?.id, shift.date, state);
-  let daySchedule = hasApprovedRoster ? getEmployeeDaySchedule(shift.employeeId || emp?.id, shift.date, state, shift.branchId) : null;
+  // فحص ما إذا كان للموظف جدول شهري معتمد رسمي لهذا الفرع وهذا اليوم
+  const hasApprovedRoster = !isFlexibleSchedule && hasEmployeeApprovedRoster(shift.employeeId || emp?.id, shift.date, state, shift.branchId);
+  const daySchedule = hasApprovedRoster ? getEmployeeDaySchedule(shift.employeeId || emp?.id, shift.date, state, shift.branchId) : null;
 
-  // 🛡️ صمام أمان حاسم للبصمات العابرة للفروع أو اختلاف فرع الماكينة عن فرع الروستر:
-  // إذا أرجعت الدالة isOtherBranchShift أو تم اعتبار اليوم راحة لمجرد اختلاف الفرع عن فرع البصمة،
-  // نسترجع جدول الموظف المعتمد العام بدون تقييد بفرع البصمة للتأكد مما إذا كان اليوم يوم عمل رسمي له
-  if (hasApprovedRoster && (!daySchedule || daySchedule.isOtherBranchShift || (daySchedule.isOff && daySchedule.type === 'off'))) {
-    const generalSchedule = getEmployeeDaySchedule(shift.employeeId || emp?.id, shift.date, state, null);
-    if (generalSchedule && !generalSchedule.isOff && generalSchedule.type !== 'off' && (generalSchedule.start || parseFloat(generalSchedule.hours) > 0)) {
-      daySchedule = generalSchedule;
-    }
-  }
+  const isOtherBranchDay = Boolean(daySchedule?.isOtherBranchShift);
+  const isScheduledNoShiftDay = Boolean(hasApprovedRoster && daySchedule && !isOtherBranchDay && isNoShiftDayItem(daySchedule));
+  const isScheduledOffDay = Boolean(hasApprovedRoster && daySchedule && !isScheduledNoShiftDay && !isOtherBranchDay && isOffDayItem(daySchedule));
+  const hasScheduledShiftWindow = Boolean(hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && daySchedule && daySchedule.start && daySchedule.end);
 
-  const isScheduledOffDay = Boolean(hasApprovedRoster && daySchedule && (daySchedule.type === 'off' || daySchedule.isOff === true) && !daySchedule.isOtherBranchShift);
-  const hasScheduledShiftWindow = Boolean(hasApprovedRoster && !isScheduledOffDay && daySchedule && daySchedule.start && daySchedule.end);
-
-  // عندما يكون للموظف جدول شهري معتمد، تُستمد مواعيد الشفت الرسمية مباشرة من الجدول المعتمد لضمان التحديث التلقائي اللحظي
-  const schedStartStr = (hasApprovedRoster && !isScheduledOffDay && (daySchedule?.start || shift.scheduledStart)) || '';
-  const schedEndStr = (hasApprovedRoster && !isScheduledOffDay && (daySchedule?.end || shift.scheduledEnd)) || '';
+  // عندما يكون للموظف جدول شهري معتمد لهذا الفرع، تُستمد مواعيد الشفت الرسمية مباشرة من الجدول المعتمد
+  const schedStartStr = (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && (daySchedule?.start || shift.scheduledStart)) || '';
+  const schedEndStr = (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && (daySchedule?.end || shift.scheduledEnd)) || '';
 
   let scheduledHours = profileHours;
-  if (isScheduledOffDay) {
+  if (isScheduledOffDay || isScheduledNoShiftDay) {
     scheduledHours = 0;
+  } else if (isOtherBranchDay) {
+    scheduledHours = profileHours;
   } else if (hasApprovedRoster && hasScheduledShiftWindow && schedStartStr && schedEndStr) {
     const [sH, sM] = schedStartStr.split(':').map(Number);
     let [eH, eM] = schedEndStr.split(':').map(Number);
@@ -394,9 +460,9 @@ export function calculateShiftMetrics(shift, state) {
       if (eMins <= sMins) eMins += 24 * 60;
       scheduledHours = Math.round(((eMins - sMins) / 60) * 100) / 100;
     }
-  } else if (hasApprovedRoster && daySchedule && !isNaN(parseFloat(daySchedule.hours)) && parseFloat(daySchedule.hours) > 0) {
+  } else if (hasApprovedRoster && daySchedule && !isOtherBranchDay && !isNaN(parseFloat(daySchedule.hours)) && parseFloat(daySchedule.hours) > 0) {
     scheduledHours = parseFloat(daySchedule.hours);
-  } else if (!isFlexibleSchedule && shift.scheduledHours !== undefined) {
+  } else if (hasApprovedRoster && !isOtherBranchDay && !isFlexibleSchedule && shift.scheduledHours !== undefined) {
     scheduledHours = parseFloat(shift.scheduledHours) || profileHours;
   }
 
@@ -417,10 +483,16 @@ export function calculateShiftMetrics(shift, state) {
       regularHours = 0;
       overtimeHours = actualWorkedHours;
     }
+    // أ.1) إذا حضر وبصم في يوم مجدول كـ "ليس له وردية":
+    // تُحتسب ساعات حضوره الفعلي كساعات عمل عادية أساسية (regularHours) بسعر الساعة المعتاد + شارة تنبيه للمراجع
+    else if (hasApprovedRoster && isScheduledNoShiftDay) {
+      regularHours = actualWorkedHours;
+      overtimeHours = (!hasRealTimeOut && shift.isManual && rawOtHours > 0) ? rawOtHours : 0;
+    }
     // ب) إذا حضر في يوم عمل مجدول:
     // يتم احتساب الساعات الأساسية لتغطية ساعات الوردية المقررة أولاً (مثل 4 أو 8 ساعات)
     // وأي ساعات عمل فعلية إضافية تزيد عن ساعات الوردية المقررة تُحتسب كساعات إضافية
-    else if (hasApprovedRoster && !isScheduledOffDay && scheduledHours > 0) {
+    else if (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && scheduledHours > 0) {
       const targetHours = scheduledHours;
 
       if (actualWorkedHours > targetHours) {
@@ -464,7 +536,12 @@ export function calculateShiftMetrics(shift, state) {
     const dateStr = shift.date;
     const sEmpId = String(shift.employeeId || '');
     const sEmpCode = String(shift.employeeCode || emp?.code || '');
-    const linkedOtReq = (state?.requests || []).find(r => {
+    const otSourceReqs = partition
+      ? (partition.reqBucketsByEmp.get(emp?.id ? String(emp.id) : sEmpId)?.overtimeReqs ||
+        (sEmpCode ? partition.reqBucketsByEmp.get(sEmpCode)?.overtimeReqs : null) ||
+        [])
+      : (state?.requests || []);
+    const linkedOtReq = otSourceReqs.find(r => {
       if (!r) return false;
       const isOtType = r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي' || (parseFloat(r.overtimeHours) > 0 && String(r.id || '').includes('ot'));
       if (!isOtType) return false;
@@ -557,7 +634,8 @@ export function calculateShiftMetrics(shift, state) {
   // 10. الشرح الرياضي التوثيقي
   const auditExplanation = `الحضور: ${timeIn || '—'} ➔ الانصراف: ${timeOut || '—'} (إجمالي: ${rawElapsedHours.toFixed(2)} س) - بريك: ${effectiveBreak.toFixed(2)} س + إذن: ${permHours.toFixed(2)} س = الصافي الفعلي: ${actualWorkedHours.toFixed(2)} س (المستحق: ${payableHours.toFixed(2)} س)`;
 
-  return {
+  const isNoShiftDayWork = Boolean(isScheduledNoShiftDay && actualWorkedHours > 0);
+  const metricsRes = {
     actualWorkedHours: Math.max(0, actualWorkedHours),
     regularHours: Math.max(0, regularHours),
     overtimeHours: Math.max(0, overtimeHours),
@@ -570,9 +648,15 @@ export function calculateShiftMetrics(shift, state) {
     rawElapsedHours,
     isCancelled: false,
     isRejectedPhoto: false,
+    isNoShiftDayWork,
     scheduledHours,
-    auditExplanation
+    auditExplanation: isNoShiftDayWork ? `${auditExplanation} [⚠️ حضور في يوم بدون وردية]` : auditExplanation
   };
+
+  if (partition && partition.shiftMetricsMemo) {
+    partition.shiftMetricsMemo.set(shift, metricsRes);
+  }
+  return metricsRes;
 }
 
 /**

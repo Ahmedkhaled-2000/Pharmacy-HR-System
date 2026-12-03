@@ -3,6 +3,7 @@ import EmployeeCardsGrid from './EmployeeCardsGrid';
 import AttendanceModule from '../attendance/AttendanceModule';
 const ElectronicAttendanceAdmin = lazy(() => import('../attendance/ElectronicAttendanceAdmin'));
 import RosterModule from '../roster/RosterModule';
+import { TableWorkspaceSkeleton } from '../common/SkeletonLoaders';
 import JobsDepartmentsModule from './JobsDepartmentsModule';
 import EmploymentContractModule from './EmploymentContractModule';
 import RecruitmentHubModule from '../recruitment/RecruitmentHubModule';
@@ -124,12 +125,7 @@ function EmployeesHubModule({
 
       {/* ── Sub-tab 3: Electronic Biometrics Module ── */}
       {currentSubTab === 'biometrics' && (
-        <Suspense fallback={
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '300px', gap: '10px', color: 'var(--primary)' }}>
-            <div style={{ width: '28px', height: '28px', border: '3px solid var(--border)', borderTopColor: 'var(--primary)', borderRadius: '50%', animation: 'spin 0.75s linear infinite' }} />
-            <span style={{ fontSize: '13px', fontWeight: 'bold' }}>جاري تحميل منظومة البصمات الإلكترونية...</span>
-          </div>
-        }>
+        <Suspense fallback={<TableWorkspaceSkeleton rows={6} />}>
           <ElectronicAttendanceAdmin
             state={state}
             setState={setState}

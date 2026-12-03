@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { apiArchiveDeleteInvoice } from '../../utils/archiveApiClient';
 import { useUI } from '../../context/UIContext';
+import { SkeletonBlock } from '../common/SkeletonLoaders';
 
 export default function ArchiveInvoicesTab({
   invoices = [],
@@ -615,12 +616,15 @@ export default function ArchiveInvoicesTab({
             </thead>
             <tbody>
               {isLoading && invoices.length === 0 ? (
-                <tr>
-                  <td colSpan="9" style={{ padding: '3.5rem 1rem', textAlign: 'center', color: '#94a3b8' }}>
-                    <Loader2 style={{ width: '28px', height: '28px', margin: '0 auto 0.5rem', animation: 'spin 1s linear infinite', color: '#3b82f6' }} />
-                    <span>جاري تحميل فواتير الأرشيف...</span>
-                  </td>
-                </tr>
+                Array.from({ length: 6 }).map((_, idx) => (
+                  <tr key={`sk-${idx}`}>
+                    {Array.from({ length: 9 }).map((__, cIdx) => (
+                      <td key={cIdx} style={{ padding: '0.85rem 1rem' }}>
+                        <SkeletonBlock width={cIdx === 0 ? '48px' : '100%'} height="16px" radius="6px" />
+                      </td>
+                    ))}
+                  </tr>
+                ))
               ) : filteredInvoices.length === 0 ? (
                 <tr>
                   <td colSpan="9" style={{ padding: '3.5rem 1rem', textAlign: 'center', color: '#64748b' }}>

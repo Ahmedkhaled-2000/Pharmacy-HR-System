@@ -1,8 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { arabicWeekday } from '../../utils/formatters';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { shouldRouteDirectToAdmin, isBranchWithoutManager } from '../../utils/jobsHelper';
-import { getEmployeeDaySchedule, getResolvedEmployeeRoster, normalizeSchedule } from '../../utils/rosterEngine';
+import { getEmployeeDaySchedule, getResolvedEmployeeRoster, normalizeSchedule, normalizeDateStr } from '../../utils/rosterEngine';
 import { getCycleDateRange } from '../../utils/periodEngine';
 import PendingRosterModal from './PendingRosterModal';
 
@@ -20,23 +19,23 @@ const WEEKDAY_AR_MAP = {
 const daysOfWeek = ['السبت', 'الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
 
 export const DEFAULT_SCHEDULE = {
-  'السبت': { type: 'shift', start: '08:00', end: '16:00' },
-  'الأحد': { type: 'shift', start: '08:00', end: '16:00' },
-  'الاثنين': { type: 'shift', start: '08:00', end: '16:00' },
-  'الثلاثاء': { type: 'shift', start: '08:00', end: '16:00' },
-  'الأربعاء': { type: 'shift', start: '08:00', end: '16:00' },
-  'الخميس': { type: 'shift', start: '08:00', end: '16:00' },
-  'الجمعة': { type: 'off', start: '', end: '' }
+  'السبت': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الأحد': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الاثنين': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الثلاثاء': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الأربعاء': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الخميس': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الجمعة': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' }
 };
 
 export const BLANK_SCHEDULE = {
-  'السبت': { type: 'shift', start: '', end: '' },
-  'الأحد': { type: 'shift', start: '', end: '' },
-  'الاثنين': { type: 'shift', start: '', end: '' },
-  'الثلاثاء': { type: 'shift', start: '', end: '' },
-  'الأربعاء': { type: 'shift', start: '', end: '' },
-  'الخميس': { type: 'shift', start: '', end: '' },
-  'الجمعة': { type: 'off', start: '', end: '' }
+  'السبت': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الأحد': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الاثنين': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الثلاثاء': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الأربعاء': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الخميس': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' },
+  'الجمعة': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' }
 };
 
 function getDayScheduleFromSchedule(schedule, dateStr, arDayName) {
@@ -63,8 +62,9 @@ function getDayScheduleFromSchedule(schedule, dateStr, arDayName) {
 /**
  * Build a list of all days in the given month with their weekday name and whether it's off
  * based on the weekly schedule template or dynamic swap resolution.
+ * Includes absolute governance lock for pre-hire dates.
  */
-function buildMonthCalendar(selectedMonth, schedule, fromDate, toDate, empId = null, state = null, targetBranchId = null) {
+function buildMonthCalendar(selectedMonth, schedule, fromDate, toDate, empId = null, state = null, targetBranchId = null, hireDate = null) {
   const result = [];
   const hasApprovedSchedule = Boolean(schedule && typeof schedule === 'object' && Object.keys(schedule).length > 0);
 
@@ -79,23 +79,36 @@ function buildMonthCalendar(selectedMonth, schedule, fromDate, toDate, empId = n
         const dateStr = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
         const jsDay = current.getDay();
         const arDayName = Object.keys(WEEKDAY_AR_MAP).find(k => WEEKDAY_AR_MAP[k] === jsDay) || '';
+        const isPreHire = Boolean(hireDate && dateStr < hireDate);
         
         let daySchedule = null;
-        if (hasApprovedSchedule) {
-          daySchedule = getDayScheduleFromSchedule(schedule, dateStr, arDayName);
-        }
-        if (empId && state) {
-          const dynamicSchedule = getEmployeeDaySchedule(empId, dateStr, state, targetBranchId);
-          if (dynamicSchedule) {
-            if (targetBranchId) {
-              daySchedule = dynamicSchedule;
-            } else if (!daySchedule) {
-              daySchedule = dynamicSchedule;
+        if (isPreHire) {
+          daySchedule = {
+            type: 'off',
+            isOff: true,
+            isPreHire: true,
+            hours: 0,
+            start: '',
+            end: '',
+            label: `خارج نطاق التعاقد (تاريخ التعيين: ${hireDate})`
+          };
+        } else {
+          if (hasApprovedSchedule) {
+            daySchedule = getDayScheduleFromSchedule(schedule, dateStr, arDayName);
+          }
+          if (empId && state) {
+            const dynamicSchedule = getEmployeeDaySchedule(empId, dateStr, state, targetBranchId);
+            if (dynamicSchedule) {
+              if (targetBranchId) {
+                daySchedule = dynamicSchedule;
+              } else if (!daySchedule) {
+                daySchedule = dynamicSchedule;
+              }
             }
           }
         }
 
-        result.push({ date: dateStr, day: d, arDayName, daySchedule });
+        result.push({ date: dateStr, day: d, arDayName, daySchedule, isPreHire });
         current.setDate(current.getDate() + 1);
       }
       return result;
@@ -109,23 +122,36 @@ function buildMonthCalendar(selectedMonth, schedule, fromDate, toDate, empId = n
     const dateStr = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const jsDay = new Date(dateStr).getDay(); // 0=Sun..6=Sat
     const arDayName = Object.keys(WEEKDAY_AR_MAP).find(k => WEEKDAY_AR_MAP[k] === jsDay) || '';
+    const isPreHire = Boolean(hireDate && dateStr < hireDate);
     
     let daySchedule = null;
-    if (hasApprovedSchedule) {
-      daySchedule = getDayScheduleFromSchedule(schedule, dateStr, arDayName);
-    }
-    if (empId && state) {
-      const dynamicSchedule = getEmployeeDaySchedule(empId, dateStr, state, targetBranchId);
-      if (dynamicSchedule) {
-        if (targetBranchId) {
-          daySchedule = dynamicSchedule;
-        } else if (!daySchedule) {
-          daySchedule = dynamicSchedule;
+    if (isPreHire) {
+      daySchedule = {
+        type: 'off',
+        isOff: true,
+        isPreHire: true,
+        hours: 0,
+        start: '',
+        end: '',
+        label: `خارج نطاق التعاقد (تاريخ التعيين: ${hireDate})`
+      };
+    } else {
+      if (hasApprovedSchedule) {
+        daySchedule = getDayScheduleFromSchedule(schedule, dateStr, arDayName);
+      }
+      if (empId && state) {
+        const dynamicSchedule = getEmployeeDaySchedule(empId, dateStr, state, targetBranchId);
+        if (dynamicSchedule) {
+          if (targetBranchId) {
+            daySchedule = dynamicSchedule;
+          } else if (!daySchedule) {
+            daySchedule = dynamicSchedule;
+          }
         }
       }
     }
 
-    result.push({ date: dateStr, day: d, arDayName, daySchedule });
+    result.push({ date: dateStr, day: d, arDayName, daySchedule, isPreHire });
   }
   return result;
 }
@@ -149,6 +175,10 @@ export default function EmployeeRosterModule({
 }) {
   const isMultiBranch = emp.branchesDetails && emp.branchesDetails.length > 1;
   const primaryBranch = emp.branchesDetails?.[0]?.branchId || emp.branchId || '';
+
+  // 🛡️ فحص وتدقيق تاريخ التعيين الرسمي للموظف
+  const rawHireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
+  const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
 
   const [isMobileScreen, setIsMobileScreen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= 768 : false));
   useEffect(() => {
@@ -206,7 +236,8 @@ export default function EmployeeRosterModule({
 
   // Active Approved Roster for current selected branch & month
   const currentRoster = useMemo(() => {
-    return getResolvedEmployeeRoster(emp, curBranch, selectedMonth, state);
+    const resolved = getResolvedEmployeeRoster(emp, curBranch, selectedMonth, state);
+    return resolved && !resolved.isFallback ? resolved : null;
   }, [emp, curBranch, selectedMonth, state]);
 
   // Ref لمنع إعادة تعيين التواريخ التي يقوم الموظف بكتابتها أثناء عمل Polling أو تحديث الحالة
@@ -265,7 +296,7 @@ export default function EmployeeRosterModule({
   // The active schedule to display (STRICTLY ONLY if approved roster exists)
   const activeSchedule = currentRoster?.schedule || null;
 
-  // Build full month calendar with swap integration
+  // Build full month calendar with swap integration and hireDate check
   const monthCalendar = buildMonthCalendar(
     selectedMonth,
     activeSchedule,
@@ -273,27 +304,30 @@ export default function EmployeeRosterModule({
     currentRoster?.toDate || toDate,
     emp?.id,
     state,
-    curBranch
+    curBranch,
+    hireDate
   );
 
-  // Stats (Only count when actual scheduled shift exists)
-  const workDays = monthCalendar.filter(d => d.daySchedule && d.daySchedule.type !== 'off' && !d.daySchedule.isOff).length;
-  const offDays = monthCalendar.filter(d => d.daySchedule && (d.daySchedule.type === 'off' || d.daySchedule.isOff)).length;
+  // Stats (Only count when actual scheduled shift exists, excluding pre-hire & no_shift days)
+  const isNoShiftSched = (ds) => Boolean(ds && (ds.type === 'no_shift' || ds.isNoShift === true));
+  const isOffSched = (ds) => Boolean(ds && !isNoShiftSched(ds) && (ds.type === 'off' || ds.isOff === true));
+  const workDays = monthCalendar.filter(d => !d.isPreHire && d.daySchedule && !isOffSched(d.daySchedule) && !isNoShiftSched(d.daySchedule)).length;
+  const offDays = monthCalendar.filter(d => !d.isPreHire && isOffSched(d.daySchedule)).length;
 
   // Handle Roster Schedule Field Change
   const handleScheduleChange = (day, field, value) => {
     setScheduleInputs((prev) => {
       const safePrev = (prev && typeof prev === 'object') ? prev : { ...BLANK_SCHEDULE };
       const cur = safePrev[day] || { type: 'shift', start: '', end: '' };
-      if (field === 'type' && value === 'off') {
+      if (field === 'type' && (value === 'off' || value === 'no_shift')) {
         return {
           ...safePrev,
-          [day]: { ...cur, type: 'off', start: '', end: '' }
+          [day]: { ...cur, type: value, isOff: value === 'off', isNoShift: value === 'no_shift', start: '', end: '' }
         };
       }
       return {
         ...safePrev,
-        [day]: { ...cur, [field]: value }
+        [day]: { ...cur, [field]: value, ...(field === 'type' ? { isOff: false, isNoShift: false } : {}) }
       };
     });
   };
@@ -465,7 +499,7 @@ export default function EmployeeRosterModule({
               onClick={() => {
                 const empty = {};
                 daysOfWeek.forEach((d) => {
-                  empty[d] = { type: 'off', start: '', end: '' };
+                  empty[d] = { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '' };
                 });
                 setScheduleInputs(empty);
               }}
@@ -532,7 +566,7 @@ export default function EmployeeRosterModule({
             <tbody>
               {daysOfWeek.map((day) => {
                 const safeInputs = (scheduleInputs && typeof scheduleInputs === 'object') ? scheduleInputs : {};
-                const dayConfig = safeInputs[day] || { type: 'shift', start: '', end: '' };
+                const dayConfig = safeInputs[day] || { type: 'no_shift', start: '', end: '' };
                 return (
                   <tr key={day}>
                     <td style={{ fontWeight: 'bold' }}>{day}</td>
@@ -544,6 +578,7 @@ export default function EmployeeRosterModule({
                       >
                         <option value="shift">وردية عمل (Shift)</option>
                         <option value="off">راحة أسبوعية (OFF)</option>
+                        <option value="no_shift">⏸️ ليس له وردية</option>
                       </select>
                     </td>
                     <td>
@@ -578,6 +613,39 @@ export default function EmployeeRosterModule({
             </tbody>
           </table>
         </div>
+        {(() => {
+          const targetB = selectedBranchId || activeFormBranchId || primaryBranch;
+          const bdMatch = Array.isArray(emp?.branchesDetails)
+            ? emp.branchesDetails.find((bd) => bd && String(bd.branchId || bd.id) === String(targetB))
+            : null;
+          const profileDailyH = parseFloat(bdMatch?.workHoursPerDay || emp?.workHoursPerDay || emp?.workHours || 8) || 8;
+          const mismatchedDays = daysOfWeek.filter((d) => {
+            const dc = scheduleInputs?.[d];
+            if (!dc || dc.type !== 'shift' || !dc.start || !dc.end) return false;
+            const [sH, sM] = dc.start.split(':').map(Number);
+            const [eH, eM] = dc.end.split(':').map(Number);
+            if (isNaN(sH) || isNaN(eH)) return false;
+            let mins = (eH * 60 + (eM || 0)) - (sH * 60 + (sM || 0));
+            if (mins <= 0) mins += 24 * 60;
+            const hrs = Math.round((mins / 60) * 100) / 100;
+            return Math.abs(hrs - profileDailyH) >= 0.25;
+          });
+          if (mismatchedDays.length === 0) return null;
+          return (
+            <div style={{
+              marginTop: '10px',
+              padding: '8px 12px',
+              borderRadius: '8px',
+              background: '#fffbeb',
+              border: '1px solid #f59e0b',
+              color: '#92400e',
+              fontSize: '12px',
+              fontWeight: 700
+            }}>
+              ⚠️ تنبيه استرشادي: ساعات العمل اليومية المسجلة في ملفك لهذا الفرع ({profileDailyH} ساعات) تختلف عن بعض الورديات المدخلة ({mismatchedDays.join('، ')}) — لا يمنع الحفظ أو الإرسال.
+            </div>
+          );
+        })()}
 
         <div style={{ marginTop: '16px', display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
           <button type="button" className="btn btn-ghost" onClick={() => setShowRosterModal(false)}>إلغاء</button>
@@ -669,9 +737,9 @@ export default function EmployeeRosterModule({
               const bName = branchObj ? branchObj.name : `فرع ${bId}`;
               const bRoster = getResolvedEmployeeRoster(emp, bId, selectedMonth, state);
               const bSchedule = bRoster?.schedule || null;
-              const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId);
-              const bWorkDays = bCalendar.filter((d) => d.daySchedule && d.daySchedule.type !== 'off' && !d.daySchedule.isOff).length;
-              const bOffDays = bCalendar.filter((d) => d.daySchedule && (d.daySchedule.type === 'off' || d.daySchedule.isOff)).length;
+              const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId, hireDate);
+              const bWorkDays = bCalendar.filter((d) => !d.isPreHire && d.daySchedule && !isOffSched(d.daySchedule) && !isNoShiftSched(d.daySchedule)).length;
+              const bOffDays = bCalendar.filter((d) => !d.isPreHire && isOffSched(d.daySchedule)).length;
               const bDailyHours = bd.workHoursPerDay || 8;
               const bTotalTargetHours = bWorkDays * bDailyHours;
 
@@ -729,9 +797,9 @@ export default function EmployeeRosterModule({
           );
 
           const bSchedule = bRoster?.schedule || null;
-          const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId);
-          const bWorkDays = bCalendar.filter(d => d.daySchedule && d.daySchedule.type !== 'off' && !d.daySchedule.isOff).length;
-          const bOffDays = bCalendar.filter(d => d.daySchedule && (d.daySchedule.type === 'off' || d.daySchedule.isOff)).length;
+          const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId, hireDate);
+          const bWorkDays = bCalendar.filter(d => !d.isPreHire && d.daySchedule && !isOffSched(d.daySchedule) && !isNoShiftSched(d.daySchedule)).length;
+          const bOffDays = bCalendar.filter(d => !d.isPreHire && isOffSched(d.daySchedule)).length;
 
           return (
             <div key={bId} style={{ marginTop: '20px', padding: '16px', background: 'var(--surface-muted)', border: '1px solid var(--border)', borderRadius: '12px' }}>
@@ -802,22 +870,71 @@ export default function EmployeeRosterModule({
               {isMobileScreen ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {bCalendar.map(({ date, day, arDayName, daySchedule }) => {
-                    const isOff = daySchedule?.type === 'off' || daySchedule?.isOff === true;
+                    if (daySchedule?.isPreHire) {
+                      return (
+                        <div
+                          key={date}
+                          style={{
+                            background: '#f8fafc',
+                            border: '1px dashed #cbd5e1',
+                            borderRadius: '12px',
+                            padding: '12px 14px',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            opacity: 0.85
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                            <span style={{
+                              padding: '4px 10px',
+                              borderRadius: '8px',
+                              fontSize: '12px',
+                              background: '#e2e8f0',
+                              color: '#64748b',
+                              fontWeight: 700
+                            }}>
+                              {arDayName}
+                            </span>
+                            <div>
+                              <div style={{ fontWeight: 800, fontSize: '13.5px', color: 'var(--text)' }}>{date}</div>
+                              <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>قبل تاريخ التعيين الرسمي</div>
+                            </div>
+                          </div>
+                          <div>
+                            <span style={{
+                              padding: '4px 10px',
+                              borderRadius: '20px',
+                              fontSize: '11px',
+                              background: '#e0f2fe',
+                              color: '#0369a1',
+                              fontWeight: 800,
+                              border: '1px solid #bae6fd'
+                            }}>
+                              🔒 خارج نطاق التعاقد
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }
+                    const isNoShift = isNoShiftSched(daySchedule);
+                    const isOff = !isNoShift && isOffSched(daySchedule);
+                    const isNonWork = isOff || isNoShift;
                     const isSwapped = daySchedule?.isSwapped;
                     const isUnset = !daySchedule;
                     return (
                       <div
                         key={date}
                         style={{
-                          background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : (isOff ? 'var(--surface-muted)' : (isUnset ? 'rgba(241,245,249,0.6)' : 'var(--surface)')),
-                          border: isSwapped ? '1px solid #f59e0b' : (isOff ? '1px dashed var(--border)' : (isUnset ? '1px dashed #cbd5e1' : '1px solid var(--border)')),
+                          background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : (isNonWork ? 'var(--surface-muted)' : (isUnset ? 'rgba(241,245,249,0.6)' : 'var(--surface)')),
+                          border: isSwapped ? '1px solid #f59e0b' : (isNonWork ? '1px dashed var(--border)' : (isUnset ? '1px dashed #cbd5e1' : '1px solid var(--border)')),
                           borderRadius: '12px',
                           padding: '12px 14px',
                           display: 'flex',
                           justifyContent: 'space-between',
                           alignItems: 'center',
-                          boxShadow: (isOff || isUnset) ? 'none' : '0 1px 3px rgba(0,0,0,0.04)',
-                          opacity: (isOff && !isSwapped) ? 0.8 : (isUnset ? 0.75 : 1)
+                          boxShadow: (isNonWork || isUnset) ? 'none' : '0 1px 3px rgba(0,0,0,0.04)',
+                          opacity: (isNonWork && !isSwapped) ? 0.8 : (isUnset ? 0.75 : 1)
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -825,8 +942,8 @@ export default function EmployeeRosterModule({
                             padding: '4px 10px',
                             borderRadius: '8px',
                             fontSize: '12px',
-                            background: isSwapped ? '#fef3c7' : (isOff ? 'var(--surface)' : (isUnset ? '#f1f5f9' : 'var(--primary-tint)')),
-                            color: isSwapped ? '#b45309' : (isOff ? 'var(--muted)' : (isUnset ? '#64748b' : 'var(--primary-dark)')),
+                            background: isSwapped ? '#fef3c7' : (isNonWork ? 'var(--surface)' : (isUnset ? '#f1f5f9' : 'var(--primary-tint)')),
+                            color: isSwapped ? '#b45309' : (isNonWork ? 'var(--muted)' : (isUnset ? '#64748b' : 'var(--primary-dark)')),
                             fontWeight: 700
                           }}>
                             {arDayName}
@@ -841,12 +958,14 @@ export default function EmployeeRosterModule({
                         <div style={{ textAlign: 'left' }}>
                           {isUnset ? (
                             <span className="badge secondary" style={{ fontSize: '11.5px', color: '#64748b' }}>💤 — لم يُحدد شيفت بعد</span>
+                          ) : isNoShift ? (
+                            <span className="badge secondary" style={{ fontSize: '11.5px', color: '#475569' }}>⏸️ ليس له وردية</span>
                           ) : isOff ? (
                             isSwapped ? (
                               <div style={{ textAlign: 'left' }}>
                                 <span className="badge warning" style={{ fontSize: '11.5px', marginBottom: '2px', display: 'inline-block' }}>🔄 💤 راحة متبدلة</span>
                                 <div style={{ fontSize: '10.5px', color: '#64748b' }}>
-                                  قبل: {daySchedule.prevType === 'off' ? 'راحة' : `وردية (${daySchedule.prevStart}-${daySchedule.prevEnd})`}
+                                  قبل: {daySchedule.prevType === 'no_shift' ? '⏸️ بدون وردية' : daySchedule.prevType === 'off' ? 'راحة' : `وردية (${daySchedule.prevStart}-${daySchedule.prevEnd})`}
                                 </div>
                               </div>
                             ) : (
@@ -884,30 +1003,62 @@ export default function EmployeeRosterModule({
                       </tr>
                     </thead>
                     <tbody>
-                      {bCalendar.map(({ date, day, arDayName, daySchedule }) => {
-                        const isOff = daySchedule?.type === 'off' || daySchedule?.isOff === true;
+                      {bCalendar.map(({ date, day: _day, arDayName, daySchedule }) => {
+                        if (daySchedule?.isPreHire) {
+                          return (
+                            <tr key={date} style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', opacity: 0.85 }}>
+                              <td style={{ fontWeight: 600 }}>{date}</td>
+                              <td>
+                                <span style={{ padding: '2px 8px', borderRadius: '99px', fontSize: '12px', background: '#e2e8f0', color: '#64748b', fontWeight: 600 }}>
+                                  {arDayName}
+                                </span>
+                              </td>
+                              <td colSpan={2} style={{ textAlign: 'center' }}>
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  padding: '4px 12px',
+                                  borderRadius: '20px',
+                                  background: '#e0f2fe',
+                                  color: '#0369a1',
+                                  fontSize: '11.5px',
+                                  fontWeight: 800,
+                                  border: '1px solid #bae6fd'
+                                }}>
+                                  🔒 خارج نطاق التعاقد (تاريخ التعيين الرسمي: {hireDate})
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        }
+                        const isNoShift = isNoShiftSched(daySchedule);
+                        const isOff = !isNoShift && isOffSched(daySchedule);
+                        const isNonWork = isOff || isNoShift;
                         const isSwapped = daySchedule?.isSwapped;
                         const isUnset = !daySchedule;
                         return (
-                          <tr key={date} style={{ background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : ((isOff || isUnset) ? 'rgba(100,116,139,0.06)' : undefined), opacity: (isOff || isUnset) && !isSwapped ? 0.75 : 1 }}>
+                          <tr key={date} style={{ background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : ((isNonWork || isUnset) ? 'rgba(100,116,139,0.06)' : undefined), opacity: (isNonWork || isUnset) && !isSwapped ? 0.75 : 1 }}>
                             <td style={{ fontWeight: 600 }}>{date}</td>
                             <td>
-                              <span style={{ padding: '2px 8px', borderRadius: '99px', fontSize: '12px', background: isSwapped ? '#fef3c7' : ((isOff || isUnset) ? 'var(--surface)' : 'var(--primary-tint)'), color: isSwapped ? '#b45309' : ((isOff || isUnset) ? 'var(--muted)' : 'var(--primary-dark)'), fontWeight: 600 }}>
+                              <span style={{ padding: '2px 8px', borderRadius: '99px', fontSize: '12px', background: isSwapped ? '#fef3c7' : ((isNonWork || isUnset) ? 'var(--surface)' : 'var(--primary-tint)'), color: isSwapped ? '#b45309' : ((isNonWork || isUnset) ? 'var(--muted)' : 'var(--primary-dark)'), fontWeight: 600 }}>
                                 {arDayName}
                               </span>
                             </td>
                             <td>
                               {isUnset ? (
                                 <span className="badge secondary" style={{ fontSize: '11px', color: '#64748b' }}>💤 غير محدد</span>
+                              ) : isNoShift ? (
+                                <span className="badge secondary" style={{ fontSize: '11px', color: '#475569' }}>⏸️ ليس له وردية</span>
                               ) : isOff ? (
                                 isSwapped ? <span className="badge warning">🔄 💤 راحة متبدلة</span> : <span className="badge secondary">💤 راحة (OFF)</span>
                               ) : (
                                 isSwapped ? <span className="badge warning">🔄 وردية متبدلة</span> : <span className="badge success">⏰ وردية عمل</span>
                               )}
                             </td>
-                            <td style={{ color: isSwapped ? '#b45309' : ((isOff || isUnset) ? 'var(--muted)' : 'var(--primary)'), fontWeight: (isOff || isUnset) && !isSwapped ? 400 : 600 }}>
-                              {isUnset ? (
-                                '—'
+                            <td style={{ color: isSwapped ? '#b45309' : ((isNonWork || isUnset) ? 'var(--muted)' : 'var(--primary)'), fontWeight: (isNonWork || isUnset) && !isSwapped ? 400 : 600 }}>
+                              {isUnset || isNoShift ? (
+                                isNoShift ? '0 س (لا غياب ولا ساعات)' : '—'
                               ) : isOff ? (
                                 isSwapped ? (
                                   <div>
@@ -1203,24 +1354,26 @@ export default function EmployeeRosterModule({
             <div className="ep-summary-grid">
               {daysOfWeek.map((day) => {
                 const item = activeSchedule?.[day] || { type: 'off' };
-                const isOff = item?.type === 'off';
+                const isNoShift = isNoShiftSched(item);
+                const isOff = !isNoShift && item?.type === 'off';
+                const isNonWork = isOff || isNoShift;
                 return (
                   <div
                     key={day}
                     className="ep-summary-card"
-                    style={{ border: isOff ? '1px dashed var(--muted)' : '1px solid var(--primary-tint)' }}
+                    style={{ border: isNonWork ? '1px dashed var(--muted)' : '1px solid var(--primary-tint)' }}
                   >
-                    <div className="ep-summary-icon">{isOff ? '💤' : '⏰'}</div>
+                    <div className="ep-summary-icon">{isNoShift ? '⏸️' : isOff ? '💤' : '⏰'}</div>
                     <div className="ep-summary-body">
                       <div className="ep-summary-label">{day}</div>
                       <div
                         className="ep-summary-value"
-                        style={{ fontSize: '15px', color: isOff ? 'var(--muted)' : 'var(--primary)' }}
+                        style={{ fontSize: '15px', color: isNonWork ? 'var(--muted)' : 'var(--primary)' }}
                       >
-                        {isOff ? 'عطلة (OFF)' : `${item.start} – ${item.end}`}
+                        {isNoShift ? 'ليس له وردية' : isOff ? 'عطلة (OFF)' : `${item.start} – ${item.end}`}
                       </div>
                       <div className="ep-summary-sub">
-                        {isOff ? 'يوم راحة رسمي' : 'وردية العمل المعتمدة'}
+                        {isNoShift ? 'بدون ساعات أو غياب' : isOff ? 'يوم راحة رسمي' : 'وردية العمل المعتمدة'}
                       </div>
                     </div>
                   </div>
@@ -1240,22 +1393,71 @@ export default function EmployeeRosterModule({
           {isMobileScreen ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {monthCalendar.map(({ date, day, arDayName, daySchedule }) => {
-                const isOff = daySchedule?.type === 'off' || daySchedule?.isOff === true;
+                if (daySchedule?.isPreHire) {
+                  return (
+                    <div
+                      key={date}
+                      style={{
+                        background: '#f8fafc',
+                        border: '1px dashed #cbd5e1',
+                        borderRadius: '12px',
+                        padding: '12px 14px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        opacity: 0.85
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <span style={{
+                          padding: '4px 10px',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                          background: '#e2e8f0',
+                          color: '#64748b',
+                          fontWeight: 700
+                        }}>
+                          {arDayName}
+                        </span>
+                        <div>
+                          <div style={{ fontWeight: 800, fontSize: '13.5px', color: 'var(--text)' }}>{date}</div>
+                          <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>قبل تاريخ التعيين الرسمي</div>
+                        </div>
+                      </div>
+                      <div>
+                        <span style={{
+                          padding: '4px 10px',
+                          borderRadius: '20px',
+                          fontSize: '11px',
+                          background: '#e0f2fe',
+                          color: '#0369a1',
+                          fontWeight: 800,
+                          border: '1px solid #bae6fd'
+                        }}>
+                          🔒 خارج نطاق التعاقد
+                        </span>
+                      </div>
+                    </div>
+                  );
+                }
+                const isNoShift = isNoShiftSched(daySchedule);
+                const isOff = !isNoShift && isOffSched(daySchedule);
+                const isNonWork = isOff || isNoShift;
                 const isSwapped = daySchedule?.isSwapped;
                 const isUnset = !daySchedule;
                 return (
                   <div
                     key={date}
                     style={{
-                      background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : (isOff ? 'var(--surface-muted)' : (isUnset ? 'rgba(241,245,249,0.6)' : 'var(--surface)')),
-                      border: isSwapped ? '1px solid #f59e0b' : (isOff ? '1px dashed var(--border)' : (isUnset ? '1px dashed #cbd5e1' : '1px solid var(--border)')),
+                      background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : (isNonWork ? 'var(--surface-muted)' : (isUnset ? 'rgba(241,245,249,0.6)' : 'var(--surface)')),
+                      border: isSwapped ? '1px solid #f59e0b' : (isNonWork ? '1px dashed var(--border)' : (isUnset ? '1px dashed #cbd5e1' : '1px solid var(--border)')),
                       borderRadius: '12px',
                       padding: '12px 14px',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      boxShadow: (isOff || isUnset) ? 'none' : '0 1px 3px rgba(0,0,0,0.04)',
-                      opacity: (isOff && !isSwapped) ? 0.8 : (isUnset ? 0.75 : 1)
+                      boxShadow: (isNonWork || isUnset) ? 'none' : '0 1px 3px rgba(0,0,0,0.04)',
+                      opacity: (isNonWork && !isSwapped) ? 0.8 : (isUnset ? 0.75 : 1)
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -1263,8 +1465,8 @@ export default function EmployeeRosterModule({
                         padding: '4px 10px',
                         borderRadius: '8px',
                         fontSize: '12px',
-                        background: isSwapped ? '#fef3c7' : (isOff ? 'var(--surface)' : (isUnset ? '#f1f5f9' : 'var(--primary-tint)')),
-                        color: isSwapped ? '#b45309' : (isOff ? 'var(--muted)' : (isUnset ? '#64748b' : 'var(--primary-dark)')),
+                        background: isSwapped ? '#fef3c7' : (isNonWork ? 'var(--surface)' : (isUnset ? '#f1f5f9' : 'var(--primary-tint)')),
+                        color: isSwapped ? '#b45309' : (isNonWork ? 'var(--muted)' : (isUnset ? '#64748b' : 'var(--primary-dark)')),
                         fontWeight: 700
                       }}>
                         {arDayName}
@@ -1279,6 +1481,8 @@ export default function EmployeeRosterModule({
                     <div style={{ textAlign: 'left' }}>
                       {isUnset ? (
                         <span className="badge secondary" style={{ fontSize: '11.5px', color: '#64748b' }}>💤 — لم يُحدد شيفت بعد</span>
+                      ) : isNoShift ? (
+                        <span className="badge secondary" style={{ fontSize: '11.5px', color: '#475569' }}>⏸️ ليس له وردية</span>
                       ) : isOff ? (
                         isSwapped ? (
                           <div style={{ textAlign: 'left' }}>
@@ -1348,16 +1552,53 @@ export default function EmployeeRosterModule({
                   </tr>
                 </thead>
                 <tbody>
-                  {monthCalendar.map(({ date, day, arDayName, daySchedule }) => {
-                    const isOff = daySchedule?.type === 'off' || daySchedule?.isOff === true;
+                  {monthCalendar.map(({ date, day: _day, arDayName, daySchedule }) => {
+                    if (daySchedule?.isPreHire) {
+                      return (
+                        <tr key={date} style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', opacity: 0.85 }}>
+                          <td style={{ fontWeight: 600 }}>{date}</td>
+                          <td>
+                            <span style={{
+                              padding: '2px 8px',
+                              borderRadius: '99px',
+                              fontSize: '12px',
+                              background: '#e2e8f0',
+                              color: '#64748b',
+                              fontWeight: 600
+                            }}>
+                              {arDayName}
+                            </span>
+                          </td>
+                          <td colSpan={2} style={{ textAlign: 'center' }}>
+                            <span style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              padding: '4px 12px',
+                              borderRadius: '20px',
+                              background: '#e0f2fe',
+                              color: '#0369a1',
+                              fontSize: '11.5px',
+                              fontWeight: 800,
+                              border: '1px solid #bae6fd'
+                            }}>
+                              🔒 خارج نطاق التعاقد (تاريخ التعيين الرسمي: {hireDate})
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    }
+                    const isNoShift = isNoShiftSched(daySchedule);
+                    const isOff = !isNoShift && isOffSched(daySchedule);
+                    const isNonWork = isOff || isNoShift;
                     const isSwapped = daySchedule?.isSwapped;
                     const isUnset = !daySchedule;
                     return (
                       <tr
                         key={date}
                         style={{
-                          background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : ((isOff || isUnset) ? 'rgba(100,116,139,0.06)' : undefined),
-                          opacity: (isOff || isUnset) && !isSwapped ? 0.75 : 1
+                          background: isSwapped ? 'rgba(245, 158, 11, 0.08)' : ((isNonWork || isUnset) ? 'rgba(100,116,139,0.06)' : undefined),
+                          opacity: (isNonWork || isUnset) && !isSwapped ? 0.75 : 1
                         }}
                       >
                         <td style={{ fontWeight: 600 }}>{date}</td>
@@ -1366,8 +1607,8 @@ export default function EmployeeRosterModule({
                             padding: '2px 8px',
                             borderRadius: '99px',
                             fontSize: '12px',
-                            background: isSwapped ? '#fef3c7' : ((isOff || isUnset) ? 'var(--surface)' : 'var(--primary-tint)'),
-                            color: isSwapped ? '#b45309' : ((isOff || isUnset) ? 'var(--muted)' : 'var(--primary-dark)'),
+                            background: isSwapped ? '#fef3c7' : ((isNonWork || isUnset) ? 'var(--surface)' : 'var(--primary-tint)'),
+                            color: isSwapped ? '#b45309' : ((isNonWork || isUnset) ? 'var(--muted)' : 'var(--primary-dark)'),
                             fontWeight: 600
                           }}>
                             {arDayName}
@@ -1376,15 +1617,17 @@ export default function EmployeeRosterModule({
                         <td>
                           {isUnset ? (
                             <span className="badge secondary" style={{ fontSize: '11px', color: '#64748b' }}>💤 غير محدد</span>
+                          ) : isNoShift ? (
+                            <span className="badge secondary" style={{ fontSize: '11px', color: '#475569' }}>⏸️ ليس له وردية</span>
                           ) : isOff ? (
                             isSwapped ? <span className="badge warning">🔄 💤 راحة متبدلة</span> : <span className="badge secondary">💤 راحة (OFF)</span>
                           ) : (
                             isSwapped ? <span className="badge warning">🔄 وردية متبدلة</span> : <span className="badge success">⏰ وردية عمل</span>
                           )}
                         </td>
-                        <td style={{ color: isSwapped ? '#b45309' : ((isOff || isUnset) ? 'var(--muted)' : 'var(--primary)'), fontWeight: (isOff || isUnset) && !isSwapped ? 400 : 600 }}>
-                          {isUnset ? (
-                            '—'
+                        <td style={{ color: isSwapped ? '#b45309' : ((isNonWork || isUnset) ? 'var(--muted)' : 'var(--primary)'), fontWeight: (isNonWork || isUnset) && !isSwapped ? 400 : 600 }}>
+                          {isUnset || isNoShift ? (
+                            isNoShift ? '0 س (لا غياب ولا ساعات)' : '—'
                           ) : isOff ? (
                             isSwapped ? (
                               <div>

@@ -11,10 +11,33 @@ export default function BranchStaffDensityChart({
   branchOperatingHours = null,
   selectedHour = null,
   timeDirection = 'rtl',
+  roleFilter = 'all',
+  onChangeRoleFilter = () => {},
+  availableRoleGroups = [],
+  scrollContainerRef = null,
+  trackContainerRef = null,
+  onChartScroll = undefined,
   onSelectHour = () => {}
 }) {
   const isRTL = timeDirection === 'rtl';
   const [hoveredHourData, setHoveredHourData] = useState(null); // { item, clientX, clientY }
+
+  const presetPills = [
+    { key: 'all', label: 'الكل (شامل المدير)' },
+    { key: 'non_manager', label: 'الكل (بدون المدير)' },
+    { key: 'pharmacist', label: '💊 الصيادلة فقط' },
+    { key: 'assistant_pharmacist', label: '🧑‍⚕️ مساعد صيدلي' },
+    { key: 'delivery', label: '🛵 الدليفري' },
+    { key: 'cashier', label: '💳 الكاشير' }
+  ];
+  const presetKeys = new Set(presetPills.map((p) => p.key));
+  const dynamicPills = (Array.isArray(availableRoleGroups) ? availableRoleGroups : [])
+    .filter((rg) => rg && rg.groupKey && !presetKeys.has(rg.groupKey) && !rg.isExempt)
+    .map((rg) => ({
+      key: rg.groupKey,
+      label: `${rg.groupKey === 'warehouse' ? '📦' : rg.groupKey === 'data_entry' ? '⌨️' : '👤'} ${rg.groupLabel}`
+    }));
+  const filterPills = [...presetPills, ...dynamicPills];
 
   // إيجاد أقصى عدد موظفين لتحديد ارتفاع الأعمدة البيانية نسبياً
   const maxCount = Math.max(1, ...hourlyDensity.map((h) => h.count || 0));
@@ -91,9 +114,53 @@ export default function BranchStaffDensityChart({
         )}
       </div>
 
-      {/* منطقة الرسم البياني (اتجاه LTR ليتطابق مع الجدول 00:00 -> 23:00) */}
-      <div style={{ overflowX: 'auto', paddingBottom: '8px' }}>
+      {/* أزرار تصفية الوظائف (Role Filter Pills) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '6px',
+          marginBottom: '12px',
+          direction: 'rtl'
+        }}
+      >
+        <span style={{ fontSize: '11.5px', fontWeight: 800, color: '#475569', marginLeft: '4px' }}>
+          تصفية التغطية حسب الوظيفة:
+        </span>
+        {filterPills.map((pill) => {
+          const active = roleFilter === pill.key;
+          return (
+            <button
+              key={pill.key}
+              type="button"
+              onClick={() => onChangeRoleFilter(pill.key)}
+              style={{
+                padding: '4px 10px',
+                borderRadius: '999px',
+                fontSize: '11.5px',
+                fontWeight: 800,
+                cursor: 'pointer',
+                background: active ? '#0284c7' : '#f8fafc',
+                color: active ? '#ffffff' : '#334155',
+                border: `1px solid ${active ? '#0284c7' : '#cbd5e1'}`,
+                transition: 'all 0.15s ease'
+              }}
+            >
+              {pill.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* منطقة الرسم البياني (متزامنة التمرير والاتجاه مع المخطط الزمني أعلاه) */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={onChartScroll}
+        style={{ overflowX: 'auto', paddingBottom: '8px', direction: isRTL ? 'rtl' : 'ltr' }}
+      >
         <div
+          ref={trackContainerRef}
           style={{
             minWidth: '1100px',
             display: 'grid',
@@ -111,6 +178,7 @@ export default function BranchStaffDensityChart({
             const isSelected = selectedHour === item.hour;
             const isHovered = hoveredHourData?.item?.hour === item.hour;
             const isInBranchHours = item.isInBranchHours !== false;
+            const isPharmGap = Boolean(item.isPharmacistGap);
 
             // حساب الارتفاع النسبي (الحد الأدنى 28px عند وجود موظف)
             const heightPercent = maxCount > 0 ? (count / maxCount) : 0;
@@ -129,6 +197,10 @@ export default function BranchStaffDensityChart({
               barBg = '#fee2e2';
               barBorder = '#fca5a5';
               textColor = '#dc2626';
+            } else if (isPharmGap) {
+              barBg = '#ffedd5';
+              barBorder = '#fb923c';
+              textColor = '#c2410c';
             } else if (count === 1) {
               barBg = '#fef3c7';
               barBorder = '#fcd34d';
@@ -171,6 +243,20 @@ export default function BranchStaffDensityChart({
                   position: 'relative'
                 }}
               >
+                {isPharmGap && (
+                  <span
+                    style={{
+                      fontSize: '9px',
+                      fontWeight: 900,
+                      color: '#dc2626',
+                      lineHeight: 1,
+                      marginBottom: '1px'
+                    }}
+                    title="عجز صيدلي: 0 صيادلة متواجدين"
+                  >
+                    ⚠️
+                  </span>
+                )}
                 {/* الرقم أعلى العمود البياني */}
                 <div
                   style={{
@@ -255,15 +341,15 @@ export default function BranchStaffDensityChart({
         <div
           style={{
             position: 'fixed',
-            top: `${Math.max(10, hoveredHourData.clientY - 130)}px`,
-            left: `${Math.min(window.innerWidth - 270, Math.max(10, hoveredHourData.clientX - 100))}px`,
+            top: `${Math.max(10, hoveredHourData.clientY - 160)}px`,
+            left: `${Math.min(window.innerWidth - 310, Math.max(10, hoveredHourData.clientX - 130))}px`,
             zIndex: 99999,
             background: '#0f172a',
             color: '#ffffff',
             padding: '10px 14px',
             borderRadius: '10px',
             fontSize: '12px',
-            whiteSpace: 'nowrap',
+            maxWidth: '300px',
             boxShadow: '0 10px 25px -5px rgba(0,0,0,0.4)',
             pointerEvents: 'none',
             textAlign: 'right',
@@ -273,7 +359,22 @@ export default function BranchStaffDensityChart({
           <div style={{ fontWeight: 800, color: '#38bdf8', marginBottom: '3px' }}>
             الساعة: {hoveredHourData.item.hourLabel}
           </div>
-          <div>عدد الحاضرين: <strong>{hoveredHourData.item.count} موظفين</strong></div>
+          <div>
+            المعروض بالفلتر: <strong>{hoveredHourData.item.count} موظفين</strong>
+            {hoveredHourData.item.totalCount !== undefined && hoveredHourData.item.totalCount !== hoveredHourData.item.count && (
+              <span style={{ color: '#94a3b8', fontSize: '11px' }}> (إجمالي الفرع: {hoveredHourData.item.totalCount})</span>
+            )}
+          </div>
+          {hoveredHourData.item.isPharmacistGap && (
+            <div style={{ marginTop: '4px', background: '#7f1d1d', color: '#fecaca', padding: '3px 7px', borderRadius: '6px', fontSize: '11px', fontWeight: 800 }}>
+              ⚠️ عجز صيدلي! (0 صيادلة متواجدين في هذه الساعة)
+            </div>
+          )}
+          {hoveredHourData.item.roleBreakdown && Object.keys(hoveredHourData.item.roleBreakdown).length > 0 && (
+            <div style={{ fontSize: '11px', color: '#bae6fd', marginTop: '4px', lineHeight: 1.5 }}>
+              • {Object.values(hoveredHourData.item.roleBreakdown).map((rb) => `${rb.groupLabel}: ${rb.count}`).join(' · ')}
+            </div>
+          )}
           <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
             {hoveredHourData.item.isInBranchHours ? '🟢 ضمن أوقات عمل الفرع الرسمية' : '🌙 خارج أوقات عمل الفرع'}
           </div>
@@ -293,7 +394,7 @@ export default function BranchStaffDensityChart({
       <div
         style={{
           display: 'flex',
-          gap: '20px',
+          gap: '16px',
           alignItems: 'center',
           flexWrap: 'wrap',
           marginTop: '14px',
@@ -309,8 +410,12 @@ export default function BranchStaffDensityChart({
           <span>0 موظف (فراغ تغطية حرج)</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <span style={{ width: '14px', height: '14px', background: '#ffedd5', border: '1px solid #fb923c', borderRadius: '3px' }} />
+          <span>⚠️ عجز صيدلي (0 صيادلة رغم وجود طاقم)</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
           <span style={{ width: '14px', height: '14px', background: '#fef3c7', border: '1px solid #fcd34d', borderRadius: '3px' }} />
-          <span>1 موظف (صيدلي منفرد)</span>
+          <span>1 موظف (تغطية فردية)</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
           <span style={{ width: '14px', height: '14px', background: '#dcfce7', border: '1px solid #86efac', borderRadius: '3px' }} />

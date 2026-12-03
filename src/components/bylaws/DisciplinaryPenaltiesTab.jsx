@@ -14,6 +14,8 @@ import { getEmpDisplayName, isEmployeeActive } from '../../utils/formatters';
 import { useUI } from '../../context/UIContext';
 import DisciplinaryViolationModal from './DisciplinaryViolationModal';
 import { notifyAdminOnNewRequest, notifyOnPenaltyApplied } from '../../utils/gmailService';
+import { apiSubmitRequestDecision } from '../../utils/apiClient';
+import { nextDecisionRevision, buildWaivedIncidentFields, buildWaivedShiftFields } from '../../utils/penaltyDecisionHelpers';
 
 export function formatCategoryResetPeriod(cat) {
   if (!cat) return '—';
@@ -548,58 +550,85 @@ export default function DisciplinaryPenaltiesTab({
 
   // ── Actions ──
   const handleApprovePenalty = async (pen) => {
+    if (isBranch || !isAdmin) {
+      showToast?.('⛔ اعتماد الجزاءات التأديبية وتنفيذ خصمها من صلاحيات الإدارة العليا فقط');
+      return;
+    }
+    const actorRole = isBranch ? 'branch' : (userRole === 'owner' ? 'owner' : 'admin');
     const reqId = pen.id;
     const emp = allEmployeesList.find((e) => e && String(e.id) === String(pen.employeeId));
     const amount = parseFloat(pen.amount) || 0;
     const dailyRate = pen.dailyRate || getEmployeeDailyRate(emp, pen.branchId);
 
     const performApprove = async () => {
+      const nowIso = new Date().toISOString();
+      const prevReqRef = (state.requests || []).find((r) => r && r.id === reqId);
+      const nextRev = nextDecisionRevision(pen, prevReqRef);
+      let approvedReqObj = null;
       // Update Request
       const updatedRequests = (state.requests || []).map((r) => {
         if (r.id === reqId) {
-          return {
+          approvedReqObj = {
             ...r,
             status: 'approved',
+            isCancelled: false,
+            waived: false,
+            isReactivated: Boolean(r.isCancelled || r.waived || r.status === 'cancelled'),
+            ...(r.isCancelled || r.waived || r.status === 'cancelled' ? { reactivatedAt: nowIso } : {}),
+            cancelledAt: null,
+            cancelledBy: null,
+            waivedAt: null,
+            cancellationReason: '',
             adminApproved: true,
-            approvedAt: new Date().toISOString(),
-            approvedBy: 'الإدارة العليا',
+            approvedAt: nowIso,
+            approvedBy: actorRole === 'owner' ? 'المالك' : 'الإدارة العليا',
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso,
             auditLog: [
               ...(r.auditLog || []),
               {
                 action: 'approved',
-                by: 'الإدارة العليا',
-                role: 'admin',
-                timestamp: new Date().toISOString(),
+                by: actorRole === 'owner' ? 'المالك' : 'الإدارة العليا',
+                role: actorRole,
+                timestamp: nowIso,
                 note: 'تم اعتماد وتطبيق الجزاء التأديبي من الإدارة العليا'
               }
             ]
           };
+          return approvedReqObj;
         }
         return r;
       });
 
-      // Create Adjustment entry if financial deduction
+      // Create Adjustment entry if financial deduction (deduped)
       let updatedAdjustments = state.adjustments || [];
+      let addedAdjObj = null;
       if (amount > 0) {
         const adjDesc = `خصم جزاء تأديبي: ${pen.categoryCode || ''} - ${pen.ruleTitle || ''} (المرة ${pen.occurrenceNumber || 1})`;
-        const newAdj = {
-          id: `adj_disc_${reqId}`,
-          requestId: reqId,
-          employeeId: pen.employeeId,
-          employeeName: pen.employeeName,
-          branchId: pen.branchId,
-          type: 'deduction',
-          subType: 'disciplinary_penalty',
-          amount: amount,
-          deductionDays: pen.deductionDays || 0,
-          dailyRate: dailyRate,
-          description: adjDesc,
-          notes: adjDesc,
-          reason: adjDesc,
-          date: pen.date || new Date().toISOString().slice(0, 10),
-          createdAt: new Date().toISOString()
-        };
-        updatedAdjustments = [newAdj, ...updatedAdjustments];
+        const hasExistingAdj = updatedAdjustments.some(
+          (a) => a && (a.requestId === reqId || a.id === `adj_disc_${reqId}` || a.id === `adj_pen_${reqId}`)
+        );
+        if (!hasExistingAdj) {
+          addedAdjObj = {
+            id: `adj_disc_${reqId}`,
+            requestId: reqId,
+            employeeId: pen.employeeId,
+            employeeName: pen.employeeName,
+            branchId: pen.branchId,
+            type: 'deduction',
+            subType: 'disciplinary_penalty',
+            amount: amount,
+            deductionDays: pen.deductionDays || 0,
+            dailyRate: dailyRate,
+            description: adjDesc,
+            notes: adjDesc,
+            reason: adjDesc,
+            date: pen.date || nowIso.slice(0, 10),
+            createdAt: nowIso
+          };
+          updatedAdjustments = [addedAdjObj, ...updatedAdjustments];
+        }
       }
 
       // Update Employee Status if Suspension or Dismissal
@@ -621,8 +650,9 @@ export default function DisciplinaryPenaltiesTab({
               accountSuspended: true,
               status: e.status === 'تم الاستقالة' ? 'تم الاستقالة' : 'معلق',
               suspensionReason: suspReason,
-              suspendedAt: new Date().toISOString(),
-              suspendedBy: 'الإدارة العليا'
+              suspendedAt: nowIso,
+              suspendedBy: 'الإدارة العليا',
+              updatedAt: nowIso
             };
           }
           return e;
@@ -639,9 +669,10 @@ export default function DisciplinaryPenaltiesTab({
               is_active: false,
               isTerminated: true,
               terminationReason: termReason,
-              terminatedAt: new Date().toISOString(),
+              terminatedAt: nowIso,
               biometricSuspended: true,
-              suspensionReason: 'تم إنهاء خدمة الموظف (فصل تأديبي)'
+              suspensionReason: 'تم إنهاء خدمة الموظف (فصل تأديبي)',
+              updatedAt: nowIso
             };
           }
           return e;
@@ -656,7 +687,23 @@ export default function DisciplinaryPenaltiesTab({
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState);
+      if (saveState) {
+        await saveState(updatedState, { entityType: 'requests', entityId: reqId, immediate: true, keepalive: true }, {
+          requests: updatedRequests,
+          adjustments: updatedAdjustments,
+          employees: updatedEmployees
+        }, { immediate: true, keepalive: true });
+      }
+      await apiSubmitRequestDecision({
+        requestId: reqId,
+        decision: 'approve',
+        newStatus: 'approved',
+        role: actorRole,
+        actorRole: actorRole,
+        request: approvedReqObj || pen,
+        adjustments: addedAdjObj ? [addedAdjObj] : undefined,
+        employees: updatedEmployees !== state.employees ? updatedEmployees.filter(e => e && String(e.id) === String(pen.employeeId)) : undefined
+      }, { keepalive: true }).catch(() => {});
       showToast?.('✅ تم اعتماد وتطبيق الجزاء التأديبي وتحديث حالة الموظف بنجاح');
 
       const empObj = (state.employees || []).find((e) => String(e.id) === String(pen.employeeId));
@@ -697,29 +744,43 @@ export default function DisciplinaryPenaltiesTab({
   };
 
   const handleRejectPenalty = async (pen) => {
+    if (isBranch || !isAdmin) {
+      showToast?.('⛔ رفض الجزاءات التأديبية من صلاحيات الإدارة العليا فقط');
+      return;
+    }
+    const actorRole = isBranch ? 'branch' : (userRole === 'owner' ? 'owner' : 'admin');
     const reason = window.prompt('يرجى كتابة سبب رفض مقترح الجزاء التأديبي:');
     if (reason === null) return;
 
+    const nowIso = new Date().toISOString();
+    const prevReqRef = (state.requests || []).find((r) => r && r.id === pen.id);
+    const nextRev = nextDecisionRevision(pen, prevReqRef);
+    let rejectedReqObj = null;
     const updatedRequests = (state.requests || []).map((r) => {
       if (r.id === pen.id) {
-        return {
+        rejectedReqObj = {
           ...r,
           status: 'rejected',
           adminApproved: false,
-          rejectedAt: new Date().toISOString(),
-          rejectedBy: 'الإدارة العليا',
+          isCancelled: false,
+          rejectedAt: nowIso,
+          rejectedBy: actorRole === 'owner' ? 'المالك' : 'الإدارة العليا',
+          decisionRevision: nextRev,
+          decisionUpdatedAt: nowIso,
+          updatedAt: nowIso,
           rejectionReason: reason || 'تم الرفض بقرار الإدارة العليا',
           auditLog: [
             ...(r.auditLog || []),
             {
               action: 'rejected',
-              by: 'الإدارة العليا',
-              role: 'admin',
-              timestamp: new Date().toISOString(),
+              by: actorRole === 'owner' ? 'المالك' : 'الإدارة العليا',
+              role: actorRole,
+              timestamp: nowIso,
               note: `تم رفض المخالفة: ${reason || 'بدون سبب إضافي'}`
             }
           ]
         };
+        return rejectedReqObj;
       }
       return r;
     });
@@ -741,8 +802,9 @@ export default function DisciplinaryPenaltiesTab({
             punchDisabled: false,
             accountSuspended: false,
             status: e.status === 'معلق' ? 'على رأس العمل' : e.status,
-            reactivatedAt: new Date().toISOString(),
-            reactivatedBy: 'الإدارة العليا'
+            reactivatedAt: nowIso,
+            reactivatedBy: 'الإدارة العليا',
+            updatedAt: nowIso
           };
         }
         return e;
@@ -751,7 +813,22 @@ export default function DisciplinaryPenaltiesTab({
 
     const updatedState = { ...state, requests: updatedRequests, employees: updatedEmployees };
     if (setState) setState(updatedState);
-    if (saveState) await saveState(updatedState);
+    if (saveState) {
+      await saveState(updatedState, { entityType: 'requests', entityId: pen.id, immediate: true, keepalive: true }, {
+        requests: updatedRequests,
+        employees: updatedEmployees
+      }, { immediate: true, keepalive: true });
+    }
+    await apiSubmitRequestDecision({
+      requestId: pen.id,
+      decision: 'reject',
+      newStatus: 'rejected',
+      role: actorRole,
+      actorRole: actorRole,
+      reason: reason || 'تم الرفض بقرار الإدارة العليا',
+      request: rejectedReqObj || pen,
+      employees: updatedEmployees !== state.employees ? updatedEmployees.filter(e => e && String(e.id) === String(pen.employeeId)) : undefined
+    }, { keepalive: true }).catch(() => {});
     showToast?.('❌ تم رفض مقترح الجزاء التأديبي وإلغاؤه وإعادة تنشيط الموظف');
   };
 
@@ -763,47 +840,129 @@ export default function DisciplinaryPenaltiesTab({
     }
 
     const penId = cancellingPenalty.id;
+    const cleanPenId = String(penId).replace(/^(req_|late_inc_|adj_disc_|adj_pen_|adj_|disc_)/, '');
+    const reasonText = cancellationReason.trim();
 
     const performCancel = async () => {
+      const nowIso = new Date().toISOString();
+      const prevReqRef = (state.requests || []).find((r) => {
+        const rIdStr = String(r?.id || '');
+        return rIdStr === String(penId) || rIdStr === cleanPenId || rIdStr === `req_${cleanPenId}`;
+      });
+      const nextRev = nextDecisionRevision(cancellingPenalty, prevReqRef);
+      let cancelledReqObj = null;
+
       // Update Request to Cancelled
       const updatedRequests = (state.requests || []).map((r) => {
-        if (r.id === penId) {
-          return {
+        const rIdStr = String(r.id || '');
+        if (rIdStr === String(penId) || rIdStr === cleanPenId || rIdStr === `req_${cleanPenId}`) {
+          cancelledReqObj = {
             ...r,
             status: 'cancelled',
             isCancelled: true,
-            cancelledAt: new Date().toISOString(),
+            waived: true,
+            adminApproved: false,
+            isReactivated: false,
+            reactivatedAt: null,
+            cancelledAt: nowIso,
+            waivedAt: nowIso,
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso,
             cancelledBy: 'الإدارة العليا',
-            cancellationReason: cancellationReason.trim(),
+            cancellationReason: reasonText,
             auditLog: [
               ...(r.auditLog || []),
               {
                 action: 'cancelled',
                 by: 'الإدارة العليا',
                 role: 'admin',
-                timestamp: new Date().toISOString(),
-                note: `تم إلغاء الجزاء التأديبي: ${cancellationReason.trim()}`
+                timestamp: nowIso,
+                note: `تم إلغاء الجزاء التأديبي: ${reasonText}`
               }
             ]
           };
+          return cancelledReqObj;
         }
         return r;
       });
 
-      // Collect deleted adjustment IDs into _deletedIds
+      // Collect deleted adjustment IDs into _deletedIds (without breaking the cancelled request itself)
       const deletedIds = new Set((state._deletedIds || []).map(String));
-      deletedIds.add(String(penId));
+      const isMatchingAdj = (a) => {
+        if (!a) return false;
+        const aId = String(a.id || '');
+        const aReq = String(a.requestId || '');
+        return (
+          aReq === String(penId) ||
+          aReq === cleanPenId ||
+          aId === `adj_disc_${penId}` ||
+          aId === `adj_disc_${cleanPenId}` ||
+          aId === `adj_pen_${penId}` ||
+          aId === `adj_pen_${cleanPenId}` ||
+          aId === `adj_${penId}` ||
+          aId === String(penId)
+        );
+      };
       deletedIds.add(`adj_disc_${penId}`);
+      deletedIds.add(`adj_pen_${penId}`);
       (state.adjustments || []).forEach((a) => {
-        if (a.requestId === penId || a.id === `adj_disc_${penId}` || a.id === penId) {
-          deletedIds.add(String(a.id));
-        }
+        if (isMatchingAdj(a) && a.id) deletedIds.add(String(a.id));
       });
 
-      // Remove any corresponding adjustment entry from adjustments array
-      const updatedAdjustments = (state.adjustments || []).filter((a) => {
-        if (a.requestId === penId || a.id === `adj_disc_${penId}`) return false;
-        return true;
+      const updatedAdjustments = (state.adjustments || []).filter((a) => !isMatchingAdj(a));
+
+      // تحصين وقائع التأخير والورديات المقترنة إذا كان الجزاء مرتبطاً بتأخير أو وردية
+      const isLateSource = cancellingPenalty.sourceType === 'late_incident' || String(penId).includes('late_inc');
+      const penDate = cancellingPenalty.date;
+      const penEmpId = cancellingPenalty.employeeId ? String(cancellingPenalty.employeeId) : null;
+      let changedShiftsList = [];
+      let changedIncidentsList = [];
+
+      const updatedLateIncidents = (state.lateIncidents || []).map((inc) => {
+        if (!inc) return inc;
+        const incIdStr = String(inc.id || '');
+        const isMatch =
+          incIdStr === String(penId) ||
+          incIdStr === cleanPenId ||
+          incIdStr === `late_inc_${cleanPenId}` ||
+          (cancellingPenalty.shiftId && inc.shiftId && String(inc.shiftId) === String(cancellingPenalty.shiftId)) ||
+          (isLateSource && penEmpId && penDate && String(inc.employeeId) === penEmpId && inc.date === penDate);
+        if (isMatch) {
+          const nextInc = {
+            ...inc,
+            ...buildWaivedIncidentFields({
+              reason: reasonText,
+              nowIso,
+              revision: nextRev,
+              actionLabel: 'سماح (تم إلغاء الجزاء)'
+            })
+          };
+          changedIncidentsList.push(nextInc);
+          return nextInc;
+        }
+        return inc;
+      });
+
+      const updatedShifts = (state.shifts || []).map((s) => {
+        if (!s) return s;
+        const isTargetShift =
+          (cancellingPenalty.shiftId && String(s.id) === String(cancellingPenalty.shiftId)) ||
+          (isLateSource && penEmpId && penDate && String(s.employeeId) === penEmpId && s.date === penDate);
+        if (isTargetShift) {
+          const nextShift = {
+            ...s,
+            ...buildWaivedShiftFields({
+              reason: reasonText,
+              nowIso,
+              revision: nextRev,
+              prevStatusLabel: s.statusLabel
+            })
+          };
+          changedShiftsList.push(nextShift);
+          return nextShift;
+        }
+        return s;
       });
 
       // إذا كان الجزاء الملغي قد تسبب في إيقاف الموظف، يتم رفع الإيقاف فورياً
@@ -828,8 +987,9 @@ export default function DisciplinaryPenaltiesTab({
               punchDisabled: false,
               accountSuspended: false,
               status: e.status === 'معلق' ? 'على رأس العمل' : e.status,
-              reactivatedAt: new Date().toISOString(),
-              reactivatedBy: 'الإدارة العليا'
+              reactivatedAt: nowIso,
+              reactivatedBy: 'الإدارة العليا',
+              updatedAt: nowIso
             };
           }
           return e;
@@ -841,11 +1001,34 @@ export default function DisciplinaryPenaltiesTab({
         requests: updatedRequests,
         adjustments: updatedAdjustments,
         employees: updatedEmployees,
+        lateIncidents: updatedLateIncidents,
+        shifts: updatedShifts,
         _deletedIds: Array.from(deletedIds)
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState);
+      if (saveState) {
+        await saveState(updatedState, { entityType: 'requests', entityId: penId, immediate: true, keepalive: true }, {
+          requests: updatedRequests,
+          adjustments: updatedAdjustments,
+          employees: updatedEmployees,
+          lateIncidents: updatedLateIncidents,
+          shifts: updatedShifts,
+          _deletedIds: updatedState._deletedIds
+        }, { immediate: true, keepalive: true });
+      }
+      await apiSubmitRequestDecision({
+        requestId: penId,
+        decision: 'cancel',
+        status: 'cancelled',
+        newStatus: 'cancelled',
+        role: 'admin',
+        reason: reasonText,
+        request: cancelledReqObj || cancellingPenalty,
+        shifts: changedShiftsList.length > 0 ? changedShiftsList : undefined,
+        lateIncidents: changedIncidentsList.length > 0 ? changedIncidentsList : undefined,
+        deletedIds: updatedState._deletedIds
+      }, { keepalive: true }).catch(() => {});
 
       setCancellingPenalty(null);
       setCancellationReason('');
@@ -1744,24 +1927,26 @@ export default function DisciplinaryPenaltiesTab({
                             </span>
                           </td>
                           <td>
-                            <div style={{ display: 'flex', gap: '6px' }}>
-                              <button
-                                type="button"
-                                className="btn btn-start"
-                                style={{ padding: '4px 8px', fontSize: '12px', background: '#16a34a' }}
-                                onClick={() => handleApprovePenalty(pen)}
-                              >
-                                ✅ اعتماد
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-ghost"
-                                style={{ padding: '4px 8px', fontSize: '12px', color: '#dc2626' }}
-                                onClick={() => handleRejectPenalty(pen)}
-                              >
-                                ❌ رفض
-                              </button>
-                            </div>
+                            {isAdmin && (
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-start"
+                                  style={{ padding: '4px 8px', fontSize: '12px', background: '#16a34a' }}
+                                  onClick={() => handleApprovePenalty(pen)}
+                                >
+                                  ✅ اعتماد
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  style={{ padding: '4px 8px', fontSize: '12px', color: '#dc2626' }}
+                                  onClick={() => handleRejectPenalty(pen)}
+                                >
+                                  ❌ رفض
+                                </button>
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );

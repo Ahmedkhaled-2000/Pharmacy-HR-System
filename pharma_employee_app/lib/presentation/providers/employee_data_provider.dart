@@ -1,4 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/services/app_realtime_socket_service.dart';
 import '../../core/services/network_connectivity_service.dart';
 import '../../core/services/offline_sync_engine.dart';
 import '../../core/services/shift_persistence_service.dart';
@@ -94,9 +95,26 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
       }
     });
 
+    // ⚡ الاستماع لتحديثات سياسة الأذونات والحالة الفورية من السيرفر
+    void onSocketEvent(String eventName, dynamic data) {
+      if (eventName == 'permission_policy:updated' && data is Map) {
+        updatePermissionPolicyInstant(Map<String, dynamic>.from(data));
+      } else if (eventName == 'state:updated') {
+        if (data is Map && data['value'] is Map) {
+          final valMap = data['value'] as Map;
+          final rawPol = valMap['permissionPolicy'] ?? (valMap['orgSettings'] is Map ? (valMap['orgSettings'] as Map)['permissionPolicy'] : null);
+          if (rawPol is Map) {
+            updatePermissionPolicyInstant(Map<String, dynamic>.from(rawPol));
+          }
+        }
+      }
+    }
+    AppRealtimeSocketService.instance.addListener(onSocketEvent);
+
     ref.onDispose(() {
       subSync.cancel();
       subNet.cancel();
+      AppRealtimeSocketService.instance.removeListener(onSocketEvent);
     });
 
     return EmployeeDataState(snapshot: initialSnapshot);
@@ -150,6 +168,31 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
     if (user != null) {
       await loadData(user.code);
     }
+  }
+
+  /// ⚡ تحديث فوري لحظي (0ms Instant Live Update) لسياسة الأذونات الشهرية على الموبايل
+  void updatePermissionPolicyInstant(Map<String, dynamic> policy) {
+    if (state.snapshot == null) return;
+    final currentOrg = Map<String, dynamic>.from(state.snapshot!.orgSettings);
+    currentOrg['permissionPolicy'] = policy;
+    final updatedSnap = state.snapshot!.copyWith(orgSettings: currentOrg);
+    state = state.copyWith(snapshot: updatedSnap);
+
+    final code = state.snapshot!.user.code;
+    ShiftPersistenceService.instance.updateCachedOrgSettingsSync(code, currentOrg);
+  }
+
+  /// ⚡ تحديث فوري لحظي (0ms Instant Live Update) لصلاحيات شاشات الموبايل بدون أي انتظار شبكي
+  void updateMobilePermissionsInstant(Map<String, dynamic> mobilePermissions) {
+    if (state.snapshot == null) return;
+    final currentOrg = Map<String, dynamic>.from(state.snapshot!.orgSettings);
+    currentOrg['mobileAppPermissions'] = mobilePermissions;
+    final updatedSnap = state.snapshot!.copyWith(orgSettings: currentOrg);
+    state = state.copyWith(snapshot: updatedSnap);
+
+    // حفظ فوري في صندوق Hive المشفر
+    final code = state.snapshot!.user.code;
+    ShiftPersistenceService.instance.updateCachedOrgSettingsSync(code, currentOrg);
   }
 
   /// ⚡ تحديث فوري لحظي (0ms Optimistic UI) لبدء الوردية مع حفظ مستدام

@@ -910,7 +910,7 @@ try {
 
                 // إضافة للمصفوفات التخصصية إن وجدت مع دعم التسميات العربية والإنجليزية
                 $cleanTypeLower = strtolower($reqType);
-                $isLeave = in_array($cleanTypeLower, ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'unpaid_leave', 'casual_leave', 'annual', 'sick', 'unpaid', 'إجازة'], true) || isset($newReq['leaveType']);
+                $isLeave = in_array($cleanTypeLower, ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'unpaid_leave', 'casual_leave', 'annual', 'sick', 'casual', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'weekly_rest', 'إجازة'], true) || isset($newReq['leaveType']) || (strpos($reqIdStr, 'req_leave_') === 0);
                 $isLoan = in_array($cleanTypeLower, ['loan', 'advance', 'meds', 'credit_medicine', 'سلفة', 'أدوية'], true);
                 $isSwap = in_array($cleanTypeLower, ['swap', 'shift_swap', 'تبديل'], true);
                 $isPerm = in_array($cleanTypeLower, ['permission', 'late_permission', 'early_leave', 'late', 'early', 'إذن'], true);

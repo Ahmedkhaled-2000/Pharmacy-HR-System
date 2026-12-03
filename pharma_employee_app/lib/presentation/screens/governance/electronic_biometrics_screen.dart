@@ -21,6 +21,30 @@ class _ElectronicBiometricsScreenState
     extends ConsumerState<ElectronicBiometricsScreen> {
   bool _isSubmitting = false;
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkAndPreloadDescriptor();
+    });
+  }
+
+  Future<void> _checkAndPreloadDescriptor() async {
+    final user = ref.read(authProvider).user;
+    if (user == null) return;
+    final snap = ref.read(employeeDataProvider).snapshot;
+    final inMem = snap?.faceDescriptor ??
+        EmployeeRepository.getCachedFaceDescriptor(user.id, user.code);
+    if (inMem == null || inMem.trim().isEmpty) {
+      final repo = ref.read(employeeRepositoryProvider);
+      final desc = await repo.getFaceDescriptorForEmployee(user.id, user.code);
+      if (desc != null && desc.isNotEmpty && mounted) {
+        EmployeeRepository.indexFaceDescriptor(user.id, user.code, desc);
+        ref.read(employeeDataProvider.notifier).refresh();
+      }
+    }
+  }
+
   Future<void> _showRegisterFaceDialog() async {
     final user = ref.read(authProvider).user;
     if (user == null) return;
@@ -266,17 +290,74 @@ class _ElectronicBiometricsScreenState
     final user = ref.read(authProvider).user;
     if (user == null) return;
 
-    final snapshot = ref.read(employeeDataProvider).snapshot;
-    final registeredDescriptor = snapshot?.faceDescriptor;
+    var snapshot = ref.read(employeeDataProvider).snapshot;
+    var registeredDescriptor = snapshot?.faceDescriptor ??
+        EmployeeRepository.getCachedFaceDescriptor(user.id, user.code);
+
+    // ⚡ إذا لم تكن البصمة محملة بالذاكرة بعد، محاولة جلبها فورياً من السيرفر أو الكاش المشفر المحلي
+    if (registeredDescriptor == null || registeredDescriptor.trim().isEmpty) {
+      setState(() => _isSubmitting = true);
+      final repo = ref.read(employeeRepositoryProvider);
+      registeredDescriptor = await repo.getFaceDescriptorForEmployee(user.id, user.code);
+      setState(() => _isSubmitting = false);
+
+      if (registeredDescriptor != null && registeredDescriptor.trim().isNotEmpty) {
+        EmployeeRepository.indexFaceDescriptor(user.id, user.code, registeredDescriptor);
+        await ref.read(employeeDataProvider.notifier).refresh();
+        snapshot = ref.read(employeeDataProvider).snapshot;
+      }
+    }
 
     if (registeredDescriptor == null || registeredDescriptor.trim().isEmpty) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              '⚠️ لم يتم العثور على بصمة وجه معتمدة مسجلة لك بالنظام! يرجى النقر على [تسجيل بصمة الوجه] أولاً.',
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
             ),
-            backgroundColor: AppColors.warning,
+            title: const Row(
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  color: AppColors.warning,
+                  size: 24,
+                ),
+                SizedBox(width: 8),
+                Text(
+                  'تسجيل ملامح الوجه مطلوب',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+              ],
+            ),
+            content: const Text(
+              'لم يتم العثور على معالم بصمة وجه حيوية مسجلة لك بالنظام حتى الآن.\n\nيرجى التقاط وتسجيل بصمة وجهك الآن لتوثيقها واعتماد المطابقة الذكية.',
+              style: TextStyle(fontSize: 13, height: 1.4),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('إلغاء'),
+              ),
+              ElevatedButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _showRegisterFaceDialog();
+                },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.primary,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+                icon: const Icon(Icons.camera_alt_rounded, size: 16),
+                label: const Text(
+                  'تسجيل بصمة الوجه الآن 📸',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
           ),
         );
       }
@@ -398,7 +479,19 @@ class _ElectronicBiometricsScreenState
     final empData = ref.watch(employeeDataProvider);
     final snapshot = empData.snapshot;
 
-    final hasBiometric = snapshot?.hasFaceDescriptor ?? false;
+    final rawDesc = snapshot?.faceDescriptor ??
+        EmployeeRepository.getCachedFaceDescriptor(
+          snapshot?.user.id ?? '',
+          snapshot?.user.code,
+        );
+    final hasDescriptorVector = rawDesc != null &&
+        rawDesc.trim().isNotEmpty &&
+        rawDesc != 'null' &&
+        rawDesc != '[]';
+
+    final hasBiometricFlag = (snapshot?.hasFaceDescriptor ?? false) ||
+        (snapshot?.user.hasFaceDescriptor ?? false);
+    final hasBiometric = hasBiometricFlag || hasDescriptorVector;
     final isApprovedReset = (snapshot?.isFaceResetApproved ?? false) && !hasBiometric;
     final pendingReq = snapshot?.pendingBiometricRequest;
     final isPendingRegistration =
@@ -436,8 +529,8 @@ class _ElectronicBiometricsScreenState
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   // 1. بطاقة الحالة الرئيسية (Hero Status Banner)
-                  if (hasBiometric && !isPendingRegistration) ...[
-                    // حالة معتمدة ونشطة
+                  if (hasBiometric && hasDescriptorVector && !isPendingRegistration) ...[
+                    // حالة معتمدة ونشطة بالكامل مع معالم البصمة
                     _buildStatusCard(
                       context,
                       isDark: isDark,
@@ -446,6 +539,17 @@ class _ElectronicBiometricsScreenState
                       icon: Icons.verified_rounded,
                       color: AppColors.primary,
                       badgeText: 'معتمدة رسميًا',
+                    ),
+                  ] else if (hasBiometric && !hasDescriptorVector && !isPendingRegistration) ...[
+                    // حالة معتمدة إدارياً ولكن معالم الوجه غير محملة أو يلزم التقاطها
+                    _buildStatusCard(
+                      context,
+                      isDark: isDark,
+                      title: 'البصمة معتمدة رسمياً وبانتظار التقاط الملامح 📸',
+                      subtitle: 'تم اعتماد تفعيل البصمة لحسابك بالنظام. يرجى الضغط على زر التقاط ملامح الوجه أدناه لتوثيقها على هذا الجهاز وتفعيل المطابقة الذكية.',
+                      icon: Icons.camera_front_rounded,
+                      color: AppColors.warning,
+                      badgeText: 'مطلوب التقاط الوجه',
                     ),
                   ] else if (isPendingRegistration) ...[
                     // حالة قيد المراجعة
@@ -529,8 +633,10 @@ class _ElectronicBiometricsScreenState
                   ),
                   const SizedBox(height: 12),
 
-                  if (isApprovedReset || (!hasBiometric && !isPendingRegistration)) ...[
-                    // زر تسجيل البصمة الأول أو بعد الموافقة على إعادة التعيين
+                  if (isApprovedReset ||
+                      (!hasBiometric && !isPendingRegistration) ||
+                      (hasBiometric && !hasDescriptorVector && !isPendingRegistration)) ...[
+                    // زر تسجيل أو استكمال التقاط ملامح الوجه
                     SizedBox(
                       width: double.infinity,
                       height: 52,
@@ -550,7 +656,9 @@ class _ElectronicBiometricsScreenState
                         label: Text(
                           isApprovedReset
                               ? 'تسجيل بصمة الوجه الجديدة الآن 📸'
-                              : 'التقاط وتسجيل بصمة الوجه الآن',
+                              : (hasBiometric && !hasDescriptorVector
+                                  ? 'التقاط وتوثيق ملامح الوجه الآن 📸'
+                                  : 'التقاط وتسجيل بصمة الوجه الآن 📸'),
                           style: const TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.bold,
@@ -558,6 +666,7 @@ class _ElectronicBiometricsScreenState
                         ),
                       ),
                     ),
+                    const SizedBox(height: 14),
                   ],
 
                   if (hasBiometric) ...[

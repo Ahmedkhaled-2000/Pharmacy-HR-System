@@ -1,25 +1,37 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { isApprovedPermissionForDate, getEffectiveShiftHours, getShiftHoursMetrics, recalculateEmployeeCycleLateness, reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
-import { calcRawDurationMinutes, checkShiftConflicts, buildUnifiedAttendanceTimeline } from '../../utils/workHoursEngine';
-import { getCycleDateRange, getActivePayrollMonth, buildCycleAttendanceTimeline, getCycleProgress } from '../../utils/periodEngine';
+import { getEffectiveShiftHours, getShiftHoursMetrics, reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
+import { calcRawDurationMinutes, checkShiftConflicts } from '../../utils/workHoursEngine';
+import { getCycleDateRange, getActivePayrollMonth, buildCycleAttendanceTimeline, isPayrollMonthFrozen } from '../../utils/periodEngine';
 import { getEmployeeDaySchedule, findEmployeeRoster } from '../../utils/rosterEngine';
 import { getRealTodayStr } from '../../utils/timeEngine';
 import {
   getEmployeeManualPunchesCount,
-  isShiftManualPunch,
-  arabicWeekday,
   getPunchMethodDetails,
   getShiftStartEpoch,
-  isEmployeeOnApprovedLeave,
-  getEmployeeCurrentApprovedLeave
+  getEmployeeCurrentApprovedLeave,
+  toCleanDateOnly,
+  calculateInclusiveLeaveDays
 } from '../../utils/formatters';
 import { useUI } from '../../context/UIContext';
-import { isBranchMatch, calculateRatesAndSalaries } from '../../utils/branchMatcher';
-import { getAuthoritativeEmployeeRates } from '../../utils/unifiedPayrollEngine';
-import { apiSaveSettingsSlice } from '../../utils/apiClient';
-import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
+import { isBranchMatch } from '../../utils/branchMatcher';
+import { apiFetchEmployeeShifts } from '../../utils/apiClient';
+import {
+  buildEmployeeAttendancePartition,
+  resolveEmployeePeriodPunches,
+  buildScopedPartitionedState,
+  buildShiftRowViewModel,
+  createCycleLruCache,
+  getAuthoritativeRateFast,
+  resolveBranchNameFast
+} from '../../utils/attendanceIndexEngine';
+import {
+  dispatchAtomicShiftMutation,
+  stampShiftDecision,
+  createClientMutationId
+} from '../../utils/shiftDecisionDispatcher';
 import DayDetailsModal from './DayDetailsModal';
+import AttendanceTimelineRow from './AttendanceTimelineRow';
 
 export default function AttendancePunchesModal(props) {
   if (!props.employee) return null;
@@ -34,18 +46,18 @@ function AttendancePunchesModalContent({
   employee,
   state,
   setState,
-  saveState,
+  saveState: _saveState,
   showToast,
   executeWithOwnerGuard,
-  filterFn = null,
+  filterFn: _filterFn = null,
   monthPicker = null,
   setMonthPicker = null,
   filterMode = 'month',
   setFilterMode = null,
   customFrom = '',
-  setCustomFrom = null,
+  setCustomFrom: _setCustomFrom = null,
   customTo = '',
-  setCustomTo = null,
+  setCustomTo: _setCustomTo = null,
   stopShift,
   onClose
 }) {
@@ -84,6 +96,17 @@ function AttendancePunchesModalContent({
   const [editNotes, setEditNotes] = useState('');
   const [editApproveOvertime, setEditApproveOvertime] = useState(true);
   const [editDecouplePriorDayRequests, setEditDecouplePriorDayRequests] = useState(true);
+
+  // ⚡ حالة المزامنة الحيّة + تخزين الشهور التاريخية المجلبة عند الطلب + تقليم العرض التدريجي
+  const [extraHistoricalShifts, setExtraHistoricalShifts] = useState([]);
+  const [isLoadingHistorical, setIsLoadingHistorical] = useState(false);
+  const [syncStatusBadge, setSyncStatusBadge] = useState({ status: 'idle', message: '' });
+  const [visibleRowsLimit, setVisibleRowsLimit] = useState(80);
+  const fetchedMonthsRef = useRef(new Set());
+  const cycleLruRef = useRef(null);
+  if (!cycleLruRef.current) {
+    cycleLruRef.current = createCycleLruCache(8);
+  }
 
   // 🛡️ معالج زر Escape المخصص والآمن لنافذة سجل البصمات (يمنع أي تداخل أو ضغط بالخطأ على أزرار الحذف)
   useEffect(() => {
@@ -139,45 +162,66 @@ function AttendancePunchesModalContent({
     }
   }, [filterMode]);
 
-  const handleModalMonthChange = (newMonth) => {
-    if (!newMonth) return;
-    setModalMonth(newMonth);
-    setModalFilterMode('month');
-    if (typeof setMonthPicker === 'function') {
-      setMonthPicker(newMonth);
-    }
-    if (typeof setFilterMode === 'function') {
-      setFilterMode('month');
-    }
-  };
+  const [isPendingModalPeriod, startModalPeriodTransition] = React.useTransition();
+  const parentSyncTimerRef = useRef(null);
 
-  const handleModalPrevMonth = () => {
+  const scheduleParentPeriodSync = useCallback((nextMonth, nextMode) => {
+    if (parentSyncTimerRef.current) clearTimeout(parentSyncTimerRef.current);
+    parentSyncTimerRef.current = setTimeout(() => {
+      if (nextMonth && typeof setMonthPicker === 'function') {
+        setMonthPicker(nextMonth);
+      }
+      if (nextMode && typeof setFilterMode === 'function') {
+        setFilterMode(nextMode);
+      }
+    }, 180);
+  }, [setMonthPicker, setFilterMode]);
+
+  useEffect(() => {
+    return () => {
+      if (parentSyncTimerRef.current) clearTimeout(parentSyncTimerRef.current);
+    };
+  }, []);
+
+  const handleModalMonthChange = useCallback((newMonth) => {
+    if (!newMonth) return;
+    setVisibleRowsLimit(80);
+    startModalPeriodTransition(() => {
+      setModalMonth(newMonth);
+      setModalFilterMode('month');
+    });
+    // تأجيل تحديث الجدول الأب (100+ موظف) 180ms لمنع تجميد نافذة البصمات أثناء التنقل السريع
+    scheduleParentPeriodSync(newMonth, 'month');
+  }, [scheduleParentPeriodSync]);
+
+  const handleModalPrevMonth = useCallback(() => {
     const [y, m] = (modalMonth || autoActiveCycle).split('-').map(Number);
     let prevY = y;
     let prevM = m - 1;
     if (prevM < 1) { prevM = 12; prevY = y - 1; }
     handleModalMonthChange(`${prevY}-${String(prevM).padStart(2, '0')}`);
-  };
+  }, [modalMonth, autoActiveCycle, handleModalMonthChange]);
 
-  const handleModalNextMonth = () => {
+  const handleModalNextMonth = useCallback(() => {
     const [y, m] = (modalMonth || autoActiveCycle).split('-').map(Number);
     let nextY = y;
     let nextM = m + 1;
     if (nextM > 12) { nextM = 1; nextY = y + 1; }
     handleModalMonthChange(`${nextY}-${String(nextM).padStart(2, '0')}`);
-  };
+  }, [modalMonth, autoActiveCycle, handleModalMonthChange]);
 
-  const handleModalCurrentCycle = () => {
+  const handleModalCurrentCycle = useCallback(() => {
     handleModalMonthChange(autoActiveCycle);
-  };
+  }, [autoActiveCycle, handleModalMonthChange]);
 
-  const handleModalToggleAll = () => {
+  const handleModalToggleAll = useCallback(() => {
     const nextMode = modalFilterMode === 'all' ? 'month' : 'all';
-    setModalFilterMode(nextMode);
-    if (typeof setFilterMode === 'function') {
-      setFilterMode(nextMode);
-    }
-  };
+    setVisibleRowsLimit(80);
+    startModalPeriodTransition(() => {
+      setModalFilterMode(nextMode);
+    });
+    scheduleParentPeriodSync(null, nextMode);
+  }, [modalFilterMode, scheduleParentPeriodSync]);
 
   const modalCycleRange = useMemo(() => {
     return getCycleDateRange(modalMonth, state?.orgSettings);
@@ -206,15 +250,49 @@ function AttendancePunchesModalContent({
     ? 'كافة السجلات المسجلة (بدون تقييد)'
     : (isCustom ? `الفترة المخصصة: من ${customFrom} إلى ${customTo}` : (modalCycleRange?.label || `دورة شهر (${modalMonth})`));
 
+  // ⚡ فهرسة البيانات على مستوى الموظف مرة واحدة (O(1) Cycle & Request Lookup)
+  const empPartition = useMemo(() => {
+    return buildEmployeeAttendancePartition(employee, state, extraHistoricalShifts);
+  }, [
+    employee,
+    state?.shifts,
+    state?.requests,
+    state?.leaveRequests,
+    state?.leaveHistory,
+    state?.permissions,
+    state?.permissionRequests,
+    state?.employeePermissions,
+    state?.shiftSwaps,
+    state?.secondments,
+    state?.lateIncidents,
+    state?.branches,
+    state?.orgSettings,
+    extraHistoricalShifts
+  ]);
+
+  const stateWithPartition = useMemo(() => {
+    return buildScopedPartitionedState(empPartition, modalMonth) || state;
+  }, [empPartition, modalMonth, state]);
+
+  const isCurrentModalCycleFrozen = useMemo(() => {
+    return modalFilterMode === 'month' && isPayrollMonthFrozen(modalMonth, state?.orgSettings);
+  }, [modalMonth, modalFilterMode, state?.orgSettings]);
+
+  // إبطال كاش الدورات عند تغير مخزن الموظف نفسه
+  useEffect(() => {
+    cycleLruRef.current?.clear();
+  }, [empPartition]);
+
   // فحص بصمة الحضور النشطة الحالية للموظف (Live Active Shift)
   const todayStrNow = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
-  const approvedLeaveToday = getEmployeeCurrentApprovedLeave(employee, todayStrNow, state);
-  const hasActualPunchToday = (state.shifts || []).some(s =>
-    (String(s.employeeId) === String(employee.id) || String(s.employeeCode) === String(employee.code)) &&
-    s.date === todayStrNow &&
-    Boolean(s.timeIn && s.timeIn !== '—') &&
-    s.status !== 'cancelled' && !s.isCancelled
+  const approvedLeaveToday = useMemo(
+    () => getEmployeeCurrentApprovedLeave(employee, todayStrNow, stateWithPartition),
+    [employee, todayStrNow, stateWithPartition]
   );
+  const hasActualPunchToday = useMemo(() => {
+    const todayBucket = empPartition?.shiftsByDate?.get(todayStrNow) || [];
+    return todayBucket.some((s) => Boolean(s.timeIn && s.timeIn !== '—') && s.status !== 'cancelled' && !s.isCancelled);
+  }, [empPartition, todayStrNow]);
   const isSuppressedByLeave = Boolean(approvedLeaveToday && !hasActualPunchToday);
 
   const rawActiveShift =
@@ -243,7 +321,7 @@ function AttendancePunchesModalContent({
     ? Math.max(0, Math.round(((Date.now() - actEpoch) / 3600000) * 10) / 10)
     : 0;
 
-  const livePunch = hasActiveShift ? {
+  const livePunch = useMemo(() => (hasActiveShift ? {
     id: activeShift.id || activeShift.shiftId || `active_${employee.id}_${activeShift.date}`,
     employeeId: employee.id,
     employeeCode: employee.code || '',
@@ -263,228 +341,70 @@ function AttendancePunchesModalContent({
       : '🟢 وردية نشطة مستمرة حالياً (حضور حي)',
     statusLabel: isOvernightActive ? 'حضور حي 🌙 (عابر لمنتصف الليل)' : 'حضور حي',
     source: activeShift.source || 'kiosk'
-  } : null;
+  } : null), [hasActiveShift, activeShift, employee.id, employee.code, employee.name, employee.branchId, isOvernightActive, activeElapsedHours]);
 
-  const rawMonthPunches = useMemo(() => {
-    return (state.shifts || []).filter((p) => {
-      if (!p) return false;
-      if (p.status === 'cancelled' || p.isCancelled) return false;
-      const isRejectedPhoto = p.isRejectedPhoto || p.status === 'rejected_photo' || (typeof p.statusLabel === 'string' && p.statusLabel.includes('رفض الصورة'));
-      const isOvertimeOnlyRejection = p.rejectedOvertime === true || (typeof p.statusLabel === 'string' && (p.statusLabel.includes('إضافي مرفوض') || p.statusLabel.includes('حضور معتمد')));
-      if (!isRejectedPhoto && !isOvertimeOnlyRejection && (p.status === 'rejected' || p.rejected || (typeof p.statusLabel === 'string' && (p.statusLabel.includes('ملغي') || p.statusLabel.includes('بصمة ملغاة') || p.statusLabel === 'مرفوض')))) {
-        return false;
-      }
-      const pEmpId = String(p.employeeId || '');
-      const pEmpCode = String(p.employeeCode || '');
-      const eId = String(employee.id || '');
-      const eCode = String(employee.code || '');
-      const isMatch = (
-        pEmpId === eId ||
-        (eCode && pEmpId === eCode) ||
-        (eCode && pEmpCode === eCode) ||
-        (eId && pEmpCode === eId)
-      );
-      return isMatch && activePeriodFilter(p.date);
-    });
-  }, [state.shifts, employee.id, employee.code, activePeriodFilter]);
-
-  // إثراء الورديات الحية في القائمة بالساعات المنقضية الحية ووسم الورديات غير المكتملة السابقة بدقة
-  const enrichedMonthPunches = useMemo(() => {
-    return rawMonthPunches.map(p => {
-      // 🛡️ حماية صارمة للورديات المكتملة: لا يجوز أبداً أن تظهر كوردية حية أو معلقة
-      if (p.status === 'completed' || p.isCompleted) {
-        const schedH = parseFloat(p.scheduledHours || employee.workHoursPerDay || employee.workHours || 8);
-        let resolvedTimeOut = p.timeOut;
-        if (!resolvedTimeOut || resolvedTimeOut === '—' || resolvedTimeOut === '' || resolvedTimeOut === 'قيد العمل الآن') {
-          if (p.timeIn && p.timeIn !== '—') {
-            const [inH, inM] = String(p.timeIn).split(':').map(Number);
-            if (!isNaN(inH)) {
-              const outTotalMins = (inH * 60 + (inM || 0) + Math.round(schedH * 60)) % (24 * 60);
-              resolvedTimeOut = `${String(Math.floor(outTotalMins / 60)).padStart(2, '0')}:${String(outTotalMins % 60).padStart(2, '0')}`;
+  // جلب البصمات الأقدم عند الطلب من إسقاط public.shift_entries في PostgreSQL
+  useEffect(() => {
+    if (!employee?.id) return;
+    const fetchKey = modalFilterMode === 'all' ? 'ALL' : `M:${modalMonth}`;
+    if (fetchedMonthsRef.current.has(fetchKey)) return;
+    const localCount = modalFilterMode === 'all'
+      ? (empPartition?.empShiftsAll?.length || 0)
+      : (empPartition?.shiftsByCycle?.get(modalMonth)?.length || 0);
+    // نجلب من الخادم عند وضع "الكل" أو عندما تكون الدورة المحلية فارغة أو في شهر سابق
+    if (modalFilterMode === 'all' || localCount === 0) {
+      fetchedMonthsRef.current.add(fetchKey);
+      let cancelled = false;
+      setIsLoadingHistorical(true);
+      apiFetchEmployeeShifts(employee.id, {
+        employeeCode: employee.code || '',
+        month: modalFilterMode === 'month' ? modalMonth : undefined,
+        limit: modalFilterMode === 'all' ? 1500 : 200
+      }).then((res) => {
+        if (cancelled || !res?.success || !Array.isArray(res.shifts) || res.shifts.length === 0) return;
+        setExtraHistoricalShifts((prev) => {
+          const map = new Map(prev.filter((s) => s && s.id).map((s) => [String(s.id), s]));
+          let added = false;
+          for (const s of res.shifts) {
+            if (s && s.id && !map.has(String(s.id))) {
+              map.set(String(s.id), s);
+              added = true;
             }
           }
-        }
-        return {
-          ...p,
-          isLiveActive: false,
-          isStaleUnclosed: false,
-          timeOut: resolvedTimeOut || '—',
-          hours: (p.hours && p.hours > 0) ? p.hours : schedH,
-          netHours: (p.netHours && p.netHours > 0) ? p.netHours : schedH,
-          regularHours: (p.regularHours && p.regularHours > 0) ? p.regularHours : schedH,
-          actualWorkedHours: (p.actualWorkedHours && p.actualWorkedHours > 0) ? p.actualWorkedHours : schedH,
-          statusLabel: (p.statusLabel && !p.statusLabel.includes('قيد العمل')) ? p.statusLabel : 'حضور مكتمل'
-        };
-      }
+          return added ? Array.from(map.values()) : prev;
+        });
+      }).catch(() => {}).finally(() => {
+        if (!cancelled) setIsLoadingHistorical(false);
+      });
+      return () => { cancelled = true; };
+    }
+  }, [employee?.id, employee?.code, modalMonth, modalFilterMode, empPartition]);
 
-      const hasTimeOut = Boolean(p.timeOut && p.timeOut !== '—' && p.timeOut !== '' && p.timeOut !== 'قيد العمل الآن');
-      const pEpoch = getShiftStartEpoch(p);
-      // صمام الأمان: الورديات المفتوحة لا تتجاوز 20 ساعة كحد أقصى تماشياً مع صمام أمان الـ 20 ساعة الموحد
-      const isWithinSafetyValve = pEpoch > 0 && (Date.now() - pEpoch < 20 * 3600 * 1000);
-      // الوردية تكون حية فقط إذا كانت غير مكتملة وضمن صمام الأمان (أقل من 20 ساعة)
-      const isLiveNow = !hasTimeOut && !isSuppressedByLeave && isWithinSafetyValve && (p.isLiveActive || p.date === todayStrNow);
-      const isStaleUnclosed = !hasTimeOut && !isLiveNow;
-
-      if (isLiveNow) {
-        const isNight = Boolean(p.isOvernight || (p.date && p.date < todayStrNow));
-        const liveElapsed = pEpoch > 0
-          ? Math.max(0, Math.round(((Date.now() - pEpoch) / 3600000) * 10) / 10)
-          : activeElapsedHours;
-        return {
-          ...p,
-          isLiveActive: true,
-          isStaleUnclosed: false,
-          isOvernight: isNight,
-          timeOut: 'قيد العمل الآن',
-          hours: p.hours || liveElapsed,
-          netHours: p.netHours || liveElapsed
-        };
-      }
-
-      if (isStaleUnclosed) {
-        return {
-          ...p,
-          isLiveActive: false,
-          isStaleUnclosed: true,
-          timeOut: p.timeOut || 'غير مسجل'
-        };
-      }
-
-      return {
-        ...p,
-        isLiveActive: false
-      };
+  // استخلاص بصمات الفترة O(K) مع إزالة التكرار الخطية O(K) بدلاً من O(K²)
+  const { enrichedMonthPunches, monthPunches } = useMemo(() => {
+    return resolveEmployeePeriodPunches(empPartition, {
+      modalMonth,
+      modalFilterMode,
+      customFrom,
+      customTo,
+      activePeriodFilter,
+      activeShift,
+      livePunch,
+      todayStrNow,
+      isSuppressedByLeave,
+      activeElapsedHours
     });
-  }, [rawMonthPunches, employee.workHoursPerDay, employee.workHours, isSuppressedByLeave, todayStrNow, activeElapsedHours]);
+  }, [empPartition, modalMonth, modalFilterMode, customFrom, customTo, activePeriodFilter, activeShift, livePunch, todayStrNow, isSuppressedByLeave, activeElapsedHours]);
 
-  // 🔄 ترتيب السجلات دائماً من الأحدث إلى الأقدم (Newest to Oldest) مع صمام تنقية التكرار للعرض
-  const rawSortedPunches = useMemo(() => {
-    const alreadyHasLivePunch = enrichedMonthPunches.some(p => p.isLiveActive || (activeShift && p.date === activeShift.date && p.timeIn === activeShift.timeIn));
-    const rawMonthCombined = (livePunch && !alreadyHasLivePunch) ? [livePunch, ...enrichedMonthPunches] : enrichedMonthPunches;
-
-    return [...rawMonthCombined].sort((a, b) => {
-      // 1. الترتيب الأساسي والقطعي: حسب التاريخ من الأحدث إلى الأقدم (تنازلي)
-      const dateA = String(a?.date || '').trim();
-      const dateB = String(b?.date || '').trim();
-      if (dateA !== dateB) {
-        return dateB.localeCompare(dateA);
-      }
-
-      // 2. في نفس اليوم: الوردية الحية النشطة تكون دائماً في القمة أولاً
-      if (a?.isLiveActive && !b?.isLiveActive) return -1;
-      if (!a?.isLiveActive && b?.isLiveActive) return 1;
-
-      // 3. في نفس اليوم: تفضيل الوردية المعتمدة يدوياً
-      const aManual = Boolean(a?.isManual || a?.manualPunch || a?.adminApproved);
-      const bManual = Boolean(b?.isManual || b?.manualPunch || b?.adminApproved);
-      if (aManual && !bManual) return -1;
-      if (!aManual && bManual) return 1;
-
-      // 4. في نفس اليوم: الترتيب حسب وقت الدخول من الأحدث إلى الأقدم (تنازلي)
-      const timeA = String(a?.timeIn || '').trim();
-      const timeB = String(b?.timeIn || '').trim();
-      if (timeA !== timeB) {
-        return timeB.localeCompare(timeA);
-      }
-
-      // 5. في حالة التطابق: الترتيب حسب وقت الإنشاء تنازلياً
-      const createdA = String(a?.createdAt || a?.id || '');
-      const createdB = String(b?.createdAt || b?.id || '');
-      return createdB.localeCompare(createdA);
-    });
-  }, [livePunch, enrichedMonthPunches, activeShift]);
-
-  // 🛡️ صمام إزالة التكرار الذكي للعرض (Display Deduplication Guard):
-  // منع تكرار نفس الوردية في نفس الفرع في نفس اليوم مع السماح بتعدد الفروع للموظف في نفس اليوم (بدون تعارض زمني)
-  const monthPunches = useMemo(() => {
-    const seenByShiftKey = new Map();
-
-    const getCanonicalBranchKey = (shift) => {
-      if (!shift) return 'default';
-      const bObj = (state.branches || []).find((b) => isBranchMatch(shift.branchId, b) || (shift.branchName && b.name && shift.branchName.trim() === b.name.trim()));
-      if (bObj?.id) return String(bObj.id);
-      if (shift.branchId) return String(shift.branchId);
-      if (shift.branchName) return String(shift.branchName).trim();
-      return 'default';
-    };
-
-    rawSortedPunches.forEach(p => {
-      if (!p || !p.date) return;
-      const bKey = getCanonicalBranchKey(p);
-      const pInPrefix = p.timeIn ? String(p.timeIn).slice(0, 5) : '';
-      const key = p.id ? `id_${p.id}` : `${bKey}_${p.date}_${pInPrefix || 'shift'}`;
-
-      // فحص ما إذا كان هناك سجل سابق لنفس الفرع واليوم يتطابق معه
-      let matchedKey = null;
-      for (const [k, existing] of seenByShiftKey.entries()) {
-        const exBKey = getCanonicalBranchKey(existing);
-        const isSameBranch = (bKey !== 'default' && exBKey !== 'default' && bKey === exBKey) ||
-          (p.branchId && existing.branchId && String(p.branchId) === String(existing.branchId)) ||
-          (p.branchName && existing.branchName && p.branchName.trim() === existing.branchName.trim());
-
-        if (isSameBranch && existing.date === p.date) {
-          // تطابق في نفس الفرع واليوم: فقط إذا تطابق المعرف أو توقيت الدخول
-          const exInPrefix = existing.timeIn ? String(existing.timeIn).slice(0, 5) : '';
-          const isSameId = Boolean(p.id && existing.id && String(p.id) === String(existing.id));
-          const isSameTime = Boolean(pInPrefix && exInPrefix && pInPrefix === exInPrefix);
-          if (isSameId || isSameTime) {
-            matchedKey = k;
-            break;
-          }
-        }
-      }
-
-      if (!matchedKey) {
-        seenByShiftKey.set(key, p);
-      } else {
-        const existing = seenByShiftKey.get(matchedKey);
-        // الوردية الحية لليوم الحالي لها أولوية قصوى
-        if (p.isLiveActive && !existing.isLiveActive) {
-          seenByShiftKey.set(matchedKey, p);
-          return;
-        }
-        if (!p.isLiveActive && existing.isLiveActive) {
-          return;
-        }
-
-        const pIsManual = Boolean(p.isManual || p.manualPunch || p.adminApproved || p.editedByAdmin);
-        const exIsManual = Boolean(existing.isManual || existing.manualPunch || existing.adminApproved || existing.editedByAdmin);
-
-        // إذا كان أحدهما يدوياً معتمداً من الإدارة: اليدوي المعتمد يفوز ويستبدل البيومتري القديم في نفس الفرع
-        if (pIsManual && !exIsManual) {
-          seenByShiftKey.set(matchedKey, p);
-        } else if (!pIsManual && exIsManual) {
-          // keep existing manual
-        } else {
-          // تفضيل من له وقت انصراف حقيقي ثم من له ساعات عمل أكبر وأصح
-          const pHasOut = Boolean(p.timeOut && p.timeOut !== '—' && p.timeOut !== '' && p.timeOut !== 'غير مسجل' && p.timeOut !== 'قيد العمل الآن');
-          const exHasOut = Boolean(existing.timeOut && existing.timeOut !== '—' && existing.timeOut !== '' && existing.timeOut !== 'غير مسجل' && existing.timeOut !== 'قيد العمل الآن');
-          const pHrs = parseFloat(p.actualWorkedHours || p.hours || 0);
-          const exHrs = parseFloat(existing.actualWorkedHours || existing.hours || 0);
-
-          if (pHasOut && !exHasOut) {
-            seenByShiftKey.set(matchedKey, p);
-          } else if (pHrs > 0 && exHrs === 0) {
-            seenByShiftKey.set(matchedKey, p);
-          } else if (pHrs > exHrs) {
-            seenByShiftKey.set(matchedKey, p);
-          }
-        }
-      }
-    });
-    return Array.from(seenByShiftKey.values()).sort((a, b) => {
-      const dateA = String(a?.date || '').trim();
-      const dateB = String(b?.date || '').trim();
-      if (dateA !== dateB) return dateB.localeCompare(dateA);
-      return String(b?.timeIn || '').localeCompare(String(a?.timeIn || ''));
-    });
-  }, [rawSortedPunches, state.branches]);
-
-  // ── بناء الخط الزمني الموحد لسجل البصمات (ورديات فعلية + إجازات معتمدة + أيام راحة مجدولة) ──
+  // ── بناء الخط الزمني الموحد لسجل البصمات مع كاش LRU للتنقل الفوري بين الشهور ──
   const [timelineFilter, setTimelineFilter] = useState('all'); // 'all' | 'shifts' | 'leaves' | 'off_days' | 'past_absences' | 'future_scheduled'
-  const [timelineSortOrder, setTimelineSortOrder] = useState('asc'); // 'asc' = بالتسلسل الزمني التصاعدي من بداية الشهر حتى اليوم (الافتراضي) | 'desc' = من الأحدث إلى الأقدم
+  const [timelineSortOrder, setTimelineSortOrder] = useState('asc'); // 'asc' | 'desc'
 
   const attendanceTimeline = useMemo(() => {
+    const cacheKey = `${modalMonth}|${modalFilterMode}|${customFrom}|${customTo}|${timelineSortOrder}|${timelineFilter}|${monthPunches.length}`;
+    const cached = cycleLruRef.current?.get(cacheKey);
+    if (cached) return cached;
+
     let range = null;
     if (modalFilterMode === 'all') {
       range = null;
@@ -493,7 +413,7 @@ function AttendancePunchesModalContent({
     } else if (modalCycleRange) {
       range = modalCycleRange;
     }
-    return buildCycleAttendanceTimeline(employee, monthPunches, state, {
+    const built = buildCycleAttendanceTimeline(employee, monthPunches, stateWithPartition, {
       cycleRange: range,
       selectedMonth: modalMonth,
       monthPicker: modalMonth,
@@ -505,7 +425,64 @@ function AttendancePunchesModalContent({
       includeFutureScheduled: timelineFilter === 'future_scheduled',
       includePastAbsences: timelineFilter === 'past_absences'
     });
-  }, [employee, monthPunches, state, modalFilterMode, customFrom, customTo, modalCycleRange, activePeriodFilter, modalMonth, timelineSortOrder, timelineFilter]);
+    cycleLruRef.current?.set(cacheKey, built);
+    return built;
+  }, [
+    employee,
+    monthPunches,
+    stateWithPartition,
+    modalFilterMode,
+    customFrom,
+    customTo,
+    modalCycleRange,
+    activePeriodFilter,
+    modalMonth,
+    timelineSortOrder,
+    timelineFilter
+  ]);
+
+  // التجهيز المسبق في الخلفية للشهرين المجاورين (±1) أثناء وقت الخمول لتسريع الضغط على السابق/التالي
+  useEffect(() => {
+    if (!isHydrated || modalFilterMode !== 'month' || !modalMonth || !empPartition || !stateWithPartition) return;
+    const shiftMonth = (mStr, delta) => {
+      const [y, m] = mStr.split('-').map(Number);
+      if (!y || !m) return null;
+      const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    };
+    const neighbors = [shiftMonth(modalMonth, -1), shiftMonth(modalMonth, 1)].filter(Boolean);
+    const runPrefetch = () => {
+      for (const nMonth of neighbors) {
+        const nRange = getCycleDateRange(nMonth, state?.orgSettings);
+        const nPunches = (empPartition.shiftsByCycle.get(nMonth) || []).filter(
+          (s) => nRange?.startDate && nRange?.endDate && s.date >= nRange.startDate && s.date <= nRange.endDate
+        );
+        const cacheKey = `${nMonth}|month|||${timelineSortOrder}|${timelineFilter}|${nPunches.length}`;
+        if (!cycleLruRef.current?.get(cacheKey)) {
+          const built = buildCycleAttendanceTimeline(employee, nPunches, stateWithPartition, {
+            cycleRange: nRange,
+            selectedMonth: nMonth,
+            monthPicker: nMonth,
+            filterMode: 'month',
+            sortOrder: timelineSortOrder,
+            includeFutureScheduled: timelineFilter === 'future_scheduled',
+            includePastAbsences: timelineFilter === 'past_absences'
+          });
+          cycleLruRef.current?.set(cacheKey, built);
+        }
+      }
+    };
+    const idleId = typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function'
+      ? window.requestIdleCallback(runPrefetch, { timeout: 600 })
+      : setTimeout(runPrefetch, 120);
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+        try { window.cancelIdleCallback(idleId); } catch {}
+      } else {
+        clearTimeout(idleId);
+      }
+    };
+  }, [isHydrated, modalMonth, modalFilterMode, empPartition, stateWithPartition, employee, state?.orgSettings, timelineSortOrder, timelineFilter]);
 
   const timelineCounts = useMemo(() => {
     if (attendanceTimeline?.counts) {
@@ -555,8 +532,8 @@ function AttendancePunchesModalContent({
   }, [attendanceTimeline, timelineFilter]);
 
   // استخراج الورديات الحية وغير المكتملة
-  const unclosedLiveShift = enrichedMonthPunches.find(p => p.isLiveActive);
-  const unclosedPastShift = enrichedMonthPunches.find(p => p.isStaleUnclosed);
+  const unclosedLiveShift = useMemo(() => enrichedMonthPunches.find((p) => p.isLiveActive), [enrichedMonthPunches]);
+  const unclosedPastShift = useMemo(() => enrichedMonthPunches.find((p) => p.isStaleUnclosed), [enrichedMonthPunches]);
   const showLiveBanner = Boolean(livePunch || unclosedLiveShift);
   const showLeaveBanner = Boolean(approvedLeaveToday && !showLiveBanner);
   const showPastUnclosedBanner = Boolean(unclosedPastShift && !showLiveBanner);
@@ -564,8 +541,8 @@ function AttendancePunchesModalContent({
   // Group or process punches into rows
   const shiftsCount = monthPunches.length;
 
-  // إنهاء الوردية الحية من البنر الرئيسي أو صف محدد في الجدول
-  const handleStopShiftForRow = async (targetPunch) => {
+  // إنهاء الوردية الحية من البنر الرئيسي أو صف محدد في الجدول عبر المسار الذري السريع (< 2KB)
+  const handleStopShiftForRow = useCallback(async (targetPunch) => {
     if (isStoppingShift) return;
     setIsStoppingShift(true);
     try {
@@ -580,7 +557,7 @@ function AttendancePunchesModalContent({
       const empActualId = String(employee.id || '');
       const empCode = employee.code ? String(employee.code) : '';
 
-      // 1. إذا كانت الوردية نشطة في activeShifts أو محرك الحضور، نحاول أولاً عبر stopShift الأساسي
+      // 1. إذا كانت الوردية نشطة في activeShifts، نحاول أولاً عبر stopShift الأساسي
       if (!isPastDate && typeof stopShift === 'function' && state.activeShifts && (state.activeShifts[employee.id] || state.activeShifts[empActualId] || (empCode && state.activeShifts[empCode]))) {
         try {
           const res = await stopShift(employee.id);
@@ -594,7 +571,7 @@ function AttendancePunchesModalContent({
         }
       }
 
-      // 2. معالجة وإنهاء الوردية المفتوحة مباشرة وتحديث shifts
+      // 2. معالجة وإنهاء الوردية المفتوحة ذرياً عبر /api/shifts/mutate
       const nowStr = new Date().toTimeString().slice(0, 5);
       const schedH = parseFloat(p?.scheduledHours || employee.workHoursPerDay || employee.workHours || 8);
       let calculatedTimeOut = nowStr;
@@ -602,7 +579,7 @@ function AttendancePunchesModalContent({
       if (p && p.timeIn && p.timeIn !== '—') {
         const [inH, inM] = String(p.timeIn || '09:00').split(':').map(Number);
         if (!isNaN(inH)) {
-          let outTotalMins = (inH * 60 + (inM || 0) + Math.round(schedH * 60)) % (24 * 60);
+          const outTotalMins = (inH * 60 + (inM || 0) + Math.round(schedH * 60)) % (24 * 60);
           const outH = Math.floor(outTotalMins / 60);
           const outM = outTotalMins % 60;
           calculatedTimeOut = `${String(outH).padStart(2, '0')}:${String(outM).padStart(2, '0')}`;
@@ -622,209 +599,166 @@ function AttendancePunchesModalContent({
       const profileHours = parseFloat(employee.workHoursPerDay || employee.workHours || 8);
       const regHours = Math.min(calcHours, profileHours);
 
-      const targetShiftId = p?.id ? String(p.id) : '';
-      let shiftUpdated = false;
+      const targetShiftId = p?.id && !String(p.id).startsWith('active_') ? String(p.id) : `shift_${empActualId}_${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      const closedShiftPatch = stampShiftDecision({
+        ...p,
+        id: targetShiftId,
+        employeeId: employee.id,
+        employeeCode: employee.code || '',
+        employeeName: employee.name || '',
+        branchId: p.branchId || employee.branchId || '',
+        branchName: p.branchName || employee.branchName || '',
+        date: p.date || todayStr,
+        timeIn: inTime,
+        timeOut: calculatedTimeOut,
+        hours: regHours,
+        netHours: calcHours,
+        actualWorkedHours: calcHours,
+        regularHours: regHours,
+        scheduledHours: schedH,
+        breakHours: bHours,
+        isLiveActive: false,
+        status: 'completed',
+        statusLabel: 'حضور مكتمل (إنهاء الإدارة)',
+        note: (p.date && p.date < todayStr) ? 'تم إغلاق الوردية السابقة واعتماد ساعاتها من الإدارة' : 'تم إنهاء الوردية واعتماد ساعات العمل من قِبل الإدارة',
+        createdAt: p.createdAt || nowIso
+      }, p, { nowIso });
 
-      let updatedShifts = (state.shifts || []).map(s => {
-        const isMatch = (targetShiftId && String(s.id) === targetShiftId) || (
-          p && (String(s.employeeId) === empActualId || (empCode && (String(s.employeeCode) === empCode || String(s.employeeId) === empCode))) &&
-          (s.date === p.date || (!s.timeOut && !s.date)) &&
-          (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive)
-        );
-        if (isMatch) {
-          shiftUpdated = true;
-          return {
-            ...s,
-            timeOut: calculatedTimeOut,
-            hours: regHours,
-            netHours: calcHours,
-            actualWorkedHours: calcHours,
-            regularHours: regHours,
-            isLiveActive: false,
-            status: 'completed',
-            statusLabel: 'حضور مكتمل (إنهاء الإدارة)',
-            note: p.date < todayStr ? 'تم إغلاق الوردية السابقة واعتماد ساعاتها من الإدارة' : 'تم إنهاء الوردية واعتماد ساعات العمل من قِبل الإدارة',
-            updatedAt: new Date().toISOString()
-          };
-        }
-        return s;
-      });
-
-      // إذا لم يكن السجل موجوداً أصلاً في state.shifts (مثلاً كان مسجلاً فقط في activeShifts) نضيفه
-      if (!shiftUpdated && p) {
-        const newClosedShift = {
-          id: p.id && !String(p.id).startsWith('active_') ? p.id : `shift_${empActualId}_${Date.now()}`,
+      const mutRes = await dispatchAtomicShiftMutation({
+        setState,
+        showToast,
+        onSyncStatusChange: (status) => {
+          setSyncStatusBadge({
+            status,
+            message: status === 'saving' ? 'جاري إنهاء الوردية...' : status === 'synced' ? 'تم التثبيت سحابياً' : status === 'queued' ? 'محفوظ محلياً (بانتظار الشبكة)' : ''
+          });
+        },
+        mutatePayload: {
+          action: 'CLOSE_LIVE_SHIFT',
           employeeId: employee.id,
           employeeCode: employee.code || '',
-          employeeName: employee.name || '',
-          branchId: p.branchId || employee.branchId || '',
-          branchName: p.branchName || employee.branchName || '',
-          date: p.date || todayStr,
-          timeIn: inTime,
-          timeOut: calculatedTimeOut,
-          hours: regHours,
-          netHours: calcHours,
-          actualWorkedHours: calcHours,
-          regularHours: regHours,
-          scheduledHours: schedH,
-          breakHours: bHours,
-          isLiveActive: false,
-          status: 'completed',
-          statusLabel: 'حضور مكتمل (إنهاء الإدارة)',
-          note: 'تم إنهاء الوردية واعتماد ساعات العمل من قِبل الإدارة',
-          createdAt: p.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        };
-        updatedShifts = [newClosedShift, ...updatedShifts];
-      }
+          shiftId: targetShiftId,
+          shiftPatch: closedShiftPatch,
+          clearActiveShift: true
+        },
+        applyOptimisticState: (prev) => {
+          const prevShifts = Array.isArray(prev.shifts) ? prev.shifts : [];
+          let found = false;
+          const nextShifts = prevShifts.map((s) => {
+            const isMatch = (targetShiftId && String(s.id) === targetShiftId) || (
+              p && (String(s.employeeId) === empActualId || (empCode && (String(s.employeeCode) === empCode || String(s.employeeId) === empCode))) &&
+              (s.date === p.date || (!s.timeOut && !s.date)) &&
+              (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive)
+            );
+            if (isMatch) {
+              found = true;
+              return { ...s, ...closedShiftPatch, id: s.id };
+            }
+            return s;
+          });
+          if (!found) {
+            nextShifts.unshift(closedShiftPatch);
+          }
 
-      // تنظيف شامل ومطلق لكافة مفاتيح الموظف في activeShifts
-      const updatedActive = { ...(state.activeShifts || {}) };
-      delete updatedActive[employee.id];
-      delete updatedActive[empActualId];
-      if (empCode) delete updatedActive[empCode];
+          const updatedActive = { ...(prev.activeShifts || {}) };
+          delete updatedActive[employee.id];
+          delete updatedActive[empActualId];
+          if (empCode) delete updatedActive[empCode];
+          Object.keys(updatedActive).forEach((k) => {
+            const v = updatedActive[k];
+            if (
+              k === empActualId ||
+              (empCode && k === empCode) ||
+              (v && (
+                String(v.employeeId) === empActualId ||
+                (empCode && (String(v.employeeId) === empCode || String(v.employeeCode) === empCode)) ||
+                (v.id && (v.id === p?.id || v.id === targetShiftId)) ||
+                (v.shiftId && (v.shiftId === p?.id || v.shiftId === targetShiftId)) ||
+                (v.date === p?.date && (String(v.employeeId) === empActualId || String(v.employeeCode) === empCode))
+              ))
+            ) {
+              delete updatedActive[k];
+            }
+          });
 
-      Object.keys(updatedActive).forEach((k) => {
-        const v = updatedActive[k];
-        if (
-          k === empActualId ||
-          (empCode && k === empCode) ||
-          (v && (
-            String(v.employeeId) === empActualId ||
-            (empCode && (String(v.employeeId) === empCode || String(v.employeeCode) === empCode)) ||
-            (v.id && (v.id === p?.id || v.id === targetShiftId)) ||
-            (v.shiftId && (v.shiftId === p?.id || v.shiftId === targetShiftId)) ||
-            (v.date === p?.date && (String(v.employeeId) === empActualId || String(v.employeeCode) === empCode))
-          ))
-        ) {
-          delete updatedActive[k];
+          const endedEmpIds = Array.from(new Set([
+            ...(prev._endedShiftEmpIds || []),
+            employee.id,
+            empActualId,
+            empCode
+          ].filter(Boolean)));
+
+          return {
+            ...prev,
+            shifts: nextShifts,
+            activeShifts: updatedActive,
+            _endedShiftEmpIds: endedEmpIds
+          };
         }
       });
 
-      const endedEmpIds = Array.from(new Set([
-        ...(state._endedShiftEmpIds || []),
-        employee.id,
-        empActualId,
-        empCode
-      ].filter(Boolean)));
-
-      const nextState = {
-        ...state,
-        shifts: updatedShifts,
-        activeShifts: updatedActive,
-        _endedShiftEmpIds: endedEmpIds
-      };
-
-      // تحديث فوري للحالة المحلية لتختفي شارة الوردية فوراً
-      if (typeof setState === 'function') {
-        setState(nextState);
+      if (mutRes.ok) {
+        showToast?.(mutRes.mode === 'offline_queued'
+          ? '📴 تم إنهاء الوردية محلياً وسيتم التثبيت السحابي تلقائياً'
+          : '⏹ تم إنهاء وردية الموظف بنجاح وتسجيل وقت الانصراف');
       }
-
-      // دفع ذري موحد للحزم إلى السيرفر دفعة واحدة عبر apiSaveSettingsSlice (< 15ms)
-      saveStateLocally(nextState).catch(() => { });
-      broadcastStateChange(nextState);
-
-      try {
-        await apiSaveSettingsSlice({
-          activeShifts: updatedActive,
-          shifts: updatedShifts,
-          _endedShiftEmpIds: endedEmpIds
-        });
-      } catch (sliceErr) {
-        console.warn('[AttendancePunchesModal] Batch slice save fallback:', sliceErr);
-        if (typeof saveState === 'function') {
-          saveState(nextState, { entityType: 'activeShifts' }).catch(() => { });
-        }
-      }
-
-      showToast?.('⏹ تم إنهاء وردية الموظف بنجاح وتسجيل وقت الانصراف');
     } catch (err) {
       console.error('Error ending shift from modal:', err);
       showToast?.('❌ حدث خطأ أثناء إنهاء الوردية');
     } finally {
       setIsStoppingShift(false);
     }
-  };
+  }, [isStoppingShift, unclosedLiveShift, unclosedPastShift, livePunch, employee, stopShift, state.activeShifts, setState, showToast]);
 
-  const handleStopLiveShift = () => handleStopShiftForRow(unclosedLiveShift || livePunch || unclosedPastShift);
-  const manualCount = getEmployeeManualPunchesCount(employee.id, state, activePeriodFilter);
-
-  const totalBreakHours = monthPunches
-    .reduce((acc, p) => acc + (parseFloat(p.breakHours) || 0), 0)
-    .toFixed(2);
-
-  const getApprovedOtHours = (p) => {
-    if (!p) return 0;
-    const m = getShiftHoursMetrics(p, state);
-    return m.isOvertimeApproved ? m.overtimeHours : 0;
-  };
-
-  const totalRegularHours = monthPunches
-    .reduce((acc, p) => acc + (getEffectiveShiftHours(p, state) || 0), 0);
-
-  const totalApprovedOtHours = monthPunches
-    .reduce((acc, p) => acc + (getShiftHoursMetrics(p, state).isOvertimeApproved ? getShiftHoursMetrics(p, state).overtimeHours : 0), 0);
-
-  const totalPendingOtHours = monthPunches
-    .reduce((acc, p) => {
-      const m = getShiftHoursMetrics(p, state);
-      return acc + (m.overtimeStatus === 'pending' ? m.overtimeHours : 0);
-    }, 0);
-
-  // احتساب الإجازات مدفوعة الأجر من الخط الزمني لضمان تطابق سجل البصمات مع كشوف الرواتب بنسبة 100%
-  const timelinePaidLeaves = useMemo(() => {
-    return (displayedTimeline || []).filter(
-      (p) => p && p.recordType === 'leave' && !p.isUnpaid && (parseFloat(p.hours || p.regularHours || p.payableHours) > 0)
-    );
-  }, [displayedTimeline]);
-  const totalPaidLeaveDaysCount = timelinePaidLeaves.length;
-  const totalPaidLeaveHours = useMemo(() => {
-    return timelinePaidLeaves.reduce((acc, p) => acc + (parseFloat(p.hours || p.regularHours || p.payableHours) || 0), 0);
-  }, [timelinePaidLeaves]);
-
-  const effectiveTotalRegularHours = totalRegularHours + totalPaidLeaveHours;
-  const effectiveTotalWorkHours = (effectiveTotalRegularHours + totalApprovedOtHours).toFixed(2);
-  const totalWorkHours = effectiveTotalWorkHours;
+  const handleStopLiveShift = useCallback(() => handleStopShiftForRow(unclosedLiveShift || livePunch || unclosedPastShift), [handleStopShiftForRow, unclosedLiveShift, livePunch, unclosedPastShift]);
 
   const branches = state?.branches || [];
-  const getBranchName = (bId) => {
-    if (!bId) return '';
-    const b = branches.find(br => isBranchMatch(bId, br));
-    return b ? b.name : `فرع ${bId}`;
-  };
+  const getBranchName = useCallback((bId) => {
+    return resolveBranchNameFast(bId, empPartition?.branchesByKey);
+  }, [empPartition?.branchesByKey]);
 
-  // حصر كافة فروع الموظف سواء المعينة في ملفه أو التي سجل بها ورديات وبصمات
-  const employeeBranchesList = (() => {
+  const getBranchRate = useCallback((branchId, dateStr = null) => {
+    return getAuthoritativeRateFast(employee, branchId, stateWithPartition, dateStr);
+  }, [employee, stateWithPartition]);
+
+  // حصر كافة فروع الموظف داخل useMemo بدلاً من إعادة البناء في كل Render
+  const employeeBranchesList = useMemo(() => {
     const map = new Map();
-    // 1. من تفاصيل الفروع المتعددة
-    (employee?.branchesDetails || []).forEach(bd => {
-      const bObj = (branches || []).find(b => isBranchMatch(bd.branchId, b));
+    const branchesByKey = empPartition?.branchesByKey;
+    const findBrFast = (ref) => {
+      if (!ref) return null;
+      return branchesByKey?.get(String(ref)) || branches.find((b) => isBranchMatch(ref, b)) || null;
+    };
+
+    (employee?.branchesDetails || []).forEach((bd) => {
+      const bObj = findBrFast(bd.branchId);
       const bId = bObj ? bObj.id : bd.branchId;
       const bName = bObj ? bObj.name : (bd.branchName || `فرع ${bId}`);
       if (bId) map.set(String(bId), { branchId: bId, branchName: bName, ...bd });
     });
-    // 2. من مصفوفة الفروع المصرح بها
-    (employee?.branches || []).forEach(bId => {
-      const bObj = (branches || []).find(b => isBranchMatch(bId, b));
+
+    (employee?.branches || []).forEach((bId) => {
+      const bObj = findBrFast(bId);
       const resolvedId = bObj ? bObj.id : bId;
       const bName = bObj ? bObj.name : `فرع ${resolvedId}`;
       if (resolvedId && !map.has(String(resolvedId))) {
         map.set(String(resolvedId), { branchId: resolvedId, branchName: bName });
       }
     });
-    // 3. الفرع الأساسي أو فرع الموظف
+
     const baseBranchId = employee?.primaryBranchId || employee?.branchId;
     if (baseBranchId) {
-      const bObj = (branches || []).find(b => isBranchMatch(baseBranchId, b));
+      const bObj = findBrFast(baseBranchId);
       const resolvedId = bObj ? bObj.id : baseBranchId;
       if (resolvedId && !map.has(String(resolvedId))) {
         map.set(String(resolvedId), { branchId: resolvedId, branchName: bObj ? bObj.name : `فرع ${resolvedId}` });
       }
     }
-    // 4. أي فروع سجل بها ورديات أو بصمات خلال الشهر
-    (monthPunches || []).forEach(p => {
+
+    (monthPunches || []).forEach((p) => {
       if (p.branchId || p.branchName) {
-        const bObj = (branches || []).find(b => isBranchMatch(p.branchId, b) || (p.branchName && isBranchMatch(p.branchName, b)));
+        const bObj = findBrFast(p.branchId) || (p.branchName ? (branchesByKey?.get(`name:${String(p.branchName).trim().toLowerCase()}`) || branches.find((b) => isBranchMatch(p.branchName, b))) : null);
         const resolvedId = bObj ? bObj.id : (p.branchId || p.branchName);
         const bName = bObj ? bObj.name : (p.branchName || `فرع ${resolvedId}`);
         if (resolvedId && !map.has(String(resolvedId))) {
@@ -833,15 +767,11 @@ function AttendancePunchesModalContent({
       }
     });
 
-    // 5. فروع الانتداب للموظف خلال الفترة المعروضة
-    (state?.secondments || []).forEach(sec => {
+    (empPartition?.empSecondments || []).forEach((sec) => {
       if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return;
-      const isEmp = (String(sec.employeeId) === String(employee.id) || (employee.code && String(sec.employeeCode) === String(employee.code)));
-      if (!isEmp) return;
       if (sec.status !== 'ACTIVE' && sec.status !== 'RECALLED' && sec.status !== 'EXPIRED') return;
 
-      // فحص تقاطع الانتداب مع الشهر / الدورة المعروضة
-      if (modalCycleRange && (sec.status === 'EXPIRED' || sec.status === 'RECALLED')) {
+      if (modalCycleRange) {
         const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
         const effEnd = sec.endDate || (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
         const overlaps = (!modalCycleRange.startDate || effEnd >= modalCycleRange.startDate) && (!modalCycleRange.endDate || sDate <= modalCycleRange.endDate);
@@ -850,7 +780,7 @@ function AttendancePunchesModalContent({
 
       const targetBId = sec.targetBranchId;
       if (!targetBId) return;
-      const bObj = (branches || []).find(b => isBranchMatch(targetBId, b));
+      const bObj = findBrFast(targetBId);
       const resolvedId = bObj ? bObj.id : targetBId;
       const bName = bObj ? bObj.name : (sec.targetBranchName || `فرع ${resolvedId}`);
       const secAllow = parseFloat(sec.secondmentAllowance || sec.allowance) || 0;
@@ -861,6 +791,8 @@ function AttendancePunchesModalContent({
           isSecondment: true,
           secondmentId: sec.id,
           secondmentAllowance: secAllow,
+          secStartDate: sec.startDate ? String(sec.startDate).slice(0, 10) : null,
+          secEndDate: sec.endDate ? String(sec.endDate).slice(0, 10) : null,
           monthlyHourlyRate: sec.monthlyHourlyRate,
           hourlyRate: sec.hourlyRate
         });
@@ -878,7 +810,7 @@ function AttendancePunchesModalContent({
     });
 
     return Array.from(map.values());
-  })();
+  }, [employee, branches, empPartition, monthPunches, modalCycleRange]);
 
   const isMultiBranch = Boolean(
     employeeBranchesList.length > 1 ||
@@ -887,37 +819,89 @@ function AttendancePunchesModalContent({
     (employee.branches && employee.branches.length > 1)
   );
 
-  const employeeBranchName = isMultiBranch
-    ? employeeBranchesList.map(bd => bd.branchName || getBranchName(bd.branchId)).filter(Boolean).join(' + ')
-    : (getBranchName(employee.branchId || employee.branchesDetails?.[0]?.branchId) || employee.branchName || employee.branch || 'الفرع الرئيسي');
+  const employeeBranchName = useMemo(() => {
+    return isMultiBranch
+      ? employeeBranchesList.map((bd) => bd.branchName || getBranchName(bd.branchId)).filter(Boolean).join(' + ')
+      : (getBranchName(employee.branchId || employee.branchesDetails?.[0]?.branchId) || employee.branchName || employee.branch || 'الفرع الرئيسي');
+  }, [isMultiBranch, employeeBranchesList, getBranchName, employee]);
 
-  // المرجع الحسابي الدقيق لأجر الساعة بالفرع مع دعم الانتدابات ومعيار الـ /26
-  const getBranchRate = (branchId, dateStr = null) => {
-    if (!branchId) return 0;
-    // استخدام getAuthoritativeEmployeeRates المعتمدة مركزياً لضمان التطابق التام 100%
-    const rates = getAuthoritativeEmployeeRates(employee, branchId, state, dateStr);
-    return rates?.hourlyRate || 0;
-  };
+  // احتساب الإجازات مدفوعة الأجر وملخصات الشهر في تمريرة واحدة (Single-Pass useMemo)
+  const timelinePaidLeaves = useMemo(() => {
+    return (displayedTimeline || []).filter(
+      (p) => p && p.recordType === 'leave' && !p.isUnpaid && (parseFloat(p.hours || p.regularHours || p.payableHours) > 0)
+    );
+  }, [displayedTimeline]);
 
-  const totalPaidLeaveEarnings = timelinePaidLeaves.reduce((acc, p) => {
-    const pHrs = parseFloat(p.hours || p.regularHours || p.payableHours) || 0;
-    const rate = getBranchRate(p.branchId || employee.branchId, p.date);
-    return acc + (pHrs * rate);
-  }, 0);
+  const totalsVM = useMemo(() => {
+    let breakSum = 0;
+    let regularSum = 0;
+    let approvedOtSum = 0;
+    let pendingOtSum = 0;
+    let shiftsEarnedSum = 0;
 
-  const totalShiftsEarned = monthPunches
-    .reduce((acc, p) => {
+    for (let i = 0; i < monthPunches.length; i++) {
+      const p = monthPunches[i];
+      if (!p) continue;
+      breakSum += parseFloat(p.breakHours) || 0;
+      const m = getShiftHoursMetrics(p, stateWithPartition);
+      const netH = getEffectiveShiftHours(p, stateWithPartition) || 0;
+      regularSum += netH;
+      const otH = m.isOvertimeApproved ? m.overtimeHours : 0;
+      approvedOtSum += otH;
+      if (m.overtimeStatus === 'pending') {
+        pendingOtSum += m.overtimeHours || 0;
+      }
       const isRej = p.isRejectedPhoto || p.status === 'rejected_photo' || (typeof p.statusLabel === 'string' && p.statusLabel.includes('رفض الصورة'));
-      if (isRej) return acc;
-      const netH = getEffectiveShiftHours(p, state);
-      const otH = getApprovedOtHours(p);
-      const rate = getBranchRate(p.branchId || employee.branchId, p.date);
-      return acc + ((netH + otH) * rate);
-    }, 0);
+      if (!isRej) {
+        const rate = getBranchRate(p.branchId || employee.branchId, p.date);
+        shiftsEarnedSum += (netH + otH) * rate;
+      }
+    }
 
-  const totalEarned = (totalShiftsEarned + totalPaidLeaveEarnings).toFixed(2);
+    let paidLeaveHrsSum = 0;
+    let paidLeaveEarnSum = 0;
+    for (let i = 0; i < timelinePaidLeaves.length; i++) {
+      const p = timelinePaidLeaves[i];
+      const pHrs = parseFloat(p.hours || p.regularHours || p.payableHours) || 0;
+      paidLeaveHrsSum += pHrs;
+      paidLeaveEarnSum += pHrs * getBranchRate(p.branchId || employee.branchId, p.date);
+    }
 
-  const handleOpenAddPunch = (initialDate = null, initialBranchId = null, initialTimeIn = null, initialTimeOut = null) => {
+    const effRegular = regularSum + paidLeaveHrsSum;
+    const effTotalWork = (effRegular + approvedOtSum).toFixed(2);
+    const totalEarnedStr = (shiftsEarnedSum + paidLeaveEarnSum).toFixed(2);
+    const mCount = getEmployeeManualPunchesCount(employee.id, stateWithPartition, activePeriodFilter);
+
+    return {
+      manualCount: mCount,
+      totalBreakHours: breakSum.toFixed(2),
+      totalRegularHours: regularSum,
+      totalApprovedOtHours: approvedOtSum,
+      totalPendingOtHours: pendingOtSum,
+      totalPaidLeaveDaysCount: timelinePaidLeaves.length,
+      totalPaidLeaveHours: paidLeaveHrsSum,
+      totalPaidLeaveEarnings: paidLeaveEarnSum,
+      effectiveTotalRegularHours: effRegular,
+      effectiveTotalWorkHours: effTotalWork,
+      totalEarned: totalEarnedStr
+    };
+  }, [monthPunches, timelinePaidLeaves, stateWithPartition, employee.id, employee.branchId, activePeriodFilter, getBranchRate]);
+
+  const {
+    manualCount,
+    totalBreakHours,
+    totalRegularHours,
+    totalApprovedOtHours,
+    totalPendingOtHours,
+    totalPaidLeaveDaysCount,
+    totalPaidLeaveHours,
+    totalPaidLeaveEarnings,
+    effectiveTotalRegularHours,
+    effectiveTotalWorkHours,
+    totalEarned
+  } = totalsVM;
+
+  const handleOpenAddPunch = useCallback((initialDate = null, initialBranchId = null, initialTimeIn = null, initialTimeOut = null) => {
     setIsAddingNewPunch(true);
     setEditingPunch({ id: `new_${Date.now()}` });
     const safeDate = (typeof initialDate === 'string' && initialDate.length >= 10)
@@ -926,7 +910,7 @@ function AttendancePunchesModalContent({
     setEditDate(safeDate);
 
     // استخراج مواعيد الوردية المجدولة بالروستر لهذا اليوم تلقائياً إن وُجدت
-    const daySched = getEmployeeDaySchedule(employee.id, safeDate, state);
+    const daySched = getEmployeeDaySchedule(employee.id, safeDate, stateWithPartition, initialBranchId || null);
     const hasSched = daySched && daySched.type !== 'off' && daySched.start && daySched.end;
     const defaultIn = initialTimeIn || (hasSched ? daySched.start : '09:00');
     const defaultOut = initialTimeOut || (hasSched ? daySched.end : '17:00');
@@ -941,9 +925,9 @@ function AttendancePunchesModalContent({
     setEditNotes('');
     setEditApproveOvertime(true);
     setEditDecouplePriorDayRequests(true);
-  };
+  }, [employee.id, employee.branchId, employee.branchesDetails, stateWithPartition]);
 
-  const handleOpenEdit = (punch) => {
+  const handleOpenEdit = useCallback((punch) => {
     if (!punch) return;
     setIsAddingNewPunch(false);
     setEditingPunch(punch);
@@ -973,29 +957,79 @@ function AttendancePunchesModalContent({
     // عند تعديل البصمة بواسطة الإدارة العليا، يتم تفعيل اعتماد الساعات الإضافية وفك الارتباط تلقائياً
     setEditApproveOvertime(true);
     setEditDecouplePriorDayRequests(true);
-  };
+  }, [employee.branchId, employee.branchesDetails]);
 
-  // ⚡ إعادة احتساب ومطابقة البصمات مع الجدول الشهري وتحديث الساعات الإضافية وإلغاء جزاءات التأخير تلقائياً
-  const handleSyncAndRecalculateWithRoster = async () => {
+  const handleSyncStatusUpdate = useCallback((status) => {
+    setSyncStatusBadge({
+      status,
+      message: status === 'saving'
+        ? '⏳ جاري التثبيت...'
+        : status === 'synced'
+          ? '🟢 متزامن سحابياً'
+          : status === 'queued'
+            ? '📴 محفوظ محلياً — بانتظار الشبكة'
+            : status === 'rejected'
+              ? '⚠️ تم التراجع عن التعديل'
+              : ''
+    });
+  }, []);
+
+  // ⚡ إعادة احتساب ومطابقة البصمات مع الجدول الشهري عبر المسار الذري المعزول للموظف
+  const handleSyncAndRecalculateWithRoster = useCallback(async () => {
     try {
+      const empIdStr = String(employee.id || '');
+      const empCodeStr = employee.code ? String(employee.code) : '';
+      const isEmpMatch = (it) => it && (
+        String(it.employeeId) === empIdStr ||
+        (empCodeStr && (String(it.employeeCode) === empCodeStr || String(it.employeeId) === empCodeStr))
+      );
+
       const { updatedState: reconState, summary: reconSummary } = reconcileEmployeeScheduleOrPunchChange({
         employeeId: employee.id,
-        state,
+        state: stateWithPartition,
         options: { reason: 'مطابقة وإعادة احتساب مع الجدول الشهري المعتمد' }
       });
 
-      setState?.(reconState);
-      if (saveState) await saveState(reconState);
+      const empUpdatedShifts = (reconState.shifts || []).filter(isEmpMatch);
+      const empUpdatedIncidents = (reconState.lateIncidents || []).filter(isEmpMatch);
+      const empUpdatedRequests = (reconState.requests || []).filter(isEmpMatch);
 
-      const waivedMsg = reconSummary?.waivedDeductionMinutes > 0
-        ? ` وتم إلغاء جزاء تأخير (${reconSummary.waivedDeductionMinutes} دقيقة - ${reconSummary.waivedAmount} ج.م)`
-        : '';
-      showToast?.(`✅ تمت مطابقة البصمات مع الجدول الشهري وتحديث الساعات الإضافية بنجاح!${waivedMsg}`);
+      const mutRes = await dispatchAtomicShiftMutation({
+        setState,
+        showToast,
+        onSyncStatusChange: handleSyncStatusUpdate,
+        mutatePayload: {
+          action: 'RECONCILE_EMPLOYEE_SHIFTS',
+          employeeId: employee.id,
+          employeeCode: employee.code || '',
+          updatedEmployeeShifts: empUpdatedShifts,
+          updatedEmployeeIncidents: empUpdatedIncidents,
+          updatedEmployeeRequests: empUpdatedRequests
+        },
+        applyOptimisticState: (prev) => {
+          const otherShifts = (prev.shifts || []).filter((s) => !isEmpMatch(s));
+          const otherIncs = (prev.lateIncidents || []).filter((i) => !isEmpMatch(i));
+          const otherReqs = (prev.requests || []).filter((r) => !isEmpMatch(r));
+          return {
+            ...prev,
+            shifts: [...empUpdatedShifts, ...otherShifts],
+            lateIncidents: [...empUpdatedIncidents, ...otherIncs],
+            requests: [...empUpdatedRequests, ...otherReqs]
+          };
+        }
+      });
+
+      if (mutRes.ok) {
+        const waivedMsg = reconSummary?.waivedDeductionMinutes > 0
+          ? ` وتم إلغاء جزاء تأخير (${reconSummary.waivedDeductionMinutes} دقيقة - ${reconSummary.waivedAmount} ج.م)`
+          : '';
+        showToast?.(`✅ تمت مطابقة البصمات مع الجدول الشهري وتحديث الساعات الإضافية بنجاح!${waivedMsg}`);
+      }
     } catch (err) {
       console.error('Error recalculating shifts:', err);
       showToast?.('❌ حدث خطأ أثناء إعادة احتساب السجلات');
     }
-  };
+  }, [employee.id, employee.code, stateWithPartition, setState, showToast, handleSyncStatusUpdate]);
 
   // ⚡ المحرك التفاعلي للمعاينة اللحظية لاحتساب ساعات العمل والإضافي في نافذة التعديل/التسجيل اليدوي
   const editPreviewMetrics = useMemo(() => {
@@ -1016,26 +1050,40 @@ function AttendancePunchesModalContent({
     const bH = Math.max(0, parseFloat(editBreakHours) || 0);
     const actualWorked = Math.max(0, Math.round((diff - bH) * 100) / 100);
 
-    const daySched = getEmployeeDaySchedule(employee.id, editDate, state);
-    const profileHours = parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
+    const targetBranchId = editBranchId || editingPunch?.branchId || null;
+    const daySched = getEmployeeDaySchedule(employee.id, editDate, stateWithPartition, targetBranchId);
+    let branchProfHours = null;
+    const empBranchPool = [
+      ...(Array.isArray(employee.branchesDetails) ? employee.branchesDetails : []),
+      ...(Array.isArray(employee.archivedBranchesDetails) ? employee.archivedBranchesDetails : [])
+    ];
+    if (targetBranchId && empBranchPool.length > 0) {
+      const bMatch = empBranchPool.find(b => b && String(b.branchId || b.id) === String(targetBranchId));
+      if (bMatch && bMatch.workHoursPerDay) branchProfHours = parseFloat(bMatch.workHoursPerDay);
+    }
+    const profileHours = branchProfHours || parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
     let scheduledHours = profileHours;
 
     const isFlexEmp = employee.noMonthlySchedule || employee.isVariableHours || employee.variableHours || employee.hasNoRoster || employee.scheduleType === 'flexible' || employee.scheduleType === 'variable';
-    const activeRoster = !isFlexEmp ? findEmployeeRoster(employee.id, editDate, state) : null;
-    const hasApprovedRoster = !isFlexEmp && Boolean(activeRoster && (activeRoster.status === 'approved' || activeRoster.adminApproved === true || activeRoster.isApproved === true));
+    const activeRoster = !isFlexEmp ? findEmployeeRoster(employee.id, editDate, stateWithPartition, targetBranchId) : null;
+    const hasApprovedRoster = !isFlexEmp && Boolean(activeRoster && !activeRoster.isFallback && (activeRoster.status === 'approved' || activeRoster.adminApproved === true || activeRoster.isApproved === true));
 
     let regular = actualWorked;
     let overtime = 0;
     const isOvernight = (outH < inH) || (outH === inH && outM < inM);
 
-    if (hasApprovedRoster && daySched && (daySched.type === 'off' || daySched.isOff)) {
+    if (hasApprovedRoster && daySched && (daySched.type === 'no_shift' || daySched.isNoShift) && !daySched.isOtherBranchShift) {
+      regular = actualWorked;
+      overtime = 0;
+      scheduledHours = 0;
+    } else if (hasApprovedRoster && daySched && (daySched.type === 'off' || daySched.isOff) && !daySched.isOtherBranchShift) {
       regular = 0;
       overtime = actualWorked;
       scheduledHours = 0;
-    } else if (hasApprovedRoster && daySched && daySched.start && daySched.end && daySched.type !== 'off' && editTimeIn && editTimeOut) {
+    } else if (hasApprovedRoster && daySched && !daySched.isOtherBranchShift && daySched.start && daySched.end && daySched.type !== 'off' && editTimeIn && editTimeOut) {
       const [sH, sM] = daySched.start.split(':').map(Number);
-      let [eH, eM] = daySched.end.split(':').map(Number);
-      let schedStartMins = sH * 60 + (sM || 0);
+      const [eH, eM] = daySched.end.split(':').map(Number);
+      const schedStartMins = sH * 60 + (sM || 0);
       let schedEndMins = eH * 60 + (eM || 0);
       if (schedEndMins <= schedStartMins) schedEndMins += 24 * 60;
       scheduledHours = Math.round(((schedEndMins - schedStartMins) / 60) * 100) / 100;
@@ -1068,7 +1116,7 @@ function AttendancePunchesModalContent({
       isOvernight,
       hasApprovedRoster
     };
-  }, [editingPunch, editTimeIn, editTimeOut, editBreakHours, editDate, employee, state]);
+  }, [editingPunch, editTimeIn, editTimeOut, editBreakHours, editDate, editBranchId, employee, stateWithPartition]);
 
   // 🛡️ فحص التعارض والتنقل اللحظي بين الفروع (Live Conflict & Transit Buffer Guard)
   const liveConflictResult = useMemo(() => {
@@ -1077,31 +1125,30 @@ function AttendancePunchesModalContent({
       employeeId: employee?.id,
       employeeCode: employee?.code,
       branchId: editBranchId || employee?.branchId,
-      branchName: (state.branches || []).find(b => isBranchMatch(editBranchId, b))?.name,
+      branchName: getBranchName(editBranchId),
       date: editDate,
       timeIn: editTimeIn,
       timeOut: editTimeOut,
       excludeShiftId: isAddingNewPunch ? null : editingPunch?.id,
-      shifts: state.shifts || [],
+      shifts: empPartition?.empShiftsAll || state.shifts || [],
       branches: state.branches || []
     });
-  }, [editingPunch, editDate, editTimeIn, editTimeOut, editBranchId, employee, state, isAddingNewPunch]);
+  }, [editingPunch, editDate, editTimeIn, editTimeOut, editBranchId, employee, getBranchName, empPartition, state.shifts, state.branches, isAddingNewPunch]);
 
   const handleSaveEdit = async (e) => {
     e.preventDefault();
     if (!editingPunch) return;
 
-    // 0ms التحقق الاحترافي الفوري من عدم تكرار الوردية لنفس الفرع ومنع التداخل الزمني مع أي وردية أخرى
     const conflictResult = checkShiftConflicts({
       employeeId: employee.id,
       employeeCode: employee.code,
       branchId: editBranchId || employee.branchId,
-      branchName: (state.branches || []).find(b => isBranchMatch(editBranchId, b))?.name,
+      branchName: getBranchName(editBranchId),
       date: editDate,
       timeIn: editTimeIn,
       timeOut: editTimeOut,
       excludeShiftId: isAddingNewPunch ? null : editingPunch?.id,
-      shifts: state.shifts || [],
+      shifts: empPartition?.empShiftsAll || state.shifts || [],
       branches: state.branches || []
     });
 
@@ -1110,7 +1157,6 @@ function AttendancePunchesModalContent({
       return;
     }
 
-    // إغلاق فوري وقفل لنافذة تسجيل/تعديل البصمة بعد التأكد من عدم وجود تعارض
     const snapIsAdding = Boolean(isAddingNewPunch);
     const snapEditingPunch = { ...editingPunch };
     const snapDate = editDate;
@@ -1145,26 +1191,38 @@ function AttendancePunchesModalContent({
       const bH = parseFloat(snapBreakHours) || 0;
       const calculatedHours = Math.max(0, Math.round((diff - bH) * 100) / 100);
 
-      const daySched = getEmployeeDaySchedule(employee.id, snapDate, state);
-      const profileHours = parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
+      const daySched = getEmployeeDaySchedule(employee.id, snapDate, stateWithPartition, snapBranchId || null);
+      let snapBranchProfHours = null;
+      const snapBranchPool = [
+        ...(Array.isArray(employee.branchesDetails) ? employee.branchesDetails : []),
+        ...(Array.isArray(employee.archivedBranchesDetails) ? employee.archivedBranchesDetails : [])
+      ];
+      if (snapBranchId && snapBranchPool.length > 0) {
+        const bMatch = snapBranchPool.find(b => b && String(b.branchId || b.id) === String(snapBranchId));
+        if (bMatch && bMatch.workHoursPerDay) snapBranchProfHours = parseFloat(bMatch.workHoursPerDay);
+      }
+      const profileHours = snapBranchProfHours || parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
       let scheduledShiftHours = profileHours;
 
       const isFlexEmp = employee.noMonthlySchedule || employee.isVariableHours || employee.variableHours || employee.hasNoRoster || employee.scheduleType === 'flexible' || employee.scheduleType === 'variable';
-      const activeRoster = !isFlexEmp ? findEmployeeRoster(employee.id, snapDate, state) : null;
-      const hasApprovedRoster = !isFlexEmp && Boolean(activeRoster && (activeRoster.status === 'approved' || activeRoster.adminApproved === true || activeRoster.isApproved === true));
+      const activeRoster = !isFlexEmp ? findEmployeeRoster(employee.id, snapDate, stateWithPartition, snapBranchId || null) : null;
+      const hasApprovedRoster = !isFlexEmp && Boolean(activeRoster && !activeRoster.isFallback && (activeRoster.status === 'approved' || activeRoster.adminApproved === true || activeRoster.isApproved === true));
 
       let regularHours = calculatedHours;
       let overtimeHours = 0;
 
-      // ── الحالة الأولى: الموظفون الذين لديهم جدول شهري معتمد (حصراً) ──
-      if (hasApprovedRoster && daySched && (daySched.type === 'off' || daySched.isOff)) {
+      if (hasApprovedRoster && daySched && (daySched.type === 'no_shift' || daySched.isNoShift) && !daySched.isOtherBranchShift) {
+        regularHours = calculatedHours;
+        overtimeHours = 0;
+        scheduledShiftHours = 0;
+      } else if (hasApprovedRoster && daySched && (daySched.type === 'off' || daySched.isOff) && !daySched.isOtherBranchShift) {
         regularHours = 0;
         overtimeHours = calculatedHours;
         scheduledShiftHours = 0;
-      } else if (hasApprovedRoster && daySched && daySched.start && daySched.end && daySched.type !== 'off' && snapTimeIn && snapTimeOut) {
+      } else if (hasApprovedRoster && daySched && !daySched.isOtherBranchShift && daySched.start && daySched.end && daySched.type !== 'off' && snapTimeIn && snapTimeOut) {
         const [sH, sM] = daySched.start.split(':').map(Number);
-        let [eH, eM] = daySched.end.split(':').map(Number);
-        let schedStartMins = sH * 60 + (sM || 0);
+        const [eH, eM] = daySched.end.split(':').map(Number);
+        const schedStartMins = sH * 60 + (sM || 0);
         let schedEndMins = eH * 60 + (eM || 0);
         if (schedEndMins <= schedStartMins) schedEndMins += 24 * 60;
         scheduledShiftHours = Math.round(((schedEndMins - schedStartMins) / 60) * 100) / 100;
@@ -1177,9 +1235,7 @@ function AttendancePunchesModalContent({
           regularHours = calculatedHours;
           overtimeHours = 0;
         }
-      }
-      // ── الحالة الثانية: الموظفون الذين ليس لديهم جدول شهري معتمد / دوام حر ──
-      else {
+      } else {
         if (calculatedHours > profileHours) {
           regularHours = profileHours;
           overtimeHours = Math.round((calculatedHours - profileHours) * 100) / 100;
@@ -1196,10 +1252,8 @@ function AttendancePunchesModalContent({
       const canonicalBranchId = editedBObj ? editedBObj.id : (snapBranchId || employee.branchId || '');
       const canonicalBranchName = editedBObj ? editedBObj.name : getBranchName(canonicalBranchId);
 
-      // التقاط الحالة السابقة للبصمة قبل التعديل لتوثيق الفروق وسجل الإجراءات بدقة
       const prevIn = snapEditingPunch.timeIn || '—';
       const prevOut = snapEditingPunch.timeOut || '—';
-      const prevWorked = parseFloat(snapEditingPunch.actualWorkedHours || snapEditingPunch.hours || snapEditingPunch.netHours || 0);
       const prevOt = parseFloat(snapEditingPunch.overtimeHours || 0);
       const wasOtRejected = Boolean(
         snapEditingPunch.overtimeStatus === 'rejected' ||
@@ -1207,13 +1261,12 @@ function AttendancePunchesModalContent({
         (typeof snapEditingPunch.statusLabel === 'string' && snapEditingPunch.statusLabel.includes('إضافي مرفوض'))
       );
 
-      // صياغة الختم الزمني للتدقيق باللغة العربية
       const now = new Date();
+      const nowIso = now.toISOString();
       const timeStr = now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true });
       const dateFormatted = now.toLocaleDateString('ar-EG', { year: 'numeric', month: '2-digit', day: '2-digit' });
       const timestampTag = `[${dateFormatted} ${timeStr}]`;
 
-      // تنظيف أي ملاحظات يدوية مدخلة من نصوص الرفض السابقة
       const cleanInputNotes = (snapNotes || '')
         .replace(/❌\s*(تم رفض الساعات الإضافية|إضافي مرفوض)[^|]*/g, '')
         .replace(/\|\s*\|/g, '|')
@@ -1243,62 +1296,54 @@ function AttendancePunchesModalContent({
       noteParts.push(auditText);
       const combinedNote = noteParts.join(' | ');
 
-      let updatedShifts;
-      let finalSavedShiftId = '';
-
-      if (snapIsAdding) {
-        finalSavedShiftId = `punch_manual_${Date.now()}`;
-
-        const newShiftPayload = {
-          id: finalSavedShiftId,
-          employeeId: employee.id,
-          employeeCode: employee.code || '',
-          employeeName: employee.name || '',
-          branchId: canonicalBranchId,
-          branchName: canonicalBranchName,
-          date: snapDate,
-          timeIn: snapTimeIn,
-          timeOut: snapTimeOut,
-          breakHours: bH,
-          hours: isOtApproved ? calculatedHours : regularHours,
-          workHours: isOtApproved ? calculatedHours : regularHours,
-          regularHours: regularHours,
-          scheduledHours: scheduledShiftHours,
-          actualWorkedHours: calculatedHours,
-          netHours: calculatedHours,
-          grossHours: Math.round(diff * 100) / 100,
-          overtimeHours: overtimeHours,
-          overtimeStatus: otStatus,
-          isOvertimeApproved: isOtApproved,
-          rejectedOvertime: false,
-          rejectedBy: null,
-          rejectedAt: null,
-          isManual: true,
-          manualPunch: true,
-          createdBy: 'admin',
-          creatorRole: 'admin',
-          isAdminCreated: true,
-          adminApproved: true,
-          unlinkPriorRequests: snapDecouplePrior,
-          decoupledDay: snapDecouplePrior,
-          ignorePermissions: snapDecouplePrior,
-          hasApprovedPermission: snapDecouplePrior ? false : undefined,
-          permissionHours: 0,
-          isOvernight: (outH < inH) || (outH === inH && outM < inM),
-          statusLabel: overtimeHours > 0 ? (isOtApproved ? 'تسجيل يدوي (مع إضافي معتمد)' : 'تسجيل يدوي (إضافي قيد المراجعة)') : 'تسجيل يدوي من الإدارة',
-          note: combinedNote,
-          notes: combinedNote,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        };
-
-        updatedShifts = [newShiftPayload, ...(state.shifts || [])];
-      } else {
-        finalSavedShiftId = String(snapEditingPunch.id);
-        updatedShifts = (state.shifts || []).map((s) => {
-          if (String(s.id) === finalSavedShiftId) {
-            return {
-              ...s,
+      const mutationId = createClientMutationId('edit');
+      const finalSavedShiftId = snapIsAdding ? `punch_manual_${Date.now()}` : String(snapEditingPunch.id);
+      const shiftPatch = stampShiftDecision(
+        snapIsAdding
+          ? {
+              id: finalSavedShiftId,
+              employeeId: employee.id,
+              employeeCode: employee.code || '',
+              employeeName: employee.name || '',
+              branchId: canonicalBranchId,
+              branchName: canonicalBranchName,
+              date: snapDate,
+              timeIn: snapTimeIn,
+              timeOut: snapTimeOut,
+              breakHours: bH,
+              hours: isOtApproved ? calculatedHours : regularHours,
+              workHours: isOtApproved ? calculatedHours : regularHours,
+              regularHours: regularHours,
+              scheduledHours: scheduledShiftHours,
+              actualWorkedHours: calculatedHours,
+              netHours: calculatedHours,
+              grossHours: Math.round(diff * 100) / 100,
+              overtimeHours: overtimeHours,
+              overtimeStatus: otStatus,
+              isOvertimeApproved: isOtApproved,
+              rejectedOvertime: false,
+              rejectedBy: null,
+              rejectedAt: null,
+              isManual: true,
+              manualPunch: true,
+              createdBy: 'admin',
+              creatorRole: 'admin',
+              isAdminCreated: true,
+              adminApproved: true,
+              unlinkPriorRequests: snapDecouplePrior,
+              decoupledDay: snapDecouplePrior,
+              ignorePermissions: snapDecouplePrior,
+              hasApprovedPermission: snapDecouplePrior ? false : undefined,
+              permissionHours: 0,
+              isOvernight: (outH < inH) || (outH === inH && outM < inM),
+              statusLabel: overtimeHours > 0 ? (isOtApproved ? 'تسجيل يدوي (مع إضافي معتمد)' : 'تسجيل يدوي (إضافي قيد المراجعة)') : 'تسجيل يدوي من الإدارة',
+              note: combinedNote,
+              notes: combinedNote,
+              createdAt: nowIso
+            }
+          : {
+              ...snapEditingPunch,
+              id: finalSavedShiftId,
               date: snapDate,
               timeIn: snapTimeIn,
               timeOut: snapTimeOut,
@@ -1319,8 +1364,8 @@ function AttendancePunchesModalContent({
               unlinkPriorRequests: snapDecouplePrior,
               decoupledDay: snapDecouplePrior,
               ignorePermissions: snapDecouplePrior,
-              hasApprovedPermission: snapDecouplePrior ? false : s.hasApprovedPermission,
-              permissionHours: snapDecouplePrior ? 0 : s.permissionHours,
+              hasApprovedPermission: snapDecouplePrior ? false : snapEditingPunch.hasApprovedPermission,
+              permissionHours: snapDecouplePrior ? 0 : snapEditingPunch.permissionHours,
               isOvernight: (outH < inH) || (outH === inH && outM < inM),
               adminApproved: true,
               branchId: canonicalBranchId,
@@ -1331,143 +1376,123 @@ function AttendancePunchesModalContent({
               isManual: true,
               manualPunch: true,
               editedByAdmin: true,
-              editedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString()
-            };
+              editedAt: nowIso
+            },
+        snapIsAdding ? null : snapEditingPunch,
+        { isManual: true, nowIso, mutationId }
+      );
+
+      // بناء دلتا الطلبات المفكوك ارتباطها + تسوية التأخيرات في نفس الإطار
+      const buildUpdatedRequestsDelta = (reqList) => {
+        if (!snapDecouplePrior || !Array.isArray(reqList)) return [];
+        const deltas = [];
+        for (const r of reqList) {
+          if (!r) continue;
+          const isEmp = (String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code)));
+          const rDate = String(r.date || r.targetDate || r.details?.shiftDate || '').slice(0, 10);
+          if (!isEmp || rDate !== snapDate) continue;
+          const isOtType = r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي' || String(r.id || '').includes('ot');
+          const isPermType = r.type === 'permission' || r.type === 'late_permission' || r.type === 'early_leave' || r.type === 'إذن' || r.type === 'اذن' || r.permType === 'late' || r.permType === 'early';
+          if (isOtType) {
+            if (overtimeHours > 0 && snapApproveOt) {
+              deltas.push({ ...r, status: 'approved', adminApproved: true, branchApproved: true, adminRejected: false, rejected: false, hours: overtimeHours, overtimeHours, regularHours, totalShiftHours: calculatedHours, resolvedAt: nowIso, adminNote: 'تم اعتماد وتحديث الإضافي تلقائياً وفق التعديل اليدوي للإدارة' });
+            } else if (overtimeHours > 0 && !snapApproveOt) {
+              deltas.push({ ...r, status: 'pending', adminApproved: false, adminRejected: false, rejected: false, hours: overtimeHours, overtimeHours });
+            } else {
+              deltas.push({ ...r, status: 'cancelled', isCancelled: true, waived: true, adminApproved: false, adminRejected: false, rejected: false, cancelledAt: nowIso, updatedAt: nowIso, adminNote: 'تم إلغاء الطلب بعد تعديل البصمة اليدوية لعدم وجود إضافي' });
+            }
+          } else if (isPermType) {
+            deltas.push({ ...r, decoupledFromPunch: true, voidedOnManualPunch: true, note: (r.note ? r.note + ' | ' : '') + 'تم فك الارتباط بالبصمة اليدوية المعتمدة من الإدارة' });
           }
-          return s;
-        });
-      }
+        }
+        return deltas;
+      };
 
-      // 🛡️ الحفاظ على كافة الورديات الأخرى دون حذف مع تطهير معرّف الوردية المحدثة/المضافة
-      const cleanDeletedIds = (state._deletedIds || []).filter(d => {
-        if (!d) return false;
-        const dStr = String(d).toLowerCase();
-        const fId = finalSavedShiftId.toLowerCase();
-        return dStr !== fId && dStr !== `shift_${fId}` && dStr !== `punch_${fId}`;
-      });
-
-      // إذا كانت البصمة المعدلة هي الوردية الحية النشطة، نقوم بتحديث فرعها وتوقيتها في activeShifts أيضاً
-      let updatedActiveShifts = { ...(state.activeShifts || {}) };
-      const curActive = updatedActiveShifts[employee.id] || updatedActiveShifts[String(employee.id)] || (employee.code && updatedActiveShifts[employee.code]);
-      if (curActive && (snapEditingPunch.isLiveActive || String(curActive.shiftId) === String(finalSavedShiftId))) {
-        const updatedActiveItem = {
-          ...curActive,
-          branchId: canonicalBranchId,
-          branchName: canonicalBranchName,
-          timeIn: snapTimeIn || curActive.timeIn,
-          date: snapDate || curActive.date
-        };
-        updatedActiveShifts[employee.id] = updatedActiveItem;
-        updatedActiveShifts[String(employee.id)] = updatedActiveItem;
-        if (employee.code) updatedActiveShifts[String(employee.code)] = updatedActiveItem;
-      }
-
-      let updatedState = { ...state, shifts: updatedShifts, activeShifts: updatedActiveShifts, _deletedIds: cleanDeletedIds };
-
-      // Auto recalculate late incidents and reconcile via unified engine (removing penalties on changed date)
-      const { updatedState: reconState } = reconcileEmployeeScheduleOrPunchChange({
+      const reqDeltas = buildUpdatedRequestsDelta(state.requests);
+      const { updatedState: reconPreview } = reconcileEmployeeScheduleOrPunchChange({
         employeeId: employee.id,
         changedDates: snapDate ? [snapDate] : null,
-        state: updatedState,
+        state: {
+          ...stateWithPartition,
+          shifts: snapIsAdding
+            ? [shiftPatch, ...(stateWithPartition.shifts || [])]
+            : (stateWithPartition.shifts || []).map((s) => (String(s.id) === finalSavedShiftId ? shiftPatch : s))
+        },
         options: { reason: 'تعديل بصمة يدوي بالإدارة', clearPenaltiesOnChangedDates: true }
       });
 
-      // 🛡️ فك الارتباط وتطهير طلبات الإضافي والأذونات السابقة لهذا اليوم
-      let finalRequests = (reconState.requests || state.requests || []).map(r => {
-        if (!r) return r;
-        const isEmp = (String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code)));
-        const rDate = String(r.date || r.targetDate || r.details?.shiftDate || '').slice(0, 10);
-        const isDateMatch = rDate === snapDate;
+      const empIdStr = String(employee.id || '');
+      const empCodeStr = employee.code ? String(employee.code) : '';
+      const incDeltas = (reconPreview.lateIncidents || []).filter((i) =>
+        i && (String(i.employeeId) === empIdStr || (empCodeStr && String(i.employeeCode) === empCodeStr))
+      );
 
-        if (isEmp && isDateMatch) {
-          const isOtType = r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي' || String(r.id || '').includes('ot');
-          const isPermType = r.type === 'permission' || r.type === 'late_permission' || r.type === 'early_leave' || r.type === 'إذن' || r.type === 'اذن' || r.permType === 'late' || r.permType === 'early';
+      const mutRes = await dispatchAtomicShiftMutation({
+        setState,
+        showToast,
+        onSyncStatusChange: handleSyncStatusUpdate,
+        mutatePayload: {
+          action: 'UPSERT_SHIFT',
+          employeeId: employee.id,
+          employeeCode: employee.code || '',
+          shiftId: finalSavedShiftId,
+          shiftPatch,
+          expectedRevision: snapIsAdding ? null : (snapEditingPunch?.decisionRevision ?? null),
+          updatedRequestsDelta: reqDeltas,
+          updatedIncidentsDelta: incDeltas,
+          clientMutationId: mutationId
+        },
+        applyOptimisticState: (prev) => {
+          const prevShifts = Array.isArray(prev.shifts) ? prev.shifts : [];
+          const nextShifts = snapIsAdding
+            ? [shiftPatch, ...prevShifts]
+            : prevShifts.map((s) => (String(s.id) === finalSavedShiftId ? { ...s, ...shiftPatch } : s));
+          const cleanDeleted = (prev._deletedIds || []).filter((d) => {
+            if (!d) return false;
+            const dStr = String(d).toLowerCase();
+            const fId = finalSavedShiftId.toLowerCase();
+            return dStr !== fId && dStr !== `shift_${fId}` && dStr !== `punch_${fId}`;
+          });
 
-          if (snapDecouplePrior) {
-            // 1. فك ارتباط وتحديث أي طلب إضافي لهذا اليوم
-            if (isOtType) {
-              if (overtimeHours > 0 && snapApproveOt) {
-                return {
-                  ...r,
-                  status: 'approved',
-                  adminApproved: true,
-                  branchApproved: true,
-                  adminRejected: false,
-                  rejected: false,
-                  hours: overtimeHours,
-                  overtimeHours: overtimeHours,
-                  regularHours: regularHours,
-                  totalShiftHours: calculatedHours,
-                  resolvedAt: new Date().toISOString(),
-                  adminNote: 'تم اعتماد وتحديث الإضافي تلقائياً وفق التعديل اليدوي للإدارة'
-                };
-              } else if (overtimeHours > 0 && !snapApproveOt) {
-                return {
-                  ...r,
-                  status: 'pending',
-                  adminApproved: false,
-                  adminRejected: false,
-                  rejected: false,
-                  hours: overtimeHours,
-                  overtimeHours: overtimeHours
-                };
-              } else {
-                return {
-                  ...r,
-                  status: 'cancelled',
-                  isCancelled: true,
-                  adminRejected: false,
-                  rejected: false,
-                  adminNote: 'تم إلغاء الطلب بعد تعديل البصمة اليدوية لعدم وجود إضافي'
-                };
-              }
-            }
+          const reqDeltaMap = new Map(reqDeltas.map((dr) => [String(dr.id), dr]));
+          const nextReqs = (prev.requests || []).map((r) => (r && reqDeltaMap.has(String(r.id)) ? reqDeltaMap.get(String(r.id)) : r));
 
-            // 2. فك ارتباط أي إذن سابق لهذا اليوم حتى لا يشوه أو يضخم ساعات الوردية اليدوية
-            if (isPermType) {
-              return {
-                ...r,
-                decoupledFromPunch: true,
-                voidedOnManualPunch: true,
-                note: (r.note ? r.note + ' | ' : '') + 'تم فك الارتباط بالبصمة اليدوية المعتمدة من الإدارة'
-              };
+          const incDeltaMap = new Map(incDeltas.map((di) => [String(di.id), di]));
+          const nextIncs = (prev.lateIncidents || []).map((i) => (i && incDeltaMap.has(String(i.id)) ? incDeltaMap.get(String(i.id)) : i));
+          for (const di of incDeltas) {
+            if (di?.id && !nextIncs.some((x) => x && String(x.id) === String(di.id))) {
+              nextIncs.unshift(di);
             }
           }
+
+          const nextActive = { ...(prev.activeShifts || {}) };
+          const curAct = nextActive[employee.id] || nextActive[String(employee.id)] || (employee.code && nextActive[employee.code]);
+          if (curAct && (snapEditingPunch.isLiveActive || String(curAct.shiftId) === finalSavedShiftId)) {
+            const updAct = { ...curAct, branchId: canonicalBranchId, branchName: canonicalBranchName, timeIn: snapTimeIn || curAct.timeIn, date: snapDate || curAct.date };
+            nextActive[employee.id] = updAct;
+            nextActive[String(employee.id)] = updAct;
+            if (employee.code) nextActive[String(employee.code)] = updAct;
+          }
+
+          return {
+            ...prev,
+            shifts: nextShifts,
+            requests: nextReqs,
+            lateIncidents: nextIncs,
+            activeShifts: nextActive,
+            _deletedIds: cleanDeleted
+          };
         }
-        return r;
       });
 
-      updatedState = {
-        ...reconState,
-        requests: finalRequests
-      };
-
-      if (setState) setState(updatedState);
-
-      saveStateLocally(updatedState).catch(() => { });
-      broadcastStateChange(updatedState);
-
-      try {
-        const slicesToSave = {
-          shifts: updatedShifts,
-          requests: finalRequests
-        };
-        if (updatedState.lateIncidents) slicesToSave.lateIncidents = updatedState.lateIncidents;
-        if (updatedState._deletedIds) slicesToSave._deletedIds = updatedState._deletedIds;
-
-        await apiSaveSettingsSlice(slicesToSave);
-      } catch (sliceErr) {
-        console.warn('[AttendancePunchesModal] Batch slice save fallback in handleSaveEdit:', sliceErr);
-        if (saveState) saveState(updatedState, { entityType: 'shifts' }).catch(() => { });
-      }
+      if (!mutRes.ok) return;
 
       if (snapIsAdding) {
         showToast?.(`✅ تم تسجيل البصمة اليدوية بنجاح: ${regularHours} س أساسي${overtimeHours > 0 ? (isOtApproved ? ` + ${overtimeHours} س إضافي معتمد تلقائياً` : ` + ${overtimeHours} س إضافي قيد المراجعة`) : ''}`);
         return;
       }
 
-      const lateInc = (reconState.lateIncidents || []).find((inc) => (String(inc.shiftId) === String(finalSavedShiftId) || inc.date === snapDate) && inc.lateMinutes > 0);
+      const lateInc = incDeltas.find((inc) => (String(inc.shiftId) === String(finalSavedShiftId) || inc.date === snapDate) && inc.lateMinutes > 0);
       if (lateInc && lateInc.deductionMinutes > 0) {
         showToast?.(`✅ تم حفظ التعديل وتطبيق لائحة الجزاءات تلقائياً: تأخير (${lateInc.lateMinutes} دقيقة) - ${lateInc.tierName} (${lateInc.actionLabel} - خصم ${lateInc.penaltyAmount} ج.م)`);
       } else if (lateInc && lateInc.lateMinutes > 0) {
@@ -1491,7 +1516,7 @@ function AttendancePunchesModalContent({
     }
   };
 
-  const handleDeletePunch = async (punch) => {
+  const handleDeletePunch = useCallback(async (punch) => {
     const performDelete = async () => {
       const punchIdStr = String(punch.id || '');
       const cleanRaw = punchIdStr.replace(/^(shift_|punch_)/, '');
@@ -1499,163 +1524,106 @@ function AttendancePunchesModalContent({
       const empIdStr = String(employee.id || punch.employeeId || '');
       const empCodeStr = employee.code ? String(employee.code) : '';
 
-      // 1. فلترة الشفتات وحذف البصمة بدقة وبلا عودة
-      const updatedShifts = (state.shifts || []).filter((s) => {
-        if (!s) return false;
-        if (punchIdStr && String(s.id) === punchIdStr) return false;
-        if (cleanRaw && String(s.id) === cleanRaw) return false;
-        if (punchDate && (String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode || s.employeeId) === empCodeStr)) && s.date === punchDate && s.timeIn === punch.timeIn) {
-          return false;
-        }
-        return true;
-      });
-
-      // 2. إعداد شواهد القبور الصارمة لحظر استرجاع البصمة عند التزامن مع السحابة
       const tombstonesToAdd = [];
       if (punchIdStr) {
-        tombstonesToAdd.push(punchIdStr);
-        tombstonesToAdd.push(`shift_${punchIdStr}`);
-        tombstonesToAdd.push(`punch_${punchIdStr}`);
+        tombstonesToAdd.push(punchIdStr, `shift_${punchIdStr}`, `punch_${punchIdStr}`);
       }
       if (cleanRaw) {
-        tombstonesToAdd.push(cleanRaw);
-        tombstonesToAdd.push(`shift_${cleanRaw}`);
-        tombstonesToAdd.push(`punch_${cleanRaw}`);
+        tombstonesToAdd.push(cleanRaw, `shift_${cleanRaw}`, `punch_${cleanRaw}`);
       }
       if (punchDate && punch.timeIn) {
-        tombstonesToAdd.push(`shift_${empIdStr}_${punchDate}_${punch.timeIn}`);
-        tombstonesToAdd.push(`${empIdStr}_${punchDate}_${punch.timeIn}`);
+        tombstonesToAdd.push(`shift_${empIdStr}_${punchDate}_${punch.timeIn}`, `${empIdStr}_${punchDate}_${punch.timeIn}`);
         if (empCodeStr) {
-          tombstonesToAdd.push(`shift_${empCodeStr}_${punchDate}_${punch.timeIn}`);
-          tombstonesToAdd.push(`${empCodeStr}_${punchDate}_${punch.timeIn}`);
+          tombstonesToAdd.push(`shift_${empCodeStr}_${punchDate}_${punch.timeIn}`, `${empCodeStr}_${punchDate}_${punch.timeIn}`);
         }
       }
 
-      // 3. حذف أي طلبات إضافي أو اعتمادات حضور مرتبطة بهذه البصمة
-      const associatedReqIds = [];
-      const updatedRequests = (state.requests || []).filter((r) => {
-        if (!r) return false;
-        const matchShiftId = (punchIdStr && String(r.shiftId) === punchIdStr) || (cleanRaw && String(r.shiftId) === cleanRaw) || (punchIdStr && String(r.id).includes(punchIdStr));
-        const matchOtReq = r.type === 'overtime' && (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) && r.date === punchDate;
-        if (matchShiftId || matchOtReq) {
-          if (r.id) {
-            const cleanReqId = String(r.id).replace(/^req_/, '');
-            associatedReqIds.push(String(r.id));
-            associatedReqIds.push(`req_${cleanReqId}`);
-            associatedReqIds.push(cleanReqId);
-          }
-          return false;
-        }
-        return true;
-      });
+      const mutRes = await dispatchAtomicShiftMutation({
+        setState,
+        showToast,
+        onSyncStatusChange: handleSyncStatusUpdate,
+        mutatePayload: {
+          action: 'DELETE_SHIFT',
+          employeeId: employee.id,
+          employeeCode: employee.code || '',
+          shiftId: punchIdStr,
+          date: punchDate,
+          timeIn: punch.timeIn || '',
+          tombstones: tombstonesToAdd
+        },
+        applyOptimisticState: (prev) => {
+          const updatedShifts = (prev.shifts || []).filter((s) => {
+            if (!s) return false;
+            if (punchIdStr && String(s.id) === punchIdStr) return false;
+            if (cleanRaw && String(s.id) === cleanRaw) return false;
+            if (punchDate && (String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode || s.employeeId) === empCodeStr)) && s.date === punchDate && s.timeIn === punch.timeIn) {
+              return false;
+            }
+            return true;
+          });
 
-      // 3.5 عند حذف الوردية: تسقط ساعات الإذن لهذا اليوم ولا يتم جمعها مرة أخرى
-      const voidedRequests = (updatedRequests || []).map((r) => {
-        if (!r) return r;
-        const isEmpMatch = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
-        const isDateMatch = r.date === punchDate || r.startDate === punchDate || (r.createdAt && r.createdAt.slice(0, 10) === punchDate);
-        const t = String(r.type || r.requestType || r.subType || '').toLowerCase();
-        const isPerm = t.includes('perm') || t.includes('إذن') || t.includes('اذن') || r.permType === 'late' || r.permType === 'early';
-        if (isEmpMatch && isDateMatch && isPerm) {
-          const origHours = r.originalHours || r.hours || (r.durationMinutes ? Math.round((r.durationMinutes / 60) * 100) / 100 : 0);
+          const assocReqIds = [];
+          const filteredReqs = (prev.requests || []).filter((r) => {
+            if (!r) return false;
+            const matchShiftId = (punchIdStr && String(r.shiftId) === punchIdStr) || (cleanRaw && String(r.shiftId) === cleanRaw) || (punchIdStr && String(r.id).includes(punchIdStr));
+            const matchOtReq = r.type === 'overtime' && (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) && r.date === punchDate;
+            if (matchShiftId || matchOtReq) {
+              if (r.id) {
+                const cleanReqId = String(r.id).replace(/^req_/, '');
+                assocReqIds.push(String(r.id), `req_${cleanReqId}`, cleanReqId);
+              }
+              return false;
+            }
+            return true;
+          });
+
+          const voidedReqs = filteredReqs.map((r) => {
+            if (!r) return r;
+            const isEmpMatch = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
+            const isDateMatch = r.date === punchDate || r.startDate === punchDate || (r.createdAt && r.createdAt.slice(0, 10) === punchDate);
+            const t = String(r.type || r.requestType || r.subType || '').toLowerCase();
+            const isPerm = t.includes('perm') || t.includes('إذن') || t.includes('اذن') || r.permType === 'late' || r.permType === 'early';
+            if (isEmpMatch && isDateMatch && isPerm) {
+              const origHours = r.originalHours || r.hours || (r.durationMinutes ? Math.round((r.durationMinutes / 60) * 100) / 100 : 0);
+              return { ...r, voidedOnShiftDelete: true, hours: 0, effectiveHours: 0, durationMinutes: 0, originalHours: origHours, notes: (r.notes ? r.notes + ' | ' : '') + '[سقطت ساعات الإذن لحذف وردية اليوم ولن تُجمع مرة أخرى]' };
+            }
+            return r;
+          });
+
+          const voidedPermissions = (prev.permissions || []).map((pm) => {
+            if (!pm) return pm;
+            const isEmpMatch = String(pm.employeeId) === empIdStr || (empCodeStr && String(pm.employeeCode) === empCodeStr);
+            const isDateMatch = pm.date === punchDate || pm.startDate === punchDate;
+            if (isEmpMatch && isDateMatch) {
+              const origHours = pm.originalHours || pm.hours || (pm.durationMinutes ? Math.round((pm.durationMinutes / 60) * 100) / 100 : 0);
+              return { ...pm, voidedOnShiftDelete: true, hours: 0, effectiveHours: 0, durationMinutes: 0, originalHours: origHours, notes: (pm.notes ? pm.notes + ' | ' : '') + '[سقطت ساعات الإذن لحذف وردية اليوم ولن تُجمع مرة أخرى]' };
+            }
+            return pm;
+          });
+
+          const updatedActiveShifts = { ...(prev.activeShifts || {}) };
+          [empIdStr, empCodeStr].filter(Boolean).forEach((k) => {
+            const act = updatedActiveShifts[k];
+            if (act && (String(act.id) === punchIdStr || String(act.id) === cleanRaw || act.date === punchDate)) {
+              delete updatedActiveShifts[k];
+            }
+          });
+
+          const updatedDeletedIds = Array.from(new Set([...(prev._deletedIds || []), ...tombstonesToAdd, ...assocReqIds])).slice(-25000);
           return {
-            ...r,
-            voidedOnShiftDelete: true,
-            hours: 0,
-            effectiveHours: 0,
-            durationMinutes: 0,
-            originalHours: origHours,
-            originalStartTime: r.originalStartTime || r.startTime || '',
-            originalEndTime: r.originalEndTime || r.endTime || '',
-            originalDurationText: r.originalDurationText || r.durationText || '',
-            notes: (r.notes ? r.notes + ' | ' : '') + '[سقطت ساعات الإذن لحذف وردية اليوم ولن تُجمع مرة أخرى]'
+            ...prev,
+            shifts: updatedShifts,
+            requests: voidedReqs,
+            permissions: voidedPermissions,
+            activeShifts: updatedActiveShifts,
+            _deletedIds: updatedDeletedIds
           };
         }
-        return r;
       });
 
-      const voidedPermissions = (state.permissions || []).map((p) => {
-        if (!p) return p;
-        const isEmpMatch = String(p.employeeId) === empIdStr || (empCodeStr && String(p.employeeCode) === empCodeStr);
-        const isDateMatch = p.date === punchDate || p.startDate === punchDate;
-        if (isEmpMatch && isDateMatch) {
-          const origHours = p.originalHours || p.hours || (p.durationMinutes ? Math.round((p.durationMinutes / 60) * 100) / 100 : 0);
-          return {
-            ...p,
-            voidedOnShiftDelete: true,
-            hours: 0,
-            effectiveHours: 0,
-            durationMinutes: 0,
-            originalHours: origHours,
-            originalStartTime: p.originalStartTime || p.startTime || '',
-            originalEndTime: p.originalEndTime || p.endTime || '',
-            notes: (p.notes ? p.notes + ' | ' : '') + '[سقطت ساعات الإذن لحذف وردية اليوم ولن تُجمع مرة أخرى]'
-          };
-        }
-        return p;
-      });
-
-      // 4. حذف الشفت النشط إذا كان مسجلاً لهذا اليوم أو البصمة
-      let updatedActiveShifts = { ...(state.activeShifts || {}) };
-      if (updatedActiveShifts[empIdStr]) {
-        const act = updatedActiveShifts[empIdStr];
-        if (String(act.id) === punchIdStr || String(act.id) === cleanRaw || act.date === punchDate) {
-          delete updatedActiveShifts[empIdStr];
-        }
+      if (mutRes.ok) {
+        showToast?.('🗑️ تم حذف البصمة بنجاح واستبعاد هذا اليوم بالكامل من كشف المرتبات ونظام الأجور');
       }
-      if (empCodeStr && updatedActiveShifts[empCodeStr]) {
-        const act = updatedActiveShifts[empCodeStr];
-        if (String(act.id) === punchIdStr || String(act.id) === cleanRaw || act.date === punchDate) {
-          delete updatedActiveShifts[empCodeStr];
-        }
-      }
-
-      // 5. دمج شواهد القبور في _deletedIds
-      const updatedDeletedIds = Array.from(
-        new Set([
-          ...(state._deletedIds || []),
-          ...tombstonesToAdd,
-          ...associatedReqIds
-        ])
-      ).slice(-2000);
-
-      let updatedState = {
-        ...state,
-        shifts: updatedShifts,
-        requests: voidedRequests,
-        permissions: voidedPermissions,
-        activeShifts: updatedActiveShifts,
-        _deletedIds: updatedDeletedIds
-      };
-
-      // 6. إعادة احتساب وقائع التأخير والتسوية للدورة المحاسبية (وإلغاء جزاءات التاريخ المحذوف)
-      const { updatedState: reconState } = reconcileEmployeeScheduleOrPunchChange({
-        employeeId: employee.id,
-        changedDates: punchDate ? [punchDate] : null,
-        state: updatedState,
-        options: { reason: 'حذف بصمة', clearPenaltiesOnChangedDates: true }
-      });
-      updatedState = reconState;
-
-      if (setState) setState(updatedState);
-      saveStateLocally(updatedState).catch(() => { });
-      broadcastStateChange(updatedState);
-
-      try {
-        const slicesToSave = {
-          shifts: updatedState.shifts,
-          requests: updatedState.requests
-        };
-        if (updatedState.lateIncidents) slicesToSave.lateIncidents = updatedState.lateIncidents;
-        if (updatedState._deletedIds) slicesToSave._deletedIds = updatedState._deletedIds;
-
-        await apiSaveSettingsSlice(slicesToSave);
-      } catch (sliceErr) {
-        console.warn('[AttendancePunchesModal] Batch slice save fallback in handleDeletePunch:', sliceErr);
-        if (saveState) saveState(updatedState, { entityType: 'shifts' }).catch(() => { });
-      }
-
-      showToast?.('🗑️ تم حذف البصمة بنجاح واستبعاد هذا اليوم بالكامل من كشف المرتبات ونظام الأجور');
     };
 
     if (executeWithOwnerGuard) {
@@ -1678,9 +1646,9 @@ function AttendancePunchesModalContent({
         await performDelete();
       }
     }
-  };
+  }, [employee.id, employee.code, employee.name, setState, showToast, handleSyncStatusUpdate, executeWithOwnerGuard, showConfirm]);
 
-  const handleApproveAndCalculateShift = async (punch) => {
+  const handleApproveAndCalculateShift = useCallback(async (punch) => {
     if (!punch) return;
     const performApproveAndCalculate = async () => {
       const punchIdStr = String(punch.id || '');
@@ -1697,13 +1665,13 @@ function AttendancePunchesModalContent({
       const bH = Math.max(0, parseFloat(punch.breakHours) || 0);
       const netHours = Math.max(0, Math.round((totalElapsed - bH) * 100) / 100);
 
-      const daySched = getEmployeeDaySchedule(employee.id, punchDate, state);
+      const daySched = getEmployeeDaySchedule(employee.id, punchDate, stateWithPartition, punch.branchId || null);
       const profileHours = parseFloat(employee.workHoursPerDay || employee.workHours) || 8;
       let schedHours = profileHours;
       if (daySched && daySched.start && daySched.end && daySched.type !== 'off') {
         const [sH, sM] = daySched.start.split(':').map(Number);
         const [eH, eM] = daySched.end.split(':').map(Number);
-        let sMins = sH * 60 + (sM || 0);
+        const sMins = sH * 60 + (sM || 0);
         let eMins = eH * 60 + (eM || 0);
         if (eMins <= sMins) eMins += 24 * 60;
         schedHours = Math.round(((eMins - sMins) / 60) * 100) / 100;
@@ -1716,102 +1684,68 @@ function AttendancePunchesModalContent({
       const regularHours = Math.min(netHours, schedHours);
       const overtimeHours = Math.max(0, Math.round((netHours - schedHours) * 100) / 100);
       const otStatus = overtimeHours > 0 ? 'approved' : 'none';
+      const nowIso = new Date().toISOString();
+      const mutationId = createClientMutationId('apv_photo');
 
-      const updatedShifts = (state.shifts || []).map((s) => {
-        const isMatch = (punchIdStr && String(s.id) === punchIdStr) ||
-          (punch.requestId && s.requestId === punch.requestId) ||
-          (String(s.employeeId) === String(employee.id) && s.date === punchDate && s.timeIn === inTime);
+      const approvedShiftPatch = stampShiftDecision({
+        ...punch,
+        status: 'approved',
+        isRejectedPhoto: false,
+        isCancelled: false,
+        isRejected: false,
+        rejected: false,
+        timeIn: inTime,
+        timeOut: outTime,
+        hours: regularHours,
+        workHours: regularHours,
+        regularHours: regularHours,
+        scheduledHours: schedHours,
+        actualWorkedHours: netHours,
+        netHours: netHours,
+        overtimeHours: overtimeHours,
+        overtimeStatus: otStatus,
+        isOvertimeApproved: overtimeHours > 0,
+        statusLabel: overtimeHours > 0 ? 'حضور معتمد (مع إضافي معتمد)' : 'حضور معتمد (تم احتساب البصمة يدوياً بواسطة الإدارة)',
+        adminApproved: true,
+        approvedBy: 'الإدارة العليا',
+        approvedAt: nowIso,
+        note: (punch.note ? punch.note + ' | ' : '') + '✅ تم احتساب البصمة واعتماد الوردية بواسطة الإدارة العليا' + (overtimeHours > 0 ? ` (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)` : ''),
+        notes: (punch.notes ? punch.notes + ' | ' : '') + '✅ تم احتساب البصمة واعتماد الوردية بواسطة الإدارة العليا' + (overtimeHours > 0 ? ` (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)` : '')
+      }, punch, { isManual: true, nowIso, mutationId });
 
-        if (isMatch) {
-          return {
-            ...s,
-            status: 'approved',
-            isRejectedPhoto: false,
-            isCancelled: false,
-            isRejected: false,
-            rejected: false,
-            timeIn: inTime,
-            timeOut: outTime,
-            hours: regularHours,
-            workHours: regularHours,
-            regularHours: regularHours,
-            scheduledHours: schedHours,
-            actualWorkedHours: netHours,
-            netHours: netHours,
-            overtimeHours: overtimeHours,
-            overtimeStatus: otStatus,
-            statusLabel: overtimeHours > 0 ? 'حضور معتمد (مع إضافي معتمد)' : 'حضور معتمد (تم احتساب البصمة يدوياً بواسطة الإدارة)',
-            adminApproved: true,
-            approvedBy: 'الإدارة العليا',
-            approvedAt: new Date().toISOString(),
-            note: (s.note ? s.note + ' | ' : '') + '✅ تم احتساب البصمة واعتماد الوردية بواسطة الإدارة العليا' + (overtimeHours > 0 ? ` (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)` : ''),
-            notes: (s.notes ? s.notes + ' | ' : '') + '✅ تم احتساب البصمة واعتماد الوردية بواسطة الإدارة العليا' + (overtimeHours > 0 ? ` (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)` : ''),
-            updatedAt: new Date().toISOString()
-          };
+      const reqDeltas = (state.requests || [])
+        .filter((r) => r && ((punch.requestId && r.id === punch.requestId) || (r.shiftId && (String(r.shiftId) === punchIdStr || r.shiftId === punch.id))))
+        .map((r) => ({ ...r, status: 'approved', adminApproved: true, resolvedAt: nowIso, adminNote: 'تم احتساب البصمة واعتماد الوردية في نظام الأجور بواسطة الإدارة العليا' }));
+
+      const mutRes = await dispatchAtomicShiftMutation({
+        setState,
+        showToast,
+        onSyncStatusChange: handleSyncStatusUpdate,
+        mutatePayload: {
+          action: 'UPSERT_SHIFT',
+          employeeId: employee.id,
+          employeeCode: employee.code || '',
+          shiftId: punchIdStr,
+          shiftPatch: approvedShiftPatch,
+          updatedRequestsDelta: reqDeltas,
+          clientMutationId: mutationId
+        },
+        applyOptimisticState: (prev) => {
+          const nextShifts = (prev.shifts || []).map((s) => {
+            const isMatch = (punchIdStr && String(s.id) === punchIdStr) ||
+              (punch.requestId && s.requestId === punch.requestId) ||
+              (String(s.employeeId) === String(employee.id) && s.date === punchDate && s.timeIn === inTime);
+            return isMatch ? { ...s, ...approvedShiftPatch, id: s.id } : s;
+          });
+          const reqDeltaMap = new Map(reqDeltas.map((dr) => [String(dr.id), dr]));
+          const nextRequests = (prev.requests || []).map((r) => (r && reqDeltaMap.has(String(r.id)) ? reqDeltaMap.get(String(r.id)) : r));
+          return { ...prev, shifts: nextShifts, requests: nextRequests };
         }
-        return s;
       });
 
-      // أيضاً تحديث الطلب المرتبط في state.requests إن وجد ليصبح معتمداً
-      const updatedRequests = (state.requests || []).map((r) => {
-        if ((punch.requestId && r.id === punch.requestId) || (r.shiftId && (String(r.shiftId) === punchIdStr || r.shiftId === punch.id))) {
-          return {
-            ...r,
-            status: 'approved',
-            adminApproved: true,
-            resolvedAt: new Date().toISOString(),
-            adminNote: 'تم احتساب البصمة واعتماد الوردية في نظام الأجور بواسطة الإدارة العليا'
-          };
-        }
-        return r;
-      });
-
-      let updatedState = {
-        ...state,
-        shifts: updatedShifts,
-        requests: updatedRequests
-      };
-
-      // إعادة احتساب الجزاءات والتأخيرات تلقائياً (وإلغاء جزاءات التاريخ المحتسب)
-      const { updatedState: reconState } = reconcileEmployeeScheduleOrPunchChange({
-        employeeId: employee.id,
-        changedDates: punchDate ? [punchDate] : null,
-        state: updatedState,
-        options: { reason: 'تسجيل/اعتماد بصمة يدوية', clearPenaltiesOnChangedDates: true }
-      });
-      updatedState = reconState;
-
-      if (setState) setState(updatedState);
-      let atomicSaved = false;
-      try {
-        const slicesToSave = {
-          shifts: updatedState.shifts,
-          requests: updatedState.requests
-        };
-        if (updatedState.lateIncidents) {
-          slicesToSave.lateIncidents = updatedState.lateIncidents;
-        }
-        if (updatedState._deletedIds) {
-          slicesToSave._deletedIds = updatedState._deletedIds;
-        }
-        await apiSaveSettingsSlice(slicesToSave);
-        atomicSaved = true;
-      } catch (sliceErr) {
-        console.warn('[AttendancePunchesModal] Slice save in performApproveAndCalculate:', sliceErr);
+      if (mutRes.ok) {
+        showToast?.(`✅ تم احتساب البصمة وتفعيل الوردية (${netHours} س) في نظام الأجور والرواتب بنجاح!`);
       }
-
-      if (atomicSaved) {
-        try {
-          await saveStateLocally(updatedState);
-          broadcastStateChange(updatedState);
-        } catch (locErr) {
-          console.warn('[AttendancePunchesModal] Local save error:', locErr);
-        }
-      } else if (saveState) {
-        await saveState(updatedState);
-      }
-
-      showToast?.(`✅ تم احتساب البصمة وتفعيل الوردية (${netHours} س) في نظام الأجور والرواتب بنجاح!`);
     };
 
     if (executeWithOwnerGuard) {
@@ -1835,114 +1769,136 @@ function AttendancePunchesModalContent({
     if (isConfirmed) {
       await performApproveAndCalculate();
     }
-  };
+  }, [employee.id, employee.code, employee.name, employee.workHoursPerDay, employee.workHours, stateWithPartition, state.requests, setState, showToast, handleSyncStatusUpdate, executeWithOwnerGuard, showConfirm]);
 
-  const handleQuickApproveOvertime = async (punch) => {
+  // دالة موحدة ذرية لاعتماد أو رفض الساعات الإضافية (فردي أو جماعي) دون تكرار منطق
+  const executeOvertimeDecision = useCallback(async (targetPunches, decisionMode, successMessage) => {
+    const isApprove = decisionMode === 'approved';
+    const empIdStr = String(employee.id || '');
+    const empCodeStr = employee.code ? String(employee.code) : '';
+    const nowIso = new Date().toISOString();
+    const mutationId = createClientMutationId(isApprove ? 'ot_ok' : 'ot_rej');
+
+    const targetsPayload = targetPunches.map((p) => {
+      const m = getShiftHoursMetrics(p, stateWithPartition);
+      const otH = m.overtimeHours || parseFloat(p.overtimeHours) || 0;
+      const regH = p.regularHours !== undefined ? p.regularHours : (m.regularHours || m.actualWorkedHours || parseFloat(p.hours) || 8);
+      const linkedIds = [p.requestId, p.linkedRequestId, p.overtimeRequestId].filter(Boolean).map(String);
+      return {
+        shiftId: p.id ? String(p.id) : '',
+        date: p.date || '',
+        timeIn: p.timeIn || '',
+        regularHours: regH,
+        overtimeHours: otH,
+        decisionRevision: Number(p.decisionRevision || 0),
+        keepAdminApproved: true,
+        requestIds: linkedIds
+      };
+    });
+
+    const targetIdsSet = new Set(targetsPayload.map((t) => t.shiftId).filter(Boolean));
+    const targetDatesSet = new Set(targetsPayload.map((t) => t.date).filter(Boolean));
+    const targetReqIdsSet = new Set(targetsPayload.flatMap((t) => t.requestIds));
+
+    const mutRes = await dispatchAtomicShiftMutation({
+      setState,
+      showToast,
+      onSyncStatusChange: handleSyncStatusUpdate,
+      mutatePayload: {
+        action: 'SET_OVERTIME_STATUS',
+        employeeId: employee.id,
+        employeeCode: employee.code || '',
+        overtimeDecision: isApprove ? 'approved' : 'rejected',
+        targets: targetsPayload,
+        clientMutationId: mutationId
+      },
+      applyOptimisticState: (prev) => {
+        const nextShifts = (prev.shifts || []).map((s) => {
+          if (!s) return s;
+          const isMatch = targetIdsSet.has(String(s.id)) ||
+            ((String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode) === empCodeStr)) && targetDatesSet.has(s.date));
+          if (!isMatch) return s;
+          const m = getShiftHoursMetrics(s, stateWithPartition);
+          const otH = m.overtimeHours || parseFloat(s.overtimeHours) || 0;
+          if (otH <= 0) return s;
+          const regHours = s.regularHours !== undefined ? s.regularHours : (m.regularHours || m.actualWorkedHours || parseFloat(s.hours) || 8);
+          const cleaned = (s.notes || s.note || '')
+            .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
+            .replace(/قيد الاعتماد/g, '')
+            .trim();
+          const newNote = isApprove
+            ? (cleaned ? `${cleaned} | ✅ إضافي معتمد (+${otH} س)` : `✅ ساعات عمل وإضافي معتمد (أساسي: ${regHours} س + إضافي: ${otH} س)`)
+            : (cleaned ? `${cleaned} | ❌ تم رفض الساعات الإضافية (+${otH} س)` : `ساعات الوردية الأساسية (${regHours} س) — ❌ تم رفض الساعات الإضافية (+${otH} س) بواسطة الإدارة العليا`);
+
+          return stampShiftDecision(
+            isApprove
+              ? {
+                  ...s,
+                  overtimeHours: otH,
+                  overtimeStatus: 'approved',
+                  isOvertimeApproved: true,
+                  rejectedOvertime: false,
+                  adminApproved: true,
+                  status: s.status === 'completed' ? 'completed' : 'approved',
+                  statusLabel: 'حضور معتمد (مع إضافي معتمد)',
+                  note: newNote,
+                  notes: newNote,
+                  approvedBy: 'الإدارة العليا',
+                  approvedAt: nowIso
+                }
+              : {
+                  ...s,
+                  hours: regHours,
+                  netHours: regHours,
+                  regularHours: regHours,
+                  overtimeHours: otH,
+                  overtimeStatus: 'rejected',
+                  isOvertimeApproved: false,
+                  rejectedOvertime: true,
+                  adminApproved: true,
+                  status: s.status === 'completed' ? 'completed' : 'approved',
+                  statusLabel: 'حضور معتمد (إضافي مرفوض)',
+                  note: newNote,
+                  notes: newNote,
+                  rejectedBy: 'الإدارة العليا',
+                  rejectedAt: nowIso
+                },
+            s,
+            { nowIso, mutationId }
+          );
+        });
+
+        const nextRequests = (prev.requests || []).map((r) => {
+          if (!r) return r;
+          const rDate = String(r.date || r.targetDate || r.details?.shiftDate || '').slice(0, 10);
+          const isOt = r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي';
+          const isMatch = (r.id && targetReqIdsSet.has(String(r.id))) ||
+            (r.shiftId && targetIdsSet.has(String(r.shiftId))) ||
+            (isOt && (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) && targetDatesSet.has(rDate) && r.status !== 'cancelled');
+          if (!isMatch) return r;
+          return isApprove
+            ? { ...r, status: 'approved', adminApproved: true, branchApproved: true, adminRejected: false, resolvedAt: nowIso, adminNote: 'تم اعتماد الساعات الإضافية من سجل البصمات' }
+            : { ...r, status: 'rejected', adminApproved: false, branchApproved: false, adminRejected: true, resolvedAt: nowIso, adminNote: 'تم رفض الساعات الإضافية بواسطة الإدارة العليا من سجل البصمات' };
+        });
+
+        return { ...prev, shifts: nextShifts, requests: nextRequests };
+      }
+    });
+
+    if (mutRes.ok && successMessage) {
+      showToast?.(successMessage);
+    }
+  }, [employee.id, employee.code, stateWithPartition, setState, showToast, handleSyncStatusUpdate]);
+
+  const handleQuickApproveOvertime = useCallback(async (punch) => {
     if (!punch) return;
-    const shiftMetrics = getShiftHoursMetrics(punch, state);
+    const shiftMetrics = getShiftHoursMetrics(punch, stateWithPartition);
     const otHours = shiftMetrics.overtimeHours || parseFloat(punch.overtimeHours) || 0;
     if (otHours <= 0) {
       showToast?.('⚠️ لا توجد ساعات إضافية لاحتسابها في هذه الوردية');
       return;
     }
-
-    const performQuickApprove = async () => {
-      const punchIdStr = String(punch.id || '');
-      const punchDate = punch.date;
-      const empIdStr = String(employee.id || punch.employeeId || '');
-      const empCodeStr = employee.code ? String(employee.code) : '';
-
-      // 1. تحديث الوردية في shifts
-      const updatedShifts = (state.shifts || []).map((s) => {
-        const isMatch = (punchIdStr && String(s.id) === punchIdStr) ||
-          ((String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode) === empCodeStr)) && s.date === punchDate && s.timeIn === punch.timeIn);
-        if (isMatch) {
-          const regHours = s.regularHours !== undefined ? s.regularHours : shiftMetrics.regularHours;
-          const cleanExistingNotes = (s.notes || s.note || '')
-            .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
-            .replace(/قيد الاعتماد/g, '')
-            .trim();
-          const newNote = cleanExistingNotes
-            ? `${cleanExistingNotes} | ✅ إضافي معتمد (+${otHours} س)`
-            : `✅ ساعات عمل وإضافي معتمد (أساسي: ${regHours} س + إضافي: ${otHours} س)`;
-
-          return {
-            ...s,
-            overtimeHours: otHours,
-            overtimeStatus: 'approved',
-            isOvertimeApproved: true,
-            rejectedOvertime: false,
-            adminApproved: true,
-            status: s.status === 'completed' ? 'completed' : 'approved',
-            statusLabel: 'حضور معتمد (مع إضافي معتمد)',
-            note: newNote,
-            notes: newNote,
-            approvedBy: 'الإدارة العليا',
-            approvedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          };
-        }
-        return s;
-      });
-
-      // 2. تحديث أو اعتماد أي طلب إضافي مرتبط في requests
-      let hasUpdatedReq = false;
-      const updatedRequests = (state.requests || []).map((r) => {
-        const isMatch = (r.id && (r.id === punch.requestId || r.id === punch.linkedRequestId || r.id === punch.overtimeRequestId || r.shiftId === punchIdStr || r.shiftId === punch.id)) ||
-          ((String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
-            (r.date === punchDate || r.targetDate === punchDate || r.details?.shiftDate === punchDate) &&
-            (r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي'));
-
-        if (isMatch) {
-          hasUpdatedReq = true;
-          return {
-            ...r,
-            status: 'approved',
-            adminApproved: true,
-            branchApproved: true,
-            adminRejected: false,
-            hours: otHours,
-            resolvedAt: new Date().toISOString(),
-            adminNote: 'تم اعتماد الساعات الإضافية مباشرة من سجل البصمات'
-          };
-        }
-        return r;
-      });
-
-      let nextState = {
-        ...state,
-        shifts: updatedShifts,
-        requests: updatedRequests
-      };
-
-      if (setState) setState(nextState);
-
-      let atomicSaved = false;
-      try {
-        const slicesToSave = { shifts: updatedShifts };
-        if (hasUpdatedReq) {
-          slicesToSave.requests = updatedRequests;
-        }
-        await apiSaveSettingsSlice(slicesToSave);
-        atomicSaved = true;
-      } catch (err) {
-        console.warn('[AttendancePunchesModal] Slice save warning:', err);
-      }
-
-      if (atomicSaved) {
-        try {
-          await saveStateLocally(nextState);
-          broadcastStateChange(nextState);
-        } catch (locErr) {
-          console.warn('[AttendancePunchesModal] Local save error:', locErr);
-        }
-      } else if (saveState) {
-        await saveState(nextState);
-      }
-
-      showToast?.(`✅ تم اعتماد الساعات الإضافية بنجاح: +${otHours} ساعة ليوم ${punchDate}`);
-    };
-
+    const performQuickApprove = () => executeOvertimeDecision([punch], 'approved', `✅ تم اعتماد الساعات الإضافية بنجاح: +${otHours} ساعة ليوم ${punch.date}`);
     if (executeWithOwnerGuard) {
       executeWithOwnerGuard({
         lockKey: 'lockApproveOvertime',
@@ -1953,120 +1909,22 @@ function AttendancePunchesModalContent({
     } else {
       await performQuickApprove();
     }
-  };
+  }, [stateWithPartition, showToast, executeOvertimeDecision, executeWithOwnerGuard, employee.name]);
 
-  const handleApproveAllPendingOvertime = async () => {
-    const pendingPunches = monthPunches.filter(p => {
-      const m = getShiftHoursMetrics(p, state);
+  const handleApproveAllPendingOvertime = useCallback(async () => {
+    const pendingPunches = monthPunches.filter((p) => {
+      const m = getShiftHoursMetrics(p, stateWithPartition);
       return !m.isOvertimeApproved && (m.overtimeStatus === 'pending' || p.overtimeStatus === 'pending') && m.overtimeHours > 0;
     });
-
     if (pendingPunches.length === 0) {
       showToast?.('ℹ️ لا توجد ساعات إضافية معلقة لاعتمادها');
       return;
     }
-
-    const performApproveAll = async () => {
-      const empIdStr = String(employee.id || '');
-      const empCodeStr = employee.code ? String(employee.code) : '';
-      const pendingDates = new Set(pendingPunches.map(p => p.date));
-      const pendingIds = new Set(pendingPunches.map(p => String(p.id)));
-
-      let totalApprovedHours = 0;
-
-      const updatedShifts = (state.shifts || []).map((s) => {
-        const isTarget = pendingIds.has(String(s.id)) ||
-          ((String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode) === empCodeStr)) && pendingDates.has(s.date));
-
-        if (isTarget) {
-          const m = getShiftHoursMetrics(s, state);
-          const otH = m.overtimeHours || parseFloat(s.overtimeHours) || 0;
-          if (otH > 0 && (!m.isOvertimeApproved || s.overtimeStatus === 'pending')) {
-            totalApprovedHours += otH;
-            const regHours = s.regularHours !== undefined ? s.regularHours : m.regularHours;
-            const cleanExistingNotes = (s.notes || s.note || '')
-              .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
-              .replace(/قيد الاعتماد/g, '')
-              .trim();
-            const newNote = cleanExistingNotes
-              ? `${cleanExistingNotes} | ✅ إضافي معتمد (+${otH} س)`
-              : `✅ ساعات عمل وإضافي معتمد (أساسي: ${regHours} س + إضافي: ${otH} س)`;
-
-            return {
-              ...s,
-              overtimeHours: otH,
-              overtimeStatus: 'approved',
-              isOvertimeApproved: true,
-              rejectedOvertime: false,
-              adminApproved: true,
-              status: s.status === 'completed' ? 'completed' : 'approved',
-              statusLabel: 'حضور معتمد (مع إضافي معتمد)',
-              note: newNote,
-              notes: newNote,
-              approvedBy: 'الإدارة العليا',
-              approvedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString()
-            };
-          }
-        }
-        return s;
-      });
-
-      const updatedRequests = (state.requests || []).map((r) => {
-        const isMatch = (
-          (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
-          (r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي') &&
-          (pendingDates.has(r.date) || pendingDates.has(r.targetDate) || pendingDates.has(r.details?.shiftDate)) &&
-          r.status !== 'rejected' && r.status !== 'cancelled'
-        );
-
-        if (isMatch) {
-          return {
-            ...r,
-            status: 'approved',
-            adminApproved: true,
-            branchApproved: true,
-            adminRejected: false,
-            resolvedAt: new Date().toISOString(),
-            adminNote: 'تم اعتماد الساعات الإضافية مجمعاً من سجل البصمات'
-          };
-        }
-        return r;
-      });
-
-      let nextState = {
-        ...state,
-        shifts: updatedShifts,
-        requests: updatedRequests
-      };
-
-      if (setState) setState(nextState);
-
-      let atomicSaved = false;
-      try {
-        await apiSaveSettingsSlice({
-          shifts: updatedShifts,
-          requests: updatedRequests
-        });
-        atomicSaved = true;
-      } catch (err) {
-        console.warn('[AttendancePunchesModal] Slice save warning:', err);
-      }
-
-      if (atomicSaved) {
-        try {
-          await saveStateLocally(nextState);
-          broadcastStateChange(nextState);
-        } catch (locErr) {
-          console.warn('[AttendancePunchesModal] Local save error:', locErr);
-        }
-      } else if (saveState) {
-        await saveState(nextState);
-      }
-
-      showToast?.(`⭐ تم اعتماد كافة الساعات الإضافية المعلقة بنجاح: ${totalApprovedHours.toFixed(2)} ساعة لـ ${pendingPunches.length} وردية`);
-    };
-
+    const performApproveAll = () => executeOvertimeDecision(
+      pendingPunches,
+      'approved',
+      `⭐ تم اعتماد كافة الساعات الإضافية المعلقة بنجاح: ${totalPendingOtHours.toFixed(2)} ساعة لـ ${pendingPunches.length} وردية`
+    );
     const proceedWithApproval = async () => {
       if (showConfirm) {
         const isConfirmed = await showConfirm({
@@ -2081,7 +1939,6 @@ function AttendancePunchesModalContent({
       }
       await performApproveAll();
     };
-
     if (executeWithOwnerGuard) {
       executeWithOwnerGuard({
         lockKey: 'lockApproveOvertime',
@@ -2092,116 +1949,13 @@ function AttendancePunchesModalContent({
     } else {
       await proceedWithApproval();
     }
-  };
+  }, [monthPunches, stateWithPartition, showToast, executeOvertimeDecision, totalPendingOtHours, showConfirm, employee.name, executeWithOwnerGuard]);
 
-  const handleQuickRejectOvertime = async (punch) => {
+  const handleQuickRejectOvertime = useCallback(async (punch) => {
     if (!punch) return;
-    const shiftMetrics = getShiftHoursMetrics(punch, state);
+    const shiftMetrics = getShiftHoursMetrics(punch, stateWithPartition);
     const otHours = shiftMetrics.overtimeHours || parseFloat(punch.overtimeHours) || 0;
-
-    const performQuickReject = async () => {
-      const punchIdStr = String(punch.id || '');
-      const punchDate = punch.date;
-      const empIdStr = String(employee.id || punch.employeeId || '');
-      const empCodeStr = employee.code ? String(employee.code) : '';
-
-      // 1. تحديث الوردية في shifts
-      const updatedShifts = (state.shifts || []).map((s) => {
-        const isMatch = (punchIdStr && String(s.id) === punchIdStr) ||
-          ((String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode) === empCodeStr)) && s.date === punchDate && s.timeIn === punch.timeIn);
-        if (isMatch) {
-          const rawCalculatedReg = shiftMetrics.regularHours !== undefined ? shiftMetrics.regularHours : (s.regularHours !== undefined ? s.regularHours : shiftMetrics.actualWorkedHours);
-          const safeRegHours = (rawCalculatedReg > 0)
-            ? rawCalculatedReg
-            : (shiftMetrics.actualWorkedHours > 0 ? shiftMetrics.actualWorkedHours : (parseFloat(s.hours) || 8));
-
-          const cleanExistingNotes = (s.notes || s.note || '')
-            .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
-            .replace(/قيد الاعتماد/g, '')
-            .trim();
-          const newNote = cleanExistingNotes
-            ? `${cleanExistingNotes} | ❌ تم رفض الساعات الإضافية (+${otHours} س) واحتساب الساعات الأساسية (${safeRegHours} س)`
-            : `ساعات الوردية الأساسية (${safeRegHours} س) — ❌ تم رفض الساعات الإضافية (+${otHours} س) بواسطة الإدارة العليا`;
-
-          return {
-            ...s,
-            hours: safeRegHours,
-            netHours: safeRegHours,
-            regularHours: safeRegHours,
-            overtimeHours: otHours,
-            overtimeStatus: 'rejected',
-            isOvertimeApproved: false,
-            rejectedOvertime: true,
-            adminApproved: true,
-            status: s.status === 'completed' ? 'completed' : 'approved',
-            statusLabel: 'حضور معتمد (إضافي مستبعد)',
-            note: newNote,
-            notes: newNote,
-            rejectedBy: 'الإدارة العليا',
-            rejectedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          };
-        }
-        return s;
-      });
-
-      // 2. تحديث أو رفض أي طلب إضافي مرتبط في requests
-      let hasUpdatedReq = false;
-      const updatedRequests = (state.requests || []).map((r) => {
-        const isMatch = (r.id && (r.id === punch.requestId || r.id === punch.linkedRequestId || r.id === punch.overtimeRequestId || r.shiftId === punchIdStr || r.shiftId === punch.id)) ||
-          ((String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
-            (r.date === punchDate || r.targetDate === punchDate || r.details?.shiftDate === punchDate) &&
-            (r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي'));
-
-        if (isMatch) {
-          hasUpdatedReq = true;
-          return {
-            ...r,
-            status: 'rejected',
-            adminApproved: false,
-            branchApproved: false,
-            adminRejected: true,
-            resolvedAt: new Date().toISOString(),
-            adminNote: 'تم رفض الساعات الإضافية بواسطة الإدارة العليا من سجل البصمات'
-          };
-        }
-        return r;
-      });
-
-      let nextState = {
-        ...state,
-        shifts: updatedShifts,
-        requests: updatedRequests
-      };
-
-      if (setState) setState(nextState);
-
-      let atomicSaved = false;
-      try {
-        const slicesToSave = { shifts: updatedShifts };
-        if (hasUpdatedReq) {
-          slicesToSave.requests = updatedRequests;
-        }
-        await apiSaveSettingsSlice(slicesToSave);
-        atomicSaved = true;
-      } catch (err) {
-        console.warn('[AttendancePunchesModal] Slice save warning in handleQuickRejectOvertime:', err);
-      }
-
-      if (atomicSaved) {
-        try {
-          await saveStateLocally(nextState);
-          broadcastStateChange(nextState);
-        } catch (locErr) {
-          console.warn('[AttendancePunchesModal] Local save error:', locErr);
-        }
-      } else if (saveState) {
-        await saveState(nextState);
-      }
-
-      showToast?.(`❌ تم رفض الساعات الإضافية (+${otHours} س) ليوم ${punchDate} واحتساب الساعات الأساسية فقط`);
-    };
-
+    const performQuickReject = () => executeOvertimeDecision([punch], 'rejected', `❌ تم رفض الساعات الإضافية (+${otHours} س) ليوم ${punch.date} واحتساب الساعات الأساسية فقط`);
     if (executeWithOwnerGuard) {
       executeWithOwnerGuard({
         lockKey: 'lockApproveOvertime',
@@ -2212,122 +1966,22 @@ function AttendancePunchesModalContent({
     } else {
       await performQuickReject();
     }
-  };
+  }, [stateWithPartition, executeOvertimeDecision, executeWithOwnerGuard, employee.name]);
 
-  const handleRejectAllPendingOvertime = async () => {
-    const pendingPunches = monthPunches.filter(p => {
-      const m = getShiftHoursMetrics(p, state);
+  const handleRejectAllPendingOvertime = useCallback(async () => {
+    const pendingPunches = monthPunches.filter((p) => {
+      const m = getShiftHoursMetrics(p, stateWithPartition);
       return !m.isOvertimeApproved && (m.overtimeStatus === 'pending' || p.overtimeStatus === 'pending') && m.overtimeHours > 0;
     });
-
     if (pendingPunches.length === 0) {
       showToast?.('ℹ️ لا توجد ساعات إضافية معلقة لرفضها');
       return;
     }
-
-    const performRejectAll = async () => {
-      const empIdStr = String(employee.id || '');
-      const empCodeStr = employee.code ? String(employee.code) : '';
-      const pendingDates = new Set(pendingPunches.map(p => p.date));
-      const pendingIds = new Set(pendingPunches.map(p => String(p.id)));
-
-      let totalRejectedHours = 0;
-
-      const updatedShifts = (state.shifts || []).map((s) => {
-        const isTarget = pendingIds.has(String(s.id)) ||
-          ((String(s.employeeId) === empIdStr || (empCodeStr && String(s.employeeCode) === empCodeStr)) && pendingDates.has(s.date));
-
-        if (isTarget) {
-          const m = getShiftHoursMetrics(s, state);
-          const otH = m.overtimeHours || parseFloat(s.overtimeHours) || 0;
-          if (otH > 0 && (!m.isOvertimeApproved || s.overtimeStatus === 'pending')) {
-            totalRejectedHours += otH;
-            const regHours = s.regularHours !== undefined ? s.regularHours : m.regularHours;
-            const cleanExistingNotes = (s.notes || s.note || '')
-              .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
-              .replace(/قيد الاعتماد/g, '')
-              .trim();
-            const newNote = cleanExistingNotes
-              ? `${cleanExistingNotes} | ❌ تم رفض الساعات الإضافية (+${otH} س) بواسطة الإدارة العليا`
-              : `ساعات الوردية الأساسية (${regHours} س) — ❌ تم رفض الساعات الإضافية (+${otH} س) بواسطة الإدارة العليا`;
-
-            return {
-              ...s,
-              hours: regHours,
-              netHours: regHours,
-              regularHours: regHours,
-              overtimeHours: otH,
-              overtimeStatus: 'rejected',
-              adminApproved: false,
-              rejectedOvertime: true,
-              status: s.status === 'completed' ? 'completed' : 'approved',
-              statusLabel: 'حضور معتمد (إضافي مرفوض)',
-              note: newNote,
-              notes: newNote,
-              rejectedBy: 'الإدارة العليا',
-              rejectedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString()
-            };
-          }
-        }
-        return s;
-      });
-
-      let hasUpdatedReq = false;
-      const updatedRequests = (state.requests || []).map((r) => {
-        const isTargetReq = (r.id && pendingIds.has(String(r.shiftId))) ||
-          ((String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
-            (pendingDates.has(r.date) || pendingDates.has(r.targetDate) || pendingDates.has(r.details?.shiftDate)) &&
-            (r.type === 'overtime' || r.type === 'طلب اضافي' || r.type === 'إضافي'));
-
-        if (isTargetReq && (r.status === 'pending' || r.status === 'pending_admin' || !r.adminApproved)) {
-          hasUpdatedReq = true;
-          return {
-            ...r,
-            status: 'rejected',
-            adminApproved: false,
-            branchApproved: false,
-            resolvedAt: new Date().toISOString(),
-            adminNote: 'تم رفض كافة الساعات الإضافية المعلقة بواسطة الإدارة العليا'
-          };
-        }
-        return r;
-      });
-
-      let nextState = {
-        ...state,
-        shifts: updatedShifts,
-        requests: updatedRequests
-      };
-
-      if (setState) setState(nextState);
-
-      let atomicSaved = false;
-      try {
-        const slicesToSave = { shifts: updatedShifts };
-        if (hasUpdatedReq) {
-          slicesToSave.requests = updatedRequests;
-        }
-        await apiSaveSettingsSlice(slicesToSave);
-        atomicSaved = true;
-      } catch (err) {
-        console.warn('[AttendancePunchesModal] Slice save warning in handleRejectAllPendingOvertime:', err);
-      }
-
-      if (atomicSaved) {
-        try {
-          await saveStateLocally(nextState);
-          broadcastStateChange(nextState);
-        } catch (locErr) {
-          console.warn('[AttendancePunchesModal] Local save error:', locErr);
-        }
-      } else if (saveState) {
-        await saveState(nextState);
-      }
-
-      showToast?.(`❌ تم رفض كافة الساعات الإضافية المعلقة (-${totalRejectedHours.toFixed(2)} س) بنجاح`);
-    };
-
+    const performRejectAll = () => executeOvertimeDecision(
+      pendingPunches,
+      'rejected',
+      `❌ تم رفض كافة الساعات الإضافية المعلقة (-${totalPendingOtHours.toFixed(2)} س) بنجاح`
+    );
     const proceedWithRejection = async () => {
       if (showConfirm) {
         const isConfirmed = await showConfirm({
@@ -2342,7 +1996,6 @@ function AttendancePunchesModalContent({
       }
       await performRejectAll();
     };
-
     if (executeWithOwnerGuard) {
       executeWithOwnerGuard({
         lockKey: 'lockApproveOvertime',
@@ -2353,7 +2006,138 @@ function AttendancePunchesModalContent({
     } else {
       await proceedWithRejection();
     }
-  };
+  }, [monthPunches, stateWithPartition, showToast, executeOvertimeDecision, totalPendingOtHours, showConfirm, employee.name, executeWithOwnerGuard]);
+
+  // ⚡ التحضير المسبق لنماذج عرض الصفوف (Pre-computed Row ViewModels) مرة واحدة داخل useMemo بدلاً من الـ Render
+  const rowVMByKey = useMemo(() => {
+    const map = new Map();
+    if (!empPartition || !stateWithPartition) return map;
+    for (let i = 0; i < displayedTimeline.length; i++) {
+      const item = displayedTimeline[i];
+      if (!item || (item.recordType && item.recordType !== 'shift')) continue;
+      const vmKey = String(item.id || `${item.date}_${item.timeIn || ''}_${i}`);
+      map.set(vmKey, buildShiftRowViewModel(item, {
+        partition: empPartition,
+        stateWithPartition,
+        employee,
+        getBranchRate
+      }));
+    }
+    return map;
+  }, [displayedTimeline, empPartition, stateWithPartition, employee, getBranchRate]);
+
+  // تقسيم الفروع المحسوب مسبقاً للعرض متعدد الفروع بدون أي Reduce أثناء الـ JSX Render
+  const branchPanelsData = useMemo(() => {
+    if (!isMultiBranch) return [];
+    const branchesList = state.branches || [];
+    return employeeBranchesList
+      .filter((bd) => selectedBranchFilter === 'all' || String(bd.branchId) === String(selectedBranchFilter))
+      .map((bd) => {
+        const bId = bd.branchId;
+        const bObj = empPartition?.branchesByKey?.get(String(bId)) || branchesList.find((b) => isBranchMatch(bId, b));
+        const bName = bObj ? bObj.name : (bd.branchName || `فرع ${bId}`);
+        const targetB = bObj || { id: bId, branchId: bId, name: bd.branchName };
+
+        const bPunches = monthPunches.filter((p) => {
+          const isMatch = isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
+          if (isMatch) return true;
+          if (!p.branchId && !p.branchName) return isBranchMatch(employeeBranchesList[0]?.branchId, targetB);
+          return false;
+        });
+
+        const bTimeline = displayedTimeline.filter((p) => {
+          if (p.recordType === 'off_day') {
+            if (p.isOtherBranchShift) return true;
+            if (p.branchId) return isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
+            return true;
+          }
+          if (p.recordType === 'missing_shift') {
+            if (p.branchId) return isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
+            return true;
+          }
+          if (p.recordType === 'leave') {
+            if (p.branchId === 'all') return true;
+            if (p.branchId) return isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
+            return isBranchMatch(employeeBranchesList[0]?.branchId, targetB);
+          }
+          const isMatch = isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
+          if (isMatch) return true;
+          if (!p.branchId && !p.branchName) return isBranchMatch(employeeBranchesList[0]?.branchId, targetB);
+          return false;
+        });
+
+        let bTotalBreakNum = 0;
+        let bTotalApprovedOt = 0;
+        let bTotalPendingOt = 0;
+        let bTotalRegHours = 0;
+        let bShiftsEarned = 0;
+        for (const p of bPunches) {
+          bTotalBreakNum += parseFloat(p.breakHours) || 0;
+          const m = getShiftHoursMetrics(p, stateWithPartition);
+          if (m.isOvertimeApproved) bTotalApprovedOt += m.overtimeHours;
+          if (m.overtimeStatus === 'pending') bTotalPendingOt += m.overtimeHours;
+          bTotalRegHours += getEffectiveShiftHours(p, stateWithPartition) || 0;
+          const isRej = p.isRejectedPhoto || p.status === 'rejected_photo' || (typeof p.statusLabel === 'string' && p.statusLabel.includes('رفض الصورة'));
+          if (!isRej) {
+            bShiftsEarned += m.payableHours * getBranchRate(bId, p.date);
+          }
+        }
+
+        const bPaidLeaves = bTimeline.filter((p) => p.recordType === 'leave' && !p.isUnpaid && (parseFloat(p.hours || p.regularHours || p.payableHours) > 0));
+        const bPaidLeaveHours = bPaidLeaves.reduce((acc, p) => acc + (parseFloat(p.hours || p.regularHours || p.payableHours) || 0), 0);
+        const bPaidLeaveEarnings = bPaidLeaves.reduce((acc, p) => acc + ((parseFloat(p.hours || p.regularHours || p.payableHours) || 0) * getBranchRate(bId, p.date)), 0);
+        const bEffectiveRegHours = bTotalRegHours + bPaidLeaveHours;
+
+        const bRowVMs = new Map();
+        bTimeline.forEach((item, idx) => {
+          if (!item || (item.recordType && item.recordType !== 'shift')) return;
+          const k = String(item.id || `${item.date}_${item.timeIn || ''}_${idx}`);
+          bRowVMs.set(k, buildShiftRowViewModel(item, {
+            partition: empPartition,
+            stateWithPartition,
+            employee,
+            getBranchRate,
+            branchObjOverride: bd
+          }));
+        });
+
+        return {
+          bd,
+          bId,
+          bName,
+          bPunches,
+          bTimeline,
+          bRowVMs,
+          bShiftsCount: bPunches.length,
+          bTotalBreak: bTotalBreakNum.toFixed(2),
+          bTotalApprovedOt,
+          bTotalPendingOt,
+          bTotalRegHours,
+          bPaidLeaveDaysCount: bPaidLeaves.length,
+          bPaidLeaveHours,
+          bPaidLeaveEarnings,
+          bEffectiveRegHours,
+          bEffectiveTotalWork: (bEffectiveRegHours + bTotalApprovedOt).toFixed(2),
+          bTotalEarned: (bShiftsEarned + bPaidLeaveEarnings).toFixed(2)
+        };
+      });
+  }, [isMultiBranch, state.branches, employeeBranchesList, selectedBranchFilter, empPartition, monthPunches, displayedTimeline, stateWithPartition, employee, getBranchRate]);
+
+  const branchPunchCountsMap = useMemo(() => {
+    const counts = new Map();
+    if (!isMultiBranch) return counts;
+    for (const bd of employeeBranchesList) {
+      const bObj = { id: bd.branchId, branchId: bd.branchId };
+      const c = monthPunches.filter((p) => isBranchMatch(p.branchId, bObj) || (p.branchName && bd.branchName && p.branchName.trim() === bd.branchName.trim())).length;
+      counts.set(String(bd.branchId), c);
+    }
+    return counts;
+  }, [isMultiBranch, employeeBranchesList, monthPunches]);
+
+  const visibleSingleTimeline = useMemo(() => {
+    if (isMultiBranch) return [];
+    return displayedTimeline.slice(0, visibleRowsLimit);
+  }, [isMultiBranch, displayedTimeline, visibleRowsLimit]);
 
 
   return (
@@ -2380,6 +2164,55 @@ function AttendancePunchesModalContent({
               <span style={{ background: manualCount > 0 ? '#fef3c7' : '#f1f5f9', color: manualCount > 0 ? '#b45309' : '#64748b', border: '1px solid ' + (manualCount > 0 ? '#fcd34d' : '#e2e8f0'), padding: '3px 10px', borderRadius: '12px', fontSize: '12px', fontWeight: 800 }}>
                 🖐️ بصمات يدوية هذا الشهر: {manualCount}
               </span>
+              {syncStatusBadge?.status && syncStatusBadge.status !== 'idle' && (
+                <span
+                  style={{
+                    background:
+                      syncStatusBadge.status === 'syncing'
+                        ? '#e0f2fe'
+                        : syncStatusBadge.status === 'synced'
+                          ? '#dcfce7'
+                          : syncStatusBadge.status === 'queued'
+                            ? '#fef3c7'
+                            : '#fee2e2',
+                    color:
+                      syncStatusBadge.status === 'syncing'
+                        ? '#0369a1'
+                        : syncStatusBadge.status === 'synced'
+                          ? '#15803d'
+                          : syncStatusBadge.status === 'queued'
+                            ? '#b45309'
+                            : '#b91c1c',
+                    border:
+                      '1px solid ' +
+                      (syncStatusBadge.status === 'syncing'
+                        ? '#bae6fd'
+                        : syncStatusBadge.status === 'synced'
+                          ? '#bbf7d0'
+                          : syncStatusBadge.status === 'queued'
+                            ? '#fde68a'
+                            : '#fecaca'),
+                    padding: '3px 10px',
+                    borderRadius: '12px',
+                    fontSize: '11.5px',
+                    fontWeight: 800
+                  }}
+                >
+                  {syncStatusBadge.status === 'syncing' && '⏳ '}
+                  {syncStatusBadge.status === 'synced' && '☁️ '}
+                  {syncStatusBadge.status === 'queued' && '💾 '}
+                  {syncStatusBadge.status === 'error' && '⚠️ '}
+                  {syncStatusBadge.message || (
+                    syncStatusBadge.status === 'syncing'
+                      ? 'جاري الحفظ الفوري...'
+                      : syncStatusBadge.status === 'synced'
+                        ? 'محفوظ ومؤمّن'
+                        : syncStatusBadge.status === 'queued'
+                          ? 'محفوظ محلياً (بانتظار الاتصال)'
+                          : 'تعذر الحفظ'
+                  )}
+                </span>
+              )}
             </h3>
             <span style={{ fontSize: '13px', color: 'var(--muted)' }}>
               {isMultiBranch ? `الفروع: ${employeeBranchName}` : `الفرع: ${employeeBranchName}`} | المسمى الوظيفي: {employee.jobTitle} {periodLabel ? ` • (${periodLabel})` : ''}
@@ -2619,8 +2452,38 @@ function AttendancePunchesModalContent({
             <span style={{ background: '#059669', color: '#fff', padding: '1px 7px', borderRadius: '6px', fontSize: '11px', marginRight: '6px' }}>
               {monthPunches.length} وردية
             </span>
+            {(isPendingModalPeriod || isLoadingHistorical) && (
+              <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 7px', borderRadius: '6px', fontSize: '11px', fontWeight: 800 }}>
+                ⏳ {isLoadingHistorical ? 'جلب أرشيف...' : 'تحديث...'}
+              </span>
+            )}
           </div>
         </div>
+
+        {isCurrentModalCycleFrozen && (
+          <div style={{
+            background: '#fffbeb',
+            border: '1.5px solid #f59e0b',
+            borderRadius: '10px',
+            padding: '10px 14px',
+            marginBottom: '14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '8px',
+            color: '#92400e',
+            fontSize: '12.5px',
+            fontWeight: 700
+          }}>
+            <span>
+              🔒 دورة شهر <strong>{modalMonth}</strong> مجمدة محاسبياً — التعديلات الإدارية واعتماد/رفض الإضافي مقيد على الخادم لصلاحية المالك فقط.
+            </span>
+            <span style={{ background: '#fef3c7', border: '1px solid #fcd34d', padding: '2px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: 800 }}>
+              حماية الدورة المجمدة مفعّلة
+            </span>
+          </div>
+        )}
 
         {!isHydrated ? (
           <div style={{ textAlign: 'center', padding: '60px 20px', color: '#0d9488', fontWeight: 600 }}>
@@ -2630,334 +2493,313 @@ function AttendancePunchesModalContent({
         ) : (
           <>
             {showLiveBanner && (
-          <div style={{ background: '#ecfdf5', border: '1.5px solid #10b981', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(16, 185, 129, 0.08)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span style={{ fontSize: '26px' }}>🟢</span>
-              <div>
-                <strong style={{ color: '#065f46', fontSize: '15px' }}>
-                  {livePunch?.isOvernight
-                    ? 'الموظف على رأس العمل حالياً 🌙 (وردية ليلية عابرة لمنتصف الليل)'
-                    : livePunch
-                      ? 'الموظف على رأس العمل حالياً (حضور حي نشط)'
-                      : 'توجد وردية مفتوحة للموظف بانتظار إنهاء الانصراف'}
-                </strong>
-                <div style={{ fontSize: '13px', color: '#047857', marginTop: '3px' }}>
-                  {livePunch?.isOvernight && (
-                    <span style={{ background: '#047857', color: '#fff', padding: '1px 7px', borderRadius: '4px', fontSize: '11px', fontWeight: 800, marginLeft: '6px', display: 'inline-block' }}>
-                      🌙 وردية ليلية بدأت أمس
-                    </span>
-                  )}
-                  تاريخ البدء: <strong>{(livePunch || unclosedLiveShift)?.date}</strong> | وقت الدخول: <strong>{(livePunch || unclosedLiveShift)?.timeIn}</strong>
-                  {livePunch ? ` | المنقضي حتى الآن: ${activeElapsedHours} ساعة` : ' | الحالة: قيد العمل الآن'}
+              <div style={{ background: '#ecfdf5', border: '1.5px solid #10b981', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(16, 185, 129, 0.08)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <span style={{ fontSize: '26px' }}>🟢</span>
+                  <div>
+                    <strong style={{ color: '#065f46', fontSize: '15px' }}>
+                      {livePunch?.isOvernight
+                        ? 'الموظف على رأس العمل حالياً 🌙 (وردية ليلية عابرة لمنتصف الليل)'
+                        : livePunch
+                          ? 'الموظف على رأس العمل حالياً (حضور حي نشط)'
+                          : 'توجد وردية مفتوحة للموظف بانتظار إنهاء الانصراف'}
+                    </strong>
+                    <div style={{ fontSize: '13px', color: '#047857', marginTop: '3px' }}>
+                      {livePunch?.isOvernight && (
+                        <span style={{ background: '#047857', color: '#fff', padding: '1px 7px', borderRadius: '4px', fontSize: '11px', fontWeight: 800, marginLeft: '6px', display: 'inline-block' }}>
+                          🌙 وردية ليلية بدأت أمس
+                        </span>
+                      )}
+                      تاريخ البدء: <strong>{(livePunch || unclosedLiveShift)?.date}</strong> | وقت الدخول: <strong>{(livePunch || unclosedLiveShift)?.timeIn}</strong>
+                      {livePunch ? ` | المنقضي حتى الآن: ${activeElapsedHours} ساعة` : ' | الحالة: قيد العمل الآن'}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  {(() => {
+                    const liveObj = livePunch || unclosedLiveShift;
+                    const meth = getPunchMethodDetails(liveObj);
+                    return (
+                      <span style={{
+                        background: meth.bg,
+                        color: meth.color,
+                        border: `1px solid ${meth.border}`,
+                        padding: '5px 14px',
+                        borderRadius: '20px',
+                        fontWeight: '800',
+                        fontSize: '12px',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
+                      }}>
+                        <span>{meth.icon}</span>
+                        <span>{meth.label}</span>
+                        {meth.subText && (
+                          <span style={{ fontSize: '10.5px', opacity: 0.85, borderRight: `1px solid ${meth.border}`, paddingRight: '6px', marginRight: '2px' }}>
+                            {meth.subText}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })()}
+                  <button
+                    className="btn btn-stop"
+                    style={{
+                      padding: '7px 16px',
+                      fontSize: '12.5px',
+                      fontWeight: 'bold',
+                      background: '#dc2626',
+                      color: '#fff',
+                      border: 'none',
+                      borderRadius: '8px',
+                      cursor: isStoppingShift ? 'not-allowed' : 'pointer',
+                      opacity: isStoppingShift ? 0.6 : 1,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px'
+                    }}
+                    disabled={isStoppingShift}
+                    onClick={handleStopLiveShift}
+                  >
+                    {isStoppingShift ? 'جاري الإنهاء...' : '⏹ إنهاء الوردية الآن'}
+                  </button>
                 </div>
               </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              {(() => {
-                const liveObj = livePunch || unclosedLiveShift;
-                const meth = getPunchMethodDetails(liveObj);
-                return (
-                  <span style={{
-                    background: meth.bg,
-                    color: meth.color,
-                    border: `1px solid ${meth.border}`,
-                    padding: '5px 14px',
+            )}
+
+            {showLeaveBanner && (
+              <div style={{ background: '#f0f9ff', border: '1.5px solid #0284c7', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(2, 132, 199, 0.08)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <span style={{ fontSize: '26px' }}>🏖️</span>
+                  <div>
+                    <strong style={{ color: '#0369a1', fontSize: '15px' }}>
+                      الموظف في إجازة معتمدة رسمية ({approvedLeaveToday.leaveType === 'unpaid' ? 'إجازة بدون أجر' : approvedLeaveToday.leaveType === 'sick' ? 'إجازة مرضية' : 'إجازة سنوية'})
+                    </strong>
+                    <div style={{ fontSize: '13px', color: '#0284c7', marginTop: '3px' }}>
+                      فترة الإجازة: من <strong dir="ltr">{toCleanDateOnly(approvedLeaveToday.startDate)}</strong> إلى <strong dir="ltr">{toCleanDateOnly(approvedLeaveToday.endDate || approvedLeaveToday.startDate)}</strong> ({calculateInclusiveLeaveDays(approvedLeaveToday.startDate, approvedLeaveToday.endDate || approvedLeaveToday.startDate)} يوم) | الحالة: معتمدة ومسجلة بالنظام
+                    </div>
+                  </div>
+                </div>
+                <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #7dd3fc', padding: '5px 14px', borderRadius: '20px', fontWeight: '800', fontSize: '12px' }}>
+                  🏖️ في إجازة معتمدة
+                </span>
+              </div>
+            )}
+
+            {showPastUnclosedBanner && (
+              <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(245, 158, 11, 0.08)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <span style={{ fontSize: '26px' }}>⚠️</span>
+                  <div>
+                    <strong style={{ color: '#b45309', fontSize: '15px' }}>
+                      توجد وردية سابقة غير مغلقة لم يتم تسجيل انصراف لها
+                    </strong>
+                    <div style={{ fontSize: '13px', color: '#92400e', marginTop: '3px' }}>
+                      تاريخ البدء: <strong>{unclosedPastShift.date}</strong> | وقت الدخول: <strong>{unclosedPastShift.timeIn}</strong> | الحالة: معلقة (سابقة)
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <button
+                    className="btn btn-warning"
+                    style={{ padding: '7px 16px', fontSize: '12.5px', background: '#d97706', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 800, cursor: isStoppingShift ? 'not-allowed' : 'pointer' }}
+                    disabled={isStoppingShift}
+                    onClick={() => handleStopShiftForRow(unclosedPastShift)}
+                  >
+                    {isStoppingShift ? 'جاري الإغلاق...' : '⏹ إغلاق الوردية السابقة'}
+                  </button>
+                  <button
+                    className="del-btn"
+                    style={{ padding: '7px 14px', fontSize: '12.5px', background: '#ef4444', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 800, cursor: 'pointer' }}
+                    onClick={() => handleDeletePunch(unclosedPastShift)}
+                  >
+                    🗑️ حذف السجل غير المكتمل
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ── شريط فلاتر الخط الزمني لسجل البصمات (كافة الأيام / ورديات / إجازات / أيام راحة) ── */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+              padding: '10px 16px',
+              background: 'var(--surface-muted, #f8fafc)',
+              borderRadius: '12px',
+              border: '1.5px solid var(--border)',
+              marginBottom: '16px',
+              boxShadow: '0 2px 6px rgba(0,0,0,0.02)'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '13px', fontWeight: 800, color: 'var(--text-secondary)' }}>
+                  📋 عرض السجل:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter('all')}
+                  style={{
+                    padding: '6px 14px',
                     borderRadius: '20px',
-                    fontWeight: '800',
                     fontSize: '12px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    background: timelineFilter === 'all' ? 'linear-gradient(135deg, #0d9488, #0f766e)' : '#ffffff',
+                    color: timelineFilter === 'all' ? '#ffffff' : '#475569',
+                    border: timelineFilter === 'all' ? 'none' : '1px solid #cbd5e1'
+                  }}
+                  title="عرض أيام الحضور الفعلي والراحة المنقضية بالتسلسل"
+                >
+                  🌐 كافة أيام الحضور والراحة ({timelineCounts.all})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter('shifts')}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: '20px',
+                    fontSize: '12px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    background: timelineFilter === 'shifts' ? 'linear-gradient(135deg, #0284c7, #0369a1)' : '#ffffff',
+                    color: timelineFilter === 'shifts' ? '#ffffff' : '#475569',
+                    border: timelineFilter === 'shifts' ? 'none' : '1px solid #cbd5e1'
+                  }}
+                >
+                  ⏱️ الورديات الفعلية ({timelineCounts.shifts})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter('leaves')}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: '20px',
+                    fontSize: '12px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    background: timelineFilter === 'leaves' ? 'linear-gradient(135deg, #7c3aed, #6d28d9)' : '#ffffff',
+                    color: timelineFilter === 'leaves' ? '#ffffff' : '#475569',
+                    border: timelineFilter === 'leaves' ? 'none' : '1px solid #cbd5e1'
+                  }}
+                >
+                  🏖️ الإجازات المعتمدة ({timelineCounts.leaves})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter('off_days')}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: '20px',
+                    fontSize: '12px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    background: timelineFilter === 'off_days' ? 'linear-gradient(135deg, #b45309, #92400e)' : '#ffffff',
+                    color: timelineFilter === 'off_days' ? '#ffffff' : '#475569',
+                    border: timelineFilter === 'off_days' ? 'none' : '1px solid #cbd5e1'
+                  }}
+                >
+                  ☕ أيام الراحة المجدولة ({timelineCounts.offDays})
+                </button>
+                {timelineCounts.pastAbsences > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTimelineFilter('past_absences')}
+                    style={{
+                      padding: '6px 14px',
+                      borderRadius: '20px',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      background: timelineFilter === 'past_absences' ? 'linear-gradient(135deg, #ef4444, #dc2626)' : '#fef2f2',
+                      color: timelineFilter === 'past_absences' ? '#ffffff' : '#dc2626',
+                      border: timelineFilter === 'past_absences' ? 'none' : '1.5px solid #fca5a5'
+                    }}
+                    title="أيام عمل سابقة انقضت دون تسجيل حضور ودون عذر"
+                  >
+                    ⚠️ غياب سابق غير مسجل ({timelineCounts.pastAbsences})
+                  </button>
+                )}
+                {timelineCounts.futureDays > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTimelineFilter('future_scheduled')}
+                    style={{
+                      padding: '6px 14px',
+                      borderRadius: '20px',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      background: timelineFilter === 'future_scheduled' ? 'linear-gradient(135deg, #0369a1, #0284c7)' : '#f0f9ff',
+                      color: timelineFilter === 'future_scheduled' ? '#ffffff' : '#0369a1',
+                      border: timelineFilter === 'future_scheduled' ? 'none' : '1.5px solid #bae6fd'
+                    }}
+                    title="معاينة جدول الورديات المجدولة للأيام القادمة حتى نهاية الشهر"
+                  >
+                    🔮 الأيام المتبقية بالدورة ({timelineCounts.futureDays})
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => setTimelineSortOrder(prev => prev === 'asc' ? 'desc' : 'asc')}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    background: '#ffffff',
+                    color: '#0d9488',
+                    border: '1.5px solid #0d9488',
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: '6px',
                     boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
-                  }}>
-                    <span>{meth.icon}</span>
-                    <span>{meth.label}</span>
-                    {meth.subText && (
-                      <span style={{ fontSize: '10.5px', opacity: 0.85, borderRight: `1px solid ${meth.border}`, paddingRight: '6px', marginRight: '2px' }}>
-                        {meth.subText}
-                      </span>
-                    )}
-                  </span>
-                );
-              })()}
-              <button
-                className="btn btn-stop"
-                style={{
-                  padding: '7px 16px',
-                  fontSize: '12.5px',
-                  fontWeight: 'bold',
-                  background: '#dc2626',
-                  color: '#fff',
-                  border: 'none',
-                  borderRadius: '8px',
-                  cursor: isStoppingShift ? 'not-allowed' : 'pointer',
-                  opacity: isStoppingShift ? 0.6 : 1,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-                disabled={isStoppingShift}
-                onClick={handleStopLiveShift}
-              >
-                {isStoppingShift ? 'جاري الإنهاء...' : '⏹ إنهاء الوردية الآن'}
-              </button>
-            </div>
-          </div>
-        )}
+                  }}
+                  title={timelineSortOrder === 'asc' ? 'الترتيب الحالي: بالتسلسل الزمني المتصل من بداية الدورة حتى اليوم. اضغط للفرز التنازلي' : 'الترتيب الحالي: تنازلي من الأحدث إلى الأقدم. اضغط للفرز بالتسلسل'}
+                >
+                  <span>{timelineSortOrder === 'asc' ? '⬆️ بالتسلسل (من البداية)' : '⬇️ تنازلي (من الأحدث)'}</span>
+                </button>
 
-        {showLeaveBanner && (
-          <div style={{ background: '#f0f9ff', border: '1.5px solid #0284c7', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(2, 132, 199, 0.08)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span style={{ fontSize: '26px' }}>🏖️</span>
-              <div>
-                <strong style={{ color: '#0369a1', fontSize: '15px' }}>
-                  الموظف في إجازة معتمدة رسمية ({approvedLeaveToday.leaveType === 'unpaid' ? 'إجازة بدون أجر' : approvedLeaveToday.leaveType === 'sick' ? 'إجازة مرضية' : 'إجازة سنوية'})
-                </strong>
-                <div style={{ fontSize: '13px', color: '#0284c7', marginTop: '3px' }}>
-                  فترة الإجازة: من <strong>{approvedLeaveToday.startDate}</strong> إلى <strong>{approvedLeaveToday.endDate || approvedLeaveToday.startDate}</strong> ({approvedLeaveToday.daysCount || 1} يوم) | الحالة: معتمدة ومسجلة بالنظام
-                </div>
-              </div>
-            </div>
-            <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #7dd3fc', padding: '5px 14px', borderRadius: '20px', fontWeight: '800', fontSize: '12px' }}>
-              🏖️ في إجازة معتمدة
-            </span>
-          </div>
-        )}
-
-        {showPastUnclosedBanner && (
-          <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 4px 12px rgba(245, 158, 11, 0.08)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span style={{ fontSize: '26px' }}>⚠️</span>
-              <div>
-                <strong style={{ color: '#b45309', fontSize: '15px' }}>
-                  توجد وردية سابقة غير مغلقة لم يتم تسجيل انصراف لها
-                </strong>
-                <div style={{ fontSize: '13px', color: '#92400e', marginTop: '3px' }}>
-                  تاريخ البدء: <strong>{unclosedPastShift.date}</strong> | وقت الدخول: <strong>{unclosedPastShift.timeIn}</strong> | الحالة: معلقة (سابقة)
-                </div>
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-              <button
-                className="btn btn-warning"
-                style={{ padding: '7px 16px', fontSize: '12.5px', background: '#d97706', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 800, cursor: isStoppingShift ? 'not-allowed' : 'pointer' }}
-                disabled={isStoppingShift}
-                onClick={() => handleStopShiftForRow(unclosedPastShift)}
-              >
-                {isStoppingShift ? 'جاري الإغلاق...' : '⏹ إغلاق الوردية السابقة'}
-              </button>
-              <button
-                className="del-btn"
-                style={{ padding: '7px 14px', fontSize: '12.5px', background: '#ef4444', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 800, cursor: 'pointer' }}
-                onClick={() => handleDeletePunch(unclosedPastShift)}
-              >
-                🗑️ حذف السجل غير المكتمل
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* ── شريط فلاتر الخط الزمني لسجل البصمات (كافة الأيام / ورديات / إجازات / أيام راحة) ── */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: '10px',
-          padding: '10px 16px',
-          background: 'var(--surface-muted, #f8fafc)',
-          borderRadius: '12px',
-          border: '1.5px solid var(--border)',
-          marginBottom: '16px',
-          boxShadow: '0 2px 6px rgba(0,0,0,0.02)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '13px', fontWeight: 800, color: 'var(--text-secondary)' }}>
-              📋 عرض السجل:
-            </span>
-            <button
-              type="button"
-              onClick={() => setTimelineFilter('all')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '20px',
-                fontSize: '12px',
-                fontWeight: 800,
-                cursor: 'pointer',
-                background: timelineFilter === 'all' ? 'linear-gradient(135deg, #0d9488, #0f766e)' : '#ffffff',
-                color: timelineFilter === 'all' ? '#ffffff' : '#475569',
-                border: timelineFilter === 'all' ? 'none' : '1px solid #cbd5e1'
-              }}
-              title="عرض أيام الحضور الفعلي والراحة المنقضية بالتسلسل"
-            >
-              🌐 كافة أيام الحضور والراحة ({timelineCounts.all})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTimelineFilter('shifts')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '20px',
-                fontSize: '12px',
-                fontWeight: 800,
-                cursor: 'pointer',
-                background: timelineFilter === 'shifts' ? 'linear-gradient(135deg, #0284c7, #0369a1)' : '#ffffff',
-                color: timelineFilter === 'shifts' ? '#ffffff' : '#475569',
-                border: timelineFilter === 'shifts' ? 'none' : '1px solid #cbd5e1'
-              }}
-            >
-              ⏱️ الورديات الفعلية ({timelineCounts.shifts})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTimelineFilter('leaves')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '20px',
-                fontSize: '12px',
-                fontWeight: 800,
-                cursor: 'pointer',
-                background: timelineFilter === 'leaves' ? 'linear-gradient(135deg, #7c3aed, #6d28d9)' : '#ffffff',
-                color: timelineFilter === 'leaves' ? '#ffffff' : '#475569',
-                border: timelineFilter === 'leaves' ? 'none' : '1px solid #cbd5e1'
-              }}
-            >
-              🏖️ الإجازات المعتمدة ({timelineCounts.leaves})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTimelineFilter('off_days')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '20px',
-                fontSize: '12px',
-                fontWeight: 800,
-                cursor: 'pointer',
-                background: timelineFilter === 'off_days' ? 'linear-gradient(135deg, #b45309, #92400e)' : '#ffffff',
-                color: timelineFilter === 'off_days' ? '#ffffff' : '#475569',
-                border: timelineFilter === 'off_days' ? 'none' : '1px solid #cbd5e1'
-              }}
-            >
-              ☕ أيام الراحة المجدولة ({timelineCounts.offDays})
-            </button>
-            {timelineCounts.pastAbsences > 0 && (
-              <button
-                type="button"
-                onClick={() => setTimelineFilter('past_absences')}
-                style={{
-                  padding: '6px 14px',
-                  borderRadius: '20px',
-                  fontSize: '12px',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  background: timelineFilter === 'past_absences' ? 'linear-gradient(135deg, #ef4444, #dc2626)' : '#fef2f2',
-                  color: timelineFilter === 'past_absences' ? '#ffffff' : '#dc2626',
-                  border: timelineFilter === 'past_absences' ? 'none' : '1.5px solid #fca5a5'
-                }}
-                title="أيام عمل سابقة انقضت دون تسجيل حضور ودون عذر"
-              >
-                ⚠️ غياب سابق غير مسجل ({timelineCounts.pastAbsences})
-              </button>
-            )}
-            {timelineCounts.futureDays > 0 && (
-              <button
-                type="button"
-                onClick={() => setTimelineFilter('future_scheduled')}
-                style={{
-                  padding: '6px 14px',
-                  borderRadius: '20px',
-                  fontSize: '12px',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  background: timelineFilter === 'future_scheduled' ? 'linear-gradient(135deg, #0369a1, #0284c7)' : '#f0f9ff',
-                  color: timelineFilter === 'future_scheduled' ? '#ffffff' : '#0369a1',
-                  border: timelineFilter === 'future_scheduled' ? 'none' : '1.5px solid #bae6fd'
-                }}
-                title="معاينة جدول الورديات المجدولة للأيام القادمة حتى نهاية الشهر"
-              >
-                🔮 الأيام المتبقية بالدورة ({timelineCounts.futureDays})
-              </button>
-            )}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              onClick={() => setTimelineSortOrder(prev => prev === 'asc' ? 'desc' : 'asc')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: 800,
-                cursor: 'pointer',
-                background: '#ffffff',
-                color: '#0d9488',
-                border: '1.5px solid #0d9488',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
-              }}
-              title={timelineSortOrder === 'asc' ? 'الترتيب الحالي: بالتسلسل الزمني المتصل من بداية الدورة حتى اليوم. اضغط للفرز التنازلي' : 'الترتيب الحالي: تنازلي من الأحدث إلى الأقدم. اضغط للفرز بالتسلسل'}
-            >
-              <span>{timelineSortOrder === 'asc' ? '⬆️ بالتسلسل (من البداية)' : '⬇️ تنازلي (من الأحدث)'}</span>
-            </button>
-
-            {attendanceTimeline?.progress?.isCurrentMonth && (
-              <span style={{
-                fontSize: '12px',
-                background: '#ecfdf5',
-                color: '#065f46',
-                border: '1px solid #a7f3d0',
-                padding: '5px 12px',
-                borderRadius: '20px',
-                fontWeight: 800,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}>
-                <span>📊</span>
-                <span>اليوم {attendanceTimeline.progress.elapsedDays} من {attendanceTimeline.progress.totalDays}</span>
-                <span style={{ opacity: 0.8 }}>(المتبقي: {attendanceTimeline.progress.remainingDays} يوم)</span>
-              </span>
-            )}
-
-            <span style={{ fontSize: '12px', color: 'var(--muted)', fontWeight: 700 }}>
-              📅 {periodLabel}
-            </span>
-          </div>
-        </div>
-
-        {isMultiBranch ? (
-          <div>
-            {/* شريط تصفية الفروع للموظف متعدد الفروع / حر */}
-            {employeeBranchesList.length > 1 && (
-              <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '10px', marginBottom: '18px', borderBottom: '1.5px solid var(--border)', alignItems: 'center' }}>
-                <span style={{ fontSize: '13px', fontWeight: '800', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                  🏢 تصفية حسب الفرع:
-                </span>
-                <button
-                  type="button"
-                  style={{
-                    padding: '6px 14px',
-                    fontSize: '12.5px',
+                {attendanceTimeline?.progress?.isCurrentMonth && (
+                  <span style={{
+                    fontSize: '12px',
+                    background: '#ecfdf5',
+                    color: '#065f46',
+                    border: '1px solid #a7f3d0',
+                    padding: '5px 12px',
                     borderRadius: '20px',
                     fontWeight: 800,
-                    cursor: 'pointer',
-                    background: selectedBranchFilter === 'all' ? 'linear-gradient(135deg, #0d9488, #0f766e)' : '#f1f5f9',
-                    color: selectedBranchFilter === 'all' ? '#fff' : '#475569',
-                    border: selectedBranchFilter === 'all' ? 'none' : '1px solid #cbd5e1'
-                  }}
-                  onClick={() => setSelectedBranchFilter('all')}
-                >
-                  🌐 كافة الفروع ({monthPunches.length})
-                </button>
-                {employeeBranchesList.map(b => {
-                  const bPCount = monthPunches.filter(p => isBranchMatch(p.branchId, { id: b.branchId, branchId: b.branchId }) || (p.branchName && p.branchName.trim() === b.branchName.trim())).length;
-                  const isSelected = selectedBranchFilter === String(b.branchId);
-                  return (
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}>
+                    <span>📊</span>
+                    <span>اليوم {attendanceTimeline.progress.elapsedDays} من {attendanceTimeline.progress.totalDays}</span>
+                    <span style={{ opacity: 0.8 }}>(المتبقي: {attendanceTimeline.progress.remainingDays} يوم)</span>
+                  </span>
+                )}
+
+                <span style={{ fontSize: '12px', color: 'var(--muted)', fontWeight: 700 }}>
+                  📅 {periodLabel}
+                </span>
+              </div>
+            </div>
+
+            {isMultiBranch ? (
+              <div>
+                {/* شريط تصفية الفروع للموظف متعدد الفروع / حر */}
+                {employeeBranchesList.length > 1 && (
+                  <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '10px', marginBottom: '18px', borderBottom: '1.5px solid var(--border)', alignItems: 'center' }}>
+                    <span style={{ fontSize: '13px', fontWeight: '800', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                      🏢 تصفية حسب الفرع:
+                    </span>
                     <button
-                      key={b.branchId}
                       type="button"
                       style={{
                         padding: '6px 14px',
@@ -2965,1738 +2807,664 @@ function AttendancePunchesModalContent({
                         borderRadius: '20px',
                         fontWeight: 800,
                         cursor: 'pointer',
-                        background: isSelected ? 'linear-gradient(135deg, #0284c7, #0369a1)' : '#f8fafc',
-                        color: isSelected ? '#fff' : '#334155',
-                        border: isSelected ? 'none' : '1px solid #e2e8f0'
+                        background: selectedBranchFilter === 'all' ? 'linear-gradient(135deg, #0d9488, #0f766e)' : '#f1f5f9',
+                        color: selectedBranchFilter === 'all' ? '#fff' : '#475569',
+                        border: selectedBranchFilter === 'all' ? 'none' : '1px solid #cbd5e1'
                       }}
-                      onClick={() => setSelectedBranchFilter(String(b.branchId))}
+                      onClick={() => setSelectedBranchFilter('all')}
                     >
-                      {b.isSecondment ? '🔄' : '🏢'} {b.branchName} {b.isSecondment ? '(🔄 فرع انتداب)' : ''} ({bPCount})
+                      🌐 كافة الفروع ({monthPunches.length})
                     </button>
-                  );
-                })}
+                    {employeeBranchesList.map(b => {
+                      const bPCount = branchPunchCountsMap.get(String(b.branchId)) || 0;
+                      const isSelected = selectedBranchFilter === String(b.branchId);
+                      let secBadge = '';
+                      if (b.isSecondment) {
+                        if (b.secStartDate || b.secEndDate) {
+                          const sD = b.secStartDate ? b.secStartDate.slice(5) : '';
+                          const eD = b.secEndDate ? b.secEndDate.slice(5) : '';
+                          secBadge = `(🔄 فرع انتداب${sD || eD ? `: ${sD} ⬅ ${eD || 'مستمر'}` : ''})`;
+                        } else {
+                          secBadge = '(🔄 فرع انتداب)';
+                        }
+                      }
+                      return (
+                        <button
+                          key={b.branchId}
+                          type="button"
+                          style={{
+                            padding: '6px 14px',
+                            fontSize: '12.5px',
+                            borderRadius: '20px',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            background: isSelected ? 'linear-gradient(135deg, #0284c7, #0369a1)' : '#f8fafc',
+                            color: isSelected ? '#fff' : '#334155',
+                            border: isSelected ? 'none' : '1px solid #e2e8f0'
+                          }}
+                          onClick={() => setSelectedBranchFilter(String(b.branchId))}
+                        >
+                          {b.isSecondment ? '🔄' : '🏢'} {b.branchName} {secBadge} ({bPCount})
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {branchPanelsData.map(({
+                  bd,
+                  bId,
+                  bName,
+                  bPunches,
+                  bTimeline,
+                  bRowVMs,
+                  bShiftsCount,
+                  bTotalBreak,
+                  bTotalApprovedOt,
+                  bTotalPendingOt,
+                  bTotalRegHours,
+                  bPaidLeaveDaysCount,
+                  bPaidLeaveHours,
+                  bPaidLeaveEarnings,
+                  bEffectiveRegHours,
+                  bEffectiveTotalWork,
+                  bTotalEarned
+                }) => (
+                      <div key={bId} style={{ marginBottom: '24px', border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden' }}>
+                        <div style={{ background: 'var(--surface-muted)', padding: '12px 16px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontSize: '15px' }}>
+                              {bd.isSecondment ? '🔄 سجل فرع انتداب: ' : '🏢 سجل فرع: '} {bName} ({bShiftsCount} وردية فعلية{bPaidLeaveDaysCount > 0 ? ` + ${bPaidLeaveDaysCount} يوم إجازة مدفوعة` : ''})
+                            </h4>
+                            {bd.isSecondment && (
+                              <span className="badge" style={{ background: '#dbeafe', color: '#1e40af', border: '1px solid #93c5fd', fontWeight: 800 }}>
+                                🔄 فرع انتداب معتمد
+                              </span>
+                            )}
+                            {bd.secondmentAllowance > 0 && (
+                              <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontWeight: 800 }}>
+                                🎁 بدل انتداب: {bd.secondmentAllowance} ج.م
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            <span className="badge info">إجمالي ساعات العمل: {bEffectiveTotalWork} س</span>
+                            <span className="badge success" style={{ background: '#dcfce7', color: '#15803d', fontWeight: '700', padding: '4px 10px', borderRadius: '8px' }}>
+                              إجمالي المستحقات: {bTotalEarned} ج.م
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="table-responsive">
+                          <table className="bylaws-table" style={{ fontSize: '13px', direction: 'rtl', margin: 0 }}>
+                            <thead>
+                              <tr style={{ background: '#f0fdf4', color: '#166534' }}>
+                                <th style={{ textAlign: 'center' }}>#</th>
+                                <th>التاريخ</th>
+                                <th>اليوم</th>
+                                <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>نوع السجل / طريقة البصمة</th>
+                                <th style={{ textAlign: 'center' }}>وقت الدخول</th>
+                                <th style={{ textAlign: 'center' }}>وقت الخروج</th>
+                                <th style={{ textAlign: 'center' }}>ساعات البريك</th>
+                                <th style={{ textAlign: 'center' }}>صافي ساعات العمل</th>
+                                <th style={{ textAlign: 'center' }}>الملاحظات</th>
+                                <th style={{ textAlign: 'center' }}>الإجراءات</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {bTimeline.length === 0 ? (
+                                <tr>
+                                  <td colSpan="10" style={{ textAlign: 'center', color: 'var(--muted)', padding: '20px' }}>
+                                    لا توجد سجلات مطابقة في هذا الفرع لهذه الفترة.
+                                  </td>
+                                </tr>
+                              ) : (
+                                bTimeline.map((p, index) => {
+                                  const rowKey = p.id || `${p.recordType || 'shift'}_${p.date}_${index}`;
+                                  const vmKey = String(p.id || `${p.date}_${p.timeIn || ''}_${index}`);
+                                  const rowVM = (!p.recordType || p.recordType === 'shift') ? (bRowVMs.get(vmKey) || null) : null;
+                                  return (
+                                    <AttendanceTimelineRow
+                                      key={rowKey}
+                                      item={p}
+                                      index={index}
+                                      rowVM={rowVM}
+                                      employee={employee}
+                                      branchId={bId}
+                                      isMultiBranchView={true}
+                                      isStoppingShift={isStoppingShift}
+                                      isCycleFrozen={isCurrentModalCycleFrozen}
+                                      onOpenDetails={setSelectedDayDetails}
+                                      onOpenAddPunch={handleOpenAddPunch}
+                                      onStopShiftForRow={handleStopShiftForRow}
+                                      onOpenEdit={handleOpenEdit}
+                                      onDeletePunch={handleDeletePunch}
+                                      onApproveAndCalculateShift={handleApproveAndCalculateShift}
+                                      onQuickApproveOvertime={handleQuickApproveOvertime}
+                                      onQuickRejectOvertime={handleQuickRejectOvertime}
+                                    />
+                                  );
+                                })
+                              )}
+                            </tbody>
+                            {(bPunches.length > 0 || bTimeline.length > 0) && (
+                              <tfoot>
+                                <tr style={{ background: '#f8fafc', fontWeight: '800', borderTop: '2px solid var(--border)' }}>
+                                  <td colSpan="4" style={{ textAlign: 'right', padding: '12px 16px' }}>
+                                    الإجمالي ({bShiftsCount} وردية{bPaidLeaveDaysCount > 0 ? ` + ${bPaidLeaveDaysCount} يوم إجازة مدفوعة` : ''})
+                                  </td>
+                                  <td></td>
+                                  <td></td>
+                                  <td style={{ textAlign: 'center' }}><span style={{ background: '#fef3c7', color: '#b45309', padding: '4px 8px', borderRadius: '8px' }}>{bTotalBreak} س</span></td>
+                                  <td style={{ textAlign: 'center', color: '#0d9488' }}>
+                                    <div style={{ fontWeight: '800' }}>{bEffectiveTotalWork} ساعة</div>
+                                    <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 'bold' }}>
+                                      ({bEffectiveRegHours.toFixed(2)} س أساسي{bTotalApprovedOt > 0 ? ` + ${bTotalApprovedOt.toFixed(2)} س إضافي معتمد` : ''})
+                                    </div>
+                                    {bPaidLeaveHours > 0 && (
+                                      <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'bold', marginTop: '2px' }}>
+                                        (عمل فعلي: {bTotalRegHours.toFixed(2)} س | 🌴 إجازات مدفوعة: {bPaidLeaveDaysCount} يوم - {bPaidLeaveHours.toFixed(2)} س)
+                                      </div>
+                                    )}
+                                    {bTotalPendingOt > 0 && (
+                                      <div style={{ fontSize: '10.5px', color: '#b45309', fontWeight: 'bold' }}>
+                                        (+{bTotalPendingOt.toFixed(2)} س إضافي قيد المراجعة)
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td style={{ textAlign: 'center', color: '#16a34a', fontWeight: '800' }}>
+                                    <div>{bTotalEarned} ج.م</div>
+                                    {bPaidLeaveEarnings > 0 && (
+                                      <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'normal', marginTop: '2px' }}>
+                                        (شاملة {bPaidLeaveEarnings.toFixed(2)} ج.م إجازات مدفوعة)
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td></td>
+                                  <td></td>
+                                </tr>
+                              </tfoot>
+                            )}
+                          </table>
+                        </div>
+                      </div>
+                ))}
+              </div>
+            ) : (
+              /* Single branch standard rendering */
+              <div className="table-responsive" style={{ border: '1px solid var(--border)', borderRadius: '10px' }}>
+                <table className="bylaws-table" style={{ fontSize: '13px', direction: 'rtl', margin: 0 }}>
+                  <thead>
+                    <tr style={{ background: '#f0fdf4', color: '#166534' }}>
+                      <th style={{ textAlign: 'center' }}>#</th>
+                      <th>التاريخ</th>
+                      <th>اليوم</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>نوع السجل / طريقة البصمة</th>
+                      <th style={{ textAlign: 'center' }}>وقت الدخول</th>
+                      <th style={{ textAlign: 'center' }}>وقت الخروج</th>
+                      <th style={{ textAlign: 'center' }}>ساعات البريك</th>
+                      <th style={{ textAlign: 'center' }}>صافي ساعات العمل</th>
+                      <th style={{ textAlign: 'center' }}>الملاحظات</th>
+                      <th style={{ textAlign: 'center' }}>الإجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {displayedTimeline.length === 0 ? (
+                      <tr>
+                        <td colSpan="10" style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>
+                          لا توجد سجلات مطابقة لهذا الموظف في هذه الفترة.
+                        </td>
+                      </tr>
+                    ) : (
+                      visibleSingleTimeline.map((p, index) => {
+                        const rowKey = p.id || `${p.recordType || 'shift'}_${p.date}_${index}`;
+                        const vmKey = String(p.id || `${p.date}_${p.timeIn || ''}_${index}`);
+                        const rowVM = (!p.recordType || p.recordType === 'shift') ? (rowVMByKey.get(vmKey) || null) : null;
+                        return (
+                          <AttendanceTimelineRow
+                            key={rowKey}
+                            item={p}
+                            index={index}
+                            rowVM={rowVM}
+                            employee={employee}
+                            isMultiBranchView={false}
+                            isStoppingShift={isStoppingShift}
+                            isCycleFrozen={isCurrentModalCycleFrozen}
+                            onOpenDetails={setSelectedDayDetails}
+                            onOpenAddPunch={handleOpenAddPunch}
+                            onStopShiftForRow={handleStopShiftForRow}
+                            onOpenEdit={handleOpenEdit}
+                            onDeletePunch={handleDeletePunch}
+                            onApproveAndCalculateShift={handleApproveAndCalculateShift}
+                            onQuickApproveOvertime={handleQuickApproveOvertime}
+                            onQuickRejectOvertime={handleQuickRejectOvertime}
+                          />
+                        );
+                      })
+                    )}
+                  </tbody>
+
+                  {/* Footer Summary Row */}
+                  {(monthPunches.length > 0 || (displayedTimeline && displayedTimeline.length > 0)) && (
+                    <tfoot>
+                      <tr style={{ background: '#f8fafc', fontWeight: '800', borderTop: '2px solid var(--border)' }}>
+                        <td colSpan="4" style={{ textAlign: 'right', padding: '12px 16px' }}>
+                          الإجمالي ({shiftsCount} وردية{totalPaidLeaveDaysCount > 0 ? ` + ${totalPaidLeaveDaysCount} يوم إجازة مدفوعة` : ''})
+                        </td>
+                        <td></td>
+                        <td></td>
+                        <td style={{ textAlign: 'center' }}>
+                          <span style={{ background: '#fef3c7', color: '#b45309', padding: '4px 8px', borderRadius: '8px' }}>
+                            {totalBreakHours} س
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'center', color: '#0d9488' }}>
+                          <div style={{ fontWeight: '800' }}>{effectiveTotalWorkHours} ساعة</div>
+                          <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 'bold' }}>
+                            ({effectiveTotalRegularHours.toFixed(2)} س أساسي{totalApprovedOtHours > 0 ? ` + ${totalApprovedOtHours.toFixed(2)} س إضافي معتمد` : ''})
+                          </div>
+                          {totalPaidLeaveHours > 0 && (
+                            <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'bold', marginTop: '2px' }}>
+                              (عمل فعلي: {totalRegularHours.toFixed(2)} س | 🌴 إجازات مدفوعة: {totalPaidLeaveDaysCount} يوم - {totalPaidLeaveHours.toFixed(2)} س)
+                            </div>
+                          )}
+                          {totalPendingOtHours > 0 && (
+                            <div style={{ fontSize: '10.5px', color: '#b45309', fontWeight: 'bold' }}>
+                              (+{totalPendingOtHours.toFixed(2)} س إضافي قيد المراجعة)
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ textAlign: 'center', color: '#16a34a', fontWeight: '800' }}>
+                          <div>{totalEarned} ج.م</div>
+                          {totalPaidLeaveEarnings > 0 && (
+                            <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'normal', marginTop: '2px' }}>
+                              (شاملة {totalPaidLeaveEarnings.toFixed(2)} ج.م إجازات مدفوعة)
+                            </div>
+                          )}
+                        </td>
+                        <td></td>
+                        <td></td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+                {displayedTimeline.length > visibleRowsLimit && (
+                  <div style={{
+                    padding: '12px 16px',
+                    background: '#f8fafc',
+                    borderTop: '1px solid var(--border, #e2e8f0)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '10px'
+                  }}>
+                    <span style={{ fontSize: '12.5px', fontWeight: 700, color: '#475569' }}>
+                      عرض {visibleSingleTimeline.length} من أصل {displayedTimeline.length} سجل
+                    </span>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => setVisibleRowsLimit((prev) => prev + 50)}
+                        style={{
+                          padding: '5px 14px',
+                          fontSize: '12px',
+                          fontWeight: 800,
+                          borderRadius: '8px',
+                          background: '#fff',
+                          color: '#0d9488',
+                          border: '1.5px solid #0d9488',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        عرض المزيد (+50)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => setVisibleRowsLimit(displayedTimeline.length)}
+                        style={{
+                          padding: '5px 12px',
+                          fontSize: '12px',
+                          fontWeight: 800,
+                          borderRadius: '8px',
+                          color: '#0369a1',
+                          border: '1px solid #bae6fd',
+                          background: '#f0f9ff',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        عرض الكل ({displayedTimeline.length})
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
-            {employeeBranchesList
-              .filter(bd => selectedBranchFilter === 'all' || String(bd.branchId) === String(selectedBranchFilter))
-              .map((bd) => {
-                const bId = bd.branchId;
-                const bObj = (state.branches || []).find((b) => isBranchMatch(bId, b));
-                const bName = bObj ? bObj.name : (bd.branchName || `فرع ${bId}`);
-                const targetB = bObj || { id: bId, branchId: bId, name: bd.branchName };
-                const bPunches = monthPunches.filter((p) => {
-                  const isMatch = isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
-                  if (isMatch) return true;
-                  if (!p.branchId && !p.branchName) {
-                    return isBranchMatch(employeeBranchesList[0]?.branchId, targetB);
-                  }
-                  return false;
-                });
-
-                const bTimeline = displayedTimeline.filter((p) => {
-                  if (p.recordType === 'off_day') {
-                    if (p.isOtherBranchShift) return true;
-                    if (p.branchId) {
-                      return isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
-                    }
-                    return true;
-                  }
-                  if (p.recordType === 'missing_shift') {
-                    if (p.branchId) {
-                      return isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
-                    }
-                    return true;
-                  }
-                  if (p.recordType === 'leave') return true;
-                  const isMatch = isBranchMatch(p.branchId, targetB) || (p.branchName && bObj?.name && p.branchName.trim() === bObj.name.trim());
-                  if (isMatch) return true;
-                  if (!p.branchId && !p.branchName) {
-                    return isBranchMatch(employeeBranchesList[0]?.branchId, targetB);
-                  }
-                  return false;
-                });
-
-                const bShiftsCount = bPunches.length;
-                const bTotalBreak = bPunches.reduce((acc, p) => acc + (parseFloat(p.breakHours) || 0), 0).toFixed(2);
-                const bTotalApprovedOt = bPunches.reduce((acc, p) => acc + (getShiftHoursMetrics(p, state).isOvertimeApproved ? getShiftHoursMetrics(p, state).overtimeHours : 0), 0);
-                const bTotalPendingOt = bPunches.reduce((acc, p) => acc + (getShiftHoursMetrics(p, state).overtimeStatus === 'pending' ? getShiftHoursMetrics(p, state).overtimeHours : 0), 0);
-                const bTotalRegHours = bPunches.reduce((acc, p) => acc + (getEffectiveShiftHours(p, state) || 0), 0);
-                const bRate = getBranchRate(bId);
-
-                // إدراج الإجازات مدفوعة الأجر التابعة لهذا الفرع لضمان التطابق التام مع كشوف الرواتب
-                const bPaidLeaves = bTimeline.filter(p => p.recordType === 'leave' && !p.isUnpaid && (parseFloat(p.hours || p.regularHours || p.payableHours) > 0));
-                const bPaidLeaveDaysCount = bPaidLeaves.length;
-                const bPaidLeaveHours = bPaidLeaves.reduce((acc, p) => acc + (parseFloat(p.hours || p.regularHours || p.payableHours) || 0), 0);
-                const bPaidLeaveEarnings = bPaidLeaves.reduce((acc, p) => {
-                  const pHrs = parseFloat(p.hours || p.regularHours || p.payableHours) || 0;
-                  return acc + (pHrs * getBranchRate(bId, p.date));
-                }, 0);
-
-                const bEffectiveRegHours = bTotalRegHours + bPaidLeaveHours;
-                const bEffectiveTotalWork = (bEffectiveRegHours + bTotalApprovedOt).toFixed(2);
-                const bTotalWork = bEffectiveTotalWork;
-
-                const bShiftsEarned = bPunches.reduce((acc, p) => {
-                  const isRej = p.isRejectedPhoto || p.status === 'rejected_photo' || (typeof p.statusLabel === 'string' && p.statusLabel.includes('رفض الصورة'));
-                  if (isRej) return acc;
-                  const shiftRate = getBranchRate(bId, p.date);
-                  return acc + (getShiftHoursMetrics(p, state).payableHours * shiftRate);
-                }, 0);
-                const bTotalEarned = (bShiftsEarned + bPaidLeaveEarnings).toFixed(2);
-
-                return (
-                  <div key={bId} style={{ marginBottom: '24px', border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden' }}>
-                    <div style={{ background: 'var(--surface-muted)', padding: '12px 16px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontSize: '15px' }}>
-                          {bd.isSecondment ? '🔄 سجل فرع انتداب: ' : '🏢 سجل فرع: '} {bName} ({bShiftsCount} وردية فعلية{bPaidLeaveDaysCount > 0 ? ` + ${bPaidLeaveDaysCount} يوم إجازة مدفوعة` : ''})
-                        </h4>
-                        {bd.isSecondment && (
-                          <span className="badge" style={{ background: '#dbeafe', color: '#1e40af', border: '1px solid #93c5fd', fontWeight: 800 }}>
-                            🔄 فرع انتداب معتمد
-                          </span>
-                        )}
-                        {bd.secondmentAllowance > 0 && (
-                          <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontWeight: 800 }}>
-                            🎁 بدل انتداب: {bd.secondmentAllowance} ج.م
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                        <span className="badge info">إجمالي ساعات العمل: {bEffectiveTotalWork} س</span>
-                        <span className="badge success" style={{ background: '#dcfce7', color: '#15803d', fontWeight: '700', padding: '4px 10px', borderRadius: '8px' }}>
-                          إجمالي المستحقات: {bTotalEarned} ج.م
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="table-responsive">
-                      <table className="bylaws-table" style={{ fontSize: '13px', direction: 'rtl', margin: 0 }}>
-                        <thead>
-                          <tr style={{ background: '#f0fdf4', color: '#166534' }}>
-                            <th style={{ textAlign: 'center' }}>#</th>
-                            <th>التاريخ</th>
-                            <th>اليوم</th>
-                            <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>نوع السجل / طريقة البصمة</th>
-                            <th style={{ textAlign: 'center' }}>وقت الدخول</th>
-                            <th style={{ textAlign: 'center' }}>وقت الخروج</th>
-                            <th style={{ textAlign: 'center' }}>ساعات البريك</th>
-                            <th style={{ textAlign: 'center' }}>صافي ساعات العمل</th>
-                            <th style={{ textAlign: 'center' }}>الملاحظات</th>
-                            <th style={{ textAlign: 'center' }}>الإجراءات</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {bTimeline.length === 0 ? (
-                            <tr>
-                              <td colSpan="10" style={{ textAlign: 'center', color: 'var(--muted)', padding: '20px' }}>
-                                لا توجد سجلات مطابقة في هذا الفرع لهذه الفترة.
-                              </td>
-                            </tr>
-                          ) : (
-                            bTimeline.map((p, index) => {
-                              if (p.recordType === 'leave') {
-                                return (
-                                  <tr key={p.id || `leave_${p.date}`} style={{ background: p.leaveBadge?.bg || '#f0f9ff', borderBottom: '1px solid ' + (p.leaveBadge?.border || '#bae6fd') }}>
-                                    <td style={{ textAlign: 'center', fontWeight: 800, color: p.leaveBadge?.color || '#0284c7' }}>#{index + 1}</td>
-                                    <td style={{ fontWeight: 800, color: p.leaveBadge?.color || '#0369a1' }}>{p.date}</td>
-                                    <td style={{ fontWeight: 800 }}>{arabicWeekday(p.date)}</td>
-                                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                      <span style={{
-                                        background: p.leaveBadge?.bg || '#e0f2fe',
-                                        color: p.leaveBadge?.color || '#0284c7',
-                                        border: '1px solid ' + (p.leaveBadge?.border || '#bae6fd'),
-                                        padding: '4px 10px',
-                                        borderRadius: '8px',
-                                        fontSize: '11.5px',
-                                        fontWeight: 800,
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px'
-                                      }}>
-                                        <span>{p.leaveBadge?.icon || '🏖️'}</span>
-                                        <span>{p.leaveTypeName || 'إجازة معتمدة'}</span>
-                                      </span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                                    <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                                    <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                                    <td style={{ textAlign: 'center', color: '#0284c7', fontWeight: 800, fontSize: '12.5px' }}>
-                                      {p.hours > 0 ? `${p.hours} س (مدفوعة)` : '0 س (بدون راتب)'}
-                                    </td>
-                                    <td style={{ textAlign: 'center', fontSize: '12px', color: '#0369a1', fontWeight: 700 }}>
-                                      {p.notes || `${p.leaveTypeName} معتمدة رسمياً`}
-                                    </td>
-                                    <td style={{ textAlign: 'center' }}>
-                                      <button
-                                        type="button"
-                                        className="btn btn-ghost"
-                                        onClick={() => setSelectedDayDetails({ date: p.date, employee, record: p })}
-                                        style={{ fontSize: '12px', padding: '3px 8px' }}
-                                        title="عرض تفاصيل يوم الإجازة"
-                                      >
-                                        👁️ التفاصيل
-                                      </button>
-                                    </td>
-                                  </tr>
-                                );
-                              }
-
-                              if (p.recordType === 'past_absence' || p.recordType === 'missing_shift') {
-                                return (
-                                  <tr key={p.id || `absence_${p.date}`} style={{ background: '#fffbeb', borderBottom: '1px solid #fde68a' }}>
-                                    <td style={{ textAlign: 'center', fontWeight: 800, color: '#b45309' }}>#{index + 1}</td>
-                                    <td style={{ fontWeight: 800, color: '#b45309' }}>{p.date}</td>
-                                    <td style={{ fontWeight: 800, color: '#92400e' }}>{arabicWeekday(p.date)}</td>
-                                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                      <span style={{
-                                        background: '#fef3c7',
-                                        color: '#92400e',
-                                        border: '1px solid #fde68a',
-                                        padding: '4px 10px',
-                                        borderRadius: '8px',
-                                        fontSize: '11.5px',
-                                        fontWeight: 800,
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px'
-                                      }}>
-                                        <span>⚠️</span>
-                                        <span>غياب سابق غير مسجل</span>
-                                      </span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', color: '#b45309', fontWeight: 700 }}>
-                                      {p.timeIn && p.timeIn !== '—' ? p.timeIn : '—'} <span style={{ fontSize: '10px', color: '#92400e' }}>(مقرر)</span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', color: '#b45309', fontWeight: 700 }}>
-                                      {p.timeOut && p.timeOut !== '—' ? p.timeOut : '—'} <span style={{ fontSize: '10px', color: '#92400e' }}>(مقرر)</span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                                    <td style={{ textAlign: 'center', color: '#d97706', fontWeight: 800, fontSize: '12px' }}>
-                                      0 س <span style={{ fontSize: '10.5px', color: '#92400e' }}>(مقرر {p.scheduledHours || 8} س)</span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', fontSize: '11.5px', color: '#92400e', fontWeight: 700 }}>
-                                      {p.notes || `يوم عمل ماضٍ (${p.date}) لم تسجل له بصمة ولم يكن راحة أو إجازة`}
-                                    </td>
-                                    <td style={{ textAlign: 'center' }}>
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        onClick={() => handleOpenAddPunch(p.date, p.branchId || (typeof bId !== 'undefined' ? bId : null), p.timeIn && p.timeIn !== '—' ? p.timeIn : '09:00', p.timeOut && p.timeOut !== '—' ? p.timeOut : '18:00')}
-                                        style={{ fontSize: '11px', padding: '4px 10px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer' }}
-                                        title="تسجيل واحتساب بصمة يدوية لهذا اليوم"
-                                      >
-                                        ➕ تسجيل البصمة
-                                      </button>
-                                    </td>
-                                  </tr>
-                                );
-                              }
-
-                              if (p.recordType === 'future_scheduled') {
-                                return (
-                                  <tr key={p.id || `future_${p.date}`} style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', opacity: 0.9 }}>
-                                    <td style={{ textAlign: 'center', fontWeight: 700, color: '#64748b' }}>#{index + 1}</td>
-                                    <td style={{ fontWeight: 700, color: '#475569' }}>{p.date}</td>
-                                    <td style={{ fontWeight: 700, color: '#64748b' }}>{arabicWeekday(p.date)}</td>
-                                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                      <span style={{
-                                        background: '#f1f5f9',
-                                        color: '#475569',
-                                        border: '1px solid #cbd5e1',
-                                        padding: '4px 10px',
-                                        borderRadius: '8px',
-                                        fontSize: '11.5px',
-                                        fontWeight: 700,
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px'
-                                      }}>
-                                        <span>📅</span>
-                                        <span>وردية مجدولة مستقبلاً</span>
-                                      </span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', color: '#64748b' }}>{p.timeIn && p.timeIn !== '—' ? p.timeIn : '—'} <span style={{ fontSize: '10px' }}>(مقرر)</span></td>
-                                    <td style={{ textAlign: 'center', color: '#64748b' }}>{p.timeOut && p.timeOut !== '—' ? p.timeOut : '—'} <span style={{ fontSize: '10px' }}>(مقرر)</span></td>
-                                    <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                                    <td style={{ textAlign: 'center', color: '#94a3b8', fontSize: '12px', fontWeight: 700 }}>0 س <span style={{ fontSize: '10px' }}>(مقرر {p.scheduledHours || 8} س)</span></td>
-                                    <td style={{ textAlign: 'center', fontSize: '11.5px', color: '#64748b' }}>وردية عمل مقررة بالجدول الشهري لم يحن موعدها بعد</td>
-                                    <td style={{ textAlign: 'center', color: '#94a3b8', fontSize: '11.5px' }}>—</td>
-                                  </tr>
-                                );
-                              }
-
-                              if (p.recordType === 'off_day') {
-                                return (
-                                  <tr key={p.id || `off_${p.date}`} style={{ background: p.isOtherBranchShift ? '#f8fafc' : '#fefce8', borderBottom: '1px solid ' + (p.isOtherBranchShift ? '#cbd5e1' : '#fde68a') }}>
-                                    <td style={{ textAlign: 'center', fontWeight: 800, color: '#b45309' }}>#{index + 1}</td>
-                                    <td style={{ fontWeight: 800, color: p.isOtherBranchShift ? '#1e40af' : '#b45309' }}>{p.date}</td>
-                                    <td style={{ fontWeight: 800, color: p.isOtherBranchShift ? '#1e40af' : '#b45309' }}>{arabicWeekday(p.date)}</td>
-                                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                      <span style={{
-                                        background: p.isOtherBranchShift ? '#eff6ff' : '#fefce8',
-                                        color: p.isOtherBranchShift ? '#1e40af' : '#92400e',
-                                        border: '1px solid ' + (p.isOtherBranchShift ? '#bfdbfe' : '#fde68a'),
-                                        padding: '4px 10px',
-                                        borderRadius: '8px',
-                                        fontSize: '11.5px',
-                                        fontWeight: 800,
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px'
-                                      }}>
-                                        <span>{p.isOtherBranchShift ? '🏢' : '☕'}</span>
-                                        <span>{p.isOtherBranchShift ? `مجدول بفرع ${p.otherBranchName}` : 'راحة أسبوعية (Off)'}</span>
-                                      </span>
-                                    </td>
-                                    <td style={{ textAlign: 'center', color: p.prevOvernightShift ? '#0369a1' : 'var(--muted)', fontWeight: p.prevOvernightShift ? 800 : 'normal', fontSize: p.prevOvernightShift ? '11.5px' : 'inherit' }}>{p.timeIn || '—'}</td>
-                                    <td style={{ textAlign: 'center', color: p.prevOvernightShift ? '#0369a1' : 'var(--muted)', fontWeight: p.prevOvernightShift ? 800 : 'normal', fontSize: p.prevOvernightShift ? '11.5px' : 'inherit' }}>{p.timeOut || '—'}</td>
-                                    <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                                    <td style={{ textAlign: 'center', color: p.prevOvernightShift ? '#0284c7' : '#94a3b8', fontWeight: 800, fontSize: '12px' }}>
-                                      {p.prevOvernightShift ? `(محسوبة بالأمس)` : '0 س'}
-                                    </td>
-                                    <td style={{ textAlign: 'center', fontSize: '11.5px', color: p.prevOvernightShift ? '#0369a1' : '#78350f', fontWeight: p.prevOvernightShift ? 700 : 'normal' }}>
-                                      {p.notes || (p.isOtherBranchShift ? `مجدول بفرع ${p.otherBranchName}` : 'راحة أسبوعية حسب جدول الروستر')}
-                                    </td>
-                                    <td style={{ textAlign: 'center' }}>
-                                      <button
-                                        type="button"
-                                        className="btn btn-ghost"
-                                        onClick={() => handleOpenAddPunch(p.date, p.branchId || (typeof bId !== 'undefined' ? bId : null))}
-                                        style={{ fontSize: '11px', padding: '3px 8px', color: '#0284c7', border: '1px solid #bae6fd', borderRadius: '6px' }}
-                                        title="تسجيل بصمة عمل يدوية في هذا اليوم"
-                                      >
-                                        ➕ إضافة بصمة
-                                      </button>
-                                    </td>
-                                  </tr>
-                                );
-                              }
-
-                              const pDate = new Date(p.date || p.timestamp || Date.now());
-                              const dayName = pDate.toLocaleDateString('ar-EG', { weekday: 'long' });
-                              const dateStr = p.date || pDate.toISOString().slice(0, 10);
-                              const isRejectedPhoto = p.isRejectedPhoto || p.status === 'rejected_photo' || (typeof p.statusLabel === 'string' && p.statusLabel.includes('رفض الصورة'));
-                              const shiftMetrics = getShiftHoursMetrics(p, state);
-                              const regH = shiftMetrics.regularHours;
-                              const otH = shiftMetrics.isOvertimeApproved ? shiftMetrics.overtimeHours : 0;
-                              const totalH = shiftMetrics.displayNetHours.toFixed(2);
-                              const breakH = shiftMetrics.breakHours > 0 ? shiftMetrics.breakHours.toFixed(2) : (p.breakHours ? parseFloat(p.breakHours).toFixed(2) : null);
-                              const shiftEarned = isRejectedPhoto ? '0.00' : (shiftMetrics.payableHours * bRate).toFixed(2);
-                              const pendingOtAmount = (!shiftMetrics.isOvertimeApproved && shiftMetrics.overtimeStatus === 'pending' && shiftMetrics.overtimeHours > 0)
-                                ? (shiftMetrics.overtimeHours * bRate).toFixed(2)
-                                : null;
-
-                              const isPermDecoupled = Boolean(p.unlinkPriorRequests || p.decoupledDay || p.ignorePermissions || p.hasApprovedPermission === false);
-                              const perm = isPermDecoupled ? null : isApprovedPermissionForDate(employee?.id, dateStr, state);
-                              const hasPerm = !isPermDecoupled && (Boolean(p.hasApprovedPermission) || !!perm);
-                              const permHours = isPermDecoupled ? 0 : (p.permissionHours || perm?.hours || (perm?.durationMinutes ? Math.round((perm.durationMinutes / 60) * 100) / 100 : 0));
-
-                              const linkedOtReq = (state?.requests || []).find(r =>
-                                (r.id && (r.id === p.linkedRequestId || r.id === p.overtimeRequestId)) ||
-                                ((String(r.employeeId) === String(employee?.id) || String(r.empId) === String(employee?.id)) &&
-                                  (r.date === dateStr || r.targetDate === dateStr || r.details?.shiftDate === dateStr) &&
-                                  (r.type === 'overtime' || r.type === 'طلب اضافي' || r.type === 'إضافي'))
-                              );
-
-                              const isManualAdminShift = Boolean(
-                                p.isManual || p.manualPunch || p.editedByAdmin || p.isAdminCreated || p.unlinkPriorRequests || p.decoupledDay
-                              );
-
-                              // 🛡️ تحديد حالة الساعات الإضافية الموحدة:
-                              // إذا كانت الوردية معدلة يدوياً من الإدارة، لا تسري عليها طلبات الرفض السابقة المعزولة
-                              const isOtExplicitlyRejected = !isManualAdminShift
-                                ? Boolean(
-                                  p.overtimeStatus === 'rejected' ||
-                                  p.rejectedOvertime === true ||
-                                  shiftMetrics.overtimeStatus === 'rejected' ||
-                                  (linkedOtReq && (linkedOtReq.status === 'rejected' || linkedOtReq.adminRejected === true))
-                                )
-                                : Boolean(p.overtimeStatus === 'rejected' && p.rejectedOvertime === true);
-
-                              const isOtExplicitlyApproved = !isOtExplicitlyRejected && Boolean(
-                                p.overtimeStatus === 'approved' ||
-                                p.isOvertimeApproved === true ||
-                                shiftMetrics.isOvertimeApproved === true ||
-                                (!isManualAdminShift && linkedOtReq && (linkedOtReq.status === 'approved' || linkedOtReq.adminApproved === true))
-                              );
-
-                              const isOtPending = !isOtExplicitlyRejected && !isOtExplicitlyApproved && Boolean(
-                                p.overtimeStatus === 'pending' ||
-                                shiftMetrics.overtimeStatus === 'pending' ||
-                                (!isManualAdminShift && linkedOtReq && (linkedOtReq.status === 'pending' || linkedOtReq.status === 'pending_admin'))
-                              );
-
-                              const finalOtHours = shiftMetrics.overtimeHours > 0 ? shiftMetrics.overtimeHours : (parseFloat(p.overtimeHours) || 0);
-
-                              const effectiveOtStatus = isOtExplicitlyRejected
-                                ? 'rejected'
-                                : isOtExplicitlyApproved
-                                  ? 'approved'
-                                  : isOtPending
-                                    ? 'pending'
-                                    : (p.overtimeStatus || 'none');
-                              const effectiveOtHours = isOtExplicitlyApproved ? finalOtHours : (linkedOtReq?.hours || p.overtimeHours || 0);
-
-                              const linkedPenaltyReq = (state?.requests || []).find(r =>
-                                (r.id && (r.id === p.penaltyRequestId || r.id === p.linkedPenaltyId)) ||
-                                ((String(r.employeeId) === String(employee?.id) || String(r.empId) === String(employee?.id)) &&
-                                  (r.date === dateStr || r.targetDate === dateStr || r.details?.shiftDate === dateStr) &&
-                                  (r.type === 'penalty' || r.type === 'جزاء' || r.type === 'خصم' || r.type === 'إنذار' || r.type === 'disciplinary'))
-                              );
-                              const effectivePenaltyStatus = linkedPenaltyReq ? (linkedPenaltyReq.status === 'approved' ? 'approved' : linkedPenaltyReq.status === 'rejected' ? 'rejected' : 'pending') : (p.penaltyStatus || null);
-
-                              let cleanNotes = p.notes || p.note || p.statusLabel || '';
-                              if (effectiveOtStatus === 'approved') {
-                                cleanNotes = cleanNotes
-                                  .replace(/❌\s*(تم رفض الساعات الإضافية|إضافي مرفوض)[^|]*/g, '')
-                                  .replace(/إضافي\s*قيد\s*الاعتماد/g, 'إضافي معتمد')
-                                  .replace(/قيد\s*الاعتماد/g, 'معتمد')
-                                  .replace(/\|\s*\|/g, '|')
-                                  .trim()
-                                  .replace(/^\|\s*|\s*\|$/g, '');
-                              } else if (effectiveOtStatus === 'rejected') {
-                                cleanNotes = cleanNotes.replace(/إضافي\s*قيد\s*الاعتماد/g, 'إضافي مرفوض').replace(/قيد\s*الاعتماد/g, 'مرفوض');
-                              } else if (effectiveOtStatus === 'none') {
-                                cleanNotes = cleanNotes
-                                  .replace(/❌\s*(تم رفض الساعات الإضافية|إضافي مرفوض)[^|]*/g, '')
-                                  .replace(/⏳?\s*إضافي\s*قيد\s*الاعتماد[^|]*/g, '')
-                                  .replace(/\|\s*\|/g, '|')
-                                  .trim()
-                                  .replace(/^\|\s*|\s*\|$/g, '');
-                              }
-                              if (effectivePenaltyStatus === 'approved') {
-                                cleanNotes = cleanNotes.replace(/جزاء\s*قيد\s*الاعتماد/g, 'جزاء معتمد').replace(/خصم\s*قيد\s*الاعتماد/g, 'خصم معتمد');
-                              } else if (effectivePenaltyStatus === 'rejected') {
-                                cleanNotes = cleanNotes.replace(/جزاء\s*قيد\s*الاعتماد/g, 'جزاء مرفوض / ملغي').replace(/خصم\s*قيد\s*الاعتماد/g, 'خصم مرفوض / ملغي');
-                              }
-
-                              return (
-                                <tr key={p.id || index} style={{ background: isRejectedPhoto ? '#fff1f2' : (hasPerm ? 'rgba(254, 243, 199, 0.25)' : 'transparent') }}>
-                                  <td style={{ textAlign: 'center', fontWeight: '700' }}>{index + 1}</td>
-                                  <td style={{ fontWeight: '700' }}>
-                                    {dateStr}
-                                    {isRejectedPhoto && (
-                                      <span style={{ display: 'block', marginTop: '3px', background: '#fee2e2', color: '#991b1b', border: '1px solid #f87171', padding: '2px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                        ⚠️ تم رفض البصمة بسبب رفض الصورة
-                                      </span>
-                                    )}
-                                    {hasPerm && !isRejectedPhoto && (
-                                      <span style={{ display: 'block', marginTop: '2px', background: '#fef3c7', color: '#b45309', border: '1px solid #fcd34d', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                        ⏰ معدلة بإذن (+{permHours} س)
-                                      </span>
-                                    )}
-                                    {isShiftManualPunch(p) && (
-                                      <span style={{ display: 'block', marginTop: '2px', background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                        🖐️ بصمة يدوية
-                                      </span>
-                                    )}
-                                    {p.isOfflineSynced && (
-                                      <span style={{ display: 'block', marginTop: '2px', background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }} title="سُجلت في وضع عدم الاتصال وموزامنة لاحقاً">
-                                        📴 مزامنة أوفلاين {p.syncedAt ? `(${String(p.syncedAt).slice(11, 16)})` : ''}
-                                      </span>
-                                    )}
-                                    {p.isEmergencyCover && (
-                                      <span style={{ display: 'block', marginTop: '2px', background: '#ffe4e6', color: '#be123c', border: '1px solid #fecdd3', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                        🚨 تغطية طوارئ {p.surgeAllowance ? `(+${p.surgeAllowance} ج.م)` : ''}
-                                      </span>
-                                    )}
-                                    {(p.isScheduledOffDay || p.isWorkOnOffDay) && (
-                                      <span style={{ display: 'block', marginTop: '2px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                        ⚡ عمل في يوم راحة مجدول
-                                      </span>
-                                    )}
-                                    {Boolean(
-                                      p.isSecondment ||
-                                      p.is_secondment_punch ||
-                                      bd.isSecondment ||
-                                      (state?.secondments || []).some(s =>
-                                        s && (String(s.employeeId) === String(employee.id) || (employee.code && String(s.employeeCode) === String(employee.code))) &&
-                                        isBranchMatch(s.targetBranchId, { id: p.branchId || bId, branchId: p.branchId || bId, name: p.branchName || bName }) &&
-                                        s.assignmentType !== 'permanent_transfer' &&
-                                        (!dateStr || ((!s.startDate || dateStr >= String(s.startDate).slice(0, 10)) && (!s.endDate || dateStr <= String(s.endDate).slice(0, 10)))) &&
-                                        (s.status === 'ACTIVE' || s.status === 'RECALLED' || s.status === 'EXPIRED')
-                                      )
-                                    ) && (
-                                        <span style={{ display: 'block', marginTop: '2px', background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                          🔄 بصمة انتداب {p.deviceName || p.deviceSerial ? `- ماكينة [${p.deviceName || p.deviceSerial}]` : ''}
-                                        </span>
-                                      )}
-                                  </td>
-                                  <td style={{ fontWeight: '600' }}>{dayName}</td>
-                                  <td style={{ textAlign: 'center' }}>
-                                    {(() => {
-                                      const meth = getPunchMethodDetails(p);
-                                      return (
-                                        <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '2px' }}>
-                                          <span style={{
-                                            background: meth.bg,
-                                            color: meth.color,
-                                            border: `1px solid ${meth.border}`,
-                                            padding: '3px 8px',
-                                            borderRadius: '8px',
-                                            fontWeight: '800',
-                                            fontSize: '11px',
-                                            display: 'inline-flex',
-                                            alignItems: 'center',
-                                            gap: '4px',
-                                            whiteSpace: 'nowrap'
-                                          }}>
-                                            <span>{meth.icon}</span>
-                                            <span>{meth.label}</span>
-                                          </span>
-                                          {meth.subText && (
-                                            <span style={{ fontSize: '9.5px', color: 'var(--muted)', opacity: 0.85, whiteSpace: 'nowrap' }}>
-                                              {meth.subText}
-                                            </span>
-                                          )}
-                                        </div>
-                                      );
-                                    })()}
-                                  </td>
-                                  <td style={{ textAlign: 'center' }}>
-                                    <span style={{ background: '#dcfce7', color: '#15803d', padding: '4px 10px', borderRadius: '12px', fontWeight: '800', fontSize: '12.5px', display: 'inline-block' }}>
-                                      {(p.timeIn && p.timeIn !== '—') ? p.timeIn : (p.checkIn || p.inTime || '—')}
-                                    </span>
-                                  </td>
-                                  <td style={{ textAlign: 'center' }}>
-                                    {p.isLiveActive ? (
-                                      <span style={{ background: p.isOvernight ? '#ecfdf5' : '#dcfce7', color: '#15803d', border: `1px solid ${p.isOvernight ? '#6ee7b7' : '#86efac'}`, padding: '4px 10px', borderRadius: '12px', fontWeight: '800', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                        {p.isOvernight ? '🟢 🌙 وردية ليلية جارية' : '🟢 قيد العمل الآن'}
-                                      </span>
-                                    ) : (
-                                      <span style={{ background: '#fee2e2', color: '#b91c1c', padding: '4px 10px', borderRadius: '12px', fontWeight: '800', fontSize: '12.5px', display: 'inline-block' }}>
-                                        {(p.timeOut && p.timeOut !== '—' && p.timeOut !== 'قيد العمل الآن') ? p.timeOut : (p.checkOut || p.outTime || '—')}
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td style={{ textAlign: 'center' }}>
-                                    {breakH ? <span style={{ background: '#fef3c7', color: '#b45309', padding: '4px 8px', borderRadius: '10px', fontWeight: '700', fontSize: '12px' }}>{breakH} س</span> : <span style={{ color: 'var(--muted)' }}>—</span>}
-                                  </td>
-                                  <td style={{ textAlign: 'center' }}>
-                                    <div style={{ color: isRejectedPhoto ? '#dc2626' : '#0d9488', fontWeight: '800', fontSize: '13.5px' }}>
-                                      {isRejectedPhoto ? '0.00 س' : `${parseFloat(totalH).toFixed(2)} س`}
-                                    </div>
-                                    {!isRejectedPhoto && isOtExplicitlyApproved && finalOtHours > 0 && (
-                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', marginTop: '3px', background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                                        ⭐ +{finalOtHours.toFixed(2)} س إضافي معتمد
-                                      </span>
-                                    )}
-                                    {!isRejectedPhoto && isOtPending && finalOtHours > 0 && (
-                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', marginTop: '3px', background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                                        ⏳ +{finalOtHours.toFixed(2)} س إضافي معلق
-                                      </span>
-                                    )}
-                                    {!isRejectedPhoto && isOtExplicitlyRejected && finalOtHours > 0 && (
-                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', marginTop: '3px', background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                                        ❌ إضافي مرفوض (+{finalOtHours.toFixed(2)} س)
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td style={{ textAlign: 'center' }}>
-                                    <button
-                                      type="button"
-                                      onClick={() => setSelectedDayDetails({
-                                        punch: p,
-                                        date: dateStr,
-                                        dayName,
-                                        employee,
-                                        hourlyRate: bRate,
-                                        regH,
-                                        otH,
-                                        totalH,
-                                        breakH,
-                                        shiftEarned,
-                                        pendingOtAmount,
-                                        hasPerm,
-                                        perm,
-                                        permHours,
-                                        effectiveOtStatus,
-                                        effectiveOtHours,
-                                        effectivePenaltyStatus,
-                                        linkedPenaltyReq,
-                                        linkedOtReq,
-                                        isManualShift: isShiftManualPunch(p),
-                                        isRejectedPhoto,
-                                        cleanNotes,
-                                        source: p.source || 'kiosk'
-                                      })}
-                                      title="عرض تفاصيل اليوم"
-                                      style={{
-                                        padding: '5px 10px',
-                                        borderRadius: '8px',
-                                        border: '1px solid #cbd5e1',
-                                        background: '#f8fafc',
-                                        cursor: 'pointer',
-                                        fontSize: '15px',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        color: '#0f766e',
-                                        boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
-                                      }}
-                                    >
-                                      📋
-                                    </button>
-                                  </td>
-                                  <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                    <div style={{ display: 'flex', gap: '4px', justifyContent: 'center', alignItems: 'center' }}>
-                                      {p.isLiveActive ? (
-                                        <>
-                                          <span style={{ color: '#059669', fontSize: '11px', fontWeight: '800', background: '#ecfdf5', padding: '3px 8px', borderRadius: '6px', border: '1px solid #a7f3d0' }}>
-                                            🟢 جاري الآن
-                                          </span>
-                                          <button
-                                            className="btn btn-stop"
-                                            style={{ padding: '3px 8px', fontSize: '11px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: isStoppingShift ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
-                                            title="إنهاء الوردية وتسجيل وقت الانصراف"
-                                            disabled={isStoppingShift}
-                                            onClick={() => handleStopShiftForRow(p)}
-                                          >
-                                            ⏹ إنهاء
-                                          </button>
-                                          <button
-                                            className="btn btn-ghost"
-                                            style={{ padding: '3px 8px', fontSize: '11.5px', color: '#0284c7', border: '1px solid #bae6fd', background: '#f0f9ff' }}
-                                            title="تعديل البصمة"
-                                            onClick={() => handleOpenEdit(p)}
-                                          >
-                                            ✏️
-                                          </button>
-                                          <button
-                                            className="del-btn"
-                                            style={{ padding: '3px 6px', fontSize: '11px' }}
-                                            title="حذف البصمة"
-                                            onClick={() => handleDeletePunch(p)}
-                                          >
-                                            🗑️
-                                          </button>
-                                        </>
-                                      ) : p.isStaleUnclosed ? (
-                                        <>
-                                          <span style={{ color: '#b45309', fontSize: '11px', fontWeight: '800', background: '#fffbeb', padding: '3px 8px', borderRadius: '6px', border: '1px solid #fde68a' }}>
-                                            ⚠️ غير مكتملة
-                                          </span>
-                                          <button
-                                            className="btn btn-warning"
-                                            style={{ padding: '3px 8px', fontSize: '11px', background: '#d97706', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: isStoppingShift ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
-                                            title="إغلاق الوردية السابقة واعتماد ساعاتها"
-                                            disabled={isStoppingShift}
-                                            onClick={() => handleStopShiftForRow(p)}
-                                          >
-                                            ⏹ إغلاق
-                                          </button>
-                                          <button
-                                            className="btn btn-ghost"
-                                            style={{ padding: '3px 8px', fontSize: '11.5px', color: '#0284c7', border: '1px solid #bae6fd', background: '#f0f9ff' }}
-                                            title="تعديل البصمة"
-                                            onClick={() => handleOpenEdit(p)}
-                                          >
-                                            ✏️
-                                          </button>
-                                          <button
-                                            className="del-btn"
-                                            style={{ padding: '3px 6px', fontSize: '11px' }}
-                                            title="حذف البصمة"
-                                            onClick={() => handleDeletePunch(p)}
-                                          >
-                                            🗑️
-                                          </button>
-                                        </>
-                                      ) : (
-                                        <>
-                                          {isRejectedPhoto && (
-                                            <button
-                                              className="btn btn-success"
-                                              style={{ padding: '3px 8px', fontSize: '11px', background: '#10b981', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap' }}
-                                              title="احتساب وتفعيل البصمة في نظام الأجور"
-                                              onClick={() => handleApproveAndCalculateShift(p)}
-                                            >
-                                              ✅ احتساب البصمة
-                                            </button>
-                                          )}
-                                          {!isRejectedPhoto && isOtPending && finalOtHours > 0 && (
-                                            <>
-                                              <button
-                                                className="btn btn-success"
-                                                style={{ padding: '3px 8px', fontSize: '11px', background: 'linear-gradient(135deg, #16a34a, #15803d)', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                                title="اعتماد الساعات الإضافية فوراً في نظام الرواتب"
-                                                onClick={() => handleQuickApproveOvertime(p)}
-                                              >
-                                                ✅ اعتماد الإضافي (+{finalOtHours.toFixed(2)} س)
-                                              </button>
-                                              <button
-                                                className="btn btn-danger"
-                                                style={{ padding: '3px 8px', fontSize: '11px', background: 'linear-gradient(135deg, #ef4444, #dc2626)', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                                title="رفض الساعات الإضافية واستبعادها من الحساب المالي"
-                                                onClick={() => handleQuickRejectOvertime(p)}
-                                              >
-                                                ❌ رفض الإضافي
-                                              </button>
-                                            </>
-                                          )}
-                                          <button
-                                            className="btn btn-ghost"
-                                            style={{ padding: '3px 8px', fontSize: '11.5px', color: '#0284c7', border: '1px solid #bae6fd', background: '#f0f9ff' }}
-                                            title="تعديل البصمة"
-                                            onClick={() => handleOpenEdit(p)}
-                                          >
-                                            ✏️ تعديل
-                                          </button>
-                                          <button
-                                            className="del-btn"
-                                            style={{ padding: '3px 6px', fontSize: '11px' }}
-                                            title="حذف البصمة"
-                                            onClick={() => handleDeletePunch(p)}
-                                          >
-                                            🗑️
-                                          </button>
-                                        </>
-                                      )}
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })
-                          )}
-                        </tbody>
-                        {(bPunches.length > 0 || bTimeline.length > 0) && (
-                          <tfoot>
-                            <tr style={{ background: '#f8fafc', fontWeight: '800', borderTop: '2px solid var(--border)' }}>
-                              <td colSpan="4" style={{ textAlign: 'right', padding: '12px 16px' }}>
-                                الإجمالي ({bShiftsCount} وردية{bPaidLeaveDaysCount > 0 ? ` + ${bPaidLeaveDaysCount} يوم إجازة مدفوعة` : ''})
-                              </td>
-                              <td></td>
-                              <td></td>
-                              <td style={{ textAlign: 'center' }}><span style={{ background: '#fef3c7', color: '#b45309', padding: '4px 8px', borderRadius: '8px' }}>{bTotalBreak} س</span></td>
-                              <td style={{ textAlign: 'center', color: '#0d9488' }}>
-                                <div style={{ fontWeight: '800' }}>{bEffectiveTotalWork} ساعة</div>
-                                <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 'bold' }}>
-                                  ({bEffectiveRegHours.toFixed(2)} س أساسي{bTotalApprovedOt > 0 ? ` + ${bTotalApprovedOt.toFixed(2)} س إضافي معتمد` : ''})
-                                </div>
-                                {bPaidLeaveHours > 0 && (
-                                  <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'bold', marginTop: '2px' }}>
-                                    (عمل فعلي: {bTotalRegHours.toFixed(2)} س | 🌴 إجازات مدفوعة: {bPaidLeaveDaysCount} يوم - {bPaidLeaveHours.toFixed(2)} س)
-                                  </div>
-                                )}
-                                {bTotalPendingOt > 0 && (
-                                  <div style={{ fontSize: '10.5px', color: '#b45309', fontWeight: 'bold' }}>
-                                    (+{bTotalPendingOt.toFixed(2)} س إضافي قيد المراجعة)
-                                  </div>
-                                )}
-                              </td>
-                              <td style={{ textAlign: 'center', color: '#16a34a', fontWeight: '800' }}>
-                                <div>{bTotalEarned} ج.م</div>
-                                {bPaidLeaveEarnings > 0 && (
-                                  <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'normal', marginTop: '2px' }}>
-                                    (شاملة {bPaidLeaveEarnings.toFixed(2)} ج.م إجازات مدفوعة)
-                                  </div>
-                                )}
-                              </td>
-                              <td></td>
-                              <td></td>
-                            </tr>
-                          </tfoot>
-                        )}
-                      </table>
-                    </div>
+            {/* ── Edit Punch Modal ── */}
+            {editingPunch && (
+              <div className="modal-backdrop" style={{ zIndex: 1100 }}>
+                <div className="modal-content card" style={{ maxWidth: '520px', width: '90%', padding: '24px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                    <h4 style={{ margin: 0, color: '#0284c7', fontSize: '16px' }}>
+                      {isAddingNewPunch ? '➕ تسجيل بصمة يدوية جديدة للموظف' : '✏️ تعديل بصمة ووردية'} — {employee.name}
+                    </h4>
+                    <button className="btn btn-ghost" onClick={() => { setEditingPunch(null); setIsAddingNewPunch(false); }}>✕</button>
                   </div>
-                );
-              })}
-          </div>
-        ) : (
-          /* Single branch standard rendering */
-          <div className="table-responsive" style={{ border: '1px solid var(--border)', borderRadius: '10px' }}>
-            <table className="bylaws-table" style={{ fontSize: '13px', direction: 'rtl', margin: 0 }}>
-              <thead>
-                <tr style={{ background: '#f0fdf4', color: '#166534' }}>
-                  <th style={{ textAlign: 'center' }}>#</th>
-                  <th>التاريخ</th>
-                  <th>اليوم</th>
-                  <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>نوع السجل / طريقة البصمة</th>
-                  <th style={{ textAlign: 'center' }}>وقت الدخول</th>
-                  <th style={{ textAlign: 'center' }}>وقت الخروج</th>
-                  <th style={{ textAlign: 'center' }}>ساعات البريك</th>
-                  <th style={{ textAlign: 'center' }}>صافي ساعات العمل</th>
-                  <th style={{ textAlign: 'center' }}>الملاحظات</th>
-                  <th style={{ textAlign: 'center' }}>الإجراءات</th>
-                </tr>
-              </thead>
-              <tbody>
-                {displayedTimeline.length === 0 ? (
-                  <tr>
-                    <td colSpan="10" style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>
-                      لا توجد سجلات مطابقة لهذا الموظف في هذه الفترة.
-                    </td>
-                  </tr>
-                ) : (
-                  displayedTimeline.map((p, index) => {
-                    if (p.recordType === 'leave') {
-                      return (
-                        <tr key={p.id || `leave_${p.date}`} style={{ background: p.leaveBadge?.bg || '#f0f9ff', borderBottom: '1px solid ' + (p.leaveBadge?.border || '#bae6fd') }}>
-                          <td style={{ textAlign: 'center', fontWeight: 800, color: p.leaveBadge?.color || '#0284c7' }}>#{index + 1}</td>
-                          <td style={{ fontWeight: 800, color: p.leaveBadge?.color || '#0369a1' }}>{p.date}</td>
-                          <td style={{ fontWeight: 800 }}>{arabicWeekday(p.date)}</td>
-                          <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                            <span style={{
-                              background: p.leaveBadge?.bg || '#e0f2fe',
-                              color: p.leaveBadge?.color || '#0284c7',
-                              border: '1px solid ' + (p.leaveBadge?.border || '#bae6fd'),
-                              padding: '4px 10px',
-                              borderRadius: '8px',
-                              fontSize: '11.5px',
-                              fontWeight: 800,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}>
-                              <span>{p.leaveBadge?.icon || '🏖️'}</span>
-                              <span>{p.leaveTypeName || 'إجازة معتمدة'}</span>
-                            </span>
-                          </td>
-                          <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                          <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                          <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                          <td style={{ textAlign: 'center', color: '#0284c7', fontWeight: 800, fontSize: '12.5px' }}>
-                            {p.hours > 0 ? `${p.hours} س (مدفوعة)` : '0 س (بدون راتب)'}
-                          </td>
-                          <td style={{ textAlign: 'center', fontSize: '12px', color: '#0369a1', fontWeight: 700 }}>
-                            {p.notes || `${p.leaveTypeName} معتمدة رسمياً`}
-                          </td>
-                          <td style={{ textAlign: 'center' }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => setSelectedDayDetails({ date: p.date, employee, record: p })}
-                              style={{ fontSize: '12px', padding: '3px 8px' }}
-                              title="عرض تفاصيل يوم الإجازة"
-                            >
-                              👁️ التفاصيل
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    }
 
-                    if (p.recordType === 'past_absence' || p.recordType === 'missing_shift') {
-                      return (
-                        <tr key={p.id || `absence_${p.date}`} style={{ background: '#fffbeb', borderBottom: '1px solid #fde68a' }}>
-                          <td style={{ textAlign: 'center', fontWeight: 800, color: '#b45309' }}>#{index + 1}</td>
-                          <td style={{ fontWeight: 800, color: '#b45309' }}>{p.date}</td>
-                          <td style={{ fontWeight: 800, color: '#92400e' }}>{arabicWeekday(p.date)}</td>
-                          <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                            <span style={{
-                              background: '#fef3c7',
-                              color: '#92400e',
-                              border: '1px solid #fde68a',
-                              padding: '4px 10px',
-                              borderRadius: '8px',
-                              fontSize: '11.5px',
-                              fontWeight: 800,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}>
-                              <span>⚠️</span>
-                              <span>غياب سابق غير مسجل</span>
-                            </span>
-                          </td>
-                          <td style={{ textAlign: 'center', color: '#b45309', fontWeight: 700 }}>
-                            {p.timeIn && p.timeIn !== '—' ? p.timeIn : '—'} <span style={{ fontSize: '10px', color: '#92400e' }}>(مقرر)</span>
-                          </td>
-                          <td style={{ textAlign: 'center', color: '#b45309', fontWeight: 700 }}>
-                            {p.timeOut && p.timeOut !== '—' ? p.timeOut : '—'} <span style={{ fontSize: '10px', color: '#92400e' }}>(مقرر)</span>
-                          </td>
-                          <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                          <td style={{ textAlign: 'center', color: '#d97706', fontWeight: 800, fontSize: '12px' }}>
-                            0 س <span style={{ fontSize: '10.5px', color: '#92400e' }}>(مقرر {p.scheduledHours || 8} س)</span>
-                          </td>
-                          <td style={{ textAlign: 'center', fontSize: '11.5px', color: '#92400e', fontWeight: 700 }}>
-                            {p.notes || `يوم عمل ماضٍ (${p.date}) لم تسجل له بصمة ولم يكن راحة أو إجازة`}
-                          </td>
-                          <td style={{ textAlign: 'center' }}>
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              onClick={() => handleOpenAddPunch(p.date, p.branchId || null, p.timeIn && p.timeIn !== '—' ? p.timeIn : '09:00', p.timeOut && p.timeOut !== '—' ? p.timeOut : '18:00')}
-                              style={{ fontSize: '11px', padding: '4px 10px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer' }}
-                              title="تسجيل واحتساب بصمة يدوية لهذا اليوم"
-                            >
-                              ➕ تسجيل البصمة
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    }
+                  <form onSubmit={handleSaveEdit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                    <div className="field">
+                      <label>تاريخ البصمة</label>
+                      <input
+                        type="date"
+                        value={editDate}
+                        onChange={(e) => setEditDate(e.target.value)}
+                        required
+                      />
+                    </div>
 
-                    if (p.recordType === 'future_scheduled') {
-                      return (
-                        <tr key={p.id || `future_${p.date}`} style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', opacity: 0.9 }}>
-                          <td style={{ textAlign: 'center', fontWeight: 700, color: '#64748b' }}>#{index + 1}</td>
-                          <td style={{ fontWeight: 700, color: '#475569' }}>{p.date}</td>
-                          <td style={{ fontWeight: 700, color: '#64748b' }}>{arabicWeekday(p.date)}</td>
-                          <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                            <span style={{
-                              background: '#f1f5f9',
-                              color: '#475569',
-                              border: '1px solid #cbd5e1',
-                              padding: '4px 10px',
-                              borderRadius: '8px',
-                              fontSize: '11.5px',
-                              fontWeight: 700,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}>
-                              <span>📅</span>
-                              <span>وردية مجدولة مستقبلاً</span>
-                            </span>
-                          </td>
-                          <td style={{ textAlign: 'center', color: '#64748b' }}>{p.timeIn && p.timeIn !== '—' ? p.timeIn : '—'} <span style={{ fontSize: '10px' }}>(مقرر)</span></td>
-                          <td style={{ textAlign: 'center', color: '#64748b' }}>{p.timeOut && p.timeOut !== '—' ? p.timeOut : '—'} <span style={{ fontSize: '10px' }}>(مقرر)</span></td>
-                          <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                          <td style={{ textAlign: 'center', color: '#94a3b8', fontSize: '12px', fontWeight: 700 }}>0 س <span style={{ fontSize: '10px' }}>(مقرر {p.scheduledHours || 8} س)</span></td>
-                          <td style={{ textAlign: 'center', fontSize: '11.5px', color: '#64748b' }}>وردية عمل مقررة بالجدول الشهري لم يحن موعدها بعد</td>
-                          <td style={{ textAlign: 'center', color: '#94a3b8', fontSize: '11.5px' }}>—</td>
-                        </tr>
-                      );
-                    }
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                      <div className="field">
+                        <label>وقت الحضور (الدخول)</label>
+                        <input
+                          type="time"
+                          value={editTimeIn}
+                          onChange={(e) => setEditTimeIn(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="field">
+                        <label>وقت الانصراف (الخروج)</label>
+                        <input
+                          type="time"
+                          value={editTimeOut}
+                          onChange={(e) => setEditTimeOut(e.target.value)}
+                          required
+                        />
+                      </div>
+                    </div>
 
-                    if (p.recordType === 'off_day') {
-                      return (
-                        <tr key={p.id || `off_${p.date}`} style={{ background: p.isOtherBranchShift ? '#f8fafc' : '#fefce8', borderBottom: '1px solid ' + (p.isOtherBranchShift ? '#cbd5e1' : '#fde68a') }}>
-                          <td style={{ textAlign: 'center', fontWeight: 800, color: '#b45309' }}>#{index + 1}</td>
-                          <td style={{ fontWeight: 800, color: p.isOtherBranchShift ? '#1e40af' : '#b45309' }}>{p.date}</td>
-                          <td style={{ fontWeight: 800, color: p.isOtherBranchShift ? '#1e40af' : '#b45309' }}>{arabicWeekday(p.date)}</td>
-                          <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                            <span style={{
-                              background: p.isOtherBranchShift ? '#eff6ff' : '#fefce8',
-                              color: p.isOtherBranchShift ? '#1e40af' : '#92400e',
-                              border: '1px solid ' + (p.isOtherBranchShift ? '#bfdbfe' : '#fde68a'),
-                              padding: '4px 10px',
-                              borderRadius: '8px',
-                              fontSize: '11.5px',
-                              fontWeight: 800,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}>
-                              <span>{p.isOtherBranchShift ? '🏢' : '☕'}</span>
-                              <span>{p.isOtherBranchShift ? `مجدول بفرع ${p.otherBranchName}` : 'راحة أسبوعية (Off)'}</span>
-                            </span>
-                          </td>
-                          <td style={{ textAlign: 'center', color: p.prevOvernightShift ? '#0369a1' : 'var(--muted)', fontWeight: p.prevOvernightShift ? 800 : 'normal', fontSize: p.prevOvernightShift ? '11.5px' : 'inherit' }}>{p.timeIn || '—'}</td>
-                          <td style={{ textAlign: 'center', color: p.prevOvernightShift ? '#0369a1' : 'var(--muted)', fontWeight: p.prevOvernightShift ? 800 : 'normal', fontSize: p.prevOvernightShift ? '11.5px' : 'inherit' }}>{p.timeOut || '—'}</td>
-                          <td style={{ textAlign: 'center', color: 'var(--muted)' }}>—</td>
-                          <td style={{ textAlign: 'center', color: p.prevOvernightShift ? '#0284c7' : '#94a3b8', fontWeight: 800, fontSize: '12px' }}>
-                            {p.prevOvernightShift ? `(محسوبة بالأمس)` : '0 س'}
-                          </td>
-                          <td style={{ textAlign: 'center', fontSize: '11.5px', color: p.prevOvernightShift ? '#0369a1' : '#78350f', fontWeight: p.prevOvernightShift ? 700 : 'normal' }}>
-                            {p.notes || (p.isOtherBranchShift ? `مجدول بفرع ${p.otherBranchName}` : 'راحة أسبوعية حسب جدول الروستر')}
-                          </td>
-                          <td style={{ textAlign: 'center' }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => handleOpenAddPunch(p.date, p.branchId || null)}
-                              style={{ fontSize: '11px', padding: '3px 8px', color: '#0284c7', border: '1px solid #bae6fd', borderRadius: '6px' }}
-                              title="تسجيل بصمة عمل يدوية في هذا اليوم"
-                            >
-                              ➕ إضافة بصمة
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    }
-
-                    const pDate = new Date(p.date || p.timestamp || Date.now());
-                    const dayName = pDate.toLocaleDateString('ar-EG', { weekday: 'long' });
-                    const dateStr = p.date || pDate.toISOString().slice(0, 10);
-                    const isRejectedPhoto = p.isRejectedPhoto || p.status === 'rejected_photo' || (typeof p.statusLabel === 'string' && p.statusLabel.includes('رفض الصورة'));
-                    const shiftMetrics = getShiftHoursMetrics(p, state);
-                    const regH = shiftMetrics.regularHours;
-                    const otH = shiftMetrics.isOvertimeApproved ? shiftMetrics.overtimeHours : 0;
-                    const totalH = shiftMetrics.displayNetHours.toFixed(2);
-                    const breakH = shiftMetrics.breakHours > 0 ? shiftMetrics.breakHours.toFixed(2) : (p.breakHours ? parseFloat(p.breakHours).toFixed(2) : null);
-                    const shiftRate = getBranchRate(p.branchId || employee.branchId, dateStr);
-                    const shiftEarned = isRejectedPhoto ? '0.00' : (shiftMetrics.payableHours * shiftRate).toFixed(2);
-                    const pendingOtAmount = (!shiftMetrics.isOvertimeApproved && shiftMetrics.overtimeStatus === 'pending' && shiftMetrics.overtimeHours > 0)
-                      ? (shiftMetrics.overtimeHours * shiftRate).toFixed(2)
-                      : null;
-
-                    const isPermDecoupled = Boolean(p.unlinkPriorRequests || p.decoupledDay || p.ignorePermissions || p.hasApprovedPermission === false);
-                    const perm = isPermDecoupled ? null : isApprovedPermissionForDate(employee?.id, dateStr, state);
-                    const hasPerm = !isPermDecoupled && (Boolean(p.hasApprovedPermission) || !!perm);
-                    const permHours = isPermDecoupled ? 0 : (p.permissionHours || perm?.hours || (perm?.durationMinutes ? Math.round((perm.durationMinutes / 60) * 100) / 100 : 0));
-
-                    const linkedOtReq = (state?.requests || []).find(r => r && (r.id === p.requestId || r.id === p.linkedRequestId || r.id === p.overtimeRequestId || r.shiftId === p.id || (String(r.employeeId) === String(employee.id) && r.date === dateStr && (r.type === 'overtime' || r.type === 'extra_hours' || r.type === 'طلب اضافي' || r.type === 'إضافي'))));
-
-                    const isManualAdminShift = Boolean(
-                      p.isManual || p.manualPunch || p.editedByAdmin || p.isAdminCreated || p.unlinkPriorRequests || p.decoupledDay
-                    );
-
-                    // 🛡️ تحديد حالة الساعات الإضافية الموحدة:
-                    // إذا كانت الوردية معدلة يدوياً من الإدارة، لا تسري عليها طلبات الرفض السابقة المعزولة
-                    const isOtExplicitlyRejected = !isManualAdminShift
-                      ? Boolean(
-                        p.overtimeStatus === 'rejected' ||
-                        p.rejectedOvertime === true ||
-                        shiftMetrics.overtimeStatus === 'rejected' ||
-                        (linkedOtReq && (linkedOtReq.status === 'rejected' || linkedOtReq.adminRejected === true))
-                      )
-                      : Boolean(p.overtimeStatus === 'rejected' && p.rejectedOvertime === true);
-
-                    const isOtExplicitlyApproved = !isOtExplicitlyRejected && Boolean(
-                      p.overtimeStatus === 'approved' ||
-                      p.isOvertimeApproved === true ||
-                      shiftMetrics.isOvertimeApproved === true ||
-                      (!isManualAdminShift && linkedOtReq && (linkedOtReq.status === 'approved' || linkedOtReq.adminApproved === true))
-                    );
-
-                    const isOtPending = !isOtExplicitlyRejected && !isOtExplicitlyApproved && Boolean(
-                      p.overtimeStatus === 'pending' ||
-                      shiftMetrics.overtimeStatus === 'pending' ||
-                      (!isManualAdminShift && linkedOtReq && (linkedOtReq.status === 'pending' || linkedOtReq.status === 'pending_admin'))
-                    );
-
-                    const finalOtHours = shiftMetrics.overtimeHours > 0 ? shiftMetrics.overtimeHours : (parseFloat(p.overtimeHours) || 0);
-
-                    const effectiveOtStatus = isOtExplicitlyRejected
-                      ? 'rejected'
-                      : isOtExplicitlyApproved
-                        ? 'approved'
-                        : isOtPending
-                          ? 'pending'
-                          : (p.overtimeStatus || 'none');
-                    const effectiveOtHours = isOtExplicitlyApproved ? finalOtHours : (linkedOtReq?.hours || p.overtimeHours || 0);
-
-                    let cleanNotes = p.notes || p.note || p.statusLabel || '';
-                    if (effectiveOtStatus === 'approved') {
-                      cleanNotes = cleanNotes
-                        .replace(/❌\s*(تم رفض الساعات الإضافية|إضافي مرفوض)[^|]*/g, '')
-                        .replace(/إضافي\s*قيد\s*الاعتماد/g, 'إضافي معتمد')
-                        .replace(/قيد\s*الاعتماد/g, 'معتمد')
-                        .replace(/\|\s*\|/g, '|')
-                        .trim()
-                        .replace(/^\|\s*|\s*\|$/g, '');
-                    } else if (effectiveOtStatus === 'rejected') {
-                      cleanNotes = cleanNotes.replace(/إضافي\s*قيد\s*الاعتماد/g, 'إضافي مرفوض').replace(/قيد\s*الاعتماد/g, 'مرفوض');
-                    } else if (effectiveOtStatus === 'none') {
-                      cleanNotes = cleanNotes
-                        .replace(/❌\s*(تم رفض الساعات الإضافية|إضافي مرفوض)[^|]*/g, '')
-                        .replace(/⏳?\s*إضافي\s*قيد\s*الاعتماد[^|]*/g, '')
-                        .replace(/\|\s*\|/g, '|')
-                        .trim()
-                        .replace(/^\|\s*|\s*\|$/g, '');
-                    }
-
-                    return (
-                      <tr key={p.id || index} style={{ background: isRejectedPhoto ? '#fff1f2' : (hasPerm ? 'rgba(254, 243, 199, 0.25)' : 'transparent') }}>
-                        <td style={{ textAlign: 'center', fontWeight: '700' }}>{index + 1}</td>
-                        <td style={{ fontWeight: '700' }}>
-                          {dateStr}
-                          {isRejectedPhoto && (
-                            <span style={{ display: 'block', marginTop: '3px', background: '#fee2e2', color: '#991b1b', border: '1px solid #f87171', padding: '2px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                              ⚠️ تم رفض البصمة بسبب رفض الصورة
-                            </span>
-                          )}
-                          {hasPerm && !isRejectedPhoto && (
-                            <span style={{ display: 'block', marginTop: '2px', background: '#fef3c7', color: '#b45309', border: '1px solid #fcd34d', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                              ⏰ معدلة بإذن (+{permHours} س)
-                            </span>
-                          )}
-                          {isShiftManualPunch(p) && (
-                            <span style={{ display: 'block', marginTop: '2px', background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                              🖐️ بصمة يدوية
-                            </span>
-                          )}
-                          {p.isOfflineSynced && (
-                            <span style={{ display: 'block', marginTop: '2px', background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }} title="سُجلت في وضع عدم الاتصال وموزامنة لاحقاً">
-                              📴 مزامنة أوفلاين {p.syncedAt ? `(${String(p.syncedAt).slice(11, 16)})` : ''}
-                            </span>
-                          )}
-                          {(p.branchId || p.branchName) && (
-                            <span style={{ display: 'block', marginTop: '2px', background: '#f0fdf4', color: '#166534', border: '1px solid #bbf7d0', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                              🏢 {getBranchName(p.branchId) || p.branchName}
-                            </span>
-                          )}
-                          {p.isEmergencyCover && (
-                            <span style={{ display: 'block', marginTop: '2px', background: '#ffe4e6', color: '#be123c', border: '1px solid #fecdd3', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                              🚨 تغطية طوارئ {p.surgeAllowance ? `(+${p.surgeAllowance} ج.م)` : ''}
-                            </span>
-                          )}
-                          {(p.isScheduledOffDay || p.isWorkOnOffDay) && (
-                            <span style={{ display: 'block', marginTop: '2px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                              ⚡ عمل في يوم راحة مجدول
-                            </span>
-                          )}
-                          {Boolean(
-                            p.isSecondment ||
-                            p.is_secondment_punch ||
-                            (state?.secondments || []).some(s =>
-                              s && (String(s.employeeId) === String(employee.id) || (employee.code && String(s.employeeCode) === String(employee.code))) &&
-                              isBranchMatch(s.targetBranchId, { id: p.branchId || employee.branchId, branchId: p.branchId || employee.branchId, name: p.branchName }) &&
-                              s.assignmentType !== 'permanent_transfer' &&
-                              (!dateStr || ((!s.startDate || dateStr >= String(s.startDate).slice(0, 10)) && (!s.endDate || dateStr <= String(s.endDate).slice(0, 10)))) &&
-                              (s.status === 'ACTIVE' || s.status === 'RECALLED' || s.status === 'EXPIRED')
-                            )
-                          ) && (
-                              <span style={{ display: 'block', marginTop: '2px', background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
-                                🔄 بصمة انتداب {p.deviceName || p.deviceSerial ? `- ماكينة [${p.deviceName || p.deviceSerial}]` : ''}
-                              </span>
-                            )}
-                        </td>
-                        <td style={{ fontWeight: '600' }}>{dayName}</td>
-
-                        {/* Punch Method / Source Badge */}
-                        <td style={{ textAlign: 'center' }}>
-                          {(() => {
-                            const meth = getPunchMethodDetails(p);
-                            return (
-                              <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '2px' }}>
-                                <span style={{
-                                  background: meth.bg,
-                                  color: meth.color,
-                                  border: `1px solid ${meth.border}`,
-                                  padding: '3px 8px',
-                                  borderRadius: '8px',
-                                  fontWeight: '800',
-                                  fontSize: '11px',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  whiteSpace: 'nowrap'
-                                }}>
-                                  <span>{meth.icon}</span>
-                                  <span>{meth.label}</span>
-                                </span>
-                                {meth.subText && (
-                                  <span style={{ fontSize: '9.5px', color: 'var(--muted)', opacity: 0.85, whiteSpace: 'nowrap' }}>
-                                    {meth.subText}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })()}
-                        </td>
-
-                        {/* Entry Time Pill */}
-                        <td style={{ textAlign: 'center' }}>
-                          <span style={{
-                            background: '#dcfce7',
-                            color: '#15803d',
-                            padding: '4px 10px',
-                            borderRadius: '12px',
-                            fontWeight: '800',
-                            fontSize: '12.5px',
-                            display: 'inline-block'
-                          }}>
-                            {(p.timeIn && p.timeIn !== '—') ? p.timeIn : (p.checkIn || p.inTime || '—')}
-                          </span>
-                        </td>
-
-                        {/* Exit Time Pill */}
-                        <td style={{ textAlign: 'center' }}>
-                          {p.isLiveActive ? (
-                            <span style={{ background: p.isOvernight ? '#ecfdf5' : '#dcfce7', color: '#15803d', border: `1px solid ${p.isOvernight ? '#6ee7b7' : '#86efac'}`, padding: '4px 10px', borderRadius: '12px', fontWeight: '800', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                              {p.isOvernight ? '🟢 🌙 وردية ليلية جارية' : '🟢 قيد العمل الآن'}
-                            </span>
-                          ) : (
-                            <span style={{
-                              background: '#fee2e2',
-                              color: '#b91c1c',
-                              padding: '4px 10px',
-                              borderRadius: '12px',
-                              fontWeight: '800',
-                              fontSize: '12.5px',
-                              display: 'inline-block'
-                            }}>
-                              {(p.timeOut && p.timeOut !== '—' && p.timeOut !== 'قيد العمل الآن') ? p.timeOut : (p.checkOut || p.outTime || '—')}
-                            </span>
-                          )}
-                        </td>
-
-                        {/* Break Hours Pill */}
-                        <td style={{ textAlign: 'center' }}>
-                          {breakH ? (
-                            <span style={{
-                              background: '#fef3c7',
-                              color: '#b45309',
-                              padding: '4px 8px',
-                              borderRadius: '10px',
-                              fontWeight: '700',
-                              fontSize: '12px'
-                            }}>
-                              {breakH} س
-                            </span>
-                          ) : (
-                            <span style={{ color: 'var(--muted)' }}>—</span>
-                          )}
-                        </td>
-
-                        {/* Net Hours */}
-                        <td style={{ textAlign: 'center' }}>
-                          <div style={{ color: isRejectedPhoto ? '#dc2626' : '#0d9488', fontWeight: '800', fontSize: '13.5px' }}>
-                            {isRejectedPhoto ? '0.00 س' : `${parseFloat(totalH).toFixed(2)} س`}
-                          </div>
-                          {!isRejectedPhoto && isOtExplicitlyApproved && finalOtHours > 0 && (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', marginTop: '3px', background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                              ⭐ +{finalOtHours.toFixed(2)} س إضافي معتمد
-                            </span>
-                          )}
-                          {!isRejectedPhoto && isOtPending && finalOtHours > 0 && (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', marginTop: '3px', background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                              ⏳ +{finalOtHours.toFixed(2)} س إضافي معلق
-                            </span>
-                          )}
-                          {!isRejectedPhoto && isOtExplicitlyRejected && finalOtHours > 0 && (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', marginTop: '3px', background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 800 }}>
-                              ❌ إضافي مرفوض (+{finalOtHours.toFixed(2)} س)
-                            </span>
-                          )}
-                        </td>
-
-                        {/* Notes - Icon-only button to open DayDetailsModal */}
-                        <td style={{ textAlign: 'center' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: isMultiBranch ? '1fr 1fr' : '1fr', gap: '12px' }}>
+                      <div className="field">
+                        <label>ساعات البريك (استراحة)</label>
+                        <input
+                          type="number"
+                          step="0.25"
+                          min="0"
+                          max="12"
+                          value={editBreakHours}
+                          onChange={(e) => setEditBreakHours(e.target.value)}
+                        />
+                        <div style={{ display: 'flex', gap: '4px', marginTop: '6px', flexWrap: 'wrap' }}>
                           <button
                             type="button"
-                            onClick={() => setSelectedDayDetails({
-                              punch: p,
-                              date: dateStr,
-                              dayName,
-                              employee,
-                              hourlyRate: shiftRate,
-                              regH,
-                              otH,
-                              totalH,
-                              breakH,
-                              shiftEarned,
-                              pendingOtAmount,
-                              hasPerm,
-                              perm,
-                              permHours,
-                              effectiveOtStatus,
-                              effectiveOtHours: isOtExplicitlyApproved ? finalOtHours : (linkedOtReq?.hours || p.overtimeHours || otH || 0),
-                              effectivePenaltyStatus: p.penaltyStatus,
-                              linkedPenaltyReq: null,
-                              linkedOtReq,
-                              isManualShift: isShiftManualPunch(p),
-                              isRejectedPhoto,
-                              cleanNotes,
-                              source: p.source || 'kiosk'
-                            })}
-                            title="عرض تفاصيل اليوم"
-                            style={{
-                              padding: '5px 10px',
-                              borderRadius: '8px',
-                              border: '1px solid #cbd5e1',
-                              background: '#f8fafc',
-                              cursor: 'pointer',
-                              fontSize: '15px',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              color: '#0f766e',
-                              boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
-                            }}
+                            onClick={() => setEditBreakHours('0')}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '0' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '0' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
                           >
-                            📋
+                            0 دقيقة
                           </button>
-                        </td>
+                          <button
+                            type="button"
+                            onClick={() => setEditBreakHours('0.5')}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '0.5' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '0.5' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
+                          >
+                            30 د (0.5 س)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditBreakHours('0.75')}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '0.75' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '0.75' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
+                          >
+                            45 د (0.75 س)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditBreakHours('1')}
+                            style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '1' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '1' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
+                          >
+                            60 د (1.0 س)
+                          </button>
+                        </div>
+                      </div>
 
-                        {/* Actions */}
-                        <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                          <div style={{ display: 'flex', gap: '4px', justifyContent: 'center', alignItems: 'center' }}>
-                            {p.isLiveActive ? (
-                              <>
-                                <span style={{ color: '#059669', fontSize: '11px', fontWeight: '800', background: '#ecfdf5', padding: '3px 8px', borderRadius: '6px', border: '1px solid #a7f3d0' }}>
-                                  🟢 جاري الآن
-                                </span>
-                                <button
-                                  className="btn btn-stop"
-                                  style={{ padding: '3px 8px', fontSize: '11px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: isStoppingShift ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
-                                  title="إنهاء الوردية وتسجيل وقت الانصراف"
-                                  disabled={isStoppingShift}
-                                  onClick={() => handleStopShiftForRow(p)}
-                                >
-                                  ⏹ إنهاء
-                                </button>
-                                <button
-                                  className="btn btn-ghost"
-                                  style={{ padding: '3px 8px', fontSize: '11.5px', color: '#0284c7', border: '1px solid #bae6fd', background: '#f0f9ff' }}
-                                  title="تعديل البصمة"
-                                  onClick={() => handleOpenEdit(p)}
-                                >
-                                  ✏️
-                                </button>
-                                <button
-                                  className="del-btn"
-                                  style={{ padding: '3px 6px', fontSize: '11px' }}
-                                  title="حذف البصمة"
-                                  onClick={() => handleDeletePunch(p)}
-                                >
-                                  🗑️
-                                </button>
-                              </>
-                            ) : p.isStaleUnclosed ? (
-                              <>
-                                <span style={{ color: '#b45309', fontSize: '11px', fontWeight: '800', background: '#fffbeb', padding: '3px 8px', borderRadius: '6px', border: '1px solid #fde68a' }}>
-                                  ⚠️ غير مكتملة
-                                </span>
-                                <button
-                                  className="btn btn-warning"
-                                  style={{ padding: '3px 8px', fontSize: '11px', background: '#d97706', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: isStoppingShift ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
-                                  title="إغلاق الوردية السابقة واعتماد ساعاتها"
-                                  disabled={isStoppingShift}
-                                  onClick={() => handleStopShiftForRow(p)}
-                                >
-                                  ⏹ إغلاق
-                                </button>
-                                <button
-                                  className="btn btn-ghost"
-                                  style={{ padding: '3px 8px', fontSize: '11.5px', color: '#0284c7', border: '1px solid #bae6fd', background: '#f0f9ff' }}
-                                  title="تعديل البصمة"
-                                  onClick={() => handleOpenEdit(p)}
-                                >
-                                  ✏️
-                                </button>
-                                <button
-                                  className="del-btn"
-                                  style={{ padding: '3px 6px', fontSize: '11px' }}
-                                  title="حذف البصمة"
-                                  onClick={() => handleDeletePunch(p)}
-                                >
-                                  🗑️
-                                </button>
-                              </>
+                      {isMultiBranch && (
+                        <div className="field">
+                          <label>الفرع</label>
+                          <select
+                            value={editBranchId}
+                            onChange={(e) => setEditBranchId(e.target.value)}
+                          >
+                            <option value="">-- اختر الفرع --</option>
+                            {employeeBranchesList.length > 0 ? (
+                              employeeBranchesList.map((bd) => (
+                                <option key={bd.branchId} value={bd.branchId}>
+                                  {bd.branchName || getBranchName(bd.branchId)}
+                                </option>
+                              ))
                             ) : (
-                              <>
-                                {isRejectedPhoto && (
-                                  <button
-                                    className="btn btn-success"
-                                    style={{ padding: '3px 8px', fontSize: '11px', background: '#10b981', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap' }}
-                                    title="احتساب وتفعيل البصمة في نظام الأجور"
-                                    onClick={() => handleApproveAndCalculateShift(p)}
-                                  >
-                                    ✅ احتساب البصمة
-                                  </button>
-                                )}
-                                {!isRejectedPhoto && isOtPending && finalOtHours > 0 && (
-                                  <>
-                                    <button
-                                      className="btn btn-success"
-                                      style={{ padding: '3px 8px', fontSize: '11px', background: 'linear-gradient(135deg, #16a34a, #15803d)', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                      title="اعتماد الساعات الإضافية فوراً في نظام الرواتب"
-                                      onClick={() => handleQuickApproveOvertime(p)}
-                                    >
-                                      ✅ اعتماد الإضافي (+{finalOtHours.toFixed(2)} س)
-                                    </button>
-                                    <button
-                                      className="btn btn-danger"
-                                      style={{ padding: '3px 8px', fontSize: '11px', background: 'linear-gradient(135deg, #ef4444, #dc2626)', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                      title="رفض الساعات الإضافية واستبعادها من الحساب المالي"
-                                      onClick={() => handleQuickRejectOvertime(p)}
-                                    >
-                                      ❌ رفض الإضافي
-                                    </button>
-                                  </>
-                                )}
-                                <button
-                                  className="btn btn-ghost"
-                                  style={{ padding: '3px 8px', fontSize: '11.5px', color: '#0284c7', border: '1px solid #bae6fd', background: '#f0f9ff' }}
-                                  title="تعديل البصمة"
-                                  onClick={() => handleOpenEdit(p)}
-                                >
-                                  ✏️ تعديل
-                                </button>
-                                <button
-                                  className="del-btn"
-                                  style={{ padding: '3px 6px', fontSize: '11px' }}
-                                  title="حذف البصمة"
-                                  onClick={() => handleDeletePunch(p)}
-                                >
-                                  🗑️
-                                </button>
-                              </>
+                              (state.branches || []).map((br) => (
+                                <option key={br.id} value={br.id}>
+                                  {br.name}
+                                </option>
+                              ))
                             )}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* ── Live Reactive Calculation Card & Options ── */}
+                    {editPreviewMetrics && (
+                      <div style={{
+                        background: 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)',
+                        border: '1.5px solid #cbd5e1',
+                        borderRadius: '12px',
+                        padding: '14px 16px',
+                        boxShadow: '0 2px 6px rgba(0,0,0,0.04)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px'
+                      }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '13px', fontWeight: '800', color: '#1e293b', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            ⚡ احتساب الساعات اللحظي
+                          </span>
+                          {editPreviewMetrics.isOvernight && (
+                            <span style={{ fontSize: '11px', fontWeight: '700', background: '#ede9fe', color: '#6d28d9', padding: '2px 8px', borderRadius: '6px', border: '1px solid #ddd6fe' }}>
+                              🌙 وردية ليلية (عابرة لمنتصف الليل)
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Metrics Grid */}
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', textAlign: 'center' }}>
+                          <div style={{ background: '#fff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                            <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>إجمالي الفعلي</div>
+                            <div style={{ fontSize: '15px', fontWeight: '900', color: '#0f172a', marginTop: '2px' }}>
+                              {editPreviewMetrics.actualWorkedHours.toFixed(2)} س
+                            </div>
                           </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-
-              {/* Footer Summary Row */}
-              {(monthPunches.length > 0 || (displayedTimeline && displayedTimeline.length > 0)) && (
-                <tfoot>
-                  <tr style={{ background: '#f8fafc', fontWeight: '800', borderTop: '2px solid var(--border)' }}>
-                    <td colSpan="4" style={{ textAlign: 'right', padding: '12px 16px' }}>
-                      الإجمالي ({shiftsCount} وردية{totalPaidLeaveDaysCount > 0 ? ` + ${totalPaidLeaveDaysCount} يوم إجازة مدفوعة` : ''})
-                    </td>
-                    <td></td>
-                    <td></td>
-                    <td style={{ textAlign: 'center' }}>
-                      <span style={{ background: '#fef3c7', color: '#b45309', padding: '4px 8px', borderRadius: '8px' }}>
-                        {totalBreakHours} س
-                      </span>
-                    </td>
-                    <td style={{ textAlign: 'center', color: '#0d9488' }}>
-                      <div style={{ fontWeight: '800' }}>{effectiveTotalWorkHours} ساعة</div>
-                      <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 'bold' }}>
-                        ({effectiveTotalRegularHours.toFixed(2)} س أساسي{totalApprovedOtHours > 0 ? ` + ${totalApprovedOtHours.toFixed(2)} س إضافي معتمد` : ''})
-                      </div>
-                      {totalPaidLeaveHours > 0 && (
-                        <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'bold', marginTop: '2px' }}>
-                          (عمل فعلي: {totalRegularHours.toFixed(2)} س | 🌴 إجازات مدفوعة: {totalPaidLeaveDaysCount} يوم - {totalPaidLeaveHours.toFixed(2)} س)
+                          <div style={{ background: '#fff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                            <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>الأساسي المقرر</div>
+                            <div style={{ fontSize: '15px', fontWeight: '900', color: '#0284c7', marginTop: '2px' }}>
+                              {editPreviewMetrics.regularHours.toFixed(2)} س
+                            </div>
+                          </div>
+                          <div style={{ background: editPreviewMetrics.overtimeHours > 0 ? '#ecfdf5' : '#fff', padding: '8px', borderRadius: '8px', border: editPreviewMetrics.overtimeHours > 0 ? '1px solid #a7f3d0' : '1px solid #e2e8f0' }}>
+                            <div style={{ fontSize: '11px', color: editPreviewMetrics.overtimeHours > 0 ? '#047857' : '#64748b', fontWeight: '600' }}>الوقت الإضافي</div>
+                            <div style={{ fontSize: '15px', fontWeight: '900', color: editPreviewMetrics.overtimeHours > 0 ? '#059669' : '#94a3b8', marginTop: '2px' }}>
+                              {editPreviewMetrics.overtimeHours > 0 ? `+${editPreviewMetrics.overtimeHours.toFixed(2)} س` : '0.00 س'}
+                            </div>
+                          </div>
                         </div>
-                      )}
-                      {totalPendingOtHours > 0 && (
-                        <div style={{ fontSize: '10.5px', color: '#b45309', fontWeight: 'bold' }}>
-                          (+{totalPendingOtHours.toFixed(2)} س إضافي قيد المراجعة)
-                        </div>
-                      )}
-                    </td>
-                    <td style={{ textAlign: 'center', color: '#16a34a', fontWeight: '800' }}>
-                      <div>{totalEarned} ج.م</div>
-                      {totalPaidLeaveEarnings > 0 && (
-                        <div style={{ fontSize: '10px', color: '#047857', fontWeight: 'normal', marginTop: '2px' }}>
-                          (شاملة {totalPaidLeaveEarnings.toFixed(2)} ج.م إجازات مدفوعة)
-                        </div>
-                      )}
-                    </td>
-                    <td></td>
-                    <td></td>
-                  </tr>
-                </tfoot>
-              )}
-            </table>
-          </div>
-        )}
 
-        {/* ── Edit Punch Modal ── */}
-        {editingPunch && (
-          <div className="modal-backdrop" style={{ zIndex: 1100 }}>
-            <div className="modal-content card" style={{ maxWidth: '520px', width: '90%', padding: '24px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h4 style={{ margin: 0, color: '#0284c7', fontSize: '16px' }}>
-                  {isAddingNewPunch ? '➕ تسجيل بصمة يدوية جديدة للموظف' : '✏️ تعديل بصمة ووردية'} — {employee.name}
-                </h4>
-                <button className="btn btn-ghost" onClick={() => { setEditingPunch(null); setIsAddingNewPunch(false); }}>✕</button>
-              </div>
-
-              <form onSubmit={handleSaveEdit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                <div className="field">
-                  <label>تاريخ البصمة</label>
-                  <input
-                    type="date"
-                    value={editDate}
-                    onChange={(e) => setEditDate(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-                  <div className="field">
-                    <label>وقت الحضور (الدخول)</label>
-                    <input
-                      type="time"
-                      value={editTimeIn}
-                      onChange={(e) => setEditTimeIn(e.target.value)}
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label>وقت الانصراف (الخروج)</label>
-                    <input
-                      type="time"
-                      value={editTimeOut}
-                      onChange={(e) => setEditTimeOut(e.target.value)}
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: isMultiBranch ? '1fr 1fr' : '1fr', gap: '12px' }}>
-                  <div className="field">
-                    <label>ساعات البريك (استراحة)</label>
-                    <input
-                      type="number"
-                      step="0.25"
-                      min="0"
-                      max="12"
-                      value={editBreakHours}
-                      onChange={(e) => setEditBreakHours(e.target.value)}
-                    />
-                    <div style={{ display: 'flex', gap: '4px', marginTop: '6px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        onClick={() => setEditBreakHours('0')}
-                        style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '0' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '0' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
-                      >
-                        0 دقيقة
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditBreakHours('0.5')}
-                        style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '0.5' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '0.5' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
-                      >
-                        30 د (0.5 س)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditBreakHours('0.75')}
-                        style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '0.75' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '0.75' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
-                      >
-                        45 د (0.75 س)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditBreakHours('1')}
-                        style={{ padding: '2px 6px', fontSize: '10.5px', background: editBreakHours === '1' ? '#0d9488' : '#f1f5f9', color: editBreakHours === '1' ? '#fff' : '#334155', border: '1px solid #cbd5e1', borderRadius: '4px', cursor: 'pointer', fontWeight: 700 }}
-                      >
-                        60 د (1.0 س)
-                      </button>
-                    </div>
-                  </div>
-
-                  {isMultiBranch && (
-                    <div className="field">
-                      <label>الفرع</label>
-                      <select
-                        value={editBranchId}
-                        onChange={(e) => setEditBranchId(e.target.value)}
-                      >
-                        <option value="">-- اختر الفرع --</option>
-                        {employeeBranchesList.length > 0 ? (
-                          employeeBranchesList.map((bd) => (
-                            <option key={bd.branchId} value={bd.branchId}>
-                              {bd.branchName || getBranchName(bd.branchId)}
-                            </option>
-                          ))
-                        ) : (
-                          (state.branches || []).map((br) => (
-                            <option key={br.id} value={br.id}>
-                              {br.name}
-                            </option>
-                          ))
+                        {/* Visual Timeline Bar */}
+                        {editPreviewMetrics.totalElapsed > 0 && (
+                          <div style={{ marginTop: '2px' }}>
+                            <div style={{ display: 'flex', height: '10px', borderRadius: '5px', overflow: 'hidden', background: '#e2e8f0' }}>
+                              <div
+                                style={{
+                                  width: `${Math.min(100, (editPreviewMetrics.regularHours / (editPreviewMetrics.totalElapsed || 1)) * 100)}%`,
+                                  background: '#0284c7'
+                                }}
+                                title={`أساسي: ${editPreviewMetrics.regularHours} س`}
+                              />
+                              {editPreviewMetrics.overtimeHours > 0 && (
+                                <div
+                                  style={{
+                                    width: `${Math.min(100, (editPreviewMetrics.overtimeHours / (editPreviewMetrics.totalElapsed || 1)) * 100)}%`,
+                                    background: '#10b981'
+                                  }}
+                                  title={`إضافي: ${editPreviewMetrics.overtimeHours} س`}
+                                />
+                              )}
+                              {editPreviewMetrics.breakHours > 0 && (
+                                <div
+                                  style={{
+                                    width: `${Math.min(100, (editPreviewMetrics.breakHours / (editPreviewMetrics.totalElapsed || 1)) * 100)}%`,
+                                    background: '#f59e0b'
+                                  }}
+                                  title={`بريك: ${editPreviewMetrics.breakHours} س`}
+                                />
+                              )}
+                            </div>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#64748b', marginTop: '4px', fontWeight: '700' }}>
+                              <span style={{ color: '#0284c7' }}>■ أساسي ({editPreviewMetrics.regularHours.toFixed(2)} س)</span>
+                              {editPreviewMetrics.overtimeHours > 0 && (
+                                <span style={{ color: '#10b981' }}>■ إضافي (+{editPreviewMetrics.overtimeHours.toFixed(2)} س)</span>
+                              )}
+                              {editPreviewMetrics.breakHours > 0 && (
+                                <span style={{ color: '#f59e0b' }}>■ استراحة ({editPreviewMetrics.breakHours.toFixed(2)} س)</span>
+                              )}
+                            </div>
+                          </div>
                         )}
-                      </select>
-                    </div>
-                  )}
-                </div>
 
-                {/* ── Live Reactive Calculation Card & Options ── */}
-                {editPreviewMetrics && (
-                  <div style={{
-                    background: 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)',
-                    border: '1.5px solid #cbd5e1',
-                    borderRadius: '12px',
-                    padding: '14px 16px',
-                    boxShadow: '0 2px 6px rgba(0,0,0,0.04)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px'
-                  }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: '13px', fontWeight: '800', color: '#1e293b', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        ⚡ احتساب الساعات اللحظي
-                      </span>
-                      {editPreviewMetrics.isOvernight && (
-                        <span style={{ fontSize: '11px', fontWeight: '700', background: '#ede9fe', color: '#6d28d9', padding: '2px 8px', borderRadius: '6px', border: '1px solid #ddd6fe' }}>
-                          🌙 وردية ليلية (عابرة لمنتصف الليل)
-                        </span>
-                      )}
-                    </div>
+                        {/* Smart Alert Banner when editing punch with prior rejected overtime */}
+                        {Boolean(editingPunch && (editingPunch.overtimeStatus === 'rejected' || editingPunch.rejectedOvertime || (typeof editingPunch.statusLabel === 'string' && editingPunch.statusLabel.includes('إضافي مرفوض')))) && (
+                          <div style={{
+                            background: '#eff6ff',
+                            border: '1.5px solid #93c5fd',
+                            borderRadius: '10px',
+                            padding: '10px 14px',
+                            fontSize: '12px',
+                            color: '#1e40af',
+                            fontWeight: '700',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
+                          }}>
+                            <span style={{ fontSize: '16px' }}>ℹ️</span>
+                            <div>
+                              <strong>تنبيه الإدارة الذكي:</strong> هذا اليوم كان يحتوي على إضافي مرفوض سابقاً. سيتم الآن فك الرفض تلقائياً، واعتماد الساعات الجديدة إن وُجدت، وتوثيق سجل التعديل بالكامل في ملاحظات اليوم.
+                            </div>
+                          </div>
+                        )}
 
-                    {/* Metrics Grid */}
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', textAlign: 'center' }}>
-                      <div style={{ background: '#fff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                        <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>إجمالي الفعلي</div>
-                        <div style={{ fontSize: '15px', fontWeight: '900', color: '#0f172a', marginTop: '2px' }}>
-                          {editPreviewMetrics.actualWorkedHours.toFixed(2)} س
-                        </div>
-                      </div>
-                      <div style={{ background: '#fff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                        <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>الأساسي المقرر</div>
-                        <div style={{ fontSize: '15px', fontWeight: '900', color: '#0284c7', marginTop: '2px' }}>
-                          {editPreviewMetrics.regularHours.toFixed(2)} س
-                        </div>
-                      </div>
-                      <div style={{ background: editPreviewMetrics.overtimeHours > 0 ? '#ecfdf5' : '#fff', padding: '8px', borderRadius: '8px', border: editPreviewMetrics.overtimeHours > 0 ? '1px solid #a7f3d0' : '1px solid #e2e8f0' }}>
-                        <div style={{ fontSize: '11px', color: editPreviewMetrics.overtimeHours > 0 ? '#047857' : '#64748b', fontWeight: '600' }}>الوقت الإضافي</div>
-                        <div style={{ fontSize: '15px', fontWeight: '900', color: editPreviewMetrics.overtimeHours > 0 ? '#059669' : '#94a3b8', marginTop: '2px' }}>
-                          {editPreviewMetrics.overtimeHours > 0 ? `+${editPreviewMetrics.overtimeHours.toFixed(2)} س` : '0.00 س'}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Visual Timeline Bar */}
-                    {editPreviewMetrics.totalElapsed > 0 && (
-                      <div style={{ marginTop: '2px' }}>
-                        <div style={{ display: 'flex', height: '10px', borderRadius: '5px', overflow: 'hidden', background: '#e2e8f0' }}>
-                          <div
-                            style={{
-                              width: `${Math.min(100, (editPreviewMetrics.regularHours / (editPreviewMetrics.totalElapsed || 1)) * 100)}%`,
-                              background: '#0284c7'
-                            }}
-                            title={`أساسي: ${editPreviewMetrics.regularHours} س`}
-                          />
-                          {editPreviewMetrics.overtimeHours > 0 && (
-                            <div
-                              style={{
-                                width: `${Math.min(100, (editPreviewMetrics.overtimeHours / (editPreviewMetrics.totalElapsed || 1)) * 100)}%`,
-                                background: '#10b981'
-                              }}
-                              title={`إضافي: ${editPreviewMetrics.overtimeHours} س`}
+                        {/* Smart Decoupling & Approval Checkboxes */}
+                        <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '700', color: '#0f172a' }}>
+                            <input
+                              type="checkbox"
+                              checked={editApproveOvertime}
+                              onChange={(e) => setEditApproveOvertime(e.target.checked)}
+                              style={{ width: '16px', height: '16px', accentColor: '#10b981', cursor: 'pointer' }}
                             />
-                          )}
-                          {editPreviewMetrics.breakHours > 0 && (
-                            <div
-                              style={{
-                                width: `${Math.min(100, (editPreviewMetrics.breakHours / (editPreviewMetrics.totalElapsed || 1)) * 100)}%`,
-                                background: '#f59e0b'
-                              }}
-                              title={`بريك: ${editPreviewMetrics.breakHours} س`}
+                            <span>اعتماد الساعات الإضافية فوراً في الرواتب {editPreviewMetrics.overtimeHours > 0 ? `(+${editPreviewMetrics.overtimeHours.toFixed(2)} س)` : ''}</span>
+                          </label>
+
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '700', color: '#0f172a' }}>
+                            <input
+                              type="checkbox"
+                              checked={editDecouplePriorDayRequests}
+                              onChange={(e) => setEditDecouplePriorDayRequests(e.target.checked)}
+                              style={{ width: '16px', height: '16px', accentColor: '#0284c7', cursor: 'pointer' }}
                             />
-                          )}
-                        </div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#64748b', marginTop: '4px', fontWeight: '700' }}>
-                          <span style={{ color: '#0284c7' }}>■ أساسي ({editPreviewMetrics.regularHours.toFixed(2)} س)</span>
-                          {editPreviewMetrics.overtimeHours > 0 && (
-                            <span style={{ color: '#10b981' }}>■ إضافي (+{editPreviewMetrics.overtimeHours.toFixed(2)} س)</span>
-                          )}
-                          {editPreviewMetrics.breakHours > 0 && (
-                            <span style={{ color: '#f59e0b' }}>■ استراحة ({editPreviewMetrics.breakHours.toFixed(2)} س)</span>
-                          )}
+                            <span>فك ارتباط وتطهير أي طلبات أو أذونات سابقة لهذا اليوم (تصفير أي رفض سابق)</span>
+                          </label>
                         </div>
                       </div>
                     )}
 
-                    {/* Smart Alert Banner when editing punch with prior rejected overtime */}
-                    {Boolean(editingPunch && (editingPunch.overtimeStatus === 'rejected' || editingPunch.rejectedOvertime || (typeof editingPunch.statusLabel === 'string' && editingPunch.statusLabel.includes('إضافي مرفوض')))) && (
+                    <div className="field">
+                      <label>ملاحظات ومبرر التعديل</label>
+                      <input
+                        type="text"
+                        placeholder="سبب تعديل أوقات البصمة..."
+                        value={editNotes}
+                        onChange={(e) => setEditNotes(e.target.value)}
+                      />
+                    </div>
+
+                    {/* ⚠️ تنبيه التعارض الزمني أو خرق مهلة التنقل بين الفروع */}
+                    {liveConflictResult?.hasConflict && (
                       <div style={{
-                        background: '#eff6ff',
-                        border: '1.5px solid #93c5fd',
+                        background: '#fef2f2',
+                        border: '1.5px solid #ef4444',
                         borderRadius: '10px',
-                        padding: '10px 14px',
-                        fontSize: '12px',
-                        color: '#1e40af',
+                        padding: '12px 14px',
+                        fontSize: '12.5px',
+                        color: '#991b1b',
                         fontWeight: '700',
                         display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
+                        alignItems: 'flex-start',
+                        gap: '10px',
+                        boxShadow: '0 2px 6px rgba(239, 68, 68, 0.1)'
                       }}>
-                        <span style={{ fontSize: '16px' }}>ℹ️</span>
-                        <div>
-                          <strong>تنبيه الإدارة الذكي:</strong> هذا اليوم كان يحتوي على إضافي مرفوض سابقاً. سيتم الآن فك الرفض تلقائياً، واعتماد الساعات الجديدة إن وُجدت، وتوثيق سجل التعديل بالكامل في ملاحظات اليوم.
+                        <div style={{ flex: 1, lineHeight: '1.5' }}>
+                          <div>{liveConflictResult.message}</div>
+                          {liveConflictResult.isSameBranch && liveConflictResult.conflictingShift && (
+                            <div style={{ marginTop: '8px' }}>
+                              <button
+                                type="button"
+                                style={{
+                                  background: '#b45309',
+                                  color: '#fff',
+                                  border: 'none',
+                                  padding: '5px 12px',
+                                  borderRadius: '6px',
+                                  fontSize: '11.5px',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px'
+                                }}
+                                onClick={() => {
+                                  handleOpenEdit(liveConflictResult.conflictingShift);
+                                }}
+                              >
+                                <span>✏️</span>
+                                <span>تعديل الوردية القائمة المذكورة وتحديث مواعيدها مباشرة</span>
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
 
-                    {/* Smart Decoupling & Approval Checkboxes */}
-                    <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '700', color: '#0f172a' }}>
-                        <input
-                          type="checkbox"
-                          checked={editApproveOvertime}
-                          onChange={(e) => setEditApproveOvertime(e.target.checked)}
-                          style={{ width: '16px', height: '16px', accentColor: '#10b981', cursor: 'pointer' }}
-                        />
-                        <span>اعتماد الساعات الإضافية فوراً في الرواتب {editPreviewMetrics.overtimeHours > 0 ? `(+${editPreviewMetrics.overtimeHours.toFixed(2)} س)` : ''}</span>
-                      </label>
-
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '700', color: '#0f172a' }}>
-                        <input
-                          type="checkbox"
-                          checked={editDecouplePriorDayRequests}
-                          onChange={(e) => setEditDecouplePriorDayRequests(e.target.checked)}
-                          style={{ width: '16px', height: '16px', accentColor: '#0284c7', cursor: 'pointer' }}
-                        />
-                        <span>فك ارتباط وتطهير أي طلبات أو أذونات سابقة لهذا اليوم (تصفير أي رفض سابق)</span>
-                      </label>
+                    <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '10px' }}>
+                      <button type="button" className="btn btn-ghost" onClick={() => { setEditingPunch(null); setIsAddingNewPunch(false); }}>
+                        إلغاء
+                      </button>
+                      <button
+                        type="submit"
+                        className="btn btn-start"
+                        style={{
+                          opacity: liveConflictResult?.hasConflict ? 0.7 : 1,
+                          cursor: liveConflictResult?.hasConflict ? 'not-allowed' : 'pointer'
+                        }}
+                      >
+                        {isAddingNewPunch ? '💾 تسجيل واحتساب البصمة' : '💾 حفظ التعديلات'}
+                      </button>
                     </div>
-                  </div>
-                )}
-
-                <div className="field">
-                  <label>ملاحظات ومبرر التعديل</label>
-                  <input
-                    type="text"
-                    placeholder="سبب تعديل أوقات البصمة..."
-                    value={editNotes}
-                    onChange={(e) => setEditNotes(e.target.value)}
-                  />
+                  </form>
                 </div>
-
-                {/* ⚠️ تنبيه التعارض الزمني أو خرق مهلة التنقل بين الفروع */}
-                {liveConflictResult?.hasConflict && (
-                  <div style={{
-                    background: '#fef2f2',
-                    border: '1.5px solid #ef4444',
-                    borderRadius: '10px',
-                    padding: '12px 14px',
-                    fontSize: '12.5px',
-                    color: '#991b1b',
-                    fontWeight: '700',
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '10px',
-                    boxShadow: '0 2px 6px rgba(239, 68, 68, 0.1)'
-                  }}>
-                    <div style={{ flex: 1, lineHeight: '1.5' }}>
-                      <div>{liveConflictResult.message}</div>
-                      {liveConflictResult.isSameBranch && liveConflictResult.conflictingShift && (
-                        <div style={{ marginTop: '8px' }}>
-                          <button
-                            type="button"
-                            style={{
-                              background: '#b45309',
-                              color: '#fff',
-                              border: 'none',
-                              padding: '5px 12px',
-                              borderRadius: '6px',
-                              fontSize: '11.5px',
-                              fontWeight: 800,
-                              cursor: 'pointer',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '5px'
-                            }}
-                            onClick={() => {
-                              handleOpenEdit(liveConflictResult.conflictingShift);
-                            }}
-                          >
-                            <span>✏️</span>
-                            <span>تعديل الوردية القائمة المذكورة وتحديث مواعيدها مباشرة</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '10px' }}>
-                  <button type="button" className="btn btn-ghost" onClick={() => { setEditingPunch(null); setIsAddingNewPunch(false); }}>
-                    إلغاء
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn btn-start"
-                    style={{
-                      opacity: liveConflictResult?.hasConflict ? 0.7 : 1,
-                      cursor: liveConflictResult?.hasConflict ? 'not-allowed' : 'pointer'
-                    }}
-                  >
-                    {isAddingNewPunch ? '💾 تسجيل واحتساب البصمة' : '💾 حفظ التعديلات'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
+              </div>
+            )}
           </>
         )}
 

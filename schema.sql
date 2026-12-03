@@ -13,7 +13,59 @@ CREATE TABLE IF NOT EXISTS public.app_settings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_app_settings_updated ON public.app_settings (updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_app_settings_val_gin ON public.app_settings USING GIN (value_data);
+DROP INDEX IF EXISTS public.idx_app_settings_val_gin;
+
+CREATE TABLE IF NOT EXISTS public.adjustment_entries (
+    storage_key VARCHAR(191) NOT NULL DEFAULT 'pharmacy-tracker-data',
+    id VARCHAR(120) NOT NULL,
+    request_id VARCHAR(120) NULL,
+    employee_id VARCHAR(100) NOT NULL DEFAULT '',
+    branch_id VARCHAR(64) NULL,
+    kind VARCHAR(32) NOT NULL DEFAULT 'bonus',
+    unit_type VARCHAR(24) NOT NULL DEFAULT 'fixed',
+    unit_value NUMERIC(12, 3) NOT NULL DEFAULT 0,
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    effective_date VARCHAR(20) NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'approved',
+    decision_revision INTEGER NOT NULL DEFAULT 1,
+    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (storage_key, id)
+);
+CREATE INDEX IF NOT EXISTS idx_adj_entries_emp_date ON public.adjustment_entries (storage_key, employee_id, effective_date DESC);
+CREATE INDEX IF NOT EXISTS idx_adj_entries_req_id ON public.adjustment_entries (storage_key, request_id);
+CREATE INDEX IF NOT EXISTS idx_adj_entries_active_updated ON public.adjustment_entries (storage_key, is_deleted, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.shift_entries (
+    storage_key VARCHAR(191) NOT NULL DEFAULT 'pharmacy-tracker-data',
+    id VARCHAR(120) NOT NULL,
+    employee_id VARCHAR(100) NOT NULL DEFAULT '',
+    employee_code VARCHAR(64) NULL,
+    branch_id VARCHAR(64) NULL,
+    shift_date VARCHAR(20) NOT NULL DEFAULT '',
+    payroll_month VARCHAR(7) NULL,
+    time_in VARCHAR(20) NULL,
+    time_out VARCHAR(20) NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'completed',
+    overtime_status VARCHAR(24) NOT NULL DEFAULT 'none',
+    is_manual BOOLEAN NOT NULL DEFAULT FALSE,
+    decision_revision INTEGER NOT NULL DEFAULT 1,
+    decision_updated_at TIMESTAMPTZ NULL,
+    manual_approved_at TIMESTAMPTZ NULL,
+    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    deleted_at TIMESTAMPTZ NULL,
+    last_mutation_id VARCHAR(100) NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (storage_key, id)
+);
+CREATE INDEX IF NOT EXISTS idx_shift_entries_emp_date ON public.shift_entries (storage_key, employee_id, shift_date DESC);
+CREATE INDEX IF NOT EXISTS idx_shift_entries_emp_month ON public.shift_entries (storage_key, employee_id, payroll_month) WHERE is_deleted = FALSE;
+CREATE INDEX IF NOT EXISTS idx_shift_entries_active_updated ON public.shift_entries (storage_key, is_deleted, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_shift_entries_mutation_id ON public.shift_entries (storage_key, last_mutation_id) WHERE last_mutation_id IS NOT NULL;
 
 -- 2. جدول النسخ الاحتياطية والتاريخية للحالة (Audit & Snapshots)
 CREATE TABLE IF NOT EXISTS public.app_settings_backups (

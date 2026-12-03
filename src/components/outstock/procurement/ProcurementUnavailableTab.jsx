@@ -36,22 +36,46 @@ import {
 } from '../../../utils/outstockExcelExporter';
 import MedicationAutocompleteInput from '../pharmacy/MedicationAutocompleteInput';
 import OutstockConfirmModal from '../common/OutstockConfirmModal';
+import {
+  getOutstockItemTypeMeta,
+  normalizeOutstockItemType,
+  hasMedicalSuppliesPermission,
+  hasPaperworkPermission
+} from '../../../utils/outstockItemTypeHelper';
 
 /**
  * ProcurementUnavailableTab.jsx
- * شاشة الأصناف غير المتوفرة بالسوق (إدارة المشتريات)
+ * شاشة الأصناف غير المتوفرة بالسوق (إدارة المشتريات / مسؤول مستحضرات التجميل)
+ * - عزل صارم لأصناف مستحضرات التجميل عند فتح الشاشة لمسؤول التجميل مع شارة 💄 مستحضر
+ * - دعم فلترة الأصناف الدوائية والمستلزمات الطبية والمستحضرات حسب صلاحيات العضو
  * - تجميع الأصناف النواقص مصنفة بالفرع أو عجز عام
- * - تصدير شيت إكسل احترافي بالأصناف النواقص
- * - استرداد شيت إكسل للنواقص مع معاينة ذكية
+ * - تصدير واستيراد شيت إكسل احترافي بالأصناف النواقص
  * - تسجيل أصناف ناقصة يدوياً بنافذة احترافية تدعم البحث الذكي والباركود
  * - عند توفر الصنف لاحقاً بالسوق: زر "أصبح متوفراً الآن" لإشعار الفرع
  */
-export default function ProcurementUnavailableTab({ showToast }) {
+export default function ProcurementUnavailableTab({ showToast, categoryScope = null, currentUser = null }) {
+  const normRole = String(currentUser?.role || '').toLowerCase().trim().replace(/^outstock_/, '');
+  const isOwnerUser = ['owner', 'admin', 'developer'].includes(normRole) || currentUser?.isOwner === true;
+  const isManagerOrOwner = isOwnerUser || normRole === 'procurement_manager' || currentUser?.isProcurementManager === true || currentUser?.username === 'admin-stock';
+  const isCosmeticsScope =
+    categoryScope === 'cosmetics' ||
+    currentUser?.role === 'cosmetics_officer' ||
+    currentUser?.role === 'outstock_cosmetics_officer' ||
+    currentUser?.category_scope === 'cosmetics' ||
+    currentUser?.permissions?.category_scope === 'cosmetics';
+  const canViewMedicalSupplies = hasMedicalSuppliesPermission(currentUser);
+  const canViewPaperwork = hasPaperworkPermission(currentUser);
+
   const [unavailableItems, setUnavailableItems] = useState([]);
   const [branches, setBranches] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [branchFilter, setBranchFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState(() =>
+    isCosmeticsScope
+      ? 'cosmetics'
+      : ((canViewMedicalSupplies || canViewPaperwork) ? 'medication_supplies_paperwork' : 'medication')
+  );
   const [isNotifyingKey, setIsNotifyingKey] = useState(null);
 
   // نافذة معاينة العملاء المسترجعين بعد إشعار التوفر
@@ -86,7 +110,10 @@ export default function ProcurementUnavailableTab({ showToast }) {
   const fetchUnavailable = async () => {
     setIsLoading(true);
     try {
-      const res = await outstockGetUnavailableItems();
+      const effectiveScope = isCosmeticsScope ? 'cosmetics' : categoryFilter;
+      const res = await outstockGetUnavailableItems({
+        category_scope: effectiveScope
+      });
       if (res?.success && Array.isArray(res.unavailableItems)) {
         setUnavailableItems(res.unavailableItems);
       }
@@ -110,13 +137,36 @@ export default function ProcurementUnavailableTab({ showToast }) {
 
   useEffect(() => {
     fetchUnavailable();
+  }, [isCosmeticsScope, categoryFilter]);
+
+  useEffect(() => {
     fetchBranches();
   }, []);
 
-  // ── فلترة الأصناف ──
+  // ── فلترة الأصناف (مع العزل الوقائي الصارم حسب النطاق والصلاحيات) ──
   const filteredItems = useMemo(() => {
     const q = String(searchQuery || '').trim().toLowerCase();
     return unavailableItems.filter(item => {
+      const itemType = normalizeOutstockItemType(item);
+
+      if (isCosmeticsScope) {
+        if (itemType !== 'cosmetics') return false;
+      } else {
+        if (categoryFilter !== 'cosmetics' && itemType === 'cosmetics') return false;
+        if (!canViewMedicalSupplies && itemType === 'medical_supplies') return false;
+        if (!canViewPaperwork && itemType === 'paperwork') return false;
+        if (categoryFilter === 'cosmetics' && itemType !== 'cosmetics') return false;
+        if (categoryFilter === 'medication' && itemType !== 'medication') return false;
+        if (categoryFilter === 'medical_supplies' && itemType !== 'medical_supplies') return false;
+        if (categoryFilter === 'paperwork' && itemType !== 'paperwork') return false;
+        if (
+          (categoryFilter === 'medication_supplies_paperwork' || categoryFilter === 'non_cosmetics') &&
+          !['medication', 'medical_supplies', 'paperwork'].includes(itemType)
+        ) {
+          return false;
+        }
+      }
+
       // فلترة بالفرع
       if (branchFilter !== 'all') {
         const itemBranch = String(item.branch_id || '');
@@ -132,7 +182,7 @@ export default function ProcurementUnavailableTab({ showToast }) {
 
       return med.includes(q) || branch.includes(q) || barcode.includes(q) || notes.includes(q);
     });
-  }, [unavailableItems, searchQuery, branchFilter]);
+  }, [unavailableItems, searchQuery, branchFilter, isCosmeticsScope, categoryFilter, canViewMedicalSupplies, canViewPaperwork]);
 
   // ── تصدير إكسل ──
   const handleExportExcel = () => {
@@ -193,13 +243,17 @@ export default function ProcurementUnavailableTab({ showToast }) {
 
     setIsSavingManual(true);
     try {
+      const inferredType = isCosmeticsScope
+        ? 'cosmetics'
+        : normalizeOutstockItemType(manualForm.selectedMed || manualForm.item_type || 'medication');
       const res = await outstockAddManualUnavailableItem({
         medication_name: name,
         barcode: manualForm.barcode?.trim?.() || null,
         unit_type: manualForm.unit_type || 'pack',
         requested_quantity: qty,
         branch_id: manualForm.branch_id || 'all',
-        notes: manualForm.notes?.trim?.() || null
+        notes: manualForm.notes?.trim?.() || null,
+        item_type: inferredType
       });
 
       if (res?.success) {
@@ -371,6 +425,60 @@ export default function ProcurementUnavailableTab({ showToast }) {
                 </option>
               ))}
             </select>
+
+            {isCosmeticsScope ? (
+              <span
+                style={{
+                  background: '#fdf2f8',
+                  border: '1px solid #fbcfe8',
+                  color: '#be185d',
+                  padding: '7px 12px',
+                  borderRadius: '10px',
+                  fontSize: '12px',
+                  fontWeight: '800',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                <Sparkles size={14} />
+                <span>نطاق مستحضرات التجميل فقط 💄</span>
+              </span>
+            ) : (
+              <select
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="outstock-form-select"
+                style={{
+                  width: 'auto',
+                  minWidth: '175px',
+                  padding: '8px 12px',
+                  borderRadius: '10px',
+                  fontSize: '12.5px',
+                  fontWeight: '800',
+                  borderColor: '#cbd5e1',
+                  backgroundColor: '#ffffff'
+                }}
+              >
+                {(canViewMedicalSupplies || canViewPaperwork) && (
+                  <option value="medication_supplies_paperwork">💊🩺📄 أدوية ومستلزمات وورقيات</option>
+                )}
+                <option value="medication">💊 الأصناف الدوائية فقط</option>
+                {canViewMedicalSupplies && (
+                  <option value="medical_supplies">🩺 المستلزمات الطبية فقط</option>
+                )}
+                {canViewPaperwork && (
+                  <option value="paperwork">📄 الورقيات فقط</option>
+                )}
+                {isManagerOrOwner && (
+                  <option value="cosmetics">💄 مستحضرات التجميل فقط</option>
+                )}
+                <option value="non_cosmetics">
+                  🌐 كل الأصناف (بدون التجميل)
+                </option>
+              </select>
+            )}
           </div>
 
           {/* الجانب الأيسر: أزرار العمليات (إضافة يدوية - إكسل - تحديث) */}
@@ -472,7 +580,11 @@ export default function ProcurementUnavailableTab({ showToast }) {
       <div className="outstock-card">
         <div className="outstock-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <h3 className="outstock-card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
-            <span>❌ أرشيف أصناف الأدوية غير المتوفرة بالسوق (نواقص معلقة)</span>
+            <span>
+              {isCosmeticsScope
+                ? '💄 أرشيف مستحضرات التجميل غير المتوفرة بالسوق (نواقص معلقة)'
+                : '❌ أرشيف الأصناف غير المتوفرة بالسوق (نواقص معلقة)'}
+            </span>
             <span style={{
               fontSize: '12.5px',
               color: '#dc2626',
@@ -586,31 +698,55 @@ export default function ProcurementUnavailableTab({ showToast }) {
                         )}
                       </td>
 
-                      {/* اسم الدواء والباركود */}
+                      {/* اسم الدواء والباركود وشارة التصنيف */}
                       <td>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                          <strong style={{ fontSize: '14.5px', color: '#991b1b', lineHeight: '1.4' }}>
-                            {item.medication_name}
-                          </strong>
+                        {(() => {
+                          const typeMeta = getOutstockItemTypeMeta(item);
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                <strong style={{ fontSize: '14.5px', color: '#991b1b', lineHeight: '1.4' }}>
+                                  {item.medication_name}
+                                </strong>
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '3px',
+                                    padding: '2px 8px',
+                                    borderRadius: '6px',
+                                    fontSize: '11px',
+                                    fontWeight: '800',
+                                    background: typeMeta.bg,
+                                    color: typeMeta.darkText,
+                                    border: `1px solid ${typeMeta.border}`,
+                                    whiteSpace: 'nowrap'
+                                  }}
+                                >
+                                  {typeMeta.badgeLabel}
+                                </span>
+                              </div>
 
-                          {item.barcode && (
-                            <div style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              fontSize: '11px',
-                              fontFamily: 'monospace',
-                              color: '#475569',
-                              background: '#f1f5f9',
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                              width: 'fit-content'
-                            }}>
-                              <Barcode size={12} />
-                              <span>{item.barcode}</span>
+                              {item.barcode && (
+                                <div style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '11px',
+                                  fontFamily: 'monospace',
+                                  color: '#475569',
+                                  background: '#f1f5f9',
+                                  padding: '1px 6px',
+                                  borderRadius: '4px',
+                                  width: 'fit-content'
+                                }}>
+                                  <Barcode size={12} />
+                                  <span>{item.barcode}</span>
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
+                          );
+                        })()}
                       </td>
 
                       {/* الوحدة */}

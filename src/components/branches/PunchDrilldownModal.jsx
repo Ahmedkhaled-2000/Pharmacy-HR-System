@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
-import { X, User, AlertTriangle } from 'lucide-react';
+import { X, User, AlertTriangle, Calendar, ShieldCheck, CheckCircle2 } from 'lucide-react';
+import { formatRosterScheduledLabel } from '../../utils/branchTimelineEngine';
 
 /**
  * 🔍 PunchDrilldownModal
@@ -30,6 +31,26 @@ export default function PunchDrilldownModal({
 
   const shift = rowDetails?.shift;
   const simOt = rowDetails?.simultaneousOvertime;
+  const isExempt = Boolean(rowDetails?.isBranchManagerExempt || rowDetails?.isExempt);
+  const roleLabel = rowDetails?.roleGroup?.groupLabel || employee.jobTitle || employee.role || 'موظف';
+  const rosterLabel = rowDetails?.rosterScheduledLabel || formatRosterScheduledLabel(rowDetails?.rosterInfo);
+  const carryOverSegments = Array.isArray(rowDetails?.carryOverSegments) ? rowDetails.carryOverSegments : [];
+
+  const complianceMap = {
+    exempt: { label: 'مستثنى (مدير فرع)', bg: '#e0f2fe', color: '#0369a1', border: '#7dd3fc' },
+    compliant: { label: 'مطابق للجدول الشهري', bg: '#dcfce7', color: '#15803d', border: '#86efac' },
+    flexible_roster: { label: 'دوام مرن بالروستر', bg: '#dcfce7', color: '#15803d', border: '#86efac' },
+    carry_over_continuation: { label: 'استمرار وردية ليلية من الأمس', bg: '#fef3c7', color: '#b45309', border: '#fde68a' },
+    outside_roster_window: { label: 'خارج ساعات الروستر المجدول', bg: '#fef3c7', color: '#b45309', border: '#fde68a' },
+    unplanned_shift_attendance: { label: 'حضور في يوم راحة / بدون وردية', bg: '#ffedd5', color: '#c2410c', border: '#fed7aa' },
+    unplanned_same_role_overlap: { label: 'تداخل غير مخطط (نفس الوظيفة)', bg: '#fee2e2', color: '#b91c1c', border: '#fecaca' },
+    simultaneous_overtime: { label: 'إضافي متزامن (نفس الوظيفة)', bg: '#ffedd5', color: '#c2410c', border: '#fed7aa' },
+    absent_scheduled: { label: 'مجدول بالروستر ولم يحضر', bg: '#fee2e2', color: '#991b1b', border: '#fecaca' },
+    scheduled_off: { label: 'راحة أسبوعية مجدولة', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
+    unscheduled: { label: 'بدون جدول شهري مسجل', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' }
+  };
+  const complianceMeta = complianceMap[rowDetails?.rosterComplianceStatus] || complianceMap.unscheduled;
+
   const punches = Array.isArray(shift?.punches) && shift.punches.length > 0
     ? shift.punches
     : [
@@ -161,46 +182,146 @@ export default function PunchDrilldownModal({
             </div>
           </div>
 
-          {/* تنبيه الساعات الإضافية المتزامنة إن وجدت */}
-          {simOt && (
-            <div
-              style={{
-                background: '#fffbeb',
-                border: '1px solid #fde68a',
-                borderRadius: '10px',
-                padding: '12px 16px',
-                marginBottom: '18px',
-                color: '#92400e',
-                fontSize: '12.5px'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 800, color: '#b45309', marginBottom: '4px' }}>
-                <AlertTriangle size={15} />
-                <span>ساعات إضافية متزامنة في وجود زملاء بالفرع</span>
+          {/* مطابقة البصمة بالجدول الشهري (Roster vs. Actual) */}
+          <div
+            style={{
+              background: '#f8fafc',
+              border: '1px solid #cbd5e1',
+              borderRadius: '10px',
+              padding: '12px 16px',
+              marginBottom: '14px'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13.5px', fontWeight: 800, color: '#0f172a' }}>
+                <Calendar size={15} color="#0284c7" />
+                <span>مطابقة البصمة بالجدول الشهري (Roster vs. Actual)</span>
               </div>
-              <div>
-                قضى الموظف <strong>{simOt.overtimeHours} ساعة إضافية</strong> (من {simOt.otStartTime} إلى {simOt.otEndTime}) في وجود:
+              <span
+                style={{
+                  background: complianceMeta.bg,
+                  color: complianceMeta.color,
+                  border: `1px solid ${complianceMeta.border}`,
+                  padding: '2px 10px',
+                  borderRadius: '999px',
+                  fontSize: '11px',
+                  fontWeight: 800
+                }}
+              >
+                {complianceMeta.label}
+              </span>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px', fontSize: '12px' }}>
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 10px' }}>
+                <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 700 }}>المجدول بالروستر الشهري</div>
+                <div style={{ fontWeight: 800, color: '#0f172a', marginTop: '2px' }}>{rosterLabel}</div>
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
-                {simOt.simultaneousColleagues.map((colleague) => (
-                  <span
-                    key={colleague.id}
-                    style={{
-                      background: '#ffffff',
-                      border: '1px solid #fcd34d',
-                      padding: '2px 8px',
-                      borderRadius: '6px',
-                      fontSize: '11px',
-                      fontWeight: 700,
-                      color: '#78350f'
-                    }}
-                  >
-                    • {colleague.name} ({colleague.role})
-                  </span>
-                ))}
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 10px' }}>
+                <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 700 }}>البصمة الفعلية المسجلة</div>
+                <div style={{ fontWeight: 800, color: '#0284c7', marginTop: '2px', direction: 'ltr', textAlign: 'right' }}>
+                  {rowDetails?.firstPunch || '--:--'} ➔ {rowDetails?.lastPunch || '--:--'}
+                </div>
               </div>
             </div>
-          )}
+
+            {carryOverSegments.length > 0 && (
+              <div style={{ marginTop: '8px', fontSize: '11.5px', color: '#b45309', fontWeight: 700 }}>
+                🌙 يشمل امتداد وردية ليلية من اليوم السابق: {carryOverSegments.map((s) => s.label).join('، ')}
+              </div>
+            )}
+          </div>
+
+          {/* حالة التداخل الوظيفي */}
+          <div style={{ marginBottom: '18px' }}>
+            <h4 style={{ margin: '0 0 8px 0', fontSize: '13.5px', fontWeight: 800, color: '#0f172a' }}>
+              حالة التداخل الوظيفي ({roleLabel})
+            </h4>
+
+            {isExempt ? (
+              <div
+                style={{
+                  background: '#e0f2fe',
+                  border: '1px solid #7dd3fc',
+                  borderRadius: '10px',
+                  padding: '10px 14px',
+                  color: '#0369a1',
+                  fontSize: '12.5px',
+                  fontWeight: 700,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px'
+                }}
+              >
+                <ShieldCheck size={17} />
+                <span>🛡️ مدير فرع — مستثنى من حسابات التداخل الوظيفي (لا يُحسب عليه ولا يُحسب ضده).</span>
+              </div>
+            ) : simOt ? (
+              <div
+                style={{
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  borderRadius: '10px',
+                  padding: '12px 16px',
+                  color: '#92400e',
+                  fontSize: '12.5px'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', marginBottom: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 800, color: '#b45309' }}>
+                    <AlertTriangle size={15} />
+                    <span>
+                      {simOt.overlapKind === 'unplanned_roster_deviation'
+                        ? 'تداخل غير مخطط خارج الروستر (نفس الوظيفة)'
+                        : 'ساعات إضافية متزامنة (نفس الوظيفة)'}
+                    </span>
+                  </div>
+                  <span style={{ background: '#ffedd5', color: '#c2410c', padding: '1px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 800 }}>
+                    {simOt.chargeableOvertimeHours ?? simOt.overtimeHours} س محتسبة
+                  </span>
+                </div>
+                <div>
+                  فترة التداخل: <strong>{simOt.otStartTime} – {simOt.otEndTime}</strong> في وجود زملاء من نفس الوظيفة:
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
+                  {simOt.simultaneousColleagues.map((colleague) => (
+                    <span
+                      key={colleague.id}
+                      style={{
+                        background: '#ffffff',
+                        border: '1px solid #fcd34d',
+                        padding: '2px 8px',
+                        borderRadius: '6px',
+                        fontSize: '11px',
+                        fontWeight: 700,
+                        color: '#78350f'
+                      }}
+                    >
+                      • {colleague.name} ({colleague.role}) - {colleague.overlapHoursFormatted} س
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div
+                style={{
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  borderRadius: '10px',
+                  padding: '10px 14px',
+                  color: '#15803d',
+                  fontSize: '12.5px',
+                  fontWeight: 700,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px'
+                }}
+              >
+                <CheckCircle2 size={16} />
+                <span>لا يوجد تداخل غير مخطط ضمن نفس الوظيفة ({roleLabel}).</span>
+              </div>
+            )}
+          </div>
 
           {/* قائمة البصمات المسجلة */}
           <div style={{ marginBottom: '18px' }}>

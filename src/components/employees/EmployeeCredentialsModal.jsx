@@ -1,7 +1,12 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { getEmpDisplayName, normalizeState, isEmployeeActive } from '../../utils/formatters';
 import { emitRevokeSession } from '../../utils/socketClient';
 import { loadExcelJS, mergedTitle, tableHeaderRow, dataRow } from '../../utils/excelExport';
+import {
+  computeKeyboardScrollAction,
+  computeScrollEdgeState,
+  isEditableKeyboardTarget
+} from '../../utils/credentialsModalKeyboard';
 
 export default function EmployeeCredentialsModal({
   isOpen = true,
@@ -31,7 +36,58 @@ export default function EmployeeCredentialsModal({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
 
+  const modalRootRef = useRef(null);
+  const tableViewportRef = useRef(null);
+  const [scrollState, setScrollState] = useState({
+    hasOverflow: false,
+    canScrollLeft: false,
+    canScrollRight: false
+  });
+
   const cleanDigits = (numStr) => String(numStr || '').replace(/\D/g, '');
+
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const updateScrollState = useCallback(() => {
+    const el = tableViewportRef.current;
+    if (!el) {
+      setScrollState((prev) =>
+        !prev.hasOverflow && !prev.canScrollLeft && !prev.canScrollRight
+          ? prev
+          : { hasOverflow: false, canScrollLeft: false, canScrollRight: false }
+      );
+      return;
+    }
+    const isRtl =
+      typeof window !== 'undefined'
+        ? window.getComputedStyle(el).direction !== 'ltr'
+        : true;
+    const next = computeScrollEdgeState({
+      scrollLeft: el.scrollLeft,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      isRtl
+    });
+    setScrollState((prev) =>
+      prev.hasOverflow === next.hasOverflow &&
+      prev.canScrollLeft === next.canScrollLeft &&
+      prev.canScrollRight === next.canScrollRight
+        ? prev
+        : next
+    );
+  }, []);
+
+  const scrollHorizontalBy = useCallback((deltaLeft) => {
+    const el = tableViewportRef.current;
+    if (!el || typeof el.scrollBy !== 'function') return;
+    el.scrollBy({
+      left: deltaLeft,
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+    });
+  }, []);
 
   // ── Copy Helper ──
   const handleCopy = (text, key, label = 'النص') => {
@@ -306,6 +362,116 @@ export default function EmployeeCredentialsModal({
     });
   }, [processedEmployees, searchQuery, branchFilter, statusFilter, passwordTypeFilter]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const el = tableViewportRef.current;
+    if (el && typeof el.focus === 'function') {
+      el.focus({ preventScroll: true });
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const el = tableViewportRef.current;
+    if (!el) return undefined;
+
+    const rafId = typeof window !== 'undefined' && window.requestAnimationFrame
+      ? window.requestAnimationFrame(() => updateScrollState())
+      : null;
+    updateScrollState();
+
+    const onScroll = () => updateScrollState();
+    el.addEventListener('scroll', onScroll, { passive: true });
+
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => updateScrollState());
+      resizeObserver.observe(el);
+      if (el.firstElementChild) resizeObserver.observe(el.firstElementChild);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', updateScrollState);
+    }
+
+    return () => {
+      if (rafId !== null && typeof window !== 'undefined' && window.cancelAnimationFrame) {
+        window.cancelAnimationFrame(rafId);
+      }
+      el.removeEventListener('scroll', onScroll);
+      if (resizeObserver) resizeObserver.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', updateScrollState);
+      }
+    };
+  }, [isOpen, filteredEmployees.length, updateScrollState]);
+
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return undefined;
+
+    const handleKeyDown = (e) => {
+      const rootEl = modalRootRef.current;
+      const activeEl = document.activeElement;
+      if (
+        rootEl &&
+        activeEl &&
+        activeEl !== document.body &&
+        !rootEl.contains(activeEl)
+      ) {
+        return;
+      }
+
+      const viewportEl = tableViewportRef.current;
+      const isRtl = viewportEl
+        ? window.getComputedStyle(viewportEl).direction !== 'ltr'
+        : true;
+
+      const action = computeKeyboardScrollAction({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        isInputTarget: isEditableKeyboardTarget(e.target),
+        isSubModalOpen: Boolean(editingEmp),
+        isRtl,
+        scrollWidth: viewportEl ? viewportEl.scrollWidth : 0,
+        clientWidth: viewportEl ? viewportEl.clientWidth : 0,
+        reducedMotion: prefersReducedMotion()
+      });
+
+      if (action.type === 'noop') return;
+      if (action.preventDefault) e.preventDefault();
+
+      if (action.type === 'close_submodal') {
+        if (!isSaving) setEditingEmp(null);
+        return;
+      }
+
+      if (action.type === 'close_modal') {
+        if (onClose) onClose();
+        return;
+      }
+
+      if (!viewportEl) return;
+      if (action.type === 'scroll_by' && typeof viewportEl.scrollBy === 'function') {
+        viewportEl.scrollBy({
+          left: action.left || 0,
+          top: action.top || 0,
+          behavior: action.behavior
+        });
+      } else if (action.type === 'scroll_to') {
+        if (typeof viewportEl.scrollTo === 'function') {
+          viewportEl.scrollTo({ left: action.left, behavior: action.behavior });
+        } else {
+          viewportEl.scrollLeft = action.left;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, editingEmp, isSaving, onClose]);
+
   // ── Export To Excel ──
   const handleExportExcel = async () => {
     try {
@@ -546,6 +712,7 @@ export default function EmployeeCredentialsModal({
 
   return (
     <div
+      ref={modalRootRef}
       className="modal-overlay"
       style={{
         zIndex: 1150,
@@ -561,11 +728,9 @@ export default function EmployeeCredentialsModal({
       onClick={onClose}
     >
       <div
-        className="modal-card"
+        className="modal-card credentials-modal-card"
         onClick={(e) => e.stopPropagation()}
         style={{
-          maxWidth: '1100px',
-          width: '100%',
           maxHeight: '92vh',
           display: 'flex',
           flexDirection: 'column',
@@ -858,13 +1023,79 @@ export default function EmployeeCredentialsModal({
           </select>
         </div>
 
+        {/* ── Horizontal Scroll Cue Toolbar (when table overflows horizontally) ── */}
+        {scrollState.hasOverflow && filteredEmployees.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              padding: '6px 24px',
+              background: '#eef2ff',
+              borderTop: '1px solid #e0e7ff',
+              borderBottom: '1px solid #e0e7ff',
+              fontSize: '12px',
+              color: '#3730a3'
+            }}
+          >
+            <span style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span>⌨️</span>
+              <span>استخدم ◀ ▶ بالكيبورد للتمرير</span>
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <button
+                type="button"
+                onClick={() => scrollHorizontalBy(240)}
+                disabled={!scrollState.canScrollRight}
+                aria-label="تمرير الجدول لليمين"
+                title="تمرير لليمين (ArrowRight)"
+                style={{
+                  border: '1px solid #c7d2fe',
+                  background: scrollState.canScrollRight ? '#ffffff' : '#f1f5f9',
+                  color: scrollState.canScrollRight ? '#3730a3' : '#94a3b8',
+                  borderRadius: '6px',
+                  padding: '2px 10px',
+                  fontSize: '12px',
+                  fontWeight: 800,
+                  cursor: scrollState.canScrollRight ? 'pointer' : 'not-allowed'
+                }}
+              >
+                ▶
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollHorizontalBy(-240)}
+                disabled={!scrollState.canScrollLeft}
+                aria-label="تمرير الجدول لليسار"
+                title="تمرير لليسار (ArrowLeft)"
+                style={{
+                  border: '1px solid #c7d2fe',
+                  background: scrollState.canScrollLeft ? '#ffffff' : '#f1f5f9',
+                  color: scrollState.canScrollLeft ? '#3730a3' : '#94a3b8',
+                  borderRadius: '6px',
+                  padding: '2px 10px',
+                  fontSize: '12px',
+                  fontWeight: 800,
+                  cursor: scrollState.canScrollLeft ? 'pointer' : 'not-allowed'
+                }}
+              >
+                ◀
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ── Table Content Area ── */}
         <div
-          className="modal-card-body"
+          ref={tableViewportRef}
+          className="modal-card-body credentials-table-viewport"
+          tabIndex={0}
+          role="region"
+          aria-label="جدول يوزريات الموظفين"
           style={{
             flex: 1,
-            overflowY: 'auto',
-            padding: '10px 24px 20px',
+            padding: '0 20px 20px',
             minHeight: 0
           }}
         >
@@ -891,14 +1122,17 @@ export default function EmployeeCredentialsModal({
           ) : (
             <div
               style={{
+                marginTop: '8px',
                 border: '1px solid var(--border, #e2e8f0)',
                 borderRadius: '12px',
-                overflow: 'hidden',
+                minWidth: '1080px',
+                width: '100%',
                 boxShadow: '0 1px 3px rgba(0,0,0,0.04)'
               }}
             >
               <table
                 style={{
+                  minWidth: '1080px',
                   width: '100%',
                   borderCollapse: 'collapse',
                   fontSize: '13px',
@@ -913,13 +1147,13 @@ export default function EmployeeCredentialsModal({
                       color: 'var(--text, #334155)'
                     }}
                   >
-                    <th style={{ padding: '12px 14px', width: '45px', textAlign: 'center' }}>#</th>
-                    <th style={{ padding: '12px 14px' }}>الموظف</th>
-                    <th style={{ padding: '12px 14px' }}>الفرع والوظيفة</th>
-                    <th style={{ padding: '12px 14px' }}>اسم المستخدم للدخول</th>
-                    <th style={{ padding: '12px 14px' }}>كلمة المرور</th>
-                    <th style={{ padding: '12px 14px', textAlign: 'center' }}>الحالة</th>
-                    <th style={{ padding: '12px 14px', textAlign: 'center' }}>إجراءات الحساب</th>
+                    <th style={{ padding: '10px 8px', width: '40px', textAlign: 'center', whiteSpace: 'nowrap' }}>#</th>
+                    <th style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>الموظف</th>
+                    <th style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>الفرع والوظيفة</th>
+                    <th style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>اسم المستخدم للدخول</th>
+                    <th style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>كلمة المرور</th>
+                    <th style={{ padding: '10px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>الحالة</th>
+                    <th style={{ padding: '10px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>إجراءات الحساب</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -946,12 +1180,12 @@ export default function EmployeeCredentialsModal({
                         }}
                       >
                         {/* Index */}
-                        <td style={{ padding: '12px 14px', textAlign: 'center', color: 'var(--muted, #94a3b8)', fontSize: '12px' }}>
+                        <td style={{ padding: '10px 8px', textAlign: 'center', color: 'var(--muted, #94a3b8)', fontSize: '12px' }}>
                           {idx + 1}
                         </td>
 
                         {/* Employee Name & Avatar */}
-                        <td style={{ padding: '12px 14px' }}>
+                        <td style={{ padding: '10px 10px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                             <div
                               style={{
@@ -1000,7 +1234,7 @@ export default function EmployeeCredentialsModal({
                         </td>
 
                         {/* Branch & Job Title */}
-                        <td style={{ padding: '12px 14px' }}>
+                        <td style={{ padding: '10px 10px' }}>
                           <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text, #334155)' }}>
                             💼 {emp.jobTitle || 'موظف'}
                           </div>
@@ -1010,7 +1244,7 @@ export default function EmployeeCredentialsModal({
                         </td>
 
                         {/* Username (Code / Custom Username) */}
-                        <td style={{ padding: '12px 14px' }}>
+                        <td style={{ padding: '10px 10px' }}>
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                             <span
                               style={{
@@ -1062,7 +1296,7 @@ export default function EmployeeCredentialsModal({
                         </td>
 
                         {/* Password */}
-                        <td style={{ padding: '12px 14px' }}>
+                        <td style={{ padding: '10px 10px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <div
                               style={{
@@ -1155,7 +1389,7 @@ export default function EmployeeCredentialsModal({
                         </td>
 
                         {/* Status */}
-                        <td style={{ padding: '12px 14px', textAlign: 'center' }}>
+                        <td style={{ padding: '10px 10px', textAlign: 'center' }}>
                           {emp.isActive ? (
                             <span
                               style={{
@@ -1204,7 +1438,7 @@ export default function EmployeeCredentialsModal({
                         </td>
 
                         {/* Actions */}
-                        <td style={{ padding: '12px 14px', textAlign: 'center' }}>
+                        <td style={{ padding: '10px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                             {/* Quick Edit Button */}
                             <button

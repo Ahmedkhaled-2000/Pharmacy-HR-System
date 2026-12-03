@@ -2,9 +2,9 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { getEmpDisplayName, arabicWeekday, getRealTodayStr } from '../../utils/formatters';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
-import { getEmployeeDaySchedule, getDayScheduleFromMap, getResolvedEmployeeRoster } from '../../utils/rosterEngine';
+import { getEmployeeDaySchedule, getDayScheduleFromMap, getResolvedEmployeeRoster, normalizeDateStr, isVariableScheduleProfile, isNoShiftDayItem, isOffDayItem, resolveDayItemType, buildNonWorkingDayItem } from '../../utils/rosterEngine';
 import { reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
-import { apiSaveSettingsSlice, apiSaveRosterAtomic } from '../../utils/apiClient';
+import { apiSaveRosterAtomic } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
 
 function getDayShiftInfo(schedule, day, fallbackHours = 8) {
@@ -12,6 +12,7 @@ function getDayShiftInfo(schedule, day, fallbackHours = 8) {
   if (!schedule || typeof schedule !== 'object' || Object.keys(schedule).length === 0) {
     return {
       isOff: false,
+      isNoShift: false,
       notScheduled: true,
       checkIn: '—',
       checkOut: '—',
@@ -50,15 +51,19 @@ function getDayShiftInfo(schedule, day, fallbackHours = 8) {
     const isOtherBranch = Boolean(raw.isOtherBranchShift);
     const otherBranchName = raw.otherBranchName || '';
     const otherLabel = raw.label || '';
-    const isOff = raw.type === 'off' || raw.isOff === true;
-    const checkIn = raw.start || raw.checkIn || (isOff ? '—' : '08:00');
-    const checkOut = raw.end || raw.checkOut || (isOff ? '—' : '16:00');
-    let hours = raw.hours !== undefined ? raw.hours : (isOff ? 0 : fallbackHours);
-    return { isOff, isOtherBranch, otherBranchName, otherLabel, notScheduled: false, checkIn, checkOut, hours };
+    const dayType = resolveDayItemType(raw);
+    const isNoShift = dayType === 'no_shift';
+    const isOff = dayType === 'off';
+    const isNonWork = isOff || isNoShift;
+    const checkIn = raw.start || raw.checkIn || (isNonWork ? '—' : '08:00');
+    const checkOut = raw.end || raw.checkOut || (isNonWork ? '—' : '16:00');
+    let hours = raw.hours !== undefined ? raw.hours : (isNonWork ? 0 : fallbackHours);
+    return { isOff, isNoShift, isOtherBranch, otherBranchName, otherLabel, notScheduled: false, checkIn, checkOut, hours };
   }
 
   return {
     isOff: false,
+    isNoShift: false,
     notScheduled: true,
     checkIn: '—',
     checkOut: '—',
@@ -76,7 +81,9 @@ export default function RosterPreviewModal({
   onClose
 }) {
   const [viewMode, setViewMode] = useState('calendar'); // 'calendar' | 'weekly'
-  const [editingDay, setEditingDay] = useState(null); // { dateStr, dayName, currentShift }
+  const [activeBranchTab, setActiveBranchTab] = useState('all'); // 'all' | branchId string
+  const [editingDay, setEditingDay] = useState(null); // { dateStr, dayName, currentShift, branchId, branchName }
+  const [editBranchId, setEditBranchId] = useState('');
   const [editType, setEditType] = useState('shift'); // 'shift' | 'off'
   const [editStart, setEditStart] = useState('08:00');
   const [editEnd, setEditEnd] = useState('16:00');
@@ -97,6 +104,15 @@ export default function RosterPreviewModal({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose, editingDay]);
+
+  // Sync employee with latest state
+  const currentEmployee = useMemo(() => {
+    if (!employee) return null;
+    const found = (state?.employees || []).find(
+      (e) => String(e.id) === String(employee.id) || (employee.code && String(e.code) === String(employee.code))
+    );
+    return found || employee;
+  }, [state?.employees, employee]);
 
   const orgSettings = state?.orgSettings || {};
   const activeCycleDefault = useMemo(() => {
@@ -169,18 +185,65 @@ export default function RosterPreviewModal({
     return list;
   }, [cycleRange]);
 
-  if (!employee) return null;
+  // 🛡️ فحص وتدقيق تاريخ التعيين الرسمي للموظف
+  const rawHireDate = currentEmployee?.hireDate || currentEmployee?.hiring_date || currentEmployee?.contractStartDate;
+  const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
 
-  const empRoster = getResolvedEmployeeRoster(employee, null, state, activeMonth);
+  // 🏢 فحص تعدد الفروع للموظف
+  const isMultiBranch = Boolean(currentEmployee?.branchesDetails && currentEmployee.branchesDetails.length > 1);
+
+  // مصفوفة فروع الموظف المعرفة بدقة
+  const employeeBranches = useMemo(() => {
+    if (!currentEmployee) return [];
+    if (isMultiBranch) {
+      return currentEmployee.branchesDetails.map((bd) => {
+        const bId = String(bd.branchId);
+        const bObj = (state?.branches || []).find((b) => String(b.id) === bId || b.name === bId);
+        return {
+          branchId: bId,
+          branchName: bObj?.name || bd.branchName || `فرع ${bId}`,
+          workHoursPerDay: bd.workHoursPerDay || currentEmployee.workHoursPerDay || 8,
+          schedule: bd.schedule || null
+        };
+      });
+    }
+    const singleBId = String(currentEmployee.branchId || currentEmployee.primaryBranchId || '');
+    const bObj = (state?.branches || []).find((b) => String(b.id) === singleBId || b.name === singleBId);
+    return [{
+      branchId: singleBId,
+      branchName: currentEmployee.branchName || bObj?.name || 'الفرع الرئيسي',
+      workHoursPerDay: currentEmployee.workHoursPerDay || 8,
+      schedule: currentEmployee.roster?.schedule || null
+    }];
+  }, [currentEmployee, state?.branches, isMultiBranch]);
+
+  // ── فحص تداخل الشفتات عبر الفروع للموظف متعدد الفروع عند التعديل ──
+  const otherBranchShift = useMemo(() => {
+    if (!currentEmployee || !isMultiBranch || !editingDay) return null;
+    const currentSelectedBId = String(editBranchId || editingDay.branchId || '');
+    const otherB = employeeBranches.find((b) => b.branchId !== currentSelectedBId);
+    if (!otherB) return null;
+    const oSched = getEmployeeDaySchedule(currentEmployee.id, editingDay.dateStr, state, otherB.branchId);
+    if (oSched && oSched.type !== 'off' && !oSched.isOff && oSched.start) {
+      return { ...oSched, branchName: otherB.branchName };
+    }
+    return null;
+  }, [isMultiBranch, editingDay, editBranchId, employeeBranches, state, currentEmployee]);
+
+  if (!currentEmployee) return null;
+
+  const empRoster = getResolvedEmployeeRoster(currentEmployee, null, state, activeMonth);
   const hasApprovedRoster = Boolean(
+    empRoster &&
+    !empRoster.isFallback &&
     empRoster?.status === 'approved' &&
     empRoster?.schedule &&
     Object.keys(empRoster.schedule).length > 0
   );
 
   const pendingReq = (state?.requests || []).find(
-    req =>
-      (String(req.employeeId) === String(employee.id) || (employee.code && String(req.employeeCode) === String(employee.code))) &&
+    (req) =>
+      (String(req.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(req.employeeCode) === String(currentEmployee.code))) &&
       ['roster_update', 'roster_edit', 'roster_edit_request', 'schedule_edit'].includes(req.type) &&
       ['pending', 'pending_admin', 'pending_branch'].includes(req.status) &&
       (!req.month || req.month === activeMonth || (req.fromDate && req.fromDate <= cycleRange.endDate && req.toDate >= cycleRange.startDate))
@@ -201,8 +264,6 @@ export default function RosterPreviewModal({
     { key: 'saturday', label: 'السبت' },
   ];
 
-  const isMultiBranch = employee.branchesDetails && employee.branchesDetails.length > 1;
-
   // ── حساب دقيق وصارم لفرق الساعات بين موعدي الحضور والانصراف ──
   const calculateHoursBetween = (start, end) => {
     if (!start || !end) return 0;
@@ -217,54 +278,92 @@ export default function RosterPreviewModal({
     return Math.round((diff / 60) * 10) / 10;
   };
 
-  // ── فتح نافذة تعديل شفت يوم معين ──
-  const handleOpenEditDay = (dateStr, dayName, currentShift) => {
-    const isOff = currentShift?.type === 'off' || currentShift?.isOff === true;
+
+  // ── فتح نافذة تعديل شفت يوم معين مع دعم الفروع المحددة وتأمين ما قبل التعيين ──
+  const handleOpenEditDay = (dateStr, dayName, currentShift, targetBranchId = null) => {
+    // 🛡️ الحصانة المطلقة: منع تعديل أي يوم يقع قبل تاريخ التعيين الرسمي
+    if (hireDate && dateStr < hireDate) {
+      showToast?.(`⚠️ لا يمكن تعديل هذا اليوم: يقع قبل تاريخ التعيين الرسمي للموظف (${hireDate}) وهو خارج نطاق التعاقد`, 'warning');
+      return;
+    }
+
+    const dayType = resolveDayItemType(currentShift);
+    const isNonWork = dayType !== 'shift';
     const s = currentShift?.start || '08:00';
     const e = currentShift?.end || '16:00';
-    const computedH = (!isOff && s && e) ? calculateHoursBetween(s, e) : (isOff ? 0 : (employee.workHoursPerDay || 8));
+
+    const resolvedBranchId = String(
+      targetBranchId || (activeBranchTab !== 'all' ? activeBranchTab : (employeeBranches[0]?.branchId || currentEmployee.branchId || ''))
+    );
+    const branchObj = employeeBranches.find((b) => b.branchId === resolvedBranchId);
+    const bHours = branchObj?.workHoursPerDay || currentEmployee.workHoursPerDay || 8;
+    const computedH = (!isNonWork && s && e) ? calculateHoursBetween(s, e) : (isNonWork ? 0 : bHours);
 
     setSavingDayEdit(false);
-    setEditType(isOff ? 'off' : 'shift');
+    setEditBranchId(resolvedBranchId);
+    setEditType(dayType);
     setEditStart(s);
     setEditEnd(e);
     setEditHours(computedH);
     setEditNote(currentShift?.note || '');
-    setEditingDay({ dateStr, dayName, currentShift });
+    setEditingDay({
+      dateStr,
+      dayName,
+      currentShift,
+      branchId: resolvedBranchId,
+      branchName: branchObj?.branchName || ''
+    });
   };
 
-  // ── حفظ وتثبيت تعديل شفت يوم معين في الروستر المعتمد مع استجابة لحظية فائقة (< 10ms) ──
+  // ── حفظ وتثبيت تعديل شفت يوم معين في الروستر المعتمد مع استجابة لحظية فائقة (< 10ms) ودعم تعدد الفروع ──
   const handleSaveDayEdit = async () => {
     if (!editingDay || savingDayEdit) return;
     setSavingDayEdit(true);
     const targetDay = editingDay;
     try {
       const isOff = editType === 'off';
-      const computedDuration = (!isOff && editStart && editEnd) ? calculateHoursBetween(editStart, editEnd) : 0;
-      const hoursVal = isOff ? 0 : (parseFloat(editHours) || computedDuration || (employee.workHoursPerDay || 8));
+      const isNoShift = editType === 'no_shift';
+      const isNonWork = isOff || isNoShift;
+      const computedDuration = (!isNonWork && editStart && editEnd) ? calculateHoursBetween(editStart, editEnd) : 0;
+      const targetBId = String(editBranchId || targetDay.branchId || employeeBranches[0]?.branchId || currentEmployee.branchId || '');
+      const targetBObj = employeeBranches.find((b) => b.branchId === targetBId);
+      const targetBName = targetBObj?.branchName || currentEmployee.branchName || '';
+      const fallbackHours = targetBObj?.workHoursPerDay || currentEmployee.workHoursPerDay || 8;
+      const hoursVal = isNonWork ? 0 : (parseFloat(editHours) || computedDuration || fallbackHours);
 
-      const shiftPayload = {
-        type: isOff ? 'off' : 'shift',
-        isOff,
-        start: isOff ? '' : editStart,
-        end: isOff ? '' : editEnd,
-        hours: hoursVal,
-        editedByAdmin: true,
-        branchId: employee.branchId || employee.primaryBranchId || null,
-        branchName: employee.branchName || '',
-        note: editNote || 'تعديل شفت مباشر من الإدارة',
-        shifts: isOff ? [] : [{
-          id: `shift_${targetDay.dateStr}_1`,
-          shiftIndex: 1,
-          start: editStart,
-          end: editEnd,
+      const shiftPayload = isNoShift
+        ? {
+          ...buildNonWorkingDayItem('no_shift', {
+            editedByAdmin: true,
+            branchId: targetBId,
+            branchName: targetBName,
+            note: editNote || 'تعديل إلى ليس له وردية من الإدارة'
+          }),
+          otherBranchShifts: [],
+        }
+        : {
+          type: isOff ? 'off' : 'shift',
+          isOff,
+          isNoShift: false,
+          start: isOff ? '' : editStart,
+          end: isOff ? '' : editEnd,
           hours: hoursVal,
-          branchId: employee.branchId || employee.primaryBranchId || null,
-          branchName: employee.branchName || ''
-        }],
-        hasSecondShift: false,
-        secondShift: null,
-        otherBranchShifts: [],
+          editedByAdmin: true,
+          branchId: targetBId,
+          branchName: targetBName,
+          note: editNote || 'تعديل شفت مباشر من الإدارة',
+          shifts: isOff ? [] : [{
+            id: `shift_${targetDay.dateStr}_${targetBId}`,
+            shiftIndex: 1,
+            start: editStart,
+            end: editEnd,
+            hours: hoursVal,
+            branchId: targetBId,
+            branchName: targetBName
+          }],
+          hasSecondShift: false,
+          secondShift: null,
+          otherBranchShifts: [],
         otherBranchSecondShift: null,
         isMultiShiftDay: false,
         updatedAt: new Date().toISOString()
@@ -273,66 +372,100 @@ export default function RosterPreviewModal({
       const existingRosters = state?.rosters || [];
       const targetMonthKey = activeMonth || cycleRange.month || targetDay.dateStr.slice(0, 7);
 
-      // تصفية أي جداول متضاربة لهذا الموظف ونفس الشهر
-      const matchingRoster = existingRosters.find(r =>
-        (String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code))) &&
-        (!r.month || r.month === targetMonthKey)
-      );
-      const otherRosters = existingRosters.filter(r =>
-        !(
-          (String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code))) &&
-          (!r.month || r.month === targetMonthKey)
-        )
+      // البحث عن جدول الفرع المحدد أو الجدول الموحد
+      const matchingBranchRoster = existingRosters.find((r) =>
+        (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
+        (!r.month || r.month === targetMonthKey) &&
+        (String(r.branchId || '') === targetBId || (!r.branchId && !isMultiBranch))
       );
 
-      const baseSchedule = matchingRoster?.schedule || singleSchedule || {};
-      const updatedSchedule = {
-        ...baseSchedule,
+      // البحث عن الجدول الرئيسي إن وجد
+      const matchingMasterRoster = existingRosters.find((r) =>
+        (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
+        (!r.month || r.month === targetMonthKey) &&
+        (r.isUnifiedMaster || !r.branchId)
+      );
+
+      const baseBranchSchedule = matchingBranchRoster?.schedule || {};
+      const updatedBranchSchedule = {
+        ...baseBranchSchedule,
         [targetDay.dateStr]: shiftPayload
       };
 
-      const rosterId = matchingRoster?.id || `roster_${employee.id}_${targetMonthKey}`;
       const nowIso = new Date().toISOString();
-      const updatedRosterObj = {
-        ...(matchingRoster || {}),
+      const rosterId = matchingBranchRoster?.id || `roster_${currentEmployee.id}_${targetBId}_${targetMonthKey}`;
+      const updatedBranchRosterObj = {
+        ...(matchingBranchRoster || {}),
         id: rosterId,
-        employeeId: employee.id,
-        employeeCode: employee.code || '',
-        employeeName: employee.name || '',
+        employeeId: currentEmployee.id,
+        employeeCode: currentEmployee.code || '',
+        employeeName: currentEmployee.name || '',
         month: targetMonthKey,
-        isUnifiedMaster: true,
         status: 'approved',
         adminApproved: true,
-        branchId: employee.branchId || null,
-        schedule: updatedSchedule,
-        approvedAt: nowIso,
+        branchId: targetBId,
+        branchName: targetBName,
+        schedule: updatedBranchSchedule,
+        approvedAt: matchingBranchRoster?.approvedAt || nowIso,
         updatedAt: nowIso
       };
 
-      const updatedRosters = [updatedRosterObj, ...otherRosters];
+      let updatedMasterRosterObj = null;
+      if (matchingMasterRoster && matchingMasterRoster.id !== rosterId) {
+        const baseMasterSched = matchingMasterRoster.schedule || {};
+        updatedMasterRosterObj = {
+          ...matchingMasterRoster,
+          schedule: {
+            ...baseMasterSched,
+            [targetDay.dateStr]: shiftPayload
+          },
+          updatedAt: nowIso
+        };
+      }
+
+      const otherRosters = existingRosters.filter((r) =>
+        r.id !== updatedBranchRosterObj.id && (!updatedMasterRosterObj || r.id !== updatedMasterRosterObj.id)
+      );
+      const updatedRosters = [updatedBranchRosterObj];
+      if (updatedMasterRosterObj) {
+        updatedRosters.push(updatedMasterRosterObj);
+      }
+      updatedRosters.push(...otherRosters);
 
       const updatedEmployees = (state?.employees || []).map((emp) => {
-        if (String(emp.id) === String(employee.id) || (employee.code && String(emp.code) === String(employee.code))) {
+        if (String(emp.id) === String(currentEmployee.id) || (currentEmployee.code && String(emp.code) === String(currentEmployee.code))) {
           const updatedBranchesDetails = (emp.branchesDetails || []).map((bd) => {
-            if (String(bd.branchId) === String(employee.branchId || employee.primaryBranchId)) {
-              return { ...bd, schedule: updatedSchedule };
+            if (String(bd.branchId) === String(targetBId)) {
+              return {
+                ...bd,
+                schedule: {
+                  ...(bd.schedule || {}),
+                  [targetDay.dateStr]: shiftPayload
+                }
+              };
             }
             return bd;
           });
           return {
             ...emp,
             branchesDetails: updatedBranchesDetails.length > 0 ? updatedBranchesDetails : emp.branchesDetails,
-            roster: { ...(emp.roster || {}), schedule: updatedSchedule },
+            roster: {
+              ...(emp.roster || {}),
+              schedule: {
+                ...(emp.roster?.schedule || {}),
+                [targetDay.dateStr]: shiftPayload
+              }
+            },
             updatedAt: nowIso
           };
         }
         return emp;
       });
 
-      // أيضاً إلغاء أو تسوية أي طلب قديم لنفس التاريخ كي لا يعود ليخطف اليوم نهائياً
+      // إلغاء أو تسوية أي طلب قديم لنفس التاريخ
       const updatedRequests = (state?.requests || []).map((r) => {
         if (
-          r && (String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code))) &&
+          r && (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
           (r.date === targetDay.dateStr || (r.schedule && r.schedule[targetDay.dateStr]) || (r.newSchedule && r.newSchedule[targetDay.dateStr]))
         ) {
           const newSched = r.schedule ? { ...r.schedule } : null;
@@ -363,11 +496,11 @@ export default function RosterPreviewModal({
       let reconSummary = null;
       try {
         const reconRes = reconcileEmployeeScheduleOrPunchChange({
-          employeeId: employee.id,
+          employeeId: currentEmployee.id,
           changedDates: [targetDay.dateStr],
           state: interimState,
           options: {
-            reason: `تعديل شفت يوم ${targetDay.dayName} (${targetDay.dateStr})`,
+            reason: `تعديل شفت يوم ${targetDay.dayName} (${targetDay.dateStr}) بـ ${targetBName}`,
             clearPenaltiesOnChangedDates: false
           }
         });
@@ -379,7 +512,7 @@ export default function RosterPreviewModal({
         console.warn('[RosterPreviewModal] Recon non-critical warn:', reconErr);
       }
 
-      // ⚡ 1. إغلاق نافذة تعديل الشفت فوراً وبشكل لحظي دون أي انتظار (< 10ms)
+      // ⚡ 1. إغلاق نافذة تعديل الشفت فوراً وبشكل لحظي
       setEditingDay(null);
       setSavingDayEdit(false);
 
@@ -388,21 +521,21 @@ export default function RosterPreviewModal({
 
       // ⚡ 3. إظهار إشعار النجاح فوراً للمستخدم
       if (reconSummary?.waivedDeductionMinutes > 0) {
-        showToast?.(`✅ تم حفظ شفت يوم ${targetDay.dayName} وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة تأخير (${reconSummary.waivedAmount} ج.م) تلقائياً!`, 'success');
+        showToast?.(`✅ تم حفظ شفت يوم ${targetDay.dayName} (${targetBName}) وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة تأخير (${reconSummary.waivedAmount} ج.م) تلقائياً!`, 'success');
       } else {
-        showToast?.(`✅ تم حفظ وتثبيت شفت يوم ${targetDay.dayName} (${targetDay.dateStr}) وتحديث ساعات العمل بنجاح`, 'success');
+        showToast?.(`✅ تم حفظ وتثبيت شفت يوم ${targetDay.dayName} (${targetDay.dateStr}) بـ ${targetBName} بنجاح`, 'success');
       }
 
       // ⚡ 4. بث التغيير وحفظه في الذاكرة المحلية فوراً
       saveStateLocally(reconciledState).catch(() => {});
       broadcastStateChange(reconciledState);
 
-      // ⚡ 5. المزامنة الذرية في الخلفية مع الخادم دون تجميد واجهة المستخدم إطلاقاً
+      // ⚡ 5. المزامنة الذرية في الخلفية مع الخادم دون تجميد واجهة المستخدم
       (async () => {
         try {
-          const rosterFromDate = updatedRosterObj?.fromDate;
-          const rosterToDate = updatedRosterObj?.toDate;
-          const scheduleDates = Object.keys(updatedRosterObj?.schedule || {}).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k));
+          const rosterFromDate = updatedBranchRosterObj?.fromDate;
+          const rosterToDate = updatedBranchRosterObj?.toDate;
+          const scheduleDates = Object.keys(updatedBranchRosterObj?.schedule || {}).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k));
           const minDate = rosterFromDate || (scheduleDates.length > 0 ? scheduleDates.slice().sort()[0] : null);
           const maxDate = rosterToDate || (scheduleDates.length > 0 ? scheduleDates.slice().sort().reverse()[0] : null);
 
@@ -412,28 +545,28 @@ export default function RosterPreviewModal({
             return !targetMonthKey || String(d).slice(0, 7) === targetMonthKey;
           };
 
-          const empShifts = (reconciledState.shifts || []).filter(s =>
-            s && (String(s.employeeId) === String(employee.id) || (employee.code && String(s.employeeCode) === String(employee.code))) &&
+          const empShifts = (reconciledState.shifts || []).filter((s) =>
+            s && (String(s.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(s.employeeCode) === String(currentEmployee.code))) &&
             isDateInCycle(s.date)
           );
-          const empIncidents = (reconciledState.lateIncidents || []).filter(inc =>
-            inc && (String(inc.employeeId) === String(employee.id) || (employee.code && String(inc.employeeCode) === String(employee.code))) &&
+          const empIncidents = (reconciledState.lateIncidents || []).filter((inc) =>
+            inc && (String(inc.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(inc.employeeCode) === String(currentEmployee.code))) &&
             isDateInCycle(inc.date)
           );
-          const empOnly = (reconciledState.employees || []).filter(e =>
-            e && (String(e.id) === String(employee.id) || (employee.code && String(e.code) === String(employee.code)))
+          const empOnly = (reconciledState.employees || []).filter((e) =>
+            e && (String(e.id) === String(currentEmployee.id) || (currentEmployee.code && String(e.code) === String(currentEmployee.code)))
           );
 
           await apiSaveRosterAtomic({
-            employeeId: employee.id,
-            employeeCode: employee.code || '',
-            employeeName: employee.name || '',
+            employeeId: currentEmployee.id,
+            employeeCode: currentEmployee.code || '',
+            employeeName: currentEmployee.name || '',
             month: targetMonthKey,
             fromDate: minDate,
             toDate: maxDate,
-            branchId: employee.branchId || null,
-            roster: updatedRosterObj,
-            rosters: [updatedRosterObj],
+            branchId: targetBId,
+            roster: updatedBranchRosterObj,
+            rosters: [updatedBranchRosterObj, ...(updatedMasterRosterObj ? [updatedMasterRosterObj] : [])],
             employees: empOnly,
             shifts: empShifts,
             lateIncidents: empIncidents,
@@ -443,7 +576,7 @@ export default function RosterPreviewModal({
         } catch (atomicErr) {
           console.warn('[RosterAtomicSave] Background sync fallback in RosterPreviewModal:', atomicErr);
           if (saveState) {
-            saveState(reconciledState, { entityType: 'rosters' }).catch(err => {
+            saveState(reconciledState, { entityType: 'rosters' }).catch((err) => {
               console.error('[RosterSave] Fallback failed:', err);
               showToast?.('⚠️ تعذر المزامنة السحابية، تم حفظ التعديل محلياً', 'warning');
             });
@@ -485,7 +618,7 @@ export default function RosterPreviewModal({
         className="modal-card"
         onClick={(e) => e.stopPropagation()}
         style={{
-          maxWidth: 'min(1150px, 96vw)',
+          maxWidth: 'min(1180px, 96vw)',
           width: '95%',
           height: 'calc(100dvh - 28px)',
           maxHeight: 'calc(100dvh - 28px)',
@@ -521,20 +654,25 @@ export default function RosterPreviewModal({
             <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <h3 style={{ margin: 0, fontFamily: 'Cairo', fontSize: '17px', fontWeight: 800, color: 'var(--text)' }}>
-                  الجدول الشهري والأسبوعي للموظف: {getEmpDisplayName(employee)}
+                  الجدول الشهري والأسبوعي للموظف: {getEmpDisplayName(currentEmployee)}
                 </h3>
                 <span style={{ fontSize: '11px', fontWeight: 700, background: 'rgba(13, 148, 136, 0.1)', color: 'var(--primary, #0d9488)', padding: '2px 8px', borderRadius: '6px' }}>
-                  كود: {employee.code}
+                  كود: {currentEmployee.code}
                 </span>
-                {employee.jobTitle && (
+                {currentEmployee.jobTitle && (
                   <span style={{ fontSize: '11px', fontWeight: 600, background: 'var(--surface-muted, #f1f5f9)', color: 'var(--text-secondary, #64748b)', padding: '2px 8px', borderRadius: '6px' }}>
-                    {employee.jobTitle}
+                    {currentEmployee.jobTitle}
+                  </span>
+                )}
+                {hireDate && (
+                  <span style={{ fontSize: '11px', fontWeight: 700, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '2px 8px', borderRadius: '6px' }}>
+                    تاريخ التعيين: {hireDate}
                   </span>
                 )}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '2px' }}>
-                {isMultiBranch ? `مسجل في ${employee.branchesDetails.length} فروع` : `الفرع: ${employee.branchName || 'الرئيسي'}`}
-                {employee.nickname && employee.nickname.trim() !== employee.name?.trim() && ` | الاسم الرسمي: ${employee.name}`}
+                {isMultiBranch ? `مسجل في ${employeeBranches.length} فروع (${employeeBranches.map((b) => b.branchName).join(' ، ')})` : `الفرع: ${currentEmployee.branchName || 'الرئيسي'}`}
+                {currentEmployee.nickname && currentEmployee.nickname.trim() !== currentEmployee.name?.trim() && ` | الاسم الرسمي: ${currentEmployee.name}`}
               </div>
             </div>
           </div>
@@ -555,130 +693,142 @@ export default function RosterPreviewModal({
           className="modal-card-body"
           style={{ padding: '18px 22px', overflowY: 'auto', overflowX: 'hidden', flex: '1 1 auto', minHeight: 0 }}
         >
+          {/* ── Status Banner & Multi-Branch Segmented Controls ── */}
           {isMultiBranch ? (
-            <div>
-              {employee.branchesDetails.map((bd) => {
-                const bId = bd.branchId;
-                const bObj = (state.branches || []).find((b) => String(b.id) === String(bId));
-                const bName = bObj ? bObj.name : `فرع ${bId}`;
-                const bRoster = getResolvedEmployeeRoster(employee, bId, state, activeMonth);
-                const bHasApproved = Boolean(
-                  bRoster?.status === 'approved' &&
-                  bRoster?.schedule &&
-                  Object.keys(bRoster.schedule).length > 0
-                );
+            <div style={{ marginBottom: '16px' }}>
+              {/* Segmented Branch Selector Bar */}
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '8px',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  background: '#f8fafc',
+                  border: '1.5px solid #e2e8f0',
+                  borderRadius: '12px',
+                  padding: '10px 14px',
+                  marginBottom: '12px'
+                }}
+              >
+                <span style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--text)' }}>
+                  🏢 استعراض نمط الفرع:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveBranchTab('all')}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: '8px',
+                    border: activeBranchTab === 'all' ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                    background: activeBranchTab === 'all' ? '#0d9488' : '#ffffff',
+                    color: activeBranchTab === 'all' ? '#ffffff' : '#334155',
+                    fontWeight: 800,
+                    fontSize: '12px',
+                    cursor: 'pointer',
+                    boxShadow: activeBranchTab === 'all' ? '0 2px 6px rgba(13, 148, 136, 0.25)' : 'none',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  🌐 كافة الفروع (الجدول الموحد الشامل)
+                </button>
+                {employeeBranches.map((b) => {
+                  const isSelected = activeBranchTab === b.branchId;
+                  return (
+                    <button
+                      key={b.branchId}
+                      type="button"
+                      onClick={() => setActiveBranchTab(b.branchId)}
+                      style={{
+                        padding: '6px 14px',
+                        borderRadius: '8px',
+                        border: isSelected ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                        background: isSelected ? '#0d9488' : '#ffffff',
+                        color: isSelected ? '#ffffff' : '#334155',
+                        fontWeight: 800,
+                        fontSize: '12px',
+                        cursor: 'pointer',
+                        boxShadow: isSelected ? '0 2px 6px rgba(13, 148, 136, 0.25)' : 'none',
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      🏢 جدول فرع: {b.branchName}
+                    </button>
+                  );
+                })}
+              </div>
 
+              {/* Status Header for Selected Branch Tab */}
+              {activeBranchTab !== 'all' ? (() => {
+                const isVarEmp = isVariableScheduleProfile(currentEmployee);
+                const bObj = employeeBranches.find((b) => b.branchId === activeBranchTab);
+                const bRoster = getResolvedEmployeeRoster(currentEmployee, activeBranchTab, state, activeMonth);
+                const bHasApproved = Boolean(bRoster && !bRoster.isFallback && bRoster.status === 'approved' && bRoster.schedule && Object.keys(bRoster.schedule).length > 0);
                 const bPendingReq = (state?.requests || []).find(
-                  req =>
-                    (String(req.employeeId) === String(employee.id) || (employee.code && String(req.employeeCode) === String(employee.code))) &&
-                    String(req.branchId || '') === String(bId) &&
+                  (req) =>
+                    (String(req.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(req.employeeCode) === String(currentEmployee.code))) &&
+                    String(req.branchId || '') === activeBranchTab &&
                     ['roster_update', 'roster_edit', 'roster_edit_request', 'schedule_edit'].includes(req.type) &&
-                    ['pending', 'pending_admin', 'pending_branch'].includes(req.status) &&
-                    (!req.month || req.month === activeMonth || (req.fromDate && req.fromDate <= cycleRange.endDate && req.toDate >= cycleRange.startDate))
+                    ['pending', 'pending_admin', 'pending_branch'].includes(req.status)
                 );
-
-                const bSchedule = bHasApproved
-                  ? bRoster.schedule
-                  : (bPendingReq ? (bPendingReq.schedule || bPendingReq.newSchedule || null) : null);
 
                 return (
-                  <div key={bId} style={{ marginBottom: '22px', border: '1px solid var(--border)', borderRadius: '12px', padding: '16px', background: 'var(--surface-muted, #f8fafc)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
-                      <h4 style={{ margin: 0, color: 'var(--primary, #0d9488)', fontSize: '15px', fontWeight: 800 }}>
-                        🏢 جدول فرع: {bName}
-                      </h4>
-                      <div>
-                        {bHasApproved ? (
-                          <span className="badge badge-success">🟢 معتمد من الإدارة والفرع</span>
-                        ) : bPendingReq ? (
-                          <span className="badge badge-warning" style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b' }}>
-                            ⏳ قيد المراجعة والاعتماد
-                          </span>
-                        ) : (
-                          <span className="badge badge-danger" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
-                            ❌ عدم وجود جدول معتمد
-                          </span>
-                        )}
-                      </div>
+                  <div style={{
+                    background: isVarEmp ? '#f5f3ff' : bHasApproved ? '#f0fdf4' : bPendingReq ? '#fffbeb' : '#fef2f2',
+                    border: `1px solid ${isVarEmp ? '#c4b5fd' : bHasApproved ? '#86efac' : bPendingReq ? '#fde68a' : '#fca5a5'}`,
+                    padding: '10px 16px',
+                    borderRadius: '10px',
+                    fontSize: '13px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '8px'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <strong style={{ color: isVarEmp ? '#6d28d9' : bHasApproved ? '#15803d' : bPendingReq ? '#b45309' : '#dc2626' }}>
+                        🏢 جدول فرع: {bObj?.branchName}:
+                      </strong>
+                      <span>
+                        {isVarEmp
+                          ? '⏱️ ليس لديه جدول شهري مواعيد متغيرة'
+                          : bHasApproved
+                            ? '🟢 معتمد من الإدارة والفرع'
+                            : bPendingReq
+                              ? '⏳ قيد المراجعة والاعتماد'
+                              : '⚠️ عدم وجود جدول معتمد لهذا الفرع'}
+                      </span>
                     </div>
-
-                    {!bHasApproved && !bPendingReq && (
-                      <div style={{ background: '#fef2f2', border: '1px solid #fca5a5', padding: '10px 14px', borderRadius: '8px', color: '#991b1b', marginBottom: '12px', fontSize: '12.5px' }}>
-                        ⚠️ لم يتم إرسال أو اعتماد أي جدول لهذا الموظف في هذا الفرع.
-                      </div>
-                    )}
-
-                    <div className="table-responsive">
-                      <table className="bylaws-table" style={{ fontSize: '13px' }}>
-                        <thead>
-                          <tr style={{ background: 'var(--surface, #fff)' }}>
-                            <th>اليوم</th>
-                            <th>نوع اليوم / الشفت</th>
-                            <th>موعد الدخول (Check-in)</th>
-                            <th>موعد الخروج (Check-out)</th>
-                            <th>ساعات الشفت</th>
-                            <th>الحالة</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {daysOfWeek.map((day) => {
-                            const shiftInfo = getDayShiftInfo(bSchedule, day, bd.workHoursPerDay || 8);
-                            const { isOff, isOtherBranch, otherBranchName, otherLabel, notScheduled, checkIn, checkOut, hours } = shiftInfo;
-
-                            return (
-                              <tr key={day.key} style={{ background: isOtherBranch ? '#f0f9ff' : isOff ? '#fef2f2' : (notScheduled ? 'rgba(239, 68, 68, 0.03)' : 'transparent') }}>
-                                <td style={{ fontWeight: '800' }}>{day.label}</td>
-                                <td>
-                                  {isOtherBranch ? (
-                                    <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', fontWeight: 800 }}>
-                                      🏢 مجدول بفرع {otherBranchName || 'آخر'}
-                                    </span>
-                                  ) : notScheduled ? (
-                                    <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
-                                      ⚠️ غير محدد
-                                    </span>
-                                  ) : isOff ? (
-                                    <span className="badge badge-danger">🔴 راحة أسبوعية (Off)</span>
-                                  ) : (
-                                    <span className="badge badge-success">🟢 وردية عمل عادية</span>
-                                  )}
-                                </td>
-                                <td style={{ fontWeight: '700', color: isOtherBranch ? '#0369a1' : (isOff || notScheduled ? 'var(--muted)' : '#15803d') }}>
-                                  {isOtherBranch ? (checkIn !== '—' ? checkIn : 'مجدول') : (isOff || notScheduled ? '—' : checkIn)}
-                                </td>
-                                <td style={{ fontWeight: '700', color: isOtherBranch ? '#0369a1' : (isOff || notScheduled ? 'var(--muted)' : '#b91c1c') }}>
-                                  {isOtherBranch ? (checkOut !== '—' ? checkOut : 'مجدول') : (isOff || notScheduled ? '—' : checkOut)}
-                                </td>
-                                <td style={{ fontWeight: '700', color: isOtherBranch ? '#0369a1' : 'inherit' }}>
-                                  {isOtherBranch ? `0 س (بفرع آخر)` : (notScheduled || isOff ? '0 ساعة' : `${hours} ساعات`)}
-                                </td>
-                                <td>
-                                  {isOtherBranch ? (
-                                    <span style={{ color: '#0284c7', fontSize: '11.5px', fontWeight: 700 }}>
-                                      بفرع {otherBranchName}
-                                    </span>
-                                  ) : notScheduled ? (
-                                    <span style={{ color: '#dc2626', fontSize: '12px', fontWeight: 700 }}>غير مجدول</span>
-                                  ) : isOff ? (
-                                    <span style={{ color: '#dc2626', fontSize: '12px' }}>راحة رسمية</span>
-                                  ) : (
-                                    <span style={{ color: '#16a34a', fontSize: '12px' }}>مجدول</span>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                    <span style={{ fontSize: '12px', color: '#64748b' }}>
+                      الساعات اليومية المقررة: <strong>{bObj?.workHoursPerDay || 8} ساعات</strong>
+                    </span>
                   </div>
                 );
-              })}
+              })() : (
+                <div style={{
+                  background: '#f0fdfa',
+                  border: '1px solid #99f6e4',
+                  padding: '10px 16px',
+                  borderRadius: '10px',
+                  fontSize: '13px',
+                  color: '#0f766e',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '8px'
+                }}>
+                  <span>
+                    🌐 <strong>العرض الموحد:</strong> يعرض كامل شيفتات الموظف عبر كافة الفروع المسجل بها ({employeeBranches.map((b) => b.branchName).join(' + ')}).
+                  </span>
+                  <span style={{ fontSize: '12px', fontWeight: 700 }}>
+                    📅 دورة الرواتب: {cycleRange?.startDate} إلى {cycleRange?.endDate}
+                  </span>
+                </div>
+              )}
             </div>
           ) : (
-            /* Single branch standard rendering */
             <div>
-              {employee.noMonthlySchedule ? (
+              {isVariableScheduleProfile(currentEmployee) ? (
                 <div style={{ background: '#f5f3ff', border: '1.5px solid #c4b5fd', padding: '16px 20px', borderRadius: '12px', color: '#5b21b6', marginBottom: '16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -696,7 +846,7 @@ export default function RosterPreviewModal({
                     <br />
                     🛋️ <strong>أيام الراحة الأسبوعية المعتمدة للموظف:</strong>{' '}
                     <span style={{ fontWeight: 800, color: '#7c3aed' }}>
-                      {(employee.weeklyRestDays || ['الجمعة']).join('، ')}
+                      {(currentEmployee.weeklyRestDays || ['الجمعة']).join('، ')}
                     </span>
                   </div>
                 </div>
@@ -707,14 +857,14 @@ export default function RosterPreviewModal({
                     <strong style={{ color: '#15803d' }}>🟢 معتمد نهائياً (مدير الفرع + الإدارة العليا)</strong>
                   </span>
                   <span style={{ fontSize: '12.5px', color: '#166534', fontWeight: 700 }}>
-                    📅 نطاق دورة الرواتب: من {cycleRange.startDate} إلى {cycleRange.endDate} (بداية الدورة: {cycleRange.startDay || 25} من كل شهر)
+                    📅 نطاق دورة الرواتب: من {cycleRange?.startDate} إلى {cycleRange?.endDate} (بداية الدورة: {cycleRange?.startDay || 21} من كل شهر)
                   </span>
                 </div>
               ) : hasPendingReq ? (
                 <div style={{ background: '#fffbeb', border: '1px solid #fde68a', padding: '12px 16px', borderRadius: '10px', fontSize: '13px', color: '#92400e', marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                   <span>
                     حالة اعتماد الجدول الشهري:{' '}
-                    <strong style={{ color: '#b45309' }}>⏳ بانتظار استكمال الموافقات المزدوجة (تم إرسال الجدول من الموظف وهو قيد المراجعة)</strong>
+                    <strong style={{ color: '#b45309' }}>⏳ بانتظار استكمال الموافقات المزدوجة (تم إرسال الجدول وهو قيد المراجعة)</strong>
                   </span>
                   <span style={{ fontSize: '12px', color: '#92400e' }}>
                     تاريخ التقديم: {pendingReq.date || pendingReq.createdAt?.slice(0, 10) || '—'}
@@ -729,246 +879,540 @@ export default function RosterPreviewModal({
                     </strong>
                   </div>
                   <div style={{ fontSize: '12.5px', color: '#7f1d1d', lineHeight: '1.6' }}>
-                    ⚠️ لم يقم الموظف بإرسال أي جدول شهري من بوابته حتى الآن، ولا يوجد جدول عمل معتمد له. يمكنك تعيين أو تعديل شفتات أي يوم مباشرة من خلال جدول التقويم أدناه.
+                    ⚠️ لم يقم الموظف بإرسال أي جدول شهري من بوابته حتى الآن، ولا يوجد جدول عمل معتمد له (تُعامل أيامه كـ «ليس له وردية»). يمكنك تعيين أو تعديل شفتات أي يوم مباشرة من خلال جدول التقويم أدناه.
                   </div>
                 </div>
               )}
+            </div>
+          )}
 
-              {/* View Switcher Bar */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
-                <div style={{ display: 'flex', gap: '6px', background: 'var(--surface-muted, #f1f5f9)', padding: '4px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('calendar')}
-                    style={{
-                      padding: '7px 16px',
-                      borderRadius: '8px',
-                      border: 'none',
-                      fontWeight: 700,
-                      fontSize: '12.5px',
-                      cursor: 'pointer',
-                      background: viewMode === 'calendar' ? 'var(--primary, #0d9488)' : 'transparent',
-                      color: viewMode === 'calendar' ? '#ffffff' : 'var(--text-secondary, #64748b)',
-                      boxShadow: viewMode === 'calendar' ? '0 2px 6px rgba(13, 148, 136, 0.25)' : 'none',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    📅 تقويم الدورة الشهرية الكامل ({cycleDates.length} يوم)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('weekly')}
-                    style={{
-                      padding: '7px 16px',
-                      borderRadius: '8px',
-                      border: 'none',
-                      fontWeight: 700,
-                      fontSize: '12.5px',
-                      cursor: 'pointer',
-                      background: viewMode === 'weekly' ? 'var(--primary, #0d9488)' : 'transparent',
-                      color: viewMode === 'weekly' ? '#ffffff' : 'var(--text-secondary, #64748b)',
-                      boxShadow: viewMode === 'weekly' ? '0 2px 6px rgba(13, 148, 136, 0.25)' : 'none',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    📋 القالب الأسبوعي القياسي (7 أيام)
-                  </button>
+          {/* ── تنبيه استرشادي غير مانع لمقارنة ساعات الجدول بساعات ملف الموظف ── */}
+          {!isVariableScheduleProfile(currentEmployee) && (() => {
+            const warnings = [];
+            const branchList = isMultiBranch
+              ? employeeBranches.filter((b) => activeBranchTab === 'all' || b.branchId === activeBranchTab)
+              : [{
+                branchId: currentEmployee.branchId || '',
+                branchName: currentEmployee.branchName || 'الفرع الأساسي',
+                workHoursPerDay: currentEmployee.workHoursPerDay || currentEmployee.workHours || currentEmployee.branchesDetails?.[0]?.workHoursPerDay || 8
+              }];
+            branchList.forEach((bInfo) => {
+              const profH = parseFloat(bInfo.workHoursPerDay) || 8;
+              const bRos = isMultiBranch ? getResolvedEmployeeRoster(currentEmployee, bInfo.branchId, state, activeMonth) : empRoster;
+              const sch = (bRos && !bRos.isFallback) ? bRos.schedule : null;
+              if (!sch || typeof sch !== 'object') return;
+              let mismatchDays = 0;
+              let sampleH = null;
+              daysOfWeek.forEach((day) => {
+                const info = getDayShiftInfo(sch, day, profH);
+                if (!info || info.isOff || info.isNoShift || info.isOtherBranch || info.notScheduled) return;
+                const h = parseFloat(info.hours) || 0;
+                if (h > 0 && Math.abs(h - profH) >= 0.25) {
+                  mismatchDays += 1;
+                  sampleH = h;
+                }
+              });
+              if (mismatchDays > 0) {
+                warnings.push({ branchId: bInfo.branchId || 'main', branchName: bInfo.branchName, profH, sampleH, mismatchDays });
+              }
+            });
+            if (warnings.length === 0) return null;
+            return (
+              <div style={{
+                background: '#fffbeb',
+                border: '1.5px solid #f59e0b',
+                borderRadius: '10px',
+                padding: '10px 14px',
+                marginBottom: '14px',
+                fontSize: '12.5px',
+                color: '#92400e',
+                lineHeight: 1.65
+              }}>
+                <div style={{ fontWeight: 900, marginBottom: '4px' }}>
+                  ⚠️ تنبيه استرشادي حول ساعات ملف الموظف (يظل الاعتماد والحساب على ساعات الجدول الشهري):
                 </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 800, color: 'var(--text)' }}>📅 الدورة:</span>
-                    <select
-                      value={activeMonth}
-                      onChange={(e) => setCurrentMonth(e.target.value)}
-                      style={{
-                        padding: '5px 10px',
-                        borderRadius: '8px',
-                        border: '1.5px solid #0d9488',
-                        background: 'var(--surface, #ffffff)',
-                        fontWeight: 800,
-                        fontSize: '12px',
-                        color: '#0f766e',
-                        cursor: 'pointer'
-                      }}
-                      title="التبديل بين دورات الشهور لمعاينة جدول الموظف"
-                    >
-                      {availableCycleOptions.map((opt) => (
-                        <option key={opt.month} value={opt.month}>
-                          {opt.label} {opt.isCurrent ? '⚡' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div style={{ fontSize: '12.5px', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span>نطاق الدورة:</span>
-                    <strong style={{ color: 'var(--text)', background: 'var(--surface-muted, #f1f5f9)', padding: '3px 8px', borderRadius: '6px' }}>
-                      {cycleRange?.startDate} ⬅️ {cycleRange?.endDate}
-                    </strong>
-                  </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                  {warnings.map((w) => (
+                    <span key={w.branchId} style={{ background: '#fef3c7', border: '1px solid #fcd34d', borderRadius: '8px', padding: '3px 10px', fontWeight: 800, fontSize: '12px' }}>
+                      🏢 {w.branchName}: ساعات الملف ({w.profH} س) مقابل المجدول ({w.sampleH} س)
+                    </span>
+                  ))}
                 </div>
               </div>
+            );
+          })()}
 
-              {/* View 1: Calendar View (Day by Day) */}
-              {viewMode === 'calendar' ? (
-                <div className="table-responsive" style={{ border: '1px solid var(--border)', borderRadius: '10px' }}>
-                  <table className="bylaws-table" style={{ fontSize: '13px', width: '100%', borderCollapse: 'collapse' }}>
-                    <thead>
-                      <tr style={{ background: 'var(--surface-muted, #f8fafc)' }}>
-                        <th style={{ width: '170px', padding: '10px 12px' }}>اليوم والتاريخ</th>
-                        <th style={{ padding: '10px 12px' }}>نوع اليوم / الشفت</th>
-                        <th style={{ padding: '10px 12px' }}>موعد الدخول (Check-in)</th>
-                        <th style={{ padding: '10px 12px' }}>موعد الخروج (Check-out)</th>
-                        <th style={{ padding: '10px 12px' }}>ساعات الشفت</th>
-                        <th style={{ padding: '10px 12px' }}>الحالة والمصدر</th>
-                        <th style={{ textAlign: 'center', width: '150px', padding: '10px 12px' }}>الإجراءات</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {cycleDates.map((item) => {
-                        let daySched = getEmployeeDaySchedule(employee.id, item.dateStr, state, employee.branchId || employee.primaryBranchId);
-                        if (!daySched && singleSchedule) {
+          {/* ── View Switcher & Cycle Range Bar ── */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
+            <div style={{ display: 'flex', gap: '6px', background: 'var(--surface-muted, #f1f5f9)', padding: '4px', borderRadius: '10px', border: '1px solid var(--border)' }}>
+              <button
+                type="button"
+                onClick={() => setViewMode('calendar')}
+                style={{
+                  padding: '7px 16px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  fontWeight: 700,
+                  fontSize: '12.5px',
+                  cursor: 'pointer',
+                  background: viewMode === 'calendar' ? 'var(--primary, #0d9488)' : 'transparent',
+                  color: viewMode === 'calendar' ? '#ffffff' : 'var(--text-secondary, #64748b)',
+                  boxShadow: viewMode === 'calendar' ? '0 2px 6px rgba(13, 148, 136, 0.25)' : 'none',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                📅 تقويم الدورة الشهرية الكامل ({cycleDates.length} يوم)
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('weekly')}
+                style={{
+                  padding: '7px 16px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  fontWeight: 700,
+                  fontSize: '12.5px',
+                  cursor: 'pointer',
+                  background: viewMode === 'weekly' ? 'var(--primary, #0d9488)' : 'transparent',
+                  color: viewMode === 'weekly' ? '#ffffff' : 'var(--text-secondary, #64748b)',
+                  boxShadow: viewMode === 'weekly' ? '0 2px 6px rgba(13, 148, 136, 0.25)' : 'none',
+                  transition: 'all 0.2s ease'
+                }}
+              >
+                📋 القالب الأسبوعي القياسي (7 أيام)
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{ fontSize: '12px', fontWeight: 800, color: 'var(--text)' }}>📅 الدورة:</span>
+                <select
+                  value={activeMonth}
+                  onChange={(e) => setCurrentMonth(e.target.value)}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: '8px',
+                    border: '1.5px solid #0d9488',
+                    background: 'var(--surface, #ffffff)',
+                    fontWeight: 800,
+                    fontSize: '12px',
+                    color: '#0f766e',
+                    cursor: 'pointer'
+                  }}
+                  title="التبديل بين دورات الشهور لمعاينة جدول الموظف"
+                >
+                  {availableCycleOptions.map((opt) => (
+                    <option key={opt.month} value={opt.month}>
+                      {opt.label} {opt.isCurrent ? '⚡' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ fontSize: '12.5px', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span>نطاق الدورة:</span>
+                <strong style={{ color: 'var(--text)', background: 'var(--surface-muted, #f1f5f9)', padding: '3px 8px', borderRadius: '6px' }}>
+                  {cycleRange?.startDate} ⬅️ {cycleRange?.endDate}
+                </strong>
+              </div>
+            </div>
+          </div>
+
+          {/* ── View 1: Calendar View (31 Days Full Cycle with Pre-Hire & Branch Support) ── */}
+          {viewMode === 'calendar' ? (
+            <div className="table-responsive" style={{ border: '1px solid var(--border)', borderRadius: '10px' }}>
+              <table className="bylaws-table" style={{ fontSize: '13px', width: '100%', borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr style={{ background: 'var(--surface-muted, #f8fafc)' }}>
+                    <th style={{ width: '170px', padding: '10px 12px' }}>اليوم والتاريخ</th>
+                    <th style={{ padding: '10px 12px' }}>نوع اليوم / الشفت</th>
+                    <th style={{ padding: '10px 12px' }}>موعد الدخول (Check-in)</th>
+                    <th style={{ padding: '10px 12px' }}>موعد الخروج (Check-out)</th>
+                    <th style={{ padding: '10px 12px' }}>ساعات الشفت</th>
+                    <th style={{ padding: '10px 12px' }}>الحالة والمصدر</th>
+                    <th style={{ textAlign: 'center', width: '150px', padding: '10px 12px' }}>الإجراءات</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {cycleDates.map((item) => {
+                    const isToday = item.dateStr === (getRealTodayStr ? getRealTodayStr() : new Date().toISOString().slice(0, 10));
+                    // 🛡️ الحصانة المطلقة: فحص تاريخ التعيين الرسمي للموظف
+                    const isPreHire = Boolean(hireDate && item.dateStr < hireDate);
+
+                    if (isPreHire) {
+                      return (
+                        <tr
+                          key={item.dateStr}
+                          style={{
+                            background: '#f8fafc',
+                            borderBottom: '1px solid #e2e8f0',
+                            opacity: 0.85
+                          }}
+                        >
+                          <td style={{ padding: '10px 12px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column' }}>
+                              <span style={{ fontWeight: 800, color: '#64748b' }}>
+                                {item.dayName}
+                              </span>
+                              <span style={{ fontSize: '11.5px', color: '#94a3b8' }}>
+                                {item.dateStr}
+                              </span>
+                            </div>
+                          </td>
+                          <td style={{ padding: '10px 12px' }}>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                padding: '4px 12px',
+                                borderRadius: '20px',
+                                background: '#e0f2fe',
+                                color: '#0369a1',
+                                fontSize: '11.5px',
+                                fontWeight: 800,
+                                border: '1px solid #bae6fd'
+                              }}
+                            >
+                              🔒 خارج نطاق التعاقد (تاريخ التعيين الرسمي: {hireDate})
+                            </span>
+                          </td>
+                          <td style={{ padding: '10px 12px', color: '#94a3b8' }}>—</td>
+                          <td style={{ padding: '10px 12px', color: '#94a3b8' }}>—</td>
+                          <td style={{ padding: '10px 12px', color: '#94a3b8' }}>0 ساعة</td>
+                          <td style={{ padding: '10px 12px' }}>
+                            <span style={{ color: '#0369a1', fontSize: '11.5px', fontWeight: 700 }}>
+                              خارج التعاقد
+                            </span>
+                          </td>
+                          <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                            <span
+                              style={{
+                                padding: '5px 12px',
+                                fontSize: '11.5px',
+                                fontWeight: 700,
+                                borderRadius: '6px',
+                                background: '#f1f5f9',
+                                color: '#94a3b8',
+                                border: '1px solid #cbd5e1',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                cursor: 'not-allowed'
+                              }}
+                              title={`هذا اليوم خارج نطاق التعاقد نظراً لتعيين الموظف بتاريخ ${hireDate}`}
+                            >
+                              🔒 خارج التعاقد
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    // 🔍 استخراج شفت اليوم مع مراعاة تبويب الفرع المختار
+                    let daySched = null;
+                    if (isMultiBranch && activeBranchTab !== 'all') {
+                      daySched = getEmployeeDaySchedule(currentEmployee.id, item.dateStr, state, activeBranchTab);
+                      if (!daySched) {
+                        const bDetail = employeeBranches.find((b) => b.branchId === activeBranchTab);
+                        if (bDetail?.schedule) {
                           const jsDay = new Date(item.dateStr + 'T00:00:00').getDay();
-                          daySched = getDayScheduleFromMap(singleSchedule, jsDay, item.dateStr);
+                          daySched = getDayScheduleFromMap(bDetail.schedule, jsDay, item.dateStr);
                         }
-                        const isOff = daySched?.type === 'off' || daySched?.isOff === true;
-                        const notScheduled = !daySched || (!isOff && !daySched.start && !daySched.end);
-                        const checkIn = (!isOff && daySched?.start) ? daySched.start : '—';
-                        const checkOut = (!isOff && daySched?.end) ? daySched.end : '—';
-                        let hours = 0;
-                        if (!notScheduled && !isOff) {
-                          if (checkIn !== '—' && checkOut !== '—') {
-                            hours = calculateHoursBetween(checkIn, checkOut);
-                          }
-                          if (!hours && daySched?.hours !== undefined) {
-                            hours = Number(daySched.hours) || 0;
-                          }
-                          if (!hours && employee.workHoursPerDay) {
-                            hours = Number(employee.workHoursPerDay) || 8;
-                          }
-                        }
-                        const isToday = item.dateStr === (getRealTodayStr ? getRealTodayStr() : new Date().toISOString().slice(0, 10));
+                      }
+                    } else {
+                      daySched = getEmployeeDaySchedule(currentEmployee.id, item.dateStr, state, currentEmployee.branchId || currentEmployee.primaryBranchId);
+                      if (!daySched && singleSchedule) {
+                        const jsDay = new Date(item.dateStr + 'T00:00:00').getDay();
+                        daySched = getDayScheduleFromMap(singleSchedule, jsDay, item.dateStr);
+                      }
+                    }
 
-                        return (
-                          <tr
-                            key={item.dateStr}
-                            style={{
-                              background: isToday ? 'rgba(13, 148, 136, 0.08)' : (isOff ? '#fef2f2' : (notScheduled ? 'rgba(239, 68, 68, 0.03)' : 'transparent')),
-                              borderRight: isToday ? '4px solid var(--primary, #0d9488)' : 'none',
-                              borderBottom: '1px solid var(--border)'
-                            }}
-                          >
-                            <td style={{ padding: '10px 12px' }}>
-                              <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                <span style={{ fontWeight: 800, color: isToday ? 'var(--primary, #0d9488)' : 'var(--text)' }}>
-                                  {item.dayName} {isToday && <span style={{ fontSize: '10px', background: '#0d9488', color: '#fff', padding: '1px 6px', borderRadius: '4px', marginRight: '4px' }}>اليوم</span>}
-                                </span>
-                                <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
-                                  {item.dateStr}
-                                </span>
+                    const dayType = daySched ? resolveDayItemType(daySched) : 'shift';
+                    const isNoShift = Boolean(daySched && dayType === 'no_shift');
+                    const isOff = Boolean(daySched && dayType === 'off');
+                    const isNonWork = isOff || isNoShift;
+                    const notScheduled = !daySched || (!isNonWork && !daySched.start && !daySched.end);
+                    const checkIn = (!isNonWork && daySched?.start) ? daySched.start : '—';
+                    const checkOut = (!isNonWork && daySched?.end) ? daySched.end : '—';
+                    let hours = 0;
+                    if (!notScheduled && !isNonWork) {
+                      if (checkIn !== '—' && checkOut !== '—') {
+                        hours = calculateHoursBetween(checkIn, checkOut);
+                      }
+                      if (!hours && daySched?.hours !== undefined) {
+                        hours = Number(daySched.hours) || 0;
+                      }
+                      if (!hours) {
+                        const targetB = activeBranchTab !== 'all' ? employeeBranches.find((b) => b.branchId === activeBranchTab) : null;
+                        hours = Number(targetB?.workHoursPerDay || currentEmployee.workHoursPerDay || 8);
+                      }
+                    }
+
+                    return (
+                      <tr
+                        key={item.dateStr}
+                        style={{
+                          background: isToday ? 'rgba(13, 148, 136, 0.08)' : (isNoShift ? '#f8fafc' : (isOff ? '#fef2f2' : (notScheduled ? 'rgba(239, 68, 68, 0.03)' : 'transparent'))),
+                          borderRight: isToday ? '4px solid var(--primary, #0d9488)' : 'none',
+                          borderBottom: '1px solid var(--border)'
+                        }}
+                      >
+                        <td style={{ padding: '10px 12px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column' }}>
+                            <span style={{ fontWeight: 800, color: isToday ? 'var(--primary, #0d9488)' : 'var(--text)' }}>
+                              {item.dayName} {isToday && <span style={{ fontSize: '10px', background: '#0d9488', color: '#fff', padding: '1px 6px', borderRadius: '4px', marginRight: '4px' }}>اليوم</span>}
+                            </span>
+                            <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                              {item.dateStr}
+                            </span>
+                          </div>
+                        </td>
+                        <td style={{ padding: '10px 12px' }}>
+                          {daySched?.isSwapped ? (
+                            <div>
+                              <span className={`badge ${isNoShift ? 'badge-secondary' : (isOff ? 'badge-danger' : 'badge-success')}`}>
+                                {isNoShift ? '⏸️ ليس له وردية (بعد التبديل)' : (isOff ? '🔴 راحة (بعد التبديل)' : '🟢 وردية (بعد التبديل)')}
+                              </span>
+                              <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px', fontWeight: 600 }}>
+                                قبل التبديل: {daySched.prevType === 'no_shift' ? '⏸️ ليس له وردية' : (daySched.prevType === 'off' ? '🔴 راحة' : `🟢 وردية (${daySched.prevStart || ''} - ${daySched.prevEnd || ''})`)}
                               </div>
-                            </td>
-                            <td style={{ padding: '10px 12px' }}>
-                              {daySched?.isSwapped ? (
-                                <div>
-                                  <span className={`badge ${isOff ? 'badge-danger' : 'badge-success'}`}>
-                                    {isOff ? '🔴 راحة (بعد التبديل)' : '🟢 وردية (بعد التبديل)'}
-                                  </span>
-                                  <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px', fontWeight: 600 }}>
-                                    قبل التبديل: {daySched.prevType === 'off' ? '🔴 راحة' : `🟢 وردية (${daySched.prevStart || ''} - ${daySched.prevEnd || ''})`}
-                                  </div>
-                                </div>
-                              ) : notScheduled ? (
-                                <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
-                                  ⚠️ غير محدد
+                            </div>
+                          ) : notScheduled ? (
+                            <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
+                              ⚠️ غير محدد
+                            </span>
+                          ) : isNoShift ? (
+                            <span className="badge" style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', fontWeight: 800 }}>
+                              ⏸️ ليس له وردية
+                            </span>
+                          ) : isOff ? (
+                            <span className="badge badge-danger">🔴 راحة أسبوعية (Off)</span>
+                          ) : (
+                            <div>
+                              <span className="badge badge-success">🟢 وردية عمل</span>
+                              {isMultiBranch && (daySched?.branchName || (activeBranchTab !== 'all' ? employeeBranches.find((b) => b.branchId === activeBranchTab)?.branchName : '')) && (
+                                <span style={{ fontSize: '10.5px', fontWeight: 800, background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '4px', marginRight: '6px' }}>
+                                  🏢 {daySched?.branchName || employeeBranches.find((b) => b.branchId === activeBranchTab)?.branchName}
                                 </span>
-                              ) : isOff ? (
-                                <span className="badge badge-danger">🔴 راحة أسبوعية (Off)</span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isNonWork ? 'var(--muted)' : '#15803d') }}>
+                          {isNonWork || notScheduled ? '—' : checkIn}
+                          {daySched?.isSwapped && (
+                            <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 500, marginTop: '2px' }}>
+                              قبل: {daySched.prevType === 'no_shift' ? 'بدون وردية' : (daySched.prevType === 'off' ? 'راحة' : (daySched.prevStart || '—'))}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isNonWork ? 'var(--muted)' : '#b91c1c') }}>
+                          {isNonWork || notScheduled ? '—' : checkOut}
+                          {daySched?.isSwapped && (
+                            <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 500, marginTop: '2px' }}>
+                              قبل: {daySched.prevType === 'no_shift' ? 'بدون وردية' : (daySched.prevType === 'off' ? 'راحة' : (daySched.prevEnd || '—'))}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px', fontWeight: '700' }}>
+                          {notScheduled || isNonWork ? '0 ساعة' : `${hours} ساعات`}
+                          {daySched?.isSwapped && (
+                            <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 500, marginTop: '2px' }}>
+                              قبل: {daySched.prevHours || 0} س
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px' }}>
+                          {daySched?.isAdjusted ? (
+                            <span style={{ background: '#ede9fe', color: '#6d28d9', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, border: '1px solid #c4b5fd' }}>
+                              {daySched.adjustmentLabel || '🔄 معدل بطلب رسمي'}
+                            </span>
+                          ) : daySched?.isSwapped ? (
+                            <div>
+                              <span style={{ background: '#e0e7ff', color: '#3730a3', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, border: '1px solid #c7d2fe', display: 'inline-block' }}>
+                                🔄 تبديل وردية ({daySched.swappedWithName || 'زميل'})
+                              </span>
+                              <div style={{ fontSize: '10px', color: '#4338ca', marginTop: '2px', fontWeight: 600 }}>
+                                {daySched.prevType === 'off' ? 'كانت راحة ⬅️ أصبحت وردية' : (isOff ? 'كانت وردية ⬅️ أصبحت راحة' : (isNoShift ? 'أصبحت بدون وردية' : `من (${daySched.prevStart}-${daySched.prevEnd}) إلى (${checkIn}-${checkOut})`))}
+                              </div>
+                            </div>
+                          ) : daySched?.editedByAdmin ? (
+                            <span style={{ background: '#fef3c7', color: '#92400e', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, border: '1px solid #fcd34d' }}>
+                              ✏️ معدل من الإدارة
+                            </span>
+                          ) : notScheduled ? (
+                            <span style={{ color: '#dc2626', fontSize: '11.5px', fontWeight: 700 }}>غير مجدول</span>
+                          ) : isNoShift ? (
+                            <span style={{ color: '#475569', fontSize: '11.5px', fontWeight: 700 }}>لا ساعات مدفوعة ولا غياب</span>
+                          ) : isOff ? (
+                            <span style={{ color: '#dc2626', fontSize: '11.5px' }}>راحة رسمية</span>
+                          ) : (
+                            <span style={{ color: '#16a34a', fontSize: '11.5px' }}>
+                              مجدول {daySched?.branchName ? `(${daySched.branchName})` : ''}
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditDay(item.dateStr, item.dayName, daySched, activeBranchTab !== 'all' ? activeBranchTab : (daySched?.branchId || employeeBranches[0]?.branchId))}
+                            style={{
+                              padding: '5px 12px',
+                              fontSize: '11.5px',
+                              fontWeight: 700,
+                              borderRadius: '6px',
+                              border: '1px solid #0d9488',
+                              background: '#f0fdfa',
+                              color: '#0d9488',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
+                            }}
+                            title={`تعديل موعد أو حالة شفت يوم ${item.dayName} (${item.dateStr})`}
+                          >
+                            ✏️ تعديل الشفت
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            /* ── View 2: Weekly Standard Pattern (7 Days) ── */
+            <div>
+              {isMultiBranch ? (
+                <div>
+                  {employeeBranches
+                    .filter((b) => activeBranchTab === 'all' || b.branchId === activeBranchTab)
+                    .map((bd) => {
+                      const bId = bd.branchId;
+                      const bName = bd.branchName;
+                      const bRoster = getResolvedEmployeeRoster(currentEmployee, bId, state, activeMonth);
+                      const bHasApproved = Boolean(
+                        bRoster &&
+                        !bRoster.isFallback &&
+                        bRoster?.status === 'approved' &&
+                        bRoster?.schedule &&
+                        Object.keys(bRoster.schedule).length > 0
+                      );
+
+                      const bPendingReq = (state?.requests || []).find(
+                        (req) =>
+                          (String(req.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(req.employeeCode) === String(currentEmployee.code))) &&
+                          String(req.branchId || '') === String(bId) &&
+                          ['roster_update', 'roster_edit', 'roster_edit_request', 'schedule_edit'].includes(req.type) &&
+                          ['pending', 'pending_admin', 'pending_branch'].includes(req.status)
+                      );
+
+                      const bSchedule = bHasApproved
+                        ? bRoster.schedule
+                        : (bPendingReq ? (bPendingReq.schedule || bPendingReq.newSchedule || null) : (bd.schedule || null));
+
+                      return (
+                        <div key={bId} style={{ marginBottom: '22px', border: '1px solid var(--border)', borderRadius: '12px', padding: '16px', background: 'var(--surface-muted, #f8fafc)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                            <h4 style={{ margin: 0, color: 'var(--primary, #0d9488)', fontSize: '15px', fontWeight: 800 }}>
+                              🏢 جدول فرع: {bName}
+                            </h4>
+                            <div>
+                              {isVariableScheduleProfile(currentEmployee) ? (
+                                <span className="badge" style={{ background: '#ede9fe', color: '#6d28d9', border: '1px solid #c4b5fd', fontWeight: 'bold' }}>
+                                  ⏱️ ليس لديه جدول شهري مواعيد متغيرة
+                                </span>
+                              ) : bHasApproved ? (
+                                <span className="badge badge-success">🟢 معتمد من الإدارة والفرع</span>
+                              ) : bPendingReq ? (
+                                <span className="badge badge-warning" style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b' }}>
+                                  ⏳ قيد المراجعة والاعتماد
+                                </span>
                               ) : (
-                                <span className="badge badge-success">🟢 وردية عمل</span>
-                              )}
-                            </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isOff ? 'var(--muted)' : '#15803d') }}>
-                              {isOff || notScheduled ? '—' : checkIn}
-                              {daySched?.isSwapped && (
-                                <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 500, marginTop: '2px' }}>
-                                  قبل: {daySched.prevType === 'off' ? 'راحة' : (daySched.prevStart || '—')}
-                                </div>
-                              )}
-                            </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isOff ? 'var(--muted)' : '#b91c1c') }}>
-                              {isOff || notScheduled ? '—' : checkOut}
-                              {daySched?.isSwapped && (
-                                <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 500, marginTop: '2px' }}>
-                                  قبل: {daySched.prevType === 'off' ? 'راحة' : (daySched.prevEnd || '—')}
-                                </div>
-                              )}
-                            </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '700' }}>
-                              {notScheduled || isOff ? '0 ساعة' : `${hours} ساعات`}
-                              {daySched?.isSwapped && (
-                                <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 500, marginTop: '2px' }}>
-                                  قبل: {daySched.prevHours || 0} س
-                                </div>
-                              )}
-                            </td>
-                            <td style={{ padding: '10px 12px' }}>
-                              {daySched?.isAdjusted ? (
-                                <span style={{ background: '#ede9fe', color: '#6d28d9', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, border: '1px solid #c4b5fd' }}>
-                                  {daySched.adjustmentLabel || '🔄 معدل بطلب رسمي'}
+                                <span className="badge badge-danger" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
+                                  ❌ عدم وجود جدول معتمد
                                 </span>
-                              ) : daySched?.isSwapped ? (
-                                <div>
-                                  <span style={{ background: '#e0e7ff', color: '#3730a3', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, border: '1px solid #c7d2fe', display: 'inline-block' }}>
-                                    🔄 تبديل وردية ({daySched.swappedWithName || 'زميل'})
-                                  </span>
-                                  <div style={{ fontSize: '10px', color: '#4338ca', marginTop: '2px', fontWeight: 600 }}>
-                                    {daySched.prevType === 'off' ? 'كانت راحة ⬅️ أصبحت وردية' : (isOff ? 'كانت وردية ⬅️ أصبحت راحة' : `من (${daySched.prevStart}-${daySched.prevEnd}) إلى (${checkIn}-${checkOut})`)}
-                                  </div>
-                                </div>
-                              ) : daySched?.editedByAdmin ? (
-                                <span style={{ background: '#fef3c7', color: '#92400e', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, border: '1px solid #fcd34d' }}>
-                                  ✏️ معدل من الإدارة
-                                </span>
-                              ) : notScheduled ? (
-                                <span style={{ color: '#dc2626', fontSize: '11.5px', fontWeight: 700 }}>غير مجدول</span>
-                              ) : isOff ? (
-                                <span style={{ color: '#dc2626', fontSize: '11.5px' }}>راحة رسمية</span>
-                              ) : (
-                                <span style={{ color: '#16a34a', fontSize: '11.5px' }}>مجدول بالروستر</span>
                               )}
-                            </td>
-                            <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditDay(item.dateStr, item.dayName, daySched)}
-                                style={{
-                                  padding: '5px 12px',
-                                  fontSize: '11.5px',
-                                  fontWeight: 700,
-                                  borderRadius: '6px',
-                                  border: '1px solid #0d9488',
-                                  background: '#f0fdfa',
-                                  color: '#0d9488',
-                                  cursor: 'pointer',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
-                                }}
-                                title={`تعديل موعد أو حالة شفت يوم ${item.dayName} (${item.dateStr})`}
-                              >
-                                ✏️ تعديل الشفت
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                            </div>
+                          </div>
+
+                          <div className="table-responsive">
+                            <table className="bylaws-table" style={{ fontSize: '13px' }}>
+                              <thead>
+                                <tr style={{ background: 'var(--surface, #fff)' }}>
+                                  <th>اليوم</th>
+                                  <th>نوع اليوم / الشفت</th>
+                                  <th>موعد الدخول (Check-in)</th>
+                                  <th>موعد الخروج (Check-out)</th>
+                                  <th>ساعات الشفت</th>
+                                  <th>الحالة</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {daysOfWeek.map((day) => {
+                                  const shiftInfo = getDayShiftInfo(bSchedule, day, bd.workHoursPerDay || 8);
+                                  const { isOff, isNoShift, isOtherBranch, otherBranchName, notScheduled, checkIn, checkOut, hours } = shiftInfo;
+                                  const isNonWork = isOff || isNoShift;
+
+                                  return (
+                                    <tr key={day.key} style={{ background: isOtherBranch ? '#f0f9ff' : isNoShift ? '#f8fafc' : isOff ? '#fef2f2' : (notScheduled ? 'rgba(239, 68, 68, 0.03)' : 'transparent') }}>
+                                      <td style={{ fontWeight: '800' }}>{day.label}</td>
+                                      <td>
+                                        {isOtherBranch ? (
+                                          <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', fontWeight: 800 }}>
+                                            🏢 مجدول بفرع {otherBranchName || 'آخر'}
+                                          </span>
+                                        ) : notScheduled ? (
+                                          <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
+                                            ⚠️ غير محدد
+                                          </span>
+                                        ) : isNoShift ? (
+                                          <span className="badge" style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', fontWeight: 800 }}>
+                                            ⏸️ ليس له وردية
+                                          </span>
+                                        ) : isOff ? (
+                                          <span className="badge badge-danger">🔴 راحة أسبوعية (Off)</span>
+                                        ) : (
+                                          <span className="badge badge-success">🟢 وردية عمل عادية</span>
+                                        )}
+                                      </td>
+                                      <td style={{ fontWeight: '700', color: isOtherBranch ? '#0369a1' : (isNonWork || notScheduled ? 'var(--muted)' : '#15803d') }}>
+                                        {isOtherBranch ? (checkIn !== '—' ? checkIn : 'مجدول') : (isNonWork || notScheduled ? '—' : checkIn)}
+                                      </td>
+                                      <td style={{ fontWeight: '700', color: isOtherBranch ? '#0369a1' : (isNonWork || notScheduled ? 'var(--muted)' : '#b91c1c') }}>
+                                        {isOtherBranch ? (checkOut !== '—' ? checkOut : 'مجدول') : (isNonWork || notScheduled ? '—' : checkOut)}
+                                      </td>
+                                      <td style={{ fontWeight: '700', color: isOtherBranch ? '#0369a1' : 'inherit' }}>
+                                        {isOtherBranch ? `0 س (بفرع آخر)` : (notScheduled || isNonWork ? '0 ساعة' : `${hours} ساعات`)}
+                                      </td>
+                                      <td>
+                                        {isOtherBranch ? (
+                                          <span style={{ color: '#0284c7', fontSize: '11.5px', fontWeight: 700 }}>
+                                            بفرع {otherBranchName}
+                                          </span>
+                                        ) : notScheduled ? (
+                                          <span style={{ color: '#dc2626', fontSize: '12px', fontWeight: 700 }}>غير مجدول</span>
+                                        ) : isNoShift ? (
+                                          <span style={{ color: '#475569', fontSize: '12px', fontWeight: 700 }}>لا ساعات ولا غياب</span>
+                                        ) : isOff ? (
+                                          <span style={{ color: '#dc2626', fontSize: '12px' }}>راحة رسمية</span>
+                                        ) : (
+                                          <span style={{ color: '#16a34a', fontSize: '12px' }}>مجدول</span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      );
+                    })}
                 </div>
               ) : (
-                /* View 2: Standard Weekly View (7 Days) */
+                /* Single branch standard weekly rendering */
                 <div className="table-responsive" style={{ border: '1px solid var(--border)', borderRadius: '10px' }}>
                   <table className="bylaws-table" style={{ fontSize: '13.5px', width: '100%', borderCollapse: 'collapse' }}>
                     <thead>
@@ -983,8 +1427,8 @@ export default function RosterPreviewModal({
                     </thead>
                     <tbody>
                       {daysOfWeek.map((day) => {
-                        if (employee.noMonthlySchedule) {
-                          const isRest = (employee.weeklyRestDays || ['الجمعة']).includes(day.label);
+                        if (isVariableScheduleProfile(currentEmployee)) {
+                          const isRest = (currentEmployee.weeklyRestDays || ['الجمعة']).includes(day.label);
                           return (
                             <tr key={day.key} style={{ background: isRest ? '#fef2f2' : '#f5f3ff', borderBottom: '1px solid var(--border)' }}>
                               <td style={{ padding: '10px 12px', fontWeight: '800' }}>{day.label}</td>
@@ -1017,16 +1461,21 @@ export default function RosterPreviewModal({
                           );
                         }
 
-                        const shiftInfo = getDayShiftInfo(singleSchedule, day, employee.workHoursPerDay || 8);
-                        const { isOff, notScheduled, checkIn, checkOut, hours } = shiftInfo;
+                        const shiftInfo = getDayShiftInfo(singleSchedule, day, currentEmployee.workHoursPerDay || 8);
+                        const { isOff, isNoShift, notScheduled, checkIn, checkOut, hours } = shiftInfo;
+                        const isNonWork = isOff || isNoShift;
 
                         return (
-                          <tr key={day.key} style={{ background: isOff ? '#fef2f2' : (notScheduled ? 'rgba(239, 68, 68, 0.03)' : 'transparent'), borderBottom: '1px solid var(--border)' }}>
+                          <tr key={day.key} style={{ background: isNoShift ? '#f8fafc' : isOff ? '#fef2f2' : (notScheduled ? 'rgba(239, 68, 68, 0.03)' : 'transparent'), borderBottom: '1px solid var(--border)' }}>
                             <td style={{ padding: '10px 12px', fontWeight: '800' }}>{day.label}</td>
                             <td style={{ padding: '10px 12px' }}>
                               {notScheduled ? (
                                 <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}>
                                   ⚠️ غير محدد
+                                </span>
+                              ) : isNoShift ? (
+                                <span className="badge" style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', fontWeight: 800 }}>
+                                  ⏸️ ليس له وردية
                                 </span>
                               ) : isOff ? (
                                 <span className="badge badge-danger">🔴 راحة أسبوعية (Off)</span>
@@ -1034,18 +1483,20 @@ export default function RosterPreviewModal({
                                 <span className="badge badge-success">🟢 وردية عمل عادية</span>
                               )}
                             </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isOff ? 'var(--muted)' : '#15803d') }}>
-                              {isOff || notScheduled ? '—' : checkIn}
+                            <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isNonWork ? 'var(--muted)' : '#15803d') }}>
+                              {isNonWork || notScheduled ? '—' : checkIn}
                             </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isOff ? 'var(--muted)' : '#b91c1c') }}>
-                              {isOff || notScheduled ? '—' : checkOut}
+                            <td style={{ padding: '10px 12px', fontWeight: '700', color: notScheduled ? 'var(--muted)' : (isNonWork ? 'var(--muted)' : '#b91c1c') }}>
+                              {isNonWork || notScheduled ? '—' : checkOut}
                             </td>
                             <td style={{ padding: '10px 12px', fontWeight: '700' }}>
-                              {notScheduled || isOff ? '0 ساعة' : `${hours} ساعات`}
+                              {notScheduled || isNonWork ? '0 ساعة' : `${hours} ساعات`}
                             </td>
                             <td style={{ padding: '10px 12px' }}>
                               {notScheduled ? (
                                 <span style={{ color: '#dc2626', fontSize: '12px', fontWeight: 700 }}>غير مجدول (لا يوجد جدول)</span>
+                              ) : isNoShift ? (
+                                <span style={{ color: '#475569', fontSize: '12px', fontWeight: 700 }}>لا ساعات ولا غياب</span>
                               ) : isOff ? (
                                 <span style={{ color: '#dc2626', fontSize: '12px' }}>راحة رسمية</span>
                               ) : (
@@ -1074,7 +1525,7 @@ export default function RosterPreviewModal({
         </div>
       </div>
 
-      {/* Inline/Modal Edit Shift Dialog for a specific date */}
+      {/* ── Inline/Modal Edit Shift Dialog for a specific date (With Multi-Branch Selector) ── */}
       {editingDay && (
         <div
           style={{
@@ -1111,7 +1562,7 @@ export default function RosterPreviewModal({
                   ✏️ تعديل شفت يوم: {editingDay.dayName} ({editingDay.dateStr})
                 </h4>
                 <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                  الموظف: {getEmpDisplayName(employee)}
+                  الموظف: {getEmpDisplayName(currentEmployee)}
                 </span>
               </div>
               <button
@@ -1124,23 +1575,73 @@ export default function RosterPreviewModal({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', fontSize: '13px' }}>
+              {/* Branch Selector for Multi-Branch Employees */}
+              {isMultiBranch && (
+                <div>
+                  <label style={{ display: 'block', fontWeight: 700, marginBottom: '6px', color: 'var(--text)' }}>
+                    🏢 الفرع المراد تعيين وتعديل الشفت له:
+                  </label>
+                  <select
+                    value={editBranchId}
+                    onChange={(e) => setEditBranchId(e.target.value)}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      border: '1.5px solid #0d9488',
+                      background: 'var(--surface, #fff)',
+                      fontSize: '13px',
+                      fontWeight: 700,
+                      color: '#0f766e'
+                    }}
+                  >
+                    {employeeBranches.map((b) => (
+                      <option key={b.branchId} value={b.branchId}>
+                        🏢 {b.branchName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Cross-Branch Schedule Notice */}
+              {otherBranchShift && (
+                <div style={{
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: '8px',
+                  padding: '10px 14px',
+                  fontSize: '12px',
+                  color: '#1e40af',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px'
+                }}>
+                  <span>ℹ️</span>
+                  <div>
+                    <strong>تنبيه تداخل:</strong> الموظف لديه شفت مسجل بـ <strong>{otherBranchShift.branchName}</strong> في نفس اليوم من <strong>{otherBranchShift.start}</strong> إلى <strong>{otherBranchShift.end}</strong>.
+                  </div>
+                </div>
+              )}
+
               {/* Shift Type Radio */}
               <div>
                 <label style={{ display: 'block', fontWeight: 700, marginBottom: '6px', color: 'var(--text)' }}>
                   نوع اليوم:
                 </label>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px' }}>
                   <label
                     style={{
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '8px',
-                      padding: '10px 14px',
+                      gap: '6px',
+                      padding: '10px 10px',
                       borderRadius: '8px',
                       border: editType === 'shift' ? '2px solid #10b981' : '1px solid var(--border)',
                       background: editType === 'shift' ? '#f0fdf4' : 'var(--surface-muted, #f8fafc)',
                       cursor: 'pointer',
                       fontWeight: 700,
+                      fontSize: '12.5px',
                       color: editType === 'shift' ? '#15803d' : 'var(--text)'
                     }}
                   >
@@ -1151,20 +1652,21 @@ export default function RosterPreviewModal({
                       checked={editType === 'shift'}
                       onChange={() => setEditType('shift')}
                     />
-                    🟢 وردية عمل (Shift)
+                    🟢 وردية عمل
                   </label>
 
                   <label
                     style={{
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '8px',
-                      padding: '10px 14px',
+                      gap: '6px',
+                      padding: '10px 10px',
                       borderRadius: '8px',
                       border: editType === 'off' ? '2px solid #ef4444' : '1px solid var(--border)',
                       background: editType === 'off' ? '#fef2f2' : 'var(--surface-muted, #f8fafc)',
                       cursor: 'pointer',
                       fontWeight: 700,
+                      fontSize: '12.5px',
                       color: editType === 'off' ? '#b91c1c' : 'var(--text)'
                     }}
                   >
@@ -1175,7 +1677,32 @@ export default function RosterPreviewModal({
                       checked={editType === 'off'}
                       onChange={() => setEditType('off')}
                     />
-                    🔴 راحة أسبوعية (Off)
+                    🔴 راحة أسبوعية
+                  </label>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '10px 10px',
+                      borderRadius: '8px',
+                      border: editType === 'no_shift' ? '2px solid #64748b' : '1px solid var(--border)',
+                      background: editType === 'no_shift' ? '#f1f5f9' : 'var(--surface-muted, #f8fafc)',
+                      cursor: 'pointer',
+                      fontWeight: 700,
+                      fontSize: '12.5px',
+                      color: editType === 'no_shift' ? '#334155' : 'var(--text)'
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="editType"
+                      value="no_shift"
+                      checked={editType === 'no_shift'}
+                      onChange={() => setEditType('no_shift')}
+                    />
+                    ⏸️ ليس له وردية
                   </label>
                 </div>
               </div>
@@ -1241,7 +1768,7 @@ export default function RosterPreviewModal({
                 </label>
                 <input
                   type="text"
-                  placeholder="مثال: تعديل استثنائي لتغطية الزميل أو احتياج الفرع"
+                  placeholder="مثال: تعديل استثنائي لتغطية احتياج الفرع"
                   value={editNote}
                   onChange={(e) => setEditNote(e.target.value)}
                   style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px', background: 'var(--surface, #fff)', color: 'var(--text)' }}

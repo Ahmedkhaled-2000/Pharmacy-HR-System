@@ -4,7 +4,7 @@
  * يعالج دورات الرواتب عبر الشهور، والشهور الميلادية، والفترات المخصصة، واختلاف أطوال الشهور
  */
 
-import { getRealDate, getRealTodayStr } from './timeEngine.js';
+import { getRealDate, getRealTodayStr, getRealCairoParts } from './timeEngine.js';
 import { getEmployeeDaySchedule } from './rosterEngine.js';
 import { getEmployeeCurrentApprovedLeave } from './formatters.js';
 
@@ -39,26 +39,26 @@ export function extractPayrollSettings(orgSettings = {}) {
   const sDay = orgSettings?.payrollPayoutStartDay !== undefined
     ? parseInt(orgSettings.payrollPayoutStartDay, 10)
     : (() => {
-        try {
-          const v = localStorage.getItem('payroll_payout_start_day');
-          return v !== null ? parseInt(v, 10) : 21;
-        } catch {
-          return 21;
-        }
-      })();
+      try {
+        const v = localStorage.getItem('payroll_payout_start_day');
+        return v !== null ? parseInt(v, 10) : 21;
+      } catch {
+        return 21;
+      }
+    })();
 
   const rawEnd = orgSettings?.payrollPayoutEndDay !== undefined
     ? parseInt(orgSettings.payrollPayoutEndDay, 10)
     : (orgSettings?.payrollPayoutDay !== undefined
-        ? parseInt(orgSettings.payrollPayoutDay, 10)
-        : (() => {
-            try {
-              const v = localStorage.getItem('payroll_payout_end_day');
-              return v !== null ? parseInt(v, 10) : 20;
-            } catch {
-              return 20;
-            }
-          })());
+      ? parseInt(orgSettings.payrollPayoutDay, 10)
+      : (() => {
+        try {
+          const v = localStorage.getItem('payroll_payout_end_day');
+          return v !== null ? parseInt(v, 10) : 20;
+        } catch {
+          return 20;
+        }
+      })());
 
   const startDay = isNaN(sDay) ? 21 : sDay;
   let endDay = isNaN(rawEnd) ? 20 : rawEnd;
@@ -205,11 +205,11 @@ export function getActivePayrollMonth(orgSettings = {}, refDate = getRealDate())
     return settings.customFrom.slice(0, 7);
   }
 
-  const now = refDate instanceof Date ? refDate : new Date(refDate);
-  const y = now.getFullYear();
-  const m = now.getMonth() + 1; // 1-12
-  const day = now.getDate();
-  const timeStr = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+  const cairo = getRealCairoParts(refDate instanceof Date ? refDate : new Date(refDate));
+  const y = Number(cairo.year);
+  const m = Number(cairo.month);
+  const day = Number(cairo.day);
+  const timeStr = cairo.time;
 
   const { startDay, endDay, endTime } = settings;
   // 🛡️ ساعة الإغلاق الافتراضية: نهاية اليوم 23:59 لمنع الانتقال المبكر في منتصف ليل اليوم الأخير
@@ -365,7 +365,8 @@ export function getPayrollMonthForDate(dateStr, orgSettings = {}) {
   }
 
   const { startDay, endDay } = settings;
-  if (startDay > endDay) {
+  const isCrossMonth = startDay > endDay || (startDay > 1 && (endDay - startDay) < 20);
+  if (isCrossMonth) {
     // دورة عبر شهرين (مثلاً: من 26 في الشهر السابق إلى 25 في الشهر الحالي)
     if (d >= startDay) {
       let nextY = y;
@@ -902,10 +903,18 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
 
     const dayShifts = shiftsByDate.get(dateStr);
     const daySchedule = typeof scheduleResolver === 'function' ? scheduleResolver(employee.id, dateStr, state) : null;
-    let isScheduledOff = Boolean(daySchedule?.isOff === true || daySchedule?.type === 'off');
+    const isFlexEmp = Boolean(
+      employee.noMonthlySchedule || employee.isVariableHours || employee.variableHours ||
+      employee.hasNoRoster || employee.scheduleType === 'flexible' || employee.scheduleType === 'variable'
+    );
+    const isNoShiftDay = Boolean(
+      daySchedule?.type === 'no_shift' || daySchedule?.isNoShift === true ||
+      (!daySchedule && !isFlexEmp)
+    );
+    let isScheduledOff = Boolean(!isNoShiftDay && (daySchedule?.isOff === true || daySchedule?.type === 'off'));
 
-    // 🛡️ صمام أمان للراحات الأسبوعية: فحص أيام الراحة الأسبوعية بملف الموظف للاحتياط فقط عند غياب جدول معتمد لليوم
-    if (!daySchedule || daySchedule?.isFallback) {
+    // 🛡️ صمام أمان للراحات الأسبوعية: فحص أيام الراحة الأسبوعية بملف الموظف لذوي المواعيد المتغيرة فقط
+    if (isFlexEmp && (!daySchedule || daySchedule?.isFallback)) {
       const jsDay = new Date(dateStr + 'T00:00:00').getDay();
       const dayNamesEn = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
       const dayNamesAr = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
@@ -915,8 +924,8 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
 
       const empOffs = Array.isArray(employee.weekly_off_days) ? employee.weekly_off_days
         : Array.isArray(employee.weeklyRestDays) ? employee.weeklyRestDays
-        : Array.isArray(employee.offDays) ? employee.offDays
-        : [];
+          : Array.isArray(employee.offDays) ? employee.offDays
+            : [];
 
       if (empOffs.some(d => {
         const str = String(d || '').trim().toLowerCase();
@@ -1101,6 +1110,41 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
           if (includeFutureScheduled) {
             timeline.push(offRecord);
           }
+        }
+      } else if (isNoShiftDay) {
+        const bId = daySchedule?.branchId || employee.branchId || '';
+        const bObj = (state?.branches || []).find((b) => String(b.id) === String(bId));
+        const bName = bObj ? bObj.name : (daySchedule?.branchName || employee.branchName || '');
+        const noShiftRec = {
+          id: `no_shift_${employee.id}_${dateStr}`,
+          date: dateStr,
+          recordType: 'no_shift_day',
+          isNoShiftDay: true,
+          employeeId: employee.id,
+          employeeCode: employee.code || '',
+          employeeName: employee.name || '',
+          branchId: bId,
+          branchName: bName,
+          timeIn: '—',
+          timeOut: '—',
+          hours: 0,
+          regularHours: 0,
+          payableHours: 0,
+          netHours: 0,
+          breakHours: 0,
+          overtimeHours: 0,
+          status: 'no_shift',
+          statusLabel: !daySchedule ? '⏸️ ليس له وردية (بدون جدول شهري معتمد)' : '⏸️ ليس له وردية',
+          note: !daySchedule ? 'لم يحدد جدول شهري معتمد بعد — اليوم مصنف افتراضياً كـ (ليس له وردية)' : 'يوم مصنف بالجدول كـ (ليس له وردية)',
+          notes: !daySchedule ? 'لم يحدد جدول شهري معتمد بعد — اليوم مصنف افتراضياً كـ (ليس له وردية)' : 'يوم مصنف بالجدول كـ (ليس له وردية)',
+          source: 'roster_schedule',
+          daySchedule,
+          isFuture
+        };
+        if (!isFuture || includeFutureScheduled) {
+          timeline.push(noShiftRec);
+        } else {
+          futureScheduledDays.push(noShiftRec);
         }
       } else {
         // لا توجد وردية ولا إجازة ولا راحة أسبوعية

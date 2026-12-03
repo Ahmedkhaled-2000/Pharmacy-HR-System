@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { AlertTriangle, ArrowRight, ArrowLeft, User, Clock } from 'lucide-react';
-import { minutesToTime } from '../../utils/branchTimelineEngine';
+import { minutesToTime, formatRosterScheduledLabel } from '../../utils/branchTimelineEngine';
 
 /**
  * ⏱️ BranchTimelineGantt
@@ -15,6 +15,10 @@ export default function BranchTimelineGantt({
   highlightSimultaneousOvertime = true,
   liveMinute = null,
   timeDirection = 'rtl',
+  onSelectHour = () => {},
+  scrollContainerRef = null,
+  trackHeaderRef = null,
+  onTimelineScroll = undefined,
   onRowClick = () => {}
 }) {
   const tableRef = useRef(null);
@@ -56,7 +60,11 @@ export default function BranchTimelineGantt({
         position: 'relative'
       }}
     >
-      <div style={{ overflowX: 'auto', width: '100%' }}>
+      <div
+        ref={scrollContainerRef}
+        onScroll={onTimelineScroll}
+        style={{ overflowX: 'auto', width: '100%', direction: 'rtl' }}
+      >
         {/* الجدول يتبع اتجاه RTL بحيث تكون أسماء الموظفين على اليمين والملخص على اليسار */}
         <table
           ref={tableRef}
@@ -84,6 +92,7 @@ export default function BranchTimelineGantt({
               
               {/* شبكة رؤوس ساعات الـ 24 ساعة (00:00 -> 23:59) - تدعم RTL لتبدأ 00:00 من جهة اسم الموظف يميناً */}
               <th
+                ref={trackHeaderRef}
                 style={{
                   padding: '0',
                   textAlign: 'center',
@@ -110,6 +119,8 @@ export default function BranchTimelineGantt({
                     return (
                       <div
                         key={h}
+                        onClick={() => onSelectHour(isSelected ? null : h)}
+                        title="اضغط لتسليط الضوء على هذه الساعة ومزامنتها مع الرسم البياني"
                         style={{
                           fontSize: '11px',
                           fontWeight: isSelected ? 900 : 700,
@@ -118,7 +129,8 @@ export default function BranchTimelineGantt({
                           padding: '8px 0',
                           borderLeft: isRTL ? '1px solid #cbd5e1' : 'none',
                           borderRight: isRTL ? 'none' : '1px solid #cbd5e1',
-                          position: 'relative'
+                          position: 'relative',
+                          cursor: 'pointer'
                         }}
                       >
                         {String(h).padStart(2, '0')}:00
@@ -167,11 +179,22 @@ export default function BranchTimelineGantt({
                 const hasAttendance = row.hasAttendance;
                 const simOt = row.simultaneousOvertime;
                 const isActive = row.isActive;
+                const isExempt = Boolean(row.isBranchManagerExempt || row.isExempt);
+                const rosterIntervals = row.rosterInfo?.intervals || row.rosterIntervals || [];
+                const rosterLabel = row.rosterScheduledLabel || formatRosterScheduledLabel(row.rosterInfo);
 
                 return (
                   <tr
                     key={emp.id || idx}
+                    tabIndex={0}
+                    className="branch-focusable"
                     onClick={() => onRowClick(emp, row)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onRowClick(emp, row);
+                      }
+                    }}
                     onMouseEnter={() => setHoveredRowData(row)}
                     onMouseLeave={() => setHoveredRowData(null)}
                     style={{
@@ -208,11 +231,30 @@ export default function BranchTimelineGantt({
                           {emp.name ? emp.name.slice(0, 2) : <User size={14} />}
                         </div>
                         <div>
-                          <div style={{ fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap', fontSize: '13px' }}>
-                            {emp.name || 'موظف'}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap', fontSize: '13px' }}>
+                              {emp.name || 'موظف'}
+                            </span>
+                            {isExempt && (
+                              <span
+                                style={{
+                                  fontSize: '10px',
+                                  fontWeight: 800,
+                                  background: '#e0f2fe',
+                                  color: '#0369a1',
+                                  border: '1px solid #7dd3fc',
+                                  borderRadius: '999px',
+                                  padding: '1px 6px',
+                                  whiteSpace: 'nowrap'
+                                }}
+                                title="مستثنى من قيود التداخل الوظيفي"
+                              >
+                                🛡️ مستثنى
+                              </span>
+                            )}
                           </div>
                           <div style={{ fontSize: '11px', color: '#64748b' }}>
-                            {emp.jobTitle || emp.role || 'صيدلي'}
+                            {emp.jobTitle || emp.role || 'موظف'}
                           </div>
                         </div>
                       </div>
@@ -311,8 +353,35 @@ export default function BranchTimelineGantt({
                         />
                       )}
 
-                      {/* أشرطة الحضور الأفقية مع دعم الورديات الممتدة بنظام الالتفاف (Cyclic Wrap-Around) */}
-                      <div style={{ position: 'relative', height: '36px', width: '100%', overflow: 'hidden' }}>
+                      {/* أشرطة الحضور الأفقية مع Ghost Roster Overlay وامتداد اليوم السابق (Cyclic Wrap-Around) */}
+                      <div style={{ position: 'relative', height: '38px', width: '100%', overflow: 'hidden' }}>
+                        {/* طبقة الروستر المجدول الشبحية (Ghost Roster Overlay Bar) */}
+                        {rosterIntervals.map((rInv, rIdx) => {
+                          const gStart = Math.max(0, Number(rInv.startMin) || 0);
+                          const gEnd = rInv.isOvernight ? 1440 : Math.min(1440, Number(rInv.endMin) || 0);
+                          if (gEnd <= gStart) return null;
+                          const gPos = (gStart / 1440) * 100;
+                          const gWidth = Math.max(2, ((gEnd - gStart) / 1440) * 100);
+                          return (
+                            <div
+                              key={`ghost_${rIdx}`}
+                              style={{
+                                position: 'absolute',
+                                [isRTL ? 'right' : 'left']: `${gPos}%`,
+                                width: `${gWidth}%`,
+                                top: '1px',
+                                bottom: '1px',
+                                border: '1.5px dashed #64748b',
+                                background: 'rgba(148, 163, 184, 0.14)',
+                                borderRadius: '10px',
+                                zIndex: 4,
+                                pointerEvents: 'none'
+                              }}
+                              title={`مجدول بالروستر: ${minutesToTime(rInv.startMin)}–${minutesToTime(rInv.endMin)}${rInv.isOvernight ? ' (ليلي)' : ''}`}
+                            />
+                          );
+                        })}
+
                         {hasAttendance ? (
                           (() => {
                             const segmentsToRender = row.segments && row.segments.length > 0
@@ -327,22 +396,48 @@ export default function BranchTimelineGantt({
                                   isOvernight: inv.isOvernight
                                 }));
 
-                            return segmentsToRender.map((seg, segIdx) => {
+                            const normalizedSegments = segmentsToRender.map((seg) => {
                               const startMin = Math.max(0, seg.startMin);
                               const endMin = Math.min(1440, seg.endMin);
+                              const durationMin = Math.max(0, endMin - startMin);
                               const barPosPercent = (startMin / 1440) * 100;
-                              const rawWidth = ((endMin - startMin) / 1440) * 100;
-                              const barWidthPercent = Math.max(3.5, rawWidth);
+                              const rawWidth = (durationMin / 1440) * 100;
+                              const minVisualWidth = seg.type === 'overnight_morning' ? 0.9 : 1.4;
+                              const maxAvailableWidth = Math.max(0.4, 100 - barPosPercent);
+                              const barWidthPercent = Math.min(maxAvailableWidth, Math.max(minVisualWidth, rawWidth));
+                              return {
+                                seg,
+                                startMin,
+                                endMin,
+                                barPosPercent,
+                                barWidthPercent
+                              };
+                            });
 
+                            return normalizedSegments.map(({ seg, startMin, endMin, barPosPercent, barWidthPercent }, segIdx) => {
                               const isCompact = barWidthPercent < 9;
                               const isTiny = barWidthPercent < 5;
+                              const segSimOt = seg.simultaneousOvertime !== undefined
+                                ? seg.simultaneousOvertime
+                                : (!seg.isCarryOverFromPrevDay ? simOt : null);
+
+                              // فحص خلو المساحة المجاورة لوضع وسم توضيحي للمقاطع القصيرة جداً (مثل امتداد ما بعد منتصف الليل)
+                              const hasCloseAfter = normalizedSegments.some(
+                                (other, oIdx) => oIdx !== segIdx && other.startMin >= endMin && other.startMin < endMin + 145
+                              );
+                              const hasCloseBefore = normalizedSegments.some(
+                                (other, oIdx) => oIdx !== segIdx && other.endMin <= startMin && other.endMin > startMin - 145
+                              );
+
+                              const showAfterMicroTag = isTiny && seg.type === 'overnight_morning' && !hasCloseAfter;
+                              const showBeforeMicroTag = isTiny && seg.type !== 'overnight_morning' && startMin >= 1360 && !hasCloseBefore;
 
                               // تحديد ألوان وتدرج الشريط
                               let pillBg = 'linear-gradient(135deg, #10b981 0%, #059669 100%)';
                               let pillBorder = '#047857';
                               let pillShadow = '0 2px 6px rgba(16, 185, 129, 0.3)';
 
-                              if (simOt && highlightSimultaneousOvertime) {
+                              if (segSimOt && highlightSimultaneousOvertime) {
                                 pillBg = 'repeating-linear-gradient(45deg, #ea580c, #ea580c 8px, #c2410c 8px, #c2410c 16px)';
                                 pillBorder = '#9a3412';
                                 pillShadow = '0 2px 8px rgba(234, 88, 12, 0.4)';
@@ -365,41 +460,49 @@ export default function BranchTimelineGantt({
                               if (seg.type === 'overnight_evening') {
                                 bRadius = isRTL ? '4px 15px 15px 4px' : '15px 4px 4px 15px';
                               } else if (seg.type === 'overnight_morning') {
-                                bRadius = isRTL ? '15px 4px 4px 15px' : '4px 15px 15px 4px';
+                                bRadius = isRTL
+                                  ? (isTiny ? '6px 0 0 6px' : '15px 4px 4px 15px')
+                                  : (isTiny ? '0 6px 6px 0' : '4px 15px 15px 4px');
+                              } else if (isTiny && startMin >= 1360) {
+                                bRadius = isRTL ? '0 8px 8px 0' : '8px 0 0 8px';
                               }
 
                               return (
-                                <div
-                                  key={seg.segmentId || segIdx}
-                                  style={{
-                                    position: 'absolute',
-                                    [isRTL ? 'right' : 'left']: `${barPosPercent}%`,
-                                    width: `${barWidthPercent}%`,
-                                    height: '30px',
-                                    top: '3px',
-                                    background: pillBg,
-                                    border: `1px solid ${pillBorder}`,
-                                    borderRadius: bRadius,
-                                    color: '#ffffff',
-                                    display: 'flex',
-                                    direction: isRTL ? 'rtl' : 'ltr',
-                                    alignItems: 'center',
-                                    justifyContent: isCompact ? 'center' : 'space-between',
-                                    padding: '0 6px',
-                                    boxShadow: pillShadow,
-                                    zIndex: 8,
-                                    overflow: 'hidden',
-                                    transition: 'transform 0.15s ease'
-                                  }}
-                                  title={seg.label || `${seg.firstPunch} - ${seg.lastPunch}`}
-                                >
-                                  {isTiny ? (
-                                    <span style={{ fontSize: '10px', fontWeight: 900 }}>•</span>
-                                  ) : isCompact ? (
-                                    <span style={{ fontSize: '10px', fontWeight: 900, direction: 'ltr' }}>
-                                      {seg.type === 'overnight_morning' ? (isRTL ? `${seg.lastPunch} ◀` : `◀ ${seg.lastPunch}`) : seg.firstPunch}
-                                    </span>
-                                  ) : (
+                                <React.Fragment key={seg.segmentId || segIdx}>
+                                  <div
+                                    style={{
+                                      position: 'absolute',
+                                      [isRTL ? 'right' : 'left']: `${barPosPercent}%`,
+                                      width: `${barWidthPercent}%`,
+                                      height: '30px',
+                                      top: '3px',
+                                      background: pillBg,
+                                      border: `1px solid ${pillBorder}`,
+                                      borderRadius: bRadius,
+                                      color: '#ffffff',
+                                      display: 'flex',
+                                      direction: isRTL ? 'rtl' : 'ltr',
+                                      alignItems: 'center',
+                                      justifyContent: isCompact ? 'center' : 'space-between',
+                                      padding: isTiny ? '0 1px' : '0 6px',
+                                      boxShadow: pillShadow,
+                                      zIndex: 8,
+                                      overflow: 'hidden',
+                                      transition: 'transform 0.15s ease'
+                                    }}
+                                    title={seg.label || `${seg.firstPunch} - ${seg.lastPunch}`}
+                                  >
+                                    {isTiny ? (
+                                      barWidthPercent >= 1.6 ? (
+                                        <span style={{ fontSize: '9px', fontWeight: 900, lineHeight: 1 }}>
+                                          {seg.type === 'overnight_morning' ? (isRTL ? '◀' : '▶') : '•'}
+                                        </span>
+                                      ) : null
+                                    ) : isCompact ? (
+                                      <span style={{ fontSize: '10px', fontWeight: 900, direction: 'ltr' }}>
+                                        {seg.type === 'overnight_morning' ? (isRTL ? `${seg.lastPunch} ◀` : `◀ ${seg.lastPunch}`) : seg.firstPunch}
+                                      </span>
+                                    ) : (
                                     <>
                                       {/* شارة البداية */}
                                       <span
@@ -450,7 +553,7 @@ export default function BranchTimelineGantt({
                                         </span>
                                       )}
 
-                                      {simOt && highlightSimultaneousOvertime && !seg.isActive && barWidthPercent > 18 && (
+                                      {simOt && segSimOt && highlightSimultaneousOvertime && !seg.isActive && barWidthPercent > 18 && (
                                         <span
                                           style={{
                                             fontSize: '9.5px',
@@ -500,7 +603,60 @@ export default function BranchTimelineGantt({
                                       </span>
                                     </>
                                   )}
-                                </div>
+                                  </div>
+                                  {showAfterMicroTag && (
+                                    <span
+                                      style={{
+                                        position: 'absolute',
+                                        [isRTL ? 'right' : 'left']: `calc(${barPosPercent + barWidthPercent}% + 4px)`,
+                                        top: '8px',
+                                        height: '20px',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '3px',
+                                        padding: '0 6px',
+                                        borderRadius: '999px',
+                                        fontSize: '9.5px',
+                                        fontWeight: 800,
+                                        background: segSimOt ? '#fff7ed' : '#fffbeb',
+                                        color: segSimOt ? '#c2410c' : '#92400e',
+                                        border: `1px solid ${segSimOt ? '#fdba74' : '#fde68a'}`,
+                                        whiteSpace: 'nowrap',
+                                        zIndex: 7,
+                                        pointerEvents: 'none'
+                                      }}
+                                      title={seg.label || `امتداد من الأمس حتى ${seg.lastPunch}`}
+                                    >
+                                      {isRTL ? `${seg.lastPunch} الأمس ◀` : `◀ الأمس ${seg.lastPunch}`}
+                                    </span>
+                                  )}
+                                  {showBeforeMicroTag && (
+                                    <span
+                                      style={{
+                                        position: 'absolute',
+                                        [isRTL ? 'left' : 'right']: `calc(${100 - barPosPercent}% + 4px)`,
+                                        top: '8px',
+                                        height: '20px',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        padding: '0 6px',
+                                        borderRadius: '999px',
+                                        fontSize: '9.5px',
+                                        fontWeight: 800,
+                                        background: '#fffbeb',
+                                        color: '#92400e',
+                                        border: '1px solid #fde68a',
+                                        whiteSpace: 'nowrap',
+                                        zIndex: 7,
+                                        pointerEvents: 'none',
+                                        direction: 'ltr'
+                                      }}
+                                      title={seg.label || `${seg.firstPunch} - ${seg.lastPunch}`}
+                                    >
+                                      {isRTL ? `◀ ${seg.firstPunch}` : `${seg.firstPunch} ▶`}
+                                    </span>
+                                  )}
+                                </React.Fragment>
                               );
                             });
                           })()
@@ -511,13 +667,19 @@ export default function BranchTimelineGantt({
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'center',
-                              color: '#94a3b8',
-                              fontSize: '11.5px',
+                              color: '#64748b',
+                              fontSize: '11px',
                               fontStyle: 'italic',
-                              direction: 'rtl'
+                              direction: 'rtl',
+                              position: 'relative',
+                              zIndex: 6
                             }}
                           >
-                            لم تسجل بصمات لهذا اليوم
+                            {rosterIntervals.length > 0
+                              ? `مجدول بالروستر (${rosterLabel}) — لم تسجل بصمات`
+                              : row.rosterInfo?.status === 'off'
+                              ? 'راحة مجدولة بالروستر الشهري'
+                              : 'لم تسجل بصمات لهذا اليوم'}
                           </div>
                         )}
                       </div>
@@ -525,7 +687,22 @@ export default function BranchTimelineGantt({
 
                     {/* أول بصمة (يسار) */}
                     <td style={{ textAlign: 'center', fontWeight: 800, color: hasAttendance ? '#0f172a' : '#94a3b8', borderLeft: '1px solid #e2e8f0', direction: 'ltr' }}>
-                      {row.firstPunch}
+                      <div>{row.firstPunch}</div>
+                      {row.intervals?.length > 0 && row.carryOverSegments?.length > 0 && (
+                        <div
+                          style={{
+                            fontSize: '9.5px',
+                            fontWeight: 700,
+                            color: '#b45309',
+                            direction: 'rtl',
+                            marginTop: '1px',
+                            whiteSpace: 'nowrap'
+                          }}
+                          title={`امتداد وردية الأمس حتى ${row.carryOverEndTime || row.carryOverSegments[row.carryOverSegments.length - 1].lastPunch}`}
+                        >
+                          + الأمس ({row.carryOverEndTime || row.carryOverSegments[row.carryOverSegments.length - 1].lastPunch})
+                        </div>
+                      )}
                     </td>
 
                     {/* آخر بصمة (يسار) */}
@@ -630,12 +807,12 @@ export default function BranchTimelineGantt({
       )}
 
       {/* ── بطاقة معلومات الموظف العائمة التفصيلية (Floating Employee Presence Card) ── */}
-      {hoveredRowData && hoveredRowData.hasAttendance && hoverPosition && (
+      {hoveredRowData && hoverPosition && (
         <div
           style={{
             position: 'fixed',
-            top: `${Math.min(window.innerHeight - 240, hoverPosition.clientY + 15)}px`,
-            left: `${Math.min(window.innerWidth - 300, Math.max(10, hoverPosition.clientX - 140))}px`,
+            top: `${Math.min(window.innerHeight - 280, hoverPosition.clientY + 15)}px`,
+            left: `${Math.min(window.innerWidth - 320, Math.max(10, hoverPosition.clientX - 150))}px`,
             background: '#ffffff',
             color: '#0f172a',
             border: '1px solid #cbd5e1',
@@ -645,15 +822,17 @@ export default function BranchTimelineGantt({
             boxShadow: '0 10px 25px -5px rgba(0,0,0,0.2)',
             pointerEvents: 'none',
             zIndex: 9998,
-            width: '280px',
+            width: '305px',
             direction: 'rtl',
             textAlign: 'right'
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '6px', marginBottom: '8px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '6px', marginBottom: '8px', gap: '6px' }}>
             <div>
               <strong style={{ fontSize: '13px', color: '#0284c7' }}>{hoveredRowData.employee?.name}</strong>
-              <div style={{ fontSize: '11px', color: '#64748b' }}>{hoveredRowData.employee?.jobTitle || hoveredRowData.employee?.role || 'صيدلي'}</div>
+              <div style={{ fontSize: '11px', color: '#64748b' }}>
+                {hoveredRowData.roleGroup?.groupLabel || hoveredRowData.employee?.jobTitle || hoveredRowData.employee?.role || 'موظف'}
+              </div>
             </div>
             <span
               style={{
@@ -661,15 +840,30 @@ export default function BranchTimelineGantt({
                 fontWeight: 800,
                 padding: '2px 6px',
                 borderRadius: '6px',
-                background: hoveredRowData.isActive ? '#e0f2fe' : '#dcfce7',
-                color: hoveredRowData.isActive ? '#0284c7' : '#15803d'
+                background: (hoveredRowData.isBranchManagerExempt || hoveredRowData.isExempt)
+                  ? '#e0f2fe'
+                  : hoveredRowData.isActive
+                  ? '#e0f2fe'
+                  : '#dcfce7',
+                color: (hoveredRowData.isBranchManagerExempt || hoveredRowData.isExempt)
+                  ? '#0369a1'
+                  : hoveredRowData.isActive
+                  ? '#0284c7'
+                  : '#15803d',
+                whiteSpace: 'nowrap'
               }}
             >
-              {hoveredRowData.statusLabel}
+              {(hoveredRowData.isBranchManagerExempt || hoveredRowData.isExempt) ? '🛡️ مستثنى' : hoveredRowData.statusLabel}
             </span>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+              <span style={{ color: '#64748b' }}>الروستر المعتمد:</span>
+              <strong style={{ color: '#334155', fontSize: '11.5px' }}>
+                {hoveredRowData.rosterScheduledLabel || formatRosterScheduledLabel(hoveredRowData.rosterInfo)}
+              </strong>
+            </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span style={{ color: '#64748b' }}>أول بصمة حضور:</span>
               <strong style={{ direction: 'ltr' }}>{hoveredRowData.firstPunch}</strong>
@@ -683,14 +877,26 @@ export default function BranchTimelineGantt({
               <strong style={{ color: '#0284c7', direction: 'ltr' }}>{hoveredRowData.totalHoursFormatted} س</strong>
             </div>
 
-            {/* تفاصيل الإضافي المتزامن */}
-            {hoveredRowData.simultaneousOvertime && (
+            {/* حالة التداخل الوظيفي */}
+            {hoveredRowData.isBranchManagerExempt || hoveredRowData.isExempt ? (
+              <div style={{ marginTop: '6px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '6px', padding: '5px 8px', fontSize: '11px', color: '#0369a1', fontWeight: 700 }}>
+                🛡️ مدير فرع مستثنى من حسابات التداخل الوظيفي
+              </div>
+            ) : hoveredRowData.simultaneousOvertime ? (
               <div style={{ marginTop: '6px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '6px 8px', fontSize: '11px', color: '#b45309' }}>
                 <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: '3px' }}>
                   <AlertTriangle size={12} />
-                  <span>إضافي متزامن: {hoveredRowData.simultaneousOvertime.overtimeHours} س</span>
+                  <span>
+                    {hoveredRowData.simultaneousOvertime.overlapKind === 'unplanned_roster_deviation'
+                      ? 'تداخل خارج الروستر (نفس الوظيفة)'
+                      : 'إضافي متزامن (نفس الوظيفة)'}: {hoveredRowData.simultaneousOvertime.chargeableOvertimeHours ?? hoveredRowData.simultaneousOvertime.overtimeHours} س
+                  </span>
                 </div>
-                <div>الزملاء الحاضرون: {hoveredRowData.simultaneousOvertime.simultaneousColleagues.map(c => c.name).join(', ')}</div>
+                <div>الزملاء: {hoveredRowData.simultaneousOvertime.simultaneousColleagues.map((c) => c.name).join('، ')}</div>
+              </div>
+            ) : (
+              <div style={{ marginTop: '4px', fontSize: '11px', color: '#15803d', fontWeight: 700 }}>
+                ✅ لا يوجد تداخل غير مخطط لنفس الوظيفة
               </div>
             )}
           </div>

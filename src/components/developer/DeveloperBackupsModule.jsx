@@ -33,7 +33,7 @@ import {
   Fingerprint,
   DollarSign
 } from 'lucide-react';
-import { API_BASE_URL } from '../../utils/apiClient';
+import { API_BASE_URL, getDeveloperAuthHeaders } from '../../utils/apiClient';
 
 export default function DeveloperBackupsModule({ showToast }) {
   // Main Data States
@@ -85,7 +85,9 @@ export default function DeveloperBackupsModule({ showToast }) {
   const fetchStatus = useCallback(async () => {
     setIsLoadingStatus(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/system-backups/status`);
+      const res = await fetch(`${API_BASE_URL}/system-backups/status`, {
+        headers: getDeveloperAuthHeaders()
+      });
       const data = await res.json();
       if (data.success) {
         setStatusData(data);
@@ -108,7 +110,9 @@ export default function DeveloperBackupsModule({ showToast }) {
   const fetchHistory = useCallback(async () => {
     setIsLoadingHistory(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/system-backups/history?limit=100`);
+      const res = await fetch(`${API_BASE_URL}/system-backups/history?limit=100`, {
+        headers: getDeveloperAuthHeaders()
+      });
       const data = await res.json();
       if (data.success) {
         setHistoryList(data.history || []);
@@ -123,7 +127,9 @@ export default function DeveloperBackupsModule({ showToast }) {
   // ── Fetch Config ────────────────────────────────────────────────────────────
   const fetchConfig = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE_URL}/system-backups/config`);
+      const res = await fetch(`${API_BASE_URL}/system-backups/config`, {
+        headers: getDeveloperAuthHeaders()
+      });
       const data = await res.json();
       if (data.success && data.config) {
         setConfig(prev => ({ ...prev, ...data.config }));
@@ -132,6 +138,30 @@ export default function DeveloperBackupsModule({ showToast }) {
       console.error('[Fetch Config Error]:', err);
     }
   }, []);
+
+  // ── Download Backup via Authenticated Blob ──────────────────────────────────
+  const handleDownloadBackup = async (item) => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/system-backups/download/${encodeURIComponent(item.id)}`, {
+        headers: getDeveloperAuthHeaders()
+      });
+      if (!res.ok) {
+        showToast?.('تعذر تحميل ملف النسخة الاحتياطية أو انتهت الجلسة', 'error');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = item.fileName || `backup_${item.id}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (err) {
+      showToast?.('خطأ أثناء تحميل النسخة: ' + err.message, 'error');
+    }
+  };
 
   useEffect(() => {
     fetchStatus();
@@ -155,7 +185,7 @@ export default function DeveloperBackupsModule({ showToast }) {
     try {
       const res = await fetch(`${API_BASE_URL}/system-backups/trigger`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getDeveloperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           scope,
           pushToDrive: pushToDrive || config.googleDriveSyncEnabled,
@@ -185,7 +215,7 @@ export default function DeveloperBackupsModule({ showToast }) {
     try {
       const res = await fetch(`${API_BASE_URL}/system-backups/push-to-drive`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getDeveloperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ backupId })
       });
       const data = await res.json();
@@ -208,7 +238,10 @@ export default function DeveloperBackupsModule({ showToast }) {
     if (!window.confirm('هل أنت متأكد من حذف هذه النسخة الاحتياطية نهائياً من الخادم؟')) return;
     setDeletingId(backupId);
     try {
-      const res = await fetch(`${API_BASE_URL}/system-backups/${backupId}`, { method: 'DELETE' });
+      const res = await fetch(`${API_BASE_URL}/system-backups/${backupId}`, {
+        method: 'DELETE',
+        headers: getDeveloperAuthHeaders()
+      });
       const data = await res.json();
       if (data.success) {
         showToast?.('تم حذف النسخة بنجاح', 'success');
@@ -236,7 +269,7 @@ export default function DeveloperBackupsModule({ showToast }) {
     try {
       const res = await fetch(`${API_BASE_URL}/system-backups/restore/dry-run`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getDeveloperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ backupId: backup.id })
       });
       const data = await res.json();
@@ -267,7 +300,7 @@ export default function DeveloperBackupsModule({ showToast }) {
     try {
       const res = await fetch(`${API_BASE_URL}/system-backups/restore/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getDeveloperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           backupId: selectedBackupForRestore.id,
           mode: restoreMode,
@@ -297,7 +330,7 @@ export default function DeveloperBackupsModule({ showToast }) {
     try {
       const res = await fetch(`${API_BASE_URL}/system-backups/config`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getDeveloperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(config)
       });
       const data = await res.json();
@@ -326,7 +359,7 @@ export default function DeveloperBackupsModule({ showToast }) {
     try {
       const res = await fetch(`${API_BASE_URL}/drive/test`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getDeveloperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           serviceUrl: config.serviceUrl,
           parentFolderId: config.parentFolderId
@@ -604,14 +637,14 @@ export default function DeveloperBackupsModule({ showToast }) {
           </div>
           <div style={{ flex: 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '14px', fontWeight: 800, color: '#f8fafc' }}>
+              <span style={{ fontSize: '14px', fontWeight: 800, color: '#0f172a' }}>
                 {activeTask?.currentStep || (isExecutingRestore ? 'جاري تنفيذ الاستعادة الآمنة...' : 'جاري إنشاء النسخة الاحتياطية...')}
               </span>
-              <span style={{ fontSize: '13px', fontWeight: 800, color: '#38bdf8' }}>
+              <span style={{ fontSize: '13px', fontWeight: 800, color: '#0369a1' }}>
                 {activeTask?.progress ? `${activeTask.progress}%` : 'قيد المعالجة'}
               </span>
             </div>
-            <div style={{ width: '100%', height: '6px', background: 'rgba(255,255,255,0.1)', borderRadius: '4px', overflow: 'hidden' }}>
+            <div style={{ width: '100%', height: '6px', background: '#e2e8f0', borderRadius: '4px', overflow: 'hidden' }}>
               <div style={{
                 height: '100%',
                 width: `${activeTask?.progress || 45}%`,
@@ -736,8 +769,8 @@ export default function DeveloperBackupsModule({ showToast }) {
                 </div>
 
                 <div style={{ textAlign: 'left' }}>
-                  <div style={{ fontSize: '11px', color: '#94a3b8' }}>آخر نسخة احتياطية</div>
-                  <div style={{ fontSize: '12px', fontWeight: 700, color: scope.lastBackup ? '#38bdf8' : '#64748b' }}>
+                  <div style={{ fontSize: '11px', color: '#475569' }}>آخر نسخة احتياطية</div>
+                  <div style={{ fontSize: '12px', fontWeight: 700, color: scope.lastBackup ? '#0369a1' : '#475569' }}>
                     {scope.lastBackup ? (
                       new Date(scope.lastBackup.createdAt).toLocaleDateString('ar-EG', {
                         month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
@@ -754,19 +787,19 @@ export default function DeveloperBackupsModule({ showToast }) {
                 onClick={() => handleTriggerBackup(key, config.googleDriveSyncEnabled)}
                 disabled={isTriggeringBackup}
                 style={{
-                  background: 'rgba(255, 255, 255, 0.06)',
-                  border: `1px solid ${scope.color}66`,
-                  color: '#ffffff',
+                  background: '#f8fafc',
+                  border: `1.5px solid ${scope.color}88`,
+                  color: '#0f172a',
                   borderRadius: '10px',
                   padding: '9px 12px',
-                  fontWeight: 700,
+                  fontWeight: 800,
                   fontSize: '12.5px',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                   gap: '6px',
                   cursor: isTriggeringBackup ? 'not-allowed' : 'pointer',
-                  transition: 'background 0.2s'
+                  transition: 'background-color 0.2s'
                 }}
               >
                 {isTriggeringBackup && triggeringScope === key ? (
@@ -1024,29 +1057,29 @@ export default function DeveloperBackupsModule({ showToast }) {
                     {/* Actions Column */}
                     <td style={{ padding: '12px 14px', textAlign: 'center' }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-                        {/* Download */}
+                        {/* Download via Authenticated Blob */}
                         {item.fileExistsOnDisk && (
-                          <a
-                            href={`${API_BASE_URL}/system-backups/download/${item.id}`}
-                            download
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadBackup(item)}
                             style={{
-                              background: 'rgba(255, 255, 255, 0.06)',
-                              border: '1px solid rgba(255, 255, 255, 0.1)',
-                              color: '#38bdf8',
+                              background: '#eff6ff',
+                              border: '1px solid #bfdbfe',
+                              color: '#1d4ed8',
                               padding: '6px 10px',
                               borderRadius: '8px',
-                              display: 'flex',
+                              display: 'inline-flex',
                               alignItems: 'center',
                               gap: '4px',
                               fontSize: '12px',
-                              textDecoration: 'none',
-                              fontWeight: 700
+                              cursor: 'pointer',
+                              fontWeight: 800
                             }}
                             title="تحميل الملف إلى جهازك"
                           >
                             <Download size={13} />
                             <span>تحميل</span>
-                          </a>
+                          </button>
                         )}
 
                         {/* Push to Drive */}

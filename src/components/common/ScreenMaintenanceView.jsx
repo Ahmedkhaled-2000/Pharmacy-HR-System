@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { Wrench, RefreshCw, AlertTriangle, Shield, ExternalLink, ArrowRight } from 'lucide-react';
+import { API_BASE_URL, getDeveloperToken } from '../../utils/apiClient';
 
 /**
  * ScreenMaintenanceView
- * شاشة إشعار الصيانة المؤقتة للشاشات الموقوفة مع إمكانية الدخول في وضع Sandbox للمطور
+ * شاشة إشعار الصيانة المؤقتة للشاشات الموقوفة مع إمكانية الدخول في وضع Sandbox للمطور فقط
  */
 export default function ScreenMaintenanceView({
   screenId = '',
@@ -18,12 +19,10 @@ export default function ScreenMaintenanceView({
 
   useEffect(() => {
     try {
-      const devToken = localStorage.getItem('app_auth_token') || '';
-      const authRole = localStorage.getItem('app_auth_role') || '';
-      if (authRole === 'developer' || devToken.includes('developer')) {
-        setIsDevSession(true);
-      }
-    } catch {}
+      setIsDevSession(Boolean(getDeveloperToken()));
+    } catch {
+      setIsDevSession(false);
+    }
   }, []);
 
   // عداد إعادة الفحص التلقائي
@@ -43,7 +42,7 @@ export default function ScreenMaintenanceView({
   const handleCheckStatus = async () => {
     setIsChecking(true);
     try {
-      const res = await fetch('/api/system/maintenance-status', { cache: 'no-store' });
+      const res = await fetch(`${API_BASE_URL}/system/maintenance-status`, { cache: 'no-store' });
       const data = await res.json();
       if (data?.success) {
         const disabledScreens = data.disabled_screens || [];
@@ -216,29 +215,31 @@ export default function ScreenMaintenanceView({
 
         {/* أزرار الإجراءات */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-          {/* زر دخول وضع Sandbox (بيئة الاختبار للمطور) */}
-          <button
-            onClick={handleActivateSandbox}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '0.6rem',
-              padding: '0.85rem 1.25rem',
-              borderRadius: '14px',
-              border: '1px solid rgba(37, 99, 235, 0.3)',
-              background: 'linear-gradient(135deg, #1e40af, #2563eb)',
-              color: '#ffffff',
-              fontSize: '0.95rem',
-              fontWeight: '700',
-              cursor: 'pointer',
-              boxShadow: '0 10px 20px -5px rgba(37, 99, 235, 0.4)',
-              transition: 'all 0.2s ease'
-            }}
-          >
-            <Shield size={18} />
-            <span>الدخول في وضع فحص المطور (Sandbox Bypass)</span>
-          </button>
+          {/* زر دخول وضع Sandbox (حصرى لجلسة المطور الموثقة فقط) */}
+          {isDevSession && (
+            <button
+              onClick={handleActivateSandbox}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.6rem',
+                padding: '0.85rem 1.25rem',
+                borderRadius: '14px',
+                border: '1px solid rgba(37, 99, 235, 0.3)',
+                background: 'linear-gradient(135deg, #1e40af, #2563eb)',
+                color: '#ffffff',
+                fontSize: '0.95rem',
+                fontWeight: '700',
+                cursor: 'pointer',
+                boxShadow: '0 10px 20px -5px rgba(37, 99, 235, 0.4)',
+                transition: 'transform 0.2s ease, box-shadow 0.2s ease'
+              }}
+            >
+              <Shield size={18} />
+              <span>الدخول في وضع فحص المطور (Sandbox Bypass)</span>
+            </button>
+          )}
 
           {/* زر الرجوع للرئيسية */}
           {onNavigateHome && (
@@ -251,13 +252,13 @@ export default function ScreenMaintenanceView({
                 gap: '0.5rem',
                 padding: '0.75rem 1.25rem',
                 borderRadius: '14px',
-                border: '1px solid #e2e8f0',
+                border: '1px solid #cbd5e1',
                 background: '#ffffff',
-                color: '#475569',
+                color: '#334155',
                 fontSize: '0.9rem',
-                fontWeight: '600',
+                fontWeight: '700',
                 cursor: 'pointer',
-                transition: 'all 0.2s ease'
+                transition: 'background-color 0.2s ease, border-color 0.2s ease'
               }}
             >
               <ArrowRight size={16} />
@@ -271,9 +272,9 @@ export default function ScreenMaintenanceView({
           style={{
             marginTop: '1.5rem',
             paddingTop: '1rem',
-            borderTop: '1px dashed #e2e8f0',
+            borderTop: '1px dashed #cbd5e1',
             fontSize: '0.78rem',
-            color: '#94a3b8',
+            color: '#475569',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',

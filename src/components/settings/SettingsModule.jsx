@@ -2104,7 +2104,13 @@ export default function SettingsModule({
 
       {/* Tab: Android Mobile App APK */}
       {activeTab === 'mobile_app' && (
-        <AndroidAppDownloadCard showToast={showToast} isCompact={false} />
+        <AndroidAppDownloadCard
+          showToast={showToast}
+          isCompact={false}
+          state={state}
+          setState={setState}
+          saveState={saveState}
+        />
       )}
 
       {/* Tab: Biometric Hardware Terminals (ZKTeco MB20 / ADMS) */}

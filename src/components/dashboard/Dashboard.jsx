@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { arabicWeekday, getRealTodayStr, fmt, isEmployeeActive } from '../../utils/formatters';
+import { arabicWeekday, getRealTodayStr, fmt, isEmployeeActive, isEmployeeActiveInBranch, getEmployeeCurrentApprovedLeave, getLeaveTypeBadgeInfo } from '../../utils/formatters';
 import { createDatePredicate, getCycleDateRange } from '../../utils/periodEngine';
 import {
   DEFAULT_LATE_PENALTY_POLICY,
@@ -32,7 +32,11 @@ function Dashboard({
   onApproveRequest,
   onRejectRequest,
   onSendEarlyExitEmail,
-  onWaiveEarlyExit
+  onWaiveEarlyExit,
+  isSyncing = false,
+  isOffline = false,
+  lastSyncTime = '',
+  onRefreshLive = null
 }) {
   const activeFilterPeriod = filterMode === 'custom' ? 'custom' : 'current';
   const customStartDate = customFrom;
@@ -98,11 +102,29 @@ function Dashboard({
   // Live Today Date String (Declared early to prevent TDZ in memoized branch helper)
   const todayDate = getRealTodayStr();
 
-  // Branch employee helper (with Secondment Roaming & Live Branch Integration)
+  // Branch employee helper (with Secondment Roaming, Live Branch Integration & Termination Isolation)
   const empBelongsToBranch = (emp, branchId, date = null) => {
     if (!emp || !branchId) return false;
     const dStr = date || todayDate || getRealTodayStr();
-    // فحص الانتداب النشط في هذا التاريخ
+
+    // 1. فحص نشاط الموظف في الفرع في هذا التاريخ واستبعاد الفروع المنتهية فورياً
+    if (!isEmployeeActiveInBranch(emp, branchId, dStr)) {
+      // فحص استثنائي للانتداب النشط فقط إذا كان الموظف منتدباً حقيقة لهذا الفرع في هذا التاريخ
+      if (state?.secondments) {
+        const sec = (state.secondments || []).find((s) => {
+          if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
+          const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+          if (!isEmp) return false;
+          const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
+          const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
+          return dStr >= sDate && dStr <= eDate && String(s.targetBranchId) === String(branchId);
+        });
+        if (sec) return true;
+      }
+      return false;
+    }
+
+    // 2. فحص الانتداب النشط في هذا التاريخ
     if (state?.secondments) {
       const sec = (state.secondments || []).find((s) => {
         if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
@@ -117,11 +139,8 @@ function Dashboard({
         if (String(sec.homeBranchId || emp.branchId) === String(branchId)) return true;
       }
     }
-    if (String(emp.branchId) === String(branchId)) return true;
-    if (emp.branchesDetails && Array.isArray(emp.branchesDetails)) {
-      return emp.branchesDetails.some((bd) => bd && String(bd.branchId) === String(branchId));
-    }
-    return false;
+
+    return true;
   };
 
   // Branch employee counts
@@ -233,6 +252,398 @@ function Dashboard({
     }
     return { totalIncome: inc, totalExpenses: exp };
   }, [transactions, predicate]);
+
+  const targetLiveDate = selectedLiveDate || todayDate;
+  const targetAbsentDate = selectedAbsentDate || todayDate;
+  const targetLateDate = selectedLateDate || todayDate;
+
+  // ⚡ دالة موحدة لاستخراج الوردية الحية للموظف وتصنيفها بدقة (Single Source of Truth)
+  const resolveEmpLiveShift = (emp, targetDateStr) => {
+    if (!emp || !emp.id || targetDateStr !== todayDate || !state?.activeShifts) return null;
+    const activeShiftsObj = state.activeShifts;
+    const activeList = Array.isArray(activeShiftsObj) ? activeShiftsObj : Object.values(activeShiftsObj || {});
+    const rawActive = (!Array.isArray(activeShiftsObj) && (
+      activeShiftsObj[emp.id] ||
+      activeShiftsObj[String(emp.id)] ||
+      (emp.code && activeShiftsObj[emp.code]) ||
+      (emp.code && activeShiftsObj[String(emp.code)])
+    )) || activeList.find((s) =>
+      s && (
+        String(s.employeeId) === String(emp.id) ||
+        (emp.code && (String(s.employeeId) === String(emp.code) || String(s.employeeCode) === String(emp.code)))
+      )
+    );
+    if (!rawActive) return null;
+    const rawActiveDate = rawActive.date ? String(rawActive.date).slice(0, 10) : targetDateStr;
+    const rawActiveEpoch = rawActive.startEpoch || (
+      rawActive.createdAt
+        ? new Date(rawActive.createdAt).getTime()
+        : (rawActive.date && rawActive.timeIn ? new Date(`${rawActive.date}T${rawActive.timeIn.slice(0, 5)}:00`).getTime() : 0)
+    );
+    const isCrossMidnightActive = Boolean(
+      rawActiveDate < targetDateStr &&
+      rawActiveEpoch > 0 &&
+      (Date.now() - rawActiveEpoch) < 30 * 3600 * 1000
+    );
+    const isShiftTarget = rawActiveDate === targetDateStr || isCrossMidnightActive;
+    if (!isShiftTarget) return null;
+    return { rawActive, rawActiveDate, rawActiveEpoch, isCrossMidnightActive };
+  };
+
+  // ⚡ 2. حصر موظفي كل فرع مسبقاً في useMemo
+  const branchEmployeesMap = useMemo(() => {
+    const map = new Map();
+    for (const b of branches) {
+      if (b && b.id) map.set(String(b.id), []);
+    }
+    for (const emp of employees) {
+      if (!emp || !emp.id || !isEmployeeActive(emp)) continue;
+      for (const b of branches) {
+        if (b && b.id && empBelongsToBranch(emp, b.id, targetLiveDate)) {
+          map.get(String(b.id)).push(emp);
+        }
+      }
+    }
+    return map;
+  }, [branches, employees, state.secondments, targetLiveDate]);
+
+  // ⚡ 1. تسريع ذري فائق O(1): فهرسة البصمات الحية والحاضرين والإجازات المعتمدة حسب الفرع والموظف (تطابق 100% مع البطاقة)
+  const { branchLivePunchesMap, branchActiveCountMap, branchBreakCountMap, branchLeaveCountMap, empTargetPunchesMap } = useMemo(() => {
+    const bPunchesMap = new Map();
+    const bActiveMap = new Map();
+    const bBreakMap = new Map();
+    const bLeaveMap = new Map();
+    const eTargetPunchesMap = new Map();
+
+    for (const b of branches) {
+      if (b && b.id) {
+        bPunchesMap.set(String(b.id), []);
+        bActiveMap.set(String(b.id), 0);
+        bBreakMap.set(String(b.id), 0);
+        bLeaveMap.set(String(b.id), 0);
+      }
+    }
+
+    for (const p of punches) {
+      if (!p) continue;
+      const pDate = String(p.date || p.timestamp || '').slice(0, 10);
+      if (pDate === targetLiveDate) {
+        const bId = p.branchId ? String(p.branchId) : null;
+        if (bId && bPunchesMap.has(bId)) {
+          bPunchesMap.get(bId).push(p);
+        }
+        const eId = p.employeeId ? String(p.employeeId) : null;
+        if (eId) {
+          if (!eTargetPunchesMap.has(eId)) eTargetPunchesMap.set(eId, []);
+          eTargetPunchesMap.get(eId).push(p);
+        }
+      }
+    }
+
+    for (const b of branches) {
+      if (!b || !b.id) continue;
+      const bIdStr = String(b.id);
+      const branchEmps = branchEmployeesMap.get(bIdStr) || [];
+      const seenEmpIds = new Set();
+      let presentNow = 0;
+      let onBreakNow = 0;
+      let onLeaveCount = 0;
+
+      for (const emp of branchEmps) {
+        if (!emp || !emp.id || seenEmpIds.has(String(emp.id)) || !isEmployeeActive(emp)) continue;
+        seenEmpIds.add(String(emp.id));
+
+        const liveInfo = targetLiveDate === todayDate ? resolveEmpLiveShift(emp, targetLiveDate) : null;
+        if (liveInfo) {
+          const { rawActive } = liveInfo;
+          const shiftBranchId = String(rawActive.branchId || emp.branchId || '');
+          if (shiftBranchId === bIdStr) {
+            if (rawActive.isOnBreak || rawActive.isPaused) {
+              onBreakNow++;
+            } else {
+              presentNow++;
+            }
+            continue;
+          }
+        }
+
+        const hasPunchInThisBranch = (eTargetPunchesMap.get(String(emp.id)) || []).some((p) => {
+          const pB = p.branchId ? String(p.branchId) : String(emp.branchId || '');
+          return pB === bIdStr;
+        });
+        if (!hasPunchInThisBranch && getEmployeeCurrentApprovedLeave(emp, targetLiveDate, state, bIdStr)) {
+          onLeaveCount++;
+        }
+      }
+
+      if (targetLiveDate === todayDate) {
+        bActiveMap.set(bIdStr, presentNow);
+        bBreakMap.set(bIdStr, onBreakNow);
+      }
+      bLeaveMap.set(bIdStr, onLeaveCount);
+    }
+
+    return {
+      branchLivePunchesMap: bPunchesMap,
+      branchActiveCountMap: bActiveMap,
+      branchBreakCountMap: bBreakMap,
+      branchLeaveCountMap: bLeaveMap,
+      empTargetPunchesMap: eTargetPunchesMap
+    };
+  }, [branches, punches, targetLiveDate, todayDate, state?.activeShifts, state?.requests, state?.leaveRequests, state?.leaveHistory, branchEmployeesMap]);
+
+  // 📡 مراقب سلامة البصمات الحية (Integrity Watchdog): رصد الورديات المنسية > 18 ساعة أو الخاصة بمستقيلين
+  const activeShiftAnomalies = useMemo(() => {
+    const activeShiftsObj = state?.activeShifts;
+    if (!activeShiftsObj || typeof activeShiftsObj !== 'object') return [];
+    const allEmps = state?.employees || [];
+    const empByKey = new Map();
+    for (const e of allEmps) {
+      if (!e) continue;
+      if (e.id) empByKey.set(String(e.id), e);
+      if (e.code) empByKey.set(String(e.code), e);
+    }
+    const nowMs = Date.now();
+    const anomalies = [];
+    const entries = Array.isArray(activeShiftsObj)
+      ? activeShiftsObj.map((v, idx) => [String(v?.employeeId || idx), v])
+      : Object.entries(activeShiftsObj);
+
+    for (const [key, shift] of entries) {
+      if (!shift || typeof shift !== 'object') continue;
+      const emp = empByKey.get(String(shift.employeeId || key)) || (shift.employeeCode ? empByKey.get(String(shift.employeeCode)) : null);
+      const isInactiveEmp = !emp || !isEmployeeActive(emp);
+      const epoch = shift.startEpoch || (
+        shift.createdAt
+          ? new Date(shift.createdAt).getTime()
+          : (shift.date && shift.timeIn ? new Date(`${shift.date}T${shift.timeIn.slice(0, 5)}:00`).getTime() : 0)
+      );
+      const isStale18h = epoch > 0 && (nowMs - epoch) > 18 * 3600 * 1000;
+      if (isInactiveEmp || isStale18h) {
+        anomalies.push({
+          key,
+          employeeId: shift.employeeId || key,
+          employeeName: emp?.name || shift.employeeName || `موظف (${key})`,
+          reason: isInactiveEmp ? 'موظف مستقيل / غير نشط' : 'وردية مفتوحة لأكثر من 18 ساعة',
+          date: shift.date || ''
+        });
+      }
+    }
+    return anomalies;
+  }, [state?.activeShifts, state?.employees]);
+
+  const handleCleanupAnomalousShifts = async (e) => {
+    e?.stopPropagation?.();
+    if (!activeShiftAnomalies.length || !state?.activeShifts) return;
+    const nextActive = Array.isArray(state.activeShifts)
+      ? state.activeShifts.filter((s) => !activeShiftAnomalies.some((a) => String(a.employeeId) === String(s?.employeeId)))
+      : { ...state.activeShifts };
+    if (!Array.isArray(nextActive)) {
+      for (const a of activeShiftAnomalies) {
+        delete nextActive[a.key];
+        delete nextActive[a.employeeId];
+      }
+    }
+    const nextState = { ...state, activeShifts: nextActive };
+    setState?.(nextState);
+    if (saveState) {
+      await saveState(nextState, { entityType: 'activeShifts', entityId: 'cleanup', data: nextActive, action: 'update' });
+    }
+    showToast?.(`✅ تم تنظيف (${activeShiftAnomalies.length}) بصمة حية منسية/غير نشطة وتحديث العداد`);
+  };
+
+  // ⚡ 3. حصر الموظفين الغائبين مسبقاً في useMemo لمنع إعادة المسح التكراري داخل الـ JSX
+  const absentEmpsToday = useMemo(() => {
+    return employees.filter((emp) => {
+      if (!emp || !emp.id || !isEmployeeActive(emp)) return false;
+      const rawActive = (targetAbsentDate === todayDate)
+        ? (state?.activeShifts?.[emp.id] ||
+           state?.activeShifts?.[String(emp.id)] ||
+           (emp.code && state?.activeShifts?.[emp.code]) ||
+           (emp.code && state?.activeShifts?.[String(emp.code)]) ||
+           Object.values(state?.activeShifts || {}).find(s =>
+             s && (String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code)))
+           ))
+        : null;
+      const rawActiveDate = rawActive?.date ? String(rawActive.date).slice(0, 10) : targetAbsentDate;
+      const rawActiveEpoch = rawActive?.startEpoch || (rawActive?.createdAt ? new Date(rawActive.createdAt).getTime() : (rawActive?.date && rawActive?.timeIn ? new Date(`${rawActive.date}T${rawActive.timeIn.slice(0, 5)}:00`).getTime() : 0));
+      const isCrossMidnightActive = Boolean(
+        rawActive &&
+        rawActiveDate < targetAbsentDate &&
+        rawActiveEpoch > 0 &&
+        (Date.now() - rawActiveEpoch) < 30 * 3600 * 1000
+      );
+      const isShiftToday = rawActive && (rawActiveDate === targetAbsentDate || isCrossMidnightActive);
+      if (rawActive && isShiftToday) return false;
+      const hasPunchedToday = punches.some((p) => p && (String(p.employeeId) === String(emp.id) || (emp.code && String(p.employeeCode) === String(emp.code))) && (
+        String(p.date || '').slice(0, 10) === targetAbsentDate ||
+        (p.timestamp && String(p.timestamp).slice(0, 10) === targetAbsentDate)
+      ));
+      if (hasPunchedToday) return false;
+      const onLeaveToday = Boolean(getEmployeeCurrentApprovedLeave(emp, targetAbsentDate, state));
+      if (onLeaveToday) return false;
+      const daySched = getEmployeeDaySchedule(emp.id, targetAbsentDate, state);
+      if (daySched?.type === 'off' || daySched?.isOff === true) return false;
+      return true;
+    });
+  }, [employees, targetAbsentDate, todayDate, state?.activeShifts, punches, state]);
+
+  // ⚡ 4. حصر الموظفين المتأخرين مسبقاً في useMemo
+  const lateEmployeesToday = useMemo(() => {
+    const targetDate = targetLateDate;
+    const latePolicy = getEffectiveLatePolicy(state);
+    const permanentGraceTier = latePolicy?.tiers?.[0] || DEFAULT_LATE_PENALTY_POLICY.tiers[0];
+    const permanentGraceMax = permanentGraceTier?.maxMinutes !== undefined ? permanentGraceTier.maxMinutes : 10;
+    const monthKey = targetDate.slice(0, 7);
+    const arDay = arabicWeekday(targetDate);
+
+    const list = [];
+
+    employees.forEach((emp) => {
+      if (!emp || !emp.id) return;
+      const punchToday = punches.find((p) => p && String(p.employeeId) === String(emp.id) && (
+        String(p.date || '').slice(0, 10) === targetDate || 
+        (p.timestamp && String(p.timestamp).slice(0, 10) === targetDate)
+      ));
+      
+      const rawActiveShift = (targetDate === todayDate) ? (state?.activeShifts?.[emp.id] || state?.activeShifts?.[String(emp.id)]) : null;
+      const isShiftDateToday = rawActiveShift && (
+        rawActiveShift.date
+          ? String(rawActiveShift.date).slice(0, 10) === targetDate
+          : (rawActiveShift.timestamp ? String(rawActiveShift.timestamp).slice(0, 10) === targetDate : false)
+      );
+      const activeShiftToday = isShiftDateToday ? rawActiveShift : null;
+      const timeIn = punchToday?.timeIn || activeShiftToday?.timeIn;
+
+      if (!timeIn) return;
+      if (isVariableScheduleEmployee(emp)) return;
+
+      const sched = getScheduledShiftForDate(emp.id, targetDate, state);
+      if (!sched || !sched.start) return;
+
+      const diffMinutes = calculateLatenessMinutes(sched.start, timeIn);
+      if (diffMinutes <= 0) return;
+
+      const tier = classifyLateTier(diffMinutes, latePolicy) || DEFAULT_LATE_PENALTY_POLICY.tiers[0];
+      if (!tier) return;
+      const approvedPerm = isApprovedPermissionForDate(emp.id, targetDate, state);
+
+      const pastCycleIncidents = (state?.lateIncidents || []).filter((inc) => {
+        if (!inc) return false;
+        if (String(inc.employeeId) !== String(emp.id)) return false;
+        if (inc.status === 'cancelled') return false;
+        if (inc.date === targetDate) return false;
+        if (filterFn && !filterFn(inc.date)) return false;
+        const incTier = inc.tierKey || inc.tierId;
+        return incTier === tier.id || incTier === tier.key;
+      });
+      const occurrenceNumber = pastCycleIncidents.length + 1;
+      const rule = getPenaltyForOccurrence(tier, occurrenceNumber);
+
+      const effectiveBranchId = sched.branchId || emp.branchId;
+      const branchObj = branches.find((b) => b && String(b.id) === String(effectiveBranchId)) || branches.find((b) => b && empBelongsToBranch(emp, b.id));
+      const branchName = branchObj ? branchObj.name : 'الفرع الرئيسي';
+
+      const incId = `late_inc_${emp.id}_${targetDate}_${timeIn.replace(':', '')}`;
+      const existingInc = (state?.lateIncidents || []).find((i) => i && (i.id === incId || (String(i.employeeId) === String(emp.id) && i.date === targetDate)));
+
+      const reqId = `req_late_${emp.id}_${targetDate}`;
+      const penaltyReq = (state?.requests || []).find(
+        (r) => r && (r.id === reqId || r.id === `req_${incId}` || (String(r.employeeId) === String(emp.id) && r.date === targetDate && (r.subType === 'lateness' || r.type === 'penalty')))
+      );
+
+      let actionType = 'grace';
+      let actionTitle = 'سماح';
+      let deductionMinutes = 0;
+      let penaltyAmount = 0;
+      let status = 'pending';
+
+      if (approvedPerm) {
+        actionType = 'grace';
+        actionTitle = `سماح (${approvedPerm.permType === 'early' ? 'إذن خروج مبكر معتمد' : 'إذن تأخير معتمد'})`;
+        deductionMinutes = 0;
+        penaltyAmount = 0;
+        status = 'approved_permission_exempt';
+      } else if (existingInc && (existingInc.status === 'waived' || existingInc.status === 'overridden' || existingInc.overrideReason)) {
+        actionType = existingInc.actionType || 'grace';
+        actionTitle = existingInc.actionLabel || 'سماح (استثناء إداري)';
+        deductionMinutes = parseFloat(existingInc.deductionMinutes) || 0;
+        penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
+        status = 'waived';
+      } else if (existingInc && existingInc.status === 'approved') {
+        actionType = existingInc.actionType;
+        actionTitle = existingInc.actionLabel;
+        deductionMinutes = parseFloat(existingInc.deductionMinutes) || 0;
+        penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
+        status = 'approved';
+      } else if (penaltyReq && (penaltyReq.status === 'approved' || penaltyReq.adminApproved)) {
+        actionType = rule?.action || 'grace';
+        actionTitle = penaltyReq.suggestedAction || rule?.label || 'جزاء تأخير';
+        deductionMinutes = parseFloat(penaltyReq.deductionMinutes !== undefined ? penaltyReq.deductionMinutes : (rule?.deductionMinutes || 0)) || 0;
+        penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
+        status = 'approved';
+      } else if (penaltyReq && (penaltyReq.status === 'rejected' || penaltyReq.status === 'waived')) {
+        actionType = 'grace';
+        actionTitle = 'سماح (قبول عذر)';
+        deductionMinutes = 0;
+        penaltyAmount = 0;
+        status = 'waived';
+      } else if (tier?.id === 'tier_0_10' || rule?.action === 'grace') {
+        actionType = 'grace';
+        actionTitle = tier?.id === 'tier_0_10' ? 'سماح دائم باللائحة (بدون خصم)' : `سماح لائحي (المرة #${occurrenceNumber} في الفئة)`;
+        deductionMinutes = 0;
+        penaltyAmount = 0;
+        status = 'grace_allowed';
+      } else {
+        actionType = rule?.action || 'grace';
+        actionTitle = rule?.label || 'سماح';
+        deductionMinutes = rule?.deductionMinutes || 0;
+        penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
+        status = 'pending';
+      }
+
+      const graceCountInTier = (tier?.penalties || []).filter((p) => p && p.action === 'grace').length;
+
+      list.push({
+        emp,
+        incId,
+        reqId,
+        shiftId: punchToday?.id || activeShiftToday?.id || '',
+        date: targetDate,
+        branchId: effectiveBranchId,
+        branchName,
+        scheduledStart: sched.start,
+        timeIn,
+        diffMinutes,
+        tier,
+        occurrenceNumber,
+        graceCountInTier,
+        rule,
+        actionType,
+        actionTitle,
+        deductionMinutes,
+        penaltyAmount,
+        status,
+        existingInc,
+        penaltyReq,
+        approvedPerm
+      });
+    });
+
+    return list;
+  }, [employees, punches, targetLateDate, todayDate, state?.activeShifts, state?.latePenaltyPolicy, state?.lateIncidents, state?.requests, filterFn, branches]);
+
+  // ⚡ 5. حصر طلبات الانصراف المبكر والإضافي مسبقاً
+  const { earlyExitRequests, overtimeRequests } = useMemo(() => {
+    const allReqs = state?.requests || [];
+    const early = allReqs.filter(
+      (r) => (r.type === 'early_exit' || r.subType === 'early_exit') && (r.date === todayDate || r.status === 'pending')
+    );
+    const ot = allReqs.filter(
+      (r) => r.type === 'overtime' && (r.date === todayDate || r.status === 'pending')
+    );
+    return { earlyExitRequests: early, overtimeRequests: ot };
+  }, [state?.requests, todayDate]);
 
   return (
     <div style={{ fontFamily: "'Tajawal', 'Cairo', sans-serif" }} className="fade-in-page">
@@ -532,13 +943,20 @@ function Dashboard({
                     id="live-target-date"
                     type="date"
                     value={selectedLiveDate}
-                    onChange={(e) => setSelectedLiveDate(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedLiveDate(val);
+                      if (onRefreshLive && val) onRefreshLive(val);
+                    }}
                     style={{ border: 'none', background: 'transparent', fontSize: '13px', fontWeight: 'bold', color: 'var(--primary-dark, #0f766e)', cursor: 'pointer', outline: 'none' }}
                   />
                   {selectedLiveDate !== todayDate && (
                     <button
                       type="button"
-                      onClick={() => setSelectedLiveDate(todayDate)}
+                      onClick={() => {
+                        setSelectedLiveDate(todayDate);
+                        if (onRefreshLive) onRefreshLive(todayDate);
+                      }}
                       style={{ border: 'none', background: 'var(--primary, #0d9488)', color: '#ffffff', padding: '3px 8px', borderRadius: '5px', fontSize: '11px', cursor: 'pointer', fontWeight: 'bold' }}
                       title="العودة إلى تاريخ اليوم"
                     >
@@ -546,6 +964,57 @@ function Dashboard({
                     </button>
                   )}
                 </div>
+
+                {onRefreshLive && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRefreshLive(targetLiveDate);
+                    }}
+                    disabled={isSyncing}
+                    style={{
+                      background: isOffline ? '#fef2f2' : '#f0fdfa',
+                      color: isOffline ? '#b91c1c' : '#0f766e',
+                      border: `1px solid ${isOffline ? '#fecaca' : '#99f6e4'}`,
+                      padding: '4px 10px',
+                      borderRadius: '99px',
+                      fontSize: '12px',
+                      fontWeight: '800',
+                      cursor: isSyncing ? 'wait' : 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px'
+                    }}
+                    title={lastSyncTime ? `آخر مزامنة: ${lastSyncTime}` : 'تحديث الحضور الحي فوراً'}
+                  >
+                    <span>{isSyncing ? '⏳' : (isOffline ? '📴' : '🔄')}</span>
+                    <span>{isOffline ? 'وضع محلي (أعد المحاولة)' : (isSyncing ? 'جاري التحديث...' : 'تحديث الحضور الحي')}</span>
+                  </button>
+                )}
+
+                {activeShiftAnomalies.length > 0 && targetLiveDate === todayDate && (
+                  <button
+                    type="button"
+                    onClick={handleCleanupAnomalousShifts}
+                    style={{
+                      background: '#fff7ed',
+                      color: '#c2410c',
+                      border: '1px solid #fdba74',
+                      padding: '4px 10px',
+                      borderRadius: '99px',
+                      fontSize: '12px',
+                      fontWeight: '800',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px'
+                    }}
+                    title={activeShiftAnomalies.map((a) => `${a.employeeName}: ${a.reason}`).join('\n')}
+                  >
+                    <span>🛡️ تنظيف {activeShiftAnomalies.length} بصمة حية عالقة</span>
+                  </button>
+                )}
 
                 <span style={{
                   background: 'var(--primary-light, #f0fdfa)',
@@ -574,33 +1043,15 @@ function Dashboard({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '18px', marginBottom: '28px' }}>
                 {branches.map((b) => {
                   if (!b || !b.id) return null;
-                  const branchEmps = employees.filter((e) => e && isEmployeeActive(e) && empBelongsToBranch(e, b.id, targetLiveDate));
-                  const branchTargetPunches = punches.filter((p) => {
-                    if (!p) return false;
-                    const pDate = String(p.date || p.timestamp || '').slice(0, 10);
-                    if (pDate !== targetLiveDate) return false;
-                    if (p.branchId) return String(p.branchId) === String(b.id);
-                    return String(branchEmps.find((e) => e && String(e.id) === String(p.employeeId))?.branchId || '') === String(b.id);
-                  });
+                  const branchEmps = branchEmployeesMap.get(String(b.id)) || [];
+                  const branchTargetPunches = branchLivePunchesMap.get(String(b.id)) || [];
                   const branchActiveCount = (targetLiveDate === todayDate)
-                    ? branchEmps.filter((e) => {
-                        if (!e || !e.id || !isEmployeeActive(e)) return false;
-                        const act = state?.activeShifts?.[e.id] ||
-                          state?.activeShifts?.[String(e.id)] ||
-                          (e.code && state?.activeShifts?.[e.code]) ||
-                          (e.code && state?.activeShifts?.[String(e.code)]) ||
-                          Object.values(state?.activeShifts || {}).find(s =>
-                            s && (String(s.employeeId) === String(e.id) || (e.code && String(s.employeeCode) === String(e.code)))
-                          );
-                        if (!act) return false;
-                        const actDate = act.date ? String(act.date).slice(0, 10) : targetLiveDate;
-                        const actEpoch = act.startEpoch || (act.createdAt ? new Date(act.createdAt).getTime() : (act.date && act.timeIn ? new Date(`${act.date}T${act.timeIn.slice(0, 5)}:00`).getTime() : 0));
-                        const isCrossMidnight = actDate < targetLiveDate && actEpoch > 0 && (Date.now() - actEpoch) < 30 * 3600 * 1000;
-                        const isCurrentShift = (actDate === targetLiveDate) || isCrossMidnight;
-                        return isCurrentShift && String(act.branchId || e.branchId) === String(b.id);
-                      }).length
+                    ? (branchActiveCountMap.get(String(b.id)) || 0)
                     : branchTargetPunches.length;
-                  const allLeaves = [...(state?.leaveRequests || []), ...(state?.requests || [])];
+                  const branchBreakCount = (targetLiveDate === todayDate)
+                    ? (branchBreakCountMap.get(String(b.id)) || 0)
+                    : 0;
+                  const branchLeaveCount = branchLeaveCountMap.get(String(b.id)) || 0;
                   const totalLiveCount = branchActiveCount;
                   const isBranchExpanded = isCardExpanded(`branch_${b.id}`);
 
@@ -628,7 +1079,9 @@ function Dashboard({
                           paddingBottom: isBranchExpanded ? '12px' : '0', 
                           borderBottom: isBranchExpanded ? '1px solid var(--border, #f1f5f9)' : 'none',
                           cursor: 'pointer',
-                          userSelect: 'none'
+                          userSelect: 'none',
+                          gap: '8px',
+                          flexWrap: 'wrap'
                         }}
                         title={isBranchExpanded ? 'اضغط لطي موظفي هذا الفرع' : 'اضغط لعرض تفاصيل موظفي هذا الفرع'}
                       >
@@ -646,26 +1099,54 @@ function Dashboard({
                             🏢 فرع {b.name}
                           </h4>
                         </div>
-                        <span style={{
-                          background: totalLiveCount > 0 ? '#dcfce7' : '#f1f5f9',
-                          color: totalLiveCount > 0 ? '#15803d' : '#64748b',
-                          border: `1px solid ${totalLiveCount > 0 ? '#bbf7d0' : '#e2e8f0'}`,
-                          padding: '4px 10px',
-                          borderRadius: '99px',
-                          fontSize: '12px',
-                          fontWeight: '800',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '5px'
-                        }}>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                           <span style={{
-                            width: '6px',
-                            height: '6px',
-                            borderRadius: '50%',
-                            background: totalLiveCount > 0 ? '#22c55e' : '#94a3b8'
-                          }} />
-                          {targetLiveDate === todayDate ? `${totalLiveCount} بصمة حية بالفرع` : `${branchTargetPunches.length} بصمة مسجلة بالفرع`}
-                        </span>
+                            background: totalLiveCount > 0 ? '#dcfce7' : '#f1f5f9',
+                            color: totalLiveCount > 0 ? '#15803d' : '#64748b',
+                            border: `1px solid ${totalLiveCount > 0 ? '#bbf7d0' : '#e2e8f0'}`,
+                            padding: '4px 10px',
+                            borderRadius: '99px',
+                            fontSize: '12px',
+                            fontWeight: '800',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px'
+                          }}>
+                            <span style={{
+                              width: '6px',
+                              height: '6px',
+                              borderRadius: '50%',
+                              background: totalLiveCount > 0 ? '#22c55e' : '#94a3b8'
+                            }} />
+                            {targetLiveDate === todayDate ? `${totalLiveCount} حاضر حالياً` : `${branchTargetPunches.length} حضور مسجل بالفرع`}
+                          </span>
+                          {branchBreakCount > 0 && targetLiveDate === todayDate && (
+                            <span style={{
+                              background: '#fffbeb',
+                              color: '#b45309',
+                              border: '1px solid #fde68a',
+                              padding: '3px 8px',
+                              borderRadius: '99px',
+                              fontSize: '11px',
+                              fontWeight: '800'
+                            }}>
+                              ⏸️ {branchBreakCount} استراحة
+                            </span>
+                          )}
+                          {branchLeaveCount > 0 && (
+                            <span style={{
+                              background: '#f0f9ff',
+                              color: '#0369a1',
+                              border: '1px solid #bae6fd',
+                              padding: '3px 8px',
+                              borderRadius: '99px',
+                              fontSize: '11px',
+                              fontWeight: '800'
+                            }}>
+                              🏖️ {branchLeaveCount} إجازة
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       {isBranchExpanded && (
@@ -677,42 +1158,19 @@ function Dashboard({
                           ) : (
                             branchEmps.map((emp) => {
                               if (!emp || !emp.id) return null;
-                              const rawActive = (targetLiveDate === todayDate)
-                                ? (state?.activeShifts?.[emp.id] ||
-                                   state?.activeShifts?.[String(emp.id)] ||
-                                   (emp.code && state?.activeShifts?.[emp.code]) ||
-                                   (emp.code && state?.activeShifts?.[String(emp.code)]) ||
-                                   Object.values(state?.activeShifts || {}).find(s =>
-                                     s && (
-                                       String(s.employeeId) === String(emp.id) ||
-                                       (emp.code && (String(s.employeeId) === String(emp.code) || String(s.employeeCode) === String(emp.code)))
-                                     )
-                                   ))
-                                : null;
-                              const rawActiveDate = rawActive?.date ? String(rawActive.date).slice(0, 10) : targetLiveDate;
-                              const rawActiveEpoch = rawActive?.startEpoch || (rawActive?.createdAt ? new Date(rawActive.createdAt).getTime() : (rawActive?.date && rawActive?.timeIn ? new Date(`${rawActive.date}T${rawActive.timeIn.slice(0, 5)}:00`).getTime() : 0));
-                              const isCrossMidnightActive = Boolean(
-                                rawActive &&
-                                rawActiveDate < targetLiveDate &&
-                                rawActiveEpoch > 0 &&
-                                (Date.now() - rawActiveEpoch) < 30 * 3600 * 1000
-                              );
-                              const isShiftTarget = rawActive && (rawActiveDate === targetLiveDate || isCrossMidnightActive);
-                              const isActiveInThisBranch = rawActive && isShiftTarget && isEmployeeActive(emp) && (String(rawActive.branchId || emp.branchId) === String(b.id));
-                              const isActiveInOtherBranch = rawActive && isShiftTarget && isEmployeeActive(emp) && !isActiveInThisBranch;
+                              const liveInfo = resolveEmpLiveShift(emp, targetLiveDate);
+                              const rawActive = liveInfo?.rawActive || null;
+                              const isCrossMidnightActive = Boolean(liveInfo?.isCrossMidnightActive);
+                              const isActiveInThisBranch = Boolean(rawActive && isEmployeeActive(emp) && (String(rawActive.branchId || emp.branchId) === String(b.id)));
+                              const isActiveInOtherBranch = Boolean(rawActive && isEmployeeActive(emp) && !isActiveInThisBranch);
 
-                              const empTargetPunchesInThisBranch = punches.filter((p) => {
-                                if (!p) return false;
-                                const pDate = String(p.date || p.timestamp || '').slice(0, 10);
-                                if (pDate !== targetLiveDate) return false;
-                                if (String(p.employeeId) !== String(emp.id)) return false;
+                              const empTargetPunchesInThisBranch = (empTargetPunchesMap.get(String(emp.id)) || []).filter((p) => {
                                 if (p.branchId) return String(p.branchId) === String(b.id);
                                 return String(emp.branchId) === String(b.id);
                               });
 
-                              const onLeaveToday = allLeaves.some(
-                                (r) => r && String(r.employeeId) === String(emp.id) && (r.status === 'approved' || r.adminApproved) && (r.type === 'leave' || r.type === 'leave_request') && r.startDate <= targetLiveDate && r.endDate >= targetLiveDate
-                              );
+                              const approvedLeaveObj = getEmployeeCurrentApprovedLeave(emp, targetLiveDate, state, b.id);
+                              const onLeaveToday = Boolean(approvedLeaveObj);
 
                               const daySched = getEmployeeDaySchedule(emp.id, targetLiveDate, state);
                               const isOffToday = daySched?.type === 'off' || daySched?.isOff === true;
@@ -751,10 +1209,11 @@ function Dashboard({
                                 badgeColor = '#0284c7';
                                 badgeBorder = '#bae6fd';
                               } else if (onLeaveToday) {
-                                statusText = '🏖️ إجازة معتمدة';
-                                badgeBg = '#f0fdf4';
-                                badgeColor = '#16a34a';
-                                badgeBorder = '#bbf7d0';
+                                const leaveBadgeInfo = getLeaveTypeBadgeInfo(approvedLeaveObj);
+                                statusText = `${leaveBadgeInfo.icon} إجازة معتمدة (${leaveBadgeInfo.shortLabel})`;
+                                badgeBg = leaveBadgeInfo.bg || '#f0fdf4';
+                                badgeColor = leaveBadgeInfo.color || '#16a34a';
+                                badgeBorder = leaveBadgeInfo.border || '#bbf7d0';
                               } else if (isOffToday) {
                                 if (isSwapped) {
                                   statusText = (
@@ -860,48 +1319,9 @@ function Dashboard({
       })()}
 
       {/* ── 3.5 Absent Employees Card Today ── */}
-      {(() => {
-        const targetAbsentDate = selectedAbsentDate || todayDate;
-        const allLeaves = [...(state?.leaveRequests || []), ...(state?.requests || [])];
-        const absentEmpsToday = employees.filter((emp) => {
-          if (!emp || !emp.id) return false;
-          const rawActive = (targetAbsentDate === todayDate)
-            ? (state?.activeShifts?.[emp.id] ||
-               state?.activeShifts?.[String(emp.id)] ||
-               (emp.code && state?.activeShifts?.[emp.code]) ||
-               (emp.code && state?.activeShifts?.[String(emp.code)]) ||
-               Object.values(state?.activeShifts || {}).find(s =>
-                 s && (String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code)))
-               ))
-            : null;
-          const rawActiveDate = rawActive?.date ? String(rawActive.date).slice(0, 10) : targetAbsentDate;
-          const rawActiveEpoch = rawActive?.startEpoch || (rawActive?.createdAt ? new Date(rawActive.createdAt).getTime() : (rawActive?.date && rawActive?.timeIn ? new Date(`${rawActive.date}T${rawActive.timeIn.slice(0, 5)}:00`).getTime() : 0));
-          const isCrossMidnightActive = Boolean(
-            rawActive &&
-            rawActiveDate < targetAbsentDate &&
-            rawActiveEpoch > 0 &&
-            (Date.now() - rawActiveEpoch) < 30 * 3600 * 1000
-          );
-          const isShiftToday = rawActive && (rawActiveDate === targetAbsentDate || isCrossMidnightActive);
-          if (rawActive && isShiftToday) return false;
-          const hasPunchedToday = punches.some((p) => p && (String(p.employeeId) === String(emp.id) || (emp.code && String(p.employeeCode) === String(emp.code))) && (
-            String(p.date || '').slice(0, 10) === targetAbsentDate ||
-            (p.timestamp && String(p.timestamp).slice(0, 10) === targetAbsentDate)
-          ));
-          if (hasPunchedToday) return false;
-          const onLeaveToday = allLeaves.some(
-            (r) => r && String(r.employeeId) === String(emp.id) && (r.status === 'approved' || r.adminApproved) && (r.type === 'leave' || r.type === 'leave_request') && r.startDate <= targetAbsentDate && r.endDate >= targetAbsentDate
-          );
-          if (onLeaveToday) return false;
-          const daySched = getEmployeeDaySchedule(emp.id, targetAbsentDate, state);
-          if (daySched?.type === 'off' || daySched?.isOff === true) return false; // Employee is on rest day / OFF today!
-          return true;
-        });
-
-        return (
-          <div
-            style={{
-              padding: isCardExpanded('absentToday') ? '22px 24px' : '14px 20px',
+      <div
+        style={{
+          padding: isCardExpanded('absentToday') ? '22px 24px' : '14px 20px',
               marginBottom: '22px',
               border: '1px solid rgba(239, 68, 68, 0.25)',
               borderTop: '3.5px solid var(--danger)',
@@ -1037,8 +1457,6 @@ function Dashboard({
               </div>
             ))}
           </div>
-        );
-      })()}
 
       {/* ── 3.5 Today's Late Employees Card (مطابقة لائحة التأخيرات الرسمية 5 فئات وإظهار تفاصيل التأخير) ── */}
       {(() => {
@@ -1046,148 +1464,7 @@ function Dashboard({
         const latePolicy = getEffectiveLatePolicy(state);
         const permanentGraceTier = latePolicy?.tiers?.[0] || DEFAULT_LATE_PENALTY_POLICY.tiers[0];
         const permanentGraceMax = permanentGraceTier?.maxMinutes !== undefined ? permanentGraceTier.maxMinutes : 10;
-        const monthKey = targetDate.slice(0, 7);
         const arDay = arabicWeekday(targetDate);
-
-        const lateEmployeesToday = [];
-
-        employees.forEach((emp) => {
-          if (!emp || !emp.id) return;
-          // Check if employee punched in on targetDate or has an active shift strictly on targetDate
-          const punchToday = punches.find((p) => p && String(p.employeeId) === String(emp.id) && (
-            String(p.date || '').slice(0, 10) === targetDate || 
-            (p.timestamp && String(p.timestamp).slice(0, 10) === targetDate)
-          ));
-          
-          const rawActiveShift = (targetDate === todayDate) ? (state?.activeShifts?.[emp.id] || state?.activeShifts?.[String(emp.id)]) : null;
-          const isShiftDateToday = rawActiveShift && (
-            rawActiveShift.date
-              ? String(rawActiveShift.date).slice(0, 10) === targetDate
-              : (rawActiveShift.timestamp ? String(rawActiveShift.timestamp).slice(0, 10) === targetDate : false)
-          );
-          const activeShiftToday = isShiftDateToday ? rawActiveShift : null;
-          const timeIn = punchToday?.timeIn || activeShiftToday?.timeIn;
-
-          if (!timeIn) return;
-          if (isVariableScheduleEmployee(emp)) return;
-
-          // Find scheduled shift on targetDate
-          const sched = getScheduledShiftForDate(emp.id, targetDate, state);
-          if (!sched || !sched.start) return;
-
-          const diffMinutes = calculateLatenessMinutes(sched.start, timeIn);
-          if (diffMinutes <= 0) return; // حضر في الموعد أو مبكراً
-
-          // Classify into Late Penalty Policy Tier
-          const tier = classifyLateTier(diffMinutes, latePolicy) || DEFAULT_LATE_PENALTY_POLICY.tiers[0];
-          if (!tier) return;
-          const approvedPerm = isApprovedPermissionForDate(emp.id, targetDate, state);
-
-          // Calculate occurrences in this tier for the current month
-          const pastCycleIncidents = (state?.lateIncidents || []).filter((inc) => {
-            if (!inc) return false;
-            if (String(inc.employeeId) !== String(emp.id)) return false;
-            if (inc.status === 'cancelled') return false;
-            if (inc.date === targetDate) return false; // exclude target record
-            if (filterFn && !filterFn(inc.date)) return false;
-            const incTier = inc.tierKey || inc.tierId;
-            return incTier === tier.id || incTier === tier.key;
-          });
-          const occurrenceNumber = pastCycleIncidents.length + 1;
-
-          // Fetch rule for this occurrence
-          const rule = getPenaltyForOccurrence(tier, occurrenceNumber);
-
-          const effectiveBranchId = sched.branchId || emp.branchId;
-          const branchObj = branches.find((b) => b && String(b.id) === String(effectiveBranchId)) || branches.find((b) => b && empBelongsToBranch(emp, b.id));
-          const branchName = branchObj ? branchObj.name : 'الفرع الرئيسي';
-
-          const incId = `late_inc_${emp.id}_${targetDate}_${timeIn.replace(':', '')}`;
-          const existingInc = (state?.lateIncidents || []).find((i) => i && (i.id === incId || (String(i.employeeId) === String(emp.id) && i.date === targetDate)));
-
-          const reqId = `req_late_${emp.id}_${targetDate}`;
-          const penaltyReq = (state?.requests || []).find(
-            (r) => r && (r.id === reqId || r.id === `req_${incId}` || (String(r.employeeId) === String(emp.id) && r.date === targetDate && (r.subType === 'lateness' || r.type === 'penalty')))
-          );
-
-          let actionType = 'grace';
-          let actionTitle = 'سماح';
-          let deductionMinutes = 0;
-          let penaltyAmount = 0;
-          let status = 'pending'; // 'grace_allowed' | 'approved_permission_exempt' | 'approved' | 'waived' | 'pending'
-
-          if (approvedPerm) {
-            actionType = 'grace';
-            actionTitle = `سماح (${approvedPerm.permType === 'early' ? 'إذن خروج مبكر معتمد' : 'إذن تأخير معتمد'})`;
-            deductionMinutes = 0;
-            penaltyAmount = 0;
-            status = 'approved_permission_exempt';
-          } else if (existingInc && (existingInc.status === 'waived' || existingInc.status === 'overridden' || existingInc.overrideReason)) {
-            actionType = existingInc.actionType || 'grace';
-            actionTitle = existingInc.actionLabel || 'سماح (استثناء إداري)';
-            deductionMinutes = parseFloat(existingInc.deductionMinutes) || 0;
-            penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
-            status = 'waived';
-          } else if (existingInc && existingInc.status === 'approved') {
-            actionType = existingInc.actionType;
-            actionTitle = existingInc.actionLabel;
-            deductionMinutes = parseFloat(existingInc.deductionMinutes) || 0;
-            penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
-            status = 'approved';
-          } else if (penaltyReq && (penaltyReq.status === 'approved' || penaltyReq.adminApproved)) {
-            actionType = rule?.action || 'grace';
-            actionTitle = penaltyReq.suggestedAction || rule?.label || 'جزاء تأخير';
-            deductionMinutes = parseFloat(penaltyReq.deductionMinutes !== undefined ? penaltyReq.deductionMinutes : (rule?.deductionMinutes || 0)) || 0;
-            penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
-            status = 'approved';
-          } else if (penaltyReq && (penaltyReq.status === 'rejected' || penaltyReq.status === 'waived')) {
-            actionType = 'grace';
-            actionTitle = 'سماح (قبول عذر)';
-            deductionMinutes = 0;
-            penaltyAmount = 0;
-            status = 'waived';
-          } else if (tier?.id === 'tier_0_10' || rule?.action === 'grace') {
-            actionType = 'grace';
-            actionTitle = tier?.id === 'tier_0_10' ? 'سماح دائم باللائحة (بدون خصم)' : `سماح لائحي (المرة #${occurrenceNumber} في الفئة)`;
-            deductionMinutes = 0;
-            penaltyAmount = 0;
-            status = 'grace_allowed';
-          } else {
-            actionType = rule?.action || 'grace';
-            actionTitle = rule?.label || 'سماح';
-            deductionMinutes = rule?.deductionMinutes || 0;
-            penaltyAmount = computeLatenessFinancialAmount(deductionMinutes, emp, effectiveBranchId);
-            status = 'pending';
-          }
-
-          // Allowed grace count in this tier
-          const graceCountInTier = (tier?.penalties || []).filter((p) => p && p.action === 'grace').length;
-
-          lateEmployeesToday.push({
-            emp,
-            incId,
-            reqId,
-            shiftId: punchToday?.id || activeShiftToday?.id || '',
-            date: targetDate,
-            branchId: effectiveBranchId,
-            branchName,
-            scheduledStart: sched.start,
-            timeIn,
-            diffMinutes,
-            tier,
-            occurrenceNumber,
-            graceCountInTier,
-            rule,
-            actionType,
-            actionTitle,
-            deductionMinutes,
-            penaltyAmount,
-            status,
-            approvedPerm,
-            penaltyReq,
-            existingInc
-          });
-        });
 
         // Summary Counts
         const totalLate = lateEmployeesToday.length;
@@ -2052,19 +2329,8 @@ function Dashboard({
       })()}
 
       {/* ── 3.7 Early Exit & Overtime Approval Cards Today ── */}
-      {(() => {
-        const earlyExitRequests = (state.requests || []).filter(
-          (r) => (r.type === 'early_exit' || r.subType === 'early_exit') && (r.date === todayDate || r.status === 'pending')
-        );
-
-        const overtimeRequests = (state.requests || []).filter(
-          (r) => r.type === 'overtime' && (r.date === todayDate || r.status === 'pending')
-        );
-
-        if (earlyExitRequests.length === 0 && overtimeRequests.length === 0) return null;
-
-        return (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '16px', marginBottom: '24px' }}>
+      {(earlyExitRequests.length > 0 || overtimeRequests.length > 0) && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '16px', marginBottom: '24px' }}>
             {/* Early Exit Card */}
             {earlyExitRequests.length > 0 && (
               <div 
@@ -2269,8 +2535,7 @@ function Dashboard({
               </div>
             )}
           </div>
-        );
-      })()}
+      )}
 
       {/* ── 4. Financial Summary & Reports (Collapsible by Default) ── */}
       <div

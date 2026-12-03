@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/constants/app_colors.dart';
@@ -9,6 +10,7 @@ class HeroClockInCard extends StatelessWidget {
   final bool isOnBreak;
   final bool isOffline;
   final String activeElapsedStr;
+  final ValueListenable<String>? activeElapsedNotifier;
   final PermissionModel permissions;
   final bool isMultiBranch;
   final List<BranchModel> activeBranches;
@@ -18,13 +20,15 @@ class HeroClockInCard extends StatelessWidget {
   final VoidCallback? onClockOut;
   final VoidCallback? onTakeBreak;
   final VoidCallback? onOpenBiometrics;
+  final bool canAccessKiosk;
 
   const HeroClockInCard({
     super.key,
     required this.isShiftActive,
     this.isOnBreak = false,
     this.isOffline = false,
-    required this.activeElapsedStr,
+    this.activeElapsedStr = '00:00:00',
+    this.activeElapsedNotifier,
     required this.permissions,
     required this.isMultiBranch,
     required this.activeBranches,
@@ -34,6 +38,7 @@ class HeroClockInCard extends StatelessWidget {
     this.onClockOut,
     this.onTakeBreak,
     this.onOpenBiometrics,
+    this.canAccessKiosk = true,
   });
 
   @override
@@ -179,41 +184,68 @@ class HeroClockInCard extends StatelessWidget {
           const SizedBox(height: 14),
 
           // Message / Subtitle
-          Text(
-            isShiftActive
-                ? (isOnBreak
-                      ? 'أنت الآن في فترة استراحة (بريك) مؤقتة — الوقت المنقضي: $activeElapsedStr'
-                      : 'مدة الوردية الحالية: $activeElapsedStr')
-                : 'لبدء وردية عملك وتوثيق الحضور، يرجى التوجه لمنظومة البصمة الإلكترونية الذكية للوجه.',
-            style: TextStyle(
-              fontSize: 12.5,
-              color: isShiftActive
-                  ? (isDark ? Colors.white70 : const Color(0xFF334155))
-                  : (isDark ? Colors.grey : const Color(0xFF64748B)),
-              fontWeight: isShiftActive ? FontWeight.bold : FontWeight.normal,
-              height: 1.4,
-            ),
-          ),
+          activeElapsedNotifier != null
+              ? ValueListenableBuilder<String>(
+                  valueListenable: activeElapsedNotifier!,
+                  builder: (context, elapsed, _) {
+                    return Text(
+                      isShiftActive
+                          ? (isOnBreak
+                                ? 'أنت الآن في فترة استراحة (بريك) مؤقتة — الوقت المنقضي: $elapsed'
+                                : 'مدة الوردية الحالية: $elapsed')
+                          : 'لبدء وردية عملك وتوثيق الحضور، يرجى التوجه لمنظومة البصمة الإلكترونية الذكية للوجه.',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: isShiftActive
+                            ? (isDark
+                                  ? Colors.white70
+                                  : const Color(0xFF334155))
+                            : (isDark ? Colors.grey : const Color(0xFF64748B)),
+                        fontWeight: isShiftActive
+                            ? FontWeight.bold
+                            : FontWeight.normal,
+                        height: 1.4,
+                      ),
+                    );
+                  },
+                )
+              : Text(
+                  isShiftActive
+                      ? (isOnBreak
+                            ? 'أنت الآن في فترة استراحة (بريك) مؤقتة — الوقت المنقضي: $activeElapsedStr'
+                            : 'مدة الوردية الحالية: $activeElapsedStr')
+                      : 'لبدء وردية عملك وتوثيق الحضور، يرجى التوجه لمنظومة البصمة الإلكترونية الذكية للوجه.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: isShiftActive
+                        ? (isDark ? Colors.white70 : const Color(0xFF334155))
+                        : (isDark ? Colors.grey : const Color(0xFF64748B)),
+                    fontWeight: isShiftActive
+                        ? FontWeight.bold
+                        : FontWeight.normal,
+                    height: 1.4,
+                  ),
+                ),
 
           const SizedBox(height: 14),
 
-          // If shift is NOT active: Show direct button to Electronic Biometrics
-          if (!isShiftActive) ...[
+          // If shift is NOT active: Show direct button to Biometric Kiosk ONLY IF kiosk permission is granted
+          if (!isShiftActive && canAccessKiosk && onOpenBiometrics != null) ...[
             SizedBox(
               width: double.infinity,
               height: 48,
               child: ElevatedButton.icon(
                 onPressed: onOpenBiometrics,
                 icon: const Icon(
-                  Icons.face_rounded,
-                  size: 20,
+                  Icons.fingerprint_rounded,
+                  size: 22,
                   color: Colors.white,
                 ),
                 label: const Text(
-                  'الانتقال إلى البصمة الإلكترونية للوجه 📸',
+                  'الانتقال إلى كشك البصمة والدوام الذكي 📟',
                   style: TextStyle(
                     fontWeight: FontWeight.bold,
-                    fontSize: 13,
+                    fontSize: 13.5,
                     color: Colors.white,
                   ),
                 ),

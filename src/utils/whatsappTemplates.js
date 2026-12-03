@@ -7,9 +7,9 @@
  * - توليد كشف المرتب كـ HTML للتحويل إلى PDF
  */
 
-import { fmt, getEmpDisplayName, getEmpWhatsAppPhone } from './formatters';
-import { getResolvedWhatsAppServerUrl } from './systemUrlHelper';
-import { getRequestTypeArabicLabel } from './notificationEngine';
+import { fmt, getEmpDisplayName, getEmpWhatsAppPhone } from './formatters.js';
+import { getResolvedWhatsAppServerUrl } from './systemUrlHelper.js';
+import { getRequestTypeArabicLabel } from './notificationEngine.js';
 
 export const WHATSAPP_TEMPLATE_CATEGORIES = [
   { id: 'payslips', name: '📄 كشوفات المرتبات والمستحقات', icon: '💰' },
@@ -1294,15 +1294,34 @@ export async function sendEmployeeRequestDecisionWhatsApp({
     const detailsParts = [];
     if (request.amount || request.loanAmount || request.totalAmount) {
       const amt = request.amount || request.loanAmount || request.totalAmount;
-      detailsParts.push(`المبلغ: ${amt} ج.م`);
+      const hasAdminModifiedAmt = request.originalAmount !== undefined && request.originalAmount !== null && Math.abs(Number(request.originalAmount) - Number(amt)) > 0.01;
+      detailsParts.push(
+        hasAdminModifiedAmt
+          ? `المبلغ المعتمد: ${amt} ج.م (المقترح أصلاً: ${request.originalAmount} ج.م)`
+          : `المبلغ: ${amt} ج.م`
+      );
     }
-    if (request.days || request.leaveDays) {
-      detailsParts.push(`المدة: ${request.days || request.leaveDays} يوم`);
+    const resolvedDaysVal = request.daysCount || request.days || request.leaveDays || (request.unitType === 'days' ? request.unitValue : null);
+    if (resolvedDaysVal) {
+      const hasAdminModifiedDays = request.originalDaysCount !== undefined && Number(request.originalDaysCount) !== Number(resolvedDaysVal);
+      detailsParts.push(
+        hasAdminModifiedDays
+          ? `المدة المعتمدة: ${resolvedDaysVal} يوم (المطلوب أصلاً: ${request.originalDaysCount} يوم)`
+          : `المدة: ${resolvedDaysVal} يوم`
+      );
     }
-    if (request.duration || request.hours) {
-      detailsParts.push(`المدة: ${request.duration || request.hours} ساعة`);
+    if (request.duration || request.hours || request.hoursCount || (request.unitType === 'hours' && request.unitValue)) {
+      const curHrs = request.hoursCount || request.hours || request.duration || request.unitValue;
+      const hasAdminModifiedHrs = request.originalHours !== undefined && Number(request.originalHours) !== Number(curHrs);
+      detailsParts.push(
+        hasAdminModifiedHrs
+          ? `المدة المعتمدة: ${curHrs} ساعة (المطلوب أصلاً: ${request.originalHours} س)`
+          : `المدة: ${curHrs} ساعة`
+      );
     }
-    if (request.startDate || request.date) {
+    if (request.startDate && request.endDate && request.endDate !== request.startDate) {
+      detailsParts.push(`الفترة: ${request.startDate} إلى ${request.endDate}`);
+    } else if (request.startDate || request.date) {
       detailsParts.push(`التاريخ: ${request.startDate || request.date}`);
     }
     if (request.reason && typeof request.reason === 'string' && request.reason.length < 80) {

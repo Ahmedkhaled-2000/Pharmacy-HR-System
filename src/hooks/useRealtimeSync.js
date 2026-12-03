@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   STORAGE_KEY,
   apiFetchSettings,
@@ -17,20 +17,31 @@ import {
   pullDeltaSync
 } from '../utils/syncEngine';
 import {
-  smartMergeStates
+  smartMergeStates,
+  applySafeEntityShiftChange
 } from '../utils/stateMerger';
 import {
   normalizeState,
   nowTimeStr,
   shouldShowRequestToBranch
 } from '../utils/formatters';
+import {
+  PENALTY_TERMINAL_STATUS_SET,
+  compareDecisionAuthority,
+  getDecisionTimestampMs,
+  isIncidentActivelyWaived,
+  isShiftActivelyWaived
+} from '../utils/penaltyDecisionHelpers';
 import { clearAllRequestsLocal } from '../utils/localDatabase';
 import {
   listenToLiveBroadcasts,
   listenToConnectionChanges,
   saveStateLocally,
   syncNow,
-  clearLocalDatabase
+  clearLocalDatabase,
+  fetchLiveAttendanceSnapshot,
+  mergeLiveAttendanceIntoState,
+  clearActiveETags
 } from '../utils/offlineSync';
 import {
   syncAllEmployeesPermissionsAndLateness
@@ -66,6 +77,10 @@ export function useRealtimeSync(props = {}) {
   const isInitialLoadDoneRef = useRef(false);
   const knownRequestIdsRef = useRef(new Set());
   const isMountedRef = useRef(true);
+  const authRoleRef = useRef(authRole);
+  const showToastRef = useRef(showToast);
+  authRoleRef.current = authRole;
+  showToastRef.current = showToast;
 
   // 1. معالجة البيانات القادمة من السحابة أو التبويبات الأخرى
   const applyRemoteData = (remoteData) => {
@@ -78,6 +93,18 @@ export function useRealtimeSync(props = {}) {
       return;
     }
     if (!parsed || typeof parsed !== 'object') return;
+    try {
+      const rawPreSnap = localStorage.getItem('app_deleted_ids_snapshot');
+      if (rawPreSnap) {
+        const snapIds = JSON.parse(rawPreSnap);
+        if (Array.isArray(snapIds) && snapIds.length > 0) {
+          parsed = {
+            ...parsed,
+            _deletedIds: Array.from(new Set([...(parsed._deletedIds || []), ...snapIds])).slice(-25000)
+          };
+        }
+      }
+    } catch { }
     const normalized = normalizeState(parsed);
 
     // التحقق من حدوث تصفير شامل لقاعدة البيانات (Factory Reset) أو إبطال فوري للجلسات
@@ -284,149 +311,167 @@ export function useRealtimeSync(props = {}) {
       }
     }
 
-    setState((prev) => {
-      setLastSyncTime(nowTimeStr());
-      // دمج ذكي دائم بين الحالة المحلية والحالة السحابية لحماية الموظفين والطلبات من المسح العرضي
-      const merged = normalizeState(smartMergeStates(prev, normalized));
+    React.startTransition(() => {
+      setState((prev) => {
+        setLastSyncTime(nowTimeStr());
+        // دمج ذكي دائم بين الحالة المحلية والحالة السحابية لحماية الموظفين والطلبات من المسح العرضي
+        const merged = normalizeState(smartMergeStates(prev, normalized));
 
-      // 🛡️ تجميع شواهد القبور _deletedIds لضمان عدم إحياء أي كيان تم حذفه على السيرفر أو جهاز آخر
-      const allDeletedIds = new Set([
-        ...(merged._deletedIds || []),
-        ...(prev._deletedIds || []),
-        ...(normalized._deletedIds || [])
-      ]);
-      try {
-        const rawSnap = localStorage.getItem('app_deleted_ids_snapshot');
-        if (rawSnap) {
-          JSON.parse(rawSnap).forEach(id => allDeletedIds.add(String(id)));
-        }
-      } catch { }
+        // 🛡️ تجميع شواهد القبور _deletedIds لضمان عدم إحياء أي كيان تم حذفه على السيرفر أو جهاز آخر
+        const allDeletedIds = new Set([
+          ...(merged._deletedIds || []),
+          ...(prev._deletedIds || []),
+          ...(normalized._deletedIds || [])
+        ]);
+        try {
+          const rawSnap = localStorage.getItem('app_deleted_ids_snapshot');
+          if (rawSnap) {
+            JSON.parse(rawSnap).forEach(id => allDeletedIds.add(String(id)));
+          }
+        } catch { }
 
-      // 🛡️ حماية الورديات المستعادة صراحة من شواهد القبور المتراكمة محلياً
-      for (const del of Array.from(allDeletedIds)) {
-        if (del.startsWith('shift_restored_') || del.includes('107_medina') || del.includes('1789231413527_medina')) {
-          allDeletedIds.delete(del);
-        }
-      }
-
-      // تأمين أولوية الموظفين المضافين أو المحدثين محلياً حديثاً (خلال آخر 120 ثانية) من ارتداد الكاش السحابي
-      const now = Date.now();
-      const localRecentEmps = (prev.employees || []).filter(e => {
-        if (!e) return false;
-        const eId = String(e.id || '');
-        const eCode = String(e.code || '').trim().toLowerCase();
-        if (allDeletedIds.has(eId) || (eCode && allDeletedIds.has(eCode)) || e._isDeleted || e.isDeleted || e.status === 'deleted') {
-          return false;
-        }
-        const eTime = new Date(e.updatedAt || e.createdAt || 0).getTime();
-        return (now - eTime) < 120000;
-      });
-
-      if (localRecentEmps.length > 0) {
-        const remoteEmpIds = new Set((merged.employees || []).map(e => String(e.id)));
-        const remoteEmpCodes = new Set((merged.employees || []).map(e => String(e.code || '').trim().toLowerCase()).filter(Boolean));
-        const missingEmps = [];
-
-        for (const le of localRecentEmps) {
-          const leId = String(le.id);
-          const leCode = String(le.code || '').trim().toLowerCase();
-          if (allDeletedIds.has(leId) || (leCode && allDeletedIds.has(leCode))) continue;
-          const exists = remoteEmpIds.has(leId) || (leCode && remoteEmpCodes.has(leCode));
-          if (!exists) {
-            missingEmps.push(le);
+        // 🛡️ حماية الورديات المستعادة صراحة من شواهد القبور المتراكمة محلياً
+        for (const del of Array.from(allDeletedIds)) {
+          if (del.startsWith('shift_restored_') || del.includes('107_medina') || del.includes('1789231413527_medina')) {
+            allDeletedIds.delete(del);
           }
         }
 
-        if (missingEmps.length > 0) {
-          merged.employees = [...(merged.employees || []), ...missingEmps];
-        }
-      }
-
-      // 🛡️ حماية الورديات والخصومات والجداول والطلبات المحدثة محلياً حديثاً من ارتداد الكاش مع منع إحياء المحذوفات
-      const preserveRecentEntities = (localList, remoteList, idField = 'id') => {
-        if (!Array.isArray(localList) || localList.length === 0) return remoteList || [];
-        const recents = localList.filter(item => {
-          if (!item) return false;
-          const itemId = String(item?.[idField] || '');
-          if (!itemId || allDeletedIds.has(itemId) || item._isDeleted || item.isDeleted || item.status === 'deleted') {
+        // تأمين أولوية الموظفين المضافين أو المحدثين محلياً حديثاً (خلال آخر 120 ثانية) من ارتداد الكاش السحابي
+        const now = Date.now();
+        const localRecentEmps = (prev.employees || []).filter(e => {
+          if (!e) return false;
+          const eId = String(e.id || '');
+          const eCode = String(e.code || '').trim().toLowerCase();
+          if (allDeletedIds.has(eId) || (eCode && allDeletedIds.has(eCode)) || e._isDeleted || e.isDeleted || e.status === 'deleted') {
             return false;
           }
-          const t = new Date(item.updatedAt || item.approvedAt || item.rejectedAt || item.branchApprovedAt || item.branchRejectedAt || item.decided_at || item.createdAt || item.editedAt || 0).getTime();
-          return (now - t) < 180000; // نافذة أمان 3 دقائق للتحديثات المحلية
+          const eTime = new Date(e.updatedAt || e.createdAt || 0).getTime();
+          return (now - eTime) < 120000;
         });
-        if (recents.length === 0) return remoteList || [];
 
-        const remoteMap = new Map((remoteList || []).map(r => [String(r?.[idField] || ''), r]));
-        const res = [...(remoteList || [])];
-        const resIndexMap = new Map(res.map((r, i) => [String(r?.[idField] || ''), i]));
+        if (localRecentEmps.length > 0) {
+          const remoteEmpIds = new Set((merged.employees || []).map(e => String(e.id)));
+          const remoteEmpCodes = new Set((merged.employees || []).map(e => String(e.code || '').trim().toLowerCase()).filter(Boolean));
+          const missingEmps = [];
 
-        const TERMINAL_STATUSES = new Set(['approved', 'rejected', 'paid', 'partial', 'cancelled', 'completed', 'waived']);
-
-        for (const loc of recents) {
-          const locId = String(loc?.[idField] || '');
-          if (!locId || allDeletedIds.has(locId)) continue;
-          if (!remoteMap.has(locId)) {
-            res.unshift(loc);
-          } else {
-            const rem = remoteMap.get(locId);
-            const remTime = new Date(rem?.updatedAt || rem?.approvedAt || rem?.rejectedAt || rem?.branchApprovedAt || rem?.branchRejectedAt || rem?.decided_at || rem?.createdAt || rem?.editedAt || 0).getTime();
-            const locTime = new Date(loc?.updatedAt || loc?.approvedAt || loc?.rejectedAt || loc?.branchApprovedAt || loc?.branchRejectedAt || loc?.decided_at || loc?.createdAt || loc?.editedAt || 0).getTime();
-
-            // 🛡️ حصانة القرارات الباتة (Terminal Status Immunity):
-            // القرار المحلي المعتمد أو المرفوض يحظى بحصانة قطعية من الارتداد لحالة معلقة بسبب كاش سحابي متأخر
-            const isLocTerminal = TERMINAL_STATUSES.has(String(loc.status || '').toLowerCase()) || loc.adminApproved === true;
-            const isRemTerminal = TERMINAL_STATUSES.has(String(rem.status || '').toLowerCase()) || rem.adminApproved === true;
-
-            const hasLocBranch = Boolean(loc.branchApproved || loc.branchRejected || loc.branchDecision === 'approved' || loc.branchDecision === 'rejected');
-            const hasRemBranch = Boolean(rem.branchApproved || rem.branchRejected || rem.branchDecision === 'approved' || rem.branchDecision === 'rejected');
-
-            const shouldLocalWin = (isLocTerminal && !isRemTerminal) ||
-              (hasLocBranch && !hasRemBranch && !isRemTerminal) ||
-              (locTime > remTime);
-            if (shouldLocalWin) {
-              const idx = resIndexMap.get(locId);
-              if (idx !== undefined && idx >= 0) res[idx] = loc;
+          for (const le of localRecentEmps) {
+            const leId = String(le.id);
+            const leCode = String(le.code || '').trim().toLowerCase();
+            if (allDeletedIds.has(leId) || (leCode && allDeletedIds.has(leCode))) continue;
+            const exists = remoteEmpIds.has(leId) || (leCode && remoteEmpCodes.has(leCode));
+            if (!exists) {
+              missingEmps.push(le);
             }
           }
+
+          if (missingEmps.length > 0) {
+            merged.employees = [...(merged.employees || []), ...missingEmps];
+          }
         }
-        return res;
-      };
 
-      merged.shifts = preserveRecentEntities(prev.shifts, merged.shifts, 'id');
-      merged.rosters = preserveRecentEntities(prev.rosters, merged.rosters, 'id');
-      merged.requests = preserveRecentEntities(prev.requests, merged.requests, 'id');
-      merged.leaveRequests = preserveRecentEntities(prev.leaveRequests, merged.leaveRequests, 'id');
-      merged.loans = preserveRecentEntities(prev.loans, merged.loans, 'id');
-      merged.shiftSwaps = preserveRecentEntities(prev.shiftSwaps, merged.shiftSwaps, 'id');
-      merged.resignationRequests = preserveRecentEntities(prev.resignationRequests, merged.resignationRequests, 'id');
-      if (Array.isArray(prev.permissionRequests) || Array.isArray(merged.permissionRequests)) {
-        merged.permissionRequests = preserveRecentEntities(prev.permissionRequests, merged.permissionRequests, 'id');
-      }
-      merged.adjustments = preserveRecentEntities(prev.adjustments, merged.adjustments, 'id');
+        // 🛡️ حماية الورديات والخصومات والجداول والطلبات المحدثة محلياً حديثاً من ارتداد الكاش مع منع إحياء المحذوفات
+        const preserveRecentEntities = (localList, remoteList, idField = 'id') => {
+          if (!Array.isArray(localList) || localList.length === 0) return remoteList || [];
+          const recents = localList.filter(item => {
+            if (!item) return false;
+            const itemId = String(item?.[idField] || '');
+            if (!itemId || allDeletedIds.has(itemId) || item._isDeleted || item.isDeleted || item.status === 'deleted') {
+              return false;
+            }
+            const isTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(item.status || '').toLowerCase()) || item.adminApproved === true || item.latePenaltyWaived === true || item.latePenaltyExempt === true || item.isCancelled === true || item.isReactivated === true || Number(item.decisionRevision || 0) > 0;
+            if (isTerminal) return true;
+            const t = getDecisionTimestampMs(item);
+            return (now - t) < 300000; // نافذة أمان 5 دقائق للتحديثات المحلية
+          });
+          if (recents.length === 0) return remoteList || [];
 
-      // 🛡️ الحفاظ على شواهد القبور _deletedIds من المسح العرضي
-      merged._deletedIds = Array.from(allDeletedIds).slice(-25000);
+          const remoteMap = new Map((remoteList || []).map(r => [String(r?.[idField] || ''), r]));
+          const res = [...(remoteList || [])];
+          const resIndexMap = new Map(res.map((r, i) => [String(r?.[idField] || ''), i]));
 
-      // حفظ الحالة المدمجة النظيفة في IndexedDB فوراً
-      saveStateLocally(merged).catch(() => { });
+          for (const loc of recents) {
+            const locId = String(loc?.[idField] || '');
+            if (!locId || allDeletedIds.has(locId)) continue;
+            if (!remoteMap.has(locId)) {
+              res.unshift(loc);
+            } else {
+              const rem = remoteMap.get(locId);
+              const auth = compareDecisionAuthority(loc, rem);
+              let shouldLocalWin = false;
 
-      // تحديث بيانات الموظف المسجل حالياً إذا طرأت تغييرات
-      setCurrentEmpUser((prevEmp) => {
-        if (!prevEmp) return prevEmp;
-        const fresh = (merged.employees || []).find(
-          (e) => e && (e.id === prevEmp.id || (prevEmp.code && e.code === prevEmp.code))
-        );
-        return fresh || prevEmp;
+              if (auth.reason === 'revision') {
+                shouldLocalWin = auth.winner === 'local';
+              } else {
+                const remTime = getDecisionTimestampMs(rem);
+                const locTime = getDecisionTimestampMs(loc);
+
+                const hasLocBranch = Boolean(loc.branchApproved || loc.branchRejected || loc.branchDecision === 'approved' || loc.branchDecision === 'rejected');
+                const hasRemBranch = Boolean(rem.branchApproved || rem.branchRejected || rem.branchDecision === 'approved' || rem.branchDecision === 'rejected');
+                const isLocTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(loc.status || '').toLowerCase()) || loc.adminApproved === true || loc.latePenaltyWaived === true || loc.latePenaltyExempt === true || loc.isCancelled === true;
+                const isRemTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(rem.status || '').toLowerCase()) || rem.adminApproved === true || rem.latePenaltyWaived === true || rem.latePenaltyExempt === true || rem.isCancelled === true;
+
+                const hasLocWaiver = isIncidentActivelyWaived(loc) || isShiftActivelyWaived(loc);
+                const hasRemWaiver = isIncidentActivelyWaived(rem) || isShiftActivelyWaived(rem);
+                const isLocReactivated = Boolean(loc.isReactivated === true && !hasLocWaiver && locTime >= remTime);
+                const isRemReactivated = Boolean(rem.isReactivated === true && !hasRemWaiver && remTime > locTime);
+
+                shouldLocalWin = isLocReactivated ? true : (
+                  isRemReactivated ? false : (
+                    (hasLocWaiver && !hasRemWaiver && locTime >= remTime) ||
+                    (isLocTerminal && !isRemTerminal) ||
+                    (hasLocBranch && !hasRemBranch && !isRemTerminal) ||
+                    (locTime > remTime)
+                  )
+                );
+              }
+
+              if (shouldLocalWin) {
+                const idx = resIndexMap.get(locId);
+                if (idx !== undefined && idx >= 0) res[idx] = loc;
+              }
+            }
+          }
+          return res;
+        };
+
+        merged.shifts = preserveRecentEntities(prev.shifts, merged.shifts, 'id');
+        merged.lateIncidents = preserveRecentEntities(prev.lateIncidents, merged.lateIncidents, 'id');
+        merged.rosters = preserveRecentEntities(prev.rosters, merged.rosters, 'id');
+        merged.requests = preserveRecentEntities(prev.requests, merged.requests, 'id');
+        merged.leaveRequests = preserveRecentEntities(prev.leaveRequests, merged.leaveRequests, 'id');
+        merged.loans = preserveRecentEntities(prev.loans, merged.loans, 'id');
+        merged.shiftSwaps = preserveRecentEntities(prev.shiftSwaps, merged.shiftSwaps, 'id');
+        merged.resignationRequests = preserveRecentEntities(prev.resignationRequests, merged.resignationRequests, 'id');
+        if (Array.isArray(prev.permissionRequests) || Array.isArray(merged.permissionRequests)) {
+          merged.permissionRequests = preserveRecentEntities(prev.permissionRequests, merged.permissionRequests, 'id');
+        }
+        merged.adjustments = preserveRecentEntities(prev.adjustments, merged.adjustments, 'id');
+
+        // 🛡️ الحفاظ على شواهد القبور _deletedIds من المسح العرضي
+        merged._deletedIds = Array.from(allDeletedIds).slice(-25000);
+
+        // حفظ الحالة المدمجة النظيفة في IndexedDB فوراً
+        saveStateLocally(merged).catch(() => { });
+
+        // تحديث بيانات الموظف المسجل حالياً إذا طرأت تغييرات
+        setCurrentEmpUser((prevEmp) => {
+          if (!prevEmp) return prevEmp;
+          const fresh = (merged.employees || []).find(
+            (e) => e && (e.id === prevEmp.id || (prevEmp.code && e.code === prevEmp.code))
+          );
+          return fresh || prevEmp;
+        });
+
+        // تحديث بيانات الفرع المسجل حالياً
+        setCurrentBranch((prevBranch) => {
+          if (!prevBranch) return prevBranch;
+          const fresh = (merged.branches || []).find((b) => b && b.id === prevBranch.id);
+          return fresh || prevBranch;
+        });
+
+        return merged;
       });
-
-      // تحديث بيانات الفرع المسجل حالياً
-      setCurrentBranch((prevBranch) => {
-        if (!prevBranch) return prevBranch;
-        const fresh = (merged.branches || []).find((b) => b && b.id === prevBranch.id);
-        return fresh || prevBranch;
-      });
-
-      return merged;
     });
   };
 
@@ -459,12 +504,47 @@ export function useRealtimeSync(props = {}) {
 
   // 3. مستمع التدفق السحابي المباشر (SSE) + البث المحلي (0ms Broadcast) + الاستطلاع المتكيف
   useEffect(() => {
+    const isIsolatedSystemRoute =
+      typeof window !== 'undefined' &&
+      (window.location.pathname.startsWith('/developer') || window.location.pathname.startsWith('/register')) &&
+      localStorage.getItem('app_is_impersonating') !== 'true';
+
+    if (isIsolatedSystemRoute) {
+      isMountedRef.current = false;
+      return () => {};
+    }
+
     isMountedRef.current = true;
     let lastKnownVersion = -1;
+    let lastAppliedVersion = 0;
     let lastKnownUpdatedAt = '';
     let isPolling = false;
+    let isLiveRefreshing = false;
     let pollFailures = 0;
     let timerId = null;
+
+    // 🚀 جلب فوري لخفة الحضور الحي (< 25KB) لتحديث الداشبورد خلال أجزاء من الثانية حتى على شبكات الهواتف البطيئة
+    const refreshLiveAttendance = async (targetDate = '') => {
+      if (isLiveRefreshing || !isMountedRef.current) return null;
+      isLiveRefreshing = true;
+      try {
+        const snap = await fetchLiveAttendanceSnapshot(targetDate, { timeout: 6000, isBackground: true });
+        if (snap && snap.success && isMountedRef.current) {
+          setState((prev) => {
+            if (!prev) return prev;
+            const merged = mergeLiveAttendanceIntoState(prev, snap);
+            saveStateLocally(merged).catch(() => { });
+            return merged;
+          });
+          setLastSyncTime(nowTimeStr());
+          setIsOffline(false);
+          return snap;
+        }
+      } catch { } finally {
+        isLiveRefreshing = false;
+      }
+      return null;
+    };
 
     const poll = async () => {
       if (isPolling || !isMountedRef.current) return;
@@ -475,28 +555,47 @@ export function useRealtimeSync(props = {}) {
         const currentUpdated = versionRes?.updated_at || '';
 
         const isInitial = (lastKnownVersion === -1);
+        const versionBehind = currentVer > 0 && currentVer > lastAppliedVersion;
         const hasChanged =
           isInitial ||
+          versionBehind ||
           (currentVer > 0 && currentVer !== lastKnownVersion) ||
           (currentUpdated && currentUpdated !== lastKnownUpdatedAt);
 
-        lastKnownVersion = currentVer;
         lastKnownUpdatedAt = currentUpdated;
         pollFailures = 0; // نجاح الاتصال -> تصفير الفشل فوراً
         setIsOffline(false);
 
         if (hasChanged) {
-          // جلب التغييرات التزايدية الخفيفة أولاً
+          // جلب الحضور الحي + التغييرات التزايدية الخفيفة فوراً بالتوازي لضمان عدم تأخر البصمات
+          refreshLiveAttendance().catch(() => { });
           pullDeltaSync(currentBranch?.id).catch(() => { });
 
-          const remoteData = await apiFetchSettings(STORAGE_KEY, { timeout: 30000, useETag: true, isBackground: true });
-          if (remoteData && !remoteData.notModified) {
-            applyRemoteData(remoteData);
+          let remoteData = await apiFetchSettings(STORAGE_KEY, { timeout: 35000, useETag: true, isBackground: true });
+          // حماية من الرد الزائف بـ 304 عندما يكون إصدار الخادم أعلى مما طُبق فعلياً على الواجهة
+          if (remoteData?.notModified && versionBehind && lastAppliedVersion > 0) {
+            clearActiveETags('settings');
+            remoteData = await apiFetchSettings(STORAGE_KEY, { timeout: 35000, useETag: false, isBackground: true });
           }
+
+          if (remoteData && !remoteData.notModified) {
+            lastKnownVersion = currentVer;
+            if (currentVer > 0) lastAppliedVersion = currentVer;
+            applyRemoteData(remoteData);
+          } else if (remoteData?.notModified) {
+            lastKnownVersion = currentVer;
+            if (currentVer > 0 && lastAppliedVersion === 0) lastAppliedVersion = currentVer;
+          } else {
+            // فشل أو انقطاع في تنزيل الحالة الكاملة: نبقي الإصدار قابلاً لإعادة المحاولة بالدورة التالية
+            pollFailures++;
+          }
+        } else {
+          lastKnownVersion = currentVer;
         }
       } catch (err) {
         pollFailures++;
-        // خطأ صامت في استطلاع الخلفية مع تفعيل التراجع الأسي
+        // خطأ صامت مع تحديث الحضور الحي كشبكة أمان
+        refreshLiveAttendance().catch(() => { });
       } finally {
         isPolling = false;
       }
@@ -522,7 +621,11 @@ export function useRealtimeSync(props = {}) {
       }, delay);
     };
 
-    scheduleNextPoll(100);
+    const liveBootTimer = setTimeout(() => {
+      refreshLiveAttendance();
+    }, 250);
+    // تأخير بسيط (2200ms) لأول poll لتجنب تصادمه مع smartLoadState عند الإقلاع
+    scheduleNextPoll(2200);
 
     // ب) Real-Time Server-Sent Events (SSE) Stream
     const eventSource = apiCreateEventSource(STORAGE_KEY, () => {
@@ -560,47 +663,64 @@ export function useRealtimeSync(props = {}) {
       if (!incomingReq || !incomingReq.id) return;
 
       const reqIdStr = String(incomingReq.id);
+      const rawIdStr = reqIdStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
       console.log('⚡ [RealtimeSync] معالجة طلب/رد فوري عبر الـ WebSockets:', reqIdStr, incomingReq.status || '');
 
-      setState((prev) => {
-        if (!prev) return prev;
-        const existingReqs = Array.isArray(prev.requests) ? prev.requests : [];
-        const exists = existingReqs.some((r) => r && String(r.id) === reqIdStr);
+      React.startTransition(() => {
+        setState((prev) => {
+          if (!prev) return prev;
+          const existingReqs = Array.isArray(prev.requests) ? prev.requests : [];
+          const isMatch = (r) => r && (String(r.id) === reqIdStr || (rawIdStr && String(r.id).replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '') === rawIdStr));
+          const exists = existingReqs.some(isMatch);
 
-        // تحديث الطلب القائم بحالته الجديدة فورياً أو إدراجه كطلب جديد
-        const updatedReqs = exists
-          ? existingReqs.map((r) => String(r.id) === reqIdStr ? { ...r, ...incomingReq } : r)
-          : [incomingReq, ...existingReqs];
+          // تحديث الطلب القائم بحالته الجديدة فورياً مع حماية القرارات الباتة ومقارنة الرتب
+          const mergeReqSafely = (prevItem) => {
+            const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(prevItem.status || '').toLowerCase()) || prevItem.adminApproved === true || prevItem.isCancelled === true || prevItem.waived === true;
+            const incIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(incomingReq.status || '').toLowerCase()) || incomingReq.adminApproved === true || incomingReq.isCancelled === true || incomingReq.waived === true;
+            if (prevIsTerminal && !incIsTerminal) {
+              return { ...incomingReq, ...prevItem, status: prevItem.status, adminApproved: prevItem.adminApproved };
+            }
+            if (prevIsTerminal && incIsTerminal) {
+              const auth = compareDecisionAuthority(prevItem, incomingReq);
+              if (auth.winner === 'local') return prevItem;
+            }
+            return { ...prevItem, ...incomingReq };
+          };
 
-        // تحديث مصفوفات الطلبات التخصصية (الإجازات، السلف، الأذونات، التبديلات) مع الإضافة التلقائية للطلبات الجديدة
-        const updateOrAppendSpecialty = (list, matchTypeFn) => {
-          const arr = Array.isArray(list) ? list : [];
-          const itemExists = arr.some((item) => item && String(item.id) === reqIdStr);
-          if (itemExists) {
-            return arr.map((item) => (item && String(item.id) === reqIdStr ? { ...item, ...incomingReq } : item));
+          const updatedReqs = exists
+            ? existingReqs.map((r) => (isMatch(r) ? mergeReqSafely(r) : r))
+            : [incomingReq, ...existingReqs];
+
+          // تحديث مصفوفات الطلبات التخصصية (الإجازات، السلف، الأذونات، التبديلات) مع الإضافة التلقائية للطلبات الجديدة
+          const updateOrAppendSpecialty = (list, matchTypeFn) => {
+            const arr = Array.isArray(list) ? list : [];
+            const itemExists = arr.some(isMatch);
+            if (itemExists) {
+              return arr.map((item) => (isMatch(item) ? mergeReqSafely(item) : item));
+            }
+            if (matchTypeFn && matchTypeFn(incomingReq)) {
+              return [incomingReq, ...arr];
+            }
+            return arr;
+          };
+
+          let updatedNotifs = Array.isArray(prev.notifications) ? prev.notifications : [];
+          if (incomingNotif && incomingNotif.id) {
+            updatedNotifs = [incomingNotif, ...updatedNotifs.filter((n) => n && String(n.id) !== String(incomingNotif.id))].slice(0, 300);
           }
-          if (matchTypeFn && matchTypeFn(incomingReq)) {
-            return [incomingReq, ...arr];
-          }
-          return arr;
-        };
 
-        let updatedNotifs = Array.isArray(prev.notifications) ? prev.notifications : [];
-        if (incomingNotif && incomingNotif.id) {
-          updatedNotifs = [incomingNotif, ...updatedNotifs.filter((n) => n && String(n.id) !== String(incomingNotif.id))].slice(0, 300);
-        }
-
-        return {
-          ...prev,
-          requests: updatedReqs,
-          leaveRequests: updateOrAppendSpecialty(prev.leaveRequests, (r) => r.type === 'leave' || r.type === 'leave_request' || Boolean(r.leaveType)),
-          loans: updateOrAppendSpecialty(prev.loans, (r) => r.type === 'loan' || r.type === 'advance' || r.type === 'meds' || Boolean(r.installmentAmount || r.loanAmount)),
-          shiftSwaps: updateOrAppendSpecialty(prev.shiftSwaps, (r) => r.type === 'swap' || r.type === 'shift_swap'),
-          permissionRequests: updateOrAppendSpecialty(prev.permissionRequests, (r) => r.type === 'permission' || r.type === 'permission_request'),
-          resignationRequests: updateOrAppendSpecialty(prev.resignationRequests, (r) => r.type === 'resignation' || r.type === 'resignation_request'),
-          notifications: updatedNotifs,
-          _requestsUpdatedAt: new Date().toISOString()
-        };
+          return {
+            ...prev,
+            requests: updatedReqs,
+            leaveRequests: updateOrAppendSpecialty(prev.leaveRequests, (r) => r.type === 'leave' || r.type === 'leave_request' || Boolean(r.leaveType)),
+            loans: updateOrAppendSpecialty(prev.loans, (r) => r.type === 'loan' || r.type === 'advance' || r.type === 'meds' || Boolean(r.installmentAmount || r.loanAmount)),
+            shiftSwaps: updateOrAppendSpecialty(prev.shiftSwaps, (r) => r.type === 'swap' || r.type === 'shift_swap'),
+            permissionRequests: updateOrAppendSpecialty(prev.permissionRequests, (r) => r.type === 'permission' || r.type === 'permission_request'),
+            resignationRequests: updateOrAppendSpecialty(prev.resignationRequests, (r) => r.type === 'resignation' || r.type === 'resignation_request'),
+            notifications: updatedNotifs,
+            _requestsUpdatedAt: new Date().toISOString()
+          };
+        });
       });
     };
 
@@ -614,16 +734,18 @@ export function useRealtimeSync(props = {}) {
         clearAllRequestsLocal().catch(() => { });
         const nowIso = purgePayload?.clearedAt || new Date().toISOString();
         try { localStorage.setItem('app_requests_cleared_at', nowIso); } catch { }
-        setState((prev) => ({
-          ...prev,
-          requests: [],
-          leaveRequests: [],
-          shiftSwaps: [],
-          resignationRequests: [],
-          permissionRequests: [],
-          notifications: (prev.notifications || []).filter((n) => !n.requestId && !String(n.id || '').startsWith('req_')),
-          _requestsClearedAt: nowIso
-        }));
+        React.startTransition(() => {
+          setState((prev) => ({
+            ...prev,
+            requests: [],
+            leaveRequests: [],
+            shiftSwaps: [],
+            resignationRequests: [],
+            permissionRequests: [],
+            notifications: (prev.notifications || []).filter((n) => !n.requestId && !String(n.id || '').startsWith('req_')),
+            _requestsClearedAt: nowIso
+          }));
+        });
       }
     );
 
@@ -643,226 +765,386 @@ export function useRealtimeSync(props = {}) {
         }));
       }
 
-      setState((prev) => {
-        if (!prev) return prev;
+      React.startTransition(() => {
+        setState((prev) => {
+          if (!prev) return prev;
 
-        switch (entityType) {
-          case 'employee':
-          case 'employees': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, employees: Array.isArray(data) ? [...data] : prev.employees, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.employees) ? [...prev.employees] : [];
-            const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
-            if (action === 'delete') {
-              return {
-                ...prev,
-                employees: list.filter((e) => e && String(e.id) !== targetId && String(e.code) !== targetId),
-                _lastDeltaSyncAt: nowIso
-              };
-            }
-            const idx = list.findIndex((e) => e && (String(e.id) === targetId || (data?.code && String(e.code) === String(data.code))));
-            if (idx >= 0) {
-              list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
-            } else if (data) {
-              list.unshift({ ...data, updatedAt: nowIso });
-            }
-            return { ...prev, employees: list, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'shift':
-          case 'shifts': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, shifts: Array.isArray(data) ? [...data] : prev.shifts, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.shifts) ? [...prev.shifts] : [];
-            const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
-            if (action === 'delete') {
-              return {
-                ...prev,
-                shifts: list.filter((s) => s && String(s.id) !== targetId),
-                _lastDeltaSyncAt: nowIso
-              };
-            }
-            const idx = list.findIndex((s) => s && String(s.id) === targetId);
-            if (idx >= 0) {
-              list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
-            } else if (data) {
-              list.unshift({ ...data, updatedAt: nowIso });
-            }
-            return { ...prev, shifts: list, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'activeShift':
-          case 'activeShifts': {
-            const active = { ...(prev.activeShifts || {}) };
-            if (action === 'delete' || !data) {
-              delete active[entityId];
-            } else if (entityId === 'all') {
-              return { ...prev, activeShifts: { ...data }, _lastDeltaSyncAt: nowIso };
-            } else {
-              active[entityId] = { ...(active[entityId] || {}), ...data };
-            }
-            return { ...prev, activeShifts: active, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'roster':
-          case 'rosters': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, rosters: Array.isArray(data) ? [...data] : prev.rosters, _lastDeltaSyncAt: nowIso };
-            }
-            if (Array.isArray(prev.rosters)) {
-              const list = [...prev.rosters];
+          switch (entityType) {
+            case 'employee':
+            case 'employees': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, employees: Array.isArray(data) ? [...data] : prev.employees, _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev.employees) ? [...prev.employees] : [];
               const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
               if (action === 'delete') {
-                return { ...prev, rosters: list.filter((r) => r && String(r.id) !== targetId), _lastDeltaSyncAt: nowIso };
+                return {
+                  ...prev,
+                  employees: list.filter((e) => e && String(e.id) !== targetId && String(e.code) !== targetId),
+                  _lastDeltaSyncAt: nowIso
+                };
               }
-              const idx = list.findIndex((r) => r && String(r.id) === targetId);
+              const idx = list.findIndex((e) => e && (String(e.id) === targetId || (data?.code && String(e.code) === String(data.code))));
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+              } else if (data) {
+                list.unshift({ ...data, updatedAt: nowIso });
+              }
+              return { ...prev, employees: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'shift':
+            case 'shifts':
+            case 'activeShift':
+            case 'activeShifts': {
+              return applySafeEntityShiftChange(prev, { entityType, entityId, data, action, timestamp: nowIso });
+            }
+
+            case 'lateIncident':
+            case 'lateIncidents': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, lateIncidents: Array.isArray(data) ? [...data] : prev.lateIncidents, _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev.lateIncidents) ? [...prev.lateIncidents] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              if (action === 'delete') {
+                return {
+                  ...prev,
+                  lateIncidents: list.filter((i) => i && String(i.id) !== targetId),
+                  _lastDeltaSyncAt: nowIso
+                };
+              }
+              const idx = list.findIndex((i) => i && String(i.id) === targetId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+              } else if (data) {
+                list.unshift({ ...data, updatedAt: nowIso });
+              }
+              return { ...prev, lateIncidents: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'roster':
+            case 'rosters': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, rosters: Array.isArray(data) ? [...data] : prev.rosters, _lastDeltaSyncAt: nowIso };
+              }
+              if (Array.isArray(prev.rosters)) {
+                const list = [...prev.rosters];
+                const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+                if (action === 'delete') {
+                  return { ...prev, rosters: list.filter((r) => r && String(r.id) !== targetId), _lastDeltaSyncAt: nowIso };
+                }
+                const idx = list.findIndex((r) => r && String(r.id) === targetId);
+                if (idx >= 0) {
+                  list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+                } else if (data) {
+                  list.push({ ...data, updatedAt: nowIso });
+                }
+                return { ...prev, rosters: list, _lastDeltaSyncAt: nowIso };
+              } else if (typeof prev.rosters === 'object') {
+                return {
+                  ...prev,
+                  rosters: { ...prev.rosters, ...(entityId === 'active' ? data : { [entityId]: data }) },
+                  _lastDeltaSyncAt: nowIso
+                };
+              }
+              return prev;
+            }
+
+            case 'request':
+            case 'requests': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                const incomingList = Array.isArray(data) ? data : [];
+                const prevMap = new Map((prev.requests || []).filter(r => r && r.id).map(r => [String(r.id), r]));
+                const mergedRequests = incomingList.map(inR => {
+                  if (!inR || !inR.id) return inR;
+                  const prevR = prevMap.get(String(inR.id));
+                  if (!prevR) return inR;
+
+                  const prevStatus = String(prevR.status || '').toLowerCase();
+                  const inStatus = String(inR.status || '').toLowerCase();
+                  const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(prevStatus) || prevR.adminApproved === true || prevR.isCancelled === true || prevR.waived === true;
+                  const inIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(inStatus) || inR.adminApproved === true || inR.isCancelled === true || inR.waived === true;
+
+                  if (prevIsTerminal && !inIsTerminal) {
+                    return { ...inR, ...prevR, status: prevR.status, adminApproved: prevR.adminApproved, approvedAt: prevR.approvedAt || inR.approvedAt };
+                  }
+                  if (prevIsTerminal && inIsTerminal) {
+                    const auth = compareDecisionAuthority(prevR, inR);
+                    if (auth.winner === 'local') return prevR;
+                  }
+                  return inR;
+                });
+
+                const inIds = new Set(incomingList.filter(r => r && r.id).map(r => String(r.id)));
+                for (const [pId, pReq] of prevMap.entries()) {
+                  if (!inIds.has(pId)) {
+                    mergedRequests.push(pReq);
+                  }
+                }
+                return { ...prev, requests: mergedRequests, _lastDeltaSyncAt: nowIso };
+              }
+
+              const list = Array.isArray(prev.requests) ? [...prev.requests] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              const targetRawId = targetId ? String(targetId).replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '') : '';
+
+              if (action === 'delete') {
+                const filterOut = (arr) => Array.isArray(arr) ? arr.filter((r) => r && String(r.id) !== targetId && String(r.id).replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '') !== targetRawId) : arr;
+                return {
+                  ...prev,
+                  requests: filterOut(prev.requests),
+                  leaveRequests: filterOut(prev.leaveRequests),
+                  loans: filterOut(prev.loans),
+                  shiftSwaps: filterOut(prev.shiftSwaps),
+                  permissionRequests: filterOut(prev.permissionRequests),
+                  resignationRequests: filterOut(prev.resignationRequests),
+                  _lastDeltaSyncAt: nowIso
+                };
+              }
+
+              const cleanData = (data && data.request && typeof data.request === 'object') ? data.request : data;
+              const updatedReqObj = { ...(cleanData || {}), id: targetId || cleanData?.id };
+
+              const isMatch = (r) => r && (String(r.id) === targetId || (targetRawId && String(r.id).replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '') === targetRawId));
+              const idx = list.findIndex(isMatch);
+              if (idx >= 0) {
+                const prevR = list[idx];
+                const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(prevR.status || '').toLowerCase()) || prevR.adminApproved === true || prevR.isCancelled === true || prevR.waived === true;
+                const incomingIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(updatedReqObj.status || '').toLowerCase()) || updatedReqObj.adminApproved === true || updatedReqObj.isCancelled === true || updatedReqObj.waived === true;
+                if (prevIsTerminal && !incomingIsTerminal) {
+                  list[idx] = { ...list[idx], ...updatedReqObj, status: prevR.status, adminApproved: prevR.adminApproved, updatedAt: nowIso };
+                } else if (prevIsTerminal && incomingIsTerminal) {
+                  const auth = compareDecisionAuthority(prevR, updatedReqObj);
+                  if (auth.winner !== 'local') {
+                    list[idx] = { ...list[idx], ...updatedReqObj, updatedAt: updatedReqObj.updatedAt || nowIso };
+                  }
+                } else {
+                  list[idx] = { ...list[idx], ...updatedReqObj, updatedAt: updatedReqObj.updatedAt || nowIso };
+                }
+              } else if (updatedReqObj) {
+                list.unshift({ ...updatedReqObj, updatedAt: nowIso });
+              }
+
+              // 🛡️ التحديث المتزامن الفوري لكافة المصفوفات التخصصية لمنع الـ Split-Brain
+              const patchSpecialtyArray = (specList) => {
+                if (!Array.isArray(specList)) return specList;
+                return specList.map((item) => {
+                  if (isMatch(item)) {
+                    const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(item.status || '').toLowerCase()) || item.adminApproved === true || item.isCancelled === true || item.waived === true;
+                    const incomingIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(updatedReqObj.status || '').toLowerCase()) || updatedReqObj.adminApproved === true || updatedReqObj.isCancelled === true || updatedReqObj.waived === true;
+                    if (prevIsTerminal && !incomingIsTerminal) {
+                      return { ...item, ...updatedReqObj, status: item.status, adminApproved: item.adminApproved, updatedAt: nowIso };
+                    }
+                    if (prevIsTerminal && incomingIsTerminal) {
+                      const auth = compareDecisionAuthority(item, updatedReqObj);
+                      if (auth.winner === 'local') return item;
+                    }
+                    return { ...item, ...updatedReqObj, updatedAt: updatedReqObj.updatedAt || nowIso };
+                  }
+                  return item;
+                });
+              };
+
+              return {
+                ...prev,
+                requests: list,
+                leaveRequests: patchSpecialtyArray(prev.leaveRequests),
+                loans: patchSpecialtyArray(prev.loans),
+                shiftSwaps: patchSpecialtyArray(prev.shiftSwaps),
+                permissionRequests: patchSpecialtyArray(prev.permissionRequests),
+                resignationRequests: patchSpecialtyArray(prev.resignationRequests),
+                _lastDeltaSyncAt: nowIso
+              };
+            }
+
+            case 'adjustment':
+            case 'adjustments': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, adjustments: Array.isArray(data) ? [...data] : prev.adjustments, _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev.adjustments) ? [...prev.adjustments] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              if (action === 'delete') {
+                return { ...prev, adjustments: list.filter((a) => a && String(a.id) !== targetId), _lastDeltaSyncAt: nowIso };
+              }
+              const idx = list.findIndex((a) => a && String(a.id) === targetId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+              } else if (data) {
+                list.unshift({ ...data, updatedAt: nowIso });
+              }
+              return { ...prev, adjustments: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'leaveRequest':
+            case 'leaveRequests':
+            case 'leaveHistory':
+            case 'permissionRequest':
+            case 'permissionRequests': {
+              const targetKey = entityType === 'leaveHistory'
+                ? 'leaveHistory'
+                : (entityType.startsWith('permission') ? 'permissionRequests' : 'leaveRequests');
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, [targetKey]: Array.isArray(data) ? [...data] : prev[targetKey], _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev[targetKey]) ? [...prev[targetKey]] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              if (action === 'delete') {
+                return { ...prev, [targetKey]: list.filter((x) => x && String(x.id) !== targetId), _lastDeltaSyncAt: nowIso };
+              }
+              const idx = list.findIndex((x) => x && String(x.id) === targetId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+              } else if (data) {
+                list.unshift({ ...data, updatedAt: nowIso });
+              }
+              return { ...prev, [targetKey]: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'loan':
+            case 'loans': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, loans: Array.isArray(data) ? [...data] : prev.loans, _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev.loans) ? [...prev.loans] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              if (action === 'delete') {
+                return { ...prev, loans: list.filter((l) => l && String(l.id) !== targetId), _lastDeltaSyncAt: nowIso };
+              }
+              const idx = list.findIndex((l) => l && String(l.id) === targetId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+              } else if (data) {
+                list.unshift({ ...data, updatedAt: nowIso });
+              }
+              return { ...prev, loans: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'branch':
+            case 'branches': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, branches: Array.isArray(data) ? [...data] : prev.branches, _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev.branches) ? [...prev.branches] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              if (action === 'delete') {
+                return { ...prev, branches: list.filter((b) => b && String(b.id) !== targetId), _lastDeltaSyncAt: nowIso };
+              }
+              const idx = list.findIndex((b) => b && (String(b.id) === targetId || (data?.branchCode && String(b.branchCode) === String(data.branchCode))));
               if (idx >= 0) {
                 list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
               } else if (data) {
                 list.push({ ...data, updatedAt: nowIso });
               }
-              return { ...prev, rosters: list, _lastDeltaSyncAt: nowIso };
-            } else if (typeof prev.rosters === 'object') {
+              return { ...prev, branches: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            case '_deletedIds': {
+              const arr = Array.isArray(data) ? data : (data ? [data] : []);
               return {
                 ...prev,
-                rosters: { ...prev.rosters, ...(entityId === 'active' ? data : { [entityId]: data }) },
+                _deletedIds: Array.from(new Set([...(prev._deletedIds || []), ...arr])).slice(-25000),
                 _lastDeltaSyncAt: nowIso
               };
             }
-            return prev;
-          }
 
-          case 'request':
-          case 'requests': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, requests: Array.isArray(data) ? [...data] : prev.requests, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.requests) ? [...prev.requests] : [];
-            const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
-            if (action === 'delete') {
-              return { ...prev, requests: list.filter((r) => r && String(r.id) !== targetId), _lastDeltaSyncAt: nowIso };
-            }
-            const idx = list.findIndex((r) => r && String(r.id) === targetId);
-            if (idx >= 0) {
-              list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
-            } else if (data) {
-              list.unshift({ ...data, updatedAt: nowIso });
-            }
-            return { ...prev, requests: list, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'adjustment':
-          case 'adjustments': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, adjustments: Array.isArray(data) ? [...data] : prev.adjustments, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.adjustments) ? [...prev.adjustments] : [];
-            const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
-            if (action === 'delete') {
-              return { ...prev, adjustments: list.filter((a) => a && String(a.id) !== targetId), _lastDeltaSyncAt: nowIso };
-            }
-            const idx = list.findIndex((a) => a && String(a.id) === targetId);
-            if (idx >= 0) {
-              list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
-            } else if (data) {
-              list.unshift({ ...data, updatedAt: nowIso });
-            }
-            return { ...prev, adjustments: list, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'loan':
-          case 'loans': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, loans: Array.isArray(data) ? [...data] : prev.loans, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.loans) ? [...prev.loans] : [];
-            const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
-            if (action === 'delete') {
-              return { ...prev, loans: list.filter((l) => l && String(l.id) !== targetId), _lastDeltaSyncAt: nowIso };
-            }
-            const idx = list.findIndex((l) => l && String(l.id) === targetId);
-            if (idx >= 0) {
-              list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
-            } else if (data) {
-              list.unshift({ ...data, updatedAt: nowIso });
-            }
-            return { ...prev, loans: list, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'branch':
-          case 'branches': {
-            if (entityId === 'all' || Array.isArray(data)) {
-              return { ...prev, branches: Array.isArray(data) ? [...data] : prev.branches, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.branches) ? [...prev.branches] : [];
-            const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
-            if (action === 'delete') {
-              return { ...prev, branches: list.filter((b) => b && String(b.id) !== targetId), _lastDeltaSyncAt: nowIso };
-            }
-            const idx = list.findIndex((b) => b && (String(b.id) === targetId || (data?.branchCode && String(b.branchCode) === String(data.branchCode))));
-            if (idx >= 0) {
-              list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
-            } else if (data) {
-              list.push({ ...data, updatedAt: nowIso });
-            }
-            return { ...prev, branches: list, _lastDeltaSyncAt: nowIso };
-          }
-
-          case '_deletedIds': {
-            const arr = Array.isArray(data) ? data : (data ? [data] : []);
-            return {
-              ...prev,
-              _deletedIds: Array.from(new Set([...(prev._deletedIds || []), ...arr])).slice(-25000),
-              _lastDeltaSyncAt: nowIso
-            };
-          }
-
-          case 'bylaws': {
-            return { ...prev, bylaws: { ...(prev.bylaws || {}), ...data }, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'settings':
-          case 'orgSettings': {
-            return { ...prev, orgSettings: { ...(prev.orgSettings || {}), ...data }, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'officialLeaves': {
-            return { ...prev, officialLeaves: data, _lastDeltaSyncAt: nowIso };
-          }
-
-          case 'secondment':
-          case 'secondments': {
-            const secData = data || payload.secondment;
-            if (entityId === 'all' || Array.isArray(secData)) {
-              return { ...prev, secondments: Array.isArray(secData) ? [...secData] : prev.secondments, _lastDeltaSyncAt: nowIso };
-            }
-            const list = Array.isArray(prev.secondments) ? [...prev.secondments] : [];
-            const targetId = entityId ? String(entityId) : (secData?.id ? String(secData.id) : null);
-            if (action === 'delete' || action === 'deleted') {
+            case '_endedShiftEmpIds': {
+              const arr = Array.isArray(data) ? data : (data ? [data] : []);
               return {
                 ...prev,
-                secondments: list.filter((s) => s && String(s.id) !== targetId),
+                _endedShiftEmpIds: Array.from(new Set([...(prev._endedShiftEmpIds || []), ...arr])),
                 _lastDeltaSyncAt: nowIso
               };
             }
-            if (targetId && secData) {
-              const idx = list.findIndex((s) => s && String(s.id) === targetId);
-              if (idx >= 0) {
-                list[idx] = { ...list[idx], ...secData, updatedAt: nowIso };
-              } else {
-                list.unshift({ ...secData, updatedAt: nowIso });
+
+            case 'permission':
+            case 'permissions': {
+              if (entityId === 'all' || Array.isArray(data)) {
+                return { ...prev, permissions: Array.isArray(data) ? [...data] : prev.permissions, _lastDeltaSyncAt: nowIso };
               }
+              const list = Array.isArray(prev.permissions) ? [...prev.permissions] : [];
+              const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
+              if (action === 'delete') {
+                return { ...prev, permissions: list.filter((x) => x && String(x.id) !== targetId), _lastDeltaSyncAt: nowIso };
+              }
+              const idx = list.findIndex((x) => x && String(x.id) === targetId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+              } else if (data) {
+                list.unshift({ ...data, updatedAt: nowIso });
+              }
+              return { ...prev, permissions: list, _lastDeltaSyncAt: nowIso };
             }
-            return { ...prev, secondments: list, _lastDeltaSyncAt: nowIso };
-          }
 
-          default:
-            return prev;
-        }
+            case 'bylaws': {
+              return { ...prev, bylaws: { ...(prev.bylaws || {}), ...data }, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'settings':
+            case 'orgSettings': {
+              const prevOrg = prev.orgSettings || {};
+              const nextOrg = { ...prevOrg, ...data };
+              if (prevOrg.whatsappRequestsConfig && data?.whatsappRequestsConfig) {
+                const pRev = Number(prevOrg.whatsappRequestsConfig.configRevision) || 0;
+                const nRev = Number(data.whatsappRequestsConfig.configRevision) || 0;
+                if (pRev > nRev) {
+                  nextOrg.whatsappRequestsConfig = prevOrg.whatsappRequestsConfig;
+                }
+              }
+              return { ...prev, orgSettings: nextOrg, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'officialLeaves': {
+              return { ...prev, officialLeaves: data, _lastDeltaSyncAt: nowIso };
+            }
+
+            case 'secondment':
+            case 'secondments': {
+              const secData = data || payload.secondment;
+              if (entityId === 'all' || Array.isArray(secData)) {
+                return { ...prev, secondments: Array.isArray(secData) ? [...secData] : prev.secondments, _lastDeltaSyncAt: nowIso };
+              }
+              const list = Array.isArray(prev.secondments) ? [...prev.secondments] : [];
+              const targetId = entityId ? String(entityId) : (secData?.id ? String(secData.id) : null);
+              if (action === 'delete' || action === 'deleted') {
+                return {
+                  ...prev,
+                  secondments: list.filter((s) => s && String(s.id) !== targetId),
+                  _lastDeltaSyncAt: nowIso
+                };
+              }
+              if (targetId && secData) {
+                const idx = list.findIndex((s) => s && String(s.id) === targetId);
+                if (idx >= 0) {
+                  list[idx] = { ...list[idx], ...secData, updatedAt: nowIso };
+                } else {
+                  list.unshift({ ...secData, updatedAt: nowIso });
+                }
+              }
+              return { ...prev, secondments: list, _lastDeltaSyncAt: nowIso };
+            }
+
+            default:
+              return prev;
+          }
+        });
       });
     });
+
+    const liveSocket = getSocket?.();
+    const handleLoansAutoSettled = (payload) => {
+      if (!isMountedRef.current) return;
+      clearActiveETags('settings');
+      poll().catch(() => { });
+      const roleNow = authRoleRef.current;
+      if ((roleNow === 'admin' || roleNow === 'owner') && payload?.settledCount > 0) {
+        showToastRef.current?.(`⚡ تم تسوية وخصم ${payload.settledCount} سلفة/قسط تلقائياً بواسطة الخادم.`);
+      }
+    };
+    if (liveSocket) {
+      liveSocket.on('payroll:loans_auto_settled', handleLoansAutoSettled);
+    }
 
     const handleHighlightEvent = (e) => {
       const { entityId } = e.detail || {};
@@ -882,6 +1164,7 @@ export function useRealtimeSync(props = {}) {
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible' || document.hasFocus()) {
         pollFailures = 0; // تصفير الفشل فور تفاعل المستخدم
+        refreshLiveAttendance().catch(() => { });
         if (timerId) clearTimeout(timerId);
         poll().then(() => scheduleNextPoll());
       }
@@ -893,6 +1176,7 @@ export function useRealtimeSync(props = {}) {
 
     return () => {
       isMountedRef.current = false;
+      clearTimeout(liveBootTimer);
       if (timerId) clearTimeout(timerId);
       if (eventSource) eventSource.close();
       if (unsubSocket) unsubSocket();
@@ -900,6 +1184,7 @@ export function useRealtimeSync(props = {}) {
       if (unsubRequests) unsubRequests();
       if (unsubRequestUpdates) unsubRequestUpdates();
       if (unsubEntityChanges) unsubEntityChanges();
+      if (liveSocket) liveSocket.off('payroll:loans_auto_settled', handleLoansAutoSettled);
       unsubBroadcast();
       window.removeEventListener('hr:entity-highlight', handleHighlightEvent);
       window.removeEventListener('focus', handleFocusOrVisible);

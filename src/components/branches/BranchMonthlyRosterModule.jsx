@@ -1,7 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { getResolvedEmployeeRoster, getDayScheduleFromMap, getDayShiftsList } from '../../utils/rosterEngine';
+import { getResolvedEmployeeRoster, getDayScheduleFromMap, getDayShiftsList, isVariableScheduleProfile } from '../../utils/rosterEngine';
+import { isBranchMatch } from '../../utils/branchMatcher';
 import { getSecondedEmployeesForBranch } from '../../utils/secondmentEngine';
-import { getEmpDisplayName, isEmployeeActive, getRealTodayStr, arabicMonthLabel } from '../../utils/formatters';
+import { getEmpDisplayName, isEmployeeActive, isEmployeeActiveInBranch, getRealTodayStr, arabicMonthLabel } from '../../utils/formatters';
 import { loadExcelJS, mergedTitle, tableHeaderRow, dataRow } from '../../utils/excelExport';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
 import { getJobsList } from '../../utils/jobsHelper';
@@ -838,6 +839,9 @@ export default function BranchMonthlyRosterModule({
     const regularEmps = employees.filter(emp => {
       if (!isEmployeeActive(emp)) return false;
 
+      // فحص نشاط الموظف في الفرع واستبعاد المنتهية خدمتهم منه فوراً
+      if (!isEmployeeActiveInBranch(emp, currentBranch.id)) return false;
+
       // Exclude Branch Manager from employee lists when viewed by branch manager
       if (isBranchManager) {
         const empIdStr = String(emp.id || '').trim();
@@ -860,25 +864,7 @@ export default function BranchMonthlyRosterModule({
         }
       }
 
-      const empBranchIdStr = String(emp.branchId || '').trim();
-      const empBranchCodeStr = String(emp.branchCode || '').trim().toLowerCase();
-      const empBranchNameStr = String(emp.branch || emp.branchName || '').trim().toLowerCase();
-
-      const isPrimary = 
-        (bIdStr && empBranchIdStr === bIdStr) ||
-        (bCodeStr && (empBranchCodeStr === bCodeStr || empBranchIdStr === bCodeStr)) ||
-        (bNameStr && empBranchNameStr === bNameStr);
-
-      const isSecondary = Array.isArray(emp.branchesDetails) && emp.branchesDetails.some(bd => {
-        const bdId = String(bd.branchId || '').trim();
-        const bdCode = String(bd.branchCode || bd.code || '').trim().toLowerCase();
-        const bdName = String(bd.branchName || bd.name || '').trim().toLowerCase();
-        return (bIdStr && bdId === bIdStr) ||
-               (bCodeStr && (bdCode === bCodeStr || bdId === bCodeStr)) ||
-               (bNameStr && bdName === bNameStr);
-      });
-
-      return isPrimary || isSecondary;
+      return true;
     });
 
     // 2. الموظفون المنتدبون لهذا الفرع خلال الشهر المحدد (مع استبعاد المنتهي صلاحيتهم للشهر الحالي)
@@ -942,10 +928,13 @@ export default function BranchMonthlyRosterModule({
 
         // Check in state.rosters
         const rosterCandidate = (state.rosters || []).find(item => {
+          if (!item || item.isFallback) return false;
           const idMatch = String(item.employeeId || item.empId || item.id || '').trim() === empIdStr ||
                           (empCodeStr && String(item.employeeCode || item.empCode || item.code || '').trim() === empCodeStr);
           if (!idMatch) return false;
           if (item.status === 'rejected' || item.status === 'draft') return false;
+          const bOk = !item.branchId || item.branchId === 'all' || item.branchId === 'all_branches' || item.isUnifiedMaster || String(item.id || '').includes('unified') || isBranchMatch(item.branchId, currentBranch);
+          if (!bOk) return false;
 
           const itemMonth = item.month ? String(item.month).trim() : null;
           const monthMatch = !itemMonth || !normSelectedMonth || itemMonth === normSelectedMonth || 
@@ -959,10 +948,13 @@ export default function BranchMonthlyRosterModule({
 
         // Check in state.requests
         const reqCandidate = (state.requests || []).find(item => {
+          if (!item || item.isFallback) return false;
           const idMatch = String(item.employeeId || item.empId || '').trim() === empIdStr ||
                           (empCodeStr && String(item.employeeCode || item.empCode || '').trim() === empCodeStr);
           if (!idMatch) return false;
           if (item.status === 'rejected' || item.status === 'cancelled') return false;
+          const bOk = !item.branchId || item.branchId === 'all' || item.branchId === 'all_branches' || item.isUnifiedMaster || String(item.id || '').includes('unified') || isBranchMatch(item.branchId, currentBranch);
+          if (!bOk) return false;
 
           const itemMonth = item.month ? String(item.month).trim() : null;
           const monthMatch = !itemMonth || !normSelectedMonth || itemMonth === normSelectedMonth || 
@@ -1009,7 +1001,7 @@ export default function BranchMonthlyRosterModule({
   const unapprovedStaff = useMemo(() => {
     if (!currentBranch) return [];
     return branchEmployees.filter(emp => {
-      if (emp.noMonthlySchedule || emp.isVariableHours || (emp.isSecondedToThisBranch && emp.secondmentScheduleType === 'variable')) return false;
+      if (isVariableScheduleProfile(emp) || (emp.isSecondedToThisBranch && emp.secondmentScheduleType === 'variable')) return false;
       return !resolvedRostersMap.get(String(emp.id))?.schedule;
     });
   }, [branchEmployees, currentBranch, resolvedRostersMap]);
@@ -1100,7 +1092,8 @@ export default function BranchMonthlyRosterModule({
           } else {
             offStaff.push({
               employee,
-              isOff: true,
+              isOff: !Boolean(dayInfo.type === 'no_shift' || dayInfo.isNoShift),
+              isNoShift: Boolean(dayInfo.type === 'no_shift' || dayInfo.isNoShift),
               isOtherBranch: Boolean(dayInfo.isOtherBranch),
               isPharmacist: (employee.jobTitle || '').includes('صيدل')
             });
@@ -1108,7 +1101,8 @@ export default function BranchMonthlyRosterModule({
         } else {
           offStaff.push({
             employee,
-            isOff: true,
+            isOff: !Boolean(dayInfo.type === 'no_shift' || dayInfo.isNoShift),
+            isNoShift: Boolean(dayInfo.type === 'no_shift' || dayInfo.isNoShift),
             isOtherBranch: Boolean(dayInfo.isOtherBranch),
             isPharmacist: (employee.jobTitle || '').includes('صيدل')
           });
@@ -1448,7 +1442,7 @@ export default function BranchMonthlyRosterModule({
                 >
                   {branches.map(b => (
                     <option key={b.id} value={b.id}>
-                      {b.name} ({employees.filter(e => isEmployeeActive(e) && (String(e.branchId) === String(b.id) || (e.branchesDetails && e.branchesDetails.some(bd => String(bd.branchId) === String(b.id))))).length} موظف)
+                      {b.name} ({employees.filter(e => isEmployeeActiveInBranch(e, b.id)).length} موظف)
                     </option>
                   ))}
                 </select>
@@ -2067,7 +2061,7 @@ export default function BranchMonthlyRosterModule({
                         <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '8px 10px' }}>
                           <div style={{ fontSize: '11.5px', fontWeight: 800, color: '#92400e', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '4px' }}>
                             <span>🏖️</span>
-                            <span>راحة أسبوعية ({dayData.offStaff.length} موظف):</span>
+                            <span>راحة أسبوعية / بدون وردية ({dayData.offStaff.length} موظف):</span>
                           </div>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
                             {dayData.offStaff.map(st => (
@@ -2075,19 +2069,21 @@ export default function BranchMonthlyRosterModule({
                                 key={st.employee.id}
                                 style={{
                                   fontSize: '11.5px',
-                                  background: '#fff',
-                                  color: '#78350f',
+                                  background: st.isNoShift ? '#f1f5f9' : '#fff',
+                                  color: st.isNoShift ? '#334155' : '#78350f',
                                   padding: '2px 8px',
                                   borderRadius: '6px',
-                                  border: '1px solid #fde68a',
+                                  border: `1px solid ${st.isNoShift ? '#cbd5e1' : '#fde68a'}`,
                                   fontWeight: 600,
                                   display: 'inline-flex',
                                   alignItems: 'center',
                                   gap: '4px'
                                 }}
                               >
-                                <span>👤 {getEmpDisplayName(st.employee)}</span>
-                                <span style={{ fontSize: '9.5px', color: '#a16207' }}>({st.employee.jobTitle || 'موظف'})</span>
+                                <span>{st.isNoShift ? '⏸️' : '👤'} {getEmpDisplayName(st.employee)}</span>
+                                <span style={{ fontSize: '9.5px', color: st.isNoShift ? '#475569' : '#a16207' }}>
+                                  ({st.isNoShift ? 'ليس له وردية' : (st.employee.jobTitle || 'موظف')})
+                                </span>
                                 {st.employee.isSecondedToThisBranch && (
                                   <span style={{ fontSize: '9px', color: '#1d4ed8', fontWeight: 700 }}>[منتدب]</span>
                                 )}
@@ -2178,7 +2174,7 @@ export default function BranchMonthlyRosterModule({
                                 </td>
                               );
                             }
-                            if (employee.noMonthlySchedule || employee.isVariableHours) {
+                            if (isVariableScheduleProfile(employee)) {
                               return (
                                 <td key={d.key} style={{ textAlign: 'center', verticalAlign: 'middle', padding: '8px 6px' }}>
                                   <span style={{ fontSize: '10.5px', color: '#0369a1', background: '#e0f2fe', padding: '3px 8px', borderRadius: '6px', fontWeight: 800 }}>ساعات متغيرة</span>
@@ -2323,7 +2319,7 @@ export default function BranchMonthlyRosterModule({
                             <div style={{ fontWeight: 800, color: '#1d4ed8', fontSize: '12px' }}>
                               دوام حر / ساعات فعلية (انتداب)
                             </div>
-                          ) : (employee.noMonthlySchedule || employee.isVariableHours) ? (
+                          ) : isVariableScheduleProfile(employee) ? (
                             <div style={{ fontWeight: 800, color: '#0369a1', fontSize: '12px' }}>
                               دوام حر / ساعات فعلية
                             </div>

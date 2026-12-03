@@ -304,6 +304,8 @@ export default function OutstockSystemView({
       can_access_medications_catalog: getPerm('can_access_medications_catalog', true),
       can_access_complaints: getPerm('can_access_complaints', true),
       can_access_cosmetics_customers: getPerm('can_access_cosmetics_customers', false),
+      can_view_medical_supplies: isMgr ? true : (currentUser?.role === 'cosmetics_officer' ? false : getPerm('can_view_medical_supplies', false)),
+      can_view_paperwork: isMgr ? true : (currentUser?.role === 'cosmetics_officer' ? false : getPerm('can_view_paperwork', false)),
       category_scope: liveP.category_scope || p.category_scope || currentUser?.category_scope || (currentUser?.role === 'cosmetics_officer' ? 'cosmetics' : 'all')
     };
   }, [currentUser, isProcurementManager, userRole, livePermissions]);
@@ -2360,6 +2362,7 @@ export default function OutstockSystemView({
                 <ProcurementUnavailableTab
                   showToast={triggerNotification}
                   categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
+                  currentUser={effectiveCurrentUser}
                 />
               </div>
             )}
@@ -2412,6 +2415,8 @@ export default function OutstockSystemView({
                     currentOfficer={currentUser?.fullName || currentUser?.name || 'مسؤول المشتريات'}
                     showToast={triggerNotification}
                     categoryScope={null}
+                    currentUser={effectiveCurrentUser}
+                    userRole={userRole}
                   />
                 )}
               </div>

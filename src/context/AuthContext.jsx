@@ -106,18 +106,10 @@ export function AuthProvider({ children }) {
     }
   });
 
-  // Persist session to localStorage
+  // Persist session slices to localStorage granularly (prevents heavy JSON serialization on tab switch)
   useEffect(() => {
     try {
       localStorage.setItem('app_auth_role', authRole);
-      if (currentBranch) localStorage.setItem('app_current_branch', JSON.stringify(currentBranch));
-      else localStorage.removeItem('app_current_branch');
-
-      if (currentEmpUser) localStorage.setItem('app_current_emp_user', JSON.stringify(currentEmpUser));
-      else localStorage.removeItem('app_current_emp_user');
-
-      localStorage.setItem('app_active_nav_tab', activeNavTab);
-      localStorage.setItem('app_active_sub_tab', activeSubTab);
       localStorage.setItem(
         'app_is_admin',
         (authRole === 'admin' || authRole === 'owner' || isAdminLoggedIn || (typeof authRole === 'string' && authRole.startsWith('outstock_')))
@@ -125,7 +117,33 @@ export function AuthProvider({ children }) {
           : 'false'
       );
     } catch {}
-  }, [authRole, currentBranch, currentEmpUser, activeNavTab, activeSubTab, isAdminLoggedIn]);
+  }, [authRole, isAdminLoggedIn]);
+
+  useEffect(() => {
+    try {
+      if (currentBranch) localStorage.setItem('app_current_branch', JSON.stringify(currentBranch));
+      else localStorage.removeItem('app_current_branch');
+    } catch {}
+  }, [currentBranch]);
+
+  useEffect(() => {
+    try {
+      if (currentEmpUser) localStorage.setItem('app_current_emp_user', JSON.stringify(currentEmpUser));
+      else localStorage.removeItem('app_current_emp_user');
+    } catch {}
+  }, [currentEmpUser]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('app_active_nav_tab', activeNavTab);
+    } catch {}
+  }, [activeNavTab]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('app_active_sub_tab', activeSubTab);
+    } catch {}
+  }, [activeSubTab]);
 
   // ── الاستماع اللحظي الفوري لأوامر إبطال وطرد الجلسات عبر WebSockets (< 10ms) ──
   useEffect(() => {
@@ -363,11 +381,14 @@ export function AuthProvider({ children }) {
       if (loginState?._systemResetToken) {
         localStorage.setItem('last_known_reset_token', String(loginState._systemResetToken));
       }
+      if (branch?.id) {
+        localStorage.setItem('app_branch_id_snapshot', String(branch.id));
+      }
       if (branch?.sessionVersion !== undefined) {
         localStorage.setItem('app_branch_session_version', String(branch.sessionVersion || 0));
       }
-      if (branch?.password) {
-        localStorage.setItem('app_branch_password_snapshot', String(branch.password));
+      if (branch?.password || branch?.managerPin) {
+        localStorage.setItem('app_branch_password_snapshot', String(branch.password || branch.managerPin));
       }
       if (user?.sessionVersion !== undefined) {
         localStorage.setItem('app_emp_session_version', String(user.sessionVersion || 0));
@@ -432,13 +453,21 @@ export function AuthProvider({ children }) {
         sessionStorage.removeItem('app_settings_owner_tab_unlocked');
       } catch {}
     } else if (role === 'branch') {
+      const resolvedBranch = branch || user;
       setIsAdminLoggedIn(false);
-      setCurrentBranch(branch || user);
+      setCurrentBranch(resolvedBranch);
       if (user) {
         setCurrentEmpUser(user);
         try { localStorage.setItem('app_current_emp_user', JSON.stringify(user)); } catch {}
       }
       try {
+        localStorage.setItem('app_auth_role', 'branch');
+        localStorage.setItem('app_is_admin', 'false');
+        if (resolvedBranch) localStorage.setItem('app_current_branch', JSON.stringify(resolvedBranch));
+        if (resolvedBranch?.id) localStorage.setItem('app_branch_id_snapshot', String(resolvedBranch.id));
+        if (resolvedBranch?.password || resolvedBranch?.managerPin) {
+          localStorage.setItem('app_branch_password_snapshot', String(resolvedBranch.password || resolvedBranch.managerPin));
+        }
         localStorage.removeItem('app_owner_authenticated');
         sessionStorage.removeItem('app_owner_authenticated');
       } catch {}
@@ -447,6 +476,8 @@ export function AuthProvider({ children }) {
       setCurrentBranch(null);
       setCurrentEmpUser(user);
       try {
+        localStorage.setItem('app_auth_role', 'employee');
+        localStorage.setItem('app_is_admin', 'false');
         localStorage.removeItem('app_owner_authenticated');
         sessionStorage.removeItem('app_owner_authenticated');
       } catch {}
@@ -585,6 +616,10 @@ export function AuthProvider({ children }) {
       localStorage.removeItem('app_company_subscription');
       localStorage.removeItem('app_is_impersonating');
       localStorage.removeItem('app_impersonated_company');
+      localStorage.removeItem('developer_token');
+      localStorage.removeItem('developer_user');
+      localStorage.removeItem('app_is_developer');
+      localStorage.removeItem('app_dev_backup_token');
       sessionStorage.removeItem('app_owner_authenticated');
       sessionStorage.removeItem('app_settings_owner_tab_unlocked');
     } catch {}

@@ -9,6 +9,21 @@
 
 import { getEgyptDate, getEgyptTime, calculatePunchMinutesDiff } from './egypt-time.js';
 
+/**
+ * حساب عمر الوردية النشطة بالساعات بدقة تامة مع دعم الورديات الليلية العابرة لمنتصف الليل
+ * يعتمد على تاريخ البصمة الحقيقي (actualPunchDate) أو طابع البداية (startEpoch) وليس التاريخ التشغيلي للروستر
+ */
+export function computeActiveShiftAgeHours(shiftObj, today, nowTime, nowMs = Date.now()) {
+  if (!shiftObj || typeof shiftObj !== 'object') return 0;
+  const startEpoch = Number(shiftObj.startEpoch);
+  if (Number.isFinite(startEpoch) && startEpoch > 1000000000000) {
+    return (nowMs - startEpoch) / 3600000;
+  }
+  const sDate = shiftObj.actualPunchDate || shiftObj.date || today;
+  const sTime = (shiftObj.timeIn || '09:00').slice(0, 5);
+  return calculatePunchMinutesDiff(sDate, sTime, today, nowTime) / 60;
+}
+
 export class DataReconciliationEngine {
   constructor({ db, io, redis, falconSentinel } = {}) {
     this.db = db;
@@ -177,15 +192,15 @@ export class DataReconciliationEngine {
 
       for (const [empId, s] of Object.entries(activeShifts)) {
         if (!s || typeof s !== 'object') continue;
-        const sDate = s.date || today;
-        const sTime = (s.timeIn || '09:00').slice(0, 5);
-        const ageHours = calculatePunchMinutesDiff(sDate, sTime, today, nowTime) / 60;
+        const ageHours = computeActiveShiftAgeHours(s, today, nowTime);
 
-        // إذا تجاوزت الوردية 20 ساعة كاملة دون انصراف، نعتبرها وردية منتهية غير مكتملة
+        // إذا تجاوزت الوردية 20 ساعة كاملة دون انصراف (بحسب وقت الدخول الحقيقي)، نعتبرها وردية منتهية غير مكتملة
         if (ageHours >= 20) {
           found++;
           delete activeShifts[empId];
           delete activeShifts[String(empId)];
+          if (s.employeeId) delete activeShifts[String(s.employeeId)];
+          if (s.employeeCode) delete activeShifts[String(s.employeeCode)];
           closed++;
           console.log(`🧹 [Reconcile] إغلاق وردية عالقة للموظف ${empId} بدأت منذ ${ageHours.toFixed(1)} ساعة.`);
         }

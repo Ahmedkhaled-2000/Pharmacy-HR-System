@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { TableWorkspaceSkeleton } from '../common/SkeletonLoaders';
 import {
   Truck,
   ArrowRightLeft,
@@ -219,14 +220,7 @@ export default function StockTransfersTab({
       </div>
 
       {/* ── حالة التحميل ── */}
-      {isLoading && (
-        <div className="stock-empty-card" style={{ padding: '40px', textAlign: 'center' }}>
-          <div style={{ animation: 'spin 1.5s linear infinite', display: 'inline-block', marginBottom: '12px' }}>
-            <Truck size={32} color="#0284c7" />
-          </div>
-          <div style={{ fontWeight: 700, color: '#0f172a' }}>جاري تحميل أوامر وحركات التحويل...</div>
-        </div>
-      )}
+      {isLoading && <TableWorkspaceSkeleton rows={6} />}
 
       {/* ── حالة القائمة الفارغة الاحترافية ── */}
       {!isLoading && filteredTransfers.length === 0 && (

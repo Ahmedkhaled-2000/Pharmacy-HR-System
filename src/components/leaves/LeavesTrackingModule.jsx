@@ -1,9 +1,10 @@
 import React, { useState, useMemo } from 'react';
-import { calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, getEmpDisplayName, isEmployeeActive, parseAnnualLeaveBalance, normalizeState } from '../../utils/formatters';
+import { calculateEmployeeLeaveStats, getEmployeeApprovedLeaves, getEmpDisplayName, isEmployeeActive, parseAnnualLeaveBalance, normalizeState, toCleanDateOnly } from '../../utils/formatters';
 import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
 import { loadExcelJS, mergedTitle, tableHeaderRow, dataRow } from '../../utils/excelExport';
 import { apiSubmitRequestAtomic, apiHardDeleteEntity } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
+import { mutateLeaveRequestAttributes } from '../../utils/leaveMutationEngine';
 
 const LEAVE_TYPES = [
   { key: 'annual', label: '🌴 إجازة سنوية اعتيادية', deduction: 'خصم من رصيد الإجازات السنوي' },
@@ -383,14 +384,14 @@ export default function LeavesTrackingModule({
     try {
       await saveStateLocally(nextState);
       broadcastStateChange(nextState);
-    } catch {}
+    } catch { }
 
     if (!isSpecificBranchCancel && leaveId) {
       apiHardDeleteEntity('leave', leaveId).catch((err) => {
         console.warn('[CancelLeave] apiHardDeleteEntity error:', err);
       });
       if (rawId && rawId !== leaveId) {
-        apiHardDeleteEntity('request', rawId).catch(() => {});
+        apiHardDeleteEntity('request', rawId).catch(() => { });
       }
     }
 
@@ -433,162 +434,20 @@ export default function LeavesTrackingModule({
       return;
     }
 
-    const effectiveDaysCount = calculateInclusiveLeaveDays(newStartDate, effectiveEnd);
-    const oldDaysCount = calculateInclusiveLeaveDays(leaveItem.startDate, leaveItem.endDate || leaveItem.startDate);
-
-    const leaveId = String(leaveItem.id || '');
-    const rawId = leaveId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
-    const empIdStr = String(targetEmp.id || '').trim();
-    const empCodeStr = String(targetEmp.code || '').trim();
-    const nowIso = new Date().toISOString();
-    const leaveTypeInfo = LEAVE_TYPES.find((t) => t.key === newType);
-    const newTypeLabel = `إجازة ${leaveTypeInfo?.label || newType}`;
-
-    const effectiveBranchId = newBranchId !== undefined ? newBranchId : (leaveItem.branchId || targetEmp.branchId || '');
-    const branchObj = (state.branches || []).find(b => String(b.id) === String(effectiveBranchId));
-    const effectiveBranchName = effectiveBranchId === 'all'
-      ? 'كافة الفروع المخصص لها الموظف'
-      : (branchObj?.name || leaveItem.branchName || 'الفرع الرئيسي');
-
-    const matchesLeave = (r) => {
-      if (!r) return false;
-      const rId = String(r.id || '');
-      const rRaw = rId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
-      const idMatch = (leaveId && (rId === leaveId || rId === rawId || rRaw === rawId || rRaw === leaveId)) ||
-        (r.originalRequestId && (String(r.originalRequestId) === leaveId || String(r.originalRequestId) === rawId));
-      const empMatch = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
-      const dateMatch = r.startDate === leaveItem.startDate && (r.endDate === leaveItem.endDate || (!r.endDate && leaveItem.startDate === leaveItem.endDate));
-      return idMatch || (empMatch && dateMatch);
-    };
-
-    // 1. تحديث الطلب في requests
-    const updatedRequests = (state.requests || []).map((r) => {
-      if (matchesLeave(r)) {
-        return {
-          ...r,
-          leaveType: newType,
-          type: newType === 'unpaid' ? 'unpaid_leave' : (newType === 'sick' ? 'sick_leave' : (newType === 'comp_off' ? 'comp_off' : 'leave')),
-          typeLabel: newTypeLabel,
-          isUnpaid: newType === 'unpaid',
-          startDate: newStartDate,
-          endDate: effectiveEnd,
-          date: newStartDate,
-          daysCount: effectiveDaysCount,
-          days: effectiveDaysCount,
-          branchId: effectiveBranchId,
-          branchName: effectiveBranchName,
-          reason: newReason.trim() || r.reason || '',
-          details: newReason.trim() || r.details || '',
-          status: 'approved',
-          adminApproved: true,
-          grantedByAdmin: true,
-          updatedAt: nowIso
-        };
-      }
-      return r;
+    const { updatedState } = mutateLeaveRequestAttributes({
+      state,
+      targetLeave: leaveItem,
+      newLeaveType: newType,
+      newStartDate,
+      newEndDate: effectiveEnd,
+      newBranchId,
+      newReason,
+      actorName: 'الإدارة العليا',
+      actorRole: 'admin'
     });
 
-    // 2. تحديث الطلب في leaveRequests
-    const updatedLeaveRequests = (state.leaveRequests || []).map((r) => {
-      if (matchesLeave(r)) {
-        return {
-          ...r,
-          leaveType: newType,
-          type: newType === 'unpaid' ? 'unpaid_leave' : (newType === 'sick' ? 'sick_leave' : (newType === 'comp_off' ? 'comp_off' : 'leave')),
-          typeLabel: newTypeLabel,
-          isUnpaid: newType === 'unpaid',
-          startDate: newStartDate,
-          endDate: effectiveEnd,
-          date: newStartDate,
-          daysCount: effectiveDaysCount,
-          days: effectiveDaysCount,
-          branchId: effectiveBranchId,
-          branchName: effectiveBranchName,
-          reason: newReason.trim() || r.reason || '',
-          details: newReason.trim() || r.details || '',
-          status: 'approved',
-          adminApproved: true,
-          grantedByAdmin: true,
-          updatedAt: nowIso
-        };
-      }
-      return r;
-    });
-
-    // 3. تحديث الطلب في leaveHistory
-    const updatedLeaveHistory = (state.leaveHistory || []).map((lh) => {
-      if (matchesLeave(lh)) {
-        return {
-          ...lh,
-          leaveType: newType,
-          startDate: newStartDate,
-          endDate: effectiveEnd,
-          date: newStartDate,
-          daysCount: effectiveDaysCount,
-          days: effectiveDaysCount,
-          branchId: effectiveBranchId,
-          branchName: effectiveBranchName,
-          reason: newReason.trim() || lh.reason || '',
-          updatedAt: nowIso
-        };
-      }
-      return lh;
-    });
-
-    // 4. تسوية رصيد بدل الراحة (comp-off) وتحديث سجلات الموظف
-    const wasCompOff = leaveItem.leaveType === 'comp_off' || leaveItem.type === 'comp_off' || leaveItem.type === 'leave_comp_off';
-    const isNowCompOff = newType === 'comp_off';
-
-    const updatedEmployees = (state.employees || []).map((e) => {
-      if (String(e.id) === empIdStr || (empCodeStr && String(e.code) === empCodeStr)) {
-        let curComp = parseFloat(e.compOffBalance || 0) || 0;
-        if (wasCompOff && isNowCompOff) {
-          curComp = Math.max(0, curComp + oldDaysCount - effectiveDaysCount);
-        } else if (wasCompOff && !isNowCompOff) {
-          curComp = curComp + oldDaysCount;
-        } else if (!wasCompOff && isNowCompOff) {
-          curComp = Math.max(0, curComp - effectiveDaysCount);
-        }
-
-        const updateArr = (arr) => Array.isArray(arr) ? arr.map((item) => {
-          if (matchesLeave(item)) {
-            return {
-              ...item,
-              leaveType: newType,
-              startDate: newStartDate,
-              endDate: effectiveEnd,
-              date: newStartDate,
-              daysCount: effectiveDaysCount,
-              days: effectiveDaysCount,
-              branchId: effectiveBranchId,
-              branchName: effectiveBranchName,
-              reason: newReason.trim() || item.reason || '',
-              status: 'approved',
-              adminApproved: true,
-              updatedAt: nowIso
-            };
-          }
-          return item;
-        }) : [];
-
-        return {
-          ...e,
-          compOffBalance: curComp,
-          leaveHistory: updateArr(e.leaveHistory),
-          approvedLeaves: updateArr(e.approvedLeaves),
-          updatedAt: nowIso
-        };
-      }
-      return e;
-    });
-
-    const nextState = normalizeState({
-      ...state,
-      employees: updatedEmployees,
-      requests: updatedRequests,
-      leaveRequests: updatedLeaveRequests,
-      leaveHistory: updatedLeaveHistory
-    });
+    const updatedEmployees = updatedState.employees || [];
+    const nextState = normalizeState(updatedState);
 
     setEditingLeaveModal(null);
     if (setState) setState(nextState);
@@ -601,7 +460,7 @@ export default function LeavesTrackingModule({
     try {
       await saveStateLocally(nextState);
       broadcastStateChange(nextState);
-    } catch {}
+    } catch { }
 
     if (showToast) {
       showToast(`✅ تم تعديل بيانات الإجازة والتواريخ والفرع بنجاح وتحديث محرك الرواتب فوراً!`, 'success');
@@ -766,7 +625,7 @@ export default function LeavesTrackingModule({
     setShowGrantLeaveModal(false);
     setIsSubmittingGrant(false);
     if (setState) setState(updatedState);
-    saveStateLocally(updatedState).catch(() => {});
+    saveStateLocally(updatedState).catch(() => { });
     broadcastStateChange(updatedState);
 
     if (showToast) {
@@ -1697,7 +1556,7 @@ export default function LeavesTrackingModule({
                     <tbody>
                       {empLeaves.map((r, idx) => (
                         <tr key={r.id || idx}>
-                          <td>{r.createdAt ? r.createdAt.slice(0, 10) : (r.startDate || '—')}</td>
+                          <td>{r.createdAt ? String(r.createdAt).slice(0, 10) : (toCleanDateOnly(r.startDate) || '—')}</td>
                           <td>
                             {r.leaveType === 'comp_off' ? (
                               <span className="badge" style={{ background: '#f3e8ff', color: '#7c3aed', border: '1px solid #d8b4fe' }}>🛋️ بدل راحة (مدفوعة)</span>
@@ -1731,7 +1590,9 @@ export default function LeavesTrackingModule({
                               );
                             })()}
                           </td>
-                          <td style={{ fontWeight: '700' }}>{r.startDate} إلى {r.endDate || r.startDate}</td>
+                          <td style={{ fontWeight: '700' }} dir="ltr">
+                            {toCleanDateOnly(r.startDate)} <span dir="rtl">إلى</span> {toCleanDateOnly(r.endDate || r.startDate)}
+                          </td>
                           <td style={{ fontWeight: '800', color: '#d97706' }}>{calculateInclusiveLeaveDays(r.startDate, r.endDate || r.startDate)} يوم</td>
                           <td style={{ fontSize: '12px' }}>{r.reason || r.details || '—'}</td>
                           <td>
@@ -1743,8 +1604,8 @@ export default function LeavesTrackingModule({
                                 type="button"
                                 className="btn btn-ghost"
                                 onClick={() => {
-                                  const curStart = r.startDate || r.date || '';
-                                  const curEnd = r.endDate || r.startDate || r.date || '';
+                                  const curStart = toCleanDateOnly(r.startDate || r.date || '');
+                                  const curEnd = toCleanDateOnly(r.endDate || r.startDate || r.date || '');
                                   const curDays = calculateInclusiveLeaveDays(curStart, curEnd);
                                   setEditingLeaveModal({
                                     leave: r,
@@ -1986,7 +1847,7 @@ export default function LeavesTrackingModule({
               </h3>
               <button className="btn btn-ghost" onClick={() => setEditingLeaveBalanceEmp(null)} style={{ padding: '2px 8px' }}>✕</button>
             </div>
-            
+
             <p style={{ margin: '0 0 16px 0', fontSize: '14px', color: 'var(--text)' }}>
               الموظف: <strong>{getEmpDisplayName(editingLeaveBalanceEmp)}</strong> (كود: {editingLeaveBalanceEmp.code})
             </p>

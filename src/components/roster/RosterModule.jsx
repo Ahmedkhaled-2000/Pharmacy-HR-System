@@ -4,8 +4,14 @@ import RosterPreviewModal from './RosterPreviewModal';
 import EmployeeRosterEditModal from '../branches/EmployeeRosterEditModal';
 import { getEmpDisplayName, isEmployeeActive, getRealTodayStr } from '../../utils/formatters';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
-import { getResolvedEmployeeRoster, normalizeSchedule as engineNormalizeSchedule } from '../../utils/rosterEngine';
-import { getActiveSecondment, isEmployeeInBranchWithSecondment } from '../../utils/secondmentEngine';
+import {
+  getResolvedEmployeeRoster,
+  normalizeSchedule as engineNormalizeSchedule,
+  isVariableScheduleProfile,
+  classifyEmployeeRosterStatus,
+  doesEmployeeMatchRosterBranch,
+  computeRosterStatusStats
+} from '../../utils/rosterEngine';
 
 export const DEFAULT_ROSTER_SCHEDULE = {
   'السبت': { type: 'shift', start: '08:00', end: '16:00' },
@@ -40,7 +46,7 @@ export default function RosterModule({
   const [selectedBranch, setSelectedBranch] = useState('');
   const [selectedMonth, setSelectedMonth] = useState(() => (monthPicker || activeCycleDefault || (getRealTodayStr ? getRealTodayStr().slice(0, 7) : new Date().toISOString().slice(0, 7))));
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'approved' | 'pending' | 'none'
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'approved' | 'pending' | 'none' | 'no_schedule_variable' | 'seconded_away'
   const [selectedRosterEmp, setSelectedRosterEmp] = useState(null);
   const [rosterModalConfig, setRosterModalConfig] = useState({ isOpen: false, employee: null });
 
@@ -147,7 +153,7 @@ export default function RosterModule({
 
     return (state.employees || []).filter((emp) => {
       if (!isEmployeeActive(emp)) return false;
-      if (emp.noMonthlySchedule) return false;
+      if (isVariableScheduleProfile(emp)) return false;
       if (schedBranchFilter && emp.branchId !== schedBranchFilter && (!emp.branchesDetails || !emp.branchesDetails.some(bd => String(bd.branchId) === String(schedBranchFilter)))) {
         return false;
       }
@@ -155,7 +161,7 @@ export default function RosterModule({
 
       const bId = schedBranchFilter || emp.branchId || emp.branchesDetails?.[0]?.branchId;
       const r = getResolvedEmployeeRoster(emp, bId, targetMonthKey, state);
-      const hasApproved = Boolean(r?.status === 'approved' && r?.schedule && Object.keys(r.schedule).length > 0);
+      const hasApproved = Boolean(r && !r.isFallback && r.status === 'approved' && r.schedule && Object.keys(r.schedule).length > 0);
 
       const hasPending = (state.requests || []).some(
         req =>
@@ -302,163 +308,113 @@ export default function RosterModule({
 
   // Helper to determine exact roster status for an employee
   const getEmployeeRosterStatusInfo = (emp, targetBranch) => {
-    const sec = getActiveSecondment(emp.id, selectedMonth, state);
-    if (sec) {
-      if (targetBranch && String(sec.targetBranchId) !== String(targetBranch)) {
-        return {
-          key: 'seconded_away',
-          badge: (
-            <span className="badge" style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b', fontWeight: 'bold' }}>
-              🔀 منتدب حالياً إلى: {sec.targetBranchName || 'فرع آخر'}
-            </span>
-          ),
-          empRoster: null,
-          pendingReq: null
-        };
-      }
-      if (sec.scheduleType === 'variable') {
-        return {
-          key: 'no_schedule_variable',
-          badge: (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-              <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #10b981', fontWeight: 'bold' }}>
-                🔀 منتدب: مواعيد متغيرة (حساب بالساعات)
-              </span>
-            </div>
-          ),
-          empRoster: null,
-          pendingReq: null
-        };
-      }
-      if (sec.scheduleType === 'fixed' && sec.schedule) {
-        const empRoster = getResolvedEmployeeRoster(emp, sec.targetBranchId, state, selectedMonth);
-        return {
-          key: 'approved',
-          badge: (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-              <span className="badge" style={{ background: '#dbeafe', color: '#1e40af', border: '1px solid #93c5fd', fontWeight: 'bold' }}>
-                🔄 منتدب: جدول معتمد ({sec.targetBranchName || 'الفرع المستضيف'})
-              </span>
-            </div>
-          ),
-          empRoster,
-          pendingReq: null
-        };
-      }
+    const status = classifyEmployeeRosterStatus(emp, targetBranch, selectedMonth, state);
+
+    if (status.key === 'seconded_away') {
+      return {
+        ...status,
+        badge: (
+          <span className="badge" style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b', fontWeight: 'bold' }}>
+            🔀 منتدب حالياً إلى: {status.secondment?.targetBranchName || 'فرع آخر'}
+          </span>
+        )
+      };
     }
 
-    if (emp?.noMonthlySchedule) {
-      const restDaysList = Array.isArray(emp.weeklyRestDays) && emp.weeklyRestDays.length > 0
-        ? emp.weeklyRestDays.join('، ')
-        : 'الجمعة';
+    if (status.key === 'no_schedule_variable' && status.source === 'secondment_variable') {
       return {
-        key: 'no_schedule_variable',
+        ...status,
+        badge: (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+            <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #10b981', fontWeight: 'bold' }}>
+              🔀 منتدب: مواعيد متغيرة (حساب بالساعات)
+            </span>
+          </div>
+        )
+      };
+    }
+
+    if (status.key === 'no_schedule_variable') {
+      return {
+        ...status,
         badge: (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
             <span className="badge" style={{ background: '#ede9fe', color: '#6d28d9', border: '1px solid #c4b5fd', fontWeight: 'bold' }}>
               ⏱️ ليس لديه جدول شهري مواعيد متغيرة
             </span>
             <span style={{ fontSize: '11px', color: '#7c3aed', fontWeight: 600 }}>
-              🛋️ أيام الراحة: {restDaysList}
+              🛋️ أيام الراحة: {status.restDaysList}
             </span>
           </div>
-        ),
-        empRoster: null,
-        pendingReq: null
+        )
       };
     }
 
-    const bId = targetBranch || emp.branchId || emp.branchesDetails?.[0]?.branchId;
-    const empRoster = getResolvedEmployeeRoster(emp, bId, state, selectedMonth);
-    const hasApproved = Boolean(
-      empRoster?.status === 'approved' && 
-      empRoster?.schedule && 
-      Object.keys(empRoster.schedule).length > 0
-    );
-
-    const targetCycleRange = getCycleDateRange(selectedMonth, state?.orgSettings || {});
-    const pendingReq = (state.requests || []).find(
-      req =>
-        (String(req.employeeId) === String(emp.id) || (emp.code && String(req.employeeCode) === String(emp.code))) &&
-        ['roster_update', 'roster_edit', 'roster_edit_request', 'schedule_edit'].includes(req.type) &&
-        ['pending', 'pending_admin', 'pending_branch'].includes(req.status) &&
-        (!targetBranch || String(req.branchId || '') === String(targetBranch)) &&
-        (!req.month || req.month === selectedMonth || (req.fromDate && req.fromDate <= targetCycleRange.endDate && req.toDate >= targetCycleRange.startDate))
-    );
-
-    if (hasApproved) {
+    if (status.key === 'approved' && status.source === 'secondment_fixed') {
       return {
-        key: 'approved',
-        badge: <span className="badge badge-success">🟢 معتمد من الإدارة والفرع</span>,
-        empRoster,
-        pendingReq: null
+        ...status,
+        badge: (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+            <span className="badge" style={{ background: '#dbeafe', color: '#1e40af', border: '1px solid #93c5fd', fontWeight: 'bold' }}>
+              🔄 منتدب: جدول معتمد ({status.secondment?.targetBranchName || 'الفرع المستضيف'})
+            </span>
+          </div>
+        )
       };
     }
 
-    if (empRoster?.status === 'approved') {
+    if (status.key === 'approved') {
       return {
-        key: 'approved_empty',
+        ...status,
+        badge: <span className="badge badge-success">🟢 معتمد من الإدارة والفرع</span>
+      };
+    }
+
+    if (status.key === 'approved_empty') {
+      return {
+        ...status,
         badge: (
           <span className="badge badge-danger" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #ef4444', fontWeight: 'bold' }}>
             ⚠️ معتمد (بدون جدول تفصيلي!)
           </span>
-        ),
-        empRoster,
-        pendingReq: null
+        )
       };
     }
 
-    if (pendingReq) {
+    if (status.key === 'pending') {
       return {
-        key: 'pending',
+        ...status,
         badge: (
           <span className="badge badge-warning" style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b', fontWeight: 'bold' }}>
             ⏳ قيد المراجعة والاعتماد
           </span>
-        ),
-        empRoster: null,
-        pendingReq
+        )
       };
     }
 
     return {
-      key: 'none',
+      ...status,
       badge: (
         <span className="badge badge-danger" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', fontWeight: 'bold' }}>
           ❌ عدم وجود جدول معتمد
         </span>
-      ),
-      empRoster: null,
-      pendingReq: null
+      )
     };
   };
 
-  // Compute live roster statistics across employees
+  // Compute live roster statistics across employees (with variable schedule strictly separated)
   const rosterStats = useMemo(() => {
-    let activeTotal = 0;
-    let approved = 0;
-    let pending = 0;
-    let none = 0;
-
-    employees.forEach(emp => {
-      if (!isEmployeeActive(emp)) return;
-      activeTotal++;
-      const info = getEmployeeRosterStatusInfo(emp, selectedBranch);
-      if (info.key === 'approved' || info.key === 'approved_empty') approved++;
-      else if (info.key === 'pending') pending++;
-      else none++;
+    return computeRosterStatusStats(employees, {
+      selectedBranch,
+      selectedMonth,
+      state
     });
-
-    return { activeTotal, approved, pending, none };
-  }, [employees, selectedBranch, state.rosters, state.requests, selectedMonth]);
+  }, [employees, selectedBranch, state.rosters, state.requests, state.secondments, selectedMonth]);
 
   const filteredEmployees = employees.filter((emp) => {
     if (!isEmployeeActive(emp)) return false;
-    if (selectedBranch) {
-      const matchPrimary = emp.branchId === selectedBranch;
-      const matchDetails = emp.branchesDetails && emp.branchesDetails.some(bd => String(bd.branchId) === String(selectedBranch));
-      const matchSecondment = isEmployeeInBranchWithSecondment(emp, selectedBranch, selectedMonth, state);
-      if (!matchPrimary && !matchDetails && !matchSecondment) return false;
+    if (selectedBranch && !doesEmployeeMatchRosterBranch(emp, selectedBranch, selectedMonth, state)) {
+      return false;
     }
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
@@ -468,11 +424,12 @@ export default function RosterModule({
       if (!matchName && !matchNickname && !matchCode) return false;
     }
     if (statusFilter !== 'all') {
-      const info = getEmployeeRosterStatusInfo(emp, selectedBranch);
+      const info = classifyEmployeeRosterStatus(emp, selectedBranch, selectedMonth, state);
       if (statusFilter === 'approved' && info.key !== 'approved' && info.key !== 'approved_empty') return false;
       if (statusFilter === 'pending' && info.key !== 'pending') return false;
       if (statusFilter === 'none' && info.key !== 'none') return false;
       if (statusFilter === 'no_schedule_variable' && info.key !== 'no_schedule_variable') return false;
+      if (statusFilter === 'seconded_away' && info.key !== 'seconded_away') return false;
     }
     return true;
   });
@@ -930,16 +887,49 @@ export default function RosterModule({
       })()}
 
       {/* Status Summary KPI Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', marginBottom: '18px' }}>
-        <div style={{ background: 'var(--surface, #ffffff)', border: '1px solid var(--border)', borderRadius: '12px', padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '12px', marginBottom: '18px' }}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setStatusFilter('all')}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStatusFilter('all'); }}
+          style={{
+            background: 'var(--surface, #ffffff)',
+            border: statusFilter === 'all' ? '2px solid #0f766e' : '1px solid var(--border)',
+            borderRadius: '12px',
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            cursor: 'pointer'
+          }}
+        >
           <div>
-            <div style={{ fontSize: '12px', color: 'var(--muted)' }}>إجمالي الموظفين</div>
+            <div style={{ fontSize: '12px', color: 'var(--muted)', fontWeight: 700 }}>إجمالي الموظفين</div>
             <div style={{ fontSize: '20px', fontWeight: 800, color: 'var(--text)' }}>{rosterStats.activeTotal}</div>
+            <div style={{ fontSize: '10.5px', color: 'var(--muted)', marginTop: '2px' }}>
+              ملزمون بجدول: {rosterStats.requiredRosterTotal}
+            </div>
           </div>
           <span style={{ fontSize: '24px' }}>👥</span>
         </div>
 
-        <div style={{ background: 'var(--success-tint, rgba(16, 185, 129, 0.14))', border: '1px solid var(--success-border, rgba(16, 185, 129, 0.3))', borderRadius: '12px', padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setStatusFilter(prev => prev === 'approved' ? 'all' : 'approved')}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStatusFilter(prev => prev === 'approved' ? 'all' : 'approved'); }}
+          style={{
+            background: 'var(--success-tint, rgba(16, 185, 129, 0.14))',
+            border: statusFilter === 'approved' ? '2px solid var(--success, #10b981)' : '1px solid var(--success-border, rgba(16, 185, 129, 0.3))',
+            borderRadius: '12px',
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            cursor: 'pointer'
+          }}
+        >
           <div>
             <div style={{ fontSize: '12px', color: 'var(--success)', fontWeight: 700 }}>جداول معتمدة</div>
             <div style={{ fontSize: '20px', fontWeight: 800, color: 'var(--success)' }}>{rosterStats.approved}</div>
@@ -947,7 +937,22 @@ export default function RosterModule({
           <span style={{ fontSize: '24px' }}>🟢</span>
         </div>
 
-        <div style={{ background: 'var(--accent-tint, rgba(245, 158, 11, 0.14))', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '12px', padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setStatusFilter(prev => prev === 'pending' ? 'all' : 'pending')}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStatusFilter(prev => prev === 'pending' ? 'all' : 'pending'); }}
+          style={{
+            background: 'var(--accent-tint, rgba(245, 158, 11, 0.14))',
+            border: statusFilter === 'pending' ? '2px solid var(--accent, #d97706)' : '1px solid rgba(245, 158, 11, 0.3)',
+            borderRadius: '12px',
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            cursor: 'pointer'
+          }}
+        >
           <div>
             <div style={{ fontSize: '12px', color: 'var(--accent)', fontWeight: 700 }}>قيد المراجعة والاعتماد</div>
             <div style={{ fontSize: '20px', fontWeight: 800, color: 'var(--accent)' }}>{rosterStats.pending}</div>
@@ -955,13 +960,79 @@ export default function RosterModule({
           <span style={{ fontSize: '24px' }}>⏳</span>
         </div>
 
-        <div style={{ background: 'var(--danger-tint, rgba(239, 68, 68, 0.14))', border: '1px solid var(--danger-border, rgba(239, 68, 68, 0.3))', borderRadius: '12px', padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setStatusFilter(prev => prev === 'no_schedule_variable' ? 'all' : 'no_schedule_variable')}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStatusFilter(prev => prev === 'no_schedule_variable' ? 'all' : 'no_schedule_variable'); }}
+          style={{
+            background: 'rgba(124, 58, 237, 0.1)',
+            border: statusFilter === 'no_schedule_variable' ? '2px solid #7c3aed' : '1px solid rgba(124, 58, 237, 0.3)',
+            borderRadius: '12px',
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            cursor: 'pointer'
+          }}
+          title="موظفون بنظام الساعات المتغيرة / بدون جدول شهري (لا يُحتسبون ضمن غير المعتمدين)"
+        >
+          <div>
+            <div style={{ fontSize: '12px', color: '#6d28d9', fontWeight: 700 }}>مواعيد متغيرة (بدون جدول)</div>
+            <div style={{ fontSize: '20px', fontWeight: 800, color: '#6d28d9' }}>{rosterStats.variableSchedule}</div>
+            <div style={{ fontSize: '10.5px', color: '#7c3aed', marginTop: '2px' }}>ساعات حرة عبر البصمة</div>
+          </div>
+          <span style={{ fontSize: '24px' }}>⏱️</span>
+        </div>
+
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setStatusFilter(prev => prev === 'none' ? 'all' : 'none')}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStatusFilter(prev => prev === 'none' ? 'all' : 'none'); }}
+          style={{
+            background: 'var(--danger-tint, rgba(239, 68, 68, 0.14))',
+            border: statusFilter === 'none' ? '2px solid var(--danger, #dc2626)' : '1px solid var(--danger-border, rgba(239, 68, 68, 0.3))',
+            borderRadius: '12px',
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            cursor: 'pointer'
+          }}
+          title="موظفون ملزمون بجدول شهري ولم يعتمد لهم جدول بعد"
+        >
           <div>
             <div style={{ fontSize: '12px', color: 'var(--danger)', fontWeight: 700 }}>عدم وجود جدول معتمد</div>
             <div style={{ fontSize: '20px', fontWeight: 800, color: 'var(--danger)' }}>{rosterStats.none}</div>
           </div>
           <span style={{ fontSize: '24px' }}>❌</span>
         </div>
+
+        {rosterStats.secondedAway > 0 && (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setStatusFilter(prev => prev === 'seconded_away' ? 'all' : 'seconded_away')}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStatusFilter(prev => prev === 'seconded_away' ? 'all' : 'seconded_away'); }}
+            style={{
+              background: '#fffbeb',
+              border: statusFilter === 'seconded_away' ? '2px solid #d97706' : '1px solid #fcd34d',
+              borderRadius: '12px',
+              padding: '12px 16px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              cursor: 'pointer'
+            }}
+          >
+            <div>
+              <div style={{ fontSize: '12px', color: '#b45309', fontWeight: 700 }}>منتدب لفرع آخر</div>
+              <div style={{ fontSize: '20px', fontWeight: 800, color: '#b45309' }}>{rosterStats.secondedAway}</div>
+            </div>
+            <span style={{ fontSize: '24px' }}>🔀</span>
+          </div>
+        )}
       </div>
 
       {/* Filter and Search */}
@@ -1042,6 +1113,7 @@ export default function RosterModule({
             <option value="pending">⏳ قيد المراجعة والاعتماد</option>
             <option value="none">❌ عدم وجود جدول معتمد</option>
             <option value="no_schedule_variable">⏱️ ليس لديه جدول شهري مواعيد متغيرة</option>
+            {rosterStats.secondedAway > 0 && <option value="seconded_away">🔀 منتدب لفرع آخر</option>}
           </select>
         </div>
       </div>

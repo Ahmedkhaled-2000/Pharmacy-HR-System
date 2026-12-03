@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { uid, arabicWeekday, nowTimeStr, parseArabicFloat } from '../utils/formatters';
 import { getRealTodayStr } from '../utils/timeEngine';
-import { getEmployeeDaySchedule, findEmployeeRoster } from '../utils/rosterEngine';
+import { getEmployeeDaySchedule, findEmployeeRoster, isNoShiftDayItem } from '../utils/rosterEngine';
 import { playFingerprintChime } from './useAudio';
 import { calcRawDurationMinutes } from '../utils/workHoursEngine';
 import {
@@ -26,7 +26,7 @@ import { shouldRouteDirectToAdmin, isBranchWithoutManager } from '../utils/jobsH
 import { apiArchiveDeleteEmployee } from '../utils/archiveApiClient';
 import { hardDeleteEntityFast } from '../utils/offlineSync';
 import { isBranchMatch } from '../utils/branchMatcher';
-import { apiRecordPunch } from '../utils/apiClient';
+import { apiRecordPunch, apiSubmitRequestAtomic } from '../utils/apiClient';
 import { enqueueKioskPunch } from '../utils/kioskOutbox';
 import { useData } from '../context/DataContext';
 import { useUI } from '../context/UIContext';
@@ -671,11 +671,11 @@ export function useAttendanceEngine() {
 
     const branchNameStr = bObj ? ` (فرع ${bObj.name})` : '';
     const msg = `تم تسجيل حضور ${emp ? emp.name : ''}${branchNameStr} بنجاح الساعة ${punchTime}`;
-    
+
     if (source === 'kiosk') {
       try {
         playFingerprintChime('success');
-      } catch {}
+      } catch { }
       setKioskConfirmModal({
         open: true,
         type: 'checkin',
@@ -778,7 +778,7 @@ export function useAttendanceEngine() {
     if (source === 'kiosk') {
       try {
         playFingerprintChime('success');
-      } catch {}
+      } catch { }
       setKioskConfirmModal({
         open: true,
         type: 'pause',
@@ -866,7 +866,7 @@ export function useAttendanceEngine() {
     if (source === 'kiosk') {
       try {
         playFingerprintChime('success');
-      } catch {}
+      } catch { }
       setKioskConfirmModal({
         open: true,
         type: 'resume',
@@ -1018,18 +1018,35 @@ export function useAttendanceEngine() {
 
     const isFlexEmp = isVariableScheduleEmployee(emp);
     const daySchedule = getEmployeeDaySchedule(empId, active.date, state, bId);
-    const profileHours = parseFloat(emp?.workHoursPerDay || emp?.workHours || (emp?.branchesDetails && emp.branchesDetails[0]?.workHoursPerDay)) || 8;
+    const empBranchPool = [
+      ...(Array.isArray(emp?.branchesDetails) ? emp.branchesDetails : []),
+      ...(Array.isArray(emp?.archivedBranchesDetails) ? emp.archivedBranchesDetails : [])
+    ];
+    const branchBd = bId ? empBranchPool.find((bd) => bd && isBranchMatch(bd.branchId || bd.id, bObj || bId)) : null;
+    const profileHours = parseFloat(
+      branchBd?.workHoursPerDay ||
+      emp?.workHoursPerDay ||
+      emp?.workHours ||
+      (emp?.branchesDetails && emp.branchesDetails[0]?.workHoursPerDay)
+    ) || 8;
     let scheduledHours = profileHours;
 
-    // فحص ما إذا كان للموظف جدول شهري معتمد رسمي لهذا اليوم
-    const activeRoster = !isFlexEmp ? findEmployeeRoster(empId, active.date, state) : null;
-    const hasApprovedMonthlySchedule = !isFlexEmp && Boolean(activeRoster && (activeRoster.status === 'approved' || activeRoster.adminApproved === true || activeRoster.isApproved === true));
+    // فحص ما إذا كان للموظف جدول شهري معتمد رسمي لهذا الفرع وهذا اليوم (دون الجداول الافتراضية الوهمية)
+    const activeRoster = !isFlexEmp ? findEmployeeRoster(empId, active.date, state, bId) : null;
+    const hasApprovedMonthlySchedule = !isFlexEmp && Boolean(
+      activeRoster &&
+      !activeRoster.isFallback &&
+      (activeRoster.status === 'approved' || activeRoster.adminApproved === true || activeRoster.isApproved === true)
+    );
+
+    const isOtherBranchDay = Boolean(daySchedule?.isOtherBranchShift);
+    const isNoShiftScheduledDay = Boolean(hasApprovedMonthlySchedule && daySchedule && !isOtherBranchDay && isNoShiftDayItem(daySchedule));
 
     let hasValidScheduledShift = false;
     let schedStartMins = 0;
     let schedEndMins = 0;
 
-    if (hasApprovedMonthlySchedule && daySchedule && daySchedule.start && daySchedule.end && daySchedule.type !== 'off') {
+    if (hasApprovedMonthlySchedule && daySchedule && !isOtherBranchDay && !isNoShiftScheduledDay && daySchedule.start && daySchedule.end && daySchedule.type !== 'off' && !daySchedule.isOff) {
       const [sH, sM] = daySchedule.start.split(':').map(Number);
       const [eH, eM] = daySchedule.end.split(':').map(Number);
       if (!isNaN(sH) && !isNaN(eH)) {
@@ -1090,6 +1107,12 @@ export function useAttendanceEngine() {
         overtimeStatus = 'none';
       }
     }
+    if (isNoShiftScheduledDay) {
+      scheduledHours = 0;
+      regularHours = netHours;
+      overtimeHours = 0;
+      overtimeStatus = 'none';
+    }
     // ── الحالة الثانية: الموظفون الذين ليس لديهم جدول شهري معتمد / دوام حر ──
     // يتم احتساب وإرسال طلب الإضافي عندما تكون ساعات العمل الفعلية أكبر من ساعات العمل الموضوعة في ملف الموظف
     else {
@@ -1108,7 +1131,7 @@ export function useAttendanceEngine() {
     let existingShifts = [...(state.shifts || [])];
     const openShiftIdx = existingShifts.findIndex(
       (s) => (active.shiftId && s.id === active.shiftId) ||
-             (isEmpShiftMatch(s) && isShiftOpen(s))
+        (isEmpShiftMatch(s) && isShiftOpen(s))
     );
     const shiftId = openShiftIdx >= 0 ? existingShifts[openShiftIdx].id : (active.shiftId || uid());
 
@@ -1135,8 +1158,8 @@ export function useAttendanceEngine() {
       hours: overtimeStatus === 'pending' || isScheduleDeviation ? regularHours : netHours,
       actualWorkedHours: netHours,
       scheduledHours,
-      scheduledStart: daySchedule?.start || '',
-      scheduledEnd: daySchedule?.end || '',
+      scheduledStart: (isOtherBranchDay || isNoShiftScheduledDay) ? '' : (daySchedule?.start || ''),
+      scheduledEnd: (isOtherBranchDay || isNoShiftScheduledDay) ? '' : (daySchedule?.end || ''),
       regularHours,
       overtimeHours,
       earlyOtHours,
@@ -1151,13 +1174,13 @@ export function useAttendanceEngine() {
       excludeDailyAllowance: Boolean(hasEarlierShiftInAnotherBranch),
       note: isScheduleDeviation
         ? (deviationType === 'early_in_early_out'
-            ? `طلب عدم الالتزام بالجدول (حضور مبكر ${earlyArrivalMinutes} د / خروج مبكر ${earlyDepartureMinutes} د) بانتظار اعتماد الإدارة العليا`
-            : `طلب عدم الالتزام بالجدول (تأخير ${lateArrivalMinutes} د / خروج متأخر ${lateDepartureMinutes} د) بانتظار الاعتماد`)
+          ? `طلب عدم الالتزام بالجدول (حضور مبكر ${earlyArrivalMinutes} د / خروج مبكر ${earlyDepartureMinutes} د) بانتظار اعتماد الإدارة العليا`
+          : `طلب عدم الالتزام بالجدول (تأخير ${lateArrivalMinutes} د / خروج متأخر ${lateDepartureMinutes} د) بانتظار الاعتماد`)
         : (overtimeHours > 0
-            ? (earlyOtHours > 0 && lateOtHours > 0
-                ? `ساعات إضافية (+${overtimeHours} س: قبل +${earlyOtHours} س / بعد +${lateOtHours} س) بانتظار الاعتماد`
-                : `ساعات إضافية (+${overtimeHours} س) بانتظار الاعتماد`)
-            : 'تسجيل انصراف بلمسة واحدة'),
+          ? (earlyOtHours > 0 && lateOtHours > 0
+            ? `ساعات إضافية (+${overtimeHours} س: قبل +${earlyOtHours} س / بعد +${lateOtHours} س) بانتظار الاعتماد`
+            : `ساعات إضافية (+${overtimeHours} س) بانتظار الاعتماد`)
+          : 'تسجيل انصراف بلمسة واحدة'),
       statusLabel: isScheduleDeviation ? 'عدم الالتزام بالجدول' : 'حضور حي',
       isLiveActive: false,
       status: 'completed',
@@ -1265,6 +1288,8 @@ export function useAttendanceEngine() {
     }
 
     // ── إنشاء طلب الساعات الإضافية (Overtime Request) عند عدم وجود مخالفة عدم الالتزام ──
+    let createdOvertimeReq = null;
+    let createdOvertimeNotif = null;
     if (overtimeHours > 0 && !isScheduleDeviation) {
       const isFlexEmp = isVariableScheduleEmployee(emp);
       const noBranchMgr = isBranchWithoutManager(bId, state);
@@ -1321,6 +1346,7 @@ export function useAttendanceEngine() {
         source: !hasApprovedMonthlySchedule ? 'flexible_schedule_overtime_tracker' : 'system_overtime_tracker'
       };
       updatedRequests = [overtimeReq, ...updatedRequests];
+      createdOvertimeReq = overtimeReq;
 
       const notifId = `notif_ot_${empId}_${active.date}_${shiftId}`;
       const newNotif = {
@@ -1340,6 +1366,7 @@ export function useAttendanceEngine() {
         requestId: reqId
       };
       updatedNotifications = [newNotif, ...updatedNotifications];
+      createdOvertimeNotif = newNotif;
 
       notifyAdminOnOvertime({
         state,
@@ -1415,7 +1442,7 @@ export function useAttendanceEngine() {
     if (source === 'kiosk') {
       try {
         playFingerprintChime('success');
-      } catch {}
+      } catch { }
       setKioskConfirmModal({
         open: true,
         type: 'checkout',
@@ -1448,6 +1475,8 @@ export function useAttendanceEngine() {
         shiftId: shiftId,
         shiftData: null,
         shiftRecord: finalShiftRecord || newShift,
+        overtimeRequest: createdOvertimeReq,
+        overtimeNotification: createdOvertimeNotif,
         source: 'kiosk_biometric'
       }).catch(err => {
         console.warn('[stopShift] Kiosk outbox enqueue warning:', err);
@@ -1464,10 +1493,17 @@ export function useAttendanceEngine() {
         shiftId: shiftId,
         shiftData: null,
         shiftRecord: finalShiftRecord || newShift,
+        overtimeRequest: createdOvertimeReq,
         requestId: `checkout_${empId}_${Date.now()}`
       }).catch(err => {
         console.warn('[stopShift] Atomic punch call warning (will rely on state sync):', err.message);
       });
+
+      if (createdOvertimeReq) {
+        apiSubmitRequestAtomic(createdOvertimeReq, createdOvertimeNotif).catch(err => {
+          console.warn('[stopShift] Atomic overtime request submit warning:', err?.message);
+        });
+      }
 
       if (saveState) {
         saveState(updatedState).catch(err => console.error('[stopShift] Full state save error:', err));
@@ -1573,14 +1609,14 @@ export function useAttendanceEngine() {
       const updatedShifts = (state.shifts || []).map((s) =>
         s.id === id
           ? {
-              ...s,
-              date,
-              timeIn,
-              timeOut,
-              hours: netHours,
-              breakHours: Math.round(parsedBreak * 100) / 100,
-              note: (note || '').trim()
-            }
+            ...s,
+            date,
+            timeIn,
+            timeOut,
+            hours: netHours,
+            breakHours: Math.round(parsedBreak * 100) / 100,
+            note: (note || '').trim()
+          }
           : s
       );
       let updatedState = { ...state, shifts: updatedShifts };
@@ -1676,7 +1712,7 @@ export function useAttendanceEngine() {
           ...tombstonesToAdd,
           ...associatedReqIds
         ])
-      ).slice(-2000);
+      ).slice(-25000);
 
       let updatedState = {
         ...state,
@@ -1775,13 +1811,13 @@ export function useAttendanceEngine() {
       if (emp.id === empId) {
         const existingDevice = (emp.devices || []).find((d) => d.deviceId === deviceId);
         if (existingDevice) return emp;
-        
+
         if (emp.devices && emp.devices.length > 0) {
           hasError = true;
           errorMessage = 'لا يمكن إضافة جهاز جديد. الرجاء مراجعة الإدارة لحذف جهازك القديم أولاً.';
           return emp;
         }
-        
+
         const newDevice = {
           deviceId,
           deviceInfo,
@@ -1886,9 +1922,9 @@ export function useAttendanceEngine() {
       ])).filter(Boolean).slice(-3000);
 
       try {
-        apiArchiveDeleteEmployee(empId).catch(() => {});
-        hardDeleteEntityFast('employee', empIdStr).catch(() => {});
-      } catch {}
+        apiArchiveDeleteEmployee(empId).catch(() => { });
+        hardDeleteEntityFast('employee', empIdStr).catch(() => { });
+      } catch { }
 
       const updatedState = {
         ...state,

@@ -40,6 +40,22 @@ export default function FinancialReportsModule({
   const dataContext = useData();
   const computeEmpSummary = dataContext?.computeEmpSummary || state?.computeEmpSummary || null;
 
+  // ⚡ عزل التبعيات الدقيق (Fine-Grained Memoization):
+  // الحساب يعتمد حصرياً على مصفوفات المالية والرواتب المباشرة، مانعاً تفريغ الكاش مع أحداث الـ Socket العامة
+  const branches = state?.branches || [];
+  const employees = state?.employees;
+  const branchSales = state?.branchSales;
+  const finances = state?.finances;
+  const transactions = state?.transactions;
+  const adjustments = state?.adjustments;
+  const loans = state?.loans;
+  const shifts = state?.shifts;
+  const attendance = state?.attendance;
+  const punches = state?.punches;
+  const secondments = state?.secondments;
+  const activeShifts = state?.activeShifts;
+  const rosters = state?.rosters;
+
   // ── Compute Financial Report via Engine ──
   const report = useMemo(() => {
     return computeComprehensiveFinancialReport({
@@ -51,9 +67,27 @@ export default function FinancialReportsModule({
       customTo,
       computeEmpSummary
     });
-  }, [state, filterBranchId, periodMode, selectedMonth, customFrom, customTo, computeEmpSummary]);
-
-  const branches = state?.branches || [];
+  }, [
+    branches,
+    employees,
+    branchSales,
+    finances,
+    transactions,
+    adjustments,
+    loans,
+    shifts,
+    attendance,
+    punches,
+    secondments,
+    activeShifts,
+    rosters,
+    filterBranchId,
+    periodMode,
+    selectedMonth,
+    customFrom,
+    customTo,
+    computeEmpSummary
+  ]);
 
   // ── Handlers: Excel Export ──
   const handleExportExcel = () => {
@@ -274,7 +308,7 @@ export default function FinancialReportsModule({
 
   return (
     <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px', direction: 'rtl' }}>
-      
+
       {/* ── 1. Header Banner ── */}
       <div className="card settings-card" style={{
         padding: '22px 26px',
@@ -464,7 +498,7 @@ export default function FinancialReportsModule({
       {/* ── 4. Advanced Filter Toolbar ── */}
       <div className="card settings-card" style={{ padding: '16px 20px', borderRadius: '14px', border: '1px solid #e2e8f0', background: '#ffffff' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
-          
+
           {/* View Mode Tabs */}
           <div style={{ display: 'flex', background: '#f1f5f9', padding: '4px', borderRadius: '10px', gap: '4px' }}>
             <button
@@ -1064,7 +1098,7 @@ export default function FinancialReportsModule({
 
                 {/* Modal Body */}
                 <div style={{ padding: '20px 24px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '18px' }}>
-                  
+
                   {/* Quick KPIs */}
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '12px' }}>
                     <div style={{ background: '#f0fdf4', padding: '12px 14px', borderRadius: '12px', border: '1px solid #bbf7d0' }}>
@@ -1272,7 +1306,7 @@ export default function FinancialReportsModule({
       {/* ───────────────────────────────────────────────────────────── */}
       {activeTab === 'visual' && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px' }}>
-          
+
           {/* Visual 1: Payment Method Share */}
           <div className="card settings-card" style={{ padding: '20px', borderRadius: '16px', border: '1px solid #e2e8f0', background: '#ffffff' }}>
             <h4 style={{ margin: '0 0 14px 0', fontSize: '15px', fontWeight: '800', color: '#1e293b' }}>

@@ -2,8 +2,11 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-# تثبيت متصفح Chromium ومكتبات الخطوط لدعم اللغة العربية وتوليد الفواتير PDF بدقة
-RUN apk add --no-cache chromium nss freetype harfbuzz ca-certificates ttf-freefont font-noto font-noto-arabic font-noto-extra font-dejavu
+# تثبيت متصفح Chromium ومكتبات الخطوط لدعم اللغة العربية وتوليد التقارير والفواتير PDF بأعلى دقة
+RUN apk add --no-cache chromium nss freetype harfbuzz ca-certificates font-noto font-noto-arabic font-noto-kufi-arabic font-noto-naskh-arabic font-noto-extra font-dejavu wget \
+    && mkdir -p /usr/share/fonts/cairo \
+    && wget -q -O /usr/share/fonts/cairo/Cairo.ttf https://github.com/google/fonts/raw/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf \
+    && fc-cache -fv
 
 ENV CHROME_BIN=/usr/bin/chromium-browser
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser

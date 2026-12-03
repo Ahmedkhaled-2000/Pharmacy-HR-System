@@ -429,6 +429,74 @@ export default function DayDetailsModal({ details, onClose }) {
               )}
             </div>
           </div>
+
+          {/* Section 4: سجل التدقيق ورتبة القرار (Decision Revision Audit Trail) */}
+          {(Array.isArray(punch?.actionHistory) && punch.actionHistory.length > 0) || punch?.decisionRevision ? (
+            <div style={{
+              background: '#ffffff',
+              border: '1px solid #cbd5e1',
+              borderRadius: '12px',
+              overflow: 'hidden'
+            }}>
+              <div style={{
+                background: '#f8fafc',
+                padding: '10px 14px',
+                fontWeight: 800,
+                fontSize: '13.5px',
+                color: '#334155',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                borderBottom: '1px solid #cbd5e1'
+              }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span>🛡️</span>
+                  <span>سجل حصانة القرارات والتعديلات (Audit Trail)</span>
+                </span>
+                {punch?.decisionRevision && (
+                  <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '2px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: 800 }}>
+                    Rev #{punch.decisionRevision}
+                  </span>
+                )}
+              </div>
+              <div style={{ padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {Array.isArray(punch?.actionHistory) && punch.actionHistory.length > 0 ? (
+                  [...punch.actionHistory].reverse().map((h, hIdx) => (
+                    <div
+                      key={hIdx}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '6px',
+                        padding: '7px 10px',
+                        borderRadius: '8px',
+                        background: '#f8fafc',
+                        border: '1px solid #e2e8f0',
+                        fontSize: '12px'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700, color: '#0f172a' }}>
+                        <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 6px', borderRadius: '6px', fontSize: '10.5px', fontWeight: 800 }}>
+                          Rev #{h.rev || '—'}
+                        </span>
+                        <span>{h.action}</span>
+                        {h.by && <span style={{ color: '#0284c7' }}>• {h.by}</span>}
+                      </div>
+                      <div style={{ color: '#64748b', fontSize: '11px' }}>
+                        {h.at ? new Date(h.at).toLocaleString('ar-EG') : ''}
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ fontSize: '12px', color: '#64748b' }}>
+                    النسخة المحفوظة برتبة قرار #{punch.decisionRevision} محمية ضد الارتداد.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
         </div>
 
         {/* Footer */}

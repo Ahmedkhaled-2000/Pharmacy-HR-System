@@ -228,20 +228,70 @@ class SentinelDaemon extends EventEmitter {
     }
   }
 
+  // طلب أمر إعادة التشغيل عبر السيرفر السحابي كصمام أمان إضافي (Cloud ADMS Fallback)
+  triggerCloudReboot() {
+    return new Promise((resolve) => {
+      const sn = this.settings.deviceSerial;
+      if (!sn) return resolve({ ok: false, error: 'الرقم التسلسلي غير محدد' });
+
+      const payload = JSON.stringify({});
+      const req = http.request({
+        hostname: this.settings.cloudIp,
+        port: 5000,
+        path: `/api/biometrics/devices/${encodeURIComponent(sn)}/reboot`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload)
+        },
+        timeout: 4000
+      }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          resolve({ ok: res.statusCode === 200, statusCode: res.statusCode, body });
+        });
+      });
+
+      req.on('error', (err) => resolve({ ok: false, error: err.message }));
+      req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'انتهت المهلة مع السيرفر السحابي' }); });
+      req.write(payload);
+      req.end();
+    });
+  }
+
   // تنفيذ الإنعاش البرمجي (Soft Reboot)
   async triggerSoftReboot(isAuto = false) {
     const label = isAuto ? 'الإنعاش التلقائي' : 'الإنعاش اليدوي';
-    this.log(`⚡ بدء إرسال نبضة ${label} لماكينة البصمة (${this.settings.deviceIp})...`, 'heal');
+    const detectedMode = this.state.device.mode || 'TCP';
+    this.log(`⚡ بدء إرسال نبضة ${label} لماكينة البصمة (${this.settings.deviceIp}) عبر بروتوكول ${detectedMode}...`, 'heal');
 
-    const result = await zk.sendSoftReboot(this.settings.deviceIp, this.settings.devicePort, 4000);
+    let result = await zk.sendSoftReboot(this.settings.deviceIp, this.settings.devicePort, 5000, detectedMode);
+
     if (result.success) {
       this.state.autoHealCount++;
       this.state.lastHealAt = new Date().toLocaleTimeString('ar-EG');
       this.state.consecutiveCloudFailures = 0;
       this.log(`✅ ${result.message} أعيد تنشيط كارت شبكة الماكينة بنجاح وستتصل بالسيرفر خلال 10 ثوانٍ.`, 'success');
-      this.emit('healed', { isAuto, timestamp: new Date().toISOString() });
+      this.emit('healed', { isAuto, protocol: result.protocol || detectedMode, timestamp: new Date().toISOString() });
     } else {
-      this.log(`❌ فشل أمر الإنعاش: ${result.reason}`, 'error');
+      // صمام الأمان الثالث: في حال فشل الاتصال المباشر على الشبكة المحلية، نرسل أمر الإنعاش عبر السيرفر السحابي (ADMS)
+      if (this.state.internet.status === 'online' && this.settings.deviceSerial) {
+        this.log(`⚠️ تعذر الإنعاش المحلي (${result.reason}). جاري التوجيه للإنعاش السحابي (Cloud ADMS Fallback)...`, 'warn');
+        const cloudResult = await this.triggerCloudReboot();
+        if (cloudResult.ok) {
+          this.state.autoHealCount++;
+          this.state.lastHealAt = new Date().toLocaleTimeString('ar-EG');
+          this.state.consecutiveCloudFailures = 0;
+          this.log('✅ تم تسجيل وتوجيه أمر إعادة تشغيل الماكينة بنجاح عبر السيرفر السحابي (Cloud ADMS)!', 'success');
+          this.emit('healed', { isAuto, protocol: 'CLOUD_ADMS', timestamp: new Date().toISOString() });
+          result = { success: true, message: 'تم إرسال أمر إعادة التشغيل عبر السيرفر السحابي بنجاح' };
+        } else {
+          this.log(`❌ فشل أمر الإنعاش المحلي والسحابي: ${result.reason}`, 'error');
+        }
+      } else {
+        this.log(`❌ فشل أمر الإنعاش: ${result.reason}`, 'error');
+      }
     }
 
     this.emit('state-change', this.getState());

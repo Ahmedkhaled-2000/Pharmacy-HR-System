@@ -11,6 +11,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   Browsers,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -326,6 +327,131 @@ function formatWhatsAppNumber(phone) {
   return `${clean}@s.whatsapp.net`;
 }
 
+/**
+ * تحديد ما إذا كانت الرسالة الواردة موجهة إلى بوت وأوامر إدارة المشتريات (OutStock Procurement)
+ */
+export function shouldRouteToProcurementBot(rawText = '', hasQuotedMsg = false) {
+  const norm = String(rawText || '')
+    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u00A0]/g, '')
+    .replace(/[٠-٩]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 1632 + 48))
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .trim();
+  if (!norm) return false;
+  const lower = norm.toLowerCase();
+
+  // استبعاد أوامر طلبات الموظفين HR الصريحة وأوامر مراقبة النظام للمالك
+  if (/^(!|#|\/)?(طلبات|الطلبات|requests|pending)\b/i.test(lower)) return false;
+  if (/^(مراقبه\s+النظام|تقرير\s+النواقص\s+الشامل)$/i.test(norm) || lower === 'outstock' || lower === 'outstock report') return false;
+  if (/\bRQ\d+\b/i.test(norm)) return false;
+
+  // 1. أمر قائمة الأوامر والمساعدة للمشتريات والتجميل (معزولة)
+  if (
+    /^(اوامر\s+المشتريات|قائمه\s+اوامر\s+المشتريات|مساعده\s+المشتريات|اوامر\s+التجميل|قائمه\s+اوامر\s+التجميل|مساعده\s+التجميل|!اوامر|\/اوامر|!مساعده\s+المشتريات|!اوامر\s+التجميل)$/i.test(norm) ||
+    lower === 'procurement help' ||
+    lower === 'procurement commands' ||
+    lower === 'cosmetics help' ||
+    lower === 'cosmetics commands'
+  ) {
+    return true;
+  }
+
+  // 1.5 أوامر التحكم في تفعيل/إيقاف بوت ورسائل المشتريات
+  if (
+    /^(ايقاف|تعطيل|وقف|تفعيل|تشغيل)\s+(اوامر\s+المشتريات|بوت\s+المشتريات|اوامر\s+الوتساب|اوامر\s+الواتساب|رسائل\s+المشتريات|اشعارات\s+المشتريات|تنبيهات\s+المشتريات)$/i.test(norm) ||
+    /^(حاله\s+بوت\s+المشتريات|حاله\s+اوامر\s+المشتريات|حاله\s+رسائل\s+المشتريات|حاله\s+المشتريات)$/i.test(norm)
+  ) {
+    return true;
+  }
+
+  // 2. أوامر طلب تقارير الفروع والأدوية المتناقصة والأصناف المنفصلة ومستحضرات التجميل
+  if (
+    /^(مشتريات|المشتريات|الاصناف|كل\s+الاصناف|كافه\s+الاصناف|تجميل|التجميل|مستحضرات\s+التجميل)(\s|$)/i.test(norm) ||
+    /^(تقرير\s+الاصناف|تقارير\s+الاصناف|كشف\s+الاصناف|تقرير\s+التجميل|تقارير\s+التجميل|طلبات\s+التجميل|نواقص\s+التجميل|اصناف\s+التجميل|تقرير\s+مستحضرات\s+التجميل|نواقص\s+مستحضرات\s+التجميل|تقرير\s+المشتريات|تقارير\s+المشتريات|طلبات\s+الفروع|تقرير\s+الفروع|تقارير\s+الفروع|النواقص|ادويه\s+النواقص|تقرير\s+النواقص|تقرير\s+كل\s+الحالات|الاصناف\s+المنفصله|تقرير\s+الاصناف\s+المنفصله|كشف\s+منفصل|متناقص|الادويه\s+المتناقصه|ادويه\s+متناقص)/i.test(norm) ||
+    /^تقرير\s+فرع\s+/i.test(norm) ||
+    /^(تقرير|كشف)\s+.*(المشتريات|النواقص|متناقص|المتناقص|المتناقصه|الفروع|المنفصله|الاصناف|التجميل|اكسل|excel|دواء|ادويه|تجميل|مستلزمات|ورقيات)/i.test(norm)
+  ) {
+    return true;
+  }
+
+  // 3. أوامر الرد على الأصناف بأكواد Pxxx أو بدائل أو استعلام دواء أو ردود متعددة الأسطر
+  if (/\bP\d{2,6}\b/i.test(norm)) return true;
+  if (/^(?:استعلام|بحث\s+صنف|حاله\s+صنف)\s+/i.test(norm)) return true;
+
+  const lines = norm.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 1 && lines.every((l) => /^(P\d+|\d+)\s+(متوفر|غير\s+متوفر|ناقص|تجهيز|قيد\s+التجهيز|كميه|تعديل)/i.test(l))) {
+    return true;
+  }
+
+  // 4. أوامر القرارات المفردة أو الجماعية (سواء بكود أو بالرد بالاقتباس على رسالة تقرير)
+  if (/^(الكل\s+(متوفر|تجهيز|قيد\s+التجهيز|غير\s+متوفر|ناقص)|(متوفر|تجهيز|قيد\s+التجهيز|غير\s+متوفر|ناقص)\s+الكل)/i.test(norm)) {
+    return true;
+  }
+  if (hasQuotedMsg && /^(متوفر|غير\s+متوفر|ناقص|تجهيز|قيد\s+التجهيز|كميه|تعديل|تاكيد)\b/i.test(norm)) {
+    return true;
+  }
+
+  return false;
+}
+
+// ── محلل إصدار بروتوكول WhatsApp Web الحي (مع كاش وتزامن ذري ومنع أخطاء 405) ────
+const WA_VERSION_CACHE = {
+  version: null,
+  fetchedAt: 0,
+  inflight: null,
+  ttlMs: 6 * 60 * 60 * 1000
+};
+
+async function resolveWaWebVersion(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && WA_VERSION_CACHE.version && (now - WA_VERSION_CACHE.fetchedAt) < WA_VERSION_CACHE.ttlMs) {
+    return WA_VERSION_CACHE.version;
+  }
+  if (!forceRefresh && WA_VERSION_CACHE.inflight) {
+    return WA_VERSION_CACHE.inflight;
+  }
+
+  const task = (async () => {
+    const withTimeout = (promise, ms) => Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('WA version fetch timeout')), ms))
+    ]);
+
+    try {
+      const webRes = await withTimeout(fetchLatestWaWebVersion({}), 6000);
+      if (Array.isArray(webRes?.version) && webRes.version.length === 3) {
+        WA_VERSION_CACHE.version = webRes.version;
+        WA_VERSION_CACHE.fetchedAt = Date.now();
+        console.log(`[WhatsApp Version] 🔄 Live WA Web version resolved: [${webRes.version.join(', ')}]`);
+        return webRes.version;
+      }
+    } catch (err) {
+      console.warn('[WhatsApp Version] fetchLatestWaWebVersion fallback:', err?.message || err);
+    }
+
+    try {
+      const baileysRes = await withTimeout(fetchLatestBaileysVersion(), 5000);
+      if (Array.isArray(baileysRes?.version) && baileysRes.version.length === 3) {
+        WA_VERSION_CACHE.version = baileysRes.version;
+        WA_VERSION_CACHE.fetchedAt = Date.now();
+        return baileysRes.version;
+      }
+    } catch { }
+
+    return WA_VERSION_CACHE.version || [2, 3000, 1056665813];
+  })();
+
+  WA_VERSION_CACHE.inflight = task;
+  try {
+    return await task;
+  } finally {
+    if (WA_VERSION_CACHE.inflight === task) {
+      WA_VERSION_CACHE.inflight = null;
+    }
+  }
+}
+
 // ── فئة إدارة جلسة الواتساب المنفصلة (WhatsAppSession) ───────────────────────────
 class WhatsAppSession {
   constructor(sessionId, sessionDir) {
@@ -341,8 +467,33 @@ class WhatsAppSession {
     this.lastError = null;
     this.isConnecting = false;
     this.reconnectTimer = null;
+    this.nextRetryAt = 0;
+    this.forceVersionRefresh = false;
     this.consecutiveFailures = 0;
     this.uptime = Date.now();
+    this.hydrateIdentityFromCreds();
+  }
+
+  addLog(level, message) {
+    this.logs.push({ time: new Date().toISOString(), level, message: String(message || '') });
+    if (this.logs.length > 50) {
+      this.logs = this.logs.slice(-50);
+    }
+  }
+
+  hydrateIdentityFromCreds() {
+    try {
+      const credsFile = path.join(this.sessionDir, 'creds.json');
+      if (!fs.existsSync(credsFile)) return;
+      const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+      const rawJid = creds?.me?.id || '';
+      if (rawJid && !this.phone) {
+        this.phone = rawJid.split(':')[0].replace(/\D/g, '') || rawJid.split('@')[0];
+      }
+      if (creds?.me?.name && !this.deviceName) {
+        this.deviceName = creds.me.name;
+      }
+    } catch { }
   }
 
   // تنظيف مجلد اعتمادات الجلسة
@@ -381,6 +532,11 @@ class WhatsAppSession {
   // الاتصال بمحرك Baileys
   async connect() {
     if (this.isConnecting) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.nextRetryAt = 0;
     this.isConnecting = true;
 
     try {
@@ -395,6 +551,7 @@ class WhatsAppSession {
       if (fs.existsSync(credsFile)) {
         try {
           JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+          this.hydrateIdentityFromCreds();
         } catch {
           console.warn(`[WhatsApp:${this.sessionId}] ⚠️ Corrupted creds.json, purging session...`);
           this.purgeSessionDir();
@@ -406,11 +563,9 @@ class WhatsAppSession {
 
       const { state, saveCreds } = await useMultiFileAuthState(this.sessionDir);
 
-      let waVersion = [2, 3000, 1043857760];
-      try {
-        const fetched = await fetchLatestBaileysVersion();
-        if (fetched?.version) waVersion = fetched.version;
-      } catch { }
+      const shouldRefreshVersion = Boolean(this.forceVersionRefresh);
+      this.forceVersionRefresh = false;
+      const waVersion = await resolveWaWebVersion(shouldRefreshVersion);
 
       const sessionBrowserName = this.sessionId.startsWith('branch_')
         ? `Pharmacy Branch (${this.sessionId.replace('branch_', '')})`
@@ -448,6 +603,11 @@ class WhatsAppSession {
             }
 
             const rawMsg = msg.message;
+            const quotedMessageId =
+              rawMsg?.extendedTextMessage?.contextInfo?.stanzaId ||
+              rawMsg?.contextInfo?.stanzaId ||
+              null;
+
             const text = rawMsg?.conversation ||
               rawMsg?.extendedTextMessage?.text ||
               rawMsg?.ephemeralMessage?.message?.extendedTextMessage?.text ||
@@ -471,9 +631,27 @@ class WhatsAppSession {
             ];
             const isDevKeyword = devKeywords.includes(firstWord);
 
-            if (!isPrefixed && !isSuffixed && !isDevKeyword) continue;
+            const reqDecisionPrefixes = [
+              'قبول', 'موافق', 'موافقة', 'اعتماد', 'نعم', 'approve', 'ok', 'yes', '1',
+              'رفض', 'مرفوض', 'لا', 'reject', 'no', '2', 'طلبات', 'الطلبات', 'pending', 'requests'
+            ];
+            const isProcurementBotCmd = shouldRouteToProcurementBot(trimmed, Boolean(quotedMessageId));
+            const isOutstockBotCmd =
+              trimmed.includes('تقرير النواقص') ||
+              trimmed.includes('مراقبة النظام') ||
+              trimmed.toLowerCase().startsWith('outstock');
+            const isRequestCommand =
+              Boolean(quotedMessageId) ||
+              reqDecisionPrefixes.includes(firstWord) ||
+              trimmed.startsWith('✅') ||
+              trimmed.startsWith('❌') ||
+              trimmed.startsWith('👍') ||
+              trimmed.startsWith('👎');
+
+            if (!isPrefixed && !isSuffixed && !isDevKeyword && !isRequestCommand && !isOutstockBotCmd && !isProcurementBotCmd) continue;
 
             const participant = msg.key.participant || msg.participant || '';
+            const altJid = msg.key.remoteJidAlt || msg.key.participantAlt || msg.key.senderPn || '';
             const rawSender = (participant ? participant.split('@')[0] : senderJid.split('@')[0]) || '';
             const rawId = rawSender.split(':')[0].replace(/\D/g, '');
             const isLid = senderJid.endsWith('@lid') || (participant && participant.endsWith('@lid'));
@@ -487,8 +665,172 @@ class WhatsAppSession {
               if (resolved) {
                 senderPhone = resolved;
                 senderLid = rawId;
+              } else if (altJid && altJid.includes('@s.whatsapp.net')) {
+                const altPhone = altJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+                if (altPhone) {
+                  senderPhone = altPhone;
+                  senderLid = rawId;
+                }
               }
             }
+
+            // 📊 توجيه أوامر وقرارات إدارة المشتريات (تقارير الفروع، الإكسل، أوامر الرد على الأصناف، وقائمة الأوامر)
+            if (isProcurementBotCmd && !isDevKeyword) {
+              console.log(`[Procurement Bot Inbound] Session: ${this.sessionId}, from: ${senderPhone} (LID: ${senderLid || 'none'}, JID: ${senderJid}), text: "${trimmed}"`);
+              const procUrls = [
+                'http://hr-backend-server:5000/api/outstock/whatsapp/inbound-decision',
+                'http://127.0.0.1:5000/api/outstock/whatsapp/inbound-decision',
+                'http://localhost:5000/api/outstock/whatsapp/inbound-decision'
+              ];
+              let handledByProc = false;
+              for (const pUrl of procUrls) {
+                try {
+                  const resp = await fetch(pUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      sessionId: this.sessionId,
+                      senderPhone,
+                      senderLid,
+                      senderJid,
+                      quotedMessageId,
+                      message: trimmed
+                    }),
+                    signal: AbortSignal.timeout(25000)
+                  });
+                  const data = await resp.json().catch(() => ({}));
+                  if (!resp.ok) {
+                    console.warn(`[Procurement Bot Inbound Warn] ${pUrl} -> HTTP ${resp.status}:`, data?.error || 'unknown error');
+                  }
+                  if (resp.ok && data?.handled) {
+                    handledByProc = true;
+                    if (data.documentBase64) {
+                      await this.sock.sendMessage(senderJid, {
+                        document: Buffer.from(data.documentBase64, 'base64'),
+                        mimetype: data.documentMimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                        fileName: data.fileName || 'Procurement_Orders_Report.xlsx',
+                        caption: data.caption || ''
+                      });
+                    }
+                    const repliesList = Array.isArray(data.replies) && data.replies.length > 0
+                      ? data.replies.filter(Boolean)
+                      : (data.reply ? [data.reply] : []);
+                    for (let rIdx = 0; rIdx < repliesList.length; rIdx++) {
+                      const chunkText = repliesList[rIdx];
+                      const quoteOpt = (rIdx === 0 && !data.documentBase64) ? { quoted: msg } : {};
+                      try {
+                        await this.sock.sendMessage(senderJid, { text: chunkText }, quoteOpt);
+                      } catch {
+                        await this.sock.sendMessage(senderJid, { text: chunkText });
+                      }
+                      if (rIdx < repliesList.length - 1) {
+                        await new Promise((r) => setTimeout(r, 250));
+                      }
+                    }
+                    console.log(`[Procurement Bot Reply] ✅ Sent ${repliesList.length} text(s)${data.documentBase64 ? ' + Excel' : ''} to ${senderJid}`);
+                    break;
+                  }
+                } catch (procErr) {
+                  console.warn(`[Procurement Bot Fetch Warn] ${pUrl}:`, procErr.message);
+                }
+              }
+              if (handledByProc) continue;
+            }
+
+            // 📊 توجيه أوامر مراقبة نظام OutStock للمالك (تقرير النواقص / مراقبة النظام)
+            if (isOutstockBotCmd && !isDevKeyword) {
+              const outstockUrls = [
+                'http://hr-backend-server:5000/api/outstock/whatsapp/owner-command',
+                'http://127.0.0.1:5000/api/outstock/whatsapp/owner-command',
+                'http://localhost:5000/api/outstock/whatsapp/owner-command'
+              ];
+              let handledByOutstock = false;
+              for (const oUrl of outstockUrls) {
+                try {
+                  const resp = await fetch(oUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      sessionId: this.sessionId,
+                      senderPhone,
+                      senderLid,
+                      senderJid,
+                      message: trimmed
+                    }),
+                    signal: AbortSignal.timeout(25000)
+                  });
+                  const data = await resp.json().catch(() => ({}));
+                  if (resp.ok && data?.handled) {
+                    handledByOutstock = true;
+                    if (data.pdfBase64) {
+                      await this.sock.sendMessage(senderJid, {
+                        document: Buffer.from(data.pdfBase64, 'base64'),
+                        mimetype: 'application/pdf',
+                        fileName: data.fileName || 'OutStock_Monitoring_Report.pdf',
+                        caption: data.reply || ''
+                      });
+                    } else if (data.reply) {
+                      await this.sock.sendMessage(senderJid, { text: data.reply });
+                    }
+                    break;
+                  }
+                } catch { }
+              }
+              if (handledByOutstock) continue;
+            }
+
+            // 📩 توجيه أوامر وقرارات طلبات الموظفين أولاً إذا طابقت نمط الطلبات أو الرد بالاقتباس
+            if (isRequestCommand && !isDevKeyword) {
+              const reqBackendUrls = [
+                'http://hr-backend-server:5000/api/whatsapp/requests/inbound-decision',
+                'http://127.0.0.1:5000/api/whatsapp/requests/inbound-decision',
+                'http://localhost:5000/api/whatsapp/requests/inbound-decision'
+              ];
+              let handledByReqEngine = false;
+              for (const rUrl of reqBackendUrls) {
+                try {
+                  const resp = await fetch(rUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      sessionId: this.sessionId,
+                      senderPhone,
+                      senderLid,
+                      senderJid,
+                      quotedMessageId,
+                      message: trimmed
+                    }),
+                    signal: AbortSignal.timeout(12000)
+                  });
+                  const data = await resp.json().catch(() => ({}));
+                  if (resp.ok) {
+                    handledByReqEngine = true;
+                    const repliesList = Array.isArray(data.replies) && data.replies.length > 0
+                      ? data.replies.filter(Boolean)
+                      : (data.reply ? [data.reply] : []);
+                    for (let rIdx = 0; rIdx < repliesList.length; rIdx++) {
+                      const chunkText = repliesList[rIdx];
+                      const quoteOpt = rIdx === 0 ? { quoted: msg } : {};
+                      try {
+                        await this.sock.sendMessage(senderJid, { text: chunkText }, quoteOpt);
+                      } catch {
+                        await this.sock.sendMessage(senderJid, { text: chunkText });
+                      }
+                      if (rIdx < repliesList.length - 1) {
+                        await new Promise((r) => setTimeout(r, 250));
+                      }
+                    }
+                    if (repliesList.length > 0) {
+                      console.log(`[WA Requests Reply] ✅ Sent ${repliesList.length} message(s) to ${senderJid}`);
+                    }
+                    break;
+                  }
+                } catch { }
+              }
+              if (handledByReqEngine) continue;
+            }
+
+            if (!isPrefixed && !isSuffixed && !isDevKeyword) continue;
 
             console.log(`[Dev CLI Inbound] Session: ${this.sessionId}, from: ${senderPhone} (LID: ${senderLid || 'none'}, JID: ${senderJid}), text: "${trimmed}"`);
 
@@ -503,7 +845,10 @@ class WhatsAppSession {
               try {
                 const resp = await fetch(sUrl, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-internal-gateway-secret': process.env.WA_GATEWAY_SECRET || process.env.JWT_SECRET || 'pharmacy_jwt_secret_key_2026_super_secure'
+                  },
                   body: JSON.stringify({
                     sessionId: this.sessionId,
                     senderPhone,
@@ -566,6 +911,12 @@ class WhatsAppSession {
         if (connection === 'open') {
           this.isConnecting = false;
           this.consecutiveFailures = 0;
+          this.forceVersionRefresh = false;
+          this.nextRetryAt = 0;
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
           this.status = 'CONNECTED';
           this.qrCodeDataUrl = '';
           this.lastError = null;
@@ -575,6 +926,7 @@ class WhatsAppSession {
           this.phone = cleanPhone;
           this.deviceName = this.sock.user?.name || `WhatsApp Linked (+${cleanPhone})`;
 
+          this.addLog('info', `CONNECTED (+${cleanPhone})`);
           console.log(`[WhatsApp:${this.sessionId}] 🎉 CONNECTED! Linked Phone: +${cleanPhone}`);
         }
 
@@ -589,8 +941,10 @@ class WhatsAppSession {
             console.log(`[WhatsApp:${this.sessionId}] ⏱️ QR expired. Refreshing...`);
             this.consecutiveFailures = 0;
             this.status = 'QR_READY';
+            this.lastError = null;
             if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = setTimeout(() => this.connect(), 1200);
+            this.nextRetryAt = Date.now() + 1200;
+            this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, 1200);
             return;
           }
 
@@ -604,17 +958,34 @@ class WhatsAppSession {
             this.deviceName = '';
             this.qrCodeDataUrl = '';
             this.consecutiveFailures = 0;
+            this.lastError = 'تم تسجيل الخروج من هاتف الواتساب؛ يرجى مسح QR جديد.';
+            this.addLog('warn', 'Logged out (401) — session purged');
             this.purgeSessionDir();
 
             if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = setTimeout(() => this.connect(), 2500);
+            this.nextRetryAt = Date.now() + 2500;
+            this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, 2500);
           } else {
             this.consecutiveFailures++;
-            this.status = this.phone ? 'CONNECTING' : 'DISCONNECTED';
+            if (statusCode === 405) {
+              this.forceVersionRefresh = true;
+              this.lastError = `رفض خادم واتساب الاتصال (رمز 405${errorMessage ? `: ${errorMessage}` : ''}) — جاري تحديث نسخة واتساب ويب وإعادة الاتصال.`;
+            } else {
+              this.lastError = statusCode
+                ? `انقطع الاتصال بخادم واتساب (رمز ${statusCode}${errorMessage ? `: ${errorMessage}` : ''})`
+                : (errorMessage || 'انقطع الاتصال بخادم واتساب — جاري إعادة المحاولة تلقائياً.');
+            }
+            this.addLog('warn', `Closed (statusCode=${statusCode || 'unknown'}): ${errorMessage || 'no detail'}`);
+
+            const isPaired = Boolean(this.phone || this.hasValidCreds());
+            this.status = isPaired ? 'CONNECTING' : 'DISCONNECTED';
             if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-            const delay = Math.min(2000 * Math.max(1, this.consecutiveFailures), 15000);
+            const delay = statusCode === 405
+              ? Math.min(5000 * Math.max(1, this.consecutiveFailures), 60000)
+              : Math.min(2000 * Math.max(1, this.consecutiveFailures), 20000);
+            this.nextRetryAt = Date.now() + delay;
             console.log(`[WhatsApp:${this.sessionId}] ⏳ Reconnecting in ${delay / 1000}s (attempt: ${this.consecutiveFailures})...`);
-            this.reconnectTimer = setTimeout(() => this.connect(), delay);
+            this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, delay);
           }
         }
       });
@@ -754,21 +1125,25 @@ function bootExistingSessions() {
     console.error('[Session Boot Error]:', err.message);
   }
 }
-bootExistingSessions();
+if (process.env.WA_DISABLE_AUTO_BOOT !== 'true') {
+  bootExistingSessions();
 
-// ── حارس ذاتي ذكي لكل الجلسات (24/7 Watchdog Loop) ─────────────────────────────
-setInterval(() => {
-  for (const session of sessionRegistry.values()) {
-    try {
-      if (session.status !== 'CONNECTED' && !session.isConnecting && session.hasValidCreds()) {
-        console.log(`[Watchdog] 🛡️ Auto-reconnecting paired session "${session.sessionId}"...`);
-        session.connect();
+  // ── حارس ذاتي ذكي لكل الجلسات (24/7 Watchdog Loop) ─────────────────────────────
+  setInterval(() => {
+    const now = Date.now();
+    for (const session of sessionRegistry.values()) {
+      try {
+        const retryPending = Boolean(session.reconnectTimer || (session.nextRetryAt && now < session.nextRetryAt));
+        if (session.status !== 'CONNECTED' && !session.isConnecting && !retryPending && session.hasValidCreds()) {
+          console.log(`[Watchdog] 🛡️ Auto-reconnecting paired session "${session.sessionId}"...`);
+          session.connect();
+        }
+      } catch (err) {
+        console.warn(`[Watchdog] Warning for "${session.sessionId}":`, err.message);
       }
-    } catch (err) {
-      console.warn(`[Watchdog] Warning for "${session.sessionId}":`, err.message);
     }
-  }
-}, 30000);
+  }, 30000);
+}
 
 // ── إعداد خادم Express ومسارات الـ REST API ────────────────────────────────────
 const app = express();
@@ -857,7 +1232,7 @@ app.get(['/status', '/api/status'], (req, res) => {
   const sId = extractSessionId(req);
   const session = getOrCreateSession(sId, true);
 
-  if (session.status === 'DISCONNECTED' && !session.sock && !session.isConnecting) {
+  if (session.status === 'DISCONNECTED' && !session.sock && !session.isConnecting && !session.reconnectTimer) {
     console.log(`[WhatsApp:${sId}] ⚡ Dormant session probe, auto-waking up...`);
     session.connect();
   }
@@ -947,9 +1322,9 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
   const sId = extractSessionId(req);
   const session = getOrCreateSession(sId, false);
 
-  const { phone, message, pdfBase64, pdfHtml, fileName, imageUrl, imageBase64, images, strictSession } = req.body;
+  const { phone, jid: explicitJid, message, poll, pdfBase64, pdfHtml, documentBase64, documentMimeType, fileName, imageUrl, imageBase64, images, strictSession } = req.body;
 
-  if (!phone || (!message && !pdfBase64 && !pdfHtml && !imageUrl && !imageBase64 && (!Array.isArray(images) || images.length === 0))) {
+  if ((!phone && !explicitJid) || (!message && !poll && !pdfBase64 && !pdfHtml && !documentBase64 && !imageUrl && !imageBase64 && (!Array.isArray(images) || images.length === 0))) {
     return res.status(400).json({ success: false, error: 'رقم الهاتف ونص الرسالة أو ملف الميديا مطلوبان.' });
   }
 
@@ -984,7 +1359,7 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
     });
   }
 
-  const jid = formatWhatsAppNumber(phone);
+  const jid = (explicitJid && String(explicitJid).includes('@')) ? String(explicitJid).trim() : formatWhatsAppNumber(phone);
   if (!jid) {
     return res.status(400).json({ success: false, error: 'رقم الهاتف غير صالح.' });
   }
@@ -1029,7 +1404,15 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
     } catch { }
 
     let sent;
-    if (pdfBuffer) {
+    if (documentBase64) {
+      const docBuf = Buffer.from(documentBase64, 'base64');
+      sent = await activeSession.sock.sendMessage(jid, {
+        document: docBuf,
+        mimetype: documentMimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        fileName: fileName || 'Procurement_Report.xlsx',
+        caption: message || ''
+      });
+    } else if (pdfBuffer) {
       sent = await activeSession.sock.sendMessage(jid, {
         document: pdfBuffer,
         mimetype: 'application/pdf',
@@ -1054,18 +1437,27 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
           console.warn(`[WhatsApp:${activeSessionId}] Extra image send warning:`, extraErr.message);
         }
       }
+    } else if (poll && poll.name && Array.isArray(poll.values) && poll.values.length > 0) {
+      sent = await activeSession.sock.sendMessage(jid, {
+        poll: {
+          name: String(poll.name),
+          values: poll.values.map(String),
+          selectableCount: Number(poll.selectableCount) || 1
+        }
+      });
     } else {
       sent = await activeSession.sock.sendMessage(jid, { text: message });
     }
     activeSession.sentCount++;
 
-    const logSnippet = message || (pdfBuffer ? '📎 [ملف PDF مرفق]' : (imageBuffers.length > 0 ? '🖼️ [صورة مرفقة]' : ''));
+    const logSnippet = message || (documentBase64 ? `📊 [${fileName || 'ملف مرفق'}]` : (pdfBuffer ? '📎 [ملف PDF مرفق]' : (imageBuffers.length > 0 ? '🖼️ [صورة مرفقة]' : '')));
     const logEntry = {
       id: sent?.key?.id || 'WAM_' + Date.now(),
       phone: jid.split('@')[0],
       messageSnippet: logSnippet.slice(0, 60),
       timestamp: new Date().toLocaleTimeString('ar-EG'),
       status: 'DELIVERED',
+      hasDocument: Boolean(documentBase64),
       hasPdf: Boolean(pdfBuffer),
       hasImage: imageBuffers.length > 0,
       sessionId: activeSessionId,
@@ -1074,7 +1466,7 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
     };
     activeSession.logs.push(logEntry);
 
-    console.log(`[WhatsApp:${activeSessionId}] ✅ Sent to +${jid.split('@')[0]} ${pdfBuffer ? '📎 [مع PDF]' : (imageBuffers.length > 0 ? '🖼️ [مع صور]' : '')} ${usedFallback ? '(Fallback from ' + sId + ')' : ''}`);
+    console.log(`[WhatsApp:${activeSessionId}] ✅ Sent to +${jid.split('@')[0]} ${documentBase64 ? '📊 [مع ملف]' : (pdfBuffer ? '📎 [مع PDF]' : (imageBuffers.length > 0 ? '🖼️ [مع صور]' : ''))} ${usedFallback ? '(Fallback from ' + sId + ')' : ''}`);
     res.json({
       success: true,
       sessionId: activeSessionId,
@@ -1083,6 +1475,7 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
       messageId: sent?.key?.id,
       phone: jid.split('@')[0],
       status: 'DELIVERED',
+      hasDocument: Boolean(documentBase64),
       hasPdf: Boolean(pdfBuffer),
       hasImage: imageBuffers.length > 0
     });
@@ -1108,7 +1501,7 @@ app.post(['/send-bulk', '/api/send-bulk'], async (req, res) => {
 
   if (activeBulkSession.status !== 'CONNECTED' || !activeBulkSession.sock) {
     if (sId !== 'hr_main') {
-      const hrSession = sessions.get('hr_main');
+      const hrSession = sessionRegistry.get('hr_main');
       if (hrSession && hrSession.status === 'CONNECTED' && hrSession.sock) {
         console.log(`[WhatsApp] 🔄 Session (${sId}) is disconnected for bulk send. Falling back to hr_main backup session...`);
         activeBulkSession = hrSession;
@@ -1158,7 +1551,14 @@ app.post(['/send-bulk', '/api/send-bulk'], async (req, res) => {
           }
         }
 
-        if (pdfBuffer) {
+        if (item.documentBase64) {
+          await activeBulkSession.sock.sendMessage(jid, {
+            document: Buffer.from(item.documentBase64, 'base64'),
+            mimetype: item.documentMimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            fileName: item.fileName || 'Procurement_Report.xlsx',
+            caption: item.message || ''
+          });
+        } else if (pdfBuffer) {
           await activeBulkSession.sock.sendMessage(jid, {
             document: pdfBuffer,
             mimetype: 'application/pdf',
@@ -1217,32 +1617,36 @@ app.post(['/force-reset', '/api/force-reset'], async (req, res) => {
 });
 
 // ── بدء تشغيل الخادم ──────────────────────────────────────────────────────────
-const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 [WhatsApp Multi-Gateway] Production Engine running on http://localhost:${PORT}`);
-  console.log(`⚡ Multi-Session Architecture active with base directory: ${AUTH_BASE_DIR}`);
-  const ips = getLocalNetworkIps();
-  if (ips.length > 0) {
-    console.log('🌐 [WhatsApp Gateway] Available on network:');
-    ips.forEach(ip => console.log(`   👉 http://${ip.address}:${PORT}`));
-  }
-});
+const server = process.env.WA_DISABLE_AUTO_BOOT === 'true'
+  ? null
+  : app.listen(PORT, '0.0.0.0', () => {
+    console.log(`🚀 [WhatsApp Multi-Gateway] Production Engine running on http://localhost:${PORT}`);
+    console.log(`⚡ Multi-Session Architecture active with base directory: ${AUTH_BASE_DIR}`);
+    const ips = getLocalNetworkIps();
+    if (ips.length > 0) {
+      console.log('🌐 [WhatsApp Gateway] Available on network:');
+      ips.forEach(ip => console.log(`   👉 http://${ip.address}:${PORT}`));
+    }
+  });
 
-server.on('error', async (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.warn(`[WhatsApp Gateway] ⚠️ Port ${PORT} is already in use by another instance.`);
-    try {
-      const httpModule = await import('http');
-      const testReq = httpModule.default.get(`http://127.0.0.1:${PORT}/health`, { timeout: 1500 }, (testRes) => {
-        if (testRes.statusCode === 200) {
-          console.log(`[WhatsApp Gateway] Active healthy instance already running on port ${PORT}. Cleanly exiting duplicate.`);
-          process.exit(0);
-        }
-      });
-      testReq.on('error', () => { });
-    } catch { }
-  } else {
-    console.error('[WhatsApp Gateway Server Error]:', err);
-  }
-});
+if (server) {
+  server.on('error', async (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.warn(`[WhatsApp Gateway] ⚠️ Port ${PORT} is already in use by another instance.`);
+      try {
+        const httpModule = await import('http');
+        const testReq = httpModule.default.get(`http://127.0.0.1:${PORT}/health`, { timeout: 1500 }, (testRes) => {
+          if (testRes.statusCode === 200) {
+            console.log(`[WhatsApp Gateway] Active healthy instance already running on port ${PORT}. Cleanly exiting duplicate.`);
+            process.exit(0);
+          }
+        });
+        testReq.on('error', () => { });
+      } catch { }
+    } else {
+      console.error('[WhatsApp Gateway Server Error]:', err);
+    }
+  });
+}
 
 export { app, server, sessionRegistry, getOrCreateSession };

@@ -6,6 +6,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../core/services/period_cycle_service.dart';
 import '../../../data/models/attendance_model.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../providers/active_branch_provider.dart';
 
 class AttendanceHistoryScreen extends ConsumerStatefulWidget {
   const AttendanceHistoryScreen({super.key});
@@ -44,14 +45,30 @@ class _AttendanceHistoryScreenState
             orgSettings,
           );
 
+    final activeBranchState = ref.watch(activeBranchFilterProvider);
+    final userBranches = snapshot?.user.branches ?? [];
+    final isMultiBranch = userBranches.length > 1;
+
+    // فلترة السجلات وفق الفرع المختار بدقة 100%
+    final branchFilteredRecords = activeBranchState.isAllBranches
+        ? allRecords
+        : allRecords.where((r) {
+            final bId = r.branchId.trim().toLowerCase();
+            final bName = r.branchName.trim().toLowerCase();
+            final selId = activeBranchState.selectedBranchId.trim().toLowerCase();
+            final selName = activeBranchState.selectedBranchName.trim().toLowerCase();
+            return (selId.isNotEmpty && bId == selId) ||
+                (selName.isNotEmpty && (bName == selName || bName.contains(selName)));
+          }).toList();
+
     // فلترة السجلات وفق الدورة المختارة
     final filteredRecords = _showAllRecords
-        ? allRecords
+        ? branchFilteredRecords
         : (currentCycleRange != null
-              ? allRecords
+              ? branchFilteredRecords
                     .where((r) => currentCycleRange.containsDateStr(r.date))
                     .toList()
-              : allRecords);
+              : branchFilteredRecords);
 
     // حساب إجمالي الساعات والبريك في الدورة المحددة
     final totalHoursInCycle = filteredRecords.fold<double>(
@@ -259,6 +276,40 @@ class _AttendanceHistoryScreenState
                             ],
                           ),
                         ),
+
+                      if (isMultiBranch) ...[
+                        const SizedBox(height: 8),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              ChoiceChip(
+                                label: const Text('جميع الفروع 🏢', style: TextStyle(fontSize: 11)),
+                                selected: activeBranchState.isAllBranches,
+                                selectedColor: AppColors.primary.withValues(alpha: 0.18),
+                                onSelected: (_) {
+                                  ref.read(activeBranchFilterProvider.notifier).selectAllBranches();
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              ...userBranches.map((b) {
+                                final isSel = activeBranchState.selectedBranchId == b.id;
+                                return Padding(
+                                  padding: const EdgeInsets.only(left: 6),
+                                  child: ChoiceChip(
+                                    label: Text(b.name, style: const TextStyle(fontSize: 11)),
+                                    selected: isSel,
+                                    selectedColor: AppColors.primary.withValues(alpha: 0.18),
+                                    onSelected: (_) {
+                                      ref.read(activeBranchFilterProvider.notifier).selectBranch(b.id, b.name);
+                                    },
+                                  ),
+                                );
+                              }),
+                            ],
+                          ),
+                        ),
+                      ],
 
                       const SizedBox(height: 10),
 

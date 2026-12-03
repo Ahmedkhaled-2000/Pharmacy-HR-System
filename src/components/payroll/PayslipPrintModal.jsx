@@ -1,14 +1,26 @@
 import { getRealTodayStr } from '../../utils/timeEngine';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { fmt, arabicWeekday, AR_MONTHS, getEmployeeApprovedLeaves } from '../../utils/formatters';
 import { getEmployeeDaySchedule } from '../../utils/rosterEngine';
+import { isCancelledOrRejectedShift, deduplicateShiftClusters } from '../../utils/payrollSummaryEngine';
 import { computeLatenessFinancialAmount, isApprovedPermissionForDate, getEffectiveShiftHours, getShiftHoursMetrics, isVariableScheduleEmployee } from '../../utils/latePenaltyEngine';
 import { triggerDirectPrint, generateOfficialPayslipHTML } from '../../utils/printHelper';
 import { getCycleDateRange, isBranchTerminatedInCycle } from '../../utils/periodEngine';
 import { computeEmployeeLoanDeductionsForPeriod } from '../../utils/loansEngine';
 import { buildEmployeeMonthTimeline } from '../../utils/payrollTimelineHelper';
+import {
+  calculateRatesAndSalaries,
+  isBranchMatch,
+  resolveEffectiveBranchSalary,
+  findBranchSummaryEntry
+} from '../../utils/branchMatcher';
 
-export default function PayslipPrintModal({
+export default function PayslipPrintModal(props) {
+  if (!props.isOpen || !props.emp) return null;
+  return <PayslipPrintModalContent {...props} />;
+}
+
+function PayslipPrintModalContent({
   isOpen,
   onClose,
   emp,
@@ -44,8 +56,6 @@ export default function PayslipPrintModal({
     }
   }, [isOpen, activeBranchFilter, printFitMode]);
 
-  if (!isOpen || !emp) return null;
-
   const orgName = orgSettings.orgName || 'مجموعة الصيدليات الطبية';
   const gmName = orgSettings.generalManagerName || 'د. أحمد خالد - المدير العام للصيدليات';
   const logoUrl = orgSettings.logoUrl || '';
@@ -63,97 +73,52 @@ export default function PayslipPrintModal({
     : (emp.branchId ? [{ branchId: emp.branchId, salary: emp.salary, workHoursPerDay: emp.workHoursPerDay || 8, workDaysPerMonth: emp.workDaysPerMonth || 26 }] : []);
 
   const targetBranchDetails = currentBranchId
-    ? (emp.branchesDetails?.find((b) => String(b.branchId) === String(currentBranchId)) || rawAssignedBranches.find((b) => String(b.branchId) === String(currentBranchId)))
+    ? (emp.branchesDetails?.find((b) => isBranchMatch(b.branchId, { id: currentBranchId })) || rawAssignedBranches.find((b) => isBranchMatch(b.branchId, { id: currentBranchId })))
     : (emp.branchesDetails?.[0] || rawAssignedBranches[0] || null);
 
-  const baseSalary = targetBranchDetails ? (parseFloat(targetBranchDetails.salary) || 0) : (parseFloat(emp.salary) || 0);
-  const workHoursPerDay = targetBranchDetails ? (parseFloat(targetBranchDetails.workHoursPerDay) || 8) : (parseFloat(emp.workHoursPerDay) || 8);
-  const workDaysPerMonth = targetBranchDetails ? (parseFloat(targetBranchDetails.workDaysPerMonth) || 26) : (parseFloat(emp.workDaysPerMonth) || 26);
+  const { salary: baseSalary, inheritedPrimarySalary: isTargetInheritedSalary } = resolveEffectiveBranchSalary(targetBranchDetails, emp);
+  const workHoursPerDay = targetBranchDetails ? (parseFloat(targetBranchDetails.workHoursPerDay || targetBranchDetails.workHours) || 8) : (parseFloat(emp.workHoursPerDay) || 8);
+  const workDaysPerMonth = targetBranchDetails ? (parseFloat(targetBranchDetails.workDaysPerMonth || targetBranchDetails.workDays) || 26) : (parseFloat(emp.workDaysPerMonth) || 26);
 
   // Calculate cutoff range for this month via Period Engine
   const cycleRange = getCycleDateRange(month || new Date().toISOString().slice(0, 7), orgSettings || state?.orgSettings);
   const startCutoff = cycleRange.startDate;
   const endCutoff = cycleRange.endDate;
 
-  // Filter shifts and adjustments for this cutoff period
-  const rawEmpShifts = shifts.filter((s) => {
-    if (!s) return false;
-    if (s.status === 'cancelled' || s.isCancelled) return false;
-    const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
-    return isEmp && s.date >= startCutoff && s.date <= endCutoff && (!currentBranchId || String(s.branchId) === String(currentBranchId));
-  });
+  // ⚡ تسريع جذري وتطابق 100% مع محرك الرواتب الموحد: تصفية الورديات المرفوضة/الملغاة وتجميع المتقاربة بنافذة 60 دقيقة
+  const empShifts = useMemo(() => {
+    const rawEmpShifts = shifts.filter((s) => {
+      if (isCancelledOrRejectedShift(s)) return false;
+      const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+      return isEmp && s.date >= startCutoff && s.date <= endCutoff && (!currentBranchId || isBranchMatch(s.branchId, { id: currentBranchId }));
+    });
 
-  // 🛡️ صمام فرز الورديات المعتمدة لكشف المرتب مع دعم كامل لتعدد الفروع والورديات المنفصلة:
-  const getBranchKey = (s) => {
-    const bId = s?.branchId;
-    return bId ? String(bId).trim().toLowerCase() : 'default';
-  };
-  const getShiftMins = (t) => {
-    if (!t) return null;
-    const [h, m] = String(t).slice(0, 5).split(':').map(Number);
-    return isNaN(h) ? null : h * 60 + (m || 0);
-  };
+    return deduplicateShiftClusters(rawEmpShifts, { windowMinutes: 60, groupByBranch: true })
+      .sort((a, b) => {
+        const dComp = (a.date || '').localeCompare(b.date || '');
+        if (dComp !== 0) return dComp;
+        return String(a.timeIn || '').localeCompare(String(b.timeIn || ''));
+      });
+  }, [shifts, emp?.id, emp?.code, startCutoff, endCutoff, currentBranchId]);
 
-  const shiftClusters = [];
-  rawEmpShifts.forEach(s => {
-    if (!s || !s.date) return;
-    const bKey = getBranchKey(s);
-    const sIn = getShiftMins(s.timeIn);
-    let found = false;
-    for (const cluster of shiftClusters) {
-      const rep = cluster[0];
-      if (rep.date === s.date && getBranchKey(rep) === bKey) {
-        const repIn = getShiftMins(rep.timeIn);
-        const isSameTime = (sIn !== null && repIn !== null)
-          ? Math.abs(sIn - repIn) <= 20
-          : (!s.timeIn || !rep.timeIn || s.timeIn === rep.timeIn);
-        if (isSameTime || (s.id && rep.id && s.id === rep.id)) {
-          cluster.push(s);
-          found = true;
-          break;
-        }
-      }
-    }
-    if (!found) shiftClusters.push([s]);
-  });
-
-  const empShifts = shiftClusters.map(cluster => {
-    if (cluster.length === 1) return cluster[0];
-    return cluster.sort((a, b) => {
-      const aIsManual = Boolean(a.isManual || a.manualPunch || a.adminApproved || a.editedByAdmin);
-      const bIsManual = Boolean(b.isManual || b.manualPunch || b.adminApproved || b.editedByAdmin);
-      if (aIsManual && !bIsManual) return -1;
-      if (!aIsManual && bIsManual) return 1;
-      const aHasOut = Boolean(a.timeOut && a.timeOut !== '—' && a.timeOut !== '' && a.timeOut !== 'غير مسجل');
-      const bHasOut = Boolean(b.timeOut && b.timeOut !== '—' && b.timeOut !== '' && b.timeOut !== 'غير مسجل');
-      if (aHasOut && !bHasOut) return -1;
-      if (!aHasOut && bHasOut) return 1;
-      const aHrs = parseFloat(a.actualWorkedHours || a.hours || 0);
-      const bHrs = parseFloat(b.actualWorkedHours || b.hours || 0);
-      return bHrs - aHrs;
-    })[0];
-  }).sort((a, b) => {
-    const dComp = (a.date || '').localeCompare(b.date || '');
-    if (dComp !== 0) return dComp;
-    return String(a.timeIn || '').localeCompare(String(b.timeIn || ''));
-  });
-
-  const empAdjs = adjustments.filter((a) =>
+  const empAdjs = useMemo(() => adjustments.filter((a) =>
     (String(a.employeeId) === String(emp.id) || a.employeeId === 'all') &&
     a.date >= startCutoff &&
     a.date <= endCutoff
-  );
+  ), [adjustments, emp?.id, startCutoff, endCutoff]);
 
-  const cycleFilterFn = (d) => {
+  const cycleFilterFn = useCallback((d) => {
     if (!d) return false;
     const dStr = String(d).slice(0, 10);
     return dStr >= startCutoff && dStr <= endCutoff;
-  };
+  }, [startCutoff, endCutoff]);
 
   // Use computeEmpSummary for accurate calculations including branch selection
-  const summary = computeEmpSummary
-    ? computeEmpSummary(emp.id, cycleFilterFn, month, currentBranchId)
-    : { hours: 0, dailyRate: 0, rate: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, perBranch: {} };
+  const summary = useMemo(() => {
+    return computeEmpSummary
+      ? computeEmpSummary(emp.id, cycleFilterFn, month, currentBranchId)
+      : { hours: 0, dailyRate: 0, rate: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, perBranch: {} };
+  }, [computeEmpSummary, emp.id, cycleFilterFn, month, currentBranchId]);
 
   const totalHours = summary.hours || 0;
   const totalBreakHours = Math.round(empShifts.reduce((acc, s) => acc + (parseFloat(s.breakHours) || 0), 0) * 100) / 100;
@@ -179,18 +144,37 @@ export default function PayslipPrintModal({
 
   const totalAllowances = summary.totalAllowances !== undefined ? summary.totalAllowances : (mgmtAllowance + transAllowance + extAllowance + dailyAllowanceTotal);
 
-  const branchIdsWithData = Object.keys(summary.perBranch || {}).filter(Boolean);
-  const assignedBranches = (() => {
+  const branchIdsWithData = Object.keys(summary.perBranch || {}).filter(bId => {
+    const bData = summary.perBranch[bId];
+    if (!bData) return false;
+    // إذا كان الموظف لديه ساعات عمل أو إضافي أو ورديات مسجلة في هذا الفرع
+    if ((bData.hours && bData.hours > 0) || (bData.approvedOtHours && bData.approvedOtHours > 0) || (bData.approvedOvertimeHours && bData.approvedOvertimeHours > 0) || (bData.otEarnings && bData.otEarnings > 0) || (bData.shiftsCount && bData.shiftsCount > 0) || (bData.baseEarnings && bData.baseEarnings > 0)) {
+      return true;
+    }
+    // أو إذا كان هذا الفرع معيناً رسمياً للموظف في عقده الأساسي (branchesDetails)
+    if (emp?.branchesDetails && emp.branchesDetails.some(bd => String(bd.branchId) === String(bId))) {
+      return true;
+    }
+    if (emp?.branchId && String(emp.branchId) === String(bId)) {
+      return true;
+    }
+    return false;
+  });
+  const assignedBranches = useMemo(() => {
     const list = [...rawAssignedBranches];
     const seen = new Set(list.map(b => String(b.branchId)));
     branchIdsWithData.forEach(bId => {
       if (!seen.has(String(bId))) {
         seen.add(String(bId));
+        const archivedMatch = Array.isArray(emp?.archivedBranchesDetails)
+          ? emp.archivedBranchesDetails.find((ad) => ad && isBranchMatch(ad.branchId, { id: bId }))
+          : null;
         list.push({
           branchId: bId,
-          salary: emp?.salary,
-          workHoursPerDay: emp?.workHoursPerDay || 8,
-          workDaysPerMonth: emp?.workDaysPerMonth || 26
+          salary: archivedMatch?.salary ?? emp?.salary,
+          workHoursPerDay: archivedMatch?.workHoursPerDay || archivedMatch?.workHours || emp?.workHoursPerDay || 8,
+          workDaysPerMonth: archivedMatch?.workDaysPerMonth || archivedMatch?.workDays || emp?.workDaysPerMonth || 26,
+          breakHours: archivedMatch?.breakHours ?? emp?.breakHours ?? 0
         });
       }
     });
@@ -198,7 +182,7 @@ export default function PayslipPrintModal({
       list.push({ branchId: emp?.branchId || 'default', salary: emp?.salary, workHoursPerDay: emp?.workHoursPerDay || 8, workDaysPerMonth: emp?.workDaysPerMonth || 26 });
     }
     return list;
-  })();
+  }, [rawAssignedBranches, branchIdsWithData, emp?.archivedBranchesDetails, emp?.salary, emp?.workHoursPerDay, emp?.workDaysPerMonth, emp?.breakHours, emp?.branchId]);
 
   const isMultiBranch = Boolean(
     assignedBranches.length > 1 ||
@@ -223,7 +207,7 @@ export default function PayslipPrintModal({
   const showPerBranchBreakdown = isMultiBranch && !currentBranchId;
 
   // Prepared mapped shifts for print helper
-  const mappedShiftsForPrint = empShifts.map((s) => {
+  const mappedShiftsForPrint = useMemo(() => empShifts.map((s) => {
     const isRejectedPhoto = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
     const effHours = isRejectedPhoto ? 0 : getEffectiveShiftHours(s, state);
     const hasPerm = isApprovedPermissionForDate(emp.id, s.date, state);
@@ -235,92 +219,95 @@ export default function PayslipPrintModal({
       hasPermission: hasPerm,
       isRejectedPhoto
     };
-  });
+  }), [empShifts, emp.id, state]);
 
   // 1. Allowances breakdown
-  const allowanceItems = [];
-  if (mgmtAllowance > 0) {
-    allowanceItems.push({
-      id: 'allowance_mgmt',
-      date: `${month} (شهري)`,
-      typeLabel: '👔 بدل إدارة شهري',
-      amount: mgmtAllowance,
-      isPositive: true,
-      details: `بدل إدارة معتمد لشغل وظيفة (${emp.jobTitle || 'موظف'})`,
-      color: '#15803d'
-    });
-  }
-  if (transAllowance > 0) {
-    allowanceItems.push({
-      id: 'allowance_trans',
-      date: `${month} (شهري)`,
-      typeLabel: '🚗 بدل مواصلات شهري',
-      amount: transAllowance,
-      isPositive: true,
-      details: 'بدل انتقال ومواصلات شهري ثابت',
-      color: '#15803d'
-    });
-  }
-  const extraAllowancesList = summary.extraAllowances || emp.extraAllowances || [];
-  if (Array.isArray(extraAllowancesList) && extraAllowancesList.length > 0) {
-    extraAllowancesList.forEach((ea, idx) => {
-      if ((parseFloat(ea.amount) || 0) > 0) {
-        allowanceItems.push({
-          id: `allowance_extra_${ea.id || idx}`,
-          date: `${month} (شهري)`,
-          typeLabel: `🏷️ ${ea.title || 'أجر إضافي'}`,
-          amount: parseFloat(ea.amount) || 0,
-          isPositive: true,
-          details: 'أجر وبدل إضافي مخصص من قبل الإدارة',
-          color: '#15803d'
-        });
-      }
-    });
-  } else if (extAllowance > 0) {
-    allowanceItems.push({
-      id: 'allowance_extra',
-      date: `${month} (شهري)`,
-      typeLabel: `🏷️ ${extTitle}`,
-      amount: extAllowance,
-      isPositive: true,
-      details: 'أجر وبدل إضافي مخصص من قبل الإدارة',
-      color: '#15803d'
-    });
-  }
+  const allowanceItems = useMemo(() => {
+    const items = [];
+    if (mgmtAllowance > 0) {
+      items.push({
+        id: 'allowance_mgmt',
+        date: `${month} (شهري)`,
+        typeLabel: '👔 بدل إدارة شهري',
+        amount: mgmtAllowance,
+        isPositive: true,
+        details: `بدل إدارة معتمد لشغل وظيفة (${emp.jobTitle || 'موظف'})`,
+        color: '#15803d'
+      });
+    }
+    if (transAllowance > 0) {
+      items.push({
+        id: 'allowance_trans',
+        date: `${month} (شهري)`,
+        typeLabel: '🚗 بدل مواصلات شهري',
+        amount: transAllowance,
+        isPositive: true,
+        details: 'بدل انتقال ومواصلات شهري ثابت',
+        color: '#15803d'
+      });
+    }
+    const extraAllowancesList = summary.extraAllowances || emp.extraAllowances || [];
+    if (Array.isArray(extraAllowancesList) && extraAllowancesList.length > 0) {
+      extraAllowancesList.forEach((ea, idx) => {
+        if ((parseFloat(ea.amount) || 0) > 0) {
+          items.push({
+            id: `allowance_extra_${ea.id || idx}`,
+            date: `${month} (شهري)`,
+            typeLabel: `🏷️ ${ea.title || 'أجر إضافي'}`,
+            amount: parseFloat(ea.amount) || 0,
+            isPositive: true,
+            details: 'أجر وبدل إضافي مخصص من قبل الإدارة',
+            color: '#15803d'
+          });
+        }
+      });
+    } else if (extAllowance > 0) {
+      items.push({
+        id: 'allowance_extra',
+        date: `${month} (شهري)`,
+        typeLabel: `🏷️ ${extTitle}`,
+        amount: extAllowance,
+        isPositive: true,
+        details: 'أجر وبدل إضافي مخصص من قبل الإدارة',
+        color: '#15803d'
+      });
+    }
 
-  // Daily attendance allowance items (بدل الحضور اليومي المرتبط ببصمة الدخول)
-  if (Array.isArray(dailyAllowancesBreakdown) && dailyAllowancesBreakdown.length > 0) {
-    dailyAllowancesBreakdown.forEach((da, idx) => {
-      if (da.totalAmount > 0 || (da.dailyRate > 0 && attendedDaysCount > 0)) {
-        allowanceItems.push({
-          id: `allowance_daily_${da.id || idx}`,
-          date: `${attendedDaysCount} يوم حضور`,
-          typeLabel: `📅 ${da.title || 'بدل يومي'}`,
-          amount: da.totalAmount,
-          isPositive: true,
-          details: `احتساب بالحضور الفعلي: (${da.attendedDaysCount} يوم حضور بالبصمة × ${da.dailyRate} ج.م)`,
-          color: '#059669'
-        });
-      }
-    });
-  } else if (dailyAllowanceTotal > 0 || (dailyAllowanceAmount > 0 && attendedDaysCount > 0)) {
-    allowanceItems.push({
-      id: 'allowance_daily_default',
-      date: `${attendedDaysCount} يوم حضور`,
-      typeLabel: `📅 ${dailyAllowanceTitle}`,
-      amount: dailyAllowanceTotal,
-      isPositive: true,
-      details: `احتساب بالحضور الفعلي: (${attendedDaysCount} يوم حضور بالبصمة × ${dailyAllowanceAmount} ج.م)`,
-      color: '#059669'
-    });
-  }
+    // Daily attendance allowance items (بدل الحضور اليومي المرتبط ببصمة الدخول)
+    if (Array.isArray(dailyAllowancesBreakdown) && dailyAllowancesBreakdown.length > 0) {
+      dailyAllowancesBreakdown.forEach((da, idx) => {
+        if (da.totalAmount > 0 || (da.dailyRate > 0 && attendedDaysCount > 0)) {
+          items.push({
+            id: `allowance_daily_${da.id || idx}`,
+            date: `${attendedDaysCount} يوم حضور`,
+            typeLabel: `📅 ${da.title || 'بدل يومي'}`,
+            amount: da.totalAmount,
+            isPositive: true,
+            details: `احتساب بالحضور الفعلي: (${da.attendedDaysCount} يوم حضور بالبصمة × ${da.dailyRate} ج.م)`,
+            color: '#059669'
+          });
+        }
+      });
+    } else if (dailyAllowanceTotal > 0 || (dailyAllowanceAmount > 0 && attendedDaysCount > 0)) {
+      items.push({
+        id: 'allowance_daily_default',
+        date: `${attendedDaysCount} يوم حضور`,
+        typeLabel: `📅 ${dailyAllowanceTitle}`,
+        amount: dailyAllowanceTotal,
+        isPositive: true,
+        details: `احتساب بالحضور الفعلي: (${attendedDaysCount} يوم حضور بالبصمة × ${dailyAllowanceAmount} ج.م)`,
+        color: '#059669'
+      });
+    }
+    return items;
+  }, [mgmtAllowance, transAllowance, extAllowance, extTitle, month, emp.jobTitle, emp.extraAllowances, summary.extraAllowances, dailyAllowancesBreakdown, attendedDaysCount, dailyAllowanceTotal, dailyAllowanceAmount, dailyAllowanceTitle]);
 
   // 2. Adjustments (Bonuses and Penalties)
-  const existingAdjReqIds = new Set(
+  const existingAdjReqIds = useMemo(() => new Set(
     (empAdjs || []).map(a => a.requestId || a.id).filter(Boolean)
-  );
+  ), [empAdjs]);
 
-  const unmappedReqItems = (state?.requests || []).filter(r => {
+  const unmappedReqItems = useMemo(() => (state?.requests || []).filter(r => {
     if (!r) return false;
     if (String(r.employeeId) !== String(emp.id)) return false;
     const isApproved = (r.status === 'approved' || r.adminApproved === true) && !r.isCancelled && r.status !== 'cancelled' && r.status !== 'rejected';
@@ -366,9 +353,9 @@ export default function PayslipPrintModal({
       details: r.reason || r.ruleTitle || r.details || '—',
       color: isBon ? '#16a34a' : '#dc2626'
     };
-  });
+  }), [state?.requests, emp.id, existingAdjReqIds, startCutoff, endCutoff, month, dailyRate]);
 
-  const manualItems = [
+  const manualItems = useMemo(() => [
     ...(empAdjs || [])
       .filter((a) => !String(a.id).startsWith('adj_loan_') && !String(a.description || a.notes || a.reason || '').includes('خصم سلفة'))
       .map((a) => ({
@@ -381,30 +368,48 @@ export default function PayslipPrintModal({
         color: a.type === 'bonus' ? '#16a34a' : '#dc2626'
       })),
     ...unmappedReqItems
-  ];
+  ], [empAdjs, month, unmappedReqItems]);
 
   // 3. Late Incidents (التأخيرات) - لا تنطبق على موظفي المواعيد المتغيرة
   const isFlexibleEmp = isVariableScheduleEmployee(emp);
-  const empLateIncidents = isFlexibleEmp ? [] : (state?.lateIncidents || []).filter(
-    (inc) =>
-      String(inc.employeeId) === String(emp.id) &&
-      inc.status !== 'cancelled' &&
-      !inc.isCancelled &&
-      inc.objection?.status !== 'approved' &&
-      inc.status !== 'approved_permission_exempt' &&
-      inc.actionType !== 'grace' &&
-      !(state?.requests || []).some(
+  const empLateIncidents = useMemo(() => {
+    if (isFlexibleEmp) return [];
+
+    const isIncidentEliminated = (inc) => {
+      if (!inc) return true;
+      if (inc.waived === true || inc.isCancelled === true || inc.status === 'cancelled') return true;
+      if (inc.actionType === 'grace' || inc.status === 'approved_permission_exempt') return true;
+      if (inc.objection?.status === 'approved') return true;
+      if (parseFloat(inc.deductionMinutes) <= 0 && parseFloat(inc.penaltyAmount) <= 0) return true;
+      const hasApprovedObjection = (state?.requests || []).some(
         (r) =>
           (r.type === 'penalty_objection' || r.type === 'objection') &&
           (r.status === 'approved' || r.adminApproved) &&
           (r.penaltyId === inc.id || r.id === `obj_inc_${inc.id}` || (String(r.employeeId) === String(emp.id) && r.date === inc.date))
-      ) &&
-      (inc.deductionMinutes > 0 || inc.penaltyAmount > 0) &&
-      (!currentBranchId || String(inc.branchId) === String(currentBranchId)) &&
-      (inc.date >= startCutoff && inc.date <= endCutoff)
-  );
+      );
+      if (hasApprovedObjection) return true;
+      return false;
+    };
 
-  const latePenaltyItems = empLateIncidents.map((inc) => {
+    if (Array.isArray(summary?.lateIncidentsList)) {
+      return summary.lateIncidentsList.filter(
+        (inc) =>
+          inc &&
+          !isIncidentEliminated(inc) &&
+          (!currentBranchId || String(inc.branchId) === String(currentBranchId))
+      );
+    }
+    return (state?.lateIncidents || []).filter(
+      (inc) =>
+        inc &&
+        String(inc.employeeId) === String(emp.id) &&
+        !isIncidentEliminated(inc) &&
+        (!currentBranchId || String(inc.branchId) === String(currentBranchId)) &&
+        (inc.date >= startCutoff && inc.date <= endCutoff)
+    );
+  }, [isFlexibleEmp, summary?.lateIncidentsList, state?.lateIncidents, state?.requests, emp.id, currentBranchId, startCutoff, endCutoff]);
+
+  const latePenaltyItems = useMemo(() => (empLateIncidents || []).map((inc) => {
     const dayAmt = computeLatenessFinancialAmount(inc.deductionMinutes || 0, emp, inc.branchId || currentBranchId);
     const penaltyVal = dayAmt > 0 ? dayAmt : (parseFloat(inc.penaltyAmount) || 0);
     return {
@@ -419,7 +424,7 @@ export default function PayslipPrintModal({
       deductionMinutes: inc.deductionMinutes || 0,
       amount: penaltyVal
     };
-  });
+  }), [empLateIncidents, emp, currentBranchId]);
 
   // 4. Loans & Credit Medicine (السلف ومشتريات الأدوية والأقساط عبر المحرك المركزي الموحد)
   const loansCalc = computeEmployeeLoanDeductionsForPeriod(
@@ -429,6 +434,7 @@ export default function PayslipPrintModal({
     currentBranchId || null
   );
   const empLoans = summary.loansBreakdown || loansCalc.items || [];
+  const deferredLoans = summary.deferredLoansBreakdown || loansCalc.deferredItems || [];
 
   // 5. Absence deductions (الغياب) - لا تنطبق على موظفي المواعيد المتغيرة
   const absenceDaysCount = isFlexibleEmp ? 0 : (summary.absenceDaysCount || 0);
@@ -467,50 +473,6 @@ export default function PayslipPrintModal({
     }
   }
 
-  const empIdStr = String(emp?.id || '');
-  const empCodeStr = String(emp?.code || '');
-  const empRoster = (state?.rosters || []).find(
-    r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-      (r.month === month || !r.month) && r.status === 'approved'
-  ) || (state?.rosters || []).find(
-    r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-      (r.month === month || !r.month)
-  ) || (state?.requests || []).find(
-    r => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeId) === empCodeStr)) &&
-      (r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request') &&
-      (r.month === month || !r.month) && (r.status === 'approved' || r.adminApproved)
-  );
-
-  const normalizeDateStr = (d) => {
-    if (!d) return '';
-    const s = String(d).trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-    if (s.includes('/')) {
-      const parts = s.split('/');
-      if (parts.length === 3) {
-        if (parts[0].length === 4) {
-          return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
-        }
-        const year = parts[2];
-        if (parseInt(parts[0], 10) > 12) {
-          return `${year}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-        } else if (parseInt(parts[1], 10) > 12) {
-          return `${year}-${parts[0].padStart(2, '0')}-${parts[1].padStart(2, '0')}`;
-        } else {
-          return `${year}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-        }
-      }
-    }
-    return s.slice(0, 10);
-  };
-
-  const rawHireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
-  const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
-
-  // 1. Rest days (الراحات الأسبوعية والمجدولة المأخوذة بما فيها التبديلات المعتمدة)
-  // 🛡️ الأيام السابقة لتاريخ التعيين الرسمي للموظف: تظهر كـ "خارج العمل" وغير مدفوعة الأجر وليست راحة أسبوعية
-  const restDayItems = [];
-  const preHireDayItems = [];
   const shiftDatesSet = new Set((empShifts || []).map(s => s.date));
   const leaveDatesSet = new Set();
 
@@ -530,253 +492,170 @@ export default function PayslipPrintModal({
     }
   });
 
-  cycleDates.forEach(dateStr => {
-    if (shiftDatesSet.has(dateStr) || leaveDatesSet.has(dateStr)) return;
+  // 1. Build unified chronological rows & rest-day / no-shift tracking from the central timeline engine
+  const { unifiedTableRows, restTimelineRows, noShiftTimelineRows, restWorkDatesSet, noShiftWorkDatesSet } = useMemo(() => {
+    const timelineResult = buildEmployeeMonthTimeline({
+      emp,
+      month,
+      state,
+      startCutoff,
+      endCutoff,
+      selectedBranchId: currentBranchId === 'all' ? null : currentBranchId,
+      hourlyRate,
+      dailyRate
+    });
 
-    // 🛡️ فحص حاسم: هل هذا اليوم قبل تاريخ التعيين الرسمي؟
-    if (hireDate && dateStr < hireDate) {
-      preHireDayItems.push({
-        id: `prehire_${dateStr}`,
-        date: dateStr,
-        dateRangeLabel: `${arabicWeekday(dateStr)} ${dateStr}`,
-        dayName: arabicWeekday(dateStr),
-        category: 'pre_hire',
-        categoryBadge: (
+    const restRows = [];
+    const noShiftRows = [];
+    const restWorkSet = new Set();
+    const noShiftWorkSet = new Set();
+
+    const mappedRows = timelineResult.rows.map((row) => {
+      if (row.type === 'rest') {
+        restRows.push(row);
+      } else if (row.type === 'no_shift') {
+        noShiftRows.push(row);
+      } else if (row.type === 'shift' && row.date) {
+        if (row.isRestDayWork) restWorkSet.add(row.date);
+        if (row.isNoShiftDayWork) noShiftWorkSet.add(row.date);
+      }
+
+      let otBadge = null;
+      if (row.isOtApproved && row.otHours > 0) {
+        otBadge = (
+          <span style={{ background: '#f0fdf4', color: '#16a34a', border: '1px solid #86efac', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
+            ✅ إضافي معتمد (+{row.otHours.toFixed(2)} س)
+          </span>
+        );
+      } else if (row.otStatus === 'rejected') {
+        otBadge = (
+          <span style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
+            ❌ إضافي مرفوض {row.rejectedOtHours > 0 ? `(${row.rejectedOtHours.toFixed(2)} س)` : ''}
+          </span>
+        );
+      } else if (row.otStatus === 'pending' && row.otHours > 0) {
+        otBadge = (
+          <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
+            ⏳ إضافي قيد الاعتماد (+{row.otHours.toFixed(2)} س)
+          </span>
+        );
+      }
+
+      let restWorkBadge = null;
+      if (row.isRestDayWork) {
+        restWorkBadge = (
+          <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
+            🛋️ عمل في يوم راحة أسبوعية
+          </span>
+        );
+      }
+
+      let noShiftWorkBadge = null;
+      if (row.isNoShiftDayWork) {
+        noShiftWorkBadge = (
+          <span style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #fcd34d', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
+            ⚠️ حضور في يوم بدون وردية
+          </span>
+        );
+      }
+
+      let badge = null;
+      if (row.type === 'shift') {
+        badge = (
+          <>
+            {row.isRejectedPhoto ? (
+              <span style={{ background: '#fee2e2', color: '#dc2626', border: '1px solid #fca5a5', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
+                ❌ تم رفض بصمة هذا اليوم بسبب رفض الصورة
+              </span>
+            ) : row.isSwapped ? (
+              <span style={{ background: '#fef3c7', color: '#b45309', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
+                🔄 وردية متبدلة {row.swappedWithName ? `(بديل عن ${row.swappedWithName})` : ''}
+              </span>
+            ) : null}
+            {row.isSecondment && (
+              <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
+                🔄 وردية انتداب ({row.targetBranchName || row.branchName || 'فرع الانتداب'})
+              </span>
+            )}
+            {restWorkBadge}
+            {noShiftWorkBadge}
+            {otBadge}
+          </>
+        );
+      } else if (row.type === 'no_shift') {
+        badge = (
+          <span style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            ⏸️ ليس له وردية
+          </span>
+        );
+      } else if (row.type === 'rest') {
+        badge = row.isSwapped ? (
+          <span style={{ background: '#fef3c7', color: '#b45309', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🔄 راحة متبدلة مع {row.swappedWithName || 'الزميل'}
+          </span>
+        ) : (
+          <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🛋️ راحة أسبوعية
+          </span>
+        );
+      } else if (row.type === 'leave') {
+        badge = row.isUnpaid ? (
+          <span style={{ background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            ⚪ إجازة بدون أجر
+          </span>
+        ) : (row.leaveType === 'sick' ? (
+          <span style={{ background: '#fef3c7', color: '#92400e', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🤒 إجازة مرضية
+          </span>
+        ) : (row.leaveType === 'weekly_rest' ? (
+          <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🛋️ راحة أسبوعية معتمدة
+          </span>
+        ) : (
+          <span style={{ background: '#dcfce7', color: '#15803d', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🌴 إجازة سنوية
+          </span>
+        )));
+      } else if (row.type === 'pre_hire') {
+        badge = (
           <span style={{ background: '#f1f5f9', color: '#64748b', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
             🔒 خارج العمل
           </span>
-        ),
-        typeLabel: 'خارج العمل (قبل تاريخ التعيين)',
-        daysCount: 0,
-        effectLabel: 'غير مدفوعة (قبل التعيين)',
-        effectColor: '#64748b',
-        financialStatus: 'غير مدفوعة (قبل تاريخ التعيين)',
-        reason: `يوم يسبق تاريخ التعيين ومباشرة العمل الرسمي (${hireDate})`
-      });
-      return;
-    }
-
-    const daySched = getEmployeeDaySchedule(emp.id, dateStr, state);
-    if (daySched && (daySched.type === 'off' || daySched.isOff)) {
-      if (daySched.isPreHire) {
-        preHireDayItems.push({
-          id: `prehire_${dateStr}`,
-          date: dateStr,
-          dateRangeLabel: `${arabicWeekday(dateStr)} ${dateStr}`,
-          dayName: arabicWeekday(dateStr),
-          category: 'pre_hire',
-          categoryBadge: (
-            <span style={{ background: '#f1f5f9', color: '#64748b', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-              🔒 خارج العمل
-            </span>
-          ),
-          typeLabel: 'خارج العمل (قبل تاريخ التعيين)',
-          daysCount: 0,
-          effectLabel: 'غير مدفوعة (قبل التعيين)',
-          effectColor: '#64748b',
-          financialStatus: 'غير مدفوعة (قبل تاريخ التعيين)',
-          reason: `يوم يسبق تاريخ التعيين ومباشرة العمل الرسمي (${hireDate || daySched.hireDate || '—'})`
-        });
-        return;
+        );
+      } else if (row.type === 'other_branch') {
+        badge = (
+          <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🏢 مجدول بفرع آخر
+          </span>
+        );
+      } else if (row.type === 'absence') {
+        badge = (
+          <span style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+            🚫 غياب بدون إذن
+          </span>
+        );
+      } else {
+        badge = (
+          <span style={{ background: '#f8fafc', color: '#64748b', border: '1px solid #e2e8f0', padding: '2px 6px', borderRadius: '4px', fontSize: '9px' }}>
+            ⏳ يوم متبقي بالدورة
+          </span>
+        );
       }
-      const isSwapRest = !!daySched.isSwapped;
-      restDayItems.push({
-        id: `rest_${dateStr}`,
-        date: dateStr,
-        dateRangeLabel: `${arabicWeekday(dateStr)} ${dateStr}`,
-        dayName: arabicWeekday(dateStr),
-        category: 'rest',
-        categoryBadge: isSwapRest ? (
-          <span style={{ background: '#fef3c7', color: '#b45309', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>🔄 راحة متبدلة مع {daySched.swappedWithName || 'الزميل'}</span>
-        ) : (
-          <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>🛋️ راحة أسبوعية</span>
-        ),
-        typeLabel: isSwapRest ? `راحة متبدلة مع ${daySched.swappedWithName || 'الزميل'}` : 'راحة أسبوعية / مجدولة',
-        daysCount: 1,
-        effectLabel: isSwapRest ? '🟢 راحة متبدلة معتمدة' : '🟢 راحة مجدولة معتمدة',
-        effectColor: isSwapRest ? '#d97706' : '#0284c7',
-        financialStatus: 'مدفوعة (ضمن الراتب)',
-        reason: daySched.swapNote || (emp.noMonthlySchedule ? 'يوم راحة أسبوعية محدد للموظف' : 'يوم راحة أسبوعية مجدولة بالجدول الشهري')
-      });
-    }
-  });
 
-  // 2. Approved leave days (سنوي / اعتيادي / بدون أجر / مرضي)
-  const leaveDayItems = [];
-  empApprovedLeaves.forEach(l => {
-    const isUnpaid = l.leaveType === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true;
-    const isSick = l.leaveType === 'sick' || l.type === 'sick_leave';
-    const isWeeklyRest = l.leaveType === 'weekly_rest' || l.type === 'weekly_rest';
-    const isAnnual = !isUnpaid && !isSick && !isWeeklyRest;
-    const days = parseFloat(l.daysCount || l.days || 1) || 1;
-    const deductionAmt = 0; // إجازة بدون أجر: لا يُخصم لها مبلغ نقدي بل لا يُحتسب أجر وساعات اليوم فقط
-
-    let category = 'annual';
-    let categoryBadge = <span style={{ background: '#dcfce7', color: '#15803d', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>🌴 إجازة سنوية</span>;
-    let typeLabel = 'إجازة سنوية / اعتيادية';
-    let effectLabel = '🟢 مدفوعة الأجر (لا خصم)';
-    let effectColor = '#15803d';
-    let financialStatus = 'مدفوعة الأجر بالكامل';
-
-    if (isWeeklyRest) {
-      category = 'weekly_rest';
-      categoryBadge = <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>🛋️ راحة أسبوعية</span>;
-      typeLabel = 'راحة أسبوعية معتمدة';
-      effectLabel = '🟢 مدفوعة (ضمن الراتب)';
-      effectColor = '#0284c7';
-      financialStatus = 'مدفوعة (ضمن الراتب)';
-    } else if (isUnpaid) {
-      category = 'unpaid';
-      categoryBadge = <span style={{ background: '#fee2e2', color: '#991b1b', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>💸 إجازة بدون أجر</span>;
-      typeLabel = 'إجازة بدون أجر';
-      effectLabel = '⚪ غير مدفوعة (لا يُحتسب أجر اليوم)';
-      effectColor = '#64748b';
-      financialStatus = 'غير مدفوعة (لا يُحتسب أجر اليوم)';
-    } else if (isSick) {
-      category = 'sick';
-      categoryBadge = <span style={{ background: '#fef3c7', color: '#92400e', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>🤒 إجازة مرضية</span>;
-      typeLabel = 'إجازة مرضية معتمدة';
-      effectLabel = '🟢 مدفوعة الأجر معتمدة';
-      effectColor = '#b45309';
-      financialStatus = 'مدفوعة الأجر';
-    }
-
-    const startDateStr = l.startDate || l.date || '—';
-    const endDateStr = l.endDate || l.date || startDateStr;
-    const dateRangeLabel = startDateStr === endDateStr ? `${arabicWeekday(startDateStr)} ${startDateStr}` : `من ${startDateStr} إلى ${endDateStr}`;
-
-    leaveDayItems.push({
-      id: l.id,
-      date: startDateStr,
-      dateRangeLabel,
-      dayName: arabicWeekday(startDateStr),
-      category,
-      categoryBadge,
-      typeLabel,
-      daysCount: days,
-      deductionAmt,
-      isUnpaid,
-      effectLabel,
-      effectColor,
-      financialStatus,
-      reason: l.reason || l.details || l.notes || (isAnnual ? 'إجازة سنوية اعتيادية معتمدة' : (isUnpaid ? 'إجازة بدون أجر معتمدة' : 'إجازة مرضية معتمدة'))
+      return {
+        ...row,
+        badge
+      };
     });
-  });
-
-  // 1. Build unified chronological rows for Table 1 (shifts, rest days, leaves, swaps)
-  const timelineResult = buildEmployeeMonthTimeline({
-    emp,
-    month,
-    state,
-    startCutoff,
-    endCutoff,
-    selectedBranchId: currentBranchId === 'all' ? null : currentBranchId,
-    hourlyRate,
-    dailyRate
-  });
-
-  const unifiedTableRows = timelineResult.rows.map((row) => {
-    let otBadge = null;
-    if (row.isOtApproved && row.otHours > 0) {
-      otBadge = (
-        <span style={{ background: '#f0fdf4', color: '#16a34a', border: '1px solid #86efac', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
-          ✅ إضافي معتمد (+{row.otHours.toFixed(2)} س)
-        </span>
-      );
-    } else if (row.otStatus === 'rejected') {
-      otBadge = (
-        <span style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
-          ❌ إضافي مرفوض {row.rejectedOtHours > 0 ? `(${row.rejectedOtHours.toFixed(2)} س)` : ''}
-        </span>
-      );
-    } else if (row.otStatus === 'pending' && row.otHours > 0) {
-      otBadge = (
-        <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
-          ⏳ إضافي قيد الاعتماد (+{row.otHours.toFixed(2)} س)
-        </span>
-      );
-    }
-
-    let restWorkBadge = null;
-    if (row.isRestDayWork) {
-      restWorkBadge = (
-        <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block', marginTop: '2px' }}>
-          🛋️ عمل في يوم راحة أسبوعية
-        </span>
-      );
-    }
-
-    let badge = null;
-    if (row.type === 'shift') {
-      badge = (
-        <>
-          {row.isRejectedPhoto ? (
-            <span style={{ background: '#fee2e2', color: '#dc2626', border: '1px solid #fca5a5', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
-              ❌ تم رفض بصمة هذا اليوم بسبب رفض الصورة
-            </span>
-          ) : row.isSwapped ? (
-            <span style={{ background: '#fef3c7', color: '#b45309', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
-              🔄 وردية متبدلة {row.swappedWithName ? `(بديل عن ${row.swappedWithName})` : ''}
-            </span>
-          ) : null}
-          {row.isSecondment && (
-            <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px', display: 'inline-block' }}>
-              🔄 وردية انتداب ({row.targetBranchName || row.branchName || 'فرع الانتداب'})
-            </span>
-          )}
-          {restWorkBadge}
-          {otBadge}
-        </>
-      );
-    } else if (row.type === 'rest') {
-      badge = row.isSwapped ? (
-        <span style={{ background: '#fef3c7', color: '#b45309', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          🔄 راحة متبدلة مع {row.swappedWithName || 'الزميل'}
-        </span>
-      ) : (
-        <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          🛋️ راحة أسبوعية
-        </span>
-      );
-    } else if (row.type === 'leave') {
-      badge = row.isUnpaid ? (
-        <span style={{ background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          ⚪ إجازة بدون أجر
-        </span>
-      ) : (row.leaveType === 'sick' ? (
-        <span style={{ background: '#fef3c7', color: '#92400e', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          🤒 إجازة مرضية
-        </span>
-      ) : (
-        <span style={{ background: '#dcfce7', color: '#15803d', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          🌴 إجازة سنوية
-        </span>
-      ));
-    } else if (row.type === 'pre_hire') {
-      badge = (
-        <span style={{ background: '#f1f5f9', color: '#64748b', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          🔒 خارج العمل
-        </span>
-      );
-    } else if (row.type === 'absence') {
-      badge = (
-        <span style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
-          🚫 غياب بدون إذن
-        </span>
-      );
-    } else {
-      badge = (
-        <span style={{ background: '#f8fafc', color: '#64748b', border: '1px solid #e2e8f0', padding: '2px 6px', borderRadius: '4px', fontSize: '9px' }}>
-          ⏳ يوم متبقي بالدورة
-        </span>
-      );
-    }
 
     return {
-      ...row,
-      badge
+      unifiedTableRows: mappedRows,
+      restTimelineRows: restRows,
+      noShiftTimelineRows: noShiftRows,
+      restWorkDatesSet: restWorkSet,
+      noShiftWorkDatesSet: noShiftWorkSet
     };
-  });
+  }, [emp, month, state, startCutoff, endCutoff, currentBranchId, hourlyRate, dailyRate]);
 
   // 3. Absence days (أيام الغياب غير المبرر عن الورديات المجدولة - للأيام المنقضية فقط)
   // لا تنطبق إطلاقاً على موظفي المواعيد المتغيرة (ليس له جدول شهري)
@@ -788,8 +667,8 @@ export default function PayslipPrintModal({
       if (dateStr >= today) return; // لا تحتسب الأيام الحالية أو المستقبلية كغياب
       if (hireDate && dateStr < hireDate) return; // 🛡️ حصانة مطلقة: لا غياب إطلاقاً قبل تاريخ التعيين الرسمي
       if (shiftDatesSet.has(dateStr) || leaveDatesSet.has(dateStr)) return;
-      const daySched = getEmployeeDaySchedule(emp.id, dateStr, state);
-      if (daySched && daySched.type !== 'off' && !daySched.isOff) {
+      const daySched = getEmployeeDaySchedule(emp.id, dateStr, state, currentBranchId);
+      if (daySched && daySched.type !== 'off' && !daySched.isOff && daySched.type !== 'no_shift' && !daySched.isNoShift && !daySched.isOtherBranchShift) {
         const shiftBranch = daySched.branchId ? getBranchName(daySched.branchId) : '';
         const shiftTime = (daySched.start && daySched.end) ? `${daySched.start} - ${daySched.end}` : 'وردية كاملة';
         absenceDayItems.push({
@@ -1117,16 +996,27 @@ export default function PayslipPrintModal({
                     {assignedBranches.map((bd, idx) => {
                       const bId = bd.branchId;
                       const bName = getBranchName(bId);
-                      const bSum = summary.perBranch?.[bId] || {};
-                      const bSalary = parseFloat(bd.salary) || (parseFloat(emp.salary) || 0);
+                      const bSum = findBranchSummaryEntry(summary.perBranch, bId) || {};
+                      const { salary: bSalary, inheritedPrimarySalary: bInherited } = resolveEffectiveBranchSalary(bd, emp);
                       const bWorkHours = parseFloat(bd.workHours || bd.workHoursPerDay) || (parseFloat(emp.workHoursPerDay) || 8);
                       const bWorkDays = parseFloat(bd.workDays || bd.workDaysPerMonth) || (parseFloat(emp.workDaysPerMonth) || 26);
-                      const bDailyRate = bSum.dailyRate || (bWorkDays > 0 ? (bSalary * bWorkHours) / bWorkDays : 0);
-                      const bHourlyRate = bSum.rate || bSum.hourlyRate || (bWorkHours > 0 ? bDailyRate / bWorkHours : bSalary);
+                      const fallbackRates = calculateRatesAndSalaries({
+                        salaryInput: bSalary,
+                        workHoursPerDay: bWorkHours,
+                        workDaysPerMonth: bWorkDays,
+                        breakHours: bd.breakHours || 0
+                      });
+                      const bDailyRate = bSum.dailyRate || fallbackRates.dailyRate || (bWorkDays > 0 ? (bSalary * bWorkHours) / bWorkDays : 0);
+                      const bHourlyRate = bSum.rate || bSum.hourlyRate || fallbackRates.hourlyRate || (bWorkHours > 0 ? bDailyRate / bWorkHours : bSalary);
                       const bHours = bSum.hours || 0;
-                      const bBaseEarn = bSum.baseEarnings || (bHours * bHourlyRate);
-                      const bOtHours = bSum.approvedOvertimeHours || 0;
-                      const bOtEarn = bSum.overtimeEarnings || 0;
+                      const bWorkedHours = bSum.actualWorkedHours !== undefined ? bSum.actualWorkedHours : Math.max(0, bHours - (bSum.paidLeaveHours || 0));
+                      const bPaidLeaveDays = bSum.paidLeaveDaysCount || 0;
+                      const bPaidLeaveHours = bSum.paidLeaveHours || 0;
+                      const bPaidLeaveEarn = bSum.paidLeaveEarnings || 0;
+                      const bUnpaidLeaveDays = bSum.unpaidLeaveDaysCount || 0;
+                      const bBaseEarn = bSum.baseEarnings !== undefined ? bSum.baseEarnings : (bHours * bHourlyRate);
+                      const bOtHours = bSum.approvedOtHours ?? bSum.approvedOvertimeHours ?? 0;
+                      const bOtEarn = bSum.otEarnings ?? bSum.overtimeEarnings ?? 0;
 
                       return (
                         <div key={bId || idx} style={{ border: '1.5px solid #bbf7d0', borderRadius: '8px', overflow: 'hidden', background: '#ffffff', boxShadow: '0 1px 2px rgba(0,0,0,0.02)' }}>
@@ -1137,7 +1027,12 @@ export default function PayslipPrintModal({
                           <div style={{ padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '10px' }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px dotted #cbd5e1', paddingBottom: '3px' }}>
                               <span>1. سعر الساعة الشهري (الإدارة):</span>
-                              <strong>{fmt(bSalary)} ج.م</strong>
+                              <strong>
+                                {fmt(bSalary)} ج.م
+                                {(bInherited || bSum.inheritedPrimarySalary) && (
+                                  <span style={{ fontSize: '8.5px', color: '#0284c7', marginRight: '4px' }}>(موروث)</span>
+                                )}
+                              </strong>
                             </div>
                             <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px dotted #cbd5e1', paddingBottom: '3px' }}>
                               <span>2. ساعات اليوم / أيام الشهر:</span>
@@ -1153,8 +1048,24 @@ export default function PayslipPrintModal({
                             </div>
                             <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px dotted #cbd5e1', paddingBottom: '3px', color: '#1e293b' }}>
                               <span>5. الساعات المسجلة بالفرع:</span>
-                              <strong style={{ fontSize: '11px' }}>{fmt(bHours)} ساعة</strong>
+                              <div style={{ textAlign: 'left' }}>
+                                <strong style={{ fontSize: '11px' }}>{fmt(bHours)} ساعة</strong>
+                                {bPaidLeaveDays > 0 && (
+                                  <div style={{ fontSize: '8.5px', color: '#15803d', fontWeight: 700 }}>
+                                    (عمل: {fmt(bWorkedHours)} س + إجازة: {fmt(bPaidLeaveHours)} س)
+                                  </div>
+                                )}
+                              </div>
                             </div>
+                            {(bPaidLeaveDays > 0 || bUnpaidLeaveDays > 0) && (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px dotted #cbd5e1', paddingBottom: '3px', color: '#15803d', background: '#f0fdf4', padding: '2px 4px', borderRadius: '4px' }}>
+                                <span>🌴 أيام الإجازات بالفرع:</span>
+                                <strong>
+                                  {bPaidLeaveDays > 0 ? `${bPaidLeaveDays} يوم مدفوع (+${fmt(bPaidLeaveEarn)} ج.م)` : ''}
+                                  {bUnpaidLeaveDays > 0 ? `${bPaidLeaveDays > 0 ? ' · ' : ''}${bUnpaidLeaveDays} بدون أجر` : ''}
+                                </strong>
+                              </div>
+                            )}
                             <div style={{ display: 'flex', justifyContent: 'space-between', color: '#047857', fontWeight: 800, fontSize: '11px', ...(bOtHours > 0 ? { borderBottom: '1px dotted #cbd5e1', paddingBottom: '3px' } : {}) }}>
                               <span>6. المستحقات بالفرع:</span>
                               <span>{fmt(bBaseEarn)} ج.م</span>
@@ -1171,8 +1082,15 @@ export default function PayslipPrintModal({
                     })}
                   </div>
                   {/* Overall Strip */}
-                  <div style={{ background: '#f0fdf4', border: '1.5px solid #0f766e', borderTop: 'none', padding: '6px 12px', borderRadius: '0 0 8px 8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', fontWeight: 800, color: '#047857' }}>
-                    <span>إجمالي ساعات العمل بكافة الفروع: <strong style={{ color: '#0f172a' }}>{fmt(totalHours)} ساعة</strong></span>
+                  <div style={{ background: '#f0fdf4', border: '1.5px solid #0f766e', borderTop: 'none', padding: '6px 12px', borderRadius: '0 0 8px 8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', fontWeight: 800, color: '#047857', flexWrap: 'wrap', gap: '8px' }}>
+                    <span>
+                      إجمالي ساعات العمل بكافة الفروع: <strong style={{ color: '#0f172a' }}>{fmt(totalHours)} ساعة</strong>
+                      {(summary.paidLeaveDaysCount || 0) > 0 && (
+                        <span style={{ fontSize: '10px', color: '#15803d', marginRight: '6px' }}>
+                          (منها {summary.paidLeaveDaysCount} يوم إجازة مدفوعة = {fmt(summary.paidLeaveHours)} س | +{fmt(summary.paidLeaveEarnings)} ج.م)
+                        </span>
+                      )}
+                    </span>
                     <span>إجمالي المستحقات الأساسية: <strong style={{ color: '#0f172a' }}>{fmt(baseEarnings)} ج.م</strong></span>
                     {summary.approvedOvertimeHours > 0 && <span>إجمالي الإضافي: <strong>+{fmt(summary.overtimeEarnings)} ج.م</strong></span>}
                   </div>
@@ -1189,7 +1107,12 @@ export default function PayslipPrintModal({
                     <div style={{ padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '11px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px dotted #cbd5e1', paddingBottom: '5px' }}>
                         <span style={{ color: '#334155' }}>1. سعر الساعة الشهري (المدخل من الإدارة)</span>
-                        <strong style={{ color: '#0f172a' }}>{fmt(baseSalary)} ج.م</strong>
+                        <strong style={{ color: '#0f172a' }}>
+                          {fmt(baseSalary)} ج.م
+                          {isTargetInheritedSalary && (
+                            <span style={{ fontSize: '9px', color: '#0284c7', marginRight: '4px' }}>(موروث من الأساسي)</span>
+                          )}
+                        </strong>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px dotted #cbd5e1', paddingBottom: '5px' }}>
                         <span style={{ color: '#334155' }}>2. ساعات العمل اليومية المدخلة</span>
@@ -1236,12 +1159,12 @@ export default function PayslipPrintModal({
                 </div>
               )}
 
-              {/* Attendance Punches Section (Separate Table for each branch if Multi-Branch) */}
+              {/* Attendance Punches & Leaves Section (Separate Table for each branch if Multi-Branch) */}
               {showPerBranchBreakdown ? (
                 <div style={{ marginBottom: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
                     <h4 style={{ margin: 0, fontFamily: 'Cairo', color: '#0f766e', borderRight: '3px solid #0f766e', paddingRight: '6px', fontSize: '13px', fontWeight: 800 }}>
-                      📋 أولاً: سجلات وبصمات الحضور مفصلة لكل فرع على حدة ({empShifts.length} وردية)
+                      📋 أولاً: سجلات وبصمات الحضور والإجازات والراحات مفصلة لكل فرع على حدة ({empShifts.length} وردية{(summary.paidLeaveDaysCount || 0) > 0 ? ` + ${summary.paidLeaveDaysCount} إجازة مدفوعة` : ''}{(summary.unpaidLeaveDaysCount || 0) > 0 ? ` + ${summary.unpaidLeaveDaysCount} بدون أجر` : ''}{restTimelineRows.length > 0 ? ` + ${restTimelineRows.length} راحة أسبوعية` : ''}{noShiftTimelineRows.length > 0 ? ` + ${noShiftTimelineRows.length} بدون وردية` : ''})
                     </h4>
                     <span style={{ fontSize: '11px', color: '#0f766e', fontWeight: 'bold' }}>
                       إجمالي كافة الفروع: {fmt(totalHours)} س | {fmt(baseEarnings)} ج.م
@@ -1250,37 +1173,182 @@ export default function PayslipPrintModal({
 
                   {(() => {
                     const branchMap = {};
+                    const primaryBranchKey = String(emp.branchId || assignedBranches[0]?.branchId || 'default');
                     assignedBranches.forEach(bd => {
                       branchMap[String(bd.branchId)] = [];
                     });
+
+                    const resolveBranchBucketKey = (rawBId) => {
+                      if (!rawBId || rawBId === 'all') return primaryBranchKey;
+                      const matched = assignedBranches.find(bd => isBranchMatch(bd.branchId, { id: rawBId }));
+                      return matched ? String(matched.branchId) : String(rawBId);
+                    };
+
+                    const allWorkedDatesSet = new Set();
+                    const branchWorkedDatesSet = new Set();
+
                     empShifts.forEach(s => {
-                      const bKey = String(s.branchId || emp.branchId || assignedBranches[0]?.branchId || 'default');
+                      const bKey = resolveBranchBucketKey(s.branchId || primaryBranchKey);
                       if (!branchMap[bKey]) branchMap[bKey] = [];
-                      branchMap[bKey].push(s);
+                      branchMap[bKey].push({ ...s, _rowKind: 'shift' });
+                      const cleanD = String(s.date || '').slice(0, 10);
+                      const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
+                      if (cleanD && !isRej) {
+                        allWorkedDatesSet.add(cleanD);
+                        branchWorkedDatesSet.add(`${cleanD}__${bKey}`);
+                      }
                     });
 
-                    return Object.entries(branchMap).map(([bId, bShifts]) => {
-                      if (!bShifts || bShifts.length === 0) return null;
-                      const bName = getBranchName(bId);
-                      const bSum = summary.perBranch?.[bId] || {};
-                      const bRate = bSum.rate || bSum.hourlyRate || hourlyRate;
-                      const bTotalHours = bShifts.reduce((acc, s) => {
-                        const isRej = Boolean(s.isRejectedPhoto || s.status === "rejected_photo" || (typeof s.statusLabel === "string" && s.statusLabel.includes("رفض الصورة")));
-                        if (isRej) return acc;
-                        const metrics = getShiftHoursMetrics(s, state);
-                        return acc + metrics.payableHours;
-                      }, 0);
-                      const bTotalBreak = bShifts.reduce((acc, s) => acc + (parseFloat(s.breakHours) || 0), 0);
-                      const bTotalEarn = bTotalHours * bRate;
+                    // إرفاق الإجازات المعتمدة بوضوح داخل جدول الفرع المختص (دون ازدواج احتساب على أيام عمل فعلية)
+                    const leaveFinancialPolicies = state?.orgSettings?.leaveFinancialPolicies || {};
+                    const sortedLeaves = [...empApprovedLeaves].sort((a, b2) => {
+                      const aAdmin = Boolean(a.grantedByAdmin || a.adminApproved);
+                      const bAdmin = Boolean(b2.grantedByAdmin || b2.adminApproved);
+                      if (aAdmin !== bAdmin) return aAdmin ? -1 : 1;
+                      return new Date(b2.createdAt || b2.startDate || 0).getTime() - new Date(a.createdAt || a.startDate || 0).getTime();
+                    });
 
-                      const bDetail = (emp.branchesDetails || []).find(b => String(b.branchId) === String(bId)) || (emp.archivedBranchesDetails || []).find(b => String(b.branchId) === String(bId));
+                    const seenBranchLeaveDate = new Set();
+                    sortedLeaves.forEach((l) => {
+                      const lTypeClean = String(l.leaveType || l.type || 'annual').trim().toLowerCase();
+                      const isWeeklyRest = lTypeClean === 'weekly_rest';
+                      const isUnpaid = !isWeeklyRest && (lTypeClean === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true || leaveFinancialPolicies[lTypeClean] === 'unpaid');
+                      const isSick = !isWeeklyRest && (lTypeClean === 'sick' || l.type === 'sick_leave');
+                      const isCasual = !isWeeklyRest && (lTypeClean === 'casual' || l.type === 'casual_leave');
+                      const isCompOff = !isWeeklyRest && (lTypeClean === 'comp_off' || l.type === 'leave_comp_off');
+                      const isGlobalLeave = !l.branchId || l.branchId === 'all';
+                      const lBranchKey = isGlobalLeave ? primaryBranchKey : resolveBranchBucketKey(l.branchId);
+
+                      if (Array.isArray(l.cancelledBranchIds) && l.cancelledBranchIds.some(cb => String(cb) === lBranchKey)) {
+                        return;
+                      }
+
+                      const lStartRaw = l.startDate || l.date;
+                      const lEndRaw = l.endDate || l.date || lStartRaw;
+                      const lStart = lStartRaw ? String(lStartRaw).trim().slice(0, 10) : '';
+                      const lEnd = lEndRaw ? String(lEndRaw).trim().slice(0, 10) : lStart;
+                      if (!lStart) return;
+
+                      let cur = new Date(lStart + 'T12:00:00');
+                      const endD = new Date((lEnd || lStart) + 'T12:00:00');
+                      if (isNaN(cur.getTime()) || isNaN(endD.getTime())) cur = new Date(lStart);
+
+                      while (cur <= endD) {
+                        const dateStr = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, '0')}-${String(cur.getDate()).padStart(2, '0')}`;
+                        if (cycleFilterFn(dateStr)) {
+                          const dedupKey = `${dateStr}__${lBranchKey}`;
+                          const workedSameBranch = branchWorkedDatesSet.has(dedupKey);
+                          const skippedByWork = workedSameBranch || (isGlobalLeave && allWorkedDatesSet.has(dateStr));
+                          if (!skippedByWork && !seenBranchLeaveDate.has(dedupKey)) {
+                            seenBranchLeaveDate.add(dedupKey);
+                            if (!branchMap[lBranchKey]) branchMap[lBranchKey] = [];
+                            const bdObj = assignedBranches.find(b2 => String(b2.branchId) === lBranchKey);
+                            const bWorkHours = parseFloat(bdObj?.workHoursPerDay || bdObj?.workHours || emp.workHoursPerDay || 8) || 8;
+                            const dayHours = isUnpaid ? 0 : bWorkHours;
+
+                            let badge = <span style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block' }}>🌴 إجازة سنوية</span>;
+                            let typeLabel = 'إجازة سنوية اعتيادية';
+                            if (isWeeklyRest) {
+                              badge = <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block' }}>🛋️ راحة أسبوعية</span>;
+                              typeLabel = 'راحة أسبوعية معتمدة';
+                            } else if (isUnpaid) {
+                              badge = <span style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block' }}>💸 إجازة بدون أجر</span>;
+                              typeLabel = 'إجازة بدون أجر';
+                            } else if (isSick) {
+                              badge = <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block' }}>🤒 إجازة مرضية</span>;
+                              typeLabel = 'إجازة مرضية معتمدة';
+                            } else if (isCasual) {
+                              badge = <span style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block' }}>📋 إجازة عارضة</span>;
+                              typeLabel = 'إجازة عارضة معتمدة';
+                            } else if (isCompOff) {
+                              badge = <span style={{ background: '#f3e8ff', color: '#7c3aed', border: '1px solid #d8b4fe', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '8.5px', display: 'inline-block' }}>🔄 إجازة بدل راحة</span>;
+                              typeLabel = 'إجازة بدل راحة معتمدة';
+                            }
+
+                            branchMap[lBranchKey].push({
+                              id: `leave_${l.id || 'lv'}_${dateStr}_${lBranchKey}`,
+                              _rowKind: 'leave',
+                              date: dateStr,
+                              timeIn: '—',
+                              timeOut: '—',
+                              breakHours: 0,
+                              hours: dayHours,
+                              isUnpaid,
+                              isGlobalLeave,
+                              badge,
+                              typeLabel,
+                              reason: l.reason || l.details || l.notes || typeLabel
+                            });
+                          }
+                        }
+                        cur.setDate(cur.getDate() + 1);
+                      }
+                    });
+
+                    return Object.entries(branchMap).map(([bId, rawRows]) => {
+                      if (!rawRows || rawRows.length === 0) return null;
+                      const bRows = [...rawRows].sort((a, b2) => {
+                        const dComp = String(a.date || '').localeCompare(String(b2.date || ''));
+                        if (dComp !== 0) return dComp;
+                        return String(a.timeIn || '').localeCompare(String(b2.timeIn || ''));
+                      });
+                      const bName = getBranchName(bId);
+                      const bSum = findBranchSummaryEntry(summary.perBranch, bId) || {};
+                      const bdObj = assignedBranches.find(b2 => isBranchMatch(b2.branchId, { id: bId }));
+                      const { salary: bdEffectiveSalary } = resolveEffectiveBranchSalary(bdObj, emp);
+                      const bdFallbackRates = calculateRatesAndSalaries({
+                        salaryInput: bdEffectiveSalary,
+                        workHoursPerDay: parseFloat(bdObj?.workHoursPerDay || bdObj?.workHours) || workHoursPerDay,
+                        workDaysPerMonth: parseFloat(bdObj?.workDaysPerMonth || bdObj?.workDays) || workDaysPerMonth,
+                        breakHours: parseFloat(bdObj?.breakHours) || 0
+                      });
+                      const bRate = bSum.rate || bSum.hourlyRate || bdFallbackRates.hourlyRate || hourlyRate;
+                      const bDailyRate = bSum.dailyRate || bdFallbackRates.dailyRate || (bRate * (parseFloat(bdObj?.workHoursPerDay) || workHoursPerDay));
+                      const bShiftRows = bRows.filter(r => r._rowKind !== 'leave');
+                      const bLeaveRows = bRows.filter(r => r._rowKind === 'leave');
+                      const bPaidLeaveRows = bLeaveRows.filter(r => !r.isUnpaid);
+
+                      const computedRowsHours = bRows.reduce((acc, row) => {
+                        if (row._rowKind === 'leave') return acc + (row.isUnpaid ? 0 : (parseFloat(row.hours) || 0));
+                        const isRej = Boolean(row.isRejectedPhoto || row.status === "rejected_photo" || (typeof row.statusLabel === "string" && row.statusLabel.includes("رفض الصورة")));
+                        if (isRej) return acc;
+                        return acc + getShiftHoursMetrics(row, state).payableHours;
+                      }, 0);
+                      const bBaseHours = bSum.hours !== undefined ? bSum.hours : Math.round(bRows.reduce((acc, row) => {
+                        if (row._rowKind === 'leave') return acc + (row.isUnpaid ? 0 : (parseFloat(row.hours) || 0));
+                        const isRej = Boolean(row.isRejectedPhoto || row.status === "rejected_photo" || (typeof row.statusLabel === "string" && row.statusLabel.includes("رفض الصورة")));
+                        if (isRej) return acc;
+                        return acc + getShiftHoursMetrics(row, state).regularHours;
+                      }, 0) * 100) / 100;
+                      const bOtHours = bSum.approvedOtHours ?? bSum.approvedOvertimeHours ?? Math.round(bRows.reduce((acc, row) => {
+                        if (row._rowKind === 'leave') return acc;
+                        const isRej = Boolean(row.isRejectedPhoto || row.status === "rejected_photo" || (typeof row.statusLabel === "string" && row.statusLabel.includes("رفض الصورة")));
+                        if (isRej) return acc;
+                        const m = getShiftHoursMetrics(row, state);
+                        return acc + (m.isOvertimeApproved ? m.overtimeHours : 0);
+                      }, 0) * 100) / 100;
+                      const bTotalHours = bSum.hours !== undefined ? Math.round((bSum.hours + bOtHours) * 100) / 100 : Math.round(computedRowsHours * 100) / 100;
+                      const bTotalBreak = bShiftRows.reduce((acc, s) => acc + (parseFloat(s.breakHours) || 0), 0);
+                      const bTotalEarn = (bSum.baseEarnings !== undefined)
+                        ? (bSum.baseEarnings + (bSum.otEarnings ?? bSum.overtimeEarnings ?? 0))
+                        : Math.round(bRows.reduce((acc, row) => {
+                          if (row._rowKind === 'leave') {
+                            if (row.isUnpaid) return acc;
+                            return acc + (bDailyRate > 0 ? bDailyRate : (row.hours * bRate));
+                          }
+                          const isRej = Boolean(row.isRejectedPhoto || row.status === "rejected_photo" || (typeof row.statusLabel === "string" && row.statusLabel.includes("رفض الصورة")));
+                          if (isRej) return acc;
+                          return acc + (getShiftHoursMetrics(row, state).payableHours * bRate);
+                        }, 0) * 100) / 100;
+
+                      const bDetail = (emp.branchesDetails || []).find(b => isBranchMatch(b.branchId, { id: bId })) || (emp.archivedBranchesDetails || []).find(b => isBranchMatch(b.branchId, { id: bId }));
                       const isTerminatedBranch = isBranchTerminatedInCycle(bDetail);
 
                       return (
                         <div key={bId} style={{ marginBottom: "12px" }}>
-                          <div style={{ background: "#f1f5f9", padding: "4px 8px", borderRadius: "4px", fontWeight: "bold", fontSize: "11px", marginBottom: "4px", color: "#334155", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <div style={{ background: "#f1f5f9", padding: "4px 8px", borderRadius: "4px", fontWeight: "bold", fontSize: "11px", marginBottom: "4px", color: "#334155", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "6px" }}>
                             <span>
-                              📍 {bName}
+                              📍 {bName} ({bShiftRows.length} وردية{bLeaveRows.length > 0 ? ` + ${bLeaveRows.length} إجازة` : ''})
                               {isTerminatedBranch && (
                                 <span style={{ marginRight: "8px", fontSize: "9px", background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b", padding: "1px 6px", borderRadius: "4px" }}>
                                   ⚠️ منتهي بتاريخ {bDetail?.terminationDate || ''} (مستحقات معتمدة لدورة هذا الشهر)
@@ -1293,16 +1361,47 @@ export default function PayslipPrintModal({
                             <thead>
                               <tr style={{ background: "#f8fafc", color: "#475569" }}>
                                 <th style={{ padding: "3px", border: "1px solid #cbd5e1", width: "25px" }}>#</th>
-                                <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>اليوم والتاريخ</th>
+                                <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>اليوم والتاريخ / البيان</th>
                                 <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>الدخول</th>
                                 <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>الخروج</th>
                                 <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>البريك</th>
-                                <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>الصافي</th>
+                                <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>الصافي / نوع الإجازة</th>
                                 <th style={{ padding: "3px", border: "1px solid #cbd5e1" }}>المستحق</th>
                               </tr>
                             </thead>
                             <tbody>
-                              {bShifts.map((s, sIdx) => {
+                              {bRows.map((s, sIdx) => {
+                                if (s._rowKind === 'leave') {
+                                  const lvEarnings = s.isUnpaid ? 0 : (bDailyRate > 0 ? bDailyRate : Math.round(s.hours * bRate * 100) / 100);
+                                  return (
+                                    <tr key={s.id || sIdx} style={{ background: s.isUnpaid ? "#f8fafc" : "#f0fdf4" }}>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1" }}>{sIdx + 1}</td>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1", fontWeight: "bold" }}>
+                                        <div>{arabicWeekday(s.date)} {s.date}</div>
+                                        {s.reason && (
+                                          <div style={{ fontSize: "8.5px", color: s.isUnpaid ? "#64748b" : "#166534", fontWeight: "normal", marginTop: "1px" }}>
+                                            السبب: {s.reason}
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1", color: "#64748b" }}>—</td>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1", color: "#64748b" }}>—</td>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1", color: "#64748b" }}>—</td>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1", fontWeight: "bold" }}>
+                                        {s.badge}
+                                        {!s.isUnpaid && (
+                                          <div style={{ fontSize: "8.5px", color: "#15803d", marginTop: "2px" }}>
+                                            {fmt(s.hours)} س معتمدة
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td style={{ padding: "3px", border: "1px solid #cbd5e1", fontWeight: "bold", color: s.isUnpaid ? "#64748b" : "#15803d" }}>
+                                        {s.isUnpaid ? "0.00 ج.م (بدون أجر)" : `+${fmt(lvEarnings)} ج.م (مدفوعة)`}
+                                      </td>
+                                    </tr>
+                                  );
+                                }
+
                                 const isRej = Boolean(s.isRejectedPhoto || s.status === "rejected_photo" || (typeof s.statusLabel === "string" && s.statusLabel.includes("رفض الصورة")));
                                 const hasPerm = isApprovedPermissionForDate(emp.id, s.date, state);
                                 const shiftMetrics = getShiftHoursMetrics(s, state);
@@ -1313,12 +1412,25 @@ export default function PayslipPrintModal({
                                 const totalShiftHours = isRej ? 0 : shiftMetrics.payableHours;
                                 const rejOtHours = parseFloat(s.rejectedOvertimeHours || 0) || 0;
 
+                                const isRestDayWork = Boolean(s.isRestDayWork || (s.date && restWorkDatesSet.has(String(s.date).slice(0, 10))));
+                                const isNoShiftDayWork = Boolean(shiftMetrics.isNoShiftDayWork || s.isNoShiftDayWork || (s.date && noShiftWorkDatesSet.has(String(s.date).slice(0, 10))));
+
                                 return (
-                                  <tr key={s.id || sIdx} style={{ background: isRej ? "#fef2f2" : (hasPerm ? "#fefce8" : (sIdx % 2 === 0 ? "#fff" : "#f8fafc")) }}>
+                                  <tr key={s.id || sIdx} style={{ background: isRej ? "#fef2f2" : (isNoShiftDayWork ? "#fffbeb" : (hasPerm ? "#fefce8" : (isRestDayWork ? "#f0f9ff" : (sIdx % 2 === 0 ? "#fff" : "#f8fafc")))) }}>
                                     <td style={{ padding: "3px", border: "1px solid #cbd5e1" }}>{sIdx + 1}</td>
                                     <td style={{ padding: "3px", border: "1px solid #cbd5e1", fontWeight: "bold" }}>
                                       {arabicWeekday(s.date)} {s.date}
                                       {hasPerm && <span style={{ display: "block", color: "#b45309", fontSize: "9px" }}>⏰ إذن معتمد</span>}
+                                      {isRestDayWork && (
+                                        <span style={{ display: "block", marginTop: "2px", background: "#e0f2fe", color: "#0369a1", border: "1px solid #bae6fd", padding: "1px 5px", borderRadius: "4px", fontWeight: "bold", fontSize: "8.5px" }}>
+                                          🛋️ عمل في يوم راحة أسبوعية
+                                        </span>
+                                      )}
+                                      {isNoShiftDayWork && (
+                                        <span style={{ display: "block", marginTop: "2px", background: "#fef3c7", color: "#b45309", border: "1px solid #fcd34d", padding: "1px 5px", borderRadius: "4px", fontWeight: "bold", fontSize: "8.5px" }}>
+                                          ⚠️ حضور في يوم بدون وردية
+                                        </span>
+                                      )}
                                       {isRej && (
                                         <span style={{ display: "block", color: "#dc2626", fontSize: "9px", fontWeight: "bold" }}>
                                           ❌ تم رفض بصمة هذا اليوم بسبب رفض الصورة
@@ -1366,9 +1478,26 @@ export default function PayslipPrintModal({
                               <tr style={{ background: "#e2e8f0", fontWeight: "bold", fontSize: "10.5px" }}>
                                 <td colSpan={4} style={{ padding: "4px 8px", border: "1px solid #cbd5e1", textAlign: "right", color: "#0f766e" }}>
                                   إجمالي فرع ({bName}):
+                                  {bPaidLeaveRows.length > 0 && (
+                                    <span style={{ fontSize: "9px", color: "#15803d", fontWeight: "normal", marginRight: "6px" }}>
+                                      (يشمل {bPaidLeaveRows.length} يوم إجازة مدفوعة)
+                                    </span>
+                                  )}
                                 </td>
                                 <td style={{ padding: "4px", border: "1px solid #cbd5e1" }}>{fmt(bTotalBreak)} س</td>
-                                <td style={{ padding: "4px", border: "1px solid #cbd5e1", color: "#0f766e" }}>{fmt(bTotalHours)} س</td>
+                                <td style={{ padding: "4px", border: "1px solid #cbd5e1", color: "#0f766e" }}>
+                                  <div>{fmt(bTotalHours)} س</div>
+                                  {bOtHours > 0 && (
+                                    <div style={{ fontSize: "8.5px", color: "#15803d", fontWeight: "normal" }}>
+                                      ({fmt(bBaseHours)} أساسي + {fmt(bOtHours)} إضافي)
+                                    </div>
+                                  )}
+                                  {(bSum.paidLeaveHours || 0) > 0 && (
+                                    <div style={{ fontSize: "8.5px", color: "#15803d", fontWeight: "normal" }}>
+                                      ({fmt(bSum.actualWorkedHours ?? Math.max(0, bBaseHours - bSum.paidLeaveHours))} عمل + {fmt(bSum.paidLeaveHours)} إجازة)
+                                    </div>
+                                  )}
+                                </td>
                                 <td style={{ padding: "4px", border: "1px solid #cbd5e1", color: "#0f766e" }}>{fmt(bTotalEarn)} ج.م</td>
                               </tr>
                             </tfoot>
@@ -1379,9 +1508,109 @@ export default function PayslipPrintModal({
                   })()}
 
 
+                  {/* Dedicated Multi-Branch Weekly Rest Days Section (Prevents Per-Branch Duplication) */}
+                  {restTimelineRows.length > 0 && (
+                    <div style={{ marginBottom: '10px', border: '1.5px solid #0284c7', borderRadius: '8px', overflow: 'hidden', background: '#ffffff' }}>
+                      <div style={{ background: '#e0f2fe', padding: '5px 10px', borderBottom: '1.5px solid #0284c7', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                        <span style={{ fontWeight: 800, color: '#0369a1', fontSize: '11.5px' }}>
+                          🛋️ سجل أيام الراحة الأسبوعية والراحات المتبدلة المعتمدة بالدورة — كافة الفروع ({restTimelineRows.length} يوم)
+                        </span>
+                        <span style={{ fontSize: '9.5px', color: '#0369a1', fontWeight: 'bold', background: '#ffffff', border: '1px solid #bae6fd', padding: '1px 8px', borderRadius: '4px' }}>
+                          مدفوعة ضمن الراتب الأساسي
+                        </span>
+                      </div>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.5px', textAlign: 'center' }}>
+                        <thead>
+                          <tr style={{ background: '#f0f9ff', color: '#0369a1', fontWeight: 800 }}>
+                            <th style={{ padding: '3px', border: '1px solid #bae6fd', width: '5%' }}>#</th>
+                            <th style={{ padding: '3px', border: '1px solid #bae6fd', width: '25%' }}>اليوم والتاريخ</th>
+                            <th style={{ padding: '3px', border: '1px solid #bae6fd', width: '24%' }}>التصنيف / النوع</th>
+                            <th style={{ padding: '3px', border: '1px solid #bae6fd', width: '21%' }}>الأثر المالي</th>
+                            <th style={{ padding: '3px', border: '1px solid #bae6fd', width: '25%' }}>البيان والملاحظات</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {restTimelineRows.map((r, rIdx) => (
+                            <tr key={r.id || rIdx} style={{ background: rIdx % 2 === 0 ? '#f8fcff' : '#ffffff' }}>
+                              <td style={{ padding: '3px', border: '1px solid #bae6fd' }}>{rIdx + 1}</td>
+                              <td style={{ padding: '3px', border: '1px solid #bae6fd', fontWeight: 'bold', color: '#0369a1' }}>
+                                {r.dayName} {r.date}
+                              </td>
+                              <td style={{ padding: '3px', border: '1px solid #bae6fd' }}>
+                                {r.isSwapped ? (
+                                  <span style={{ background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+                                    🔄 راحة متبدلة مع {r.swappedWithName || 'الزميل'}
+                                  </span>
+                                ) : (
+                                  <span style={{ background: '#e0f2fe', color: '#0369a1', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+                                    🛋️ راحة أسبوعية
+                                  </span>
+                                )}
+                              </td>
+                              <td style={{ padding: '3px', border: '1px solid #bae6fd', fontWeight: 'bold', color: r.effectColor || '#0284c7' }}>
+                                {r.effectLabel || 'مدفوعة (ضمن الراتب الأساسي)'}
+                              </td>
+                              <td style={{ padding: '3px', border: '1px solid #bae6fd', color: '#475569', textAlign: 'right', paddingRight: '6px' }}>
+                                {r.reason || 'يوم راحة أسبوعية مجدولة بالجدول الشهري'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {/* Dedicated Multi-Branch "No Shift" Days Section */}
+                  {noShiftTimelineRows.length > 0 && (
+                    <div style={{ marginBottom: '10px', border: '1.5px solid #64748b', borderRadius: '8px', overflow: 'hidden', background: '#ffffff' }}>
+                      <div style={{ background: '#f1f5f9', padding: '5px 10px', borderBottom: '1.5px solid #64748b', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                        <span style={{ fontWeight: 800, color: '#334155', fontSize: '11.5px' }}>
+                          ⏸️ سجل أيام «ليس له وردية» المعتمدة بالدورة — كافة الفروع ({noShiftTimelineRows.length} يوم)
+                        </span>
+                        <span style={{ fontSize: '9.5px', color: '#475569', fontWeight: 'bold', background: '#ffffff', border: '1px solid #cbd5e1', padding: '1px 8px', borderRadius: '4px' }}>
+                          لا ساعات مدفوعة ولا غياب (0 س / 0.00 ج.م)
+                        </span>
+                      </div>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.5px', textAlign: 'center' }}>
+                        <thead>
+                          <tr style={{ background: '#f8fafc', color: '#334155', fontWeight: 800 }}>
+                            <th style={{ padding: '3px', border: '1px solid #cbd5e1', width: '5%' }}>#</th>
+                            <th style={{ padding: '3px', border: '1px solid #cbd5e1', width: '25%' }}>اليوم والتاريخ</th>
+                            <th style={{ padding: '3px', border: '1px solid #cbd5e1', width: '24%' }}>التصنيف / النوع</th>
+                            <th style={{ padding: '3px', border: '1px solid #cbd5e1', width: '21%' }}>الأثر المالي</th>
+                            <th style={{ padding: '3px', border: '1px solid #cbd5e1', width: '25%' }}>البيان والملاحظات</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {noShiftTimelineRows.map((nr, nrIdx) => (
+                            <tr key={nr.id || nrIdx} style={{ background: nrIdx % 2 === 0 ? '#f8fafc' : '#ffffff' }}>
+                              <td style={{ padding: '3px', border: '1px solid #cbd5e1' }}>{nrIdx + 1}</td>
+                              <td style={{ padding: '3px', border: '1px solid #cbd5e1', fontWeight: 'bold', color: '#334155' }}>
+                                {nr.dayName} {nr.date}
+                              </td>
+                              <td style={{ padding: '3px', border: '1px solid #cbd5e1' }}>
+                                <span style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '1px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '9px' }}>
+                                  ⏸️ ليس له وردية
+                                </span>
+                              </td>
+                              <td style={{ padding: '3px', border: '1px solid #cbd5e1', fontWeight: 'bold', color: '#475569' }}>
+                                {nr.effectLabel || '0 س / 0.00 ج.م (لا غياب)'}
+                              </td>
+                              <td style={{ padding: '3px', border: '1px solid #cbd5e1', color: '#475569', textAlign: 'right', paddingRight: '6px' }}>
+                                {nr.reason || 'يوم مسجل بالجدول الشهري كـ (ليس له وردية)'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
                   {/* Multi-Branch Grand Summary Strip */}
-                  <div style={{ background: '#0f766e', color: '#ffffff', padding: '6px 14px', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 'bold', fontSize: '11px' }}>
-                    <span>📊 إجمالي البصمات وساعات العمل بكافة الفروع ({empShifts.length} وردية):</span>
+                  <div style={{ background: '#0f766e', color: '#ffffff', padding: '6px 14px', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 'bold', fontSize: '11px', flexWrap: 'wrap', gap: '6px' }}>
+                    <span>
+                      📊 إجمالي البصمات والإجازات والراحات بكافة الفروع ({empShifts.length} وردية{(summary.paidLeaveDaysCount || 0) > 0 ? ` + ${summary.paidLeaveDaysCount} إجازة مدفوعة` : ''}{restTimelineRows.length > 0 ? ` + ${restTimelineRows.length} راحة أسبوعية` : ''}{noShiftTimelineRows.length > 0 ? ` + ${noShiftTimelineRows.length} بدون وردية` : ''}):
+                    </span>
                     <span>
                       إجمالي الساعات: {fmt(summary.totalHours || (totalHours + (summary.approvedOvertimeHours || 0)))} س
                       {summary.approvedOvertimeHours > 0 && ` (${fmt(totalHours)} أساسي + ${fmt(summary.approvedOvertimeHours)} إضافي)`}
@@ -1450,6 +1679,29 @@ export default function PayslipPrintModal({
                                 <td style={{ padding: '3px', border: '1px solid #cbd5e1', fontWeight: 'bold', color: isRej ? '#dc2626' : '#0f766e' }}>{isRej ? '0.00 ج.م' : `${fmt(item.earnings)} ج.م`}</td>
                               </tr>
                             );
+                          } else if (item.type === 'no_shift') {
+                            return (
+                              <tr key={item.id || idx} style={{ background: '#f8fafc' }}>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1', color: '#475569' }}>{idx + 1}</td>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1', fontWeight: 'bold', color: '#334155' }}>
+                                  {item.dayName} {item.date}
+                                </td>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1', color: '#64748b' }}>—</td>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1', color: '#64748b' }}>—</td>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1', color: '#64748b' }}>—</td>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1' }}>
+                                  {item.badge || item.statusLabel}
+                                  {item.reason && (
+                                    <div style={{ fontSize: '8.5px', color: '#475569', marginTop: '1px' }}>
+                                      {item.reason}
+                                    </div>
+                                  )}
+                                </td>
+                                <td style={{ padding: '3px', border: '1px solid #cbd5e1', fontWeight: 'bold', color: item.effectColor || '#475569' }}>
+                                  {item.effectLabel || '0 س / 0.00 ج.م (لا غياب)'}
+                                </td>
+                              </tr>
+                            );
                           } else if (item.type === 'rest') {
                             return (
                               <tr key={item.id || idx} style={{ background: '#f0f9ff' }}>
@@ -1508,6 +1760,29 @@ export default function PayslipPrintModal({
                                   )}
                                 </td>
                                 <td style={{ padding: '3px', border: '1px solid #fca5a5', fontWeight: 'bold', color: '#dc2626' }}>
+                                  {item.effectLabel}
+                                </td>
+                              </tr>
+                            );
+                          } else if (item.type === 'other_branch') {
+                            return (
+                              <tr key={item.id || idx} style={{ background: '#fffbeb' }}>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a', color: '#92400e' }}>{idx + 1}</td>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a', fontWeight: 'bold', color: '#92400e' }}>
+                                  {item.dayName} {item.date}
+                                </td>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a', color: '#94a3b8' }}>—</td>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a', color: '#94a3b8' }}>—</td>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a', color: '#94a3b8' }}>—</td>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a' }}>
+                                  {item.badge || item.statusLabel}
+                                  {item.reason && (
+                                    <div style={{ fontSize: '8.5px', color: '#92400e', marginTop: '1px' }}>
+                                      {item.reason}
+                                    </div>
+                                  )}
+                                </td>
+                                <td style={{ padding: '3px', border: '1px solid #fde68a', fontWeight: 'bold', color: item.effectColor || '#b45309' }}>
                                   {item.effectLabel}
                                 </td>
                               </tr>
@@ -1711,12 +1986,12 @@ export default function PayslipPrintModal({
                 </div>
               )}
 
-              {/* Loans and Credit Meds Table (If exists) */}
-              {empLoans.length > 0 && (
+              {/* Loans and Credit Meds Table (If exists or deferred) */}
+              {(empLoans.length > 0 || deferredLoans.length > 0) && (
                 <div style={{ marginBottom: '12px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
                     <h4 style={{ margin: 0, fontFamily: 'Cairo', color: '#991b1b', borderRight: '3px solid #dc2626', paddingRight: '6px', fontSize: '12.5px', fontWeight: 800 }}>
-                      💳 ثالثاً: السلف ومشتريات الأدوية والأقساط ({empLoans.length} بند)
+                      💳 ثالثاً: السلف ومشتريات الأدوية والأقساط ({empLoans.length} مخصوم{deferredLoans.length > 0 ? ` + ${deferredLoans.length} مؤجل` : ''})
                     </h4>
                     <span style={{ fontSize: '10.5px', color: '#991b1b', fontWeight: 'bold' }}>
                       إجمالي المخصوم بالشهر: -{fmt(summary.loansDeduction || 0)} ج.م
@@ -1742,6 +2017,18 @@ export default function PayslipPrintModal({
                           <td style={{ padding: '3px', border: '1px solid #fca5a5', color: '#16a34a' }}>{fmt(l.paidAmount)} ج.م</td>
                           <td style={{ padding: '3px', border: '1px solid #fca5a5', fontWeight: 'bold', color: '#dc2626' }}>-{fmt(l.deductedThisMonth)} ج.م</td>
                           <td style={{ padding: '3px', border: '1px solid #fca5a5', fontWeight: 'bold', color: '#b91c1c' }}>{fmt(l.remainingBalance)} ج.م</td>
+                        </tr>
+                      ))}
+                      {deferredLoans.map((dl) => (
+                        <tr key={dl.id} style={{ background: '#fffbeb' }}>
+                          <td style={{ padding: '3px', border: '1px solid #fcd34d', fontWeight: 'bold', color: '#92400e' }}>
+                            {dl.typeLabel} — ⏸️ تم التأجيل إلى شهر {dl.deferredTo}
+                          </td>
+                          <td style={{ padding: '3px', border: '1px solid #fcd34d' }}>{dl.date}</td>
+                          <td style={{ padding: '3px', border: '1px solid #fcd34d' }}>{fmt(dl.totalAmount)} ج.م</td>
+                          <td style={{ padding: '3px', border: '1px solid #fcd34d', color: '#16a34a' }}>{fmt(dl.paidAmount)} ج.م</td>
+                          <td style={{ padding: '3px', border: '1px solid #fcd34d', fontWeight: 'bold', color: '#b45309' }}>0.00 ج.م (مؤجلة)</td>
+                          <td style={{ padding: '3px', border: '1px solid #fcd34d', fontWeight: 'bold', color: '#92400e' }}>{fmt(dl.remainingBalance)} ج.م</td>
                         </tr>
                       ))}
                     </tbody>

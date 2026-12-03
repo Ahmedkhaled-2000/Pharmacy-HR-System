@@ -7,10 +7,13 @@
 import {
   API_BASE_URL,
   STORAGE_KEY,
+  getActiveStorageKey,
   apiFetchSettings,
   apiSaveSettings,
   apiSaveSettingsSlice,
   apiFetchVersion,
+  apiFetchLiveAttendance,
+  clearActiveETags,
   apiSubmitRequestAtomic,
   apiHardDeleteEntity,
   apiPurgeAllRequests
@@ -31,7 +34,7 @@ import {
   putRequestsBatch
 } from './localDatabase';
 export { clearLocalDatabase, saveStateLocally };
-import { smartMergeStates } from './stateMerger';
+import { smartMergeStates, mergeLiveAttendanceIntoState } from './stateMerger';
 import { normalizeState } from './formatters';
 import { enqueueNewRequest, executeFullSync } from './syncEngine';
 
@@ -232,9 +235,20 @@ async function dispatchBackgroundCloudSync(cleanUpdated, options = {}) {
   const { onSyncSuccess, onSyncFail, onQueuedOffline, sliceKey, sliceValue, slices } = options;
   bgPendingState = cleanUpdated;
   if (slices && typeof slices === 'object' && Object.keys(slices).length > 0) {
-    bgPendingSlice = { slices };
+    const prevSlices = bgPendingSlice?.slices
+      ? bgPendingSlice.slices
+      : (bgPendingSlice?.sliceKey ? { [bgPendingSlice.sliceKey]: bgPendingSlice.sliceValue } : {});
+    bgPendingSlice = { slices: { ...prevSlices, ...slices } };
   } else if (sliceKey && sliceValue !== undefined) {
-    bgPendingSlice = { sliceKey, sliceValue };
+    if (bgPendingSlice?.slices) {
+      bgPendingSlice = { slices: { ...bgPendingSlice.slices, [sliceKey]: sliceValue } };
+    } else if (bgPendingSlice?.sliceKey && bgPendingSlice.sliceKey !== sliceKey) {
+      bgPendingSlice = { slices: { [bgPendingSlice.sliceKey]: bgPendingSlice.sliceValue, [sliceKey]: sliceValue } };
+    } else {
+      bgPendingSlice = { sliceKey, sliceValue };
+    }
+  } else {
+    bgPendingSlice = null;
   }
 
   return new Promise((resolve) => {
@@ -267,15 +281,17 @@ async function dispatchBackgroundCloudSync(cleanUpdated, options = {}) {
         if (sliceToPush && sliceToPush.slices) {
           res = await apiSaveSettingsSlice(sliceToPush.slices, null, {
             timeout: 25000,
-            isBackground: true
+            isBackground: true,
+            keepalive: Boolean(options.keepalive)
           });
         } else if (sliceToPush && sliceToPush.sliceKey && sliceToPush.sliceValue !== undefined) {
           res = await apiSaveSettingsSlice(sliceToPush.sliceKey, sliceToPush.sliceValue, {
             timeout: 25000,
-            isBackground: true
+            isBackground: true,
+            keepalive: Boolean(options.keepalive)
           });
         } else {
-          res = await apiSaveSettings(STORAGE_KEY, stateToPush, {
+          res = await apiSaveSettings(getActiveStorageKey(), stateToPush, {
             timeout: 60000,
             isBackground: true
           });
@@ -298,7 +314,12 @@ async function dispatchBackgroundCloudSync(cleanUpdated, options = {}) {
       } catch (e) {
         isNetworkOffline = true;
         console.warn('[Sync] Background save error, queued for auto-sync:', e.message);
-        await addToPendingQueue({ type: 'SAVE_STATE', state: stateToPush }).catch(() => {});
+        if (sliceToPush && (sliceToPush.slices || (sliceToPush.sliceKey && sliceToPush.sliceValue !== undefined))) {
+          const queuedSlices = sliceToPush.slices || { [sliceToPush.sliceKey]: sliceToPush.sliceValue };
+          await addToPendingQueue({ type: 'SAVE_SLICE', slices: queuedSlices, timestamp: Date.now() }).catch(() => {});
+        } else {
+          await addToPendingQueue({ type: 'SAVE_STATE', state: stateToPush, timestamp: Date.now() }).catch(() => {});
+        }
         callbacksToNotify.forEach(cb => {
           try { cb.onQueuedOffline?.(); } catch {}
           try { cb.onSyncFail?.(e.message); } catch {}
@@ -310,23 +331,66 @@ async function dispatchBackgroundCloudSync(cleanUpdated, options = {}) {
 }
 
 export async function smartSaveState(updatedState, options = {}) {
-  const { onSyncSuccess, onSyncFail, onQueuedOffline, waitForServer = false, sliceKey, sliceValue, slices } = options;
+  const {
+    onSyncSuccess,
+    onSyncFail,
+    onQueuedOffline,
+    waitForServer = false,
+    immediate = false,
+    keepalive = false,
+    sliceKey,
+    sliceValue,
+    slices
+  } = options;
   const cleanUpdated = normalizeState(updatedState);
+  const shouldWaitForServer = Boolean(waitForServer || immediate);
 
   // 1. بث التغيير لكافة التبويبات فورياً في نفس الجهاز (0ms Instant Local Broadcast)
   broadcastStateChange(cleanUpdated);
 
-  // 2. تحديث الكاش المحلي في IndexedDB فورياً قبل أي تراجع
-  try {
-    await saveStateLocally(cleanUpdated);
-  } catch (err) {
-    console.warn('[Sync] Local storage write warning:', err);
+  // 2. تحديث الكاش المحلي في IndexedDB
+  if (shouldWaitForServer) {
+    try {
+      await saveStateLocally(cleanUpdated);
+    } catch (err) {
+      console.warn('[Sync] Local storage write warning:', err);
+    }
+  } else {
+    saveStateLocally(cleanUpdated).catch((err) => {
+      console.warn('[Sync] Local storage write warning:', err);
+    });
   }
 
-  // إذا طلب العميل صراحة الانتظار المتزامن للسيرفر (مثل عمليات تصفير النظام الحساسة)
-  if (waitForServer) {
+  // إذا طلب العميل صراحة الحفظ الفوري المنتظر للسيرفر (مثل قرارات الجزاءات، الإعفاء، إعادة التفعيل، أو التصفير)
+  if (shouldWaitForServer) {
+    if (bgSyncTimer) {
+      clearTimeout(bgSyncTimer);
+      bgSyncTimer = null;
+    }
+    bgPendingState = null;
+    bgPendingSlice = null;
+
     try {
-      const res = await apiSaveSettings(STORAGE_KEY, cleanUpdated, { timeout: 60000 });
+      let res;
+      const mergedSlices = (() => {
+        if (slices && typeof slices === 'object' && Object.keys(slices).length > 0) return slices;
+        if (sliceKey && sliceValue !== undefined) return { [sliceKey]: sliceValue };
+        return null;
+      })();
+
+      if (mergedSlices) {
+        res = await apiSaveSettingsSlice(mergedSlices, null, {
+          timeout: 25000,
+          keepalive: Boolean(keepalive || immediate),
+          isBackground: false
+        });
+      } else {
+        res = await apiSaveSettings(getActiveStorageKey(), cleanUpdated, {
+          timeout: 60000,
+          isBackground: false
+        });
+      }
+
       if (!res?.success) throw new Error(res?.error || 'Failed to save to Database');
       isNetworkOffline = false;
       const finalState = res?.value && typeof res.value === 'object' ? normalizeState(res.value) : cleanUpdated;
@@ -334,19 +398,35 @@ export async function smartSaveState(updatedState, options = {}) {
       clearPendingQueue().catch(() => {});
       broadcastStateChange(finalState);
       onSyncSuccess?.(finalState);
+      if (bgPendingCallbacks.length > 0) {
+        const pendingCbs = bgPendingCallbacks.splice(0, bgPendingCallbacks.length);
+        pendingCbs.forEach(cb => {
+          try { cb.onSyncSuccess?.(finalState); } catch {}
+          cb.resolve({ success: true, mergedState: finalState });
+        });
+      }
       return { success: true, queued: false, mergedState: finalState };
     } catch (e) {
       isNetworkOffline = true;
       console.warn('[Sync] Network error during save, queued for auto-sync:', e.message);
-      await addToPendingQueue({ type: 'SAVE_STATE', state: updatedState }).catch(() => {});
+      await addToPendingQueue({ type: 'SAVE_STATE', state: cleanUpdated }).catch(() => {});
       onQueuedOffline?.();
-      return { success: false, queued: true, error: e.message, mergedState: updatedState };
+      onSyncFail?.(e.message);
+      if (bgPendingCallbacks.length > 0) {
+        const pendingCbs = bgPendingCallbacks.splice(0, bgPendingCallbacks.length);
+        pendingCbs.forEach(cb => {
+          try { cb.onQueuedOffline?.(); } catch {}
+          try { cb.onSyncFail?.(e.message); } catch {}
+          cb.resolve({ success: false, queued: true, error: e.message });
+        });
+      }
+      return { success: false, queued: true, error: e.message, mergedState: cleanUpdated };
     }
   }
 
   // 3. النمط التفاؤلي الفوري الافتراضي (True Optimistic UI):
   // إطلاق الحفظ السحابي في الخلفية بصمت مع دعم الشرائح الجزئية والحزم
-  dispatchBackgroundCloudSync(cleanUpdated, { onSyncSuccess, onSyncFail, onQueuedOffline, sliceKey, sliceValue, slices });
+  dispatchBackgroundCloudSync(cleanUpdated, { onSyncSuccess, onSyncFail, onQueuedOffline, sliceKey, sliceValue, slices, keepalive });
 
   // 4. إرجاع النتيجة فوراً للواجهة والمودال (< 5ms) لتأكيد الحفظ اللحظي بدون أي انتظار
   return { success: true, queued: false, mergedState: cleanUpdated };
@@ -386,18 +466,42 @@ export async function syncNow(onProgress) {
 
       // فحص قائمة العمليات المعلقة محلياً
       const pendingQueue = await getPendingQueue().catch(() => []);
-      const hasPendingLocalMutations = Array.isArray(pendingQueue) && pendingQueue.length > 0;
+      const validPendingOps = Array.isArray(pendingQueue) ? pendingQueue.filter(Boolean) : [];
+      const sliceOps = validPendingOps.filter(op => op.type === 'SAVE_SLICE' && op.slices && typeof op.slices === 'object');
+      const fullOps = validPendingOps.filter(op => op.type === 'SAVE_STATE');
+      const otherOps = validPendingOps.filter(op => op.type !== 'SAVE_SLICE' && op.type !== 'SAVE_STATE');
+      const nowMs = Date.now();
+      const hasFreshFullSave = fullOps.some(op => !op.timestamp || (nowMs - Number(op.timestamp)) < 30 * 60 * 1000);
+      const hasPendingLocalMutations = sliceOps.length > 0 || otherOps.length > 0 || hasFreshFullSave;
 
-      // تحسين هندسي فائق: إذا كانت النسخة السحابية صالحة ومحدثة ولا توجد تعديلات محلية معلقة
-      // لا نعيد رفع 4.8MB عبر الإنترنت الضعيف! نكتفي بالحفظ المحلي والتأكيد الفوري (< 10ms)
+      // تحسين هندسي فائق: إذا كانت النسخة السحابية صالحة ومحدثة ولا توجد تعديلات محلية حديثة معلقة
+      // لا نعيد رفع 10MB عبر الإنترنت الضعيف! ننظف أي SAVE_STATE متقادم ونحفظ محلياً (< 10ms)
       if (validRemote && !hasPendingLocalMutations) {
+        if (validPendingOps.length > 0) {
+          await clearPendingQueue().catch(() => {});
+        }
         await saveStateLocally(mergedState);
         broadcastStateChange(mergedState);
         onProgress?.('البيانات مطابقة للسحابة ومحدثة بنجاح ✅');
         return { success: true, mergedState };
       }
 
-      // إذا كانت هناك تعديلات محلية، يتم الرفع بمهلة آمنة 60 ثانية
+      // إذا كانت التعديلات المعلقة شرائح خفيفة فقط (بدون SAVE_STATE كامل حديث)، نرفعها عبر /api/settings/slice الخفيف
+      if (validRemote && sliceOps.length > 0 && !hasFreshFullSave && otherOps.length === 0) {
+        const combinedSlices = {};
+        for (const op of sliceOps) {
+          Object.assign(combinedSlices, op.slices);
+        }
+        await apiSaveSettingsSlice(combinedSlices, null, { timeout: 25000, isBackground: false });
+        await saveStateLocally(mergedState);
+        await clearPendingQueue();
+        broadcastStateChange(mergedState);
+        executeFullSync().catch(() => {});
+        onProgress?.('تمت مزامنة الشرائح المعلقة بنجاح ✅');
+        return { success: true, mergedState };
+      }
+
+      // إذا كانت هناك تعديلات محلية كاملة، يتم الرفع بمهلة آمنة 60 ثانية
       const res = await apiSaveSettings(STORAGE_KEY, mergedState, { timeout: 60000 });
       if (!res?.success) {
         throw new Error(res?.error || 'Manual sync save failed');
@@ -536,19 +640,18 @@ export async function loadLocalStateFast() {
 
       // تنقية الطلبات والموظفين فقط بالمعرف الصريح أو البادئة المخصصة لمنع التداخل مع أرقام الإشعارات أو الحركات الأخرى
       if (deletedSet.size > 0) {
-        normalized.requests = (normalized.requests || []).filter(r => {
+        const filterNotDeleted = (arr = [], prefix = 'req') => (arr || []).filter(r => {
           if (!r || !r.id) return false;
           const idStr = String(r.id);
-          const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_)/, '');
-          return !deletedSet.has(idStr) && !deletedSet.has(`req_${rawId}`);
+          const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|perm_|medreq_|photo_punch_|punch_)/, '');
+          return !deletedSet.has(idStr) && !deletedSet.has(`${prefix}_${rawId}`) && !deletedSet.has(`req_${rawId}`);
         });
 
-        normalized.leaveRequests = (normalized.leaveRequests || []).filter(r => {
-          if (!r || !r.id) return false;
-          const idStr = String(r.id);
-          const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_)/, '');
-          return !deletedSet.has(idStr) && !deletedSet.has(`leave_${rawId}`);
-        });
+        normalized.requests = filterNotDeleted(normalized.requests, 'req');
+        normalized.leaveRequests = filterNotDeleted(normalized.leaveRequests, 'leave');
+        normalized.loans = filterNotDeleted(normalized.loans, 'loan');
+        normalized.shiftSwaps = filterNotDeleted(normalized.shiftSwaps, 'swap');
+        normalized.permissionRequests = filterNotDeleted(normalized.permissionRequests, 'perm');
 
         normalized.employees = (normalized.employees || []).filter(e => {
           if (!e || !e.id) return false;
@@ -698,6 +801,15 @@ export async function smartLoadState(options = {}) {
       const remoteData = await fetchRemoteState({ timeout: 35000, useETag: false, isBackground: true });
       
       if (remoteData && !remoteData.notModified) {
+        try {
+          const rawLocalDeleted = typeof localStorage !== 'undefined' ? localStorage.getItem('app_deleted_ids_snapshot') : null;
+          if (rawLocalDeleted) {
+            const snapArr = JSON.parse(rawLocalDeleted);
+            if (Array.isArray(snapArr) && snapArr.length > 0) {
+              remoteData._deletedIds = Array.from(new Set([...(remoteData._deletedIds || []), ...snapArr])).slice(-25000);
+            }
+          }
+        } catch {}
         const normalized = normalizeState(remoteData);
         // دمج ذكي مع الكاش المحلي لحصانة القرارات الباتة (Terminal Decision Immunity) ومنع ارتداد الموافقات أو الرفض عند إعادة التحميل
         const finalMerged = localCache ? smartMergeStates(localCache, normalized) : normalized;
@@ -716,6 +828,20 @@ export async function smartLoadState(options = {}) {
 
   return { data: null, source: 'none' };
 }
+
+export async function fetchLiveAttendanceSnapshot(date = '', options = {}) {
+  try {
+    const res = await apiFetchLiveAttendance(date, STORAGE_KEY, options);
+    if (res && res.success) {
+      return res;
+    }
+  } catch (e) {
+    console.warn('[Sync] Live attendance snapshot fetch failed:', e?.message || e);
+  }
+  return null;
+}
+
+export { clearActiveETags, mergeLiveAttendanceIntoState };
 
 // ── استطلاع ذكي متكيف في الخلفية (Adaptive Background Smart Polling) ────────
 export function startSmartPolling({ onRemoteUpdate, intervalActive = 3500, intervalIdle = 15000 }) {

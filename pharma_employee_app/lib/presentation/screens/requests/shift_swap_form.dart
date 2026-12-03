@@ -3,11 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/app_haptic_service.dart';
 import '../../../data/models/branch_model.dart';
 import '../../../data/models/request_models.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../providers/requests_provider.dart';
+import '../../providers/active_branch_provider.dart';
 
 class ShiftSwapFormModal extends ConsumerStatefulWidget {
   final VoidCallback? onSubmitted;
@@ -26,6 +28,17 @@ class _ShiftSwapFormModalState extends ConsumerState<ShiftSwapFormModal> {
   final _reasonController = TextEditingController();
   String? _error;
   bool _isSubmitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final activeBranch = ref.read(activeBranchFilterProvider);
+    if (!activeBranch.isAllBranches && activeBranch.selectedBranchId.isNotEmpty) {
+      _selectedBranchFilter = activeBranch.selectedBranchId;
+    } else {
+      _selectedBranchFilter = 'all';
+    }
+  }
 
   Future<void> _pickMyDate() async {
     final picked = await showDatePicker(
@@ -154,6 +167,10 @@ class _ShiftSwapFormModalState extends ConsumerState<ShiftSwapFormModal> {
       return cBranchId == _selectedBranchFilter;
     }).toList();
 
+    // 1. فلتر فرع الزميل (مثل صفحة الويب تماماً)
+    final activeBranch = ref.watch(activeBranchFilterProvider);
+    final isLockedBranch = !activeBranch.isAllBranches && activeBranch.selectedBranchId.isNotEmpty;
+
     return Container(
       padding: EdgeInsets.only(
         top: 20,
@@ -224,33 +241,76 @@ class _ShiftSwapFormModalState extends ConsumerState<ShiftSwapFormModal> {
               style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: isDark ? Colors.white70 : const Color(0xFF334155)),
             ),
             const SizedBox(height: 6),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
-              ),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<String>(
-                  value: _selectedBranchFilter,
-                  isExpanded: true,
-                  dropdownColor: isDark ? AppColors.darkSurface : Colors.white,
-                  items: [
-                    const DropdownMenuItem(value: 'all', child: Text('جميع الفروع (كافة الزملاء)')),
-                    ...allBranches.map((b) => DropdownMenuItem(value: b.id, child: Text(b.name))),
+            if (isLockedBranch)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: isDark ? AppColors.darkSurface : const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: AppColors.accentCyan.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.lock_outline_rounded, size: 18, color: AppColors.accentCyan),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '📍 زملاء فرع: ${activeBranch.selectedBranchName}',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13,
+                              color: isDark ? Colors.white : const Color(0xFF0F172A),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '🔒 مثبت تلقائياً وفق الفرع المختار بالواجهة (للتبديل مع زملاء فروع أخرى، اختر كافة الفروع بالواجهة)',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: isDark ? Colors.white60 : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
-                  onChanged: (val) {
-                    if (val != null) {
-                      setState(() {
-                        _selectedBranchFilter = val;
-                        _selectedColleagueId = null;
-                      });
-                    }
-                  },
+                ),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: _selectedBranchFilter,
+                    isExpanded: true,
+                    dropdownColor: isDark ? AppColors.darkSurface : Colors.white,
+                    items: [
+                      const DropdownMenuItem(value: 'all', child: Text('جميع الفروع (كافة الزملاء)')),
+                      ...allBranches.map((b) => DropdownMenuItem(value: b.id, child: Text(b.name))),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) {
+                        AppHapticService.selectionClick();
+                        setState(() {
+                          _selectedBranchFilter = val;
+                          _selectedColleagueId = null;
+                        });
+                      }
+                    },
+                  ),
                 ),
               ),
-            ),
             const SizedBox(height: 14),
 
             // 2. قائمة الزملاء المنسدلة الحقيقية

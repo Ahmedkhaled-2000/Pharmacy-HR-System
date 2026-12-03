@@ -18,6 +18,7 @@ import {
   X
 } from 'lucide-react';
 import { outstockGetProcurementTracking } from '../../../utils/outstockApiClient';
+import { getOutstockItemTypeMeta, normalizeOutstockItemType } from '../../../utils/outstockItemTypeHelper';
 
 /**
  * ProcurementDeliveryTrackingTab.jsx
@@ -251,7 +252,7 @@ export default function ProcurementDeliveryTrackingTab({ categoryScope = null })
 
           {/* فلتر التصنيف (إذا لم تكن صلاحية مستحضرات محددة) */}
           {!categoryScope ? (
-            <div style={{ display: 'flex', gap: '4px', background: '#f8fafc', padding: '3px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
+            <div style={{ display: 'flex', gap: '4px', background: '#f8fafc', padding: '3px', borderRadius: '10px', border: '1px solid #cbd5e1', flexWrap: 'wrap' }}>
               <button
                 type="button"
                 onClick={() => setCategoryFilter('all')}
@@ -270,6 +271,22 @@ export default function ProcurementDeliveryTrackingTab({ categoryScope = null })
               </button>
               <button
                 type="button"
+                onClick={() => setCategoryFilter('medication_supplies_paperwork')}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '6px',
+                  fontSize: '11.5px',
+                  fontWeight: '800',
+                  cursor: 'pointer',
+                  border: 'none',
+                  background: categoryFilter === 'medication_supplies_paperwork' ? '#0f766e' : 'transparent',
+                  color: categoryFilter === 'medication_supplies_paperwork' ? '#ffffff' : '#64748b'
+                }}
+              >
+                💊🩺📄 أدوية ومستلزمات وورقيات
+              </button>
+              <button
+                type="button"
                 onClick={() => setCategoryFilter('medication')}
                 style={{
                   padding: '5px 10px',
@@ -283,6 +300,38 @@ export default function ProcurementDeliveryTrackingTab({ categoryScope = null })
                 }}
               >
                 💊 أدوية
+              </button>
+              <button
+                type="button"
+                onClick={() => setCategoryFilter('medical_supplies')}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '6px',
+                  fontSize: '11.5px',
+                  fontWeight: '800',
+                  cursor: 'pointer',
+                  border: 'none',
+                  background: categoryFilter === 'medical_supplies' ? '#0284c7' : 'transparent',
+                  color: categoryFilter === 'medical_supplies' ? '#ffffff' : '#64748b'
+                }}
+              >
+                🩺 مستلزمات طبية
+              </button>
+              <button
+                type="button"
+                onClick={() => setCategoryFilter('paperwork')}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '6px',
+                  fontSize: '11.5px',
+                  fontWeight: '800',
+                  cursor: 'pointer',
+                  border: 'none',
+                  background: categoryFilter === 'paperwork' ? '#d97706' : 'transparent',
+                  color: categoryFilter === 'paperwork' ? '#ffffff' : '#64748b'
+                }}
+              >
+                📄 ورقيات
               </button>
               <button
                 type="button"
@@ -485,7 +534,7 @@ export default function ProcurementDeliveryTrackingTab({ categoryScope = null })
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '12px' }}>
                       {itemsList.map((it, idx) => {
                         const isDelivered = Boolean(it.deliveredAt || it.status === 'delivered');
-                        const isCosmetics = it.itemType === 'cosmetics' || it.item_type === 'cosmetics';
+                        const typeMeta = getOutstockItemTypeMeta(it);
                         const isBranchOrder = it.orderType === 'branch';
 
                         return (
@@ -512,11 +561,11 @@ export default function ProcurementDeliveryTrackingTab({ categoryScope = null })
                                     fontWeight: '800',
                                     padding: '2px 6px',
                                     borderRadius: '6px',
-                                    background: isCosmetics ? '#fce7f3' : '#e0f2fe',
-                                    color: isCosmetics ? '#be185d' : '#0369a1'
+                                    background: typeMeta.bgStrong,
+                                    color: typeMeta.darkText
                                   }}
                                 >
-                                  {isCosmetics ? '💄 مستحضر' : '💊 دواء'}
+                                  {typeMeta.badgeLabel}
                                 </span>
 
                                 {isBranchOrder && (

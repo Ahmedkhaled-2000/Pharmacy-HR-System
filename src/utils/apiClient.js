@@ -115,6 +115,39 @@ export function extractValidSubdomain(hostname) {
 const activeETags = new Map();
 const inFlightRequests = new Map();
 
+export function clearActiveETags(endpointMatch = '') {
+  if (!endpointMatch) {
+    activeETags.clear();
+    return;
+  }
+  for (const k of Array.from(activeETags.keys())) {
+    if (k.includes(endpointMatch)) {
+      activeETags.delete(k);
+    }
+  }
+}
+
+export function getActiveETagSnapshot() {
+  return Object.fromEntries(activeETags.entries());
+}
+
+/**
+ * قراءة وتحليل رد JSON بأمان مع منع تخزين ETag إلا بعد اكتمال القراءة بنجاح (Zero Poisoned ETag)
+ */
+export async function parseJsonAndCommitETag({ response, cleanUrl, useETag = false, etagMap = activeETags }) {
+  const etag = response?.headers?.get?.('ETag') || response?.headers?.get?.('etag') || null;
+  try {
+    const parsedJson = await response.json();
+    if (etag && useETag && parsedJson && typeof parsedJson === 'object') {
+      etagMap.set(cleanUrl, etag);
+    }
+    return parsedJson;
+  } catch (err) {
+    etagMap.delete(cleanUrl);
+    throw err;
+  }
+}
+
 // حاجز الحماية السحابي لمنع تكرار الاتصال العقيم بالسيرفر (Circuit Breaker)
 let consecutiveServerErrors = 0;
 let circuitBreakerCoolingUntil = 0;
@@ -128,47 +161,113 @@ export function resetBackendCircuitBreaker() {
   circuitBreakerCoolingUntil = 0;
 }
 
+function parseJwtPayloadUnsafe(token) {
+  try {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const jsonPayload = decodeURIComponent(
+      atob(base64)
+        .split('')
+        .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+        .join('')
+    );
+    return JSON.parse(jsonPayload);
+  } catch {
+    return null;
+  }
+}
+
+function isTokenFresh(token, bufferMs = 60000) {
+  const payload = parseJwtPayloadUnsafe(token);
+  return Boolean(payload && (!payload.exp || payload.exp * 1000 > Date.now() + bufferMs));
+}
+
+export function getDeveloperToken() {
+  if (typeof window === 'undefined') return '';
+  try {
+    const candidates = [
+      localStorage.getItem('developer_token'),
+      localStorage.getItem('app_auth_token'),
+      localStorage.getItem('app_dev_backup_token')
+    ].filter(Boolean);
+    for (const tok of candidates) {
+      const payload = parseJwtPayloadUnsafe(tok);
+      const isDev = payload && (payload.role === 'developer' || payload.is_developer === true);
+      if (isDev && (!payload.exp || payload.exp * 1000 > Date.now() + 5000)) {
+        return tok;
+      }
+    }
+  } catch { }
+  return '';
+}
+
+export function getDeveloperAuthHeaders(extraHeaders = {}) {
+  const devToken = getDeveloperToken();
+  return {
+    ...extraHeaders,
+    ...(devToken ? { Authorization: `Bearer ${devToken}` } : {})
+  };
+}
+
+export function clearDeveloperSession() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem('developer_token');
+    localStorage.removeItem('developer_user');
+    if (localStorage.getItem('app_auth_role') === 'developer') {
+      localStorage.removeItem('app_auth_token');
+      localStorage.removeItem('app_auth_role');
+    }
+  } catch { }
+}
+
 export async function getValidAuthToken() {
   if (typeof window === 'undefined') return '';
   try {
-    let token = localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token') || '';
-    if (token) {
-      try {
-        const parts = token.split('.');
-        if (parts.length >= 2) {
-          const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-          const jsonPayload = decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
-          const payload = JSON.parse(jsonPayload);
-          if (payload && payload.exp && payload.exp * 1000 > Date.now() + 60000) {
-            return token;
-          }
-        }
-      } catch { }
+    const isDevOrRegRoute =
+      window.location?.pathname?.startsWith('/developer') ||
+      window.location?.pathname?.startsWith('/register');
+    const isImpersonating = localStorage.getItem('app_is_impersonating') === 'true';
+
+    if (isDevOrRegRoute && !isImpersonating) {
+      const devTok = getDeveloperToken();
+      if (devTok) return devTok;
     }
 
-    // محاولة تجديد أو إنشاء توكن صامت بناءً على بيانات جلسة المالك أو الأدمن أو الموظف أو الفرع
-    const role = localStorage.getItem('app_auth_role') || (localStorage.getItem('app_is_admin') === 'true' ? 'admin' : 'owner');
-    let username = role;
-    let password = '123';
+    let token = localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token') || '';
+    if (token && isTokenFresh(token)) {
+      return token;
+    }
+
+    // عدم تشغيل أي تجديد صامت داخل مسارات المطور/التسجيل أو دون دور جلسة صريح
+    const role = localStorage.getItem('app_auth_role') || (localStorage.getItem('app_is_admin') === 'true' ? 'admin' : '');
+    if (!role || role === 'none' || role === 'developer' || (isDevOrRegRoute && !isImpersonating)) {
+      return isDevOrRegRoute && !isImpersonating ? getDeveloperToken() : '';
+    }
+
+    let username = '';
+    let password = '';
 
     if (role === 'owner') {
       const ownerObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_owner') || localStorage.getItem('app_owner_user') || '{}'); } catch { return {}; } })();
-      username = localStorage.getItem('app_owner_username_snapshot') || ownerObj.username || 'saif';
-      password = localStorage.getItem('app_owner_password_snapshot') || ownerObj.password || '181013';
+      username = localStorage.getItem('app_owner_username_snapshot') || ownerObj.username || '';
+      password = localStorage.getItem('app_owner_password_snapshot') || ownerObj.password || '';
     } else if (role === 'admin') {
-      password = localStorage.getItem('app_admin_password_snapshot') || '123';
-      username = 'admin';
+      username = localStorage.getItem('app_admin_username_snapshot') || 'admin';
+      password = localStorage.getItem('app_admin_password_snapshot') || '';
     } else if (role === 'branch') {
       const bObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_branch') || '{}'); } catch { return {}; } })();
-      username = localStorage.getItem('app_branch_id_snapshot') || bObj.id || bObj.branchCode || 'branch';
-      password = localStorage.getItem('app_branch_password_snapshot') || bObj.password || bObj.managerPin || '1234';
+      username = localStorage.getItem('app_branch_id_snapshot') || bObj.id || bObj.branchCode || '';
+      password = localStorage.getItem('app_branch_password_snapshot') || bObj.password || bObj.managerPin || '';
     } else if (role === 'employee' || role === 'kiosk') {
       const eObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_emp_user') || '{}'); } catch { return {}; } })();
       username = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
-      password = localStorage.getItem('app_emp_password_snapshot') || eObj.password || '123';
+      password = localStorage.getItem('app_emp_password_snapshot') || eObj.password || '';
     }
 
-    if (username) {
+    if (username && password) {
       const cleanUrl = `${API_BASE_URL}/auth/login`;
       const res = await fetch(cleanUrl, {
         method: 'POST',
@@ -208,15 +307,22 @@ async function request(endpoint, options = {}) {
   if (dedupeKey && inFlightRequests.has(dedupeKey)) {
     return inFlightRequests.get(dedupeKey);
   }
+  // إعادة استخدام تنزيل كامل قيد التقدم إذا طلب استطلاع الخلفية نفس المسار عبر ETag بالتزامن
+  const fullFetchKey = (!isMutation && options.useETag) ? `${method}:${endpoint}:false` : null;
+  if (fullFetchKey && inFlightRequests.has(fullFetchKey)) {
+    return inFlightRequests.get(fullFetchKey);
+  }
 
   const executeRequest = async () => {
     const maxRetries = options.retries !== undefined ? options.retries : (isMutation ? 2 : 1);
     const baseTimeoutMs = options.timeout || (isMutation ? 45000 : 25000);
 
     let lastError = null;
+    let lastCleanUrl = '';
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const cleanUrl = `${API_BASE_URL}/${endpoint.replace(/^\/+/, '')}`;
+      lastCleanUrl = cleanUrl;
       const separator = endpoint.includes('?') ? '&' : '?';
       const antiCacheQuery = options.useETag ? '' : (options.noCache !== false ? `${separator}_cb=${Date.now()}_${Math.random().toString(36).slice(2, 7)}` : '');
       const url = options.useETag ? cleanUrl : `${cleanUrl}${antiCacheQuery}`;
@@ -311,11 +417,6 @@ async function request(endpoint, options = {}) {
           return { notModified: true, status: 304 };
         }
 
-        const etag = response.headers.get('ETag') || response.headers.get('etag');
-        if (etag) {
-          activeETags.set(cleanUrl, etag);
-        }
-
         // إذا كان الخطأ 401 في عملية كتابة، نحاول تجديد التوكن وإعادة المحاولة لمرة واحدة
         if (response.status === 401 && isMutation && attempt === 0 && endpoint !== 'auth/login') {
           try {
@@ -330,7 +431,7 @@ async function request(endpoint, options = {}) {
           let errorJson;
           try { errorJson = JSON.parse(errorText); } catch { /* ignore */ }
 
-          // عند حدوط خطأ 500 متكرر من الخادم
+          // عند حدوث خطأ 500 متكرر من الخادم
           if (response.status >= 500) {
             consecutiveServerErrors++;
             if (consecutiveServerErrors >= 4) {
@@ -339,13 +440,30 @@ async function request(endpoint, options = {}) {
             }
           }
 
-          throw new Error(errorJson?.error || `HTTP ${response.status}: ${response.statusText}`);
+          const apiErr = new Error(errorJson?.error || `HTTP ${response.status}: ${response.statusText}`);
+          apiErr.status = response.status;
+          apiErr.code = errorJson?.code || null;
+          apiErr.isClientRejection = response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 408 && response.status !== 429;
+          throw apiErr;
         }
 
-        return await response.json();
+        // تخزين ETag فقط بعد نجاح قراءة وتحليل الرد كاملاً لتجنب 304 الزائف عند انقطاع الشبكة
+        return await parseJsonAndCommitETag({
+          response,
+          cleanUrl,
+          useETag: Boolean(options.useETag),
+          etagMap: activeETags
+        });
       } catch (error) {
         clearTimeout(timeoutId);
+        if (!isMutation && lastCleanUrl) {
+          activeETags.delete(lastCleanUrl);
+        }
         lastError = error;
+
+        if (error?.isClientRejection) {
+          throw error;
+        }
 
         if (error.name !== 'AbortError' && !error.message?.includes('CircuitBreaker')) {
           console.warn(`[ApiClient] ${endpoint} (محاولة ${attempt + 1}/${maxRetries + 1}): ${error.message}`);
@@ -644,7 +762,7 @@ export async function apiSubmitRequestDecision(payload, options = {}) {
   resetBackendCircuitBreaker();
   return await request('requests/decide', {
     method: 'POST',
-    body: JSON.stringify({ key: STORAGE_KEY, ...payload }),
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
     timeout: options.timeout || 20000,
     retries: options.retries !== undefined ? options.retries : 3,
     noCache: true,
@@ -658,11 +776,59 @@ export async function apiSaveRosterAtomic(payload, options = {}) {
   resetBackendCircuitBreaker();
   return await request('rosters/save', {
     method: 'POST',
-    body: JSON.stringify({ key: STORAGE_KEY, ...payload }),
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
     timeout: options.timeout || 25000,
     retries: options.retries !== undefined ? options.retries : 2,
     noCache: true,
     isBackground: options.isBackground || false
+  });
+}
+
+// ── تأجيل استحقاق السلفة أو ترحيل الأقساط ذرياً عبر الخادم ──
+export async function apiDeferLoan(payload, options = {}) {
+  resetBackendCircuitBreaker();
+  return await request('loans/defer', {
+    method: 'POST',
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    timeout: options.timeout || 20000,
+    retries: options.retries !== undefined ? options.retries : 2,
+    noCache: true
+  });
+}
+
+// ── تحديث بيانات وجدول استحقاق السلفة ذرياً عبر الخادم ──
+export async function apiUpdateLoanSchedule(payload, options = {}) {
+  resetBackendCircuitBreaker();
+  return await request('loans/update-schedule', {
+    method: 'POST',
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    timeout: options.timeout || 20000,
+    retries: options.retries !== undefined ? options.retries : 2,
+    noCache: true
+  });
+}
+
+// ── تسجيل سداد نقدي للسلفة مع سياسة توزيع الفائض ذرياً عبر الخادم ──
+export async function apiRecordLoanPayment(payload, options = {}) {
+  resetBackendCircuitBreaker();
+  return await request('loans/record-payment', {
+    method: 'POST',
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    timeout: options.timeout || 20000,
+    retries: options.retries !== undefined ? options.retries : 2,
+    noCache: true
+  });
+}
+
+// ── أرشفة / استعادة السلف المسددة بالكامل من القائمة التنفيذية ذرياً عبر الخادم ──
+export async function apiArchiveSettledLoans(payload, options = {}) {
+  resetBackendCircuitBreaker();
+  return await request('loans/archive-settled', {
+    method: 'POST',
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    timeout: options.timeout || 20000,
+    retries: options.retries !== undefined ? options.retries : 2,
+    noCache: true
   });
 }
 
@@ -733,11 +899,11 @@ export async function apiSyncPunchOutbox(punches = [], options = {}) {
 
 
 // ── 1.1 الإرسال الذري الخفيف للطلبات (< 2KB) لضمان الوصول الفوري دون إرسال كامل قاعدة البيانات ──
-export async function apiSubmitRequestAtomic(requestObj, notificationObj = null, key = STORAGE_KEY) {
+export async function apiSubmitRequestAtomic(requestObj, notificationObj = null, key = null) {
   resetBackendCircuitBreaker();
   return await request('requests/submit', {
     method: 'POST',
-    body: JSON.stringify({ key, request: requestObj, notification: notificationObj }),
+    body: JSON.stringify({ key: key || getActiveStorageKey(), request: requestObj, notification: notificationObj }),
     timeout: 25000,
     retries: 2,
     noCache: true,
@@ -746,11 +912,11 @@ export async function apiSubmitRequestAtomic(requestObj, notificationObj = null,
 }
 
 // ── 1.1.1 الإرسال الذري لطلبات التعيين والتوظيف العامة من بوابة الوظائف ──
-export async function apiSubmitRecruitmentApplication(applicationObj, notificationObj = null, key = STORAGE_KEY) {
+export async function apiSubmitRecruitmentApplication(applicationObj, notificationObj = null, key = null) {
   resetBackendCircuitBreaker();
   return await request('recruitment/apply', {
     method: 'POST',
-    body: JSON.stringify({ key, application: applicationObj, notification: notificationObj }),
+    body: JSON.stringify({ key: key || getActiveStorageKey(), application: applicationObj, notification: notificationObj }),
     timeout: 25000,
     retries: 2,
     noCache: true,
@@ -759,11 +925,11 @@ export async function apiSubmitRecruitmentApplication(applicationObj, notificati
 }
 
 // ── 1.2 الحذف النهائي البات للكيانات (موظف / طلب) من قاعدة البيانات السحابية ──
-export async function apiHardDeleteEntity(type, id, key = STORAGE_KEY) {
+export async function apiHardDeleteEntity(type, id, key = null) {
   resetBackendCircuitBreaker();
   return await request('entity/delete', {
     method: 'POST',
-    body: JSON.stringify({ key, type, id }),
+    body: JSON.stringify({ key: key || getActiveStorageKey(), type, id }),
     timeout: 20000,
     retries: 2,
     noCache: true,
@@ -772,11 +938,11 @@ export async function apiHardDeleteEntity(type, id, key = STORAGE_KEY) {
 }
 
 // ── 1.2.1 مسح وتطهير سجل الطلبات بالكامل من السيرفر وقاعدة البيانات ──
-export async function apiPurgeAllRequests(key = STORAGE_KEY, preservedPending = []) {
+export async function apiPurgeAllRequests(key = null, preservedPending = []) {
   resetBackendCircuitBreaker();
   return await request('requests/purge-all', {
     method: 'POST',
-    body: JSON.stringify({ key, preservedPending }),
+    body: JSON.stringify({ key: key || getActiveStorageKey(), preservedPending }),
     timeout: 30000,
     retries: 2,
     noCache: true,
@@ -817,6 +983,19 @@ export async function apiFetchVersion(key = STORAGE_KEY, options = {}) {
   return await request(`sync/version?key=${encodeURIComponent(key)}`, {
     method: 'GET',
     timeout: options.timeout || 3500,
+    noCache: true,
+    isBackground: options.isBackground !== undefined ? options.isBackground : true
+  });
+}
+
+// 🚀 جلب لقطة الحضور الحي الخفيفة (< 25KB) بدون تنزيل الحالة الكاملة
+export async function apiFetchLiveAttendance(date = '', key = null, options = {}) {
+  const activeKey = key || getActiveStorageKey();
+  const dateParam = date ? `&date=${encodeURIComponent(String(date).slice(0, 10))}` : '';
+  return await request(`attendance/live?key=${encodeURIComponent(activeKey)}${dateParam}`, {
+    method: 'GET',
+    timeout: options.timeout || 6000,
+    retries: options.retries !== undefined ? options.retries : 1,
     noCache: true,
     isBackground: options.isBackground !== undefined ? options.isBackground : true
   });
@@ -886,4 +1065,65 @@ export async function apiHealthCheck() {
 
 export async function apiVerifySession() {
   return await request('auth/session', { method: 'GET' });
+}
+
+// ── 7. مسارات لقطات كشف الرواتب المادية وتجميد الدورات (Payroll Snapshots & Ledger) ──
+export async function apiMutateShift(payload, options = {}) {
+  resetBackendCircuitBreaker();
+  return await request('shifts/mutate', {
+    method: 'POST',
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    timeout: options.timeout || 20000,
+    retries: options.retries !== undefined ? options.retries : 2,
+    noCache: true,
+    isBackground: options.isBackground || false,
+    keepalive: Boolean(options.keepalive)
+  });
+}
+
+export async function apiFetchEmployeeShifts(employeeId, params = {}, options = {}) {
+  if (!employeeId) return { success: false, shifts: [] };
+  const qs = new URLSearchParams();
+  qs.set('key', params.key || getActiveStorageKey());
+  if (params.employeeCode) qs.set('employeeCode', String(params.employeeCode));
+  if (params.month) qs.set('month', String(params.month));
+  if (params.fromDate) qs.set('fromDate', String(params.fromDate));
+  if (params.toDate) qs.set('toDate', String(params.toDate));
+  if (params.limit) qs.set('limit', String(params.limit));
+  return await request(`shifts/employee/${encodeURIComponent(String(employeeId))}?${qs.toString()}`, {
+    method: 'GET',
+    timeout: options.timeout || 10000,
+    retries: options.retries !== undefined ? options.retries : 1,
+    noCache: true,
+    isBackground: options.isBackground !== undefined ? options.isBackground : true
+  });
+}
+
+export async function apiFetchPayrollSummary(month, branchId = 'all', options = {}) {
+  const bScope = branchId || 'all';
+  const query = `payroll/summary?month=${encodeURIComponent(month)}&branchId=${encodeURIComponent(bScope)}${options.frozenOnly ? '&frozenOnly=1' : ''}`;
+  return await request(query, {
+    method: 'GET',
+    timeout: options.timeout || 4000,
+    isBackground: options.isBackground !== undefined ? options.isBackground : true
+  });
+}
+
+export async function apiSavePayrollSnapshot(payload) {
+  if (!payload || !payload.month) return null;
+  return await request('payroll/snapshots', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeout: 8000,
+    isBackground: !payload.isFrozen
+  });
+}
+
+export async function apiUnfreezePayrollSnapshot(month, branchId = 'all') {
+  if (!month) return null;
+  return await request('payroll/unfreeze', {
+    method: 'POST',
+    body: JSON.stringify({ month, branchId: branchId || 'all' }),
+    timeout: 6000
+  });
 }

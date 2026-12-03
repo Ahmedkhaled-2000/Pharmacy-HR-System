@@ -60,12 +60,26 @@ export function getSocket() {
       randomizationFactor: 0.5,
       timeout: 6000,
       autoConnect: true,
+      auth: (cb) => {
+        try {
+          const tok = localStorage.getItem('developer_token') || localStorage.getItem('app_auth_token') || '';
+          cb({ token: tok });
+        } catch {
+          cb({});
+        }
+      }
     });
 
     socket.on('connect', () => {
       console.log(`⚡ [Socket.io] متصل بخادم المزامنة اللحظية: ${SOCKET_SERVER_URL} (ID: ${socket.id})`);
       if (currentRoomSubscription) {
-        socket.emit('join_room', currentRoomSubscription);
+        let freshToken = currentRoomSubscription.token || '';
+        try {
+          freshToken = currentRoomSubscription.role === 'developer'
+            ? (localStorage.getItem('developer_token') || localStorage.getItem('app_auth_token') || '')
+            : (localStorage.getItem('app_auth_token') || '');
+        } catch { }
+        socket.emit('join_room', { ...currentRoomSubscription, token: freshToken });
       }
     });
 
@@ -82,6 +96,23 @@ export function getSocket() {
       console.log('🧹 [Socket.io] Received remote client:purge_storage signal. Evicting stale storage...');
       try { safeStorage.pruneExpiredStorage(); } catch {}
     });
+
+    // 📢 تمرير الإشعارات السحابية وأحداث الصيانة وتبديل حالة المؤسسة لنافذة التطبيق
+    socket.on('announcement:broadcast', (payload) => {
+      try { window.dispatchEvent(new CustomEvent('hr:system-announcement', { detail: payload })); } catch {}
+    });
+    socket.on('system:global_outage', (payload) => {
+      try { window.dispatchEvent(new CustomEvent('hr:global-outage', { detail: payload })); } catch {}
+    });
+    socket.on('system:maintenance_updated', (payload) => {
+      try { window.dispatchEvent(new CustomEvent('hr:maintenance-updated', { detail: payload })); } catch {}
+    });
+    socket.on('tenant:status_changed', (payload) => {
+      try { window.dispatchEvent(new CustomEvent('hr:tenant-status', { detail: payload })); } catch {}
+    });
+    socket.on('tenant:deleted', (payload) => {
+      try { window.dispatchEvent(new CustomEvent('hr:tenant-status', { detail: { ...payload, status: 'deleted' } })); } catch {}
+    });
   }
   return socket;
 }
@@ -92,8 +123,16 @@ let currentRoomSubscription = null;
  * 🚀 الانضمام الفوري لغرفة المزامنة المخصصة حسب الدور والفرع والموظف
  * مع إعادة الانضمام التلقائي في حال انقطاع السوكت وعودته
  */
-export function joinSyncRoom({ role = 'none', branchId = null, employeeId = null, deviceId = null }) {
-  currentRoomSubscription = { role, branchId, employeeId, deviceId };
+export function joinSyncRoom({ role = 'none', branchId = null, employeeId = null, deviceId = null, token = null }) {
+  let resolvedToken = token;
+  if (!resolvedToken && typeof window !== 'undefined') {
+    try {
+      resolvedToken = role === 'developer'
+        ? (localStorage.getItem('developer_token') || localStorage.getItem('app_auth_token') || '')
+        : (localStorage.getItem('app_auth_token') || '');
+    } catch { }
+  }
+  currentRoomSubscription = { role, branchId, employeeId, deviceId, token: resolvedToken || '' };
   const s = getSocket();
   if (s && s.connected) {
     s.emit('join_room', currentRoomSubscription);

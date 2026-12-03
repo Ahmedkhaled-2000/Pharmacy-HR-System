@@ -8,6 +8,13 @@ import {
   isEmployeeActive,
   getEmployeeApprovedLeaves
 } from '../../utils/formatters';
+import AdjustmentUnitInputCard from '../common/AdjustmentUnitInputCard';
+import {
+  computeAdjustmentMonetaryBreakdown,
+  buildAdjustmentPayrollDescription,
+  normalizeAdjustmentUnitType,
+  resolveAdjustmentUnitValue
+} from '../../utils/adjustmentCalculationEngine';
 import {
   getEffectiveShiftHours,
   getShiftHoursMetrics,
@@ -15,6 +22,13 @@ import {
   recalculateEmployeeCycleLateness,
   reconcileEmployeeScheduleOrPunchChange
 } from '../../utils/latePenaltyEngine';
+import {
+  nextDecisionRevision,
+  buildWaivedIncidentFields,
+  buildActiveIncidentFields,
+  buildWaivedShiftFields,
+  buildActiveShiftFields
+} from '../../utils/penaltyDecisionHelpers';
 import {
   getResolvedEmployeeRoster,
   getEmployeeDaySchedule,
@@ -41,7 +55,7 @@ export default function EmployeeComprehensiveDossierModal(props) {
 }
 
 function EmployeeComprehensiveDossierModalContent({
-  emp,
+  emp: propEmp,
   state,
   setState,
   saveState,
@@ -57,6 +71,18 @@ function EmployeeComprehensiveDossierModalContent({
   onSaveSignedClearance
 }) {
   const { showConfirm } = useUI();
+
+  // 🛡️ الربط التفاعلي الحي بكائن الموظف من state.employees لضمان تحديث أي تعديل فوري (Zero Stale State)
+  const emp = useMemo(() => {
+    if (!propEmp?.id && !propEmp?.code) return propEmp;
+    const found = (state?.employees || []).find((e) =>
+      (propEmp.id && String(e.id) === String(propEmp.id)) ||
+      (propEmp.code && String(e.code) === String(propEmp.code))
+    );
+    return found ? { ...propEmp, ...found } : propEmp;
+  }, [state?.employees, propEmp]);
+
+  const currentLiveEmp = emp;
 
   // ── 1. إدارة دورة الشهر المحددة والتنقل الزمني ──
   const orgSettings = state?.orgSettings || {};
@@ -357,13 +383,96 @@ function EmployeeComprehensiveDossierModalContent({
     .filter((a) => a.type === 'deduction')
     .reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
 
-  // 7. الجزاءات والمخالفات اللائحية (Penalties & Late Incidents) مع الفلترة بالدورة ومنع التكرار
+  // 7. الجزاءات والمخالفات اللائحية (Penalties & Late Incidents) - الحساب اللائحي الديناميكي الشامل لكافة الفئات الخمس
   const empPenalties = useMemo(() => {
     const list = [];
     const seen = new Set();
     const seenDateAndLate = new Set();
 
-    // أ. وقائع التأخير التلقائية
+    // أ. الحساب اللائحي الديناميكي الفوري لكافة الفئات الخمس (0-10، 11-15، 16-30، 31-60، >60 دقيقة)
+    let dynamicIncidents = [];
+    try {
+      const recalcRes = recalculateEmployeeCycleLateness({
+        employeeId: emp.id,
+        cycleFilterFn: penaltiesCycleScope === 'all' ? () => true : activeCycleFilter,
+        state,
+        payrollCycleId: selectedMonth
+      });
+      if (recalcRes && Array.isArray(recalcRes.incidents)) {
+        dynamicIncidents = recalcRes.incidents;
+      }
+    } catch (err) {
+      console.warn('[Dossier Dynamic Penalties Recalc Warn]:', err);
+    }
+
+    // دمج الوقائع الديناميكية أولاً لضمان اكتمال كافة الفئات الخمس
+    const classifyDossierLateIncident = (inc) => {
+      const isShiftWaived = (state?.shifts || []).some(
+        (s) => s && s.date === inc.date && isMatchEmp(s) && (s.latePenaltyWaived === true || (s.latePenaltyExempt === true && (s.waiveReason || s.modifiedBy || s.cancellationReason) && !String(s.waiveReason || '').includes('سماح تلقائي')))
+      );
+      const isSystemPolicyGrace = !inc.isCancelled && inc.status !== 'cancelled' && !inc.waived && !isShiftWaived && inc.waiverType !== 'admin' && inc.waiverSource !== 'admin_manual_override' && (inc.waiverSource === 'system_policy' || inc.waiverType === 'system' || (inc.actionType === 'grace' && (inc.deductionMinutes === 0 || !inc.deductionMinutes) && !inc.modifiedBy && !inc.cancelledBy && !inc.isManualOverride && !inc.waivedAt) || String(inc.cancellationReason || '').includes('سماح تلقائي') || String(inc.overrideReason || '').includes('سماح تلقائي'));
+      const isPermExempt = inc.status === 'approved_permission_exempt' || inc.waiverSource === 'system_permission';
+      const isExplicitlyActiveOrReactivated = !inc.isCancelled && inc.status !== 'cancelled' && !inc.waived && !isShiftWaived && (inc.isReactivated === true || inc.status === 'approved' || inc.status === 'modified' || inc.status === 'overridden');
+      const isRealAdminWaived = !isSystemPolicyGrace && !isPermExempt && !isExplicitlyActiveOrReactivated && (
+        inc.isCancelled ||
+        inc.status === 'cancelled' ||
+        inc.waived ||
+        isShiftWaived ||
+        Boolean(inc.cancellationReason) ||
+        inc.waiverType === 'admin' ||
+        inc.waiverSource === 'admin_manual_override'
+      );
+      const isZeroDeduction = isRealAdminWaived || isPermExempt || isSystemPolicyGrace;
+      const actionLabel = isRealAdminWaived
+        ? (inc.actionLabel && !inc.actionLabel.includes('سماح تلقائي') ? inc.actionLabel : 'ملغى بقرار الإدارة')
+        : (isPermExempt
+          ? 'سماح (إذن رسمي معتمد)'
+          : (isSystemPolicyGrace
+            ? (inc.actionLabel || `سماح تلقائي (وفق اللائحة - المرة #${inc.occurrenceNumber || 1})`)
+            : (inc.actionLabel || inc.tierName || 'خصم لائحي')));
+      const status = isRealAdminWaived ? 'cancelled' : (isPermExempt ? 'approved_permission_exempt' : (inc.status || 'approved'));
+      return { isSystemPolicyGrace, isPermExempt, isRealAdminWaived, isZeroDeduction, actionLabel, status };
+    };
+
+    dynamicIncidents.forEach((inc) => {
+      const id = String(inc.id || `late_${inc.date}`);
+      if (!seen.has(id)) {
+        seen.add(id);
+        if (inc.date) seenDateAndLate.add(inc.date);
+
+        const { isSystemPolicyGrace, isPermExempt, isRealAdminWaived, isZeroDeduction, actionLabel, status } = classifyDossierLateIncident(inc);
+
+        list.push({
+          id: inc.id || `late_${inc.date}`,
+          shiftId: inc.shiftId,
+          sourceType: 'late_incident',
+          date: inc.date,
+          branchId: inc.branchId || emp.branchId,
+          branchName: getBranchName(inc.branchId || emp.branchId),
+          title: inc.tierName ? `جزاء تأخير: ${inc.tierName} (${inc.lateMinutes || inc.minutes || 0} دقيقة)` : `تأخير عن موعد العمل (${inc.lateMinutes || inc.minutes || 0} دقيقة)`,
+          category: 'تأخير لائحي',
+          tierName: inc.tierName || '',
+          occurrenceNumber: inc.occurrenceNumber || inc.cycleOccurrenceNumber || 1,
+          lateMinutes: inc.lateMinutes || inc.minutes || 0,
+          penaltyAmount: isZeroDeduction ? 0 : (parseFloat(inc.penaltyAmount) || 0),
+          originalAmount: parseFloat(inc.originalAmount || inc.penaltyAmount) || 0,
+          deductionMinutes: isZeroDeduction ? 0 : (parseFloat(inc.deductionMinutes) || 0),
+          actionLabel: actionLabel,
+          status: status,
+          isCancelled: isRealAdminWaived,
+          cancellationReason: inc.cancellationReason || (isSystemPolicyGrace ? 'سماح لائحي تلقائي من النظام (وفق اللائحة)' : (isRealAdminWaived ? 'استثناء لائحي بقرار الإدارة' : '')),
+          notes: inc.notes || inc.overrideReason || '',
+          modifiedBy: inc.modifiedBy || null,
+          modifiedAt: inc.modifiedAt || null,
+          cancelledBy: inc.cancelledBy || null,
+          cancelledAt: inc.cancelledAt || null,
+          decisionSource: isRealAdminWaived ? 'admin_manual' : (isPermExempt ? 'system_permission' : (isSystemPolicyGrace ? 'system_policy' : (inc.isReactivated ? 'admin_reactivated' : 'policy_deduction'))),
+          raw: inc
+        });
+      }
+    });
+
+    // ب. وقائع التأخير المخزنة مسبقاً في state.lateIncidents إن لم تكن مضافة
     (state?.lateIncidents || [])
       .filter(isMatchEmp)
       .filter((inc) => (penaltiesCycleScope === 'all' ? true : activeCycleFilter(inc.date)))
@@ -372,29 +481,40 @@ function EmployeeComprehensiveDossierModalContent({
         if (!seen.has(id)) {
           seen.add(id);
           if (inc.date) seenDateAndLate.add(inc.date);
-          const isWaived = inc.isCancelled || inc.status === 'cancelled' || inc.waived || inc.actionType === 'grace';
+
+          const { isSystemPolicyGrace, isPermExempt, isRealAdminWaived, isZeroDeduction, actionLabel, status } = classifyDossierLateIncident(inc);
+
           list.push({
             id: inc.id,
+            shiftId: inc.shiftId,
             sourceType: 'late_incident',
             date: inc.date,
-            branchId: inc.branchId,
-            branchName: getBranchName(inc.branchId),
+            branchId: inc.branchId || emp.branchId,
+            branchName: getBranchName(inc.branchId || emp.branchId),
             title: inc.tierName ? `جزاء تأخير: ${inc.tierName} (${inc.lateMinutes || inc.minutes || 0} دقيقة)` : `تأخير عن موعد العمل (${inc.lateMinutes || inc.minutes || 0} دقيقة)`,
             category: 'تأخير لائحي',
-            penaltyAmount: isWaived ? 0 : (parseFloat(inc.penaltyAmount) || 0),
-            originalAmount: parseFloat(inc.penaltyAmount) || 0,
-            deductionMinutes: isWaived ? 0 : (parseFloat(inc.deductionMinutes) || 0),
-            actionLabel: inc.actionLabel || inc.tierName || 'خصم لائحي',
-            status: isWaived ? 'cancelled' : 'active',
-            isCancelled: isWaived,
-            cancellationReason: inc.cancellationReason || (inc.actionType === 'grace' ? 'سماح لائحي' : ''),
+            tierName: inc.tierName || '',
+            occurrenceNumber: inc.occurrenceNumber || inc.cycleOccurrenceNumber || 1,
+            lateMinutes: inc.lateMinutes || inc.minutes || 0,
+            penaltyAmount: isZeroDeduction ? 0 : (parseFloat(inc.penaltyAmount) || 0),
+            originalAmount: parseFloat(inc.originalAmount || inc.penaltyAmount) || 0,
+            deductionMinutes: isZeroDeduction ? 0 : (parseFloat(inc.deductionMinutes) || 0),
+            actionLabel: actionLabel,
+            status: status,
+            isCancelled: isRealAdminWaived,
+            cancellationReason: inc.cancellationReason || (isSystemPolicyGrace ? 'سماح لائحي تلقائي من النظام (وفق اللائحة)' : (isRealAdminWaived ? 'استثناء لائحي بقرار الإدارة' : '')),
             notes: inc.notes || inc.overrideReason || '',
+            modifiedBy: inc.modifiedBy || null,
+            modifiedAt: inc.modifiedAt || null,
+            cancelledBy: inc.cancelledBy || null,
+            cancelledAt: inc.cancelledAt || null,
+            decisionSource: isRealAdminWaived ? 'admin_manual' : (isPermExempt ? 'system_permission' : (isSystemPolicyGrace ? 'system_policy' : 'policy_deduction')),
             raw: inc
           });
         }
       });
 
-    // ب. الجزاءات الإدارية والمخالفات
+    // ج. الجزاءات الإدارية والمخالفات من state.requests
     (state?.requests || [])
       .filter((r) => isMatchEmp(r) && (r.type === 'penalty' || r.type === 'disciplinary_penalty' || r.type === 'violation' || r.subType === 'disciplinary_penalty'))
       .filter((r) => (penaltiesCycleScope === 'all' ? true : activeCycleFilter(r.date || r.createdAt?.slice(0, 10))))
@@ -446,7 +566,7 @@ function EmployeeComprehensiveDossierModalContent({
       });
 
     return list.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-  }, [state?.lateIncidents, state?.requests, empIdStr, empDailyRate, activeCycleFilter, penaltiesCycleScope]);
+  }, [state?.lateIncidents, state?.requests, state?.shifts, state?.rosters, emp.id, emp.code, empDailyRate, activeCycleFilter, penaltiesCycleScope, selectedMonth]);
 
   const activePenaltiesCount = empPenalties.filter((p) => !p.isCancelled).length;
   const totalActivePenaltiesAmount = empPenalties
@@ -607,39 +727,61 @@ function EmployeeComprehensiveDossierModalContent({
 
   // ── 5. دوال الإجراءات والعمليات الهندسية ──
 
-  // حفظ وتحديث الحالة مع المزامنة الذرية لكافة الجداول والشرائح
+  // حفظ وتحديث الحالة مع المزامنة الذرية لكافة الجداول والشرائح (Zero Rebound Architecture)
   const commitStateChange = async (nextState, successMsg, sliceKeyOrPairs = null, sliceValue = null) => {
+    // 1. تحديث فوري للحالة في الذاكرة والواجهة (True 0ms Optimistic UI)
     if (typeof setState === 'function') {
       setState(nextState);
     }
-    let atomicSaved = false;
-    try {
-      if (Array.isArray(sliceKeyOrPairs) && sliceKeyOrPairs.length > 0) {
-        const batchMap = Object.fromEntries(sliceKeyOrPairs);
-        await apiSaveSettingsSlice(batchMap);
-        atomicSaved = true;
-      } else if (typeof sliceKeyOrPairs === 'object' && sliceKeyOrPairs !== null && !Array.isArray(sliceKeyOrPairs)) {
-        await apiSaveSettingsSlice(sliceKeyOrPairs);
-        atomicSaved = true;
-      } else if (typeof sliceKeyOrPairs === 'string' && sliceValue !== undefined) {
-        await apiSaveSettingsSlice(sliceKeyOrPairs, sliceValue);
-        atomicSaved = true;
-      }
-    } catch (err) {
-      console.warn('[Dossier Atomic Slice Warn]:', err);
+    if (successMsg) showToast?.(successMsg);
+
+    // 2. استخراج وتجهيز حزمة الشرائح الذرية المستهدفة (Atomic Slices)
+    let customSlices = null;
+    if (Array.isArray(sliceKeyOrPairs) && sliceKeyOrPairs.length > 0) {
+      customSlices = Object.fromEntries(sliceKeyOrPairs);
+    } else if (typeof sliceKeyOrPairs === 'object' && sliceKeyOrPairs !== null && !Array.isArray(sliceKeyOrPairs)) {
+      customSlices = sliceKeyOrPairs;
+    } else if (typeof sliceKeyOrPairs === 'string' && sliceValue !== undefined) {
+      customSlices = { [sliceKeyOrPairs]: sliceValue };
+    } else if (typeof sliceKeyOrPairs === 'string' && nextState[sliceKeyOrPairs] !== undefined) {
+      customSlices = { [sliceKeyOrPairs]: nextState[sliceKeyOrPairs] };
     }
 
-    if (atomicSaved) {
+    const deltaHint = {
+      entityType: 'shift',
+      entityId: String(emp?.id || ''),
+      employeeId: String(emp?.id || ''),
+      action: 'update',
+      immediate: true,
+      keepalive: true
+    };
+
+    if (typeof saveState === 'function') {
+      try {
+        await saveState(nextState, deltaHint, customSlices, { immediate: true, keepalive: true });
+      } catch (saveErr) {
+        console.warn('[Dossier saveState Error]:', saveErr);
+        if (customSlices) {
+          apiSaveSettingsSlice(customSlices, null, { keepalive: true }).catch(() => { });
+        }
+        saveStateLocally(nextState).catch(() => { });
+        broadcastStateChange(nextState);
+      }
+    } else {
+      if (customSlices) {
+        try {
+          await apiSaveSettingsSlice(customSlices, null, { keepalive: true });
+        } catch (err) {
+          console.warn('[Dossier Direct Slice Save Warn]:', err);
+        }
+      }
       try {
         await saveStateLocally(nextState);
         broadcastStateChange(nextState);
       } catch (locErr) {
         console.warn('[Dossier Local Save Warn]:', locErr);
       }
-    } else if (typeof saveState === 'function') {
-      await saveState(nextState);
     }
-    if (successMsg) showToast?.(successMsg);
   };
 
   // ── أ. دوال البصمات (Shifts CRUD) ──
@@ -979,6 +1121,9 @@ function EmployeeComprehensiveDossierModalContent({
       isNew: true,
       adj: null,
       type,
+      unitType: 'fixed',
+      unitValue: '',
+      branchId: emp?.branchId || 'main',
       amount: '',
       date: getRealTodayStr(),
       reason: ''
@@ -986,10 +1131,15 @@ function EmployeeComprehensiveDossierModalContent({
   };
 
   const handleOpenEditAdjustment = (adj) => {
+    const unitType = normalizeAdjustmentUnitType(adj);
+    const unitValue = resolveAdjustmentUnitValue(adj, unitType);
     setAdjustmentModal({
       isNew: false,
       adj,
       type: adj.type || 'bonus',
+      unitType,
+      unitValue: unitValue ? String(unitValue) : String(adj.amount || ''),
+      branchId: adj.branchId || emp?.branchId || 'main',
       amount: String(adj.amount || ''),
       date: adj.date || getRealTodayStr(),
       reason: adj.reason || adj.notes || ''
@@ -1000,27 +1150,50 @@ function EmployeeComprehensiveDossierModalContent({
     e.preventDefault();
     if (!adjustmentModal) return;
 
-    const { isNew, adj, type, amount, date, reason } = adjustmentModal;
-    setAdjustmentModal(null);
+    const { isNew, adj, type, unitType = 'fixed', unitValue, branchId, amount, date, reason } = adjustmentModal;
+    const rawQty = parseFloat(unitValue ?? amount) || 0;
+    const breakdown = computeAdjustmentMonetaryBreakdown({
+      emp,
+      branchId: branchId || emp?.branchId,
+      date,
+      unitType,
+      unitValue: rawQty,
+      explicitAmount: unitType === 'fixed' ? rawQty : null,
+      state
+    });
 
-    const amtNum = parseFloat(amount) || 0;
-    if (amtNum <= 0) {
-      showToast?.('⚠️ يرجى إدخال مبلغ صحيح أكبر من صفر');
+    if (breakdown.amount <= 0) {
+      showToast?.('⚠️ يرجى إدخال قيمة أو مدة صحيحة أكبر من صفر');
       return;
     }
 
+    setAdjustmentModal(null);
+
     const targetId = isNew ? `adj_${Date.now()}` : adj.id;
+    const desc = buildAdjustmentPayrollDescription({
+      kind: type,
+      unitType: breakdown.unitType,
+      unitValue: breakdown.unitValue,
+      amount: breakdown.amount,
+      reason: reason || (type === 'bonus' ? 'مكافأة إدارية' : 'خصم إداري')
+    });
     const newAdjObj = {
       ...(adj || {}),
       id: targetId,
       employeeId: emp.id,
       employeeName: emp.name || '',
       employeeCode: emp.code || '',
-      branchId: emp.branchId || 'main',
+      branchId: branchId || emp.branchId || 'main',
+      branchName: breakdown.branchName || emp.branchName || '',
       type,
-      amount: amtNum,
+      unitType: breakdown.unitType,
+      unitValue: breakdown.unitValue,
+      daysCount: breakdown.unitType === 'days' ? breakdown.unitValue : undefined,
+      hoursCount: breakdown.unitType === 'hours' ? breakdown.unitValue : undefined,
+      amount: breakdown.amount,
       date,
       reason: reason || (type === 'bonus' ? 'مكافأة إدارية' : 'خصم إداري'),
+      description: desc,
       createdAt: adj?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       createdByName: 'الإدارة العليا'
@@ -1133,6 +1306,12 @@ function EmployeeComprehensiveDossierModalContent({
     const waiveReasonText = reason?.trim() || 'إعفاء واستثناء بقرار من الإدارة العليا';
     const penaltyDate = penaltyItem.date || penaltyItem.raw?.date;
     const nowIso = new Date().toISOString();
+    const cleanPenId = String(penaltyItem.id || '').replace(/^(req_|late_inc_|adj_disc_|adj_pen_|adj_)/, '');
+
+    const prevShiftRef = (state?.shifts || []).find((s) => s && ((penaltyDate && s.date === penaltyDate && isMatchEmp(s)) || (penaltyItem.raw?.shiftId && String(s.id) === String(penaltyItem.raw.shiftId))));
+    const prevIncRef = (state?.lateIncidents || []).find((inc) => inc && (inc.id === penaltyItem.id || (penaltyDate && inc.date === penaltyDate && isMatchEmp(inc))));
+    const prevReqRef = (state?.requests || []).find((r) => r && (r.id === penaltyItem.id || r.id === `req_${penaltyItem.id}`));
+    const nextRev = nextDecisionRevision(penaltyItem.raw, prevIncRef, prevShiftRef, prevReqRef);
 
     // 1. تحصين الوردية في state.shifts لتسجيل الإعفاء اللائحي الصارم
     let updatedShifts = (state?.shifts || []).map((s) => {
@@ -1142,12 +1321,12 @@ function EmployeeComprehensiveDossierModalContent({
       if (isTargetShift) {
         return {
           ...s,
-          latePenaltyExempt: true,
-          latePenaltyWaived: true,
-          waiveReason: waiveReasonText,
-          waivedAt: nowIso,
-          penaltyAmount: 0,
-          statusLabel: s.statusLabel ? `${s.statusLabel} (معفى لائحي)` : 'معفى لائحي'
+          ...buildWaivedShiftFields({
+            reason: waiveReasonText,
+            nowIso,
+            revision: nextRev,
+            prevStatusLabel: s.statusLabel
+          })
         };
       }
       return s;
@@ -1161,16 +1340,12 @@ function EmployeeComprehensiveDossierModalContent({
       if (isTargetInc) {
         return {
           ...inc,
-          status: 'cancelled',
-          isCancelled: true,
-          waived: true,
-          actionType: 'grace',
-          actionLabel: 'سماح (تم إلغاء الجزاء)',
-          deductionMinutes: 0,
-          deductionHours: 0,
-          penaltyAmount: 0,
-          cancellationReason: waiveReasonText,
-          waivedAt: nowIso
+          ...buildWaivedIncidentFields({
+            reason: waiveReasonText,
+            nowIso,
+            revision: nextRev,
+            actionLabel: 'سماح (تم إلغاء الجزاء)'
+          })
         };
       }
       return inc;
@@ -1179,9 +1354,11 @@ function EmployeeComprehensiveDossierModalContent({
     // 3. إلغاء أي طلب جزاء تأخير أو طلب تأديبي مرتبط في state.requests
     let updatedRequests = (state?.requests || []).map((r) => {
       if (!r) return r;
-      const isTargetReq = r.id === penaltyItem.id ||
-        (r.id === `req_${penaltyItem.id}`) ||
-        (penaltyItem.id && String(penaltyItem.id).startsWith('late_') && r.id === `req_${penaltyItem.id}`) ||
+      const rIdStr = String(r.id || '');
+      const isTargetReq = rIdStr === String(penaltyItem.id) ||
+        rIdStr === cleanPenId ||
+        rIdStr === `req_${penaltyItem.id}` ||
+        (penaltyItem.id && String(penaltyItem.id).startsWith('late_') && rIdStr === `req_${penaltyItem.id}`) ||
         (penaltyDate && r.date === penaltyDate && isMatchEmp(r) && (r.type === 'penalty' || r.type === 'late_penalty' || r.subType === 'lateness'));
       if (isTargetReq) {
         return {
@@ -1189,8 +1366,16 @@ function EmployeeComprehensiveDossierModalContent({
           status: 'cancelled',
           isCancelled: true,
           waived: true,
+          adminApproved: false,
+          isReactivated: false,
+          reactivatedAt: null,
           cancellationReason: waiveReasonText,
+          cancelledAt: nowIso,
           waivedAt: nowIso,
+          cancelledBy: 'الإدارة العليا',
+          decisionRevision: nextRev,
+          decisionUpdatedAt: nowIso,
+          updatedAt: nowIso,
           amount: 0,
           deductionMinutes: 0,
           impactVal: 0
@@ -1199,14 +1384,37 @@ function EmployeeComprehensiveDossierModalContent({
       return r;
     });
 
+    // 4. إزالة أي خصومات مالية مقترنة من state.adjustments وتوثيقها في _deletedIds لمنع عودتها
+    const deletedIds = new Set((state?._deletedIds || []).map(String));
+    const updatedAdjustments = (state?.adjustments || []).filter((a) => {
+      if (!a) return false;
+      const aId = String(a.id || '');
+      const aReq = String(a.requestId || '');
+      const match = aId === String(penaltyItem.id) ||
+        aReq === String(penaltyItem.id) ||
+        aReq === cleanPenId ||
+        aId === `adj_disc_${penaltyItem.id}` ||
+        aId === `adj_pen_${penaltyItem.id}` ||
+        aId === `adj_disc_${cleanPenId}` ||
+        aId === `adj_pen_${cleanPenId}` ||
+        aId === `adj_${penaltyItem.id}`;
+      if (match) {
+        if (a.id) deletedIds.add(String(a.id));
+        return false;
+      }
+      return true;
+    });
+
     let nextState = {
       ...state,
       shifts: updatedShifts,
       requests: updatedRequests,
-      lateIncidents: updatedLateIncidents
+      lateIncidents: updatedLateIncidents,
+      adjustments: updatedAdjustments,
+      _deletedIds: Array.from(deletedIds)
     };
 
-    // 4. إعادة حساب التأخيرات لدورة الشهر بعد الإلغاء لضمان اتساق العدادات التراكمية
+    // 5. إعادة حساب التأخيرات لدورة الشهر بعد الإلغاء لضمان اتساق العدادات التراكمية
     let finalIncidents = updatedLateIncidents;
     let finalRequests = updatedRequests;
     try {
@@ -1237,16 +1445,213 @@ function EmployeeComprehensiveDossierModalContent({
     }
 
     const finalState = {
-      ...state,
+      ...nextState,
       shifts: updatedShifts,
       requests: finalRequests,
       lateIncidents: finalIncidents
     };
 
-    // 5. حفظ كافة الشرائح المتأثرة ذرياً معاً (shifts, lateIncidents, requests) لمنع الارتداد نهائياً
+    // 6. حفظ كافة الشرائح المتأثرة ذرياً معاً لمنع الارتداد نهائياً
     await commitStateChange(
       finalState,
       `✅ تم إلغاء الجزاء وإسقاط الخصم المالي بنجاح (${waiveReasonText})`,
+      {
+        shifts: updatedShifts,
+        lateIncidents: finalIncidents,
+        requests: finalRequests,
+        adjustments: updatedAdjustments,
+        _deletedIds: nextState._deletedIds
+      }
+    );
+  };
+
+  // ⚡ إعادة تفعيل الجزاء بعد الإلغاء واحتسابه وفق اللائحة (One-Click Penalty Re-activation)
+  const handleDirectActivatePenalty = async (pItem) => {
+    if (!pItem) return;
+    const targetDate = pItem.date || pItem.raw?.date;
+    const targetId = pItem.id;
+    const shiftId = pItem.shiftId || pItem.raw?.shiftId;
+    const nowIso = new Date().toISOString();
+
+    const prevShiftRef = (state?.shifts || []).find((s) => s && ((targetDate && s.date === targetDate && isMatchEmp(s)) || (shiftId && String(s.id) === String(shiftId))));
+    const prevIncRef = (state?.lateIncidents || []).find((inc) => inc && (inc.id === targetId || (targetDate && inc.date === targetDate && isMatchEmp(inc))));
+    const prevReqRef = (state?.requests || []).find((r) => r && (r.id === targetId || r.id === `req_${targetId}`));
+    const nextRev = nextDecisionRevision(pItem.raw, prevIncRef, prevShiftRef, prevReqRef);
+
+    // 1. تنقية وتحديث الوردية في state.shifts بإزالة الإعفاء
+    const updatedShifts = (state?.shifts || []).map((s) => {
+      if (!s) return s;
+      const isTarget = (targetDate && s.date === targetDate && isMatchEmp(s)) ||
+        (shiftId && String(s.id) === String(shiftId));
+      if (isTarget) {
+        return {
+          ...s,
+          ...buildActiveShiftFields({
+            nowIso,
+            revision: nextRev,
+            prevStatusLabel: s.statusLabel
+          })
+        };
+      }
+      return s;
+    });
+
+    const activeFields = buildActiveIncidentFields({
+      nowIso,
+      actor: { userId: 'admin', userName: 'الإدارة العليا', role: 'admin' },
+      revision: nextRev,
+      status: 'approved',
+      decisionSource: 'admin_reactivated',
+      overrideReason: 'تم تفعيل الجزاء وإلغاء الاستثناء'
+    });
+
+    // 2. تنقية وتحديث واقعة التأخير في state.lateIncidents
+    let foundInIncidents = false;
+    const updatedLateIncidents = (state?.lateIncidents || []).map((inc) => {
+      if (!inc) return inc;
+      const isTarget = inc.id === targetId || (targetDate && inc.date === targetDate && isMatchEmp(inc));
+      if (isTarget) {
+        foundInIncidents = true;
+        return {
+          ...inc,
+          actionType: 'policy',
+          actionLabel: 'معتمد وفق اللائحة',
+          ...activeFields
+        };
+      }
+      return inc;
+    });
+
+    if (!foundInIncidents && pItem.raw) {
+      updatedLateIncidents.push({
+        ...pItem.raw,
+        id: targetId || `late_inc_${emp.id}_${targetDate}`,
+        employeeId: emp.id,
+        employeeCode: emp.code || '',
+        employeeName: emp.name || '',
+        date: targetDate,
+        actionType: 'policy',
+        actionLabel: 'معتمد وفق اللائحة',
+        ...activeFields
+      });
+    }
+
+    // 3. تنشيط أي طلب جزاء إداري مقترن في state.requests وإبطال أي تظلم سابق للواقعة
+    const updatedRequests = (state?.requests || []).map((r) => {
+      if (!r) return r;
+      const isTargetObjReq = (r.type === 'penalty_objection' || r.type === 'objection') &&
+        (r.penaltyId === targetId || r.id === `obj_inc_${targetId}` || (targetDate && r.date === targetDate && isMatchEmp(r)));
+      if (isTargetObjReq) {
+        return {
+          ...r,
+          status: 'cancelled',
+          isCancelled: true,
+          waived: true,
+          adminApproved: false,
+          isReactivated: false,
+          reactivatedAt: null,
+          decisionRevision: nextRev,
+          decisionUpdatedAt: nowIso,
+          objection: { ...(r.objection || {}), status: 'overridden_by_admin' },
+          updatedAt: nowIso
+        };
+      }
+      const isTarget = r.id === targetId || r.id === `req_${targetId}` ||
+        (targetDate && r.date === targetDate && isMatchEmp(r) && (r.type === 'penalty' || r.type === 'disciplinary_penalty' || r.type === 'late_penalty' || r.subType === 'lateness'));
+      if (isTarget) {
+        return {
+          ...r,
+          status: 'approved',
+          isCancelled: false,
+          waived: false,
+          adminApproved: true,
+          isReactivated: true,
+          reactivatedAt: nowIso,
+          cancelledAt: null,
+          cancelledBy: null,
+          waivedAt: null,
+          decisionRevision: nextRev,
+          decisionUpdatedAt: nowIso,
+          updatedAt: nowIso,
+          objection: null,
+          cancellationReason: '',
+          reason: `${r.reason || ''} [تم تفعيل الجزاء]`.trim()
+        };
+      }
+      return r;
+    });
+
+    // 4. إعادة احتساب مباشر لضمان دقة المبالغ والدقائق بعد التفعيل
+    let finalIncidents = updatedLateIncidents;
+    let finalRequests = updatedRequests;
+    try {
+      const recalcRes = recalculateEmployeeCycleLateness({
+        employeeId: emp.id,
+        cycleFilterFn: activeCycleFilter,
+        state: {
+          ...state,
+          shifts: updatedShifts,
+          lateIncidents: updatedLateIncidents,
+          requests: updatedRequests
+        },
+        payrollCycleId: selectedMonth
+      });
+      if (recalcRes && Array.isArray(recalcRes.incidents)) {
+        const newlyComputedMap = new Map();
+        recalcRes.incidents.forEach((item) => {
+          if (!item) return;
+          if (item.id) newlyComputedMap.set(String(item.id), item);
+          if (item.shiftId) newlyComputedMap.set(`shift_${item.shiftId}`, item);
+          if (item.employeeId && item.date) newlyComputedMap.set(`${item.employeeId}_${item.date}`, item);
+          if (item.employeeCode && item.date) newlyComputedMap.set(`${item.employeeCode}_${item.date}`, item);
+        });
+        finalIncidents = updatedLateIncidents.map(item => {
+          const fresh = (item.id && newlyComputedMap.get(String(item.id))) ||
+            (item.shiftId && newlyComputedMap.get(`shift_${item.shiftId}`)) ||
+            (item.employeeId && item.date && newlyComputedMap.get(`${item.employeeId}_${item.date}`)) ||
+            (item.employeeCode && item.date && newlyComputedMap.get(`${item.employeeCode}_${item.date}`));
+          if (fresh && item.date === targetDate) {
+            return {
+              ...fresh,
+              isReactivated: true,
+              reactivatedAt: nowIso,
+              decisionRevision: nextRev,
+              decisionUpdatedAt: nowIso,
+              updatedAt: nowIso,
+              isCancelled: false,
+              waived: false,
+              waiverSource: fresh.waiverSource === 'system_policy' ? 'system_policy' : null,
+              waiverType: fresh.waiverType === 'system' ? 'system' : null,
+              waiverLabel: fresh.waiverType === 'system' ? fresh.waiverLabel : null,
+              cancelledBy: null,
+              cancelledAt: null,
+              waivedAt: null,
+              cancellationReason: '',
+              objection: null,
+              overrideReason: 'تم تفعيل الجزاء',
+              decisionSource: fresh.waiverType === 'system' ? 'system_policy' : 'admin_reactivated'
+            };
+          }
+          return item;
+        });
+        if (recalcRes.updatedRequests) {
+          finalRequests = recalcRes.updatedRequests;
+        }
+      }
+    } catch (recalcErr) {
+      console.warn('[Dossier Activate Recalc Error]:', recalcErr);
+    }
+
+    const nextState = {
+      ...state,
+      shifts: updatedShifts,
+      lateIncidents: finalIncidents,
+      requests: finalRequests
+    };
+
+    await commitStateChange(
+      nextState,
+      '⚡ تم إعادة تفعيل الجزاء واحتسابه وفق اللائحة بنجاح!',
       {
         shifts: updatedShifts,
         lateIncidents: finalIncidents,
@@ -1264,6 +1669,8 @@ function EmployeeComprehensiveDossierModalContent({
     setEditPenaltyModal(null);
 
     const newAmt = parseFloat(amount) || 0;
+    const nowIso = new Date().toISOString();
+    const nextRev = nextDecisionRevision(penaltyItem.raw);
 
     let updatedRequests = [...(state?.requests || [])];
     let updatedLateIncidents = [...(state?.lateIncidents || [])];
@@ -1276,7 +1683,23 @@ function EmployeeComprehensiveDossierModalContent({
             penaltyAmount: newAmt,
             notes: reason || inc.notes,
             overrideReason: reason || inc.overrideReason,
-            status: 'overridden'
+            status: 'overridden',
+            isCancelled: false,
+            waived: false,
+            isReactivated: true,
+            reactivatedAt: nowIso,
+            cancelledBy: null,
+            cancelledAt: null,
+            waivedAt: null,
+            cancellationReason: '',
+            objection: null,
+            isManualOverride: true,
+            isConfirmedByAdmin: true,
+            decisionSource: 'admin_manual',
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            modifiedAt: nowIso,
+            updatedAt: nowIso
           };
         }
         return inc;
@@ -1288,7 +1711,16 @@ function EmployeeComprehensiveDossierModalContent({
             ...r,
             amount: newAmt,
             reason: reason || r.reason,
-            notes: reason || r.notes
+            notes: reason || r.notes,
+            status: r.status === 'cancelled' || r.isCancelled ? 'modified' : (r.status || 'approved'),
+            adminApproved: true,
+            isCancelled: false,
+            waived: false,
+            isReactivated: true,
+            reactivatedAt: nowIso,
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso
           };
         }
         return r;
@@ -1296,7 +1728,14 @@ function EmployeeComprehensiveDossierModalContent({
     }
 
     const nextState = { ...state, requests: updatedRequests, lateIncidents: updatedLateIncidents };
-    await commitStateChange(nextState, '✅ تم تعديل قيمة الجزاء بنجاح');
+    await commitStateChange(
+      nextState,
+      '✅ تم تعديل قيمة الجزاء بنجاح',
+      {
+        requests: updatedRequests,
+        lateIncidents: updatedLateIncidents
+      }
+    );
   };
 
   // ── هـ. دوال تقييمات الأداء (Evaluations) ──
@@ -1654,48 +2093,276 @@ function EmployeeComprehensiveDossierModalContent({
           </div>
         </div>
 
-        {/* ── VITAL SIGNS PULSE BAR (4 Quick KPI Cards) ── */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', marginBottom: '14px', flexShrink: 0 }}>
+        {/* ── VITAL SIGNS PULSE BAR (5 Quick KPI Cards - HUD) ── */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', marginBottom: '12px', flexShrink: 0 }}>
           <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '12px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>ساعات عمل دورة ({selectedMonth})</span>
-              <strong style={{ fontSize: '17px', color: '#0f766e', fontWeight: 800 }}>{fmt(cycleTotalWorkedHours)} س</strong>
+              <strong style={{ fontSize: '16px', color: '#0f766e', fontWeight: 800 }}>{fmt(cycleTotalWorkedHours)} س</strong>
               {cycleTotalApprovedOtHours > 0 && (
                 <span style={{ fontSize: '10.5px', color: '#16a34a', marginRight: '6px' }}>+{fmt(cycleTotalApprovedOtHours)} س إضافي</span>
               )}
             </div>
-            <div style={{ fontSize: '24px' }}>⏱️</div>
+            <div style={{ fontSize: '22px' }}>⏱️</div>
           </div>
 
           <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '12px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>الراتب التقديري للدورة</span>
-              <strong style={{ fontSize: '17px', color: '#1d4ed8', fontWeight: 800 }}>
+              <strong style={{ fontSize: '16px', color: '#1d4ed8', fontWeight: 800 }}>
                 {fmt(empCycleSummary?.netSalary || 0)} ج.م
               </strong>
             </div>
-            <div style={{ fontSize: '24px' }}>💵</div>
+            <div style={{ fontSize: '22px' }}>💵</div>
+          </div>
+
+          <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '12px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>الجزاءات والخصومات المطبقة</span>
+              <strong style={{ fontSize: '16px', color: totalActivePenaltiesAmount > 0 ? '#b91c1c' : '#15803d', fontWeight: 800 }}>
+                {activePenaltiesCount > 0 ? `${activePenaltiesCount} جزاء (-${fmt(totalActivePenaltiesAmount)} ج.م)` : 'لا يوجد خصومات'}
+              </strong>
+            </div>
+            <div style={{ fontSize: '22px' }}>⚖️</div>
           </div>
 
           <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '12px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>المديونية المتبقية (سلف/أدوية)</span>
-              <strong style={{ fontSize: '17px', color: totalRemainingDebt > 0 ? '#b91c1c' : '#15803d', fontWeight: 800 }}>
+              <strong style={{ fontSize: '16px', color: totalRemainingDebt > 0 ? '#b91c1c' : '#15803d', fontWeight: 800 }}>
                 {fmt(totalRemainingDebt)} ج.م
               </strong>
             </div>
-            <div style={{ fontSize: '24px' }}>💳</div>
+            <div style={{ fontSize: '22px' }}>💳</div>
           </div>
 
           <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '12px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block' }}>رصيد الإجازات السنوي المتاح</span>
-              <strong style={{ fontSize: '17px', color: '#854d0e', fontWeight: 800 }}>
+              <strong style={{ fontSize: '16px', color: '#854d0e', fontWeight: 800 }}>
                 {annualRemainingDays} يوم
               </strong>
-              <span style={{ fontSize: '10.5px', color: 'var(--muted)', marginRight: '4px' }}>/ {annualTotalBalance} يوم</span>
+              <span style={{ fontSize: '10px', color: 'var(--muted)', marginRight: '4px' }}>/ {annualTotalBalance} يوم</span>
             </div>
-            <div style={{ fontSize: '24px' }}>🏖️</div>
+            <div style={{ fontSize: '22px' }}>🏖️</div>
+          </div>
+        </div>
+
+        {/* ── 🚀 QUICK ACTIONS SPEED-DIAL BAR (Master 360° Command Center) ── */}
+        <div style={{
+          background: 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)',
+          border: '1px solid #cbd5e1',
+          borderRadius: '12px',
+          padding: '8px 12px',
+          marginBottom: '14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '8px',
+          boxShadow: '0 1px 3px rgba(0,0,0,0.03)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ fontSize: '12.5px', fontWeight: 800, color: '#0f766e', display: 'flex', alignItems: 'center', gap: '4px' }}>
+              ⚡ مركز العمليات السريعة:
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={handleOpenAddShift}
+              style={{
+                background: '#fff',
+                border: '1px solid #0d9488',
+                color: '#0f766e',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="إضافة وردية أو بصمة يدوية مباشرة"
+            >
+              ⏱️ بصمة يدوية
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('roster');
+                setShowRosterBatchModal(true);
+              }}
+              style={{
+                background: '#fff',
+                border: '1px solid #0284c7',
+                color: '#0369a1',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="تعديل الجدول الشهري ومواعيد العمل"
+            >
+              📅 تعميم جدول أسبوعي
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleOpenAddAdjustment('bonus')}
+              style={{
+                background: '#fff',
+                border: '1px solid #16a34a',
+                color: '#15803d',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="صرف مكافأة استثنائية للموظف"
+            >
+              🎁 إضافة مكافأة
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleOpenAddAdjustment('deduction')}
+              style={{
+                background: '#fff',
+                border: '1px solid #ea580c',
+                color: '#c2410c',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="تسجيل خصم إداري مالي مباشر"
+            >
+              🔻 تسجيل خصم
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenAddPenalty}
+              style={{
+                background: '#fff',
+                border: '1px solid #dc2626',
+                color: '#b91c1c',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="توثيق جزاء تأديبي أو مخالفة عمل"
+            >
+              ⚖️ توثيق جزاء
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('leaves')}
+              style={{
+                background: '#fff',
+                border: '1px solid #ca8a04',
+                color: '#a16207',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="الانتقال إلى سجل الإجازات"
+            >
+              🏖️ إجازة
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('loans')}
+              style={{
+                background: '#fff',
+                border: '1px solid #7c3aed',
+                color: '#6d28d9',
+                borderRadius: '8px',
+                padding: '5px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+              title="الانتقال إلى سجل السلف والقروض"
+            >
+              💳 سلفة
+            </button>
+
+            {onOpenEditModal && (
+              <button
+                type="button"
+                onClick={() => onOpenEditModal(emp)}
+                style={{
+                  background: '#fff',
+                  border: '1px solid #6366f1',
+                  color: '#4f46e5',
+                  borderRadius: '8px',
+                  padding: '5px 10px',
+                  fontSize: '11.5px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+                title="تعديل الراتب وساعات العمل والفرع"
+              >
+                💵 تعديل الراتب
+              </button>
+            )}
+
+            {onOpenIDCardModal && (
+              <button
+                type="button"
+                onClick={() => onOpenIDCardModal(emp)}
+                style={{
+                  background: '#fff',
+                  border: '1px solid #64748b',
+                  color: '#334155',
+                  borderRadius: '8px',
+                  padding: '5px 10px',
+                  fontSize: '11.5px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+                title="عرض وطباعة كارت التعريف الوظيفي ID"
+              >
+                🪪 كارت ID
+              </button>
+            )}
           </div>
         </div>
 
@@ -2285,7 +2952,19 @@ function EmployeeComprehensiveDossierModalContent({
                             <td style={{ padding: '8px', fontWeight: 'bold' }}>
                               {isMeds ? '💊 أدوية بالآجل' : '💵 سلفة نقدية'}
                             </td>
-                            <td style={{ padding: '8px' }}>{l.date || l.createdAt?.slice(0, 10)}</td>
+                            <td style={{ padding: '8px' }}>
+                              <div>{l.date || l.createdAt?.slice(0, 10)}</div>
+                              {(l.dueMonth || l.firstInstallmentMonth || l.startMonth) && (
+                                <small style={{ color: '#0f766e', fontWeight: 'bold', display: 'block', fontSize: '10.5px' }}>
+                                  📅 استحقاق: {l.dueMonth || l.firstInstallmentMonth || l.startMonth}
+                                </small>
+                              )}
+                              {Array.isArray(l.deferralsLog) && l.deferralsLog.length > 0 && (
+                                <small style={{ color: '#b45309', fontWeight: 'bold', display: 'block', fontSize: '10px' }}>
+                                  ⏸️ مؤجل إلى {l.deferralsLog[l.deferralsLog.length - 1].toMonth}
+                                </small>
+                              )}
+                            </td>
                             <td style={{ padding: '8px' }}>{fmt(total)} ج.م</td>
                             <td style={{ padding: '8px', color: '#16a34a' }}>{fmt(paid)} ج.م</td>
                             <td style={{ padding: '8px', fontWeight: 'bold', color: rem > 0 ? '#b91c1c' : '#16a34a' }}>
@@ -2528,7 +3207,17 @@ function EmployeeComprehensiveDossierModalContent({
                                 { label: 'الفرع', val: p.branchName },
                                 { label: 'الإجراء اللائحي', val: p.actionLabel },
                                 { label: 'قيمة الخصم', val: p.isCancelled ? `0 ج.م (أصل: ${fmt(p.originalAmount)} ج.م)` : `${fmt(p.penaltyAmount)} ج.م` },
-                                p.deductionMinutes > 0 ? { label: 'دقائق الخصم', val: `${p.deductionMinutes} دقيقة` } : null
+                                p.deductionMinutes > 0 ? { label: 'دقائق الخصم', val: `${p.deductionMinutes} دقيقة` } : null,
+                                (p.modifiedBy || p.cancelledBy) ? {
+                                  label: 'منفذ الإجراء',
+                                  val: typeof (p.cancelledBy || p.modifiedBy) === 'object'
+                                    ? `${(p.cancelledBy || p.modifiedBy).userName || (p.cancelledBy || p.modifiedBy).name} (${(p.cancelledBy || p.modifiedBy).role || 'إدارة'})`
+                                    : String(p.cancelledBy || p.modifiedBy)
+                                } : (p.decisionSource === 'system_policy' ? { label: 'مصدر القرار', val: 'محرك النظام التلقائي (وفق اللائحة)' } : null),
+                                (p.modifiedAt || p.cancelledAt) ? {
+                                  label: 'توقيت الإجراء',
+                                  val: new Date(p.cancelledAt || p.modifiedAt).toLocaleString('ar-EG')
+                                } : null
                               ].filter(Boolean)
                             })}
                           </td>
@@ -2555,7 +3244,30 @@ function EmployeeComprehensiveDossierModalContent({
                                   </button>
                                 </>
                               ) : (
-                                <span style={{ fontSize: '11px', color: '#16a34a', fontWeight: 'bold' }}>✅ تم الإلغاء</span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', justifyContent: 'center' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDirectActivatePenalty(p)}
+                                    style={{
+                                      background: '#ecfdf5',
+                                      color: '#059669',
+                                      border: '1px solid #a7f3d0',
+                                      padding: '4px 8px',
+                                      borderRadius: '6px',
+                                      fontSize: '11px',
+                                      fontWeight: 'bold',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      boxShadow: '0 1px 2px rgba(16,185,129,0.1)'
+                                    }}
+                                    title="إعادة تفعيل الجزاء وتطبيق الخصم المالي وفق اللائحة"
+                                  >
+                                    ⚡ تفعيل الخصم
+                                  </button>
+                                  <span style={{ fontSize: '10.5px', color: '#16a34a', fontWeight: 'bold' }}>[ملغى]</span>
+                                </div>
                               )}
                             </div>
                           </td>
@@ -2888,7 +3600,7 @@ function EmployeeComprehensiveDossierModalContent({
         {/* 2. EDIT ROSTER DAY MODAL */}
         {editingRosterDayModal && (
           <div className="modal-backdrop" style={{ zIndex: 1350, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="modal-content" style={{ maxWidth: '440px', width: '92%', borderRadius: '16px', padding: '22px' }}>
+            <div className="modal-content" style={{ maxWidth: '580px', width: '94%', borderRadius: '16px', padding: '22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)', paddingBottom: '10px', marginBottom: '14px' }}>
                 <h3 style={{ margin: 0, fontSize: '16px', color: '#0f766e' }}>
                   ✏️ تعديل وردية يوم ({editingRosterDayModal.dayName} {editingRosterDayModal.dateStr})
@@ -3052,7 +3764,7 @@ function EmployeeComprehensiveDossierModalContent({
         {/* 4. ADD / EDIT ADJUSTMENT MODAL (BONUS / DEDUCTION) */}
         {adjustmentModal && (
           <div className="modal-backdrop" style={{ zIndex: 1350, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="modal-content" style={{ maxWidth: '440px', width: '92%', borderRadius: '16px', padding: '22px' }}>
+            <div className="modal-content" style={{ maxWidth: '580px', width: '94%', borderRadius: '16px', padding: '22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)', paddingBottom: '10px', marginBottom: '14px' }}>
                 <h3 style={{ margin: 0, fontSize: '16px', color: adjustmentModal.type === 'bonus' ? '#16a34a' : '#dc2626' }}>
                   {adjustmentModal.isNew ? (adjustmentModal.type === 'bonus' ? '🎁 إضافة مكافأة / حافز' : '🔻 إضافة خصم إداري') : '✏️ تعديل البند المالي'}
@@ -3061,69 +3773,44 @@ function EmployeeComprehensiveDossierModalContent({
               </div>
 
               <form onSubmit={handleSaveAdjustmentModal} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: 'bold', display: 'block', marginBottom: '6px' }}>النوع:</label>
-                  <div style={{ display: 'flex', gap: '10px' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer' }}>
-                      <input
-                        type="radio"
-                        name="adjTypeRadio"
-                        checked={adjustmentModal.type === 'bonus'}
-                        onChange={() => setAdjustmentModal({ ...adjustmentModal, type: 'bonus' })}
-                      />
-                      🎁 مكافأة وحافز (+ج.م)
-                    </label>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer' }}>
-                      <input
-                        type="radio"
-                        name="adjTypeRadio"
-                        checked={adjustmentModal.type === 'deduction'}
-                        onChange={() => setAdjustmentModal({ ...adjustmentModal, type: 'deduction' })}
-                      />
-                      🔻 خصم إداري (-ج.م)
-                    </label>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                {Array.isArray(emp?.branchesDetails) && emp.branchesDetails.length > 1 && (
                   <div>
-                    <label style={{ fontSize: '12px', fontWeight: 'bold', display: 'block', marginBottom: '4px' }}>المبلغ (ج.م):</label>
-                    <input
-                      type="number"
-                      step="1"
-                      min="1"
-                      required
-                      placeholder="مثال: 150"
-                      value={adjustmentModal.amount}
-                      onChange={(e) => setAdjustmentModal({ ...adjustmentModal, amount: e.target.value })}
+                    <label style={{ fontSize: '12px', fontWeight: 'bold', display: 'block', marginBottom: '4px' }}>الفرع المنسوب له الإجراء:</label>
+                    <select
+                      value={adjustmentModal.branchId || ''}
+                      onChange={(e) => setAdjustmentModal({ ...adjustmentModal, branchId: e.target.value })}
                       style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}
-                    />
+                    >
+                      {emp.branchesDetails.map((bd) => {
+                        const bObj = (state?.branches || []).find((b) => String(b.id) === String(bd.branchId));
+                        return (
+                          <option key={bd.branchId} value={bd.branchId}>{bObj?.name || bd.branchName || bd.branchId}</option>
+                        );
+                      })}
+                    </select>
                   </div>
-                  <div>
-                    <label style={{ fontSize: '12px', fontWeight: 'bold', display: 'block', marginBottom: '4px' }}>التاريخ:</label>
-                    <input
-                      type="date"
-                      required
-                      value={adjustmentModal.date}
-                      onChange={(e) => setAdjustmentModal({ ...adjustmentModal, date: e.target.value })}
-                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}
-                    />
-                  </div>
-                </div>
+                )}
 
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: 'bold', display: 'block', marginBottom: '4px' }}>البيان والسبب:</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="سبب المكافأة أو الخصم..."
-                    value={adjustmentModal.reason}
-                    onChange={(e) => setAdjustmentModal({ ...adjustmentModal, reason: e.target.value })}
-                    style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border)' }}
-                  />
-                </div>
+                <AdjustmentUnitInputCard
+                  kind={adjustmentModal.type || 'bonus'}
+                  onChangeKind={(nextKind) => setAdjustmentModal({ ...adjustmentModal, type: nextKind === 'bonus' ? 'bonus' : 'deduction' })}
+                  unitType={adjustmentModal.unitType || 'fixed'}
+                  onChangeUnitType={(nextUnit) => setAdjustmentModal({ ...adjustmentModal, unitType: nextUnit, unitValue: '', amount: '' })}
+                  unitValue={adjustmentModal.unitValue ?? adjustmentModal.amount}
+                  onChangeUnitValue={(nextVal) => setAdjustmentModal({ ...adjustmentModal, unitValue: nextVal, amount: nextVal })}
+                  date={adjustmentModal.date}
+                  onChangeDate={(nextDate) => setAdjustmentModal({ ...adjustmentModal, date: nextDate })}
+                  reason={adjustmentModal.reason}
+                  onChangeReason={(nextReason) => setAdjustmentModal({ ...adjustmentModal, reason: nextReason })}
+                  viewerRole="admin"
+                  emp={emp}
+                  branchId={adjustmentModal.branchId || emp?.branchId}
+                  state={state}
+                  compact
+                  showQuickReasons
+                />
 
-                <div style={{ display: 'flex', gap: '8px', marginTop: '10px', justifyContent: 'flex-end' }}>
+                <div style={{ display: 'flex', gap: '8px', marginTop: '6px', justifyContent: 'flex-end' }}>
                   <button type="button" className="btn btn-ghost" onClick={() => setAdjustmentModal(null)}>إلغاء</button>
                   <button
                     type="submit"
@@ -3267,7 +3954,7 @@ function EmployeeComprehensiveDossierModalContent({
         {/* 6. WAIVE PENALTY MODAL (إلغاء الجزاء / إعفاء) */}
         {waivePenaltyModal && (
           <div className="modal-backdrop" style={{ zIndex: 1350, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="modal-content" style={{ maxWidth: '440px', width: '92%', borderRadius: '16px', padding: '22px' }}>
+            <div className="modal-content" style={{ maxWidth: '580px', width: '94%', borderRadius: '16px', padding: '22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)', paddingBottom: '10px', marginBottom: '14px' }}>
                 <h3 style={{ margin: 0, fontSize: '16px', color: '#0369a1' }}>
                   🚫 إلغاء الجزاء وإسقاط الخصم المالي
@@ -3353,7 +4040,7 @@ function EmployeeComprehensiveDossierModalContent({
         {/* 8. NEW EVALUATION MODAL */}
         {newEvalModal && (
           <div className="modal-backdrop" style={{ zIndex: 1350, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="modal-content" style={{ maxWidth: '440px', width: '92%', borderRadius: '16px', padding: '22px' }}>
+            <div className="modal-content" style={{ maxWidth: '580px', width: '94%', borderRadius: '16px', padding: '22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border)', paddingBottom: '10px', marginBottom: '14px' }}>
                 <h3 style={{ margin: 0, fontSize: '16px', color: '#0f766e' }}>
                   ⭐ تسجيل تقييم أداء جديد

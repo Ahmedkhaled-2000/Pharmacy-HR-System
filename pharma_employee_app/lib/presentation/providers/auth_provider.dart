@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/services/app_notification_service.dart';
 import '../../data/models/user_model.dart';
 import '../../data/repositories/auth_repository.dart';
+import '../../data/repositories/employee_repository.dart';
 import 'employee_data_provider.dart';
 import 'requests_provider.dart';
 
@@ -12,7 +15,6 @@ class AuthState {
   final bool isCheckingSession;
   final UserModel? user;
   final String? errorMessage;
-  final bool isBiometricAvailable;
 
   const AuthState({
     this.isAuthenticated = false,
@@ -20,7 +22,6 @@ class AuthState {
     this.isCheckingSession = true,
     this.user,
     this.errorMessage,
-    this.isBiometricAvailable = false,
   });
 
   AuthState copyWith({
@@ -29,7 +30,6 @@ class AuthState {
     bool? isCheckingSession,
     UserModel? user,
     String? errorMessage,
-    bool? isBiometricAvailable,
   }) {
     return AuthState(
       isAuthenticated: isAuthenticated ?? this.isAuthenticated,
@@ -37,7 +37,6 @@ class AuthState {
       isCheckingSession: isCheckingSession ?? this.isCheckingSession,
       user: user ?? this.user,
       errorMessage: errorMessage,
-      isBiometricAvailable: isBiometricAvailable ?? this.isBiometricAvailable,
     );
   }
 }
@@ -62,14 +61,12 @@ class AuthNotifier extends Notifier<AuthState> {
           isCheckingSession: false,
           user: fastUser,
         );
-        _repository.isBiometricsSupported().then((avail) {
-          state = state.copyWith(isBiometricAvailable: avail);
-        });
+        // تحديث بروفايل الموظف في الخلفية بهدوء
+        unawaited(_silentRefreshProfile(fastUser.code));
         return;
       }
     } catch (_) {}
 
-    final available = await _repository.isBiometricsSupported();
     try {
       final user = await _repository.tryRestoreSession();
       if (user != null) {
@@ -77,22 +74,25 @@ class AuthNotifier extends Notifier<AuthState> {
           isAuthenticated: true,
           isCheckingSession: false,
           user: user,
-          isBiometricAvailable: available,
         );
         return;
       }
     } catch (_) {}
 
-    state = state.copyWith(
+    state = const AuthState(
       isAuthenticated: false,
       isCheckingSession: false,
-      isBiometricAvailable: available,
     );
   }
 
-  Future<void> checkBiometrics() async {
-    final available = await _repository.isBiometricsSupported();
-    state = state.copyWith(isBiometricAvailable: available);
+  Future<void> _silentRefreshProfile(String code) async {
+    try {
+      final repo = ref.read(employeeRepositoryProvider);
+      final snap = await repo.fetchEmployeeData(employeeCode: code);
+      if (snap.user.id.isNotEmpty && state.isAuthenticated) {
+        updateUser(snap.user);
+      }
+    } catch (_) {}
   }
 
   Future<bool> login(String code, String password) async {
@@ -117,40 +117,9 @@ class AuthNotifier extends Notifier<AuthState> {
     }
   }
 
-  Future<bool> loginWithBiometrics() async {
-    state = state.copyWith(isLoading: true, errorMessage: null);
-    try {
-      final success = await _repository.authenticateBiometric();
-      if (success) {
-        final storedCode = await _repository.getStoredUserCode() ?? '00';
-        final user = await _repository.login(
-          username: storedCode,
-          password: '123',
-        );
-        state = state.copyWith(
-          isAuthenticated: true,
-          isLoading: false,
-          user: user,
-        );
-        return true;
-      } else {
-        state = state.copyWith(
-          isLoading: false,
-          errorMessage: 'لم يتم تأكيد البصمة الحيوية أو تم إلغاؤها',
-        );
-        return false;
-      }
-    } catch (_) {
-      state = state.copyWith(
-        isLoading: false,
-        errorMessage: 'حدث خطأ أثناء فحص البصمة البيومترية',
-      );
-      return false;
-    }
-  }
-
   void updateUser(UserModel updatedUser) {
     state = state.copyWith(user: updatedUser);
+    _repository.saveCachedUser(updatedUser);
   }
 
   Future<void> logout() async {

@@ -18,6 +18,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import v8 from 'v8';
 import { fileURLToPath } from 'url';
 import { performance } from 'perf_hooks';
 
@@ -121,12 +122,15 @@ class FalconSentinel {
         ALTER TABLE public.system_error_logs ADD COLUMN IF NOT EXISTS breadcrumbs JSONB NULL;
         ALTER TABLE public.system_error_logs ADD COLUMN IF NOT EXISTS request_duration_ms INT NULL;
         ALTER TABLE public.system_error_logs ADD COLUMN IF NOT EXISTS server_health_snapshot JSONB NULL;
+        ALTER TABLE public.system_error_logs ADD COLUMN IF NOT EXISTS release_version VARCHAR(50) NULL;
         CREATE INDEX IF NOT EXISTS idx_sys_err_fp ON public.system_error_logs(error_fingerprint);
-        ALTER TABLE public.outstock_branch_stock ADD COLUMN IF NOT EXISTS unit_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
       `);
     } catch (e) {
       // صامت في حال عدم توافر الصلاحيات أو اتصال مؤقت
     }
+    try {
+      await this.db.query(`ALTER TABLE public.outstock_branch_stock ADD COLUMN IF NOT EXISTS unit_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00;`);
+    } catch { }
   }
 
   /**
@@ -527,7 +531,7 @@ ${String(errorData.error_stack || '').slice(0, 1500)}
             sessionId: 'dev_master',
             phone: cleanPhone,
             message,
-            strictSession: false
+            strictSession: true
           }),
           signal: AbortSignal.timeout(12000)
         });
@@ -563,8 +567,8 @@ ${String(errorData.error_stack || '').slice(0, 1500)}
       aiSection += `\n🛠️ *كود الترقيع المقترح:* \n\`\`\`javascript\n${String(aiResult.fix_snippet).slice(0, 240)}\n\`\`\`\n`;
     }
 
-    const hostUrl = process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io';
-    const errLink = `${hostUrl}/#/developer/telemetry?err=${record.id}`;
+    const hostUrl = (process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io').replace(/\/+$/, '');
+    const errLink = `${hostUrl}/developer?tab=telemetry&err=${encodeURIComponent(record.id)}`;
 
     return (
       `🚨 *[تنبيه الصقر السيادي - اصطياد عطل بالخادم]* 🚨\n` +
@@ -701,7 +705,11 @@ ${String(errorData.error_stack || '').slice(0, 1500)}
               UPDATE public.system_error_logs
               SET occurrence_count = occurrence_count + 1,
                   created_at = CURRENT_TIMESTAMP
-              WHERE error_fingerprint = $1 AND status = 'open'
+              WHERE id = (
+                SELECT id FROM public.system_error_logs
+                WHERE error_fingerprint = $1 AND status = 'open'
+                ORDER BY created_at DESC LIMIT 1
+              )
             `, [fingerprint]);
           }
           dbSaved = true;
@@ -714,10 +722,10 @@ ${String(errorData.error_stack || '').slice(0, 1500)}
         this.saveEmergencyDump(finalRecord);
       }
 
-      // 2. البث اللحظي للوحة تحكم المطور عبر WebSockets
+      // 2. البث اللحظي لغرفة المطورين المعزولة عبر WebSockets
       if (this.io) {
         try {
-          this.io.emit('telemetry:error_captured', {
+          this.io.to('room:developer').emit('telemetry:error_captured', {
             id: finalRecord.id,
             error_message: finalRecord.error_message,
             screen_name: finalRecord.screen_name,
@@ -734,7 +742,8 @@ ${String(errorData.error_stack || '').slice(0, 1500)}
       setImmediate(async () => {
         try {
           const config = await this.getDeveloperConfig();
-          if (!config.wa_alerts_enabled || !config.developer_phone) return;
+          const authorizedList = this.getAuthorizedDeveloperPhones(config);
+          if (!config.wa_alerts_enabled || authorizedList.length === 0) return;
 
           // فحص وضع الصمت المؤقت (!mute)
           if (Date.now() < this.muteUntil) {
@@ -988,11 +997,12 @@ ${String(errorData.error_stack || '').slice(0, 1500)}
         });
       }
 
-      // 2. فحص تسريب الذاكرة (Memory Saturation > 88% of Heap Limit)
+      // 2. فحص تشبع الذاكرة الفعلي بناءً على الحد الأقصى المسموح به لـ V8 Heap Limit وليس heapTotal الديناميكي
       const mem = process.memoryUsage();
-      const heapRatio = mem.heapUsed / mem.heapTotal;
+      const heapLimit = v8.getHeapStatistics().heap_size_limit || Math.max(mem.heapTotal, 512 * 1024 * 1024);
+      const heapRatio = mem.heapUsed / heapLimit;
       if (heapRatio > 0.88 && mem.heapUsed > 400 * 1024 * 1024) {
-        this.captureError(new Error(`Critical Memory Saturation (${Math.round(heapRatio * 100)}% Heap Used - ${Math.round(mem.heapUsed / 1024 / 1024)}MB)`), {
+        this.captureError(new Error(`Critical Memory Saturation (${Math.round(heapRatio * 100)}% of V8 Heap Limit - ${Math.round(mem.heapUsed / 1024 / 1024)}MB)`), {
           source: 'MEMORY_SPIKE',
           severity: 'CRITICAL',
           screen_name: 'V8_MEMORY'

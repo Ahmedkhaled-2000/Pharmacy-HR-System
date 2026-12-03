@@ -1,22 +1,22 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+
 import '../../../core/constants/app_colors.dart';
 import '../../../core/services/device_provisioning_service.dart';
 
 class DeviceProvisioningScreen extends StatefulWidget {
   final VoidCallback onProvisioned;
 
-  const DeviceProvisioningScreen({
-    super.key,
-    required this.onProvisioned,
-  });
+  const DeviceProvisioningScreen({super.key, required this.onProvisioned});
 
   @override
-  State<DeviceProvisioningScreen> createState() => _DeviceProvisioningScreenState();
+  State<DeviceProvisioningScreen> createState() =>
+      _DeviceProvisioningScreenState();
 }
 
-class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> with SingleTickerProviderStateMixin {
+class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen>
+    with SingleTickerProviderStateMixin {
   late TabController _tabController;
   final MobileScannerController _scannerController = MobileScannerController(
     detectionSpeed: DetectionSpeed.noDuplicates,
@@ -44,6 +44,40 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
     _codeController.dispose();
     _customUrlController.dispose();
     super.dispose();
+  }
+
+  String _sanitizeErrorMessage(dynamic error) {
+    final errStr = error.toString().toLowerCase();
+
+    if (errStr.contains('keystore') ||
+        errStr.contains('failed to generate key pair') ||
+        errStr.contains('-41') ||
+        errStr.contains('providerfailed')) {
+      return 'تعذر استخدام مفتاح الأمان العتادي بالهاتف. تم تفعيل نظام التخزين المشفر البديل تلقائياً، يرجى إعادة المحاولة الآن.';
+    }
+    if (errStr.contains('timeout') ||
+        errStr.contains('connectionerror') ||
+        errStr.contains('network') ||
+        errStr.contains('socketexception') ||
+        errStr.contains('connection refused')) {
+      return 'تعذر الاتصال بخادم المنظومة. يرجى التحقق من اتصال الإنترنت أو عنوان الخادم والمحاولة مرة أخرى.';
+    }
+    if (errStr.contains('401') ||
+        errStr.contains('pairing code') ||
+        errStr.contains('غير صالح') ||
+        errStr.contains('منتهي') ||
+        errStr.contains('not found')) {
+      return 'كود الربط أو رمز QR غير صالح أو منتهي الصلاحية. يرجى مراجعة إدارة الصيدلية.';
+    }
+
+    var clean = error.toString().replaceFirst('Exception: ', '').trim();
+    if (clean.length > 150 ||
+        clean.contains('PlatformException') ||
+        clean.contains('at android.') ||
+        clean.contains('SourceFile')) {
+      return 'تعذر إتمام عملية الربط بشكل مؤقت. يرجى المحاولة مرة أخرى أو التأكد من سلامة الرابط.';
+    }
+    return clean;
   }
 
   Future<void> _handlePairing(String rawInput) async {
@@ -74,12 +108,21 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+          ),
           title: Row(
             children: const [
-              Icon(Icons.check_circle_rounded, color: Color(0xFF10B981), size: 28),
+              Icon(
+                Icons.check_circle_rounded,
+                color: Color(0xFF10B981),
+                size: 28,
+              ),
               SizedBox(width: 8),
-              Text('تم ربط الجهاز بنجاح', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
+              Text(
+                'تم ربط الجهاز بنجاح',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+              ),
             ],
           ),
           content: Column(
@@ -104,24 +147,41 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                   children: [
                     Text(
                       company.name,
-                      style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Color(0xFF065F46)),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: 16,
+                        color: Color(0xFF065F46),
+                      ),
                     ),
                     const SizedBox(height: 4),
                     Text(
                       'كود المؤسسة: ${company.code}',
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF047857)),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                        color: Color(0xFF047857),
+                      ),
                     ),
-                    if (company.subdomain != null && company.subdomain!.isNotEmpty)
+                    if (company.subdomain != null &&
+                        company.subdomain!.isNotEmpty)
                       Text(
                         'النطاق: ${company.subdomain}',
-                        style: const TextStyle(fontSize: 11, color: Color(0xFF047857)),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF047857),
+                        ),
                       ),
-                    if (company.apiBaseUrl != null && company.apiBaseUrl!.isNotEmpty)
+                    if (company.apiBaseUrl != null &&
+                        company.apiBaseUrl!.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 3.0),
                         child: Text(
                           'الخادم / VPS: ${company.apiBaseUrl}',
-                          style: const TextStyle(fontSize: 10.5, color: Color(0xFF065F46), fontWeight: FontWeight.bold),
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            color: Color(0xFF065F46),
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                       ),
                   ],
@@ -130,7 +190,11 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
               const SizedBox(height: 12),
               const Text(
                 'سيتم فتح بوابة تسجيل الدخول المعتمدة الآن، ولن تحتاج لإعادة مسح الرمز مرة أخرى على هذا الجهاز.',
-                style: TextStyle(fontSize: 12, color: Color(0xFF4B5563), height: 1.4),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Color(0xFF4B5563),
+                  height: 1.4,
+                ),
               ),
             ],
           ),
@@ -143,9 +207,14 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFF0D9488),
                 foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
               ),
-              child: const Text('دخول المنظومة الآن', style: TextStyle(fontWeight: FontWeight.bold)),
+              child: const Text(
+                'دخول المنظومة الآن',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -153,7 +222,7 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
     } catch (e) {
       if (!mounted) return;
       HapticFeedback.vibrate();
-      final cleanErr = e.toString().replaceFirst('Exception: ', '').trim();
+      final cleanErr = _sanitizeErrorMessage(e);
       setState(() {
         _errorMessage = cleanErr;
         _isLoading = false;
@@ -177,7 +246,9 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
-      backgroundColor: isDark ? AppColors.darkBackground : const Color(0xFFF8FAFC),
+      backgroundColor: isDark
+          ? AppColors.darkBackground
+          : const Color(0xFFF8FAFC),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
@@ -191,7 +262,10 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
           indicatorColor: AppColors.primary,
           labelColor: AppColors.primary,
           unselectedLabelColor: Colors.grey,
-          labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+          labelStyle: const TextStyle(
+            fontWeight: FontWeight.bold,
+            fontSize: 13,
+          ),
           tabs: const [
             Tab(icon: Icon(Icons.qr_code_scanner_rounded), text: 'مسح رمز QR'),
             Tab(icon: Icon(Icons.pin_rounded), text: 'إدخال كود الربط'),
@@ -209,7 +283,9 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                 color: isDark ? AppColors.darkSurface : Colors.white,
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+                  color: isDark
+                      ? AppColors.darkBorder
+                      : const Color(0xFFE2E8F0),
                 ),
               ),
               child: Row(
@@ -221,7 +297,10 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                       color: AppColors.primary.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    child: const Icon(Icons.phonelink_setup_rounded, color: AppColors.primary),
+                    child: const Icon(
+                      Icons.phonelink_setup_rounded,
+                      color: AppColors.primary,
+                    ),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
@@ -230,11 +309,17 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                       children: [
                         const Text(
                           'ربط الجهاز بالصيدلية لمرة واحدة فقط',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
                         ),
                         Text(
                           'احصل على رمز الـ QR أو الكود المختصر من إدارة الصيدلية أو صفحة المطور.',
-                          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Colors.grey.shade600,
+                          ),
                         ),
                       ],
                     ),
@@ -246,7 +331,10 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
             if (_errorMessage != null)
               Container(
                 margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 decoration: BoxDecoration(
                   color: const Color(0xFFFEE2E2),
                   borderRadius: BorderRadius.circular(12),
@@ -254,13 +342,31 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.error_outline_rounded, color: Color(0xFFDC2626), size: 20),
+                    const Icon(
+                      Icons.error_outline_rounded,
+                      color: Color(0xFFDC2626),
+                      size: 20,
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         _errorMessage!,
-                        style: const TextStyle(color: Color(0xFF991B1B), fontSize: 12, fontWeight: FontWeight.bold),
+                        style: const TextStyle(
+                          color: Color(0xFF991B1B),
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: Color(0xFFDC2626),
+                      ),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () => setState(() => _errorMessage = null),
                     ),
                   ],
                 ),
@@ -326,7 +432,11 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                         SizedBox(height: 12),
                         Text(
                           'جارٍ التحقق وربط الجهاز بالمنظومة...',
-                          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                          ),
                         ),
                       ],
                     ),
@@ -400,8 +510,15 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
             ),
             decoration: InputDecoration(
               hintText: 'مثال: AMAL-9421 أو رابط الربط',
-              hintStyle: const TextStyle(fontSize: 13, letterSpacing: 0, fontFamily: 'sans-serif'),
-              prefixIcon: const Icon(Icons.key_rounded, color: AppColors.primary),
+              hintStyle: const TextStyle(
+                fontSize: 13,
+                letterSpacing: 0,
+                fontFamily: 'sans-serif',
+              ),
+              prefixIcon: const Icon(
+                Icons.key_rounded,
+                color: AppColors.primary,
+              ),
               suffixIcon: IconButton(
                 icon: const Icon(Icons.paste_rounded, size: 20),
                 tooltip: 'لصق من الحافظة',
@@ -416,7 +533,11 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
               fillColor: isDark ? Colors.black26 : Colors.white,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1)),
+                borderSide: BorderSide(
+                  color: isDark
+                      ? AppColors.darkBorder
+                      : const Color(0xFFCBD5E1),
+                ),
               ),
             ),
           ),
@@ -428,7 +549,9 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
             child: Row(
               children: [
                 Icon(
-                  _showAdvancedUrl ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                  _showAdvancedUrl
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
                   size: 18,
                   color: AppColors.primary,
                 ),
@@ -450,11 +573,22 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
             TextField(
               controller: _customUrlController,
               keyboardType: TextInputType.url,
-              style: const TextStyle(fontSize: 13, fontFamily: 'monospace', fontWeight: FontWeight.w600),
+              style: const TextStyle(
+                fontSize: 13,
+                fontFamily: 'monospace',
+                fontWeight: FontWeight.w600,
+              ),
               decoration: InputDecoration(
                 hintText: 'مثال: https://169-58-214-20.sslip.io أو عنوان IP',
-                hintStyle: const TextStyle(fontSize: 11.5, fontFamily: 'sans-serif'),
-                prefixIcon: const Icon(Icons.dns_rounded, size: 20, color: AppColors.primary),
+                hintStyle: const TextStyle(
+                  fontSize: 11.5,
+                  fontFamily: 'sans-serif',
+                ),
+                prefixIcon: const Icon(
+                  Icons.dns_rounded,
+                  size: 20,
+                  color: AppColors.primary,
+                ),
                 suffixIcon: IconButton(
                   icon: const Icon(Icons.paste_rounded, size: 18),
                   tooltip: 'لصق عنوان السيرفر',
@@ -468,10 +602,17 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                 filled: true,
                 fillColor: isDark ? Colors.black26 : Colors.white,
                 helperText: 'اتركه فارغاً للاستخدام على السيرفر الافتراضي، أو اكتب رابط الـ VPS الخاص بالشركة.',
-                helperStyle: TextStyle(fontSize: 10.5, color: isDark ? Colors.white54 : const Color(0xFF64748B)),
+                helperStyle: TextStyle(
+                  fontSize: 10.5,
+                  color: isDark ? Colors.white54 : const Color(0xFF64748B),
+                ),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1)),
+                  borderSide: BorderSide(
+                    color: isDark
+                        ? AppColors.darkBorder
+                        : const Color(0xFFCBD5E1),
+                  ),
                 ),
               ),
             ),
@@ -488,7 +629,10 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
                   : () {
                       final input = _codeController.text.trim();
                       if (input.isEmpty) {
-                        setState(() => _errorMessage = 'يرجى إدخال كود الربط أو لصق الرابط');
+                        setState(
+                          () => _errorMessage =
+                              'يرجى إدخال كود الربط أو لصق الرابط',
+                        );
                         return;
                       }
                       _handlePairing(input);
@@ -496,19 +640,29 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen> wit
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primary,
                 foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
                 elevation: 2,
               ),
               icon: _isLoading
                   ? const SizedBox(
                       width: 20,
                       height: 20,
-                      child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2.5,
+                      ),
                     )
                   : const Icon(Icons.link_rounded),
               label: Text(
-                _isLoading ? 'جارٍ التحقق والربط...' : 'تحقق وربط الجهاز بالصيدلية',
-                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                _isLoading
+                    ? 'جارٍ التحقق والربط...'
+                    : 'تحقق وربط الجهاز بالصيدلية',
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
               ),
             ),
           ),

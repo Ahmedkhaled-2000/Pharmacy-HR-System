@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { getRealTodayStr } from '../../utils/timeEngine';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { shouldRouteDirectToAdmin, isBranchWithoutManager } from '../../utils/jobsHelper';
-import { useUI } from '../../context/UIContext';
 import { dispatchEmployeeRequest } from '../../utils/requestSubmissionHelper';
 import { getActivePayrollMonth, getCycleDateRange, isDateInCycleRange } from '../../utils/periodEngine';
 
@@ -14,7 +13,6 @@ export default function EmployeePermissionsModule({
   showToast,
   selectedBranchId
 }) {
-  const { showConfirm } = useUI();
   const [isMobileScreen, setIsMobileScreen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= 768 : false));
   React.useEffect(() => {
     const handleResize = () => setIsMobileScreen(window.innerWidth <= 768);
@@ -29,10 +27,20 @@ export default function EmployeePermissionsModule({
   const [reason, setReason] = useState('');
   const [showForm, setShowForm] = useState(false);
 
-  const activeCycleMonth = getActivePayrollMonth(state?.orgSettings || {});
+  const permPolicy = state.permissionPolicy || state.orgSettings?.permissionPolicy || { maxHoursPerPermission: 2, maxPermissionsPerMonth: 2 };
+  const maxHours = parseFloat(permPolicy.maxHoursPerPermission) || 2;
+  const maxMonthlyCount = parseInt(permPolicy.maxPermissionsPerMonth, 10) || 2;
+
+  const effectiveCycleOrgSettings = React.useMemo(() => ({
+    ...(state?.orgSettings || {}),
+    ...(permPolicy.cycleStartDay ? { payrollPayoutStartDay: parseInt(permPolicy.cycleStartDay, 10) } : {}),
+    ...(permPolicy.cycleEndDay ? { payrollPayoutEndDay: parseInt(permPolicy.cycleEndDay, 10) } : {})
+  }), [state?.orgSettings, permPolicy.cycleStartDay, permPolicy.cycleEndDay]);
+
+  const activeCycleMonth = getActivePayrollMonth(effectiveCycleOrgSettings);
   const cycleRange = React.useMemo(() => {
-    return getCycleDateRange(activeCycleMonth, state?.orgSettings || {});
-  }, [activeCycleMonth, state?.orgSettings]);
+    return getCycleDateRange(activeCycleMonth, effectiveCycleOrgSettings);
+  }, [activeCycleMonth, effectiveCycleOrgSettings]);
 
   const empIdStr = String(emp?.id || '').trim();
   const empCodeStr = String(emp?.code || '').trim();
@@ -69,7 +77,7 @@ export default function EmployeePermissionsModule({
       );
     };
 
-    const allPerms = [...(state.requests || []), ...(state.permissionRequests || [])];
+    const allPerms = [...(state.requests || []), ...(state.permissionRequests || []), ...(state.permissions || [])];
     allPerms.forEach((r) => {
       if (!r || !isPermType(r) || !isEmpMatch(r)) return;
       const rId = String(r.id || `${r.date || ''}_${r.startTime || ''}_${r.endTime || ''}`);
@@ -77,21 +85,23 @@ export default function EmployeePermissionsModule({
         map.set(rId, { ...r });
       } else {
         const existing = map.get(rId);
-        const isApproved = r.status === 'approved' || r.adminApproved || existing.status === 'approved' || existing.adminApproved;
-        const isRejected = !isApproved && (r.status === 'rejected' || existing.status === 'rejected');
+        const isCancelled = Boolean(r.isCancelled || r.status === 'cancelled' || existing.isCancelled || existing.status === 'cancelled');
+        const isRejected = !isCancelled && (r.status === 'rejected' || r.isRejected || existing.status === 'rejected' || existing.isRejected);
+        const isApproved = !isCancelled && !isRejected && (r.status === 'approved' || r.adminApproved || existing.status === 'approved' || existing.adminApproved);
         const isBranchApproved = Boolean(r.branchApproved || existing.branchApproved || r.branchDecision === 'approved' || existing.branchDecision === 'approved');
         const isBranchRejected = Boolean(r.branchRejected || existing.branchRejected || r.branchDecision === 'rejected' || existing.branchDecision === 'rejected');
         
         let finalStatus = existing.status || r.status || 'pending';
-        if (isApproved) finalStatus = 'approved';
+        if (isCancelled) finalStatus = 'cancelled';
+        else if (isApproved) finalStatus = 'approved';
         else if (isRejected) finalStatus = 'rejected';
         else if (isBranchApproved || r.status === 'pending_admin' || existing.status === 'pending_admin') finalStatus = 'pending_admin';
-        else if (r.status === 'cancelled' || existing.status === 'cancelled') finalStatus = 'cancelled';
 
         map.set(rId, {
           ...existing,
           ...r,
           status: finalStatus,
+          isCancelled,
           adminApproved: isApproved,
           branchApproved: isBranchApproved,
           branchRejected: isBranchRejected
@@ -110,7 +120,7 @@ export default function EmployeePermissionsModule({
       };
       return getT(b) - getT(a);
     });
-  }, [state.requests, state.permissionRequests, empIdStr, empCodeStr, empUserStr]);
+  }, [state.requests, state.permissionRequests, state.permissions, empIdStr, empCodeStr, empUserStr]);
 
   // Calculate duration in minutes/hours
   const calcDuration = () => {
@@ -131,14 +141,17 @@ export default function EmployeePermissionsModule({
 
   const durationObj = calcDuration();
 
-  const permPolicy = state.permissionPolicy || { maxHoursPerPermission: 2, maxPermissionsPerMonth: 2 };
-  const maxHours = parseFloat(permPolicy.maxHoursPerPermission) || 2;
-  const maxMonthlyCount = parseInt(permPolicy.maxPermissionsPerMonth, 10) || 2;
+  // احتساب كافة الأذونات العادية النشطة (المعتمدة + قيد الانتظار) داخل دورة الشهر السارية
+  const isActiveQuotaPermission = (r) => {
+    if (!r || r.isExceptional === true) return false;
+    const s = String(r.status || 'pending').toLowerCase().trim();
+    if (s === 'rejected' || s === 'cancelled' || s === 'waived' || r.isRejected === true || r.isCancelled === true) {
+      return false;
+    }
+    return isDateInCycleRange(r.date || r.startDate || r.createdAt, cycleRange);
+  };
 
-  // Compute used permissions in the active cycle for this employee
-  const usedPermCount = employeePermRequests.filter(
-    (r) => r.status === 'approved' && isDateInCycleRange(r.date || r.createdAt, cycleRange)
-  ).length;
+  const usedPermCount = employeePermRequests.filter(isActiveQuotaPermission).length;
   const remainingPermCount = Math.max(0, maxMonthlyCount - usedPermCount);
 
   const handleSubmitPermission = async (e) => {
@@ -165,15 +178,19 @@ export default function EmployeePermissionsModule({
     }
 
     if (remainingPermCount <= 0) {
-      const isConfirmed = await showConfirm({
-        title: 'إرسال طلب إذن استثنائي',
-        message: `⚠️ تنبيه: لقد استنفذت الحد الشهري للأذونات المتاحة (${maxMonthlyCount} أذونات لشهر ${cycleRange?.label || cycleRange?.monthStr || new Date().toISOString().slice(0, 7)}).\nهل ترغب في إرسال الطلب كطلب استثنائي يحتاج موافقة الإدارة العليا؟`,
-        confirmText: 'إرسال كطلب استثنائي',
-        cancelText: 'إلغاء وتراجع',
-        type: 'warning',
-        icon: '⏰'
-      });
-      if (!isConfirmed) return;
+      showToast(`⛔ لقد استنفدت الحد الأقصى المسموح به للأذونات (${maxMonthlyCount} أذونات) في هذه الدورة (${cycleRange.startDate} إلى ${cycleRange.endDate}). لإصدار إذن استثنائي يرجى الرجوع إلى مدير الفرع أو الإدارة العليا.`);
+      return;
+    }
+
+    const hasSameDayActivePerm = employeePermRequests.some((r) => {
+      if (!r || r.isExceptional === true) return false;
+      const s = String(r.status || 'pending').toLowerCase().trim();
+      if (s === 'rejected' || s === 'cancelled' || s === 'waived' || r.isRejected === true || r.isCancelled === true) return false;
+      return String(r.date || r.startDate || '').slice(0, 10) === date;
+    });
+    if (hasSameDayActivePerm) {
+      showToast(`⚠️ يوجد بالفعل إذن نشط مسجل لك بتاريخ ${date}. لا يمكن تقديم أكثر من إذن في نفس اليوم.`);
+      return;
     }
 
     const reqBranchId = selectedBranchId || emp.branchesDetails?.[0]?.branchId || emp.branchId;
@@ -196,7 +213,7 @@ export default function EmployeePermissionsModule({
       durationMinutes: durationObj.minutes,
       durationText: durationObj.text,
       reason: reason.trim(),
-      isExceptional: remainingPermCount <= 0,
+      isExceptional: false,
       targetApproval,
       isDirectToAdmin: isDirectAdmin,
       branchNotRequired: isDirectAdmin,
@@ -264,10 +281,20 @@ export default function EmployeePermissionsModule({
 
         <button
           className="btn btn-start"
-          onClick={() => setShowForm(!showForm)}
-          style={{ fontSize: '13px', padding: '7px 16px' }}
+          onClick={() => {
+            if (!showForm && remainingPermCount <= 0) {
+              showToast(`⛔ لقد استنفدت الحد الأقصى (${maxMonthlyCount} أذونات) في هذه الدورة. لإصدار إذن استثنائي يرجى الرجوع إلى مدير الفرع أو الإدارة العليا.`);
+              return;
+            }
+            setShowForm(!showForm);
+          }}
+          style={{
+            fontSize: '13px',
+            padding: '7px 16px',
+            opacity: (!showForm && remainingPermCount <= 0) ? 0.65 : 1
+          }}
         >
-          {showForm ? '✕ إغلاق النموذج' : '+ تقديم طلب إذن جديد'}
+          {showForm ? '✕ إغلاق النموذج' : (remainingPermCount <= 0 ? '🔒 استنفدت رصيد الدورة' : '+ تقديم طلب إذن جديد')}
         </button>
       </div>
 
@@ -291,7 +318,7 @@ export default function EmployeePermissionsModule({
               ضوابط وسياسة الأذونات الشهرية المعتمدة
             </div>
             <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
-              الحد الأقصى للإذن الواحد: <strong>{maxHours} ساعة</strong> · الحد الأقصى شهرياً: <strong>{maxMonthlyCount} مرات</strong>
+              الحد الأقصى للإذن الواحد: <strong>{maxHours} ساعة</strong> · الحد الأقصى بالدورة ({cycleRange.startDate} ➔ {cycleRange.endDate}): <strong>{maxMonthlyCount} مرات</strong>
             </div>
           </div>
         </div>
@@ -304,9 +331,24 @@ export default function EmployeePermissionsModule({
           fontWeight: '800',
           fontSize: '12px'
         }}>
-          الرصيد المتاح لك هذا الشهر: {remainingPermCount} من {maxMonthlyCount} أذونات
+          الرصيد المتاح لك هذه الدورة: {remainingPermCount} من {maxMonthlyCount} أذونات
         </div>
       </div>
+
+      {remainingPermCount <= 0 && (
+        <div style={{
+          marginTop: '10px',
+          padding: '10px 14px',
+          borderRadius: '10px',
+          background: 'rgba(239, 68, 68, 0.08)',
+          border: '1px solid rgba(239, 68, 68, 0.3)',
+          color: '#b91c1c',
+          fontSize: '12.5px',
+          fontWeight: 700
+        }}>
+          ⛔ لقد استهلكت كامل رصيدك ({usedPermCount} من {maxMonthlyCount} أذونات) في الدورة الحالية. إصدار أي إذن استثنائي متاح حصراً عبر مدير الفرع أو الإدارة العليا.
+        </div>
+      )}
 
       {showForm && (
         <form onSubmit={handleSubmitPermission} className="card settings-card fade-in" style={{ padding: '16px', background: 'var(--surface-muted)', border: '1px solid var(--primary-tint)', marginTop: '16px', marginBottom: '20px' }}>
@@ -437,7 +479,9 @@ export default function EmployeePermissionsModule({
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
                   <div>
-                    {(r.status === 'approved' || r.adminApproved) ? (
+                    {(r.status === 'cancelled' || r.isCancelled) ? (
+                      <span className="badge danger" style={{ fontSize: '11px' }}>🚫 ملغى (تخصم الساعات)</span>
+                    ) : (r.status === 'approved' || r.adminApproved) ? (
                       <span className="badge success" style={{ fontSize: '11px' }}>🟢 محتسبة كاملة (لا خصم)</span>
                     ) : r.status === 'rejected' ? (
                       <span className="badge danger" style={{ fontSize: '11px' }}>🔴 غير معتمد (تخصم الساعات)</span>
@@ -446,9 +490,10 @@ export default function EmployeePermissionsModule({
                     )}
                   </div>
                   <div>
-                    {(r.status === 'approved' || r.adminApproved) && <span className="badge success" style={{ fontSize: '11px' }}>✅ معتمد</span>}
-                    {r.status === 'rejected' && <span className="badge danger" style={{ fontSize: '11px' }}>❌ مرفوض</span>}
-                    {r.status !== 'approved' && !r.adminApproved && r.status !== 'rejected' && (
+                    {(r.status === 'cancelled' || r.isCancelled) && <span className="badge danger" style={{ fontSize: '11px' }}>🚫 ملغى من الإدارة</span>}
+                    {!(r.status === 'cancelled' || r.isCancelled) && (r.status === 'approved' || r.adminApproved) && <span className="badge success" style={{ fontSize: '11px' }}>✅ معتمد</span>}
+                    {!(r.status === 'cancelled' || r.isCancelled) && r.status === 'rejected' && <span className="badge danger" style={{ fontSize: '11px' }}>❌ مرفوض</span>}
+                    {!(r.status === 'cancelled' || r.isCancelled) && r.status !== 'approved' && !r.adminApproved && r.status !== 'rejected' && (
                       (r.branchApproved || r.branchApprovalStatus === 'approved' || r.branchDecision === 'approved') ? (
                         <span className="badge info" style={{ fontSize: '11px', background: '#dbeafe', color: '#1e40af' }}>🟡 موافقة الفرع (بانتظار الإدارة)</span>
                       ) : (r.branchRejected || r.branchApprovalStatus === 'rejected' || r.managerStatus === 'rejected' || r.branchDecision === 'rejected' || (r.branchApproved === false && r.branchDecision)) ? (
@@ -505,7 +550,9 @@ export default function EmployeePermissionsModule({
                     <td style={{ fontWeight: 'bold' }}>{r.startTime} ➔ {r.endTime}</td>
                     <td>{r.durationText || `${r.durationMinutes} دقيقة`}</td>
                     <td>
-                      {(r.status === 'approved' || r.adminApproved) ? (
+                      {(r.status === 'cancelled' || r.isCancelled) ? (
+                        <span className="badge danger">🚫 ملغى (تخصم الساعات)</span>
+                      ) : (r.status === 'approved' || r.adminApproved) ? (
                         <span className="badge success">🟢 محتسبة وردية كاملة (لا خصم)</span>
                       ) : r.status === 'rejected' ? (
                         <span className="badge danger">🔴 غير معتمد (تخصم الساعات)</span>
@@ -514,9 +561,10 @@ export default function EmployeePermissionsModule({
                       )}
                     </td>
                     <td>
-                      {(r.status === 'approved' || r.adminApproved) && <span className="badge success">✅ معتمد</span>}
-                      {r.status === 'rejected' && <span className="badge danger">❌ مرفوض</span>}
-                      {r.status !== 'approved' && !r.adminApproved && r.status !== 'rejected' && (
+                      {(r.status === 'cancelled' || r.isCancelled) && <span className="badge danger">🚫 ملغى من الإدارة</span>}
+                      {!(r.status === 'cancelled' || r.isCancelled) && (r.status === 'approved' || r.adminApproved) && <span className="badge success">✅ معتمد</span>}
+                      {!(r.status === 'cancelled' || r.isCancelled) && r.status === 'rejected' && <span className="badge danger">❌ مرفوض</span>}
+                      {!(r.status === 'cancelled' || r.isCancelled) && r.status !== 'approved' && !r.adminApproved && r.status !== 'rejected' && (
                         (r.branchApproved || r.branchApprovalStatus === 'approved' || r.branchDecision === 'approved') ? (
                           <span className="badge info" style={{ background: '#dbeafe', color: '#1e40af' }}>🟡 موافقة الفرع (بانتظار الإدارة)</span>
                         ) : (r.branchRejected || r.branchApprovalStatus === 'rejected' || r.managerStatus === 'rejected' || r.branchDecision === 'rejected' || (r.branchApproved === false && r.branchDecision)) ? (

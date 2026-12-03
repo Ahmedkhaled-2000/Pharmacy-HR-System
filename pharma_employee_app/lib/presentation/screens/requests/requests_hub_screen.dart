@@ -3,8 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/mobile_permission_service.dart';
 import '../../../data/models/request_models.dart';
+import '../../providers/employee_data_provider.dart';
 import '../../providers/requests_provider.dart';
+import '../../widgets/dialogs/access_denied_dialog.dart';
 import 'leave_request_form.dart';
 import 'permission_form.dart';
 import 'loan_request_form.dart';
@@ -77,7 +80,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openModal(const LeaveRequestFormModal());
+                  _openModal(
+                    const LeaveRequestFormModal(),
+                    requestKey: 'leaves',
+                  );
                 },
               ),
               ListTile(
@@ -95,7 +101,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openModal(const PermissionFormModal());
+                  _openModal(
+                    const PermissionFormModal(),
+                    requestKey: 'permissions',
+                  );
                 },
               ),
               ListTile(
@@ -113,7 +122,7 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openModal(const LoanRequestFormModal());
+                  _openModal(const LoanRequestFormModal(), requestKey: 'loans');
                 },
               ),
               ListTile(
@@ -131,7 +140,7 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openModal(const ShiftSwapFormModal());
+                  _openModal(const ShiftSwapFormModal(), requestKey: 'swaps');
                 },
               ),
               ListTile(
@@ -149,7 +158,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openModal(const MissedPunchFormModal());
+                  _openModal(
+                    const MissedPunchFormModal(),
+                    requestKey: 'missedPunches',
+                  );
                 },
               ),
               ListTile(
@@ -167,7 +179,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _openModal(const ResignationFormModal());
+                  _openModal(
+                    const ResignationFormModal(),
+                    requestKey: 'resignations',
+                  );
                 },
               ),
             ],
@@ -177,7 +192,20 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
     );
   }
 
-  void _openModal(Widget modal) {
+  void _openModal(Widget modal, {String? requestKey}) {
+    if (requestKey != null) {
+      final empState = ref.read(employeeDataProvider);
+      final user = empState.snapshot?.user;
+      final orgSettings = empState.snapshot?.orgSettings;
+      if (!MobilePermissionService.canAccess(
+        requestKey,
+        user: user,
+        orgSettings: orgSettings,
+      )) {
+        AccessDeniedDialog.show(context, screenKey: requestKey);
+        return;
+      }
+    }
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,

@@ -122,6 +122,25 @@ export async function dispatchEmployeeRequest({
       console.log('✅ [Dispatch] تم استلام وحفظ الطلب ذرياً في السيرفر السحابي:', request.id);
     }
   } catch (err) {
+    if (err?.isClientRejection || err?.status === 403 || err?.status === 422) {
+      // رفض منطقي صارم من السيرفر (مثل استنفاد الرصيد أو عدم الصلاحية): تراجع فوري عن الإضافة المتفائلة
+      if (typeof setState === 'function') {
+        setState(state);
+      }
+      try {
+        broadcastStateChange(state);
+      } catch {}
+      if (typeof showToast === 'function') {
+        showToast(`⛔ ${err.message}`);
+      }
+      return {
+        success: false,
+        rejectedByServer: true,
+        status: err.status,
+        code: err.code,
+        error: err.message
+      };
+    }
     console.warn('⚠️ [Dispatch] تعثر الإرسال الذري السريع، سيتم الاعتماد على طابور الإرسال التزايدي:', err.message);
   }
 

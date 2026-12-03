@@ -1,5 +1,5 @@
 import { getCycleDateRange } from '../../utils/periodEngine';
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   DEFAULT_LATE_PENALTY_POLICY,
   getEffectiveLatePolicy,
@@ -15,6 +15,131 @@ import { getBranchIdentifiers, isEmployeeInBranch } from '../../utils/disciplina
 import { useUI } from '../../context/UIContext';
 import { notifyOnPenaltyApplied } from '../../utils/gmailService';
 import { canUserModifyOrExemptPenalties } from '../../utils/permissionUtils';
+import {
+  nextDecisionRevision,
+  buildWaivedIncidentFields,
+  buildActiveIncidentFields,
+  buildWaivedShiftFields,
+  buildActiveShiftFields
+} from '../../utils/penaltyDecisionHelpers';
+
+/**
+ * تصنيف موحد لحالة واقعة التأخير ومصدر قرارها للعرض والفلترة والتدقيق
+ * يمنع الخلط بين الإلغاء الإداري وبين إعادة التفعيل أو التعديل الإداري النشط
+ */
+function classifyLateIncidentDisplay(inc) {
+  if (!inc) {
+    return {
+      isPerm: false,
+      isSysGrace: false,
+      isAdminWaived: false,
+      isAdminModifiedOrReactivated: false,
+      isActiveDeduction: false,
+      modifierName: 'الإدارة'
+    };
+  }
+
+  const isPerm = Boolean(
+    inc.waiverSource === 'system_permission' ||
+    inc.status === 'approved_permission_exempt'
+  );
+
+  const isActuallyCancelled = Boolean(
+    inc.status === 'cancelled' ||
+    inc.isCancelled === true ||
+    inc.waived === true
+  );
+
+  const isSysGrace = Boolean(
+    !isPerm &&
+    !isActuallyCancelled &&
+    (
+      inc.waiverSource === 'system_policy' ||
+      inc.waiverType === 'system' ||
+      (
+        inc.actionType === 'grace' &&
+        (parseFloat(inc.deductionMinutes) || 0) === 0 &&
+        inc.waiverType !== 'admin' &&
+        inc.waiverSource !== 'admin_manual_override' &&
+        inc.waiverSource !== 'admin_objection_approval'
+      )
+    )
+  );
+
+  const hasUnresolvedAdminWaiverTag = Boolean(
+    !inc.isReactivated &&
+    inc.status !== 'approved' &&
+    inc.status !== 'modified' &&
+    (
+      inc.waiverType === 'admin' ||
+      inc.waiverSource === 'admin_manual_override' ||
+      inc.waiverSource === 'admin_objection_approval'
+    )
+  );
+
+  const isAdminWaived = Boolean(
+    !isPerm &&
+    !isSysGrace &&
+    (isActuallyCancelled || hasUnresolvedAdminWaiverTag)
+  );
+
+  const isAdminModifiedOrReactivated = Boolean(
+    !isPerm &&
+    !isSysGrace &&
+    !isAdminWaived &&
+    (
+      inc.isReactivated === true ||
+      inc.status === 'modified' ||
+      inc.isManualOverride === true ||
+      inc.decisionSource === 'admin_manual' ||
+      inc.decisionSource === 'admin_reactivated' ||
+      Boolean(inc.modifiedBy)
+    )
+  );
+
+  const isActiveDeduction = Boolean(
+    !isPerm &&
+    !isSysGrace &&
+    !isAdminWaived &&
+    (parseFloat(inc.deductionMinutes) > 0 || parseFloat(inc.penaltyAmount) > 0)
+  );
+
+  const modifierObj = inc.modifiedBy || inc.cancelledBy;
+  const modifierName = modifierObj
+    ? (typeof modifierObj === 'object' ? modifierObj.userName || modifierObj.name || 'الإدارة العليا' : modifierObj)
+    : 'الإدارة العليا';
+
+  return {
+    isPerm,
+    isSysGrace,
+    isAdminWaived,
+    isAdminModifiedOrReactivated,
+    isActiveDeduction,
+    modifierName
+  };
+}
+
+function buildIncidentLookupMap(incidents = []) {
+  const map = new Map();
+  (incidents || []).forEach((item) => {
+    if (!item) return;
+    if (item.id) map.set(String(item.id), item);
+    if (item.shiftId) map.set(`shift_${item.shiftId}`, item);
+    if (item.employeeId && item.date) map.set(`${item.employeeId}_${item.date}`, item);
+    if (item.employeeCode && item.date) map.set(`${item.employeeCode}_${item.date}`, item);
+  });
+  return map;
+}
+
+function findIncidentInLookupMap(map, item) {
+  if (!map || !item) return undefined;
+  return (
+    (item.id && map.get(String(item.id))) ||
+    (item.shiftId && map.get(`shift_${item.shiftId}`)) ||
+    (item.employeeId && item.date && map.get(`${item.employeeId}_${item.date}`)) ||
+    (item.employeeCode && item.date && map.get(`${item.employeeCode}_${item.date}`))
+  );
+}
 
 export default function LatePenaltyPolicyModule({
   state,
@@ -71,16 +196,27 @@ export default function LatePenaltyPolicyModule({
   const [subTab, setSubTab] = useState('review');
 
   // Filters State with strict role-based initial values
-  const [filterBranch, setFilterBranch] = useState(currentBranchId || '');
+  const [filterBranch, setFilterBranch] = useState(isBranchManager ? (currentBranchId || '') : '');
   const [filterEmpId, setFilterEmpId] = useState(isEmployee ? (currentEmpId || '') : '');
   const [filterTier, setFilterTier] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all');
+  const [filterDecisionSource, setFilterDecisionSource] = useState('all');
+  const [selectedIncidentAudit, setSelectedIncidentAudit] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [isPendingCycleTransition, startCycleTransition] = React.useTransition();
+  const cycleCalculationCacheRef = useRef(new Map());
   const [selectedCycleMonth, setSelectedCycleMonth] = useState(() => {
     if (monthPicker) return monthPicker;
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   });
+
+  // Sync selectedCycleMonth with monthPicker prop whenever monthPicker changes in parent header
+  useEffect(() => {
+    if (monthPicker && monthPicker !== selectedCycleMonth) {
+      startCycleTransition(() => setSelectedCycleMonth(monthPicker));
+    }
+  }, [monthPicker]);
 
   const effectiveCycleRange = useMemo(() => {
     return getCycleDateRange(selectedCycleMonth, state.orgSettings);
@@ -121,13 +257,14 @@ export default function LatePenaltyPolicyModule({
   // Close modal on Escape key
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && selectedIncidentForEdit) {
-        setSelectedIncidentForEdit(null);
+      if (e.key === 'Escape') {
+        if (selectedIncidentForEdit) setSelectedIncidentForEdit(null);
+        if (selectedIncidentAudit) setSelectedIncidentAudit(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedIncidentForEdit]);
+  }, [selectedIncidentForEdit, selectedIncidentAudit]);
 
   // Policy Editor State
   const effectivePolicy = useMemo(() => getEffectiveLatePolicy(state), [state.latePenaltyPolicy, state.bylaws, state.orgSettings]);
@@ -138,40 +275,108 @@ export default function LatePenaltyPolicyModule({
     setPolicyDraft(JSON.parse(JSON.stringify(effectivePolicy)));
   }, [effectivePolicy]);
 
-  // Target Employees based on strictly scoped role
-  const targetEmployees = useMemo(() => {
+  // Active Branch Identifiers for robust multi-field branch matching (id, code, branchCode, name)
+  const activeBranchIdentifiers = useMemo(() => {
+    const targetB = isBranchManager ? (currentBranchId || filterBranch) : filterBranch;
+    if (!targetB) return null;
+    const bObj = (state.branches || []).find((b) =>
+      b && (
+        String(b.id) === String(targetB) ||
+        String(b.code) === String(targetB) ||
+        String(b.branchCode) === String(targetB) ||
+        String(b.name || '').trim().toLowerCase() === String(targetB).trim().toLowerCase()
+      )
+    );
+    return getBranchIdentifiers(bObj || { id: targetB }, state.branches || []);
+  }, [isBranchManager, currentBranchId, filterBranch, state.branches]);
+
+  const isIncidentBranchMatch = (incBranchId, incBranchName, bIdentifiers) => {
+    if (!bIdentifiers) return true;
+    if (incBranchId && (bIdentifiers.ids.has(String(incBranchId)) || bIdentifiers.codes.has(String(incBranchId)))) return true;
+    if (incBranchName && bIdentifiers.names.has(String(incBranchName).trim().toLowerCase())) return true;
+    return false;
+  };
+
+  // Selectable Employees for dropdown (strictly scoped by role and branch, NEVER collapsed by filterEmpId)
+  const selectableEmployees = useMemo(() => {
     let list = employees.filter(isEmployeeActive);
     if (isEmployee) {
       return loggedInEmp ? [loggedInEmp] : [];
     }
-    if (isBranchManager) {
-      const bObj = (state.branches || []).find((b) =>
-        b && (
-          (currentBranchId && String(b.id) === String(currentBranchId)) ||
-          (currentBranchId && String(b.code) === String(currentBranchId)) ||
-          (currentBranchId && String(b.branchCode) === String(currentBranchId))
-        )
-      );
-      const branchIds = getBranchIdentifiers(bObj || { id: currentBranchId }, state.branches || []);
-      return list.filter((e) => isEmployeeInBranch(e, branchIds));
+    if (activeBranchIdentifiers) {
+      list = list.filter((e) => isEmployeeInBranch(e, activeBranchIdentifiers));
     }
-    // Admin
-    if (filterBranch) {
-      const bObj = (state.branches || []).find((b) =>
-        b && (
-          String(b.id) === String(filterBranch) ||
-          String(b.code) === String(filterBranch) ||
-          String(b.branchCode) === String(filterBranch)
-        )
-      );
-      const branchIds = getBranchIdentifiers(bObj || { id: filterBranch }, state.branches || []);
-      return list.filter((e) => isEmployeeInBranch(e, branchIds));
+    if (filterEmpId && !list.some((e) => String(e.id) === String(filterEmpId) || (e.code && String(e.code) === String(filterEmpId)))) {
+      const selectedInactive = employees.find((e) => String(e.id) === String(filterEmpId) || (e.code && String(e.code) === String(filterEmpId)));
+      if (selectedInactive && (!activeBranchIdentifiers || isEmployeeInBranch(selectedInactive, activeBranchIdentifiers))) {
+        list = [selectedInactive, ...list];
+      }
     }
     return list;
-  }, [employees, loggedInEmp, isEmployee, isBranchManager, currentBranchId, filterBranch]);
+  }, [employees, loggedInEmp, isEmployee, activeBranchIdentifiers, filterEmpId]);
+
+  // Target Employees for cycle calculation (optionally scoped to selected employee)
+  const targetEmployees = useMemo(() => {
+    if (isEmployee) {
+      return loggedInEmp ? [loggedInEmp] : [];
+    }
+    if (filterEmpId) {
+      const filtered = selectableEmployees.filter((e) => String(e.id) === String(filterEmpId) || (e.code && String(e.code) === String(filterEmpId)));
+      if (filtered.length > 0) return filtered;
+    }
+    return selectableEmployees;
+  }, [selectableEmployees, loggedInEmp, isEmployee, filterEmpId]);
+
+  // Signatures for atomic cache invalidation on penalty waiver / activation
+  const shiftsSignature = useMemo(() => {
+    const list = state.shifts || [];
+    let waived = 0, reactivated = 0, penaltySum = 0, lastMod = '';
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (s) {
+        if (s.latePenaltyExempt || s.latePenaltyWaived) waived++;
+        if (s.isReactivated) reactivated++;
+        if (s.penaltyAmount > 0) penaltySum += parseFloat(s.penaltyAmount) || 0;
+        if (s.updatedAt && s.updatedAt > lastMod) lastMod = s.updatedAt;
+        if (s.reactivatedAt && s.reactivatedAt > lastMod) lastMod = s.reactivatedAt;
+      }
+    }
+    return `${list.length}_${waived}_${reactivated}_${penaltySum.toFixed(1)}_${lastMod}`;
+  }, [state.shifts]);
+
+  const lateIncidentsSignature = useMemo(() => {
+    const list = state.lateIncidents || [];
+    let cancelled = 0, reactivated = 0, sum = 0, lastMod = '';
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (it) {
+        if (it.status === 'cancelled' || it.isCancelled || it.waived || it.actionType === 'grace') cancelled++;
+        else sum += (parseFloat(it.deductionMinutes) || 0) + (parseFloat(it.penaltyAmount) || 0);
+        if (it.isReactivated) reactivated++;
+        if (it.updatedAt && it.updatedAt > lastMod) lastMod = it.updatedAt;
+        if (it.waivedAt && it.waivedAt > lastMod) lastMod = it.waivedAt;
+        if (it.reactivatedAt && it.reactivatedAt > lastMod) lastMod = it.reactivatedAt;
+      }
+    }
+    return `${list.length}_${cancelled}_${reactivated}_${sum.toFixed(1)}_${lastMod}`;
+  }, [state.lateIncidents]);
 
   // Calculate & Synchronize all incidents for the active cycle with strict branch/employee scoping
   const allIncidents = useMemo(() => {
+    // ⚡ Fast Multi-Cycle LRU Cache Check
+    const shiftsCount = state.shifts?.length || 0;
+    const incidentsCount = state.lateIncidents?.length || 0;
+    const reqsCount = state.requests?.length || 0;
+    const empsCount = (state.employees || []).length;
+    const targetEmpsCount = (targetEmployees || []).length;
+    const cycleCacheKey = `${selectedCycleMonth}_${filterEmpId || 'all'}_${filterBranch || 'all'}_${shiftsSignature}_${lateIncidentsSignature}_${reqsCount}_${empsCount}_${targetEmpsCount}`;
+    if (cycleCalculationCacheRef.current.has(cycleCacheKey)) {
+      const cached = cycleCalculationCacheRef.current.get(cycleCacheKey);
+      if (Array.isArray(cached) && (cached.length > 0 || (shiftsCount === 0 && incidentsCount === 0))) {
+        return cached;
+      }
+    }
+
     const map = new Map();
 
     // خريطة لتسريع التحقق من الموظفين المعفيين (مواعيد متغيرة واحتساب الراتب بالساعات الفعلية)
@@ -186,12 +391,12 @@ export default function LatePenaltyPolicyModule({
       if (effectiveCycleFilter && !effectiveCycleFilter(inc.date)) return;
       if (isEmployee) {
         if (String(inc.employeeId) !== String(currentEmpId)) return;
-        if (filterBranch && String(inc.branchId) !== String(filterBranch)) return;
+        if (activeBranchIdentifiers && !isIncidentBranchMatch(inc.branchId, inc.branchName, activeBranchIdentifiers)) return;
       } else if (isBranchManager) {
-        if (String(inc.branchId) !== String(currentBranchId)) return;
+        if (activeBranchIdentifiers && !isIncidentBranchMatch(inc.branchId, inc.branchName, activeBranchIdentifiers)) return;
         if (filterEmpId && String(inc.employeeId) !== String(filterEmpId)) return;
       } else {
-        if (filterBranch && String(inc.branchId) !== String(filterBranch)) return;
+        if (activeBranchIdentifiers && !isIncidentBranchMatch(inc.branchId, inc.branchName, activeBranchIdentifiers)) return;
         if (filterEmpId && String(inc.employeeId) !== String(filterEmpId)) return;
       }
 
@@ -218,47 +423,128 @@ export default function LatePenaltyPolicyModule({
         });
 
         // تجميع تواريخ الوقائع المحسوبة حالياً لهذا الموظف
-        const currentCalculatedDates = new Set(incidents.map(i => i.date));
+        const currentCalculatedDates = new Set(incidents.map((i) => i.date));
+        const currentCalculatedShiftIds = new Set(incidents.map((i) => i.shiftId).filter(Boolean).map(String));
 
-        // إذا كان لدى الموظف شفتات في الدورة، نحذف أي واقعة قديمة في الـ Map لم تعد موجودة في الحسابات الجديدة
-        // (مثلاً: تم تعديل البصمة لتصبح في الموعد diffMinutes <= 0)
-        (state.shifts || []).filter(s => String(s.employeeId) === String(emp.id) && (!effectiveCycleFilter || effectiveCycleFilter(s.date))).forEach(s => {
-          if (!currentCalculatedDates.has(s.date)) {
-            const staleKey = `${emp.id}_${s.date}${s.id ? '_' + s.id : ''}`;
-            map.delete(staleKey);
-            map.delete(`${emp.id}_${s.date}`);
+        // حذف أي واقعة قديمة في الـ Map لنفس الموظف لم تعد موجودة في الحسابات الجديدة
+        // (مثلاً: تم تعديل البصمة لتصبح في الموعد diffMinutes <= 0 أو تغيّر الجدول الشهري أو الوردية)
+        for (const [mKey, mInc] of Array.from(map.entries())) {
+          if (!mInc) continue;
+          const isSameEmp = String(mInc.employeeId) === String(emp.id) || (emp.code && String(mInc.employeeCode) === String(emp.code));
+          if (!isSameEmp) continue;
+          if (effectiveCycleFilter && !effectiveCycleFilter(mInc.date)) continue;
+          if (!currentCalculatedDates.has(mInc.date) || (mInc.shiftId && !currentCalculatedShiftIds.has(String(mInc.shiftId)))) {
+            map.delete(mKey);
           }
-        });
+        }
 
         incidents.forEach((inc) => {
           if (effectiveCycleFilter && !effectiveCycleFilter(inc.date)) return;
           if (isEmployee) {
-            if (filterBranch && String(inc.branchId) !== String(filterBranch)) return;
+            if (activeBranchIdentifiers && !isIncidentBranchMatch(inc.branchId, inc.branchName, activeBranchIdentifiers)) return;
           } else if (isBranchManager) {
-            if (String(inc.branchId) !== String(currentBranchId)) return;
-          } else if (filterBranch) {
-            if (String(inc.branchId) !== String(filterBranch)) return;
+            if (activeBranchIdentifiers && !isIncidentBranchMatch(inc.branchId, inc.branchName, activeBranchIdentifiers)) return;
+          } else if (activeBranchIdentifiers) {
+            if (!isIncidentBranchMatch(inc.branchId, inc.branchName, activeBranchIdentifiers)) return;
           }
           const canonicalKey = `${inc.employeeId}_${inc.date}${inc.shiftId ? '_' + inc.shiftId : ''}`;
-          // مسح أي مفتاح قديم لنفس اليوم
-          map.delete(`${inc.employeeId}_${inc.date}`);
-          map.set(canonicalKey, inc);
+          // 🛡️ صمام حماية ضد ارتداد إعادة الاحتساب: منع محو الإلغاءات الإدارية المسجلة (ما لم تكن معادة التفعيل صراحة أو إعفاءً تلقائياً لإذن ملغى)
+          let existingInMap = map.get(canonicalKey) || map.get(`${inc.employeeId}_${inc.date}`);
+          if (!existingInMap) {
+            for (const mInc of map.values()) {
+              if (
+                mInc &&
+                (String(mInc.employeeId) === String(emp.id) || (emp.code && String(mInc.employeeCode) === String(emp.code))) &&
+                mInc.date === inc.date &&
+                (!mInc.branchId || !inc.branchId || String(mInc.branchId) === String(inc.branchId))
+              ) {
+                existingInMap = mInc;
+                break;
+              }
+            }
+          }
+          const isStalePermExempt = Boolean(
+            existingInMap && (
+              existingInMap.status === 'approved_permission_exempt' ||
+              existingInMap.waiverSource === 'system_permission' ||
+              (
+                String(existingInMap.cancellationReason || '').includes('إذن معتمد') &&
+                existingInMap.waiverSource !== 'admin_manual_override' &&
+                existingInMap.waiverSource !== 'admin_perm_cancel_hours_only'
+              )
+            )
+          );
+          const hasSavedAdminWaiver = Boolean(
+            existingInMap &&
+            !isStalePermExempt &&
+            (existingInMap.status === 'cancelled' || existingInMap.isCancelled === true || existingInMap.waived === true || existingInMap.waiverSource === 'admin_manual_override' || existingInMap.waiverSource === 'admin_perm_cancel_hours_only') &&
+            !existingInMap.isReactivated &&
+            !inc.isReactivated
+          );
+          const finalInc = hasSavedAdminWaiver ? existingInMap : inc;
+          // مسح أي مفاتيح قديمة لنفس الموظف ونفس اليوم والفرع لمنع بقاء سجل مكرر بـ shiftId قديم
+          for (const [mKey, mInc] of Array.from(map.entries())) {
+            if (
+              mInc &&
+              (String(mInc.employeeId) === String(emp.id) || (emp.code && String(mInc.employeeCode) === String(emp.code))) &&
+              mInc.date === inc.date &&
+              (!mInc.branchId || !inc.branchId || String(mInc.branchId) === String(inc.branchId))
+            ) {
+              map.delete(mKey);
+            }
+          }
+          map.set(canonicalKey, finalInc);
         });
       } catch (e) {
         console.error('Error recalculating in policy module:', e);
       }
     });
 
-    return Array.from(map.values()).sort(
+    const sortedIncidents = Array.from(map.values()).sort(
       (a, b) => b.date.localeCompare(a.date) || (b.actualPunchInTime || '').localeCompare(a.actualPunchInTime || '')
     );
-  }, [state.lateIncidents, targetEmployees, loggedInEmp, isEmployee, isBranchManager, currentBranchId, filterBranch, filterEmpId, filterFn, monthPicker, state]);
+
+    // Save to LRU cache (capped at 100 entries) - فقط إذا وُجدت نتائج أو كان النظام خالياً فعلياً
+    if (sortedIncidents.length > 0 || shiftsCount === 0) {
+      if (cycleCalculationCacheRef.current.size >= 100) {
+        const oldestKey = cycleCalculationCacheRef.current.keys().next().value;
+        cycleCalculationCacheRef.current.delete(oldestKey);
+      }
+      cycleCalculationCacheRef.current.set(cycleCacheKey, sortedIncidents);
+    }
+
+    return sortedIncidents;
+  }, [
+    state.lateIncidents,
+    shiftsSignature,
+    lateIncidentsSignature,
+    targetEmployees,
+    loggedInEmp,
+    isEmployee,
+    isBranchManager,
+    currentBranchId,
+    filterBranch,
+    filterEmpId,
+    filterFn,
+    monthPicker,
+    state,
+    selectedCycleMonth,
+    effectiveCycleFilter,
+    activeBranchIdentifiers
+  ]);
 
   // Filtered incidents
   const filteredIncidents = useMemo(() => {
     return allIncidents.filter((inc) => {
       if (filterTier !== 'all' && inc.tierId !== filterTier && inc.tierKey !== filterTier) return false;
       if (filterStatus !== 'all' && inc.status !== filterStatus) return false;
+      if (filterDecisionSource !== 'all') {
+        const cls = classifyLateIncidentDisplay(inc);
+        if (filterDecisionSource === 'admin_manual' && !cls.isAdminWaived && !cls.isAdminModifiedOrReactivated) return false;
+        if (filterDecisionSource === 'system_policy' && !cls.isSysGrace) return false;
+        if (filterDecisionSource === 'system_permission' && !cls.isPerm) return false;
+        if (filterDecisionSource === 'active_deductions' && !cls.isActiveDeduction) return false;
+      }
       if (searchQuery) {
         const q = searchQuery.toLowerCase().trim();
         const matchesName = (inc.employeeName || '').toLowerCase().includes(q);
@@ -267,12 +553,12 @@ export default function LatePenaltyPolicyModule({
       }
       return true;
     });
-  }, [allIncidents, filterTier, filterStatus, searchQuery]);
+  }, [allIncidents, filterTier, filterStatus, filterDecisionSource, searchQuery]);
 
   // Reset pagination when filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [filterTier, filterStatus, searchQuery, filterBranch, filterEmpId]);
+  }, [filterTier, filterStatus, filterDecisionSource, searchQuery, filterBranch, filterEmpId, selectedCycleMonth]);
 
   const totalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(filteredIncidents.length / (parseInt(pageSize, 10) || 25)));
   const paginatedIncidents = useMemo(() => {
@@ -325,11 +611,14 @@ export default function LatePenaltyPolicyModule({
       return;
     }
     try {
-      // 🛡️ الحفاظ على وقائع الدورات الأخرى خارج نطاق التصفية المحددة لضمان عدم مسح سجلات الشهور الأخرى
-      const otherCyclesIncidents = (state.lateIncidents || []).filter((inc) => {
+      // 🛡️ الحفاظ على وقائع الدورات الأخرى والموظفين خارج نطاق الفلتر الحالي لضمان عدم مسح أي سجلات
+      const targetEmpIdSet = new Set(targetEmployees.map((e) => String(e.id)));
+      const targetEmpCodeSet = new Set(targetEmployees.map((e) => e.code && String(e.code)).filter(Boolean));
+      const preservedIncidents = (state.lateIncidents || []).filter((inc) => {
         if (!inc || !inc.date) return false;
-        if (effectiveCycleFilter && effectiveCycleFilter(inc.date)) return false;
-        return true;
+        if (effectiveCycleFilter && !effectiveCycleFilter(inc.date)) return true;
+        const isTargetEmp = targetEmpIdSet.has(String(inc.employeeId)) || (inc.employeeCode && targetEmpCodeSet.has(String(inc.employeeCode)));
+        return !isTargetEmp;
       });
 
       let currentState = { ...state };
@@ -345,20 +634,22 @@ export default function LatePenaltyPolicyModule({
         allNewIncidents.push(...res.incidents);
         currentState = {
           ...currentState,
-          requests: res.updatedRequests
+          requests: res.updatedRequests,
+          shifts: res.updatedShifts || currentState.shifts
         };
       });
 
-      const finalIncidents = [...otherCyclesIncidents, ...allNewIncidents];
+      const finalIncidents = [...preservedIncidents, ...allNewIncidents];
 
       const updatedState = {
         ...state,
         lateIncidents: finalIncidents,
-        requests: currentState.requests
+        requests: currentState.requests,
+        shifts: currentState.shifts
       };
 
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState, undefined, { lateIncidents: finalIncidents, requests: currentState.requests });
+      if (saveState) await saveState(updatedState, undefined, { lateIncidents: finalIncidents, requests: currentState.requests, shifts: currentState.shifts });
 
       showToast?.('✅ تم إعادة احتساب وترتيب تكرارات التأخير بنجاح ومطابقة كافة الجداول الشهرية!');
     } catch (err) {
@@ -367,7 +658,7 @@ export default function LatePenaltyPolicyModule({
     }
   };
 
-  // Handler: Save Override / Exception
+  // Handler: Save Override / Exception / Re-activation
   const handleSaveIncidentOverride = async () => {
     if (!selectedIncidentForEdit) return;
     if (!canModifyOrExempt) {
@@ -385,7 +676,30 @@ export default function LatePenaltyPolicyModule({
 
     const performSaveOverride = async () => {
       const targetDate = selectedIncidentForEdit.date;
-      const isWaivedAction = overrideAction === 'grace' || overrideStatus === 'cancelled';
+      const nowIso = new Date().toISOString();
+
+      // الصمام المنطقي الدقيق: يعتبر الجزاء ملغياً فقط إذا اختار المستخدم صراحة حالة إلغاء الجزاء،
+      // أو إذا كان الإجراء سماحاً بدون أن تكون الحالة معتمدة أو معدلة.
+      const isWaivedAction = overrideStatus === 'cancelled' || (overrideAction === 'grace' && overrideStatus !== 'approved' && overrideStatus !== 'modified');
+      const isManualDeduction = overrideAction === 'deduction';
+
+      const prevShiftRef = (state.shifts || []).find((s) => s && s.date === targetDate && (
+        String(s.employeeId) === String(selectedIncidentForEdit.employeeId) ||
+        (emp?.code && String(s.employeeCode) === String(emp.code)) ||
+        (selectedIncidentForEdit.shiftId && s.id === selectedIncidentForEdit.shiftId)
+      ));
+      const prevIncRef = (state.lateIncidents || []).find((inc) => inc && (
+        inc.id === targetId ||
+        (selectedIncidentForEdit.shiftId && inc.shiftId && String(inc.shiftId) === String(selectedIncidentForEdit.shiftId)) ||
+        (inc.date === targetDate && (String(inc.employeeId) === String(selectedIncidentForEdit.employeeId) || (emp?.code && String(inc.employeeCode) === String(emp.code))))
+      ));
+      const prevReqRef = (state.requests || []).find((r) => r && (r.id === `req_${targetId}` || r.id === targetId));
+      const nextRev = nextDecisionRevision(selectedIncidentForEdit, prevIncRef, prevShiftRef, prevReqRef);
+      const actorObj = {
+        userId: resolvedCurrentUser?.id || currentEmpId || 'admin',
+        userName: resolvedCurrentUser?.name || 'الإدارة العليا',
+        role: 'admin'
+      };
 
       // 1. تحصين وتحديث الوردية في state.shifts
       const updatedShifts = (state.shifts || []).map((s) => {
@@ -396,58 +710,133 @@ export default function LatePenaltyPolicyModule({
           (selectedIncidentForEdit.shiftId && s.id === selectedIncidentForEdit.shiftId)
         );
         if (isTargetShift) {
+          if (isWaivedAction) {
+            return {
+              ...s,
+              ...buildWaivedShiftFields({
+                reason: overrideReason.trim() || 'استثناء لائحي بقرار الإدارة',
+                nowIso,
+                revision: nextRev,
+                prevStatusLabel: s.statusLabel
+              })
+            };
+          }
           return {
             ...s,
-            latePenaltyExempt: isWaivedAction,
-            latePenaltyWaived: isWaivedAction,
-            waiveReason: overrideReason.trim() || 'استثناء لائحي بقرار الإدارة',
-            penaltyAmount: isWaivedAction ? 0 : penaltyAmt
+            ...buildActiveShiftFields({
+              nowIso,
+              revision: nextRev,
+              prevStatusLabel: s.statusLabel
+            }),
+            penaltyAmount: isManualDeduction ? penaltyAmt : (s.penaltyAmount || 0)
           };
         }
         return s;
       });
 
       // 2. تحديث واقعة التأخير في state.lateIncidents
-      const updatedIncidents = (state.lateIncidents || []).map((inc) => {
-        if (inc.id === targetId) {
+      const buildIncOverrideFields = () => {
+        if (isWaivedAction) {
           return {
-            ...inc,
-            actionType: overrideAction,
-            actionLabel: overrideAction === 'grace' ? 'سماح (استثناء إداري)' : `خصم ${overrideDeductionMinutes} دقيقة`,
-            deductionMinutes: isWaivedAction ? 0 : (parseFloat(overrideDeductionMinutes) || 0),
-            deductionHours: isWaivedAction ? 0 : Math.round(((parseFloat(overrideDeductionMinutes) || 0) / 60) * 100) / 100,
-            penaltyAmount: isWaivedAction ? 0 : penaltyAmt,
-            status: isWaivedAction ? 'cancelled' : overrideStatus,
-            isCancelled: isWaivedAction,
-            waived: isWaivedAction,
-            overrideReason: overrideReason.trim(),
-            cancellationReason: isWaivedAction ? (overrideReason.trim() || 'استثناء لائحي بقرار الإدارة') : (inc.cancellationReason || ''),
-            modifiedBy: {
-              userId: resolvedCurrentUser?.id || currentEmpId || 'admin',
-              userName: resolvedCurrentUser?.name || 'الإدارة العليا',
-              role: 'admin'
-            },
-            modifiedAt: new Date().toISOString()
+            ...buildWaivedIncidentFields({
+              reason: overrideReason.trim() || 'استثناء يدوي بقرار الإدارة',
+              nowIso,
+              actor: actorObj,
+              revision: nextRev
+            }),
+            occurrenceNumber: selectedIncidentForEdit.occurrenceNumber || prevIncRef?.occurrenceNumber || 1,
+            cycleOccurrenceNumber: selectedIncidentForEdit.cycleOccurrenceNumber || prevIncRef?.cycleOccurrenceNumber
           };
+        }
+        return {
+          ...buildActiveIncidentFields({
+            nowIso,
+            actor: actorObj,
+            revision: nextRev,
+            status: isManualDeduction ? 'modified' : 'approved',
+            decisionSource: isManualDeduction ? 'admin_manual' : 'admin_reactivated',
+            overrideReason: overrideReason.trim()
+          }),
+          actionType: isManualDeduction ? 'deduction' : (overrideAction === 'termination' ? 'termination' : 'policy'),
+          actionLabel: isManualDeduction ? `خصم ${overrideDeductionMinutes} دقيقة` : (overrideAction === 'termination' ? 'فصل / تحقيق إداري' : 'معتمد وفق اللائحة'),
+          deductionMinutes: isManualDeduction ? (parseFloat(overrideDeductionMinutes) || 0) : 0,
+          deductionHours: isManualDeduction ? Math.round(((parseFloat(overrideDeductionMinutes) || 0) / 60) * 100) / 100 : 0,
+          penaltyAmount: isManualDeduction ? penaltyAmt : 0,
+          isManualOverride: isManualDeduction
+        };
+      };
+
+      const overrideFields = buildIncOverrideFields();
+      let foundInIncidents = false;
+      const updatedIncidents = (state.lateIncidents || []).map((inc) => {
+        const isMatch = inc.id === targetId ||
+          (selectedIncidentForEdit.shiftId && inc.shiftId && String(inc.shiftId) === String(selectedIncidentForEdit.shiftId)) ||
+          (inc.date === targetDate && (
+            String(inc.employeeId) === String(selectedIncidentForEdit.employeeId) ||
+            (emp?.code && String(inc.employeeCode) === String(emp.code)) ||
+            (emp?.id && String(inc.employeeId) === String(emp.id))
+          ));
+        if (isMatch) {
+          foundInIncidents = true;
+          return { ...inc, ...overrideFields };
         }
         return inc;
       });
 
-      // 3. تحديث أو إلغاء أي طلب مقترن في state.requests
+      if (!foundInIncidents) {
+        updatedIncidents.push({
+          ...selectedIncidentForEdit,
+          id: targetId || `late_inc_${selectedIncidentForEdit.employeeId}_${targetDate}`,
+          employeeId: selectedIncidentForEdit.employeeId,
+          employeeCode: emp?.code || selectedIncidentForEdit.employeeCode || '',
+          employeeName: emp?.name || selectedIncidentForEdit.employeeName || '',
+          date: targetDate,
+          ...overrideFields
+        });
+      }
+
+      // 3. تحديث أو إلغاء أي طلب مقترن في state.requests (بما في ذلك إبطال أي تظلم سابق عند إعادة التفعيل)
       const updatedRequests = (state.requests || []).map((r) => {
         if (!r) return r;
+        const isTargetObjReq = !isWaivedAction &&
+          (r.type === 'penalty_objection' || r.type === 'objection') &&
+          (r.penaltyId === targetId || r.id === `obj_inc_${targetId}` || (r.date === targetDate && (String(r.employeeId) === String(selectedIncidentForEdit.employeeId) || (emp?.code && String(r.employeeCode) === String(emp.code)))));
+        if (isTargetObjReq) {
+          return {
+            ...r,
+            status: 'cancelled',
+            isCancelled: true,
+            waived: true,
+            adminApproved: false,
+            isReactivated: false,
+            reactivatedAt: null,
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            objection: { ...(r.objection || {}), status: 'overridden_by_admin' },
+            updatedAt: nowIso
+          };
+        }
         const isTarget = r.id === `req_${targetId}` || r.id === targetId ||
           (r.date === targetDate && (String(r.employeeId) === String(selectedIncidentForEdit.employeeId) || (emp?.code && String(r.employeeCode) === String(emp.code))) && (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_')));
         if (isTarget) {
           return {
             ...r,
-            impactVal: isWaivedAction ? 0 : (parseFloat(overrideDeductionMinutes) || 0),
-            deductionMinutes: isWaivedAction ? 0 : (parseFloat(overrideDeductionMinutes) || 0),
-            amount: isWaivedAction ? 0 : penaltyAmt,
-            status: isWaivedAction ? 'cancelled' : 'approved',
+            impactVal: isWaivedAction ? 0 : (isManualDeduction ? (parseFloat(overrideDeductionMinutes) || 0) : r.impactVal),
+            deductionMinutes: isWaivedAction ? 0 : (isManualDeduction ? (parseFloat(overrideDeductionMinutes) || 0) : r.deductionMinutes),
+            amount: isWaivedAction ? 0 : (isManualDeduction ? penaltyAmt : r.amount),
+            status: isWaivedAction ? 'cancelled' : (isManualDeduction ? 'modified' : 'approved'),
             isCancelled: isWaivedAction,
             waived: isWaivedAction,
             adminApproved: !isWaivedAction,
+            isReactivated: !isWaivedAction,
+            reactivatedAt: isWaivedAction ? null : nowIso,
+            cancelledAt: isWaivedAction ? nowIso : null,
+            cancelledBy: isWaivedAction ? actorObj.userName : null,
+            waivedAt: isWaivedAction ? nowIso : null,
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso,
+            objection: isWaivedAction ? r.objection : null,
             cancellationReason: isWaivedAction ? (overrideReason.trim() || 'استثناء لائحي بقرار الإدارة') : '',
             reason: `${r.reason || ''} [تعديل إداري: ${overrideReason.trim()}]`
           };
@@ -455,20 +844,106 @@ export default function LatePenaltyPolicyModule({
         return r;
       });
 
+      // 4. في حالة التفعيل أو التعديل، نقوم بإعادة الاحتساب المباشر لضمان اتساق التكرارات مع الحفاظ على التعديل اليدوي عند اختيار خصم يدوي
+      let finalIncidents = updatedIncidents;
+      let finalRequests = updatedRequests;
+      if (!isWaivedAction && emp) {
+        try {
+          const recalcRes = recalculateEmployeeCycleLateness({
+            employeeId: emp.id,
+            cycleFilterFn: effectiveCycleFilter,
+            state: {
+              ...state,
+              shifts: updatedShifts,
+              lateIncidents: updatedIncidents,
+              requests: updatedRequests
+            },
+            payrollCycleId: selectedCycleMonth
+          });
+          if (recalcRes && Array.isArray(recalcRes.incidents)) {
+            const newlyComputedMap = buildIncidentLookupMap(recalcRes.incidents);
+            finalIncidents = updatedIncidents.map(item => {
+              const fresh = findIncidentInLookupMap(newlyComputedMap, item);
+              if (fresh && item.date === targetDate) {
+                if (isManualDeduction) {
+                  return {
+                    ...fresh,
+                    ...overrideFields,
+                    occurrenceNumber: item.occurrenceNumber || fresh.occurrenceNumber,
+                    cycleOccurrenceNumber: item.cycleOccurrenceNumber || fresh.cycleOccurrenceNumber
+                  };
+                }
+                return {
+                  ...fresh,
+                  isReactivated: true,
+                  reactivatedAt: nowIso,
+                  decisionRevision: nextRev,
+                  decisionUpdatedAt: nowIso,
+                  isCancelled: false,
+                  waived: false,
+                  waiverSource: fresh.waiverSource === 'system_policy' ? 'system_policy' : null,
+                  waiverType: fresh.waiverType === 'system' ? 'system' : null,
+                  waiverLabel: fresh.waiverType === 'system' ? fresh.waiverLabel : null,
+                  cancelledBy: null,
+                  cancelledAt: null,
+                  waivedAt: null,
+                  cancellationReason: '',
+                  objection: null,
+                  modifiedBy: item.modifiedBy,
+                  modifiedAt: item.modifiedAt,
+                  updatedAt: nowIso,
+                  overrideReason: overrideReason.trim(),
+                  decisionSource: fresh.waiverType === 'system' ? 'system_policy' : 'admin_reactivated'
+                };
+              }
+              if (fresh && (String(item.employeeId) === String(emp.id) || (emp.code && String(item.employeeCode) === String(emp.code))) && (!effectiveCycleFilter || effectiveCycleFilter(item.date))) {
+                return fresh;
+              }
+              return item;
+            });
+            if (recalcRes.updatedRequests) {
+              finalRequests = recalcRes.updatedRequests;
+            }
+          }
+        } catch (e) {
+          console.warn('[LatePenaltyPolicyModule] Inline recalc warning:', e);
+        }
+      }
+
       const updatedState = {
         ...state,
         shifts: updatedShifts,
-        lateIncidents: updatedIncidents,
-        requests: updatedRequests
+        lateIncidents: finalIncidents,
+        requests: finalRequests
       };
 
+      // ⚡ تفريغ الكاش وتحديث الحالة وإغلاق المودال فوراً ثم الحفظ الفوري المنتظر للسيرفر لمنع الارتداد
+      cycleCalculationCacheRef.current.clear();
       if (setState) setState(updatedState);
-      if (saveState) await saveState(updatedState, undefined, { shifts: updatedShifts, lateIncidents: updatedIncidents, requests: updatedRequests });
-
       setSelectedIncidentForEdit(null);
-      showToast?.('✅ تم حفظ التعديل والاستثناء اللائحي بنجاح');
+      showToast?.(isWaivedAction ? '✅ تم حفظ استثناء وإلغاء الجزاء بنجاح' : '✅ تم تفعيل الجزاء وإعادة احتسابه بنجاح');
 
-      if (overrideStatus !== 'cancelled' && overrideAction !== 'grace' && (penaltyAmt > 0 || parseFloat(overrideDeductionMinutes) > 0)) {
+      const deltaHint = {
+        entityType: 'shift',
+        entityId: String(emp?.id || selectedIncidentForEdit.employeeId),
+        employeeId: String(emp?.id || selectedIncidentForEdit.employeeId),
+        action: 'update',
+        immediate: true,
+        keepalive: true
+      };
+
+      if (saveState) {
+        try {
+          const saveRes = await saveState(updatedState, deltaHint, { shifts: updatedShifts, lateIncidents: finalIncidents, requests: finalRequests }, { immediate: true, keepalive: true });
+          if (saveRes && saveRes.success === false && !saveRes.queued) {
+            showToast?.('⚠️ تعذر تأكيد حفظ القرار على السيرفر، يرجى التحقق من الاتصال');
+          }
+        } catch (saveErr) {
+          console.error('[LatePenaltyPolicyModule] saveState error:', saveErr);
+        }
+      }
+
+      if (!isWaivedAction && (penaltyAmt > 0 || parseFloat(overrideDeductionMinutes) > 0)) {
         notifyOnPenaltyApplied?.({
           state: updatedState,
           emp,
@@ -494,6 +969,250 @@ export default function LatePenaltyPolicyModule({
       });
     } else {
       await performSaveOverride();
+    }
+  };
+
+  // Handler: Direct One-Click Penalty Activation
+  const handleDirectActivatePenalty = async (inc) => {
+    if (!inc) return;
+    if (!canModifyOrExempt) {
+      showToast?.('🚫 ليس لديك صلاحية تعديل أو تفعيل الجزاءات.');
+      return;
+    }
+    const targetDate = inc.date;
+    const targetId = inc.id;
+    const emp = employees.find((e) => e && String(e.id) === String(inc.employeeId));
+    const nowIso = new Date().toISOString();
+
+    const performActivate = async () => {
+      const prevShiftRef = (state.shifts || []).find((s) => s && s.date === targetDate && (
+        String(s.employeeId) === String(inc.employeeId) ||
+        (emp?.code && String(s.employeeCode) === String(emp.code)) ||
+        (inc.shiftId && s.id === inc.shiftId)
+      ));
+      const prevIncRef = (state.lateIncidents || []).find((i) => i && (
+        i.id === targetId ||
+        (inc.shiftId && i.shiftId && String(i.shiftId) === String(inc.shiftId)) ||
+        (i.date === targetDate && (String(i.employeeId) === String(inc.employeeId) || (emp?.code && String(i.employeeCode) === String(emp.code))))
+      ));
+      const prevReqRef = (state.requests || []).find((r) => r && (r.id === `req_${targetId}` || r.id === targetId));
+      const nextRev = nextDecisionRevision(inc, prevIncRef, prevShiftRef, prevReqRef);
+      const actorObj = {
+        userId: resolvedCurrentUser?.id || currentEmpId || 'admin',
+        userName: resolvedCurrentUser?.name || 'الإدارة العليا',
+        role: 'admin'
+      };
+
+      // 1. تنقية وتحديث الوردية
+      const updatedShifts = (state.shifts || []).map((s) => {
+        if (!s) return s;
+        const isTarget = s.date === targetDate && (
+          String(s.employeeId) === String(inc.employeeId) ||
+          (emp?.code && String(s.employeeCode) === String(emp.code)) ||
+          (inc.shiftId && s.id === inc.shiftId)
+        );
+        if (isTarget) {
+          return {
+            ...s,
+            ...buildActiveShiftFields({
+              nowIso,
+              revision: nextRev,
+              prevStatusLabel: s.statusLabel
+            })
+          };
+        }
+        return s;
+      });
+
+      const activeFields = buildActiveIncidentFields({
+        nowIso,
+        actor: actorObj,
+        revision: nextRev,
+        status: 'approved',
+        decisionSource: 'admin_reactivated',
+        overrideReason: 'تفعيل الجزاء وإلغاء الاستثناء الإداري بقرار الإدارة'
+      });
+
+      // 2. تنقية واقعة التأخير
+      let foundInIncidents = false;
+      const updatedIncidents = (state.lateIncidents || []).map((i) => {
+        const isMatch = i.id === targetId ||
+          (inc.shiftId && i.shiftId && String(i.shiftId) === String(inc.shiftId)) ||
+          (i.date === targetDate && (
+            String(i.employeeId) === String(inc.employeeId) ||
+            (emp?.code && String(i.employeeCode) === String(emp.code)) ||
+            (emp?.id && String(i.employeeId) === String(emp.id))
+          ));
+        if (isMatch) {
+          foundInIncidents = true;
+          return {
+            ...i,
+            actionType: 'policy',
+            actionLabel: 'معتمد وفق اللائحة',
+            ...activeFields
+          };
+        }
+        return i;
+      });
+
+      if (!foundInIncidents) {
+        updatedIncidents.push({
+          ...inc,
+          id: targetId || `late_inc_${inc.employeeId}_${targetDate}`,
+          employeeId: inc.employeeId,
+          employeeCode: emp?.code || inc.employeeCode || '',
+          employeeName: emp?.name || inc.employeeName || '',
+          date: targetDate,
+          actionType: 'policy',
+          actionLabel: 'معتمد وفق اللائحة',
+          ...activeFields
+        });
+      }
+
+      // 3. تنقية الطلبات وإبطال أي تظلم سابق مرتبط بهذه الواقعة
+      const updatedRequests = (state.requests || []).map((r) => {
+        if (!r) return r;
+        const isTargetObjReq = (r.type === 'penalty_objection' || r.type === 'objection') &&
+          (r.penaltyId === targetId || r.id === `obj_inc_${targetId}` || (r.date === targetDate && (String(r.employeeId) === String(inc.employeeId) || (emp?.code && String(r.employeeCode) === String(emp.code)))));
+        if (isTargetObjReq) {
+          return {
+            ...r,
+            status: 'cancelled',
+            isCancelled: true,
+            waived: true,
+            adminApproved: false,
+            isReactivated: false,
+            reactivatedAt: null,
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            objection: { ...(r.objection || {}), status: 'overridden_by_admin' },
+            updatedAt: nowIso
+          };
+        }
+        const isTarget = r.id === `req_${targetId}` || r.id === targetId ||
+          (r.date === targetDate && (String(r.employeeId) === String(inc.employeeId) || (emp?.code && String(r.employeeCode) === String(emp.code))) && (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_')));
+        if (isTarget) {
+          return {
+            ...r,
+            status: 'approved',
+            isCancelled: false,
+            waived: false,
+            adminApproved: true,
+            isReactivated: true,
+            reactivatedAt: nowIso,
+            cancelledAt: null,
+            cancelledBy: null,
+            waivedAt: null,
+            decisionRevision: nextRev,
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso,
+            objection: null,
+            cancellationReason: ''
+          };
+        }
+        return r;
+      });
+
+      // 4. إعادة الاحتساب المباشر
+      let finalIncidents = updatedIncidents;
+      let finalRequests = updatedRequests;
+      if (emp) {
+        try {
+          const recalcRes = recalculateEmployeeCycleLateness({
+            employeeId: emp.id,
+            cycleFilterFn: effectiveCycleFilter,
+            state: {
+              ...state,
+              shifts: updatedShifts,
+              lateIncidents: updatedIncidents,
+              requests: updatedRequests
+            },
+            payrollCycleId: selectedCycleMonth
+          });
+          if (recalcRes && Array.isArray(recalcRes.incidents)) {
+            const newlyComputedMap = buildIncidentLookupMap(recalcRes.incidents);
+            finalIncidents = updatedIncidents.map(item => {
+              const fresh = findIncidentInLookupMap(newlyComputedMap, item);
+              if (fresh && item.date === targetDate) {
+                return {
+                  ...fresh,
+                  isReactivated: true,
+                  reactivatedAt: nowIso,
+                  decisionRevision: nextRev,
+                  decisionUpdatedAt: nowIso,
+                  isCancelled: false,
+                  waived: false,
+                  waiverSource: fresh.waiverSource === 'system_policy' ? 'system_policy' : null,
+                  waiverType: fresh.waiverType === 'system' ? 'system' : null,
+                  waiverLabel: fresh.waiverType === 'system' ? fresh.waiverLabel : null,
+                  cancelledBy: null,
+                  cancelledAt: null,
+                  waivedAt: null,
+                  cancellationReason: '',
+                  objection: null,
+                  modifiedBy: item.modifiedBy,
+                  modifiedAt: item.modifiedAt,
+                  updatedAt: nowIso,
+                  overrideReason: item.overrideReason || 'تفعيل الجزاء وإلغاء الاستثناء الإداري بقرار الإدارة',
+                  decisionSource: fresh.waiverType === 'system' ? 'system_policy' : 'admin_reactivated'
+                };
+              }
+              if (fresh && (String(item.employeeId) === String(emp.id) || (emp.code && String(item.employeeCode) === String(emp.code))) && (!effectiveCycleFilter || effectiveCycleFilter(item.date))) {
+                return fresh;
+              }
+              return item;
+            });
+            if (recalcRes.updatedRequests) {
+              finalRequests = recalcRes.updatedRequests;
+            }
+          }
+        } catch (e) {
+          console.warn('Direct activate recalc warning:', e);
+        }
+      }
+
+      const updatedState = {
+        ...state,
+        shifts: updatedShifts,
+        lateIncidents: finalIncidents,
+        requests: finalRequests
+      };
+
+      // ⚡ تفعيل لحظي فوري ثم حفظ فوري منتظر للسيرفر لمنع الارتداد
+      cycleCalculationCacheRef.current.clear();
+      if (setState) setState(updatedState);
+      showToast?.('⚡ تم تفعيل الجزاء واحتسابه وفق اللائحة بنجاح!');
+
+      const deltaHint = {
+        entityType: 'shift',
+        entityId: String(emp?.id || inc.employeeId),
+        employeeId: String(emp?.id || inc.employeeId),
+        action: 'update',
+        immediate: true,
+        keepalive: true
+      };
+
+      if (saveState) {
+        try {
+          const saveRes = await saveState(updatedState, deltaHint, { shifts: updatedShifts, lateIncidents: finalIncidents, requests: finalRequests }, { immediate: true, keepalive: true });
+          if (saveRes && saveRes.success === false && !saveRes.queued) {
+            showToast?.('⚠️ تعذر تأكيد حفظ التفعيل على السيرفر، يرجى التحقق من الاتصال');
+          }
+        } catch (saveErr) {
+          console.error('[LatePenaltyPolicyModule] Direct activate saveState error:', saveErr);
+        }
+      }
+    };
+
+    if (executeWithOwnerGuard) {
+      executeWithOwnerGuard({
+        lockKey: 'lockDirectBonusDeduction',
+        actionTitle: 'تفعيل جزاء تأخير ملغي',
+        actionDetails: `الموظف: ${emp?.name || ''} - تاريخ: ${targetDate}`,
+        onExecute: performActivate
+      });
+    } else {
+      await performActivate();
     }
   };
 
@@ -878,12 +1597,51 @@ export default function LatePenaltyPolicyModule({
             {/* Month Cycle Filter */}
             <div className="field" style={{ margin: 0 }}>
               <label style={{ fontSize: '12px', color: '#0f766e', fontWeight: 'bold' }}>📅 دورة الشهر</label>
-              <input
-                type="month"
-                value={selectedCycleMonth}
-                onChange={(e) => setSelectedCycleMonth(e.target.value)}
-                style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px', border: '1.5px solid #0f766e', background: 'var(--surface)', fontWeight: 'bold', width: '100%' }}
-              />
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary active:scale-95 transition-transform"
+                  style={{ padding: '4px 8px', fontSize: '11px', borderRadius: '6px', cursor: 'pointer', border: '1px solid var(--border)' }}
+                  title="الشهر السابق"
+                  onClick={() => {
+                    const [y, m] = selectedCycleMonth.split('-').map(Number);
+                    const prev = new Date(y, m - 2, 1);
+                    const prevMonthStr = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+                    startCycleTransition(() => setSelectedCycleMonth(prevMonthStr));
+                  }}
+                >
+                  ◀
+                </button>
+                <input
+                  type="month"
+                  value={selectedCycleMonth}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    startCycleTransition(() => setSelectedCycleMonth(val));
+                  }}
+                  style={{ padding: '7px 8px', fontSize: '13px', borderRadius: '8px', border: '1.5px solid #0f766e', background: 'var(--surface)', fontWeight: 'bold', flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary active:scale-95 transition-transform"
+                  style={{ padding: '4px 8px', fontSize: '11px', borderRadius: '6px', cursor: 'pointer', border: '1px solid var(--border)' }}
+                  title="الشهر التالي"
+                  onClick={() => {
+                    const [y, m] = selectedCycleMonth.split('-').map(Number);
+                    const next = new Date(y, m, 1);
+                    const nextMonthStr = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`;
+                    startCycleTransition(() => setSelectedCycleMonth(nextMonthStr));
+                  }}
+                >
+                  ▶
+                </button>
+              </div>
+              {isPendingCycleTransition && (
+                <div style={{ fontSize: '11px', color: '#0d9488', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px', marginTop: '3px' }}>
+                  <span className="spinner-border spinner-border-sm" role="status" style={{ display: 'inline-block', width: '10px', height: '10px', border: '2px solid #0d9488', borderRightColor: 'transparent', borderRadius: '50%', animation: 'spin 0.75s linear infinite' }} />
+                  جاري التحديث...
+                </div>
+              )}
             </div>
             {/* Search (For managers & admins) */}
             {!isEmployee && (
@@ -905,7 +1663,20 @@ export default function LatePenaltyPolicyModule({
                 <label style={{ fontSize: '12px', color: 'var(--muted)' }}>الفرع</label>
                 <select
                   value={filterBranch}
-                  onChange={(e) => setFilterBranch(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    startCycleTransition(() => {
+                      setFilterBranch(val);
+                      if (val && filterEmpId) {
+                        const bObj = branches.find((b) => b && (String(b.id) === String(val) || String(b.code) === String(val) || String(b.branchCode) === String(val)));
+                        const bIds = getBranchIdentifiers(bObj || { id: val }, branches);
+                        const empObj = employees.find((empItem) => String(empItem.id) === String(filterEmpId) || (empItem.code && String(empItem.code) === String(filterEmpId)));
+                        if (empObj && !isEmployeeInBranch(empObj, bIds)) {
+                          setFilterEmpId('');
+                        }
+                      }
+                    });
+                  }}
                   style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px' }}
                 >
                   <option value="">جميع الفروع</option>
@@ -919,7 +1690,10 @@ export default function LatePenaltyPolicyModule({
                 <label style={{ fontSize: '12px', color: 'var(--muted)' }}>فرع العمل</label>
                 <select
                   value={filterBranch}
-                  onChange={(e) => setFilterBranch(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    startCycleTransition(() => setFilterBranch(val));
+                  }}
                   style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px' }}
                 >
                   <option value="">جميع فروعي ({loggedInEmp.branchesDetails.length} فروع)</option>
@@ -941,11 +1715,14 @@ export default function LatePenaltyPolicyModule({
                 <label style={{ fontSize: '12px', color: 'var(--muted)' }}>الموظف</label>
                 <select
                   value={filterEmpId}
-                  onChange={(e) => setFilterEmpId(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    startCycleTransition(() => setFilterEmpId(val));
+                  }}
                   style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px' }}
                 >
                   <option value="">جميع موظفي {isBranchManager ? `فرع ${currentBranchName}` : 'المؤسسة'}</option>
-                  {targetEmployees.map((e) => (
+                  {selectableEmployees.map((e) => (
                     <option key={e.id} value={e.id}>{e.name} ({e.code})</option>
                   ))}
                 </select>
@@ -957,7 +1734,10 @@ export default function LatePenaltyPolicyModule({
               <label style={{ fontSize: '12px', color: 'var(--muted)' }}>فئة التأخير</label>
               <select
                 value={filterTier}
-                onChange={(e) => setFilterTier(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  startCycleTransition(() => setFilterTier(val));
+                }}
                 style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px' }}
               >
                 <option value="all">جميع الفئات الـ 5</option>
@@ -974,7 +1754,10 @@ export default function LatePenaltyPolicyModule({
               <label style={{ fontSize: '12px', color: 'var(--muted)' }}>حالة الجزاء</label>
               <select
                 value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  startCycleTransition(() => setFilterStatus(val));
+                }}
                 style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px' }}
               >
                 <option value="all">جميع الحالات</option>
@@ -982,6 +1765,25 @@ export default function LatePenaltyPolicyModule({
                 <option value="pending">معلق</option>
                 <option value="modified">معدل / مستثنى</option>
                 <option value="cancelled">ملغى</option>
+              </select>
+            </div>
+
+            {/* Filter Decision Source */}
+            <div className="field" style={{ margin: 0 }}>
+              <label style={{ fontSize: '12px', color: 'var(--muted)' }}>مصدر القرار / الاعتماد</label>
+              <select
+                value={filterDecisionSource}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  startCycleTransition(() => setFilterDecisionSource(val));
+                }}
+                style={{ padding: '7px 10px', fontSize: '13px', borderRadius: '8px', fontWeight: 600 }}
+              >
+                <option value="all">جميع مصادر القرارات</option>
+                <option value="admin_manual">👔 قرارات إدارية يدوية فقط</option>
+                <option value="system_policy">🤖 سماح تلقائي من النظام (وفق اللائحة)</option>
+                <option value="system_permission">🎫 أذونات رسمية معتمدة</option>
+                <option value="active_deductions">⚖️ جزاءات وخصومات فعلية</option>
               </select>
             </div>
           </div>
@@ -992,7 +1794,9 @@ export default function LatePenaltyPolicyModule({
             border: '1px solid var(--border)',
             borderRadius: '14px',
             overflow: 'hidden',
-            boxShadow: '0 2px 10px rgba(0,0,0,0.03)'
+            boxShadow: '0 2px 10px rgba(0,0,0,0.03)',
+            opacity: isPendingCycleTransition ? 0.7 : 1,
+            transition: 'opacity 150ms ease-in-out'
           }}>
             <div style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch', maxHeight: '720px' }}>
               <table style={{ width: '100%', minWidth: '1250px', borderCollapse: 'collapse', fontSize: '13px', textAlign: 'right' }}>
@@ -1029,7 +1833,9 @@ export default function LatePenaltyPolicyModule({
                         style={{
                           borderBottom: '1px solid var(--border)',
                           background: inc.status === 'cancelled' ? 'rgba(0,0,0,0.02)' : 'transparent',
-                          opacity: inc.status === 'cancelled' ? 0.6 : 1
+                          opacity: inc.status === 'cancelled' ? 0.6 : 1,
+                          contentVisibility: 'auto',
+                          containIntrinsicSize: '0 48px'
                         }}
                       >
                         <td style={{ padding: '12px 14px', fontWeight: 600 }}>
@@ -1080,84 +1886,368 @@ export default function LatePenaltyPolicyModule({
                           </span>
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                          <span style={{
-                            background: 'var(--background)',
-                            border: '1px solid var(--border)',
-                            padding: '3px 8px',
-                            borderRadius: '12px',
-                            fontWeight: 700,
-                            fontSize: '12px'
-                          }}>
-                            {inc.occurrenceNumber > 0 ? `المرة #${inc.occurrenceNumber}` : '— (إذن)'}
-                          </span>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px' }}>
+                            <span
+                              title={`المرة #${inc.occurrenceNumber || 1} في ${inc.tierName || 'الفئة'}${inc.cycleOccurrenceNumber ? ` (الواقعة رقم ${inc.cycleOccurrenceNumber} إجمالياً بالدورة)` : ''}`}
+                              style={{
+                                background: inc.status === 'cancelled'
+                                  ? 'rgba(239, 68, 68, 0.08)'
+                                  : (inc.status === 'approved_permission_exempt' || inc.permissionRequestId
+                                    ? 'rgba(16, 185, 129, 0.08)'
+                                    : 'var(--background)'),
+                                color: inc.status === 'cancelled'
+                                  ? '#dc2626'
+                                  : (inc.status === 'approved_permission_exempt' || inc.permissionRequestId
+                                    ? '#059669'
+                                    : 'var(--text)'),
+                                border: `1px solid ${inc.status === 'cancelled'
+                                  ? 'rgba(239, 68, 68, 0.25)'
+                                  : (inc.status === 'approved_permission_exempt' || inc.permissionRequestId
+                                    ? 'rgba(16, 185, 129, 0.3)'
+                                    : 'var(--border)')
+                                  }`,
+                                padding: '3px 9px',
+                                borderRadius: '12px',
+                                fontWeight: 700,
+                                fontSize: '12px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px'
+                              }}
+                            >
+                              <span>المرة #{inc.occurrenceNumber || 1}</span>
+                              {inc.status === 'cancelled' && (
+                                <span style={{ fontSize: '10px', opacity: 0.85, fontWeight: 600 }}>(مستثنى)</span>
+                              )}
+                              {(inc.status === 'approved_permission_exempt' || inc.permissionRequestId) && (
+                                <span style={{ fontSize: '10px', opacity: 0.85, fontWeight: 600 }}>(إذن)</span>
+                              )}
+                              {inc.status === 'modified' && (
+                                <span style={{ fontSize: '10px', opacity: 0.85, fontWeight: 600 }}>(معدل)</span>
+                              )}
+                            </span>
+                            {inc.cycleOccurrenceNumber && inc.cycleOccurrenceNumber !== inc.occurrenceNumber && (
+                              <span style={{ fontSize: '10px', color: 'var(--muted)' }} title="الترتيب الإجمالي لكافة تأخيرات الموظف داخل هذه الدورة">
+                                دورة #{inc.cycleOccurrenceNumber}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td style={{ padding: '12px 14px' }}>
-                          <div style={{
-                            fontWeight: 700,
-                            color: inc.actionType === 'grace' ? '#10b981' : (inc.actionType === 'termination' ? '#dc2626' : '#ea580c')
-                          }}>
-                            {inc.actionLabel}
-                          </div>
-                          {inc.deductionMinutes > 0 && (
-                            <div style={{ fontSize: '11px', color: 'var(--muted)' }}>
-                              خصم: {inc.deductionMinutes} دقيقة ({inc.deductionHours} ساعة)
-                            </div>
-                          )}
+                          {(() => {
+                            const { isSysGrace, isPerm, isAdminWaived, isAdminModifiedOrReactivated, modifierName } = classifyLateIncidentDisplay(inc);
+
+                            if (isAdminWaived) {
+                              return (
+                                <div>
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                    <div style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: 'rgba(99, 102, 241, 0.1)',
+                                      color: '#4338ca',
+                                      border: '1px solid rgba(99, 102, 241, 0.25)',
+                                      padding: '3px 8px',
+                                      borderRadius: '6px',
+                                      fontSize: '11.5px',
+                                      fontWeight: 700
+                                    }} title={inc.cancellationReason || inc.overrideReason || inc.details}>
+                                      <span>👔</span>
+                                      <span>{inc.actionLabel && !inc.actionLabel.includes('سماح تلقائي') ? inc.actionLabel : 'إلغاء بقرار الإدارة'}</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedIncidentAudit(inc);
+                                      }}
+                                      style={{
+                                        border: '1px solid #c7d2fe',
+                                        background: '#eef2ff',
+                                        color: '#4338ca',
+                                        padding: '2px 6px',
+                                        borderRadius: '6px',
+                                        fontSize: '11px',
+                                        fontWeight: 700,
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '3px'
+                                      }}
+                                      title="من ألغاه ومتى؟ عرض بيانات المسؤول وتوقيت الإلغاء"
+                                    >
+                                      <span>ℹ️</span>
+                                      <span>من ألغاه؟</span>
+                                    </button>
+                                  </div>
+                                  <div style={{ fontSize: '10px', color: '#6366f1', marginTop: '3px', fontWeight: 600 }}>
+                                    قرار إداري ({modifierName})
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            if (isPerm) {
+                              return (
+                                <div>
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                    <div style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: 'rgba(16, 185, 129, 0.1)',
+                                      color: '#047857',
+                                      border: '1px solid rgba(16, 185, 129, 0.25)',
+                                      padding: '3px 8px',
+                                      borderRadius: '6px',
+                                      fontSize: '11.5px',
+                                      fontWeight: 700
+                                    }} title={inc.overrideReason || inc.details}>
+                                      <span>🎫</span>
+                                      <span>{inc.actionLabel || 'سماح (إذن رسمي معتمد)'}</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedIncidentAudit(inc);
+                                      }}
+                                      style={{
+                                        border: '1px solid #a7f3d0',
+                                        background: '#ecfdf5',
+                                        color: '#047857',
+                                        padding: '2px 6px',
+                                        borderRadius: '6px',
+                                        fontSize: '11px',
+                                        fontWeight: 700,
+                                        cursor: 'pointer'
+                                      }}
+                                      title="تفاصيل الإذن الرسمي وسند السماح"
+                                    >
+                                      ℹ️
+                                    </button>
+                                  </div>
+                                  <div style={{ fontSize: '10px', color: '#059669', marginTop: '3px', fontWeight: 600 }}>
+                                    إذن رسمي معتمد
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            if (isSysGrace || inc.actionType === 'grace') {
+                              return (
+                                <div>
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                    <div style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: 'rgba(14, 165, 233, 0.1)',
+                                      color: '#0284c7',
+                                      border: '1px solid rgba(14, 165, 233, 0.25)',
+                                      padding: '3px 8px',
+                                      borderRadius: '6px',
+                                      fontSize: '11.5px',
+                                      fontWeight: 700
+                                    }} title={inc.overrideReason || inc.details}>
+                                      <span>🤖</span>
+                                      <span>{inc.actionLabel || `سماح تلقائي (وفق اللائحة - المرة #${inc.occurrenceNumber || 1})`}</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedIncidentAudit(inc);
+                                      }}
+                                      style={{
+                                        border: '1px solid #bae6fd',
+                                        background: '#f0f9ff',
+                                        color: '#0284c7',
+                                        padding: '2px 6px',
+                                        borderRadius: '6px',
+                                        fontSize: '11px',
+                                        fontWeight: 700,
+                                        cursor: 'pointer'
+                                      }}
+                                      title="تفاصيل السند اللائحي والحساب الآلي"
+                                    >
+                                      ℹ️
+                                    </button>
+                                  </div>
+                                  <div style={{ fontSize: '10px', color: '#0284c7', marginTop: '3px', fontWeight: 600 }}>
+                                    سماح آلي (لائحة العمل - بدون خصم)
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div>
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                  <div style={{
+                                    fontWeight: 700,
+                                    color: inc.actionType === 'termination' ? '#dc2626' : '#ea580c'
+                                  }}>
+                                    {inc.actionLabel}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedIncidentAudit(inc);
+                                    }}
+                                    style={{
+                                      border: '1px solid #fed7aa',
+                                      background: '#fff7ed',
+                                      color: '#c2410c',
+                                      padding: '2px 6px',
+                                      borderRadius: '6px',
+                                      fontSize: '11px',
+                                      fontWeight: 700,
+                                      cursor: 'pointer'
+                                    }}
+                                    title="تفاصيل الحساب اللائحي والخصم"
+                                  >
+                                    ℹ️
+                                  </button>
+                                </div>
+                                {inc.deductionMinutes > 0 && (
+                                  <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '2px' }}>
+                                    خصم: {inc.deductionMinutes} دقيقة ({inc.deductionHours} ساعة)
+                                  </div>
+                                )}
+                                {isAdminModifiedOrReactivated && (
+                                  <div style={{ fontSize: '10px', color: inc.status === 'modified' ? '#2563eb' : '#059669', marginTop: '2px', fontWeight: 600 }}>
+                                    {inc.status === 'modified' ? `✏️ تعديل إداري (${modifierName})` : `⚡ تفعيل إداري (${modifierName})`}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td style={{ padding: '12px 14px', fontWeight: 700, color: inc.penaltyAmount > 0 ? '#dc2626' : 'var(--muted)' }}>
                           {inc.penaltyAmount > 0 ? `${fmt(inc.penaltyAmount)} ج.م` : 'بدون خصم'}
                         </td>
                         <td style={{ padding: '12px 14px' }}>
-                          {inc.status === 'approved_permission_exempt' && (
-                            <span style={{ background: 'rgba(16,185,129,0.15)', color: '#047857', border: '1px solid rgba(16,185,129,0.3)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }} title={inc.overrideReason}>
-                              ⏰ إذن معتمد (معفى من الخصم)
-                            </span>
-                          )}
-                          {inc.status === 'approved' && (
-                            <span style={{ background: 'rgba(16,185,129,0.1)', color: '#10b981', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }}>
-                              ✅ معتمد
-                            </span>
-                          )}
-                          {inc.status === 'pending' && (
-                            <span style={{ background: 'rgba(245,158,11,0.1)', color: '#f59e0b', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }}>
-                              ⏳ معلق
-                            </span>
-                          )}
-                          {inc.status === 'modified' && (
-                            <span style={{ background: 'rgba(59,130,246,0.1)', color: '#3b82f6', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }} title={inc.overrideReason}>
-                              ✏️ مستثنى / معدل
-                            </span>
-                          )}
-                          {inc.status === 'cancelled' && (
-                            <span style={{ background: 'rgba(220,38,38,0.1)', color: '#dc2626', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }} title={inc.overrideReason}>
-                              🚫 ملغي
-                            </span>
-                          )}
+                          {(() => {
+                            const { isSysGrace, isPerm, isAdminWaived } = classifyLateIncidentDisplay(inc);
+
+                            if (isPerm) {
+                              return (
+                                <span style={{ background: 'rgba(16,185,129,0.15)', color: '#047857', border: '1px solid rgba(16,185,129,0.3)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }} title={inc.overrideReason}>
+                                  ⏰ إذن معتمد (معفى)
+                                </span>
+                              );
+                            }
+                            if (isAdminWaived) {
+                              return (
+                                <span style={{ background: 'rgba(99,102,241,0.1)', color: '#4338ca', border: '1px solid rgba(99,102,241,0.25)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }} title={inc.cancellationReason || inc.overrideReason}>
+                                  👔 ملغي بقرار الإدارة
+                                </span>
+                              );
+                            }
+                            if (isSysGrace || (inc.status === 'approved' && inc.actionType === 'grace')) {
+                              return (
+                                <span style={{ background: 'rgba(14,165,233,0.1)', color: '#0284c7', border: '1px solid rgba(14,165,233,0.25)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }} title={inc.overrideReason}>
+                                  🤖 سماح نظام (وفق اللائحة)
+                                </span>
+                              );
+                            }
+                            if (inc.status === 'modified') {
+                              return (
+                                <span style={{ background: 'rgba(59,130,246,0.1)', color: '#3b82f6', border: '1px solid rgba(59,130,246,0.25)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }} title={inc.overrideReason}>
+                                  ✏️ مستثنى / معدل
+                                </span>
+                              );
+                            }
+                            if (inc.status === 'objection_pending') {
+                              return (
+                                <span style={{ background: 'rgba(245,158,11,0.1)', color: '#d97706', border: '1px solid rgba(245,158,11,0.25)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }}>
+                                  ✋ تظلم قيد المراجعة
+                                </span>
+                              );
+                            }
+                            if (inc.status === 'pending') {
+                              return (
+                                <span style={{ background: 'rgba(245,158,11,0.1)', color: '#f59e0b', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }}>
+                                  ⏳ معلق
+                                </span>
+                              );
+                            }
+                            if (inc.isReactivated) {
+                              return (
+                                <span style={{ background: 'rgba(16,185,129,0.12)', color: '#059669', border: '1px solid rgba(16,185,129,0.3)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }} title={inc.overrideReason}>
+                                  ⚡ مفعل بقرار الإدارة
+                                </span>
+                              );
+                            }
+                            return (
+                              <span style={{ background: 'rgba(16,185,129,0.1)', color: '#10b981', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 600 }}>
+                                ✅ معتمد
+                              </span>
+                            );
+                          })()}
                         </td>
                         {canModifyOrExempt && (
                           <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedIncidentForEdit(inc);
-                                setOverrideAction(inc.actionType || 'grace');
-                                setOverrideDeductionMinutes(inc.deductionMinutes || 0);
-                                setOverrideReason(inc.overrideReason || '');
-                                setOverrideStatus(inc.status || 'approved');
-                              }}
-                              style={{
-                                padding: '5px 12px',
-                                fontSize: '12px',
-                                borderRadius: '6px',
-                                border: '1px solid var(--border)',
-                                cursor: 'pointer'
-                              }}
-                              title="تعديل أو استثناء الجزاء مع كتابة مبرر"
-                            >
-                              ⚙️ تعديل / استثناء
-                            </button>
+                            <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'center' }}>
+                              {(inc.status === 'cancelled' || inc.isCancelled || inc.waived) && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDirectActivatePenalty(inc);
+                                  }}
+                                  style={{
+                                    padding: '5px 10px',
+                                    fontSize: '11px',
+                                    fontWeight: 700,
+                                    borderRadius: '6px',
+                                    border: '1px solid #10b981',
+                                    color: '#059669',
+                                    background: '#ecfdf5',
+                                    cursor: 'pointer',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px'
+                                  }}
+                                  title="تفعيل الجزاء فوراً واحتسابه وفق اللائحة"
+                                >
+                                  ⚡ تفعيل الجزاء
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedIncidentForEdit(inc);
+                                  const isCancelled = inc.status === 'cancelled' || inc.isCancelled || inc.waived;
+                                  if (isCancelled) {
+                                    setOverrideAction('policy');
+                                    setOverrideStatus('approved');
+                                    setOverrideDeductionMinutes(0);
+                                    setOverrideReason(inc.overrideReason || 'تفعيل الجزاء وتطبيق لائحة التأخيرات');
+                                  } else {
+                                    setOverrideAction(inc.actionType === 'deduction' ? 'deduction' : (inc.actionType === 'termination' ? 'termination' : 'grace'));
+                                    setOverrideDeductionMinutes(inc.deductionMinutes || 0);
+                                    setOverrideReason(inc.overrideReason || '');
+                                    setOverrideStatus(inc.status || 'approved');
+                                  }
+                                }}
+                                style={{
+                                  padding: '5px 12px',
+                                  fontSize: '12px',
+                                  borderRadius: '6px',
+                                  border: '1px solid var(--border)',
+                                  cursor: 'pointer'
+                                }}
+                                title="تعديل أو استثناء الجزاء مع كتابة مبرر"
+                              >
+                                ⚙️ تعديل / استثناء
+                              </button>
+                            </div>
                           </td>
                         )}
                       </tr>
@@ -1456,8 +2546,37 @@ export default function LatePenaltyPolicyModule({
             <div style={{ background: 'var(--background)', padding: '12px', borderRadius: '10px', marginBottom: '16px', fontSize: '13px' }}>
               <div><strong>الموظف:</strong> {selectedIncidentForEdit.employeeName} ({selectedIncidentForEdit.employeeCode})</div>
               <div><strong>التاريخ:</strong> {selectedIncidentForEdit.date} | <strong>الشيفت المجدول:</strong> {selectedIncidentForEdit.scheduledStartTime} | <strong>الحضور:</strong> {selectedIncidentForEdit.actualPunchInTime}</div>
-              <div><strong>الفئة والتكرار:</strong> {selectedIncidentForEdit.tierName} (المرة #{selectedIncidentForEdit.occurrenceNumber})</div>
+              <div><strong>الفئة والتكرار:</strong> {selectedIncidentForEdit.tierName} (المرة #{selectedIncidentForEdit.occurrenceNumber || 1}{selectedIncidentForEdit.cycleOccurrenceNumber ? ` — الواقعة رقم ${selectedIncidentForEdit.cycleOccurrenceNumber} بالدورة` : ''})</div>
             </div>
+
+            {(selectedIncidentForEdit.status === 'cancelled' || selectedIncidentForEdit.isCancelled || selectedIncidentForEdit.waived) && (
+              <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', padding: '10px 14px', borderRadius: '8px', marginBottom: '14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                <div style={{ fontSize: '12px' }}>
+                  <strong>💡 حالة الجزاء الحالية:</strong> هذا الجزاء <strong>ملغي</strong> بقرار إداري سابق. لتفعيله اختر <strong>تفعيل واحتساب وفق اللائحة</strong> أو <strong>خصم مخصص</strong> أدناه.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverrideAction('policy');
+                    setOverrideStatus('approved');
+                    setOverrideReason('تفعيل الجزاء وتطبيق لائحة التأخيرات بقرار الإدارة');
+                  }}
+                  style={{
+                    background: '#059669',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '6px',
+                    padding: '5px 12px',
+                    fontSize: '11px',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  ⚡ ضبط التفعيل اللائحي
+                </button>
+              </div>
+            )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div className="field">
@@ -1465,12 +2584,26 @@ export default function LatePenaltyPolicyModule({
                 <select
                   value={overrideAction}
                   onChange={(e) => {
-                    setOverrideAction(e.target.value);
-                    if (e.target.value === 'grace') setOverrideDeductionMinutes(0);
+                    const val = e.target.value;
+                    setOverrideAction(val);
+                    if (val === 'policy') {
+                      setOverrideStatus('approved');
+                      setOverrideDeductionMinutes(0);
+                      if (!overrideReason.trim()) setOverrideReason('تفعيل الجزاء وتطبيق لائحة التأخيرات');
+                    } else if (val === 'grace') {
+                      setOverrideStatus('cancelled');
+                      setOverrideDeductionMinutes(0);
+                    } else if (val === 'deduction') {
+                      setOverrideStatus('modified');
+                      if (!overrideDeductionMinutes) setOverrideDeductionMinutes(30);
+                    } else if (val === 'termination') {
+                      setOverrideStatus('approved');
+                    }
                   }}
                 >
-                  <option value="grace">سماح (استثناء إداري بدون خصم)</option>
-                  <option value="deduction">خصم زمني مخصص</option>
+                  <option value="policy">⚡ تفعيل واحتساب وفق اللائحة (تطبيق الجزاء اللائحي)</option>
+                  <option value="deduction">خصم زمني مخصص (تحديد دقائق الخصم)</option>
+                  <option value="grace">سماح (استثناء إداري بدون خصم - إلغاء الجزاء)</option>
                   <option value="termination">فصل / تحقيق إداري</option>
                 </select>
               </div>
@@ -1489,10 +2622,27 @@ export default function LatePenaltyPolicyModule({
 
               <div className="field">
                 <label>حالة الجزاء</label>
-                <select value={overrideStatus} onChange={(e) => setOverrideStatus(e.target.value)}>
+                <select
+                  value={overrideStatus}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setOverrideStatus(val);
+                    if (val === 'approved') {
+                      if (overrideAction === 'grace') setOverrideAction('policy');
+                    } else if (val === 'cancelled') {
+                      setOverrideAction('grace');
+                      setOverrideDeductionMinutes(0);
+                    } else if (val === 'modified') {
+                      if (overrideAction === 'grace' || overrideAction === 'policy') {
+                        setOverrideAction('deduction');
+                        if (!overrideDeductionMinutes) setOverrideDeductionMinutes(30);
+                      }
+                    }
+                  }}
+                >
+                  <option value="approved">معتمد عادي (مفعل وفق اللائحة)</option>
                   <option value="modified">معدل / استثناء معتمد</option>
-                  <option value="cancelled">إلغاء الجزاء نهائياً</option>
-                  <option value="approved">معتمد عادي</option>
+                  <option value="cancelled">إلغاء الجزاء نهائياً (مستثنى)</option>
                 </select>
               </div>
 
@@ -1528,6 +2678,274 @@ export default function LatePenaltyPolicyModule({
                   💾 حفظ وتوثيق التعديل
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Incident Audit Trail & Attribution Detail */}
+      {selectedIncidentAudit && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedIncidentAudit(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.65)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1050,
+            padding: '16px',
+            backdropFilter: 'blur(3px)'
+          }}
+        >
+          <div
+            className="modal-content"
+            style={{
+              background: '#ffffff',
+              borderRadius: '16px',
+              maxWidth: '620px',
+              width: '100%',
+              padding: '24px',
+              boxShadow: '0 20px 40px rgba(0,0,0,0.2)',
+              fontFamily: 'Cairo, sans-serif',
+              direction: 'rtl',
+              textAlign: 'right',
+              border: '1px solid #e2e8f0',
+              maxHeight: '90vh',
+              overflowY: 'auto'
+            }}
+          >
+            {/* Header */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '14px', marginBottom: '18px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ fontSize: '24px' }}>📜</span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '17px', fontWeight: 800, color: '#0f172a' }}>
+                    سجل وتفاصيل القرار التأديبي (Audit Trail)
+                  </h3>
+                  <span style={{ fontSize: '12px', color: '#64748b' }}>
+                    توثيق كامل لمصدر القرار وهوية منفذه والتوقيت الدقيق
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedIncidentAudit(null)}
+                style={{
+                  background: '#f1f5f9',
+                  border: 'none',
+                  borderRadius: '50%',
+                  width: '32px',
+                  height: '32px',
+                  cursor: 'pointer',
+                  fontSize: '14px',
+                  color: '#475569',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Employee & Date Banner */}
+            <div style={{ background: '#f8fafc', padding: '14px 16px', borderRadius: '12px', border: '1px solid #e2e8f0', marginBottom: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+              <div>
+                <div style={{ fontSize: '15px', fontWeight: 800, color: '#1e293b' }}>
+                  {selectedIncidentAudit.employeeName}
+                </div>
+                <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                  كود: <span style={{ fontWeight: 700, color: '#0f172a' }}>{selectedIncidentAudit.employeeCode}</span> · الفرع: <span style={{ fontWeight: 700, color: '#0f172a' }}>{selectedIncidentAudit.branchName}</span>
+                </div>
+              </div>
+              <div style={{ background: '#ffffff', padding: '6px 14px', borderRadius: '8px', border: '1px solid #cbd5e1', textAlign: 'center' }}>
+                <div style={{ fontSize: '11px', color: '#64748b' }}>تاريخ الواقعة</div>
+                <div style={{ fontSize: '13px', fontWeight: 800, color: '#0f172a' }}>{selectedIncidentAudit.date}</div>
+              </div>
+            </div>
+
+            {/* Decision Attribution Card */}
+            {(() => {
+              const { isSysGrace, isPerm, isAdminWaived, isAdminModifiedOrReactivated, modifierName } = classifyLateIncidentDisplay(selectedIncidentAudit);
+
+              if (isAdminWaived) {
+                const modifier = selectedIncidentAudit.modifiedBy || selectedIncidentAudit.cancelledBy;
+                const adminName = modifierName;
+                const adminRole = typeof modifier === 'object' ? modifier?.role || 'مسؤول إداري' : 'الإدارة العليا';
+                const actionTime = selectedIncidentAudit.modifiedAt || selectedIncidentAudit.cancelledAt || selectedIncidentAudit.waivedAt;
+
+                return (
+                  <div style={{ background: 'rgba(99, 102, 241, 0.05)', border: '1.5px solid #818cf8', borderRadius: '12px', padding: '16px', marginBottom: '16px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                      <span style={{ fontSize: '18px' }}>👔</span>
+                      <span style={{ fontSize: '14px', fontWeight: 800, color: '#3730a3' }}>
+                        قرار إداري يدوي (بشري) — إلغاء / استثناء الجزاء
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', fontSize: '12.5px', marginBottom: '10px' }}>
+                      <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e0e7ff' }}>
+                        <span style={{ color: '#6366f1', fontWeight: 600 }}>المسؤول الذي قام بالإجراء:</span>
+                        <div style={{ fontWeight: 800, color: '#1e1b4b', marginTop: '2px' }}>{adminName}</div>
+                      </div>
+                      <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e0e7ff' }}>
+                        <span style={{ color: '#6366f1', fontWeight: 600 }}>الصفة / الصلاحية:</span>
+                        <div style={{ fontWeight: 700, color: '#1e1b4b', marginTop: '2px' }}>{adminRole}</div>
+                      </div>
+                      <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e0e7ff', gridColumn: '1 / -1' }}>
+                        <span style={{ color: '#6366f1', fontWeight: 600 }}>توقيت العملية الدقيق:</span>
+                        <div style={{ fontWeight: 700, color: '#1e1b4b', marginTop: '2px', direction: 'ltr', textAlign: 'right' }}>
+                          {actionTime ? new Date(actionTime).toLocaleString('ar-EG', { dateStyle: 'full', timeStyle: 'medium' }) : 'مسجل مسبقاً في المنظومة'}
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ background: '#ffffff', padding: '10px 12px', borderRadius: '8px', border: '1px solid #e0e7ff' }}>
+                      <span style={{ color: '#4338ca', fontWeight: 700, fontSize: '12px' }}>سبب الإلغاء / الاستثناء المدخل:</span>
+                      <div style={{ color: '#0f172a', fontWeight: 600, fontSize: '13px', marginTop: '4px', lineHeight: 1.6 }}>
+                        {selectedIncidentAudit.cancellationReason || selectedIncidentAudit.overrideReason || 'استثناء يدوي معتمد بقرار الإدارة العليا'}
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (isPerm) {
+                return (
+                  <div style={{ background: 'rgba(16, 185, 129, 0.05)', border: '1.5px solid #34d399', borderRadius: '12px', padding: '16px', marginBottom: '16px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                      <span style={{ fontSize: '18px' }}>🎫</span>
+                      <span style={{ fontSize: '14px', fontWeight: 800, color: '#065f46' }}>
+                        سماح تلقائي من النظام (لوجود إذن رسمي معتمد)
+                      </span>
+                    </div>
+                    <div style={{ background: '#ffffff', padding: '10px 12px', borderRadius: '8px', border: '1px solid #d1fae5', fontSize: '13px', color: '#047857', lineHeight: 1.6 }}>
+                      تم إلغاء الجزاء والخصم المالي تلقائياً بواسطة المنظومة لاقتران هذا اليوم بإذن تأخير / خروج رسمي معتمد من الإدارة.
+                      {selectedIncidentAudit.permissionRequestId && (
+                        <div style={{ marginTop: '4px', fontWeight: 700 }}>
+                          رقم طلب الإذن: {selectedIncidentAudit.permissionRequestId}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              if (isSysGrace || selectedIncidentAudit.actionType === 'grace') {
+                return (
+                  <div style={{ background: 'rgba(14, 165, 233, 0.05)', border: '1.5px solid #38bdf8', borderRadius: '12px', padding: '16px', marginBottom: '16px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                      <span style={{ fontSize: '18px' }}>🤖</span>
+                      <span style={{ fontSize: '14px', fontWeight: 800, color: '#0369a1' }}>
+                        سماح تلقائي من النظام (وفق نصوص اللائحة)
+                      </span>
+                    </div>
+                    <div style={{ background: '#ffffff', padding: '10px 12px', borderRadius: '8px', border: '1px solid #e0f2fe', fontSize: '13px', color: '#0284c7', lineHeight: 1.6 }}>
+                      <div style={{ fontWeight: 700, color: '#0369a1', marginBottom: '4px' }}>
+                        المنفذ: محرك لائحة الجزاءات الذكي (نظام الموارد البشرية)
+                      </div>
+                      تنص نصوص لائحة العمل على إعفاء الموظف في <strong>المرة #{selectedIncidentAudit.occurrenceNumber || 1}</strong> من فئة <strong>{selectedIncidentAudit.tierName || selectedIncidentAudit.tierKey}</strong> دون تطبيق أي خصم مالي. لم يقم أي إداري بإلغائها يدوياً.
+                    </div>
+                  </div>
+                );
+              }
+
+              const modifier = selectedIncidentAudit.modifiedBy;
+              const adminRole = typeof modifier === 'object' ? modifier?.role || 'مسؤول إداري' : 'الإدارة العليا';
+              const actionTime = selectedIncidentAudit.reactivatedAt || selectedIncidentAudit.modifiedAt;
+
+              return (
+                <div style={{ background: isAdminModifiedOrReactivated ? 'rgba(16, 185, 129, 0.05)' : 'rgba(234, 88, 12, 0.05)', border: `1.5px solid ${isAdminModifiedOrReactivated ? '#34d399' : '#fb923c'}`, borderRadius: '12px', padding: '16px', marginBottom: '16px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
+                    <span style={{ fontSize: '18px' }}>{isAdminModifiedOrReactivated ? '⚡' : '⚖️'}</span>
+                    <span style={{ fontSize: '14px', fontWeight: 800, color: isAdminModifiedOrReactivated ? '#065f46' : '#9a3412' }}>
+                      {isAdminModifiedOrReactivated
+                        ? (selectedIncidentAudit.status === 'modified' ? 'جزاء معدل ومطبق بقرار الإدارة العليا' : 'جزاء مفعل ومطبق بقرار الإدارة العليا')
+                        : 'جزاء لائحي مطبق — خصم مالي معتمد'}
+                    </span>
+                  </div>
+                  <div style={{ background: '#ffffff', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${isAdminModifiedOrReactivated ? '#d1fae5' : '#ffedd5'}`, fontSize: '13px', color: isAdminModifiedOrReactivated ? '#047857' : '#c2410c' }}>
+                    الإجراء: <strong>{selectedIncidentAudit.actionLabel}</strong> · قيمة الخصم: <strong>{fmt(selectedIncidentAudit.penaltyAmount)} ج.م</strong> ({selectedIncidentAudit.deductionMinutes} دقيقة)
+                  </div>
+                  {isAdminModifiedOrReactivated && (
+                    <div style={{ marginTop: '10px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px', fontSize: '12px' }}>
+                      <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #d1fae5' }}>
+                        <span style={{ color: '#059669', fontWeight: 600 }}>المسؤول المنفذ:</span>
+                        <div style={{ fontWeight: 800, color: '#064e3b', marginTop: '2px' }}>{modifierName} ({adminRole})</div>
+                      </div>
+                      <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #d1fae5' }}>
+                        <span style={{ color: '#059669', fontWeight: 600 }}>توقيت التفعيل / التعديل:</span>
+                        <div style={{ fontWeight: 700, color: '#064e3b', marginTop: '2px', direction: 'ltr', textAlign: 'right' }}>
+                          {actionTime ? new Date(actionTime).toLocaleString('ar-EG', { dateStyle: 'full', timeStyle: 'medium' }) : 'مسجل في المنظومة'}
+                        </div>
+                      </div>
+                      {selectedIncidentAudit.overrideReason && (
+                        <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #d1fae5', gridColumn: '1 / -1' }}>
+                          <span style={{ color: '#059669', fontWeight: 700 }}>سبب التفعيل / التعديل:</span>
+                          <div style={{ color: '#0f172a', fontWeight: 600, marginTop: '2px' }}>{selectedIncidentAudit.overrideReason}</div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Shift Details Metrics */}
+            <div style={{ background: '#f8fafc', padding: '14px 16px', borderRadius: '12px', border: '1px solid #e2e8f0', marginBottom: '20px' }}>
+              <div style={{ fontSize: '13px', fontWeight: 700, color: '#475569', marginBottom: '10px' }}>
+                ⏱️ تفاصيل البصمة والوردية المسجلة:
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', textAlign: 'center' }}>
+                <div style={{ background: '#ffffff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                  <div style={{ fontSize: '11px', color: '#64748b' }}>موعد الشيفت</div>
+                  <div style={{ fontSize: '14px', fontWeight: 800, color: '#0f172a' }}>{selectedIncidentAudit.scheduledStartTime || '—'}</div>
+                </div>
+                <div style={{ background: '#ffffff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                  <div style={{ fontSize: '11px', color: '#64748b' }}>الحضور الفعلي</div>
+                  <div style={{ fontSize: '14px', fontWeight: 800, color: '#0f172a' }}>{selectedIncidentAudit.actualPunchInTime || '—'}</div>
+                </div>
+                <div style={{ background: '#ffffff', padding: '8px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                  <div style={{ fontSize: '11px', color: '#64748b' }}>دقائق التأخير</div>
+                  <div style={{ fontSize: '14px', fontWeight: 800, color: '#dc2626' }}>{selectedIncidentAudit.lateMinutes || 0} دقيقة</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              {(selectedIncidentAudit.status === 'cancelled' || selectedIncidentAudit.isCancelled || selectedIncidentAudit.waived) && canModifyOrExempt && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const inc = selectedIncidentAudit;
+                    setSelectedIncidentAudit(null);
+                    handleDirectActivatePenalty(inc);
+                  }}
+                  style={{
+                    background: '#ecfdf5',
+                    color: '#059669',
+                    border: '1px solid #a7f3d0',
+                    padding: '8px 16px',
+                    borderRadius: '8px',
+                    fontSize: '13px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  ⚡ تفعيل الخصم الآن
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setSelectedIncidentAudit(null)}
+                style={{ padding: '8px 20px', borderRadius: '8px', cursor: 'pointer', fontWeight: 700 }}
+              >
+                إغلاق
+              </button>
             </div>
           </div>
         </div>

@@ -8,7 +8,7 @@ import {
   UserCheck,
   RefreshCw
 } from 'lucide-react';
-import { outstockVerifyEmployeeCode } from '../../../utils/outstockApiClient';
+import { outstockVerifyEmployeeCode, setOutstockToken } from '../../../utils/outstockApiClient';
 
 /**
  * EmployeeCodeAuthModal.jsx
@@ -83,6 +83,9 @@ export default function EmployeeCodeAuthModal({
     try {
       const res = await outstockVerifyEmployeeCode(cleanCode);
       if (res?.success && res.employee) {
+        if (res.token) {
+          setOutstockToken(res.token);
+        }
         setVerifiedEmployee(res.employee);
         setTimeout(() => {
           onSuccess(res.employee);

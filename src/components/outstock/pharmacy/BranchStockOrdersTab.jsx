@@ -18,7 +18,12 @@ import {
   AlertTriangle,
   MessageSquare
 } from 'lucide-react';
-import { outstockGetOrders, outstockReceiveBranchStockOrder } from '../../../utils/outstockApiClient';
+import {
+  outstockGetOrders,
+  outstockReceiveBranchStockOrder,
+  setOutstockToken,
+  ensureValidOutstockToken
+} from '../../../utils/outstockApiClient';
 import NewBranchStockOrderModal from './NewBranchStockOrderModal';
 import EmployeeCodeAuthModal from '../common/EmployeeCodeAuthModal';
 
@@ -86,7 +91,9 @@ export default function BranchStockOrdersTab({
   };
 
   useEffect(() => {
-    fetchBranchOrders();
+    ensureValidOutstockToken().catch(() => {}).finally(() => {
+      fetchBranchOrders();
+    });
   }, [branchId]);
 
   // استماع المزامنة اللحظية والردود على طلبات الفرع
@@ -121,6 +128,9 @@ export default function BranchStockOrdersTab({
   };
 
   const handleReceiverAuthSuccess = (emp) => {
+    if (emp?.token) {
+      setOutstockToken(emp.token);
+    }
     setAuthenticatedReceiver(emp);
     setIsReceiverAuthOpen(false);
     setIsNewOrderModalOpen(true);

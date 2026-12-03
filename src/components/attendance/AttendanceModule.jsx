@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, memo } from 'react';
 import AttendancePunchesModal from './AttendancePunchesModal';
 import { recalculateEmployeeCycleLateness, getEffectiveShiftHours, reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
 import { getEmployeeDaySchedule } from '../../utils/rosterEngine';
@@ -10,6 +10,7 @@ import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngi
 import {
   getEmpDisplayName,
   isEmployeeActive,
+  isEmployeeInPayrollCycle,
   getEmployeeManualPunchesCount,
   getRealTodayStr,
   getPunchMethodDetails,
@@ -70,17 +71,21 @@ export default function AttendanceModule({
     }
   }, [filterMode]);
 
+  const [isPendingPeriodSwitch, startPeriodSwitch] = React.useTransition();
+
   // Handle Month Change
   const handleMonthChange = (newMonth) => {
     if (!newMonth) return;
-    setEffectiveMonth(newMonth);
-    setEffectiveFilterMode('month');
-    if (typeof setMonthPicker === 'function') {
-      setMonthPicker(newMonth);
-    }
-    if (typeof setFilterMode === 'function') {
-      setFilterMode('month');
-    }
+    startPeriodSwitch(() => {
+      setEffectiveMonth(newMonth);
+      setEffectiveFilterMode('month');
+      if (typeof setMonthPicker === 'function') {
+        setMonthPicker(newMonth);
+      }
+      if (typeof setFilterMode === 'function') {
+        setFilterMode('month');
+      }
+    });
   };
 
   // Previous Month
@@ -117,10 +122,12 @@ export default function AttendanceModule({
   // Toggle All Records
   const handleToggleAllRecords = () => {
     const newMode = effectiveFilterMode === 'all' ? 'month' : 'all';
-    setEffectiveFilterMode(newMode);
-    if (typeof setFilterMode === 'function') {
-      setFilterMode(newMode);
-    }
+    startPeriodSwitch(() => {
+      setEffectiveFilterMode(newMode);
+      if (typeof setFilterMode === 'function') {
+        setFilterMode(newMode);
+      }
+    });
   };
 
   // Cycle range for effective month
@@ -173,6 +180,19 @@ export default function AttendanceModule({
 
   const employees = state.employees || [];
   const branches = state.branches || [];
+  const branchesMap = useMemo(() => {
+    const map = new Map();
+    for (const b of branches) {
+      if (b?.id) map.set(String(b.id), b);
+    }
+    return map;
+  }, [branches]);
+
+  const todayStrNow = useMemo(() => typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10), []);
+
+  const handleSelectPunchEmp = useCallback((emp) => {
+    setSelectedPunchEmp(emp);
+  }, []);
 
   // ⚡ تسريع فائق: فهرسة مسبقة للورديات والطلبات حسب الموظف O(1) لمنع تكرار مئات آلاف العمليات O(N*M)
   const shiftsByEmpIdMap = useMemo(() => {
@@ -216,19 +236,23 @@ export default function AttendanceModule({
     const targetBranchObj = selectedBranch ? { id: selectedBranch } : null;
 
     return employees.filter((emp) => {
-      if (!isEmployeeActive(emp)) return false;
+      const isActive = isEmployeeActive(emp);
+      const inCycle = !isActive && effectiveFilterMode !== 'all' && isEmployeeInPayrollCycle(emp, effectiveMonth, selectedBranch || null, state?.orgSettings);
+      if (!isActive && !inCycle) return false;
+
       if (selectedBranch) {
-        const matchPrimary = isBranchMatch(emp.branchId, targetBranchObj);
-        const matchDetails = emp.branchesDetails && emp.branchesDetails.some((bd) => isBranchMatch(bd.branchId, targetBranchObj));
+        const matchPrimary = isBranchMatch(emp.branchId, targetBranchObj) && isActive;
+        const matchDetails = emp.branchesDetails && emp.branchesDetails.some((bd) => !bd?.isResigned && bd?.status !== 'cycle_terminated' && isBranchMatch(bd.branchId, targetBranchObj));
+        const matchArchived = inCycle && emp.archivedBranchesDetails && emp.archivedBranchesDetails.some((ad) => isBranchMatch(ad.branchId, targetBranchObj));
         const empShifts = shiftsByEmpIdMap.get(String(emp.id)) || (emp.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || [];
         const hasShiftsInBranch = empShifts.some(s => s && s.date && activePeriodFilter(s.date) && isBranchMatch(s.branchId, targetBranchObj));
-        const isSecondedToBranch = (state?.secondments || []).some(sec => {
+        const isSecondedToBranch = isActive && (state?.secondments || []).some(sec => {
           if (!sec || sec.status === 'RECALLED' || sec.status === 'CANCELLED' || sec.isDeleted) return false;
           const isEmp = String(sec.employeeId) === String(emp.id) || (emp.code && String(sec.employeeCode) === String(emp.code));
           if (!isEmp) return false;
           return isBranchMatch(sec.targetBranchId, targetBranchObj);
         });
-        if (!matchPrimary && !matchDetails && !hasShiftsInBranch && !isSecondedToBranch) return false;
+        if (!matchPrimary && !matchDetails && !matchArchived && !hasShiftsInBranch && !isSecondedToBranch) return false;
       }
       if (q) {
         const matchName = emp.name?.toLowerCase().includes(q);
@@ -238,7 +262,7 @@ export default function AttendanceModule({
       }
       return true;
     });
-  }, [employees, selectedBranch, searchQuery, shiftsByEmpIdMap, activePeriodFilter]);
+  }, [employees, selectedBranch, searchQuery, shiftsByEmpIdMap, activePeriodFilter, effectiveMonth, effectiveFilterMode, state?.orgSettings, state?.secondments]);
 
   const manualFilteredEmployees = useMemo(() => {
     return employees.filter(isEmployeeActive).filter((emp) => {
@@ -293,10 +317,16 @@ export default function AttendanceModule({
       const homeBranch = branches.find((b) => isBranchMatch(sec.homeBranchId || emp?.branchId, b));
       const targetBranch = branches.find((b) => isBranchMatch(sec.targetBranchId, b));
 
-      const activeShift = (state.activeShifts || []).find((as) => {
-        if (!as) return false;
-        return String(as.employeeId) === String(emp?.id) || (emp?.code && String(as.employeeCode) === String(emp.code));
-      });
+      const activeShiftList = Array.isArray(state?.activeShifts)
+        ? state.activeShifts
+        : Object.values(state?.activeShifts || {});
+      const activeShift =
+        (emp?.id && (state?.activeShifts?.[emp.id] || state?.activeShifts?.[String(emp.id)])) ||
+        (emp?.code && (state?.activeShifts?.[emp.code] || state?.activeShifts?.[String(emp.code)])) ||
+        activeShiftList.find((as) => {
+          if (!as) return false;
+          return String(as.employeeId) === String(emp?.id) || (emp?.code && String(as.employeeCode) === String(emp.code));
+        }) || null;
 
       const empShifts = shiftsByEmpIdMap.get(String(emp?.id)) || (emp?.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || [];
       const todayHostShift = empShifts.find((s) => s && s.date === todayStr && isBranchMatch(s.branchId, targetBranch));
@@ -800,6 +830,7 @@ export default function AttendanceModule({
           <div style={{ display: 'inline-flex', alignItems: 'center', background: '#fff', border: '1.5px solid #0d9488', borderRadius: '10px', padding: '3px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
             <button
               type="button"
+              className="active:scale-95 transition-transform"
               onClick={handlePrevMonth}
               title="الانتقال إلى الشهر السابق"
               style={{
@@ -839,6 +870,7 @@ export default function AttendanceModule({
 
             <button
               type="button"
+              className="active:scale-95 transition-transform"
               onClick={handleNextMonth}
               title="الانتقال إلى الشهر التالي"
               style={{
@@ -861,6 +893,7 @@ export default function AttendanceModule({
 
           <button
             type="button"
+            className="active:scale-95 transition-transform"
             onClick={handleCurrentCycle}
             style={{
               background: (effectiveMonth === autoActiveCycle && effectiveFilterMode === 'month') ? '#0d9488' : '#fff',
@@ -884,6 +917,7 @@ export default function AttendanceModule({
 
           <button
             type="button"
+            className="active:scale-95 transition-transform"
             onClick={handleToggleAllRecords}
             style={{
               background: effectiveFilterMode === 'all' ? '#7c3aed' : '#fff',
@@ -904,6 +938,13 @@ export default function AttendanceModule({
             <span>🌐</span>
             <span>{effectiveFilterMode === 'all' ? 'عرض الكل نشط (إلغاء التقييد)' : 'كافة السجلات (الكل)'}</span>
           </button>
+
+          {isPendingPeriodSwitch && (
+            <span style={{ fontSize: '12px', color: '#0d9488', fontWeight: 'bold', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+              <span className="spinner-border spinner-border-sm" role="status" style={{ display: 'inline-block', width: '12px', height: '12px', border: '2px solid #0d9488', borderRightColor: 'transparent', borderRadius: '50%', animation: 'spin 0.75s linear infinite' }} />
+              جاري التحديث...
+            </span>
+          )}
         </div>
 
         {/* Active Range Summary Info */}
@@ -958,7 +999,7 @@ export default function AttendanceModule({
         </div>
       </div>
 
-      <div className="table-responsive">
+      <div className="table-responsive" style={{ opacity: isPendingPeriodSwitch ? 0.7 : 1, transition: 'opacity 150ms ease-in-out' }}>
         <table className="bylaws-table">
           <thead>
             <tr>
@@ -976,220 +1017,21 @@ export default function AttendanceModule({
             {filteredEmployees.length === 0 ? (
               <tr><td colSpan="8" style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>لا يوجد موظفين يطابقون خيارات البحث.</td></tr>
             ) : (
-              filteredEmployees.map((emp) => {
-                const b = branches.find((br) => br.id === emp.branchId);
-                const empShiftsAll = shiftsByEmpIdMap.get(String(emp.id)) || (emp.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || [];
-                const empPunches = empShiftsAll.filter((p) => activePeriodFilter(p.date));
-
-                // فحص إجازة الموظف المعتمدة لليوم
-                const todayStrNow = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
-                const approvedLeaveToday = getEmployeeCurrentApprovedLeave(emp, todayStrNow, state);
-                const hasActualPunchToday = empShiftsAll.some(s =>
-                  s.date === todayStrNow &&
-                  Boolean(s.timeIn && s.timeIn !== '—') &&
-                  s.status !== 'cancelled' && !s.isCancelled
-                );
-
-                // فحص ما إذا كان الموظف لديه بصمة حضور نشطة اليوم أو وردية ليلية عابرة لمنتصف الليل حقيقية (Live Active Shift)
-                const openShiftInShifts = empShiftsAll.find(s => {
-                  if (s.status === 'cancelled' || s.isCancelled || s.status === 'completed') return false;
-                  if (!s.timeIn || s.timeIn === '—') return false;
-                  const hasTimeOut = Boolean(s.timeOut && s.timeOut !== '—' && s.timeOut !== '' && s.timeOut !== 'قيد العمل الآن');
-                  if (hasTimeOut) return false;
-
-                  const sEpoch = getShiftStartEpoch(s);
-                  if (s.date === todayStrNow) return true;
-                  // وردية ليلية بدأت أمس ومستمرة لليوم (خلال نافذة أقصاها 30 ساعة)
-                  return s.date < todayStrNow && sEpoch > 0 && (Date.now() - sEpoch) < 30 * 3600 * 1000;
-                });
-
-                const rawActiveShift = state.activeShifts?.[emp.id] ||
-                  state.activeShifts?.[String(emp.id)] ||
-                  (emp.code && state.activeShifts?.[emp.code]) ||
-                  (emp.code && state.activeShifts?.[String(emp.code)]) ||
-                  openShiftInShifts;
-
-                // إذا كان الموظف في إجازة معتمدة اليوم ولم يقم بالبصمة فعلياً اليوم، لا نعتبره متواجداً
-                const activeShift = (approvedLeaveToday && !hasActualPunchToday) ? null : rawActiveShift;
-                const actEpoch = activeShift ? getShiftStartEpoch(activeShift) : 0;
-
-                const isOvernightActive = Boolean(
-                  activeShift &&
-                  isEmployeeActive(emp) &&
-                  activeShift.date &&
-                  activeShift.date < todayStrNow &&
-                  actEpoch > 0 &&
-                  (Date.now() - actEpoch) < 30 * 3600 * 1000
-                );
-                const hasLiveShift = Boolean(activeShift && isEmployeeActive(emp) && (activeShift.date === todayStrNow || isOvernightActive));
-                const liveElapsedHours = hasLiveShift && actEpoch > 0
-                  ? Math.max(0, Math.round(((Date.now() - actEpoch) / 3600000) * 10) / 10)
-                  : 0;
-
-                const validPunches = empPunches.filter((p) => !p.isRejectedPhoto && p.status !== 'rejected_photo');
-                const distinctBranchesCount = new Set(validPunches.map(p => p.branchId || p.branchName).filter(Boolean)).size;
-                const totalCompletedHours = validPunches.reduce((acc, p) => acc + (getEffectiveShiftHours(p, state) || 0), 0);
-                const totalHours = (totalCompletedHours + liveElapsedHours).toFixed(1);
-                const hasLiveAlreadyInValidPunches = validPunches.some(p => p.isLiveActive || (!p.timeOut || p.timeOut === '—' || p.timeOut === '' || p.timeOut === 'قيد العمل الآن'));
-                const totalShiftsCount = validPunches.length + (hasLiveShift && !hasLiveAlreadyInValidPunches ? 1 : 0);
-                const manualCount = getEmployeeManualPunchesCount(emp.id, state, activePeriodFilter);
-
-                // احتساب الإجازات مدفوعة الأجر المعتمدة للموظف في الفترة لضمان اتساق الساعات الإجمالية
-                const empReqsAll = requestsByEmpIdMap.get(String(emp.id)) || (emp.code ? requestsByEmpIdMap.get(String(emp.code)) : null) || [];
-                const empPaidLeavesInPeriod = empReqsAll.filter(r => {
-                  if (!r) return false;
-                  if (r.status !== 'approved' && r.adminApproved !== true) return false;
-                  if (r.status === 'cancelled' || r.isCancelled || r.status === 'rejected') return false;
-                  if (r.type !== 'leave' && r.type !== 'annual_leave' && r.type !== 'sick_leave' && (!r.leaveType || r.leaveType === '')) return false;
-                  if (r.leaveType === 'unpaid' || r.type === 'unpaid_leave' || r.isUnpaid === true) return false;
-                  const lDate = r.startDate || r.date;
-                  return lDate && activePeriodFilter(lDate);
-                });
-                const paidLeaveDaysCount = empPaidLeavesInPeriod.length;
-                const paidLeaveHoursSum = paidLeaveDaysCount * (parseFloat(emp.workHoursPerDay || emp.workHours) || 8);
-                const effectiveTotalHours = (parseFloat(totalHours) + paidLeaveHoursSum).toFixed(1);
-
-                return (
-                  <tr key={emp.id} style={{ background: hasLiveShift ? 'rgba(236, 253, 245, 0.45)' : 'transparent' }}>
-                    <td style={{ fontWeight: '700' }}>{emp.code}</td>
-                    <td style={{ fontWeight: '800' }}>
-                      {getEmpDisplayName(emp)}
-                      {(() => {
-                        const secToday = (state?.secondments || []).find(s => {
-                          if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
-                          const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
-                          if (!isEmp) return false;
-                          const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
-                          const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
-                          return todayStrNow >= sDate && todayStrNow <= eDate;
-                        });
-                        if (!secToday) return null;
-                        const isHostBranch = String(secToday.targetBranchId) === String(b?.id || emp.branchId);
-                        return (
-                          <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                            <span style={{
-                              fontSize: '10.5px',
-                              color: '#0284c7',
-                              background: '#e0f2fe',
-                              border: '1px solid #7dd3fc',
-                              padding: '1px 8px',
-                              borderRadius: '6px',
-                              fontWeight: '800',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px'
-                            }}>
-                              <span>🔄</span>
-                              <span>{isHostBranch ? `منتدب من ${secToday.homeBranchName}` : `منتدب إلى ${secToday.targetBranchName}`}</span>
-                            </span>
-                          </div>
-                        );
-                      })()}
-                      {approvedLeaveToday && !hasLiveShift && (
-                        <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                          <span style={{ fontSize: '11px', color: '#0369a1', background: '#e0f2fe', border: '1px solid #7dd3fc', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
-                            🏖️ إجازة معتمدة ({approvedLeaveToday.leaveType === 'unpaid' ? 'بدون أجر' : approvedLeaveToday.leaveType === 'sick' ? 'مرضية' : 'سنوية'})
-                          </span>
-                        </div>
-                      )}
-                      {hasLiveShift && (
-                        <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                          <span style={{ fontSize: '11px', color: liveElapsedHours >= 15 ? '#dc2626' : '#059669', fontWeight: '800' }}>
-                            {isOvernightActive
-                              ? `🟢 متواجد الآن 🌙 (${activeShift.timeIn})`
-                              : `🟢 متواجد الآن (${activeShift.timeIn})`}
-                          </span>
-                          {liveElapsedHours >= 15 && (
-                            <span style={{ fontSize: '10px', color: '#b91c1c', background: '#fee2e2', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontWeight: '900' }}>
-                              ⚠️ {liveElapsedHours} س جارية
-                            </span>
-                          )}
-                          {(() => {
-                            const meth = getPunchMethodDetails(activeShift);
-                            return (
-                              <span style={{
-                                background: meth.bg,
-                                color: meth.color,
-                                border: `1px solid ${meth.border}`,
-                                padding: '1px 7px',
-                                borderRadius: '6px',
-                                fontSize: '10px',
-                                fontWeight: '800',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '3px'
-                              }}>
-                                <span>{meth.icon}</span>
-                                <span>{meth.shortLabel}</span>
-                              </span>
-                            );
-                          })()}
-                        </div>
-                      )}
-                    </td>
-                    <td>{b?.name || 'المركز الرئيسي'}</td>
-                    <td>{emp.jobTitle}</td>
-                    <td>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                        <span className="badge badge-primary">
-                          {totalShiftsCount} وردية{paidLeaveDaysCount > 0 ? ` + ${paidLeaveDaysCount} إجازة` : ''}
-                        </span>
-                        {hasLiveShift && (
-                          <span style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '6px', fontSize: '10.5px', fontWeight: '800', textAlign: 'center' }}>
-                            {isOvernightActive ? 'حضور حي 🌙 عابر لمنتصف الليل' : 'حضور حي'}
-                          </span>
-                        )}
-                        {hasLiveShift && liveElapsedHours >= 15 && (
-                          <span style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #f87171', padding: '1px 6px', borderRadius: '6px', fontSize: '10px', fontWeight: '900', textAlign: 'center' }}>
-                            ⚠️ مفتوحة &gt; 15 ساعة
-                          </span>
-                        )}
-                        {distinctBranchesCount > 1 && (
-                          <span style={{ background: '#f0fdf4', color: '#166534', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '6px', fontSize: '10px', fontWeight: '800', textAlign: 'center' }}>
-                            🏢 متعدد الفروع ({distinctBranchesCount})
-                          </span>
-                        )}
-                        {approvedLeaveToday && !hasLiveShift && (
-                          <span style={{ background: '#f0f9ff', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '6px', fontSize: '10.5px', fontWeight: '800', textAlign: 'center' }}>
-                            🏖️ في إجازة معتمدة
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      {manualCount > 0 ? (
-                        <span style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #fcd34d', padding: '3px 10px', borderRadius: '8px', fontWeight: '800', fontSize: '12px' }}>
-                          🖐️ {manualCount} يدوي
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--muted)', fontSize: '12px' }}>0</span>
-                      )}
-                    </td>
-                    <td style={{ color: '#0d9488', fontWeight: '800' }}>
-                      {effectiveTotalHours} ساعة
-                      {paidLeaveHoursSum > 0 && (
-                        <span style={{ display: 'block', fontSize: '10px', color: '#047857', fontWeight: 'bold' }}>
-                          (عمل: {totalHours} س + 🌴 إجازات: {paidLeaveHoursSum} س)
-                        </span>
-                      )}
-                      {hasLiveShift && (
-                        <span style={{ display: 'block', fontSize: '10.5px', color: '#16a34a', fontWeight: 'normal' }}>
-                          (+{liveElapsedHours} س جارية)
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      <button
-                        className="btn btn-start"
-                        style={{ padding: '4px 12px', fontSize: '12.5px' }}
-                        onClick={() => setSelectedPunchEmp(emp)}
-                      >
-                        📋 عرض سجل البصمات التفصيلي
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })
+              filteredEmployees.map((emp) => (
+                <AttendanceEmployeeRow
+                  key={emp.id}
+                  emp={emp}
+                  branch={branchesMap.get(String(emp.branchId))}
+                  empShiftsAll={shiftsByEmpIdMap.get(String(emp.id)) || (emp.code ? shiftsByEmpIdMap.get(String(emp.code)) : null) || []}
+                  empReqsAll={requestsByEmpIdMap.get(String(emp.id)) || (emp.code ? requestsByEmpIdMap.get(String(emp.code)) : null) || []}
+                  activePeriodFilter={activePeriodFilter}
+                  todayStrNow={todayStrNow}
+                  rawActiveShift={state.activeShifts?.[emp.id] || state.activeShifts?.[String(emp.id)] || (emp.code && state.activeShifts?.[emp.code]) || (emp.code && state.activeShifts?.[String(emp.code)])}
+                  secondments={state?.secondments}
+                  state={state}
+                  onSelectPunchEmp={handleSelectPunchEmp}
+                />
+              ))
             )}
           </tbody>
         </table>
@@ -1220,3 +1062,240 @@ export default function AttendanceModule({
     </div>
   );
 }
+
+// ⚡ تحصين فائق السرعة: فصل وتثبيت صفوف جدول الحضور في مكون memo مستقل لمنع إعادة حساب 50-100 موظف عند فتح أو إغلاق النوافذ
+const AttendanceEmployeeRow = memo(function AttendanceEmployeeRow({
+  emp,
+  branch,
+  empShiftsAll = [],
+  empReqsAll = [],
+  activePeriodFilter,
+  todayStrNow,
+  rawActiveShift,
+  secondments = [],
+  state,
+  onSelectPunchEmp
+}) {
+  const empPunches = empShiftsAll.filter((p) => activePeriodFilter(p.date));
+
+  // فحص إجازة الموظف المعتمدة لليوم
+  const approvedLeaveToday = getEmployeeCurrentApprovedLeave(emp, todayStrNow, state);
+  const hasActualPunchToday = empShiftsAll.some(s =>
+    s.date === todayStrNow &&
+    Boolean(s.timeIn && s.timeIn !== '—') &&
+    s.status !== 'cancelled' && !s.isCancelled
+  );
+
+  // فحص ما إذا كان الموظف لديه بصمة حضور نشطة اليوم أو وردية ليلية عابرة لمنتصف الليل حقيقية (Live Active Shift)
+  const openShiftInShifts = empShiftsAll.find(s => {
+    if (s.status === 'cancelled' || s.isCancelled || s.status === 'completed') return false;
+    if (!s.timeIn || s.timeIn === '—') return false;
+    const hasTimeOut = Boolean(s.timeOut && s.timeOut !== '—' && s.timeOut !== '' && s.timeOut !== 'قيد العمل الآن');
+    if (hasTimeOut) return false;
+
+    const sEpoch = getShiftStartEpoch(s);
+    if (s.date === todayStrNow) return true;
+    // وردية ليلية بدأت أمس ومستمرة لليوم (خلال نافذة أقصاها 30 ساعة)
+    return s.date < todayStrNow && sEpoch > 0 && (Date.now() - sEpoch) < 30 * 3600 * 1000;
+  });
+
+  const resolvedActiveShift = rawActiveShift || openShiftInShifts;
+
+  // إذا كان الموظف في إجازة معتمدة اليوم ولم يقم بالبصمة فعلياً اليوم، لا نعتبره متواجداً
+  const activeShift = (approvedLeaveToday && !hasActualPunchToday) ? null : resolvedActiveShift;
+  const actEpoch = activeShift ? getShiftStartEpoch(activeShift) : 0;
+
+  const isOvernightActive = Boolean(
+    activeShift &&
+    isEmployeeActive(emp) &&
+    activeShift.date &&
+    activeShift.date < todayStrNow &&
+    actEpoch > 0 &&
+    (Date.now() - actEpoch) < 30 * 3600 * 1000
+  );
+  const hasLiveShift = Boolean(activeShift && isEmployeeActive(emp) && (activeShift.date === todayStrNow || isOvernightActive));
+  const liveElapsedHours = hasLiveShift && actEpoch > 0
+    ? Math.max(0, Math.round(((Date.now() - actEpoch) / 3600000) * 10) / 10)
+    : 0;
+
+  const validPunches = empPunches.filter((p) => !p.isRejectedPhoto && p.status !== 'rejected_photo');
+  const distinctBranchesCount = new Set(validPunches.map(p => p.branchId || p.branchName).filter(Boolean)).size;
+  const totalCompletedHours = validPunches.reduce((acc, p) => acc + (getEffectiveShiftHours(p, state) || 0), 0);
+  const totalHours = (totalCompletedHours + liveElapsedHours).toFixed(1);
+  const hasLiveAlreadyInValidPunches = validPunches.some(p => p.isLiveActive || (!p.timeOut || p.timeOut === '—' || p.timeOut === '' || p.timeOut === 'قيد العمل الآن'));
+  const totalShiftsCount = validPunches.length + (hasLiveShift && !hasLiveAlreadyInValidPunches ? 1 : 0);
+  const manualCount = getEmployeeManualPunchesCount(emp.id, state, activePeriodFilter);
+
+  // احتساب الإجازات مدفوعة الأجر المعتمدة للموظف في الفترة لضمان اتساق الساعات الإجمالية
+  const empPaidLeavesInPeriod = empReqsAll.filter(r => {
+    if (!r) return false;
+    if (r.status !== 'approved' && r.adminApproved !== true) return false;
+    if (r.status === 'cancelled' || r.isCancelled || r.status === 'rejected') return false;
+    if (r.type !== 'leave' && r.type !== 'annual_leave' && r.type !== 'sick_leave' && (!r.leaveType || r.leaveType === '')) return false;
+    if (r.leaveType === 'unpaid' || r.type === 'unpaid_leave' || r.isUnpaid === true) return false;
+    const lDate = r.startDate || r.date;
+    return lDate && activePeriodFilter(lDate);
+  });
+  const paidLeaveDaysCount = empPaidLeavesInPeriod.length;
+  const paidLeaveHoursSum = paidLeaveDaysCount * (parseFloat(emp.workHoursPerDay || emp.workHours) || 8);
+  const effectiveTotalHours = (parseFloat(totalHours) + paidLeaveHoursSum).toFixed(1);
+
+  return (
+    <tr style={{ background: hasLiveShift ? 'rgba(236, 253, 245, 0.45)' : 'transparent', contentVisibility: 'auto', containIntrinsicSize: '0 48px' }}>
+      <td style={{ fontWeight: '700' }}>{emp.code}</td>
+      <td style={{ fontWeight: '800' }}>
+        {getEmpDisplayName(emp)}
+        {!isEmployeeActive(emp) && (
+          <div style={{ marginTop: '3px' }}>
+            <span style={{
+              fontSize: '10.5px',
+              color: '#991b1b',
+              background: '#fef2f2',
+              border: '1px solid #fecaca',
+              padding: '1px 8px',
+              borderRadius: '6px',
+              fontWeight: '800',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px'
+            }}>
+              🛑 منتهي الخدمة ({emp.terminationDate || emp.resignationDate || 'دورة التصفية'})
+            </span>
+          </div>
+        )}
+        {(() => {
+          const secToday = (secondments || []).find(s => {
+            if (!s || s.status === 'RECALLED' || s.status === 'CANCELLED' || s.isDeleted) return false;
+            const isEmp = String(s.employeeId) === String(emp.id) || (emp.code && String(s.employeeCode) === String(emp.code));
+            if (!isEmp) return false;
+            const sDate = s.startDate ? String(s.startDate).slice(0, 10) : '';
+            const eDate = s.endDate ? String(s.endDate).slice(0, 10) : '9999-12-31';
+            return todayStrNow >= sDate && todayStrNow <= eDate;
+          });
+          if (!secToday) return null;
+          const isHostBranch = String(secToday.targetBranchId) === String(branch?.id || emp.branchId);
+          return (
+            <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px' }}>
+              <span style={{
+                fontSize: '10.5px',
+                color: '#0284c7',
+                background: '#e0f2fe',
+                border: '1px solid #7dd3fc',
+                padding: '1px 8px',
+                borderRadius: '6px',
+                fontWeight: '800',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}>
+                <span>🔄</span>
+                <span>{isHostBranch ? `منتدب من ${secToday.homeBranchName}` : `منتدب إلى ${secToday.targetBranchName}`}</span>
+              </span>
+            </div>
+          );
+        })()}
+        {approvedLeaveToday && !hasLiveShift && (
+          <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11px', color: '#0369a1', background: '#e0f2fe', border: '1px solid #7dd3fc', padding: '1px 8px', borderRadius: '6px', fontWeight: '800' }}>
+              🏖️ إجازة معتمدة ({approvedLeaveToday.leaveType === 'unpaid' ? 'بدون أجر' : approvedLeaveToday.leaveType === 'sick' ? 'مرضية' : 'سنوية'})
+            </span>
+          </div>
+        )}
+        {hasLiveShift && (
+          <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11px', color: liveElapsedHours >= 15 ? '#dc2626' : '#059669', fontWeight: '800' }}>
+              {isOvernightActive
+                ? `🟢 متواجد الآن 🌙 (${activeShift.timeIn})`
+                : `🟢 متواجد الآن (${activeShift.timeIn})`}
+            </span>
+            {liveElapsedHours >= 15 && (
+              <span style={{ fontSize: '10px', color: '#b91c1c', background: '#fee2e2', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontWeight: '900' }}>
+                ⚠️ {liveElapsedHours} س جارية
+              </span>
+            )}
+            {(() => {
+              const meth = getPunchMethodDetails(activeShift);
+              return (
+                <span style={{
+                  background: meth.bg,
+                  color: meth.color,
+                  border: `1px solid ${meth.border}`,
+                  padding: '1px 7px',
+                  borderRadius: '6px',
+                  fontSize: '10px',
+                  fontWeight: '800',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '3px'
+                }}>
+                  <span>{meth.icon}</span>
+                  <span>{meth.shortLabel}</span>
+                </span>
+              );
+            })()}
+          </div>
+        )}
+      </td>
+      <td>{branch?.name || 'المركز الرئيسي'}</td>
+      <td>{emp.jobTitle}</td>
+      <td>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+          <span className="badge badge-primary">
+            {totalShiftsCount} وردية{paidLeaveDaysCount > 0 ? ` + ${paidLeaveDaysCount} إجازة` : ''}
+          </span>
+          {hasLiveShift && (
+            <span style={{ background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '6px', fontSize: '10.5px', fontWeight: '800', textAlign: 'center' }}>
+              {isOvernightActive ? 'حضور حي 🌙 عابر لمنتصف الليل' : 'حضور حي'}
+            </span>
+          )}
+          {hasLiveShift && liveElapsedHours >= 15 && (
+            <span style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #f87171', padding: '1px 6px', borderRadius: '6px', fontSize: '10px', fontWeight: '900', textAlign: 'center' }}>
+              ⚠️ مفتوحة &gt; 15 ساعة
+            </span>
+          )}
+          {distinctBranchesCount > 1 && (
+            <span style={{ background: '#f0fdf4', color: '#166534', border: '1px solid #86efac', padding: '1px 6px', borderRadius: '6px', fontSize: '10px', fontWeight: '800', textAlign: 'center' }}>
+              🏢 متعدد الفروع ({distinctBranchesCount})
+            </span>
+          )}
+          {approvedLeaveToday && !hasLiveShift && (
+            <span style={{ background: '#f0f9ff', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px', borderRadius: '6px', fontSize: '10.5px', fontWeight: '800', textAlign: 'center' }}>
+              🏖️ في إجازة معتمدة
+            </span>
+          )}
+        </div>
+      </td>
+      <td>
+        {manualCount > 0 ? (
+          <span style={{ background: '#fef3c7', color: '#b45309', border: '1px solid #fcd34d', padding: '3px 10px', borderRadius: '8px', fontWeight: '800', fontSize: '12px' }}>
+            🖐️ {manualCount} يدوي
+          </span>
+        ) : (
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>0</span>
+        )}
+      </td>
+      <td style={{ color: '#0d9488', fontWeight: '800' }}>
+        {effectiveTotalHours} ساعة
+        {paidLeaveHoursSum > 0 && (
+          <span style={{ display: 'block', fontSize: '10px', color: '#047857', fontWeight: 'bold' }}>
+            (عمل: {totalHours} س + 🌴 إجازات: {paidLeaveHoursSum} س)
+          </span>
+        )}
+        {hasLiveShift && (
+          <span style={{ display: 'block', fontSize: '10.5px', color: '#16a34a', fontWeight: 'normal' }}>
+            (+{liveElapsedHours} س جارية)
+          </span>
+        )}
+      </td>
+      <td>
+        <button
+          className="btn btn-start"
+          style={{ padding: '4px 12px', fontSize: '12.5px' }}
+          onClick={() => onSelectPunchEmp(emp)}
+        >
+          📋 عرض سجل البصمات التفصيلي
+        </button>
+      </td>
+    </tr>
+  );
+});

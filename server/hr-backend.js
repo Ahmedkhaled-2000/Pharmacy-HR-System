@@ -25,7 +25,7 @@ import zlib from 'node:zlib';
 import { initSaasTables, registerSaasRoutes, DEFAULT_DEV_USER, DEFAULT_DEV_PASS } from './saas-manager.js';
 import { initOutstockTables, registerOutstockRoutes } from './outstock-manager.js';
 import { initStockTables, registerStockRoutes } from './stock-manager.js';
-import { initBiometricTables, registerBiometricRoutes, sendUniversalAttendanceWhatsAppAlert, sendBreakTimeoutWarningWhatsAppAlert } from './biometric-manager.js';
+import { initBiometricTables, registerBiometricRoutes, sendUniversalAttendanceWhatsAppAlert, sendBreakTimeoutWarningWhatsAppAlert, resolveServerBranchWorkHours } from './biometric-manager.js';
 import { EnterpriseBackupEngine, SYSTEM_SCOPES } from './backup-engine.js';
 import {
   getEgyptParts,
@@ -36,10 +36,71 @@ import {
   parseEgyptTimeToEpoch,
   calculatePunchMinutesDiff
 } from './egypt-time.js';
-import { startPayrollLoansSettlementDaemon } from './payroll-loans-daemon.js';
-import { startDailySummarySchedulerDaemon, registerDailySummaryRoutes } from './daily-summary-daemon.js';
+import {
+  startPayrollLoansSettlementDaemon,
+  applyLoanDeferral,
+  applyLoanScheduleUpdate,
+  applyManualPaymentToSchedule,
+  archiveSettledLoansAcrossCollections
+} from './payroll-loans-daemon.js';
+import { startDailySummarySchedulerDaemon, registerDailySummaryRoutes, ensureDailySummarySchema } from './daily-summary-daemon.js';
+import { startOutstockMonitoringSchedulerDaemon } from './outstock-monitoring-engine.js';
+import { startProcurementReportSchedulerDaemon } from './outstock-procurement-wa-control.js';
+import { ensurePayrollSnapshotsSchema, invalidatePayrollSnapshotCache, registerPayrollRoutes } from './payroll-snapshots.js';
+import { registerWhatsAppRequestsRoutes, dispatchRequestWhatsAppAlert, pickAuthoritativeWhatsAppRequestsConfig } from './request-whatsapp-notifier.js';
+import { normalizeServerWhatsAppRequestsConfig } from './request-whatsapp-templates.js';
+import {
+  resolveEffectivePermissionPolicy,
+  isPermissionRequestItem,
+  validateIncomingPermissionSubmission
+} from './permission-policy-guard.js';
+import {
+  resolveVerifiedActorContext,
+  enforceDecisionRBAC,
+  sanitizeIncomingRequestForActor
+} from './request-rbac-guard.js';
+import {
+  initTargetedStorageSchema,
+  backfillAdjustmentEntriesAllTenants,
+  upsertAdjustmentEntriesTx,
+  backfillShiftEntriesAllTenants,
+  upsertShiftEntriesTx,
+  saveTargetedSlicesToStorage,
+  reconcileAdjustmentEntriesOnLoad,
+  reconcileShiftEntriesOnLoad
+} from './targeted-storage.js';
+import {
+  handleAtomicShiftMutate,
+  handleQueryEmployeeShifts,
+  executeShiftMutationCore
+} from './shifts-mutate-handler.js';
+import {
+  handleAtomicRequestDecide,
+  handleSyncPushRequestDecisionOp,
+  flushTenantRequestBatches
+} from './requests-decide-handler.js';
+import {
+  buildEnrichedActiveShiftEntry,
+  mergeAuthoritativeActiveShiftsForSlice,
+  buildLiveAttendanceSnapshot,
+  detectStaleOrDuplicatePunchReplay
+} from './live-attendance-helpers.js';
+import { applyServerRequestDecisionSideEffects } from './request-decision-executor.js';
+import {
+  maxServerTimestampMs,
+  getServerDecisionRevision,
+  getServerDecisionTimestampMs,
+  compareServerDecisionAuthority,
+  isServerIncidentActivelyWaived,
+  isServerShiftActivelyWaived,
+  sanitizeIncomingEarlyOvernightShift,
+  protectShiftsAndLatePenaltiesAgainstStaleClobber,
+  protectApprovedSideEffectsAgainstStaleClobber,
+  resolveServerAdminArchiveFields
+} from './state-clobber-guard.js';
 import falconSentinel from './error-sentinel.js';
 import falconHealthAuditor from './code-server-auditor.js';
+import { verifyPasswordScrypt } from './saas-billing-helpers.js';
 
 // 🛡️ [Enterprise Additions 1-6] استيراد محركات التحول المؤسسي
 import { executeAtomicTransaction, lockRowForUpdate, updateWithVersionCheck, tombstoneDeleteEntity } from './transaction-manager.js';
@@ -120,6 +181,19 @@ function getAuthFromReq(req) {
   return null;
 }
 
+// 🛡️ ميدلوير حماية المسارات السيادية للمطور العام (Super Admin / Developer Guard)
+function requireDeveloperMiddleware(req, res, next) {
+  const auth = getAuthFromReq(req);
+  if (!auth) {
+    return res.status(401).json({ success: false, error: 'غير مصرح: يرجى تسجيل الدخول بحساب مطور النظام' });
+  }
+  if (auth.role !== 'developer' && auth.is_developer !== true) {
+    return res.status(403).json({ success: false, error: 'هذه الصلاحية مخصصة لمطور النظام السيادي فقط' });
+  }
+  req.developer = auth;
+  next();
+}
+
 // 🛡️ دالة التحقق المرنة من مصادقة الطلب مع دعم الأجهزة والكشك وتطبيقات سطح المكتب
 function verifyClientRequest(req) {
   // 1. فحص توكن JWT الصريح
@@ -148,14 +222,23 @@ function verifyClientRequest(req) {
 }
 
 // 🏛️ دالة تحديد مفتاح التخزين السيادي للمؤسسة (Multi-Tenant Storage Resolver)
+// الأولوية الصارمة لتوكن المصادقة لمنع التلاعب عبر Query/Header (IDOR) إلا في سياق المطور السيادي
 function resolveTenantStorageKey(req, explicitKey) {
-  if (explicitKey && explicitKey !== STORAGE_KEY) return explicitKey;
-  if (req.tenantContext?.storageKey) return req.tenantContext.storageKey;
   const auth = getAuthFromReq(req);
+  const isDev = auth?.role === 'developer' || auth?.is_developer === true;
+  if (auth?.storage_key && !isDev) {
+    return auth.storage_key;
+  }
+  if (req.tenantContext?.storageKey && !isDev) {
+    return req.tenantContext.storageKey;
+  }
+  if (explicitKey && explicitKey !== STORAGE_KEY && (isDev || !auth)) {
+    return explicitKey;
+  }
   if (auth?.storage_key) return auth.storage_key;
   const headerKey = req.headers['x-tenant-key'] || req.headers['x-storage-key'];
-  if (headerKey) return headerKey;
-  return explicitKey || STORAGE_KEY;
+  if (headerKey && isDev) return headerKey;
+  return req.tenantContext?.storageKey || explicitKey || headerKey || STORAGE_KEY;
 }
 
 // 🏛️ محرك استبانة وتوجيه المؤسسات السحابي الذكي (Smart Multi-Tenant Request Context Resolver)
@@ -305,6 +388,7 @@ const MAX_ADMS_BODY_BYTES = 10 * 1024 * 1024; // 10MB كحد أقصى لحزم �
 app.use((req, res, next) => {
   const p = req.path.toLowerCase();
   const isAdms = p.startsWith('/iclock/') ||
+    p.startsWith('/api/biometrics/adms/') ||
     p === '/cdata' ||
     p === '/getrequest' ||
     p === '/devicecmd' ||
@@ -312,16 +396,33 @@ app.use((req, res, next) => {
     p === '/fdata' ||
     (p === '/ping' && req.method === 'POST');
   if (isAdms) {
-    let data = '';
-    req.setEncoding('utf8');
+    const chunks = [];
+    let totalBytes = 0;
+    let aborted = false;
     req.on('data', chunk => {
-      data += chunk;
-      if (data.length > MAX_ADMS_BODY_BYTES) {
+      if (aborted) return;
+      const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += bufChunk.length;
+      if (totalBytes > MAX_ADMS_BODY_BYTES) {
+        aborted = true;
         req.destroy();
+        return;
       }
+      chunks.push(bufChunk);
     });
     req.on('end', () => {
-      req.body = data;
+      if (aborted) return;
+      let rawBuf = Buffer.concat(chunks);
+      const isGzipHeader = String(req.headers['content-encoding'] || '').toLowerCase().includes('gzip');
+      const isGzipMagic = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
+      if (isGzipHeader || isGzipMagic) {
+        try {
+          rawBuf = zlib.gunzipSync(rawBuf);
+        } catch {
+          // fallback to raw buffer if decompression fails
+        }
+      }
+      req.body = rawBuf.toString('utf8');
       next();
     });
   } else {
@@ -384,9 +485,16 @@ db.on('error', (err) => {
   falconSentinel.captureError(err, { source: 'DATABASE_POOL_ERROR', severity: 'CRITICAL', screen_name: 'POSTGRES_POOL' });
 });
 
-// 📲 [Falcon Sentinel] مسار استقبال أوامر المطور التفاعلية عبر الواتساب (WhatsApp Dev CLI)
+// 📲 [Falcon Sentinel] مسار استقبال أوامر المطور التفاعلية عبر الواتساب (WhatsApp Dev CLI - محمي بالسر الداخلي)
 app.post('/api/sentinel/wa-incoming', async (req, res) => {
   try {
+    const expectedSecret = process.env.WA_GATEWAY_SECRET || JWT_SECRET;
+    const providedSecret = req.headers['x-internal-gateway-secret'] || '';
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '';
+    const isInternalIp = clientIp === '127.0.0.1' || clientIp === '::1' || clientIp === '::ffff:127.0.0.1' || clientIp.startsWith('172.') || clientIp.startsWith('10.');
+    if (!timingSafeMatch(String(providedSecret), expectedSecret) && !isInternalIp) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Invalid WhatsApp Gateway secret' });
+    }
     const { senderPhone, senderLid, senderJid, sessionId, message } = req.body;
     if ((!senderPhone && !senderLid) || !message) {
       return res.status(400).json({ error: 'Missing phone/lid or message' });
@@ -494,7 +602,6 @@ async function initDatabaseTables() {
           updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_app_settings_updated ON public.app_settings (updated_at);
-      CREATE INDEX IF NOT EXISTS idx_app_settings_val_gin ON public.app_settings USING GIN (value_data);
 
       -- 1.1 جدول النسخ الاحتياطية والتاريخية للحالة (Audit & Snapshots)
       CREATE TABLE IF NOT EXISTS public.app_settings_backups (
@@ -729,6 +836,11 @@ async function initDatabaseTables() {
     await outboxManager.initDatabase();
     await reconciliationEngine.initDatabase();
     await performanceProfiler.initDatabase();
+    await ensureDailySummarySchema(db);
+    await ensurePayrollSnapshotsSchema(db);
+    await initTargetedStorageSchema(db);
+    await backfillAdjustmentEntriesAllTenants(db).catch((bfErr) => console.warn('[TargetedStorage Backfill Warn]:', bfErr.message));
+    await backfillShiftEntriesAllTenants(db).catch((bfErr) => console.warn('[ShiftEntries Backfill Warn]:', bfErr.message));
     outboxManager.startWorker();
     reconciliationEngine.startDaemon();
     console.log('🏛️ [Enterprise Core] محركات الاستقرار الذرية وطابور الأحداث والمصالحة تعمل بنجاح.');
@@ -797,7 +909,7 @@ async function syncAuthoritativeSecondmentsIntoState(stateObj) {
           `UPDATE public.employee_secondments 
            SET status = 'EXPIRED', updated_at = NOW() 
            WHERE status = 'ACTIVE' AND assignment_type = 'temporary' AND end_date IS NOT NULL AND end_date < CURRENT_DATE`
-        ).catch(() => {});
+        ).catch(() => { });
       }
 
       const incomingSecs = Array.isArray(stateObj.secondments) ? stateObj.secondments : [];
@@ -913,6 +1025,8 @@ async function getSettingsFromStorage(key) {
     }
 
     await syncAuthoritativeSecondmentsIntoState(data);
+    data = await reconcileAdjustmentEntriesOnLoad(db, key, data);
+    data = await reconcileShiftEntriesOnLoad(db, key, data);
 
     // تحديث الكاش في Redis لاستعلامات المرات القادمة
     if (isRedisConnected && redis) {
@@ -975,6 +1089,326 @@ async function autoExtractStateAttachments(obj, pathParts = []) {
   }
 
   return obj;
+}
+
+// قفل تزامن خفيف لكل مفتاح تخزين لمنع سباقات القراءة والكتابة المتزامنة (Write Serialization Mutex)
+const settingsWriteLocks = new Map();
+function withSettingsWriteLock(key, fn) {
+  const lockKey = String(key || STORAGE_KEY);
+  const prev = settingsWriteLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  const chained = prev.catch(() => { }).then(() => current);
+  settingsWriteLocks.set(lockKey, chained);
+  return prev.catch(() => { }).then(fn).finally(() => {
+    release();
+    if (settingsWriteLocks.get(lockKey) === chained) {
+      settingsWriteLocks.delete(lockKey);
+    }
+  });
+}
+
+const SERVER_TERMINAL_STATUS_SET = new Set([
+  'approved', 'rejected', 'rejected_photo', 'completed', 'paid', 'partial', 'cancelled', 'waived', 'modified', 'overridden', 'approved_permission_exempt'
+]);
+
+function mergeAuthoritativeBiometricWhatsAppAlerts(existingWaAlerts, incomingWaAlerts) {
+  if (!existingWaAlerts || typeof existingWaAlerts !== 'object') return incomingWaAlerts;
+  if (!incomingWaAlerts || typeof incomingWaAlerts !== 'object') return existingWaAlerts;
+
+  const exRev = Number(existingWaAlerts.configRevision) || 0;
+  const inRev = Number(incomingWaAlerts.configRevision) || 0;
+  const exTime = new Date(existingWaAlerts.updatedAt || 0).getTime();
+  const inTime = new Date(incomingWaAlerts.updatedAt || 0).getTime();
+  const exRecipients = Array.isArray(existingWaAlerts.recipientPhones) ? existingWaAlerts.recipientPhones : [];
+  const inRecipients = Array.isArray(incomingWaAlerts.recipientPhones) ? incomingWaAlerts.recipientPhones : [];
+  const exTemplates = (existingWaAlerts.templates && typeof existingWaAlerts.templates === 'object') ? existingWaAlerts.templates : {};
+  const inTemplates = (incomingWaAlerts.templates && typeof incomingWaAlerts.templates === 'object') ? incomingWaAlerts.templates : {};
+
+  const existingWins = (exRev !== inRev) ? (exRev > inRev) : (exTime > inTime);
+  if (existingWins) {
+    return {
+      ...incomingWaAlerts,
+      ...existingWaAlerts,
+      templates: { ...inTemplates, ...exTemplates },
+      recipientPhones: exRecipients
+    };
+  }
+
+  // Incoming wins, but protect against legacy stale payloads with empty phones or missing templates
+  const allowEmptyPhones = inRev > exRev;
+  return {
+    ...existingWaAlerts,
+    ...incomingWaAlerts,
+    templates: { ...exTemplates, ...inTemplates },
+    recipientPhones: (inRecipients.length > 0 || allowEmptyPhones) ? inRecipients : exRecipients
+  };
+}
+
+function serverIsUpperManagementEmp(emp, stateObj) {
+  if (!emp) return false;
+  const role = String(emp.role || '').toLowerCase();
+  if (role === 'owner' || role === 'admin' || role === 'upper_management' || emp.isUpperManagement) return true;
+  if (emp.isBranchManager === true) return true;
+  const jobTitle = String(emp.jobTitle || emp.roleTitle || '').trim();
+  const jobLower = jobTitle.toLowerCase();
+  const jobsList = Array.isArray(stateObj?.orgSettings?.jobs) ? stateObj.orgSettings.jobs : [];
+  const matchedJob = jobsList.find(j => j && ((j.id && String(j.id) === String(emp.jobId)) || (j.title && j.title.trim() === jobTitle)));
+  if (matchedJob?.isManagement) return true;
+  if (
+    jobTitle.includes('مدير إداري') ||
+    jobTitle.includes('المدير الإداري') ||
+    jobTitle.includes('الإدارة العليا') ||
+    jobTitle.includes('مدير فرع') ||
+    jobTitle.includes('مدير عام') ||
+    jobTitle.includes('المالك') ||
+    jobLower.includes('admin') ||
+    jobLower.includes('manager') ||
+    jobLower.includes('director')
+  ) {
+    return true;
+  }
+  const branchesList = Array.isArray(stateObj?.branches) ? stateObj.branches : [];
+  return branchesList.some(b =>
+    b && (
+      (b.managerId && String(b.managerId) === String(emp.id)) ||
+      (b.managerCode && emp.code && String(b.managerCode) === String(emp.code))
+    )
+  );
+}
+
+function buildServerRequestIdAliases(rawId) {
+  const s = String(rawId || '').trim();
+  if (!s) return [];
+  const aliases = new Set([s]);
+  let cur = s;
+  for (let i = 0; i < 4; i++) {
+    const stripped = cur.replace(/^(req_|leave_|swap_|resig_|res_|loan_|medreq_|perm_|photo_punch_|punch_|bio_reg_|bio_reset_|eval_resp_|complaint_|roster_req_|lhist_|obj_inc_|obj_adj_|obj_)/, '');
+    if (!stripped || stripped === cur) break;
+    aliases.add(stripped);
+    cur = stripped;
+  }
+  return Array.from(aliases);
+}
+
+function collectPendingRequestIdSet(stateObj) {
+  const ids = new Set();
+  if (!stateObj || typeof stateObj !== 'object') return ids;
+  const arrs = ['requests', 'leaveRequests', 'loans', 'shiftSwaps', 'resignationRequests', 'permissionRequests'];
+  for (const name of arrs) {
+    const list = Array.isArray(stateObj[name]) ? stateObj[name] : [];
+    for (const r of list) {
+      if (!r || !r.id) continue;
+      const st = String(r.status || 'pending').toLowerCase().trim();
+      if (!SERVER_TERMINAL_STATUS_SET.has(st) && !st.includes('rejected') && !r.adminApproved && !r.isRejected && !r.rejected && !r.isCancelled && !r.waived) {
+        buildServerRequestIdAliases(r.id).forEach(a => ids.add(a));
+      }
+    }
+  }
+  return ids;
+}
+
+function dispatchNewlyAddedPendingRequestsViaWhatsApp(beforePendingSet, afterState, storageKey, triggerSource = 'slice_save') {
+  if (!afterState || typeof afterState !== 'object') return;
+  const seen = new Set();
+  const candidates = [];
+  const arrs = ['requests', 'leaveRequests', 'loans', 'shiftSwaps', 'resignationRequests', 'permissionRequests'];
+  const cutoffMs = Date.now() - (48 * 60 * 60 * 1000);
+
+  for (const name of arrs) {
+    const list = Array.isArray(afterState[name]) ? afterState[name] : [];
+    for (const r of list) {
+      if (!r || !r.id) continue;
+      const idStr = String(r.id);
+      if (seen.has(idStr)) continue;
+      const st = String(r.status || 'pending').toLowerCase().trim();
+      if (SERVER_TERMINAL_STATUS_SET.has(st) || st.includes('rejected') || r.adminApproved === true || r.isRejected === true || r.rejected === true || r.isCancelled === true || r.waived === true) continue;
+      const aliases = buildServerRequestIdAliases(idStr);
+      if (aliases.some(a => beforePendingSet.has(a))) continue;
+      const ts = new Date(r.createdAt || r.created_at || r.timestamp || 0).getTime();
+      if (ts > 0 && ts < cutoffMs) continue;
+      seen.add(idStr);
+      candidates.push(r);
+    }
+  }
+
+  for (const reqItem of candidates.slice(0, 15)) {
+    dispatchRequestWhatsAppAlert({
+      db,
+      storageKey,
+      getSettingsFromStorage,
+      request: reqItem,
+      triggerSource
+    }).catch((e) => console.warn(`[WA Delta Dispatch (${triggerSource})]:`, e?.message));
+  }
+}
+
+async function reconcileRecentDbRequestsIntoState(stateObj) {
+  if (!db || !stateObj || typeof stateObj !== 'object') return 0;
+  try {
+    const res = await db.query(
+      `SELECT id, request_type, status, payload, created_at
+       FROM public.requests
+       WHERE created_at >= NOW() - INTERVAL '30 days'
+          OR UPPER(COALESCE(status, 'PENDING')) IN ('PENDING', 'PENDING_ADMIN')
+       ORDER BY created_at DESC
+       LIMIT 250`
+    );
+    if (!res?.rows?.length) return 0;
+
+    if (!Array.isArray(stateObj.requests)) stateObj.requests = [];
+    const deletedSet = new Set((Array.isArray(stateObj._deletedIds) ? stateObj._deletedIds : []).flatMap(buildServerRequestIdAliases));
+    const existingIds = new Set();
+    ['requests', 'leaveRequests', 'loans', 'shiftSwaps', 'resignationRequests', 'permissionRequests'].forEach(arrName => {
+      (Array.isArray(stateObj[arrName]) ? stateObj[arrName] : []).forEach(r => {
+        if (r && r.id) buildServerRequestIdAliases(r.id).forEach(a => existingIds.add(a));
+      });
+    });
+
+    let added = 0;
+    const clearedAtMs = stateObj._requestsClearedAt ? new Date(stateObj._requestsClearedAt).getTime() : 0;
+    for (const row of res.rows) {
+      let payload = row.payload;
+      if (typeof payload === 'string') {
+        try { payload = JSON.parse(payload); } catch { payload = null; }
+      }
+      if (!payload || typeof payload !== 'object') continue;
+      const rId = String(payload.id || row.id || '').trim();
+      if (!rId || rId.startsWith('stress_test_') || rId.startsWith('req_test_')) continue;
+      const aliases = buildServerRequestIdAliases(rId);
+      if (aliases.some(a => existingIds.has(a) || deletedSet.has(a))) continue;
+
+      const rowStatus = String(payload.status || row.status || 'pending').toLowerCase();
+      if (rowStatus === 'deleted' || String(row.status || '').toUpperCase() === 'DELETED' || payload.deleted) continue;
+      if (clearedAtMs > 0) {
+        const rowCreatedMs = new Date(payload.createdAt || row.created_at || 0).getTime();
+        if (rowCreatedMs > 0 && rowCreatedMs <= clearedAtMs) continue;
+      }
+
+      // Sanitize ISO dates to YYYY-MM-DD
+      ['startDate', 'endDate', 'date', 'punchDate', 'shiftDate', 'submissionDate', 'lastWorkingDay', 'requestedLastWorkingDate'].forEach(k => {
+        if (typeof payload[k] === 'string' && payload[k].length > 10 && /^\d{4}-\d{2}-\d{2}/.test(payload[k])) {
+          payload[k] = payload[k].slice(0, 10);
+        }
+      });
+
+      stateObj.requests.unshift({
+        ...payload,
+        id: rId,
+        type: payload.type || row.request_type || 'general',
+        status: payload.status || (rowStatus === 'pending_admin' ? 'pending_admin' : 'pending')
+      });
+      aliases.forEach(a => existingIds.add(a));
+      added++;
+    }
+    return added;
+  } catch (err) {
+    console.warn('[Reconcile public.requests Warn]:', err?.message);
+    return 0;
+  }
+}
+
+function ensurePunchOvertimeRequestAndDispatch({ existing, closedShift, explicitOtReq, empObj, branchId, deviceName, storageKey }) {
+  try {
+    if (!existing || typeof existing !== 'object') return;
+    if (!Array.isArray(existing.requests)) existing.requests = [];
+    if (!Array.isArray(existing.notifications)) existing.notifications = [];
+
+    let reqToSave = explicitOtReq && explicitOtReq.id ? { ...explicitOtReq } : null;
+    if (!reqToSave && closedShift) {
+      const otHours = Math.round((parseFloat(closedShift.overtimeHours) || 0) * 100) / 100;
+      const actualWorked = parseFloat(closedShift.actualWorkedHours || closedShift.hours || closedShift.netHours) || 0;
+      const schedH = parseFloat(closedShift.scheduledHours) || 0;
+      const otSt = String(closedShift.overtimeStatus || '').toLowerCase();
+      if (otHours <= 0 || otSt === 'approved' || otSt === 'rejected' || (schedH > 0 && actualWorked <= schedH)) {
+        return;
+      }
+      const empId = closedShift.employeeId || empObj?.id || '';
+      const shiftId = closedShift.id || `shift_${empId}_${closedShift.date}`;
+      const bId = branchId || closedShift.branchId || empObj?.branchId || '';
+      const bObj = (existing.branches || []).find(b => b && (String(b.id) === String(bId) || String(b.code) === String(bId)));
+      const noMgr = !bObj?.managerId || bObj.managerId === 'none' || String(bObj.managerId).trim() === '' ||
+        !(existing.employees || []).some(e => e && String(e.id) === String(bObj.managerId));
+      const isBranchMgr = Boolean(bObj?.managerId && (String(bObj.managerId) === String(empId) || (empObj?.id && String(bObj.managerId) === String(empObj.id))));
+      const isMgmt = serverIsUpperManagementEmp(empObj, existing);
+      const isDirectAdmin = Boolean(noMgr || isBranchMgr || isMgmt);
+
+      reqToSave = {
+        id: closedShift.overtimeRequestId || `req_ot_${empId}_${closedShift.date}_${shiftId}`,
+        shiftId,
+        employeeId: empId,
+        employeeName: closedShift.employeeName || empObj?.name || '',
+        employeeCode: closedShift.employeeCode || empObj?.code || '',
+        jobTitle: empObj?.jobTitle || '',
+        branchId: bId,
+        branchName: closedShift.branchName || bObj?.name || 'الفرع الرئيسي',
+        type: 'overtime',
+        requestType: 'overtime',
+        subType: 'kiosk_overtime',
+        hours: otHours,
+        regularHours: parseFloat(closedShift.regularHours) || schedH || 8,
+        totalShiftHours: actualWorked,
+        scheduledHours: schedH || 8,
+        actualIn: closedShift.timeIn || '',
+        actualOut: closedShift.timeOut || '',
+        date: closedShift.date || '',
+        reason: `ساعات عمل إضافية تم توثيقها عبر ${deviceName || 'كشك البصمة'} (+${otHours} س)`,
+        details: `وردية بتاريخ ${closedShift.date || ''} | الحضور: ${closedShift.timeIn || '—'} | الانصراف: ${closedShift.timeOut || '—'} | الساعات الفعلية: ${actualWorked} س | الإضافي المطلوب: +${otHours} س`,
+        targetApproval: isDirectAdmin ? 'admin_only' : 'both',
+        isDirectToAdmin: isDirectAdmin,
+        branchNotRequired: isDirectAdmin,
+        managerStatus: isDirectAdmin ? 'skipped' : 'pending',
+        branchApprovalStatus: isDirectAdmin ? 'skipped' : 'pending',
+        branchApproved: false,
+        adminApproved: false,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        source: deviceName || 'kiosk_biometric'
+      };
+      closedShift.overtimeRequestId = reqToSave.id;
+    }
+
+    if (!reqToSave || !reqToSave.id) return;
+    const reqAliases = buildServerRequestIdAliases(reqToSave.id);
+    const alreadyExists = existing.requests.some(r =>
+      r && (
+        buildServerRequestIdAliases(r.id).some(a => reqAliases.includes(a)) ||
+        (reqToSave.shiftId && r.shiftId && String(r.shiftId) === String(reqToSave.shiftId) && r.type === 'overtime')
+      )
+    );
+    if (!alreadyExists) {
+      existing.requests.unshift(reqToSave);
+      if (db) {
+        db.query(
+          `INSERT INTO public.requests (
+            id, idempotency_key, request_type, employee_id, employee_name, employee_code,
+            branch_id, target_role, priority, status, payload,
+            queued_at, sent_at, delivered_at, created_at, updated_at
+          ) VALUES ($1,$2,'overtime',$3,$4,$5,$6,$7,'NORMAL','PENDING',$8::jsonb,NOW(),NOW(),NOW(),NOW(),NOW())
+          ON CONFLICT (id) DO UPDATE SET updated_at = NOW(), payload = EXCLUDED.payload`,
+          [
+            String(reqToSave.id),
+            `punch_ot_${reqToSave.id}`,
+            String(reqToSave.employeeId || ''),
+            String(reqToSave.employeeName || ''),
+            String(reqToSave.employeeCode || ''),
+            String(reqToSave.branchId || 'BR01'),
+            reqToSave.isDirectToAdmin ? 'admin' : 'branch_manager',
+            JSON.stringify(reqToSave)
+          ]
+        ).catch(() => { });
+      }
+      dispatchRequestWhatsAppAlert({
+        db,
+        storageKey,
+        getSettingsFromStorage,
+        request: reqToSave,
+        triggerSource: 'punch_overtime'
+      }).catch(e => console.warn('[Punch OT WA Warn]:', e?.message));
+    }
+  } catch (err) {
+    console.warn('[Punch OT Helper Warn]:', err?.message);
+  }
 }
 
 async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetchedExisting = null) {
@@ -1105,8 +1539,8 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
               continue;
             }
 
-            // الوردية النشطة: بدأت خلال آخر 20 ساعة (صمام أمان موحد)، ولها timeIn، وليس لها timeOut صريح، وليست مكتملة
-            const sDate = existingShift.date || today;
+            // الوردية النشطة: بدأت خلال آخر 20 ساعة (بحسب تاريخ البصمة الفعلي)، ولها timeIn، وليس لها timeOut صريح، وليست مكتملة
+            const sDate = existingShift.actualPunchDate || existingShift.date || today;
             const sTime = (existingShift.timeIn || '09:00').slice(0, 5);
             const shiftAgeHours = calculatePunchMinutesDiff(sDate, sTime, today, nowTime) / 60;
             const isWithinSafetyHours = (sDate === today && shiftAgeHours >= -2) || (shiftAgeHours >= -0.5 && shiftAgeHours < 20);
@@ -1376,33 +1810,56 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
             const incomingArr = Array.isArray(stateValue[arrName]) ? stateValue[arrName] : [];
             if (existingArr.length === 0) continue;
 
-            const incomingMap = new Map(incomingArr.filter(r => r && r.id).map(r => [String(r.id), r]));
+            const incomingMap = new Map();
+            incomingArr.filter(r => r && r.id).forEach(r => {
+              const sId = String(r.id);
+              const raw = sId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+              incomingMap.set(sId, r);
+              incomingMap.set(raw, r);
+            });
             let protectedCount = 0;
 
             for (const exR of existingArr) {
               if (!exR || !exR.id) continue;
               const exId = String(exR.id);
-              const inR = incomingMap.get(exId);
+              const exRaw = exId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+              const inR = incomingMap.get(exId) || incomingMap.get(exRaw);
 
               // إذا كان الطلب القائم معتمداً أو مرفوضاً من الإدارة أو به قرار مدير فرع
-              const exHasAdmin = Boolean(exR.adminApproved === true || ['approved', 'rejected', 'completed', 'paid', 'partial', 'cancelled'].includes(String(exR.status).toLowerCase()));
+              const exStatus = String(exR.status || '').toLowerCase();
+              const exHasAdmin = Boolean(exR.adminApproved === true || SERVER_TERMINAL_STATUS_SET.has(exStatus) || exR.isCancelled === true || exR.waived === true);
               const exHasBranch = Boolean(exR.branchApproved || exR.branchRejected || exR.branchDecision === 'approved' || exR.branchDecision === 'rejected');
 
               if (!inR) {
-                // إذا لم يكن موجوداً في الوارد ولم يُحذف صراحة، نحميه ونستبقيه إذا كان به قرار
                 const isDeleted = (stateValue._deletedIds || []).includes(exId);
-                if (!isDeleted && (exHasAdmin || exHasBranch)) {
+                const isLateReq = exR.subType === 'lateness' || exR.type === 'late_penalty' || exId.startsWith('req_late_inc_') || (exR.type === 'penalty' && exId.startsWith('req_late_'));
+                let isWaivedInIncomingState = false;
+                if (isLateReq) {
+                  const matchInc = Array.isArray(stateValue.lateIncidents)
+                    ? stateValue.lateIncidents.find(i => i && (String(i.id) === exRaw || `req_${i.id}` === exId || (i.employeeId && exR.employeeId && String(i.employeeId) === String(exR.employeeId) && i.date === exR.date)))
+                    : null;
+                  const matchShift = Array.isArray(stateValue.shifts)
+                    ? stateValue.shifts.find(s => s && s.date === exR.date && String(s.employeeId) === String(exR.employeeId))
+                    : null;
+                  if ((matchInc && isServerIncidentActivelyWaived(matchInc)) || (matchShift && isServerShiftActivelyWaived(matchShift))) {
+                    isWaivedInIncomingState = true;
+                  }
+                }
+                if (!isDeleted && !isWaivedInIncomingState && (exHasAdmin || exHasBranch || (incomingArr.length > 0 && !SERVER_TERMINAL_STATUS_SET.has(exStatus)))) {
                   incomingArr.push(exR);
                   protectedCount++;
                 }
               } else {
-                // كلاهما موجود: حماية القرار من الارتداد لمعلق
-                const inHasAdmin = Boolean(inR.adminApproved === true || ['approved', 'rejected', 'completed', 'paid', 'partial', 'cancelled'].includes(String(inR.status).toLowerCase()));
+                const inStatus = String(inR.status || '').toLowerCase();
+                const inHasAdmin = Boolean(inR.adminApproved === true || SERVER_TERMINAL_STATUS_SET.has(inStatus) || inR.isCancelled === true || inR.waived === true);
                 const inHasBranch = Boolean(inR.branchApproved || inR.branchRejected || inR.branchDecision === 'approved' || inR.branchDecision === 'rejected');
 
                 if (exHasAdmin && !inHasAdmin) {
                   inR.status = exR.status;
                   inR.adminApproved = exR.adminApproved;
+                  inR.decisionRevision = exR.decisionRevision;
+                  inR.isCancelled = exR.isCancelled;
+                  inR.waived = exR.waived;
                   inR.approvedAt = exR.approvedAt || inR.approvedAt;
                   inR.approvedBy = exR.approvedBy || inR.approvedBy;
                   inR.rejectedAt = exR.rejectedAt || inR.rejectedAt;
@@ -1410,6 +1867,23 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
                   inR.rejectionReason = exR.rejectionReason || inR.rejectionReason;
                   inR.updatedAt = exR.updatedAt || new Date().toISOString();
                   protectedCount++;
+                } else if (exHasAdmin && inHasAdmin) {
+                  const auth = compareServerDecisionAuthority(exR, inR);
+                  if (auth.winner === 'existing') {
+                    Object.assign(inR, exR);
+                    protectedCount++;
+                  } else if (inStatus === 'cancelled' || inStatus === 'waived' || inR.isCancelled === true || inR.waived === true) {
+                    inR.isCancelled = true;
+                    inR.waived = true;
+                    inR.adminApproved = false;
+                    inR.isReactivated = false;
+                    inR.reactivatedAt = null;
+                  } else if (['approved', 'modified', 'overridden'].includes(inStatus)) {
+                    inR.isCancelled = false;
+                    inR.waived = false;
+                    inR.cancelledAt = null;
+                    inR.waivedAt = null;
+                  }
                 }
 
                 if (exHasBranch && !inHasBranch && !inHasAdmin) {
@@ -1460,27 +1934,22 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
           if (!stateValue.orgSettings || typeof stateValue.orgSettings !== 'object') {
             stateValue.orgSettings = {};
           }
-          const incomingWaAlerts = stateValue.orgSettings.biometricWhatsAppAlerts;
-          const incomingRecipients = Array.isArray(incomingWaAlerts?.recipientPhones) ? incomingWaAlerts.recipientPhones : [];
-          const existingRecipients = Array.isArray(existingWaAlerts?.recipientPhones) ? existingWaAlerts.recipientPhones : [];
+          stateValue.orgSettings.biometricWhatsAppAlerts = mergeAuthoritativeBiometricWhatsAppAlerts(
+            existingWaAlerts,
+            stateValue.orgSettings.biometricWhatsAppAlerts
+          );
+        }
 
-          if (existingRecipients.length > 0 && incomingRecipients.length === 0) {
-            stateValue.orgSettings.biometricWhatsAppAlerts = {
-              ...(incomingWaAlerts || {}),
-              ...existingWaAlerts,
-              recipientPhones: existingRecipients
-            };
-            console.log(`[Biometric WA Guard] 🛡️ Protected ${existingRecipients.length} upper management WhatsApp recipient phones from stale overwrite.`);
-          } else if (existingWaAlerts.updatedAt && incomingWaAlerts?.updatedAt) {
-            const existingTime = new Date(existingWaAlerts.updatedAt).getTime();
-            const incomingTime = new Date(incomingWaAlerts.updatedAt).getTime();
-            if (existingTime > incomingTime && existingRecipients.length > 0) {
-              stateValue.orgSettings.biometricWhatsAppAlerts = {
-                ...(incomingWaAlerts || {}),
-                ...existingWaAlerts
-              };
-              console.log(`[Biometric WA Guard] 🛡️ Preserved authoritative newer WhatsApp alerts config from ${existingWaAlerts.updatedAt}.`);
-            }
+        // 🛡️ حارس عدم ارتداد إعدادات وأرقام طلبات الواتساب (Monotonic Revision Guard — يحترم الحذف والتعديل الكامل)
+        const existingWaReq = existingForWa?.orgSettings?.whatsappRequestsConfig;
+        if (existingWaReq && typeof existingWaReq === 'object') {
+          if (!stateValue.orgSettings || typeof stateValue.orgSettings !== 'object') {
+            stateValue.orgSettings = {};
+          }
+          const incomingWaReq = stateValue.orgSettings.whatsappRequestsConfig;
+          const chosenWaReq = pickAuthoritativeWhatsAppRequestsConfig(existingWaReq, incomingWaReq);
+          if (chosenWaReq) {
+            stateValue.orgSettings.whatsappRequestsConfig = normalizeServerWhatsAppRequestsConfig(chosenWaReq);
           }
         }
       } catch (waGuardErr) {
@@ -1530,7 +1999,7 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
                 console.log('[Mobile Perms Guard] 🛡️ Hydrated mobileAppPermissions from outstock_settings.');
               }
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       } catch (permsGuardErr) {
         console.warn('[Mobile Perms Guard] ⚠️ Non-critical guard error:', permsGuardErr.message);
@@ -1579,7 +2048,7 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
                 console.log('[Mobile Perms Guard] 🛡️ Hydrated mobileAppPermissions from outstock_settings.');
               }
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       } catch (permsGuardErr) {
         console.warn('[Mobile Perms Guard] ⚠️ Non-critical guard error:', permsGuardErr.message);
@@ -1618,6 +2087,10 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
       console.warn('[Redis Write Warn]:', e.message);
     }
   }
+  // إبطال لقطات مسير الرواتب غير المجمدة عند تغيّر البيانات الأساسية
+  if (clientIp !== 'kiosk-outbox' && stateValue?._punchSource !== 'kiosk_slice') {
+    invalidatePayrollSnapshotCache(db, redis, key).catch(() => { });
+  }
 
   // 2. الحفظ الدائم في PostgreSQL (Write-Behind في الخلفية لعدم تعطيل العميل)
   const query = `
@@ -1645,6 +2118,31 @@ async function saveSettingsToStorage(key, value, clientIp = '127.0.0.1', prefetc
 
   // انتظر كتابة PostgreSQL دائماً لضمان موثوقية وأمان البيانات في قاعدة البيانات
   await pgPromise;
+
+  if (stateValue && typeof stateValue === 'object' && (Array.isArray(stateValue.adjustments) || Array.isArray(stateValue._deletedIds))) {
+    const delArr = Array.isArray(stateValue._deletedIds) ? stateValue._deletedIds : [];
+    const delSet = new Set(delArr.map(String));
+    const activeAdjs = Array.isArray(stateValue.adjustments)
+      ? stateValue.adjustments.filter((a) => a && a.id && !delSet.has(String(a.id)))
+      : [];
+    upsertAdjustmentEntriesTx(db, key, { upserts: activeAdjs, deleteIds: delArr }).catch((adjErr) => {
+      console.warn('[AdjustmentEntries Sync Warn]:', adjErr.message);
+    });
+  }
+  if (stateValue && typeof stateValue === 'object' && (Array.isArray(stateValue.shifts) || Array.isArray(stateValue._deletedIds))) {
+    const delArr = Array.isArray(stateValue._deletedIds) ? stateValue._deletedIds : [];
+    const delSet = new Set(delArr.map(String));
+    const activeShifts = Array.isArray(stateValue.shifts)
+      ? stateValue.shifts.filter((s) => s && s.id && !delSet.has(String(s.id)))
+      : [];
+    upsertShiftEntriesTx(db, key, {
+      upserts: activeShifts,
+      deleteIds: delArr,
+      orgSettings: stateValue.orgSettings || {}
+    }).catch((shErr) => {
+      console.warn('[ShiftEntries Sync Warn]:', shErr.message);
+    });
+  }
 
   const payload = stateValue;
 
@@ -1724,7 +2222,7 @@ app.get(['/api/settings', '/settings'], async (req, res) => {
             vUpdated = String(parsed.updated_at || '');
           }
         }
-      } catch {}
+      } catch { }
     }
 
     if (vNum === null) {
@@ -1750,12 +2248,15 @@ app.get(['/api/settings', '/settings'], async (req, res) => {
     if (!data) {
       return res.status(200).json({ success: true, value: null });
     }
+    await reconcileRecentDbRequestsIntoState(data);
     return res.json({ success: true, value: data });
   } catch (err) {
     console.error('[API GET /settings Error]:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
+
+// Clobber-guard helpers imported from ./state-clobber-guard.js
 
 // حفظ وتحديث الإعدادات والبيانات
 app.post(['/api/settings', '/settings'], async (req, res) => {
@@ -1771,66 +2272,103 @@ app.post(['/api/settings', '/settings'], async (req, res) => {
       return res.status(400).json({ success: false, error: 'Missing value field' });
     }
 
-    // حماية حساب المالك من التعديل العرضي أو غير المصرح به
-    let stateValue = value;
-    if (typeof stateValue === 'string') {
-      try { stateValue = JSON.parse(stateValue); } catch { }
-    }
+    const result = await withSettingsWriteLock(key, async () => {
+      let stateValue = value;
+      if (typeof stateValue === 'string') {
+        try { stateValue = JSON.parse(stateValue); } catch { }
+      }
 
-    const authUser = getAuthFromReq(req);
-    const isOwner = authUser?.role === 'owner';
-    const isOwnerAuthorized = req.headers['x-owner-authorized'] === 'true' || stateValue?._ownerAuthorized === true;
-
-    if (stateValue && stateValue.orgSettings) {
+      const authUser = getAuthFromReq(req);
+      const isOwner = authUser?.role === 'owner';
+      const isOwnerAuthorized = req.headers['x-owner-authorized'] === 'true' || stateValue?._ownerAuthorized === true;
       const existing = await getSettingsFromStorage(key);
-      if (existing?.orgSettings) {
-        // إذا لم يكن الطلب مخصصاً لتغيير بيانات المالك، نحافظ على بيانات المالك الحالية لمنع محوها
+
+      if (stateValue && stateValue.orgSettings && existing?.orgSettings) {
         if (!isOwner && !isOwnerAuthorized) {
           if (stateValue.orgSettings.ownerPassword !== existing.orgSettings.ownerPassword && !stateValue._allowOwnerPasswordChange) {
             stateValue.orgSettings.ownerPassword = existing.orgSettings.ownerPassword || 'owner123';
             stateValue.orgSettings.ownerUsername = existing.orgSettings.ownerUsername || 'owner';
           }
         }
-        // 🛡️ حماية أرقام وتنبيهات الواتساب من المسح العرضي عند حفظ الحالة الكاملة
         if (existing.orgSettings.biometricWhatsAppAlerts) {
-          const exWa = existing.orgSettings.biometricWhatsAppAlerts;
-          const inWa = stateValue.orgSettings.biometricWhatsAppAlerts;
-          const exTime = new Date(exWa.updatedAt || 0).getTime();
-          const inTime = new Date(inWa?.updatedAt || 0).getTime();
-          const exRecipients = Array.isArray(exWa.recipientPhones) ? exWa.recipientPhones : [];
-          const inRecipients = Array.isArray(inWa?.recipientPhones) ? inWa.recipientPhones : [];
-          if (!inWa || exTime > inTime || (exRecipients.length > 0 && inRecipients.length === 0)) {
-            stateValue.orgSettings.biometricWhatsAppAlerts = {
-              ...(inWa || {}),
-              ...exWa,
-              recipientPhones: Array.from(new Set([...exRecipients, ...inRecipients]))
-            };
-          }
+          stateValue.orgSettings.biometricWhatsAppAlerts = mergeAuthoritativeBiometricWhatsAppAlerts(
+            existing.orgSettings.biometricWhatsAppAlerts,
+            stateValue.orgSettings.biometricWhatsAppAlerts
+          );
         }
         if (existing.orgSettings.ownerPhone && !stateValue.orgSettings.ownerPhone) {
           stateValue.orgSettings.ownerPhone = existing.orgSettings.ownerPhone;
         }
-        // 🛡️ حماية إعدادات وجدولة الملخص اليومي من المسح العرضي
         if (existing.orgSettings.dailySummaryConfig) {
           const exDaily = existing.orgSettings.dailySummaryConfig;
-          const inDaily = stateValue.orgSettings.dailySummaryConfig;
+          const inDaily = stateValue.orgSettings.dailySummaryConfig || {};
           const exDailyTime = new Date(exDaily.updatedAt || 0).getTime();
           const inDailyTime = new Date(inDaily?.updatedAt || 0).getTime();
           const exDailyPhones = Array.isArray(exDaily.recipientPhones) ? exDaily.recipientPhones : [];
           const inDailyPhones = Array.isArray(inDaily?.recipientPhones) ? inDaily.recipientPhones : [];
-          if (!inDaily || exDailyTime > inDailyTime || (exDailyPhones.length > 0 && inDailyPhones.length === 0)) {
-            stateValue.orgSettings.dailySummaryConfig = {
-              ...(inDaily || {}),
-              ...exDaily,
-              recipientPhones: Array.from(new Set([...exDailyPhones, ...inDailyPhones]))
-            };
+
+          const preservedDate = [exDaily.lastDispatchedDate, inDaily.lastDispatchedDate].filter(Boolean).sort().pop() || '';
+          const preservedReportDate = [exDaily.lastDispatchedReportDate, inDaily.lastDispatchedReportDate].filter(Boolean).sort().pop() || '';
+          const preservedAt = [exDaily.lastDispatchedAt, inDaily.lastDispatchedAt].filter(Boolean).sort((a, b) => new Date(a) - new Date(b)).pop() || null;
+
+          const baseMerged = (!inDaily || Object.keys(inDaily).length === 0 || exDailyTime > inDailyTime)
+            ? { ...(inDaily || {}), ...exDaily }
+            : { ...exDaily, ...inDaily };
+
+          stateValue.orgSettings.dailySummaryConfig = {
+            ...baseMerged,
+            recipientPhones: Array.from(new Set([...exDailyPhones, ...inDailyPhones])),
+            lastDispatchedDate: preservedDate,
+            lastDispatchedReportDate: preservedReportDate,
+            lastDispatchedAt: preservedAt
+          };
+        }
+        if (existing.orgSettings.whatsappRequestsConfig) {
+          const chosenWaReq = pickAuthoritativeWhatsAppRequestsConfig(
+            existing.orgSettings.whatsappRequestsConfig,
+            stateValue.orgSettings.whatsappRequestsConfig
+          );
+          if (chosenWaReq) {
+            stateValue.orgSettings.whatsappRequestsConfig = normalizeServerWhatsAppRequestsConfig(chosenWaReq);
           }
         }
       }
-    }
 
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-    const result = await saveSettingsToStorage(key, stateValue, clientIp);
+      if (stateValue && (Array.isArray(stateValue.shifts) || Array.isArray(stateValue.lateIncidents)) && existing) {
+        const { protectedShifts, protectedIncidents } = protectShiftsAndLatePenaltiesAgainstStaleClobber(
+          existing,
+          stateValue.shifts,
+          stateValue.lateIncidents,
+          new Date().toISOString(),
+          {
+            incomingDeletedIds: stateValue._deletedIds,
+            isExplicitReset: Boolean(stateValue._systemResetToken)
+          }
+        );
+        if (stateValue.shifts) stateValue.shifts = protectedShifts;
+        if (stateValue.lateIncidents) stateValue.lateIncidents = protectedIncidents;
+      }
+      if (stateValue && existing) {
+        if (!stateValue._systemResetToken && Array.isArray(existing._deletedIds) && existing._deletedIds.length > 0) {
+          stateValue._deletedIds = Array.from(new Set([
+            ...existing._deletedIds.map(String),
+            ...(Array.isArray(stateValue._deletedIds) ? stateValue._deletedIds.map(String) : [])
+          ])).slice(-25000);
+        }
+        protectApprovedSideEffectsAgainstStaleClobber(existing, stateValue, {
+          isExplicitReset: Boolean(stateValue._systemResetToken)
+        });
+      }
+
+      const preSavePendingIds = collectPendingRequestIdSet(existing);
+      const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+      const savedRes = await saveSettingsToStorage(key, stateValue, clientIp, existing);
+      if (existing) {
+        dispatchNewlyAddedPendingRequestsViaWhatsApp(preSavePendingIds, stateValue, key, 'post_settings');
+      }
+      return savedRes;
+    });
+
     res.json(result);
   } catch (err) {
     console.error('[API POST /settings Error]:', err);
@@ -1838,7 +2376,7 @@ app.post(['/api/settings', '/settings'], async (req, res) => {
   }
 });
 
-// حفظ وتحديث جزء محدد فقط من البيانات (Slice / Delta Saving) - فائق السرعة والخفة (< 20KB بدلاً من 4.2MB)
+// حفظ وتحديث جزء محدد فقط من البيانات (Slice / Delta Saving)
 app.post(['/api/settings/slice', '/settings/slice'], async (req, res) => {
   try {
     const clientAuth = verifyClientRequest(req);
@@ -1858,119 +2396,420 @@ app.post(['/api/settings/slice', '/settings/slice'], async (req, res) => {
       return res.status(400).json({ success: false, error: 'Missing sliceKey or slices batch' });
     }
 
-    // جلب أحدث حالة من الذاكرة الفورية
-    const existing = await getSettingsFromStorage(key);
-    if (!existing || typeof existing !== 'object') {
-      return res.status(500).json({ success: false, error: 'Current system state unavailable' });
-    }
-
-    // تطبيق كافة الشرائح دفعة واحدة في معاملة ذرية متكاملة
-    const nowIso = new Date().toISOString();
-    for (const [k, v] of Object.entries(slicesToApply)) {
-      if (v !== undefined) {
-        // 🛡️ حماية أرقام وتنبيهات الواتساب والتقرير اليومي من المسح العرضي عند حفظ شريحة orgSettings قادمة من عميل لا يحملها
-        if (k === 'orgSettings' && existing.orgSettings && v && typeof v === 'object') {
-          // 1. حماية إعدادات الواتساب الحيوية
-          if (existing.orgSettings.biometricWhatsAppAlerts) {
-            const exWa = existing.orgSettings.biometricWhatsAppAlerts;
-            const inWa = v.biometricWhatsAppAlerts;
-            const exTime = new Date(exWa.updatedAt || 0).getTime();
-            const inTime = new Date(inWa?.updatedAt || 0).getTime();
-            const exRecipients = Array.isArray(exWa.recipientPhones) ? exWa.recipientPhones : [];
-            const inRecipients = Array.isArray(inWa?.recipientPhones) ? inWa.recipientPhones : [];
-            if (!inWa || exTime > inTime || (exRecipients.length > 0 && inRecipients.length === 0)) {
-              v.biometricWhatsAppAlerts = {
-                ...(inWa || {}),
-                ...exWa,
-                recipientPhones: Array.from(new Set([...exRecipients, ...inRecipients]))
-              };
-            }
-          }
-          // 2. حماية هاتف المالك
-          if (existing.orgSettings.ownerPhone && !v.ownerPhone) {
-            v.ownerPhone = existing.orgSettings.ownerPhone;
-          }
-          // 3. حماية إعدادات التقرير اليومي الشامل
-          if (existing.orgSettings.dailySummaryConfig) {
-            const exDaily = existing.orgSettings.dailySummaryConfig;
-            const inDaily = v.dailySummaryConfig;
-            const exDailyTime = new Date(exDaily.updatedAt || 0).getTime();
-            const inDailyTime = new Date(inDaily?.updatedAt || 0).getTime();
-            const exDailyPhones = Array.isArray(exDaily.recipientPhones) ? exDaily.recipientPhones : [];
-            const inDailyPhones = Array.isArray(inDaily?.recipientPhones) ? inDaily.recipientPhones : [];
-            if (!inDaily || exDailyTime > inDailyTime || (exDailyPhones.length > 0 && inDailyPhones.length === 0)) {
-              v.dailySummaryConfig = {
-                ...(inDaily || {}),
-                ...exDaily,
-                recipientPhones: Array.from(new Set([...exDailyPhones, ...inDailyPhones]))
-              };
-            }
-          }
-        }
-
-        // 🛡️ حماية صلاحيات تطبيق الأندرويد من المسح العرضي عند حفظ شريحة orgSettings لا تحملها
-        if (k === 'orgSettings' && existing.orgSettings?.mobileAppPermissions && v && typeof v === 'object') {
-          if (!v.mobileAppPermissions || typeof v.mobileAppPermissions !== 'object') {
-            v.mobileAppPermissions = existing.orgSettings.mobileAppPermissions;
-          } else {
-            const exTime = new Date(existing.orgSettings.mobileAppPermissions.updatedAt || 0).getTime();
-            const inTime = new Date(v.mobileAppPermissions.updatedAt || 0).getTime();
-            if (exTime > inTime) {
-              v.mobileAppPermissions = {
-                ...v.mobileAppPermissions,
-                ...existing.orgSettings.mobileAppPermissions,
-                global: { ...(v.mobileAppPermissions.global || {}), ...(existing.orgSettings.mobileAppPermissions.global || {}) },
-                branches: { ...(v.mobileAppPermissions.branches || {}), ...(existing.orgSettings.mobileAppPermissions.branches || {}) },
-                employees: { ...(v.mobileAppPermissions.employees || {}), ...(existing.orgSettings.mobileAppPermissions.employees || {}) }
-              };
-            }
-          }
-        }
-
-        // 🛡️ حماية صلاحيات تطبيق الأندرويد من المسح العرضي عند حفظ شريحة orgSettings لا تحملها
-        if (k === 'orgSettings' && existing.orgSettings?.mobileAppPermissions && v && typeof v === 'object') {
-          if (!v.mobileAppPermissions || typeof v.mobileAppPermissions !== 'object') {
-            v.mobileAppPermissions = existing.orgSettings.mobileAppPermissions;
-          } else {
-            const exTime = new Date(existing.orgSettings.mobileAppPermissions.updatedAt || 0).getTime();
-            const inTime = new Date(v.mobileAppPermissions.updatedAt || 0).getTime();
-            if (exTime > inTime) {
-              v.mobileAppPermissions = {
-                ...v.mobileAppPermissions,
-                ...existing.orgSettings.mobileAppPermissions,
-                global: { ...(v.mobileAppPermissions.global || {}), ...(existing.orgSettings.mobileAppPermissions.global || {}) },
-                branches: { ...(v.mobileAppPermissions.branches || {}), ...(existing.orgSettings.mobileAppPermissions.branches || {}) },
-                employees: { ...(v.mobileAppPermissions.employees || {}), ...(existing.orgSettings.mobileAppPermissions.employees || {}) }
-              };
-            }
-          }
-        }
-
-        existing[k] = v;
-
-        // إذا كان التحديث يخص قواعد الموافقات، نحدث الطابع الزمني المرجعي
-        if (k === 'approvalRules') {
-          existing._approvalRulesUpdatedAt = nowIso;
-        }
-
-        // إذا كان التحديث يخص الشفتات النشطة، نضع راية kiosk_slice لمنع الحارس من إعادة المحذوفات
-        if (k === 'activeShifts') {
-          existing._punchSource = 'kiosk_slice';
-        }
-
-        // بث التغيير الذري اللحظي لجميع الأجهزة لكل شريحة
-        io.emit('entity:changed', {
-          entityType: k,
-          entityId: 'all',
-          data: v,
-          action: 'update',
-          timestamp: nowIso
-        });
+    const result = await withSettingsWriteLock(key, async () => {
+      const existing = await getSettingsFromStorage(key);
+      if (!existing || typeof existing !== 'object') {
+        throw new Error('Current system state unavailable');
       }
-    }
 
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-    const result = await saveSettingsToStorage(key, existing, clientIp);
+      const preSlicePendingIds = collectPendingRequestIdSet(existing);
+      const preSliceSnapshot = {
+        ...existing,
+        shifts: Array.isArray(existing.shifts) ? [...existing.shifts] : existing.shifts,
+        activeShifts: existing.activeShifts && typeof existing.activeShifts === 'object' ? { ...existing.activeShifts } : existing.activeShifts,
+        rosters: Array.isArray(existing.rosters) ? [...existing.rosters] : existing.rosters,
+        lateIncidents: Array.isArray(existing.lateIncidents) ? [...existing.lateIncidents] : existing.lateIncidents,
+        _deletedIds: Array.isArray(existing._deletedIds) ? [...existing._deletedIds] : existing._deletedIds
+      };
+      const nowIso = new Date().toISOString();
+      const extraTouchedKeys = new Set();
+      const pendingSliceEmits = [];
+      for (let [k, v] of Object.entries(slicesToApply)) {
+        if (v !== undefined) {
+          if (k === 'orgSettings' && existing.orgSettings && v && typeof v === 'object') {
+            if (existing.orgSettings.biometricWhatsAppAlerts) {
+              v.biometricWhatsAppAlerts = mergeAuthoritativeBiometricWhatsAppAlerts(
+                existing.orgSettings.biometricWhatsAppAlerts,
+                v.biometricWhatsAppAlerts
+              );
+            }
+            if (existing.orgSettings.ownerPhone && !v.ownerPhone) {
+              v.ownerPhone = existing.orgSettings.ownerPhone;
+            }
+            if (existing.orgSettings.dailySummaryConfig) {
+              const exDaily = existing.orgSettings.dailySummaryConfig;
+              const inDaily = v.dailySummaryConfig || {};
+              const exDailyTime = new Date(exDaily.updatedAt || 0).getTime();
+              const inDailyTime = new Date(inDaily?.updatedAt || 0).getTime();
+              const exDailyPhones = Array.isArray(exDaily.recipientPhones) ? exDaily.recipientPhones : [];
+              const inDailyPhones = Array.isArray(inDaily?.recipientPhones) ? inDaily.recipientPhones : [];
+
+              const preservedDate = [exDaily.lastDispatchedDate, inDaily.lastDispatchedDate].filter(Boolean).sort().pop() || '';
+              const preservedReportDate = [exDaily.lastDispatchedReportDate, inDaily.lastDispatchedReportDate].filter(Boolean).sort().pop() || '';
+              const preservedAt = [exDaily.lastDispatchedAt, inDaily.lastDispatchedAt].filter(Boolean).sort((a, b) => new Date(a) - new Date(b)).pop() || null;
+
+              const baseMerged = (!inDaily || Object.keys(inDaily).length === 0 || exDailyTime > inDailyTime)
+                ? { ...(inDaily || {}), ...exDaily }
+                : { ...exDaily, ...inDaily };
+
+              v.dailySummaryConfig = {
+                ...baseMerged,
+                recipientPhones: Array.from(new Set([...exDailyPhones, ...inDailyPhones])),
+                lastDispatchedDate: preservedDate,
+                lastDispatchedReportDate: preservedReportDate,
+                lastDispatchedAt: preservedAt
+              };
+            }
+            if (existing.orgSettings.whatsappRequestsConfig) {
+              const chosenWaReq = pickAuthoritativeWhatsAppRequestsConfig(
+                existing.orgSettings.whatsappRequestsConfig,
+                v.whatsappRequestsConfig
+              );
+              if (chosenWaReq) {
+                v.whatsappRequestsConfig = normalizeServerWhatsAppRequestsConfig(chosenWaReq);
+              }
+            }
+          }
+
+          if (k === 'orgSettings' && existing.orgSettings?.mobileAppPermissions && v && typeof v === 'object') {
+            if (!v.mobileAppPermissions || typeof v.mobileAppPermissions !== 'object') {
+              v.mobileAppPermissions = existing.orgSettings.mobileAppPermissions;
+            } else {
+              const exTime = new Date(existing.orgSettings.mobileAppPermissions.updatedAt || 0).getTime();
+              const inTime = new Date(v.mobileAppPermissions.updatedAt || 0).getTime();
+              if (exTime > inTime) {
+                v.mobileAppPermissions = {
+                  ...v.mobileAppPermissions,
+                  ...existing.orgSettings.mobileAppPermissions,
+                  global: { ...(v.mobileAppPermissions.global || {}), ...(existing.orgSettings.mobileAppPermissions.global || {}) },
+                  branches: { ...(v.mobileAppPermissions.branches || {}), ...(existing.orgSettings.mobileAppPermissions.branches || {}) },
+                  employees: { ...(v.mobileAppPermissions.employees || {}), ...(existing.orgSettings.mobileAppPermissions.employees || {}) }
+                };
+              }
+            }
+          }
+
+          const reqArrayKeys = new Set(['requests', 'leaveRequests', 'shiftSwaps', 'loans', 'resignationRequests', 'permissionRequests']);
+          if (reqArrayKeys.has(k) && Array.isArray(v)) {
+            const exMap = new Map();
+            if (Array.isArray(existing[k])) {
+              existing[k].forEach(r => {
+                if (r && r.id) {
+                  const sId = String(r.id);
+                  const raw = sId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+                  exMap.set(sId, r);
+                  exMap.set(raw, r);
+                }
+              });
+            }
+            if (Array.isArray(existing.requests)) {
+              existing.requests.forEach(r => {
+                if (r && r.id) {
+                  const sId = String(r.id);
+                  const raw = sId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+                  exMap.set(sId, r);
+                  exMap.set(raw, r);
+                }
+              });
+            }
+
+            v = v.map(inR => {
+              if (!inR || !inR.id) return inR;
+              const inIdStr = String(inR.id);
+              const inRawId = inIdStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+              const exR = exMap.get(inIdStr) || exMap.get(inRawId);
+              if (!exR) return inR;
+
+              const exStatus = String(exR.status || '').toLowerCase();
+              const inStatus = String(inR.status || '').toLowerCase();
+              const exHasAdmin = Boolean(exR.adminApproved === true || SERVER_TERMINAL_STATUS_SET.has(exStatus) || exR.isCancelled === true || exR.waived === true);
+              const inHasAdmin = Boolean(inR.adminApproved === true || SERVER_TERMINAL_STATUS_SET.has(inStatus) || inR.isCancelled === true || inR.waived === true);
+              const exHasBranch = Boolean(exR.branchApproved || exR.branchRejected || exR.branchDecision === 'approved' || exR.branchDecision === 'rejected');
+              const inHasBranch = Boolean(inR.branchApproved || inR.branchRejected || inR.branchDecision === 'approved' || inR.branchDecision === 'rejected');
+
+              if (exHasAdmin && !inHasAdmin) {
+                return resolveServerAdminArchiveFields(exR, inR, {
+                  ...inR,
+                  status: exR.status,
+                  adminApproved: exR.adminApproved,
+                  decisionRevision: exR.decisionRevision,
+                  isCancelled: exR.isCancelled,
+                  waived: exR.waived,
+                  approvedAt: exR.approvedAt || inR.approvedAt,
+                  approvedBy: exR.approvedBy || inR.approvedBy,
+                  rejectedAt: exR.rejectedAt || inR.rejectedAt,
+                  rejectedBy: exR.rejectedBy || inR.rejectedBy,
+                  rejectionReason: exR.rejectionReason || inR.rejectionReason,
+                  adminNotes: exR.adminNotes || inR.adminNotes,
+                  updatedAt: exR.updatedAt || inR.updatedAt || nowIso
+                });
+              }
+
+              if (exHasAdmin && inHasAdmin) {
+                const auth = compareServerDecisionAuthority(exR, inR);
+                if (auth.winner === 'existing') {
+                  return resolveServerAdminArchiveFields(exR, inR, exR);
+                }
+                if (inStatus === 'cancelled' || inStatus === 'waived' || inR.isCancelled === true || inR.waived === true) {
+                  return resolveServerAdminArchiveFields(exR, inR, {
+                    ...inR,
+                    status: inStatus === 'waived' ? 'waived' : 'cancelled',
+                    isCancelled: true,
+                    waived: true,
+                    adminApproved: false,
+                    isReactivated: false,
+                    reactivatedAt: null
+                  });
+                }
+                if (['approved', 'modified', 'overridden'].includes(inStatus)) {
+                  return resolveServerAdminArchiveFields(exR, inR, {
+                    ...inR,
+                    isCancelled: false,
+                    waived: false,
+                    cancelledAt: null,
+                    waivedAt: null
+                  });
+                }
+              }
+
+              if (exHasBranch && !inHasBranch && !inHasAdmin) {
+                return resolveServerAdminArchiveFields(exR, inR, {
+                  ...inR,
+                  branchApproved: exR.branchApproved,
+                  branchDecision: exR.branchDecision,
+                  branchRejected: exR.branchRejected,
+                  branchApprovedAt: exR.branchApprovedAt || inR.branchApprovedAt,
+                  branchRejectedAt: exR.branchRejectedAt || inR.branchRejectedAt,
+                  branchApproverName: exR.branchApproverName || inR.branchApproverName,
+                  branchRejecterName: exR.branchRejecterName || inR.branchRejecterName,
+                  branchComment: exR.branchComment || inR.branchComment,
+                  status: (exR.status === 'pending_admin' && inR.status === 'pending') ? 'pending_admin' : inR.status,
+                  updatedAt: exR.updatedAt || inR.updatedAt || nowIso
+                });
+              }
+
+              return resolveServerAdminArchiveFields(exR, inR, inR);
+            });
+
+            // 🛡️ حماية شريحة الطلبات ضد تصعيد الصلاحيات أو حقن موافقة إدارة مزيفة أو أذونات تخالف السياسة
+            const sliceAuthUser = getAuthFromReq(req);
+            const sliceClientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '';
+            const sliceIsInternalIp = sliceClientIp.includes('127.0.0.1') || sliceClientIp.includes('::1') || sliceClientIp === 'localhost' || sliceClientIp.startsWith('172.') || sliceClientIp.startsWith('10.');
+            const sliceIssuerCtx = {
+              authUser: sliceAuthUser,
+              headers: req.headers || {},
+              isInternalIp: sliceIsInternalIp
+            };
+            const sliceVerifiedActor = resolveVerifiedActorContext({
+              req,
+              authUser: sliceAuthUser,
+              body: req.body,
+              settings: existing,
+              isInternalIp: sliceIsInternalIp
+            });
+            v = v.map((inR) => {
+              if (!inR || !inR.id) return inR;
+              const inIdStr = String(inR.id);
+              const inRawId = inIdStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+              const exR = exMap.get(inIdStr) || exMap.get(inRawId) || null;
+              return sanitizeIncomingRequestForActor({
+                incomingReq: inR,
+                existingReq: exR,
+                verifiedActor: sliceVerifiedActor,
+                settings: existing
+              });
+            });
+
+            const acceptedBatchPerms = [];
+            v = v.filter((inR) => {
+              if (!inR || !inR.id || !isPermissionRequestItem(inR)) return true;
+              const inIdStr = String(inR.id);
+              const inRawId = inIdStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '');
+              if (exMap.get(inIdStr) || exMap.get(inRawId)) return true;
+              const check = validateIncomingPermissionSubmission({
+                newReq: inR,
+                settings: existing,
+                pendingQueueItems: [...requestBatchQueue, ...acceptedBatchPerms.map((p) => ({ request: p }))],
+                issuerContext: sliceIssuerCtx
+              });
+              if (!check.allowed) {
+                console.warn(`🚫 [Slice Guard] رفض إذن مخالف للسياسة (${inIdStr}): ${check.error}`);
+                return false;
+              }
+              acceptedBatchPerms.push(inR);
+              return true;
+            });
+          }
+
+          if (k === 'permissionPolicy' && v && typeof v === 'object') {
+            if (!existing.orgSettings || typeof existing.orgSettings !== 'object') existing.orgSettings = {};
+            existing.orgSettings.permissionPolicy = { ...v };
+            extraTouchedKeys.add('orgSettings');
+            pendingSliceEmits.push({ event: 'permission_policy:updated', data: v });
+          }
+
+          if (k === 'orgSettings' && v && typeof v === 'object' && v.permissionPolicy && typeof v.permissionPolicy === 'object') {
+            existing.permissionPolicy = { ...v.permissionPolicy };
+            extraTouchedKeys.add('permissionPolicy');
+            pendingSliceEmits.push({ event: 'permission_policy:updated', data: v.permissionPolicy });
+          }
+
+          if (k === 'shifts' && Array.isArray(v)) {
+            const exShiftById = new Map((existing.shifts || []).filter(s => s && s.id).map(s => [String(s.id), s]));
+            const stampedIncoming = v.map((inS) => {
+              if (!inS || !inS.id) return inS;
+              const exS = exShiftById.get(String(inS.id));
+              const inIsManual = Boolean(inS.isManual || inS.manualPunch || inS.source === 'manual_admin' || inS.appliedRequestId);
+              const exIsManual = Boolean(exS && (exS.isManual || exS.manualPunch || exS.source === 'manual_admin' || exS.appliedRequestId));
+              const transitionedManual = inIsManual && (!exS || !exIsManual || inS.timeIn !== exS.timeIn || inS.timeOut !== exS.timeOut);
+              const transitionedOt = (inS.overtimeStatus === 'approved' || inS.overtimeStatus === 'rejected') && (!exS || exS.overtimeStatus !== inS.overtimeStatus);
+              const transitionedBreak = inS.breakConfirmed === true && (!exS || exS.breakConfirmed !== true);
+              const transitionedDev = (inS.deviationStatus === 'approved' || inS.deviationStatus === 'rejected') && (!exS || exS.deviationStatus !== inS.deviationStatus);
+              const transitionedPerm = (inS.hasApprovedPermission === true || inS.permissionApproved === true) && (!exS || (!exS.hasApprovedPermission && !exS.permissionApproved));
+              if (transitionedManual || transitionedOt || transitionedBreak || transitionedDev || transitionedPerm) {
+                const bumpedRev = Math.max(getServerDecisionRevision(inS), getServerDecisionRevision(exS) + 1);
+                return {
+                  ...inS,
+                  decisionRevision: bumpedRev,
+                  decisionUpdatedAt: inS.decisionUpdatedAt || nowIso,
+                  ...(inIsManual && !inS.manualApprovedAt ? { manualApprovedAt: nowIso } : {})
+                };
+              }
+              return inS;
+            });
+            const { protectedShifts } = protectShiftsAndLatePenaltiesAgainstStaleClobber(existing, stampedIncoming, null, nowIso, {
+              incomingDeletedIds: slicesToApply._deletedIds || existing._deletedIds
+            });
+            v = protectedShifts;
+          }
+          if (k === 'lateIncidents' && Array.isArray(v)) {
+            const { protectedIncidents } = protectShiftsAndLatePenaltiesAgainstStaleClobber(existing, null, v, nowIso);
+            v = protectedIncidents;
+          }
+
+          if (k === 'activeShifts' && v && typeof v === 'object') {
+            const combinedShiftsForGuard = Array.isArray(slicesToApply.shifts)
+              ? slicesToApply.shifts
+              : (Array.isArray(existing.shifts) ? existing.shifts : preSliceSnapshot.shifts);
+            const combinedEndedIds = [
+              ...(Array.isArray(preSliceSnapshot._endedShiftEmpIds) ? preSliceSnapshot._endedShiftEmpIds : []),
+              ...(Array.isArray(slicesToApply._endedShiftEmpIds) ? slicesToApply._endedShiftEmpIds : [])
+            ];
+            const mergeRes = mergeAuthoritativeActiveShiftsForSlice({
+              existingActiveShifts: preSliceSnapshot.activeShifts || {},
+              incomingActiveShifts: v,
+              mergedShifts: combinedShiftsForGuard,
+              endedEmpIds: combinedEndedIds,
+              employeesList: Array.isArray(slicesToApply.employees) ? slicesToApply.employees : (existing.employees || []),
+              isExplicitShiftEndOperation: Boolean(req.body?._isShiftEndOperation),
+              today: getEgyptDate(),
+              nowTime: getEgyptTime(),
+              calculateMinutesDiff: calculatePunchMinutesDiff
+            });
+            v = mergeRes.activeShifts;
+            if (mergeRes.preservedCount > 0) {
+              console.log(`[Slice Guard] 🛡️ Preserved ${mergeRes.preservedCount} active shift(s) during /api/settings/slice.`);
+            }
+          }
+
+          if (k === '_deletedIds' && Array.isArray(v) && !slicesToApply._systemResetToken) {
+            v = Array.from(new Set([
+              ...(Array.isArray(preSliceSnapshot._deletedIds) ? preSliceSnapshot._deletedIds.map(String) : []),
+              ...v.map(String)
+            ])).slice(-25000);
+          }
+
+          if (['loans', 'adjustments', 'leaveRequests', 'leaveHistory', 'rosters'].includes(k) && Array.isArray(v)) {
+            const tempContainer = {
+              [k]: v,
+              _deletedIds: Array.isArray(slicesToApply._deletedIds)
+                ? Array.from(new Set([...(Array.isArray(preSliceSnapshot._deletedIds) ? preSliceSnapshot._deletedIds.map(String) : []), ...slicesToApply._deletedIds.map(String)]))
+                : (existing._deletedIds || [])
+            };
+            protectApprovedSideEffectsAgainstStaleClobber(preSliceSnapshot, tempContainer, {
+              isExplicitReset: Boolean(slicesToApply._systemResetToken)
+            });
+            v = tempContainer[k];
+          }
+
+          existing[k] = v;
+
+          if (k === 'approvalRules') {
+            existing._approvalRulesUpdatedAt = nowIso;
+            extraTouchedKeys.add('_approvalRulesUpdatedAt');
+          }
+          if (k === 'activeShifts' && req.body?._isShiftEndOperation === true) {
+            existing._punchSource = 'kiosk_slice';
+            existing._isShiftEndOperation = true;
+            extraTouchedKeys.add('_punchSource');
+            extraTouchedKeys.add('_isShiftEndOperation');
+          }
+
+          pendingSliceEmits.push({
+            event: 'entity:changed',
+            data: {
+              entityType: k,
+              entityId: 'all',
+              data: v,
+              action: 'update',
+              timestamp: nowIso
+            }
+          });
+        }
+      }
+
+      const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+      const sliceKeysList = Array.from(new Set([...Object.keys(slicesToApply), ...extraTouchedKeys]));
+      const boundedFastKeys = new Set([
+        'requests', 'adjustments', 'shifts', 'activeShifts', 'lateIncidents',
+        'leaveRequests', 'leaveHistory', 'loans', 'permissionRequests', 'permissions',
+        'shiftSwaps', 'resignationRequests', 'employees', 'rosters', '_deletedIds', 'orgSettings',
+        'permissionPolicy', '_approvalRulesUpdatedAt', '_punchSource', '_isShiftEndOperation'
+      ]);
+      const canUseTargetedSlice =
+        sliceKeysList.length > 0 &&
+        sliceKeysList.length <= 16 &&
+        sliceKeysList.every((k) => boundedFastKeys.has(k));
+
+      let savedRes = null;
+      if (canUseTargetedSlice) {
+        const fastRaw = JSON.stringify(slicesToApply);
+        if (!fastRaw.includes('data:image/') && !fastRaw.includes('data:application/pdf')) {
+          const touchedMap = {};
+          for (const k of sliceKeysList) {
+            if (existing[k] !== undefined) touchedMap[k] = existing[k];
+          }
+          let adjDelta = null;
+          if (slicesToApply.adjustments !== undefined || slicesToApply._deletedIds !== undefined) {
+            const delArr = Array.isArray(existing._deletedIds) ? existing._deletedIds : [];
+            const delSet = new Set(delArr.map(String));
+            const activeAdjs = Array.isArray(existing.adjustments)
+              ? existing.adjustments.filter((a) => a && a.id && !delSet.has(String(a.id)))
+              : [];
+            adjDelta = { upserts: activeAdjs, deleteIds: delArr };
+          }
+          let shDelta = null;
+          if (slicesToApply.shifts !== undefined || slicesToApply._deletedIds !== undefined) {
+            const delArr = Array.isArray(existing._deletedIds) ? existing._deletedIds : [];
+            const delSet = new Set(delArr.map(String));
+            const activeShifts = Array.isArray(existing.shifts)
+              ? existing.shifts.filter((s) => s && s.id && !delSet.has(String(s.id)))
+              : [];
+            shDelta = { upserts: activeShifts, deleteIds: delArr };
+          }
+          savedRes = await saveTargetedSlicesToStorage({
+            db,
+            redis,
+            storageKey: key,
+            existingState: existing,
+            touchedSlicesMap: touchedMap,
+            adjustmentSyncDelta: adjDelta,
+            shiftSyncDelta: shDelta,
+            clientIp,
+            syncLogAction: 'SLICE_TARGETED',
+            invalidatePayrollCache: invalidatePayrollSnapshotCache
+          });
+        }
+      }
+      if (!savedRes) {
+        savedRes = await saveSettingsToStorage(key, existing, clientIp, preSliceSnapshot);
+      }
+      for (const em of pendingSliceEmits) {
+        io.emit(em.event, em.data);
+      }
+      dispatchNewlyAddedPendingRequestsViaWhatsApp(preSlicePendingIds, existing, key, 'slice_save');
+      return savedRes;
+    });
 
     res.json({
       success: true,
@@ -1980,105 +2819,6 @@ app.post(['/api/settings/slice', '/settings/slice'], async (req, res) => {
     });
   } catch (err) {
     console.error('[API POST /settings/slice Error]:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// ══════════════════════════════════════════════════════════════════════════════
-// 📱 نقطة الاتصال الذرية لإدارة وحوكمة صلاحيات تطبيق الأندرويد (< 2KB طلب - استجابة فورية < 15ms)
-// ══════════════════════════════════════════════════════════════════════════════
-app.get(['/api/settings/mobile-permissions', '/settings/mobile-permissions'], async (req, res) => {
-  try {
-    const key = resolveTenantStorageKey(req, req.query.key);
-    const existing = await getSettingsFromStorage(key);
-    let perms = existing?.orgSettings?.mobileAppPermissions;
-
-    // استرجاع موثوق من outstock_settings في حال عدم وجودها في الكاش
-    if (!perms && db) {
-      try {
-        const dbRes = await db.query("SELECT value FROM public.outstock_settings WHERE key = 'mobile_app_permissions' LIMIT 1");
-        if (dbRes.rows[0]?.value) {
-          perms = typeof dbRes.rows[0].value === 'string' ? JSON.parse(dbRes.rows[0].value) : dbRes.rows[0].value;
-        }
-      } catch (dbErr) {
-        console.warn('[Mobile Permissions] DB fetch fallback warn:', dbErr.message);
-      }
-    }
-
-    res.json({
-      success: true,
-      permissions: perms || { global: {}, branches: {}, employees: {}, displayMode: 'locked' }
-    });
-  } catch (err) {
-    console.error('[API GET /settings/mobile-permissions Error]:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post(['/api/settings/mobile-permissions', '/settings/mobile-permissions'], async (req, res) => {
-  try {
-    const key = resolveTenantStorageKey(req, req.body.key);
-    const incomingPerms = req.body.permissions || req.body.config || req.body;
-    if (!incomingPerms || typeof incomingPerms !== 'object') {
-      return res.status(400).json({ success: false, error: 'Invalid permissions payload' });
-    }
-
-    const existing = await getSettingsFromStorage(key);
-    if (!existing || typeof existing !== 'object') {
-      return res.status(500).json({ success: false, error: 'Current system state unavailable' });
-    }
-
-    if (!existing.orgSettings) existing.orgSettings = {};
-    const nowIso = new Date().toISOString();
-
-    const cleanConfig = {
-      global: incomingPerms.global && typeof incomingPerms.global === 'object' ? incomingPerms.global : (existing.orgSettings.mobileAppPermissions?.global || {}),
-      branches: incomingPerms.branches && typeof incomingPerms.branches === 'object' ? incomingPerms.branches : (existing.orgSettings.mobileAppPermissions?.branches || {}),
-      employees: incomingPerms.employees && typeof incomingPerms.employees === 'object' ? incomingPerms.employees : (existing.orgSettings.mobileAppPermissions?.employees || {}),
-      displayMode: incomingPerms.displayMode || existing.orgSettings.mobileAppPermissions?.displayMode || 'locked',
-      updatedAt: nowIso
-    };
-
-    existing.orgSettings.mobileAppPermissions = cleanConfig;
-    existing.orgSettings.updatedAt = nowIso;
-
-    // 1. تثبيت دائم وحاسم في جدول outstock_settings لمنع أي مسح أو ارتداد
-    if (db) {
-      try {
-        await db.query(`
-          INSERT INTO public.outstock_settings (key, value, updated_at)
-          VALUES ('mobile_app_permissions', $1, NOW())
-          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-        `, [JSON.stringify(cleanConfig)]);
-      } catch (dbErr) {
-        console.warn('[Mobile Permissions] PostgreSQL outstock_settings persist warn:', dbErr.message);
-      }
-    }
-
-    // 2. الحفظ في Redis و PostgreSQL عبر محرك التخزين الأساسي
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-    const saveResult = await saveSettingsToStorage(key, existing, clientIp);
-
-    // 3. بث فوري مباشر لجميع أجهزة أندرويد المتصلة وتطبيقات الويب لحظياً (< 5ms)
-    io.emit('mobile_permissions:updated', cleanConfig);
-    io.emit('entity:changed', {
-      entityType: 'orgSettings',
-      entityId: 'all',
-      data: existing.orgSettings,
-      action: 'update',
-      timestamp: nowIso
-    });
-
-    console.log(`📱 [Mobile Permissions] ⚡ تم تحديث وبث صلاحيات تطبيق الأندرويد لجميع الأجهزة بنجاح (${nowIso})`);
-
-    res.json({
-      success: true,
-      permissions: cleanConfig,
-      version: saveResult.version,
-      updated_at: saveResult.updated_at
-    });
-  } catch (err) {
-    console.error('[API POST /settings/mobile-permissions Error]:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -2207,82 +2947,86 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
     const egyptNowTime = getEgyptTime();
     const now = new Date().toISOString();
 
-    // جلب الحالة الحالية من الذاكرة السريعة أو قاعدة البيانات
-    const existing = await getSettingsFromStorage(storageKey);
-    if (!existing || typeof existing !== 'object') {
-      return res.status(500).json({ success: false, error: 'System state unavailable' });
-    }
-
-    const currentActiveShifts = { ...(existing.activeShifts || {}) };
-    let currentShifts = [...(existing.shifts || [])];
-    const empIdStr = String(employeeId);
-
-    const employeesList = Array.isArray(existing.employees) ? existing.employees : [];
-    const empObj = employeesList.find(e =>
-      String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)
-    );
-    const possibleKeys = new Set([
-      employeeId,
-      empIdStr,
-      empObj?.id ? String(empObj.id) : null,
-      empObj?.code ? String(empObj.code) : null
-    ].filter(Boolean));
-
-    let closedRecord = null;
-    let addedPauseMs = 0;
-
-    // 🛡️ BRANCH ACCESS PERMISSION GUARD - فحص صلاحية الدوام بالفرع (أساسي، فروع إضافية، أو انتداب نشط)
-    if (branchId && empObj) {
-      const bIdStr = String(branchId).trim();
-
-      // 👑 المستخدمون ذوو الصلاحيات الشاملة (المالك، الإدارة العامة، كود 00، أو الصلاحية على كافة الفروع)
-      const isPrivilegedBranchUser =
-        empObj.code === '00' ||
-        empObj.code === '0' ||
-        empObj.role === 'admin' ||
-        empObj.role === 'owner' ||
-        empObj.isAdmin === true ||
-        empObj.isOwner === true ||
-        empObj.allBranches === true ||
-        clientAuth.user?.role === 'admin' ||
-        clientAuth.user?.role === 'owner' ||
-        (Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => bd && (bd.branchId === 'ALL' || bd.branchId === '*' || (bd.branchName && bd.branchName.includes('جميع الفروع')))));
-
-      // استكشاف الفرع بالمعرف أو الاسم لضمان المرونة الكاملة
-      const matchedBranch = Array.isArray(existing.branches) && existing.branches.find(b =>
-        b && (String(b.id).trim() === bIdStr || String(b.name).trim() === bIdStr || String(b.name).trim().includes(bIdStr) || bIdStr.includes(String(b.name).trim()))
-      );
-      const effectiveBranchId = matchedBranch ? String(matchedBranch.id).trim() : bIdStr;
-
-      const isHomeBranch = String(empObj.branchId || '').trim() === bIdStr || String(empObj.branchId || '').trim() === effectiveBranchId;
-      const isMultiBranchDetail = Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => {
-        if (!bd || bd.isResigned) return false;
-        const bId = String(bd.branchId || bd.id).trim();
-        return bId === bIdStr || bId === effectiveBranchId || (matchedBranch && String(bd.branchName || '').trim() === String(matchedBranch.name).trim());
-      });
-      const isSecondedActive = Array.isArray(existing.secondments) && existing.secondments.some(sec => {
-        if (!sec || sec.status !== 'ACTIVE') return false;
-        const matchEmp = possibleKeys.has(String(sec.employeeId)) || (sec.employeeCode && possibleKeys.has(String(sec.employeeCode)));
-        if (!matchEmp) return false;
-        const secBId = String(sec.targetBranchId).trim();
-        if (secBId !== bIdStr && secBId !== effectiveBranchId) return false;
-        const targetD = date || egyptNowDate;
-        if (sec.startDate && String(sec.startDate).slice(0, 10) > targetD) return false;
-        if (sec.endDate && String(sec.endDate).slice(0, 10) < targetD) return false;
-        return true;
-      });
-
-      if (!isPrivilegedBranchUser && !isHomeBranch && !isMultiBranchDetail && !isSecondedActive && (actionType === 'check_in' || actionType === 'start_shift')) {
-        console.warn(`[Branch Access Guard] ⛔ Blocked unauthorized punch for emp ${employeeId} at branch ${bIdStr}`);
-        return res.status(403).json({
-          success: false,
-          error: 'الموظف غير مصرح له بتسجيل الحضور في هذا الفرع (ليس فرعاً أساسياً ولا يوجد انتداب نشط ساري)'
-        });
+    const lockOutcome = await withSettingsWriteLock(storageKey, async () => {
+      // جلب الحالة الحالية من الذاكرة السريعة أو قاعدة البيانات داخل القفل التسلسلي لمنع Race Condition
+      const existing = await getSettingsFromStorage(storageKey);
+      if (!existing || typeof existing !== 'object') {
+        return { errorStatus: 500, errorBody: { success: false, error: 'System state unavailable' } };
       }
-    }
 
-    // ── 🧠 Smart Punch Direction Engine: فحص استباقي لمنع تسجيل حضور مكرر وتحويله لانصراف تلقائياً ──
-    if (actionType === 'check_in' || actionType === 'start_shift') {
+      const currentActiveShifts = { ...(existing.activeShifts || {}) };
+      let currentShifts = [...(existing.shifts || [])];
+      const empIdStr = String(employeeId);
+
+      const employeesList = Array.isArray(existing.employees) ? existing.employees : [];
+      const empObj = employeesList.find(e =>
+        String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)
+      );
+      const possibleKeys = new Set([
+        employeeId,
+        empIdStr,
+        empObj?.id ? String(empObj.id) : null,
+        empObj?.code ? String(empObj.code) : null
+      ].filter(Boolean));
+
+      let closedRecord = null;
+      let createdShiftRecord = null;
+      let addedPauseMs = 0;
+
+      // 🛡️ BRANCH ACCESS PERMISSION GUARD - فحص صلاحية الدوام بالفرع (أساسي، فروع إضافية، أو انتداب نشط)
+      if (branchId && empObj) {
+        const bIdStr = String(branchId).trim();
+
+        // 👑 المستخدمون ذوو الصلاحيات الشاملة (المالك، الإدارة العامة، كود 00، أو الصلاحية على كافة الفروع)
+        const isPrivilegedBranchUser =
+          empObj.code === '00' ||
+          empObj.code === '0' ||
+          empObj.role === 'admin' ||
+          empObj.role === 'owner' ||
+          empObj.isAdmin === true ||
+          empObj.isOwner === true ||
+          empObj.allBranches === true ||
+          clientAuth.user?.role === 'admin' ||
+          clientAuth.user?.role === 'owner' ||
+          (Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => bd && (bd.branchId === 'ALL' || bd.branchId === '*' || (bd.branchName && bd.branchName.includes('جميع الفروع')))));
+
+        // استكشاف الفرع بالمعرف أو الاسم لضمان المرونة الكاملة
+        const matchedBranch = Array.isArray(existing.branches) && existing.branches.find(b =>
+          b && (String(b.id).trim() === bIdStr || String(b.name).trim() === bIdStr || String(b.name).trim().includes(bIdStr) || bIdStr.includes(String(b.name).trim()))
+        );
+        const effectiveBranchId = matchedBranch ? String(matchedBranch.id).trim() : bIdStr;
+
+        const isHomeBranch = String(empObj.branchId || '').trim() === bIdStr || String(empObj.branchId || '').trim() === effectiveBranchId;
+        const isMultiBranchDetail = Array.isArray(empObj.branchesDetails) && empObj.branchesDetails.some(bd => {
+          if (!bd || bd.isResigned) return false;
+          const bId = String(bd.branchId || bd.id).trim();
+          return bId === bIdStr || bId === effectiveBranchId || (matchedBranch && String(bd.branchName || '').trim() === String(matchedBranch.name).trim());
+        });
+        const isSecondedActive = Array.isArray(existing.secondments) && existing.secondments.some(sec => {
+          if (!sec || sec.status !== 'ACTIVE') return false;
+          const matchEmp = possibleKeys.has(String(sec.employeeId)) || (sec.employeeCode && possibleKeys.has(String(sec.employeeCode)));
+          if (!matchEmp) return false;
+          const secBId = String(sec.targetBranchId).trim();
+          if (secBId !== bIdStr && secBId !== effectiveBranchId) return false;
+          const targetD = date || egyptNowDate;
+          if (sec.startDate && String(sec.startDate).slice(0, 10) > targetD) return false;
+          if (sec.endDate && String(sec.endDate).slice(0, 10) < targetD) return false;
+          return true;
+        });
+
+        if (!isPrivilegedBranchUser && !isHomeBranch && !isMultiBranchDetail && !isSecondedActive && (actionType === 'check_in' || actionType === 'start_shift')) {
+          console.warn(`[Branch Access Guard] ⛔ Blocked unauthorized punch for emp ${employeeId} at branch ${bIdStr}`);
+          return {
+            errorStatus: 403,
+            errorBody: {
+              success: false,
+              error: 'الموظف غير مصرح له بتسجيل الحضور في هذا الفرع (ليس فرعاً أساسياً ولا يوجد انتداب نشط ساري)'
+            }
+          };
+        }
+      }
+
+      // ── 🛡️ Offline Replay & Duplicate Guard (يغطي الحضور والانصراف قبل محرك الاتجاه الذكي) ──
       let existingActive = null;
       for (const k of possibleKeys) {
         if (currentActiveShifts[k]) {
@@ -2290,281 +3034,360 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
           break;
         }
       }
-      const openShiftRecord = currentShifts.find(s =>
-        s && (possibleKeys.has(String(s.employeeId)) || (s.employeeCode && possibleKeys.has(String(s.employeeCode)))) &&
-        (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === '-' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive)
-      );
-
-      const candidateOpen = existingActive || openShiftRecord;
-      if (candidateOpen) {
-        const sDate = candidateOpen.date || date || egyptNowDate;
-        const sTime = (candidateOpen.timeIn || '09:00').slice(0, 5);
-        const pDate = date || egyptNowDate;
-        const pTime = time || egyptNowTime;
-        const diffMinutes = calculatePunchMinutesDiff(sDate, sTime, pDate, pTime);
-        const elapsedH = diffMinutes / 60;
-
-        if (diffMinutes >= 0 && diffMinutes < 15) {
-          // بصمة حضور مكررة خلال أقل من 15 دقيقة → منع التكرار
-          return res.status(409).json({
-            success: false,
-            alreadyCheckedIn: true,
-            existingShift: candidateOpen,
-            message: 'الموظف لديه وردية نشطة بالفعل تم تسجيل حضورها قبل قليل'
-          });
-        } else if (diffMinutes >= 15 && elapsedH < 36) {
-          // الموظف لديه وردية مفتوحة مضى عليها أكثر من 15 دقيقة → تحويل ذكي فوري لانصراف
-          console.log(`[SMART-DIRECTION] Auto-converted record punch for ${employeeId} (${empObj?.name || ''}) from ${actionType} to check_out (Open shift at ${sDate} ${sTime}, elapsed: ${Math.round(diffMinutes)} mins)`);
-          actionType = 'check_out';
-        }
-      }
-    }
-
-    if (actionType === 'check_in' || actionType === 'start_shift') {
-      // إدخال الوردية الجديدة في activeShifts بكافة المفاتيح
-      const newShiftData = shiftData || {
-        shiftId: shiftId || `shift_${employeeId}_${Date.now()}`,
-        branchId: branchId || '',
-        date: date || egyptNowDate,
-        timeIn: time || egyptNowTime,
-        startEpoch: Date.now(),
-        isPaused: false,
-        isOnBreak: false,
-        updatedAt: Date.now()
-      };
-
-      possibleKeys.forEach(k => {
-        currentActiveShifts[k] = newShiftData;
-      });
-
-      // تنظيف معرفات الموظف من قائمة الورديات المنتهية صراحة فوراً
-      if (Array.isArray(existing._endedShiftEmpIds)) {
-        existing._endedShiftEmpIds = existing._endedShiftEmpIds.filter(id => !possibleKeys.has(String(id)));
-      }
-
-      // إضافة سجل الوردية في shifts[] مع الحفاظ على ورديات الفروع الأخرى لنفس اليوم
-      const effectiveShiftRecord = shiftRecord || {
-        id: newShiftData.shiftId,
-        employeeId: empObj?.id || employeeId,
-        employeeCode: empObj?.code || '',
-        employeeName: empObj?.name || '',
-        branchId: branchId || '',
-        branchName: (existing.branches?.find(b => String(b.id) === String(branchId))?.name) || '',
-        date: date || egyptNowDate,
-        timeIn: time || egyptNowTime,
-        timeOut: '',
-        hours: 0,
-        actualWorkedHours: 0,
-        scheduledHours: parseFloat(empObj?.workHoursPerDay) || 8,
-        regularHours: 0,
-        overtimeHours: 0,
-        overtimeStatus: 'none',
-        breakHours: 0,
-        source: 'kiosk',
-        isLiveActive: true,
-        status: 'active',
-        statusLabel: 'حضور حي',
-        note: `تسجيل حضور حي في تمام الساعة ${time || egyptNowTime}`,
-        createdAt: now
-      };
-
-      const curShiftBranch = String(effectiveShiftRecord.branchId || branchId || '').trim();
-      currentShifts = [effectiveShiftRecord, ...currentShifts.filter(s => {
-        const isSameEmp = possibleKeys.has(String(s.employeeId));
-        const isSameDate = s.date === (date || egyptNowDate);
-        const isOpen = (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.isLiveActive);
-        const isSameBranch = (!curShiftBranch || !s.branchId || String(s.branchId).trim() === curShiftBranch);
-        return !(isSameEmp && isSameDate && isOpen && isSameBranch);
-      })];
-
-    } else if (actionType === 'check_out' || actionType === 'stop_shift') {
-      // ── تسجيل انصراف ذري فائق الموثوقية (Atomic Check-out) ───────────────────
-
-      let activeShiftKey = null;
-      for (const k of possibleKeys) {
-        if (currentActiveShifts[k]) {
-          activeShiftKey = k;
-          break;
-        }
-      }
-      if (!activeShiftKey) {
-        for (const [k, v] of Object.entries(currentActiveShifts)) {
-          if (v && (possibleKeys.has(String(v.employeeId)) || possibleKeys.has(String(v.employeeCode)))) {
-            activeShiftKey = k;
+      if (!existingActive) {
+        for (const v of Object.values(currentActiveShifts)) {
+          if (v && (possibleKeys.has(String(v.employeeId)) || (v.employeeCode && possibleKeys.has(String(v.employeeCode))))) {
+            existingActive = v;
             break;
           }
         }
       }
-      const activeShift = activeShiftKey ? currentActiveShifts[activeShiftKey] : null;
-
-      // فحص ما إذا كان هناك سجل وردية مفتوح في shifts للموظف
-      const isEmpShiftMatch = (s) => (
-        possibleKeys.has(String(s.employeeId)) || (s.employeeCode && possibleKeys.has(String(s.employeeCode)))
+      const openShiftRecord = currentShifts.find(s =>
+        s && s.isCancelled !== true && s.rejected !== true && s.status !== 'rejected' && s.status !== 'cancelled' &&
+        (possibleKeys.has(String(s.employeeId)) || (s.employeeCode && possibleKeys.has(String(s.employeeCode)))) &&
+        (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === '-' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive)
       );
-      const isShiftOpen = (s) => (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === '-' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive);
 
-      // إذا لم تكن هناك وردية نشطة ولا سجل وردية مفتوح ولا shiftRecord -> فقط عندها نرجع 409
-      if (!activeShift && !shiftRecord && !currentShifts.some(s => isEmpShiftMatch(s) && isShiftOpen(s))) {
-        return res.status(409).json({
-          success: false,
-          notCheckedIn: true,
-          message: 'لا توجد وردية نشطة لهذا الموظف لتسجيل الانصراف'
-        });
-      }
-
-      // حذف كافة مفاتيح الموظف من activeShifts
-      possibleKeys.forEach(k => delete currentActiveShifts[k]);
-      Object.keys(currentActiveShifts).forEach(k => {
-        const v = currentActiveShifts[k];
-        if (v && (possibleKeys.has(String(v.employeeId)) || possibleKeys.has(String(v.employeeCode)))) {
-          delete currentActiveShifts[k];
-        }
+      const candidateOpen = existingActive || openShiftRecord;
+      const pDate = date || egyptNowDate;
+      const pTime = time || egyptNowTime;
+      const replayCheck = detectStaleOrDuplicatePunchReplay({
+        currentShifts,
+        possibleKeys,
+        targetDate: pDate,
+        targetTime: pTime,
+        candidateOpen,
+        actionType,
+        calculateMinutesDiff: calculatePunchMinutesDiff
       });
-
-      // إغلاق وتحديث سجل الوردية في shifts[]
-      const targetShiftId = activeShift?.shiftId || shiftId || shiftRecord?.id;
-      let existingIdx = currentShifts.findIndex(s => targetShiftId && s.id === targetShiftId);
-      if (existingIdx < 0) {
-        existingIdx = currentShifts.findIndex(s => isEmpShiftMatch(s) && (s.date === (date || egyptNowDate) || isShiftOpen(s)));
+      if (replayCheck.isReplay) {
+        console.log(`[PUNCH-REPLAY-GUARD] Ignored stale/duplicate offline replay (${replayCheck.reason}) for ${employeeId} (${empObj?.name || ''}) at ${pDate} ${pTime}`);
+        return {
+          errorStatus: 200,
+          errorBody: {
+            success: true,
+            deduplicated: true,
+            alreadyRecorded: true,
+            replayReason: replayCheck.reason,
+            existingShift: replayCheck.existingShift,
+            message: 'تم تسجيل هذه البصمة مسبقاً وتجاهل الإعادة القديمة دون مساس بالوردية الحالية'
+          }
+        };
       }
 
-      // ⚡ حساب وتأكيد ساعات العمل الفعلية على مستوى الخادم لضمان سلامة البيانات ومنع البصمات الصفرية
-      const sIn = activeShift?.timeIn || (existingIdx >= 0 && currentShifts[existingIdx]?.timeIn) || (shiftRecord && shiftRecord.timeIn) || '09:00';
-      const sOut = time || (existingIdx >= 0 && currentShifts[existingIdx]?.timeOut) || egyptNowTime;
-      const sInDate = activeShift?.date || (existingIdx >= 0 && currentShifts[existingIdx]?.date) || (shiftRecord && shiftRecord.date) || date || egyptNowDate;
-      const sOutDate = date || egyptNowDate;
+      // ── 🧠 Smart Punch Direction Engine: فحص استباقي لمنع تسجيل حضور مكرر وتحويله لانصراف تلقائياً ──
+      if (actionType === 'check_in' || actionType === 'start_shift') {
+        if (candidateOpen) {
+          const sDate = candidateOpen.date || date || egyptNowDate;
+          const sTime = (candidateOpen.timeIn || '09:00').slice(0, 5);
+          const diffMinutes = calculatePunchMinutesDiff(sDate, sTime, pDate, pTime);
+          const elapsedH = diffMinutes / 60;
 
-      let calculatedHours = shiftRecord && shiftRecord.actualWorkedHours !== undefined ? parseFloat(shiftRecord.actualWorkedHours) : (shiftRecord && shiftRecord.hours !== undefined ? parseFloat(shiftRecord.hours) : null);
-
-      if (calculatedHours === null || isNaN(calculatedHours) || (sInDate === sOutDate && sIn === sOut)) {
-        if (sInDate === sOutDate && sIn === sOut) {
-          calculatedHours = 0;
-        } else {
-          const bH = parseFloat((shiftRecord && shiftRecord.breakHours) || (existingIdx >= 0 && currentShifts[existingIdx].breakHours) || 0);
-          const diffMinutes = calculatePunchMinutesDiff(sInDate, sIn, sOutDate, sOut);
-          calculatedHours = Math.max(0, Math.round(((diffMinutes / 60) - bH) * 100) / 100);
+          if (diffMinutes >= 0 && diffMinutes < 15) {
+            return {
+              errorStatus: 409,
+              errorBody: {
+                success: false,
+                alreadyCheckedIn: true,
+                existingShift: candidateOpen,
+                message: 'الموظف لديه وردية نشطة بالفعل تم تسجيل حضورها قبل قليل'
+              }
+            };
+          } else if (diffMinutes >= 15 && elapsedH < 36) {
+            console.log(`[SMART-DIRECTION] Auto-converted record punch for ${employeeId} (${empObj?.name || ''}) from ${actionType} to check_out (Open shift at ${sDate} ${sTime}, elapsed: ${Math.round(diffMinutes)} mins)`);
+            actionType = 'check_out';
+          }
         }
       }
 
-      closedRecord = {
-        ...(existingIdx >= 0 ? currentShifts[existingIdx] : {}),
-        ...(shiftRecord || {}),
-        employeeId: empObj?.id || employeeId,
-        employeeCode: empObj?.code || shiftRecord?.employeeCode || '',
-        employeeName: empObj?.name || shiftRecord?.employeeName || '',
-        timeIn: sIn,
-        timeOut: sOut,
-        hours: calculatedHours,
-        actualWorkedHours: calculatedHours,
-        isLiveActive: false,
-        status: 'completed',
-        updatedAt: now
-      };
+      const resolvedBranchName = (existing.branches?.find(b => String(b.id) === String(branchId))?.name) || '';
 
-      if (existingIdx >= 0) {
-        currentShifts[existingIdx] = closedRecord;
-      } else {
-        currentShifts = [closedRecord, ...currentShifts];
-      }
+      if (actionType === 'check_in' || actionType === 'start_shift') {
+        const newShiftData = buildEnrichedActiveShiftEntry({
+          shiftData,
+          shiftId,
+          employeeId,
+          empObj,
+          branchId: branchId || '',
+          branchName: resolvedBranchName,
+          date: date || egyptNowDate,
+          time: time || egyptNowTime,
+          nowEpoch: Date.now()
+        });
 
-      // إغلاق أي ورديات مفتوحة إضافية مكررة لنفس الموظف
-      currentShifts = currentShifts.map((s, idx) => {
-        if (idx !== existingIdx && isEmpShiftMatch(s) && isShiftOpen(s)) {
-          const dupIn = s.timeIn || '09:00';
-          const dupOut = time || egyptNowTime;
-          let dupHours = 0;
-          if (dupIn !== dupOut) {
-            const bH = parseFloat(s.breakHours || 0);
-            const diffMinutes = calculatePunchMinutesDiff(s.date || egyptNowDate, dupIn, sOutDate, dupOut);
-            dupHours = Math.max(0, Math.round(((diffMinutes / 60) - bH) * 100) / 100);
+        possibleKeys.forEach(k => {
+          currentActiveShifts[k] = newShiftData;
+        });
+
+        if (Array.isArray(existing._endedShiftEmpIds)) {
+          existing._endedShiftEmpIds = existing._endedShiftEmpIds.filter(id => !possibleKeys.has(String(id)));
+        }
+
+        const effectiveShiftRecord = shiftRecord ? {
+          ...shiftRecord,
+          employeeId: shiftRecord.employeeId || empObj?.id || employeeId,
+          employeeCode: shiftRecord.employeeCode || empObj?.code || '',
+          employeeName: shiftRecord.employeeName || empObj?.name || '',
+          branchId: shiftRecord.branchId || branchId || '',
+          branchName: shiftRecord.branchName || resolvedBranchName
+        } : {
+          id: newShiftData.shiftId,
+          employeeId: empObj?.id || employeeId,
+          employeeCode: empObj?.code || '',
+          employeeName: empObj?.name || '',
+          branchId: branchId || '',
+          branchName: resolvedBranchName,
+          date: date || egyptNowDate,
+          timeIn: time || egyptNowTime,
+          timeOut: '',
+          hours: 0,
+          actualWorkedHours: 0,
+          scheduledHours: resolveServerBranchWorkHours(empObj, branchId, existing),
+          regularHours: 0,
+          overtimeHours: 0,
+          overtimeStatus: 'none',
+          breakHours: 0,
+          source: 'kiosk',
+          isLiveActive: true,
+          status: 'active',
+          statusLabel: 'حضور حي',
+          note: `تسجيل حضور حي في تمام الساعة ${time || egyptNowTime}`,
+          createdAt: now
+        };
+        createdShiftRecord = effectiveShiftRecord;
+
+        const curShiftBranch = String(effectiveShiftRecord.branchId || branchId || '').trim();
+        currentShifts = [effectiveShiftRecord, ...currentShifts.filter(s => {
+          const isSameEmp = possibleKeys.has(String(s.employeeId));
+          const isSameDate = s.date === (date || egyptNowDate);
+          const isOpen = (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.isLiveActive);
+          const isSameBranch = (!curShiftBranch || !s.branchId || String(s.branchId).trim() === curShiftBranch);
+          return !(isSameEmp && isSameDate && isOpen && isSameBranch);
+        })];
+
+      } else if (actionType === 'check_out' || actionType === 'stop_shift') {
+        let activeShiftKey = null;
+        for (const k of possibleKeys) {
+          if (currentActiveShifts[k]) {
+            activeShiftKey = k;
+            break;
           }
+        }
+        if (!activeShiftKey) {
+          for (const [k, v] of Object.entries(currentActiveShifts)) {
+            if (v && (possibleKeys.has(String(v.employeeId)) || possibleKeys.has(String(v.employeeCode)))) {
+              activeShiftKey = k;
+              break;
+            }
+          }
+        }
+        const activeShift = activeShiftKey ? currentActiveShifts[activeShiftKey] : null;
+
+        const isEmpShiftMatch = (s) => (
+          possibleKeys.has(String(s.employeeId)) || (s.employeeCode && possibleKeys.has(String(s.employeeCode)))
+        );
+        const isShiftOpen = (s) => (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === '-' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive);
+
+        if (!activeShift && !shiftRecord && !currentShifts.some(s => isEmpShiftMatch(s) && isShiftOpen(s))) {
           return {
-            ...s,
-            timeOut: dupOut,
-            hours: dupHours,
-            actualWorkedHours: dupHours,
-            isLiveActive: false,
-            status: 'completed',
-            updatedAt: now
+            errorStatus: 409,
+            errorBody: {
+              success: false,
+              notCheckedIn: true,
+              message: 'لا توجد وردية نشطة لهذا الموظف لتسجيل الانصراف'
+            }
           };
         }
-        return s;
-      });
-    } else if (actionType === 'break_start' || actionType === 'pause_shift') {
-      const punchEpoch = req.body?.deviceLocalEpoch || Date.now();
-      const punchTime = time || egyptNowTime;
-      possibleKeys.forEach(k => {
-        if (currentActiveShifts[k]) {
-          currentActiveShifts[k] = {
-            ...currentActiveShifts[k],
+
+        possibleKeys.forEach(k => delete currentActiveShifts[k]);
+        Object.keys(currentActiveShifts).forEach(k => {
+          const v = currentActiveShifts[k];
+          if (v && (possibleKeys.has(String(v.employeeId)) || possibleKeys.has(String(v.employeeCode)))) {
+            delete currentActiveShifts[k];
+          }
+        });
+
+        const targetShiftId = activeShift?.shiftId || shiftId || shiftRecord?.id;
+        let existingIdx = currentShifts.findIndex(s => targetShiftId && s.id === targetShiftId);
+        if (existingIdx < 0) {
+          existingIdx = currentShifts.findIndex(s => isEmpShiftMatch(s) && (s.date === (date || egyptNowDate) || isShiftOpen(s)));
+        }
+
+        const sIn = activeShift?.timeIn || (existingIdx >= 0 && currentShifts[existingIdx]?.timeIn) || (shiftRecord && shiftRecord.timeIn) || '09:00';
+        const sOut = time || (existingIdx >= 0 && currentShifts[existingIdx]?.timeOut) || egyptNowTime;
+        const sInDate = activeShift?.date || (existingIdx >= 0 && currentShifts[existingIdx]?.date) || (shiftRecord && shiftRecord.date) || date || egyptNowDate;
+        const sOutDate = date || egyptNowDate;
+
+        let calculatedHours = shiftRecord && shiftRecord.actualWorkedHours !== undefined ? parseFloat(shiftRecord.actualWorkedHours) : (shiftRecord && shiftRecord.hours !== undefined ? parseFloat(shiftRecord.hours) : null);
+
+        if (calculatedHours === null || isNaN(calculatedHours) || (sInDate === sOutDate && sIn === sOut)) {
+          if (sInDate === sOutDate && sIn === sOut) {
+            calculatedHours = 0;
+          } else {
+            const bH = parseFloat((shiftRecord && shiftRecord.breakHours) || (existingIdx >= 0 && currentShifts[existingIdx].breakHours) || 0);
+            const diffMinutes = calculatePunchMinutesDiff(sInDate, sIn, sOutDate, sOut);
+            calculatedHours = Math.max(0, Math.round(((diffMinutes / 60) - bH) * 100) / 100);
+          }
+        }
+
+        closedRecord = {
+          ...(existingIdx >= 0 ? currentShifts[existingIdx] : {}),
+          ...(shiftRecord || {}),
+          employeeId: empObj?.id || employeeId,
+          employeeCode: empObj?.code || shiftRecord?.employeeCode || '',
+          employeeName: empObj?.name || shiftRecord?.employeeName || '',
+          timeIn: sIn,
+          timeOut: sOut,
+          hours: calculatedHours,
+          actualWorkedHours: calculatedHours,
+          isLiveActive: false,
+          status: 'completed',
+          updatedAt: now
+        };
+
+        if (existingIdx >= 0) {
+          currentShifts[existingIdx] = closedRecord;
+        } else {
+          currentShifts = [closedRecord, ...currentShifts];
+        }
+
+        currentShifts = currentShifts.map((s, idx) => {
+          if (idx !== existingIdx && isEmpShiftMatch(s) && isShiftOpen(s)) {
+            const dupIn = s.timeIn || '09:00';
+            const dupOut = time || egyptNowTime;
+            let dupHours = 0;
+            if (dupIn !== dupOut) {
+              const bH = parseFloat(s.breakHours || 0);
+              const diffMinutes = calculatePunchMinutesDiff(s.date || egyptNowDate, dupIn, sOutDate, dupOut);
+              dupHours = Math.max(0, Math.round(((diffMinutes / 60) - bH) * 100) / 100);
+            }
+            return {
+              ...s,
+              timeOut: dupOut,
+              hours: dupHours,
+              actualWorkedHours: dupHours,
+              isLiveActive: false,
+              status: 'completed',
+              updatedAt: now
+            };
+          }
+          return s;
+        });
+      } else if (actionType === 'break_start' || actionType === 'pause_shift') {
+        const punchEpoch = req.body?.deviceLocalEpoch || Date.now();
+        const punchTime = time || egyptNowTime;
+        possibleKeys.forEach(k => {
+          if (currentActiveShifts[k]) {
+            currentActiveShifts[k] = {
+              ...currentActiveShifts[k],
+              isPaused: true,
+              isOnBreak: true,
+              breakStartTime: punchTime,
+              pauseStartEpoch: punchEpoch,
+              updatedAt: punchEpoch
+            };
+          }
+        });
+
+        let targetIdx = currentShifts.findIndex(s => s && (s.id === shiftId || (possibleKeys.has(String(s.employeeId)) && s.date === (date || egyptNowDate) && (!s.timeOut || s.timeOut === '' || s.isLiveActive))));
+        if (targetIdx >= 0) {
+          currentShifts[targetIdx] = {
+            ...currentShifts[targetIdx],
             isPaused: true,
             isOnBreak: true,
             breakStartTime: punchTime,
             pauseStartEpoch: punchEpoch,
-            updatedAt: punchEpoch
+            updatedAt: now
           };
         }
-      });
+      } else if (actionType === 'break_end' || actionType === 'resume_shift') {
+        const punchEpoch = req.body?.deviceLocalEpoch || Date.now();
+        const punchTime = time || egyptNowTime;
+        possibleKeys.forEach(k => {
+          const act = currentActiveShifts[k];
+          if (act) {
+            const pauseDuration = act.pauseStartEpoch ? Math.max(0, punchEpoch - act.pauseStartEpoch) : 0;
+            if (pauseDuration > addedPauseMs) addedPauseMs = pauseDuration;
+            currentActiveShifts[k] = {
+              ...act,
+              isPaused: false,
+              isOnBreak: false,
+              breakStartTime: null,
+              pauseStartEpoch: null,
+              accumulatedPauseMs: (act.accumulatedPauseMs || 0) + pauseDuration,
+              updatedAt: punchEpoch
+            };
+          }
+        });
 
-      let targetIdx = currentShifts.findIndex(s => s && (s.id === shiftId || (possibleKeys.has(String(s.employeeId)) && s.date === (date || egyptNowDate) && (!s.timeOut || s.timeOut === '' || s.isLiveActive))));
-      if (targetIdx >= 0) {
-        currentShifts[targetIdx] = {
-          ...currentShifts[targetIdx],
-          isPaused: true,
-          isOnBreak: true,
-          breakStartTime: punchTime,
-          pauseStartEpoch: punchEpoch,
-          updatedAt: now
-        };
-      }
-    } else if (actionType === 'break_end' || actionType === 'resume_shift') {
-      const punchEpoch = req.body?.deviceLocalEpoch || Date.now();
-      const punchTime = time || egyptNowTime;
-      possibleKeys.forEach(k => {
-        const act = currentActiveShifts[k];
-        if (act) {
-          const pauseDuration = act.pauseStartEpoch ? Math.max(0, punchEpoch - act.pauseStartEpoch) : 0;
-          if (pauseDuration > addedPauseMs) addedPauseMs = pauseDuration;
-          currentActiveShifts[k] = {
-            ...act,
+        let targetIdx = currentShifts.findIndex(s => s && (s.id === shiftId || (possibleKeys.has(String(s.employeeId)) && s.date === date && (!s.timeOut || s.timeOut === '' || s.isLiveActive))));
+        if (targetIdx >= 0) {
+          const prev = currentShifts[targetIdx];
+          const pauseDuration = prev.pauseStartEpoch ? Math.max(0, punchEpoch - prev.pauseStartEpoch) : addedPauseMs;
+          const totalPauseMs = (prev.accumulatedPauseMs || 0) + pauseDuration;
+          const trackedBreak = Math.round((totalPauseMs / 3600000) * 100) / 100;
+          currentShifts[targetIdx] = {
+            ...prev,
             isPaused: false,
             isOnBreak: false,
             breakStartTime: null,
             pauseStartEpoch: null,
-            accumulatedPauseMs: (act.accumulatedPauseMs || 0) + pauseDuration,
-            updatedAt: punchEpoch
+            accumulatedPauseMs: totalPauseMs,
+            breakHours: trackedBreak,
+            updatedAt: now
           };
         }
-      });
-
-      let targetIdx = currentShifts.findIndex(s => s && (s.id === shiftId || (possibleKeys.has(String(s.employeeId)) && s.date === date && (!s.timeOut || s.timeOut === '' || s.isLiveActive))));
-      if (targetIdx >= 0) {
-        const prev = currentShifts[targetIdx];
-        const pauseDuration = prev.pauseStartEpoch ? Math.max(0, punchEpoch - prev.pauseStartEpoch) : addedPauseMs;
-        const totalPauseMs = (prev.accumulatedPauseMs || 0) + pauseDuration;
-        const trackedBreak = Math.round((totalPauseMs / 3600000) * 100) / 100;
-        currentShifts[targetIdx] = {
-          ...prev,
-          isPaused: false,
-          isOnBreak: false,
-          breakStartTime: null,
-          pauseStartEpoch: null,
-          accumulatedPauseMs: totalPauseMs,
-          breakHours: trackedBreak,
-          updatedAt: now
-        };
+      } else {
+        return { errorStatus: 400, errorBody: { success: false, error: `Unknown actionType: ${actionType}` } };
       }
-    } else {
-      return res.status(400).json({ success: false, error: `Unknown actionType: ${actionType}` });
+
+      // نضع راية kiosk_slice لضمان عدم قيام حارس السيرفر باسترجاع الوردية المنتهية
+      existing._punchSource = 'kiosk_slice';
+      existing.activeShifts = currentActiveShifts;
+      existing.shifts = currentShifts;
+
+      if (actionType === 'check_out' || actionType === 'stop_shift') {
+        ensurePunchOvertimeRequestAndDispatch({
+          existing,
+          closedShift: closedRecord,
+          explicitOtReq: req.body?.overtimeRequest || null,
+          empObj,
+          branchId,
+          deviceName: req.body?.kioskDeviceName || 'كشك البصمة الإلكترونية',
+          storageKey
+        });
+      }
+
+      // حفظ ذري في Redis + PostgreSQL مع تمرير اللقطة السابقة
+      const saveResult = await saveSettingsToStorage(storageKey, existing, clientIp);
+      return {
+        existing,
+        saveResult,
+        empObj,
+        empIdStr,
+        currentActiveShifts,
+        currentShifts,
+        closedRecord,
+        createdShiftRecord,
+        addedPauseMs
+      };
+    });
+
+    if (lockOutcome?.errorStatus) {
+      return res.status(lockOutcome.errorStatus).json(lockOutcome.errorBody);
     }
 
-    // نضع راية kiosk_slice لضمان عدم قيام حارس السيرفر باسترجاع الوردية المنتهية
-    existing._punchSource = 'kiosk_slice';
-    existing.activeShifts = currentActiveShifts;
-    existing.shifts = currentShifts;
-
-    // حفظ ذري في Redis + PostgreSQL
-    const saveResult = await saveSettingsToStorage(storageKey, existing, clientIp);
+    const {
+      existing,
+      saveResult,
+      empObj,
+      empIdStr,
+      currentActiveShifts,
+      currentShifts,
+      closedRecord,
+      createdShiftRecord,
+      addedPauseMs
+    } = lockOutcome;
 
     // تسجيل في جدول sync_logs للتتبع
     db.query(
@@ -2582,7 +3405,9 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
       time: time || now.slice(11, 16),
       requestId: requestId || null,
       activeShifts: currentActiveShifts,
-      shiftRecord: (actionType === 'check_out' || actionType === 'stop_shift') ? (currentShifts.find(s => s.employeeId === employeeId || s.employeeId === empIdStr) || currentShifts[0]) : (shiftRecord || null),
+      shiftRecord: (actionType === 'check_out' || actionType === 'stop_shift')
+        ? (closedRecord || currentShifts.find(s => s.employeeId === employeeId || s.employeeId === empIdStr) || currentShifts[0])
+        : (createdShiftRecord || shiftRecord || null),
       timestamp: now,
       hlcTimestamp: req.body?.hlcTimestamp || `${now}_0000_vps`
     };
@@ -2609,6 +3434,7 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
     // ⚡ إرسال إشعار واتساب اللحظي الموحد لكشك البصمة الإلكترونية
     sendUniversalAttendanceWhatsAppAlert({
       employeeId,
+      employeeCode: empObj?.code || shiftRecord?.employeeCode || '',
       employeeName: empObj?.name || shiftRecord?.employeeName || `موظف #${employeeId}`,
       branchId: branchId || '',
       branchName: (existing.branches?.find(b => String(b.id) === String(branchId))?.name) || 'الفرع الرئيسي',
@@ -2755,7 +3581,7 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
 
     const cleanCode = String(rawCode).trim();
     const employees = Array.isArray(settings.employees) ? settings.employees : [];
-    const emp = employees.find(e => 
+    const emp = employees.find(e =>
       e && (String(e.code).trim() === cleanCode || String(e.id).trim() === cleanCode || String(e.username).trim() === cleanCode)
     );
 
@@ -2809,8 +3635,8 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
     const myRosters = allRosters.filter(r => r && isMe(r.employeeId, r.employeeCode));
 
     // 4. الجزاءات والقرارات الإدارية الخاصة به
-    const allPenalties = Array.isArray(settings.disciplinaryPenalties) 
-      ? settings.disciplinaryPenalties 
+    const allPenalties = Array.isArray(settings.disciplinaryPenalties)
+      ? settings.disciplinaryPenalties
       : (Array.isArray(settings.bylaws?.penalties) ? settings.bylaws.penalties : []);
     const myPenalties = allPenalties.filter(p => p && isMe(p.employeeId, p.employeeCode));
 
@@ -2824,7 +3650,7 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       if (!n) return false;
       const targetId = n.targetEmployeeId ? String(n.targetEmployeeId).trim() : (n.employeeId ? String(n.employeeId).trim() : '');
       const targetCode = n.targetEmployeeCode ? String(n.targetEmployeeCode).trim() : (n.employeeCode ? String(n.employeeCode).trim() : '');
-      
+
       // إذا كان الإشعار موجهاً للموظف تحديداً
       if ((targetId && targetId === empId) || (targetCode && targetCode === empCode)) {
         // حماية: إذا كان إشعار طلب اعتماد لساعات إضافية، الموظف العادي ليس هو المعتمد
@@ -2885,12 +3711,31 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       preferred_biometric: e.preferred_biometric || 'face'
     }));
 
-    // تأكيد ثراء كائن الموظف الحالي بالبصمات المعتمدة
+    // تأكيد ثراء كائن الموظف الحالي بالبصمات والصلاحيات المعتمدة ونظام الدخول الموحد (Unified Access)
+    const empUnifiedAccessMap = settings.orgSettings?.employeeUnifiedAccess || {};
+    const uAccess = empUnifiedAccessMap[empId] || empUnifiedAccessMap[empCode] || null;
+    const isProcMgr = Boolean(
+      uAccess?.isEnabled !== false &&
+      uAccess?.permissions?.outstockHandling?.enabled &&
+      (uAccess?.permissions?.outstockHandling?.role === 'procurement_manager' || uAccess?.permissions?.outstockHandling?.role === 'procurement_team')
+    );
+
     const enrichedUser = {
       ...emp,
       has_face_descriptor: Boolean(emp.has_face_descriptor || emp.face_descriptor),
       hasFaceDescriptor: Boolean(emp.has_face_descriptor || emp.face_descriptor),
-      preferred_biometric: emp.preferred_biometric || 'face'
+      preferred_biometric: emp.preferred_biometric || 'face',
+      role: isProcMgr ? 'procurement_manager' : (emp.role || 'employee'),
+      outstockRole: isProcMgr ? 'procurement_manager' : (uAccess?.permissions?.outstockHandling?.role || null),
+      isProcurementManager: isProcMgr,
+      allBranchesAccess: isProcMgr ? true : undefined,
+      unifiedAccess: (uAccess && uAccess.isEnabled !== false) ? uAccess : null
+    };
+
+    const resolvedPermPolicy = resolveEffectivePermissionPolicy(settings);
+    const enrichedOrgSettings = {
+      ...(settings.orgSettings || {}),
+      permissionPolicy: resolvedPermPolicy
     };
 
     const responsePayload = {
@@ -2911,7 +3756,8 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       notifications: myNotifs,
       activeShifts: activeShift ? { [empId]: activeShift } : {},
       activeShift,
-      orgSettings: settings.orgSettings || {},
+      permissionPolicy: resolvedPermPolicy,
+      orgSettings: enrichedOrgSettings,
       ipRestrictions: settings.ipRestrictions || {},
       bylaws: settings.bylaws || {},
       version: settings.version || 1,
@@ -2952,7 +3798,7 @@ app.post(['/api/notifications/dismiss', '/notifications/dismiss'], async (req, r
       settings.notifications = (settings.notifications || []).filter(n => {
         if (!n) return false;
         const matchesMe = (empIdStr && (n.employeeId === empIdStr || n.targetEmployeeId === empIdStr)) ||
-                          (empCodeStr && (n.employeeCode === empCodeStr || n.targetEmployeeCode === empCodeStr));
+          (empCodeStr && (n.employeeCode === empCodeStr || n.targetEmployeeCode === empCodeStr));
         return !matchesMe;
       });
     } else if (idsToDismiss.size > 0) {
@@ -3088,8 +3934,9 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
         };
 
         // إذا كانت البصمة ضمن آخر 24 ساعة (مع دعم الورديات العابرة لمنتصف الليل وسماحية انزلاق التوقيت حتى ساعتين في المستقبل)
-        const punchAgeHours = calculatePunchMinutesDiff(punchDate, punchTime, todayStr, nowTimeStr) / 60;
-        const isRecentPunch = (punchDate === todayStr && punchAgeHours >= -2) || (punchAgeHours >= -0.5 && punchAgeHours < 24);
+        const punchActualDate = p.shiftData?.actualPunchDate || p.shiftRecord?.actualPunchDate || punchDate;
+        const punchAgeHours = calculatePunchMinutesDiff(punchActualDate, punchTime, todayStr, nowTimeStr) / 60;
+        const isRecentPunch = (punchActualDate === todayStr && punchAgeHours >= -2) || (punchAgeHours >= -0.5 && punchAgeHours < 24);
         if (isRecentPunch) {
           possibleKeys.forEach(k => {
             currentActiveShifts[k] = newShiftData;
@@ -3115,7 +3962,7 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
             timeOut: '',
             hours: 0,
             actualWorkedHours: 0,
-            scheduledHours: parseFloat(empObj?.workHoursPerDay) || 8,
+            scheduledHours: resolveServerBranchWorkHours(empObj, p.branchId, existing),
             regularHours: 0,
             overtimeHours: 0,
             overtimeStatus: 'none',
@@ -3285,7 +4132,7 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
           const schedHours = parseFloat(
             p.shiftRecord?.scheduledHours !== undefined
               ? p.shiftRecord.scheduledHours
-              : (prevRec.scheduledHours || empObj?.workHoursPerDay || 8)
+              : (prevRec.scheduledHours || resolveServerBranchWorkHours(empObj, p.branchId || prevRec.branchId, existing))
           );
           const calculatedRegularHours = Math.min(workedHrs, schedHours);
           const calculatedOvertimeHours = Math.max(0, parseFloat((workedHrs - schedHours).toFixed(2)));
@@ -3401,6 +4248,30 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
     }
 
     // حفظ تزايدي آمن في Redis + PostgreSQL
+    for (const sp of sortedPunches) {
+      const spAct = sp.effectiveActionType || sp.actionType || '';
+      if (spAct === 'check_out' || spAct === 'stop_shift') {
+        const punchEmpId = sp.employeeId || sp.employeeCode;
+        const spEmpObj = employeesList.find(e => String(e.id) === String(punchEmpId) || (e.code && String(e.code) === String(punchEmpId)));
+        const spClosed = currentShifts.find(s =>
+          s && (
+            (sp.shiftId && String(s.id) === String(sp.shiftId)) ||
+            (sp.clientPunchId && s.clientPunchId === sp.clientPunchId) ||
+            ((String(s.employeeId) === String(punchEmpId) || (sp.employeeCode && String(s.employeeCode) === String(sp.employeeCode))) && s.date === (sp.punchDate || sp.date || todayStr))
+          )
+        );
+        ensurePunchOvertimeRequestAndDispatch({
+          existing,
+          closedShift: spClosed || sp.shiftRecord || null,
+          explicitOtReq: sp.overtimeRequest || null,
+          empObj: spEmpObj,
+          branchId: sp.branchId || '',
+          deviceName: sp.deviceName || 'كشك البصمة الأوفلاين',
+          storageKey
+        });
+      }
+    }
+
     existing._punchSource = 'kiosk_slice';
     existing.activeShifts = currentActiveShifts;
     existing.shifts = currentShifts;
@@ -3476,6 +4347,7 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
 
           sendUniversalAttendanceWhatsAppAlert({
             employeeId: punchEmpId,
+            employeeCode: empObj?.code || sp.employeeCode || '',
             employeeName: empObj?.name || sp.employeeName || `موظف #${punchEmpId}`,
             branchId: sp.branchId || '',
             branchName: sp.branchName || (existing.branches?.find(b => String(b.id) === String(sp.branchId))?.name) || 'الفرع الرئيسي',
@@ -3594,7 +4466,7 @@ app.post('/api/admin/activate-shift', async (req, res) => {
         timeOut: '',
         hours: 0,
         actualWorkedHours: 0,
-        scheduledHours: parseFloat(emp?.workHoursPerDay) || 8,
+        scheduledHours: resolveServerBranchWorkHours(emp, branchId || emp?.branchId, existing),
         regularHours: 0,
         overtimeHours: 0,
         overtimeStatus: 'none',
@@ -3648,7 +4520,7 @@ app.post('/api/admin/activate-shift', async (req, res) => {
 
 app.get('/api/sync/version', async (req, res) => {
   try {
-    const key = req.query.key || STORAGE_KEY;
+    const key = resolveTenantStorageKey(req, req.query.key);
 
     if (isRedisConnected && redis) {
       const v = await redis.get(`hr:version:${key}`);
@@ -3665,6 +4537,44 @@ app.get('/api/sync/version', async (req, res) => {
     res.json({ version: 0, updated_at: null });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// 🚀 لقطة الحضور الحي الخفيفة (< 25KB) لإنعاش لوحة التحكم فوراً حتى على الشبكات البطيئة
+app.get(['/api/attendance/live', '/attendance/live'], async (req, res) => {
+  try {
+    const key = resolveTenantStorageKey(req, req.query.key);
+    const targetDate = req.query.date ? String(req.query.date).slice(0, 10) : getEgyptDate();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+
+    let verInfo = { version: 0, updated_at: null };
+    if (isRedisConnected && redis) {
+      try {
+        const vStr = await redis.get(`hr:version:${key}`);
+        if (vStr) verInfo = JSON.parse(vStr);
+      } catch { }
+    }
+    if (!verInfo.version) {
+      const r = await db.query('SELECT version, updated_at FROM public.app_settings WHERE key_name = $1', [key]);
+      if (r.rows.length > 0) verInfo = r.rows[0];
+    }
+
+    const data = await getSettingsFromStorage(key);
+    if (!data || typeof data !== 'object') {
+      return res.json({ success: true, version: Number(verInfo.version) || 0, updated_at: verInfo.updated_at || null, date: targetDate, activeShifts: {}, todayShifts: [], todayLateIncidents: [] });
+    }
+
+    const snapshot = buildLiveAttendanceSnapshot({
+      stateData: data,
+      targetDate,
+      version: verInfo.version,
+      updatedAt: verInfo.updated_at
+    });
+    return res.json(snapshot);
+  } catch (err) {
+    console.error('[API GET /attendance/live Error]:', err);
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -3702,120 +4612,27 @@ async function flushRequestBatch() {
   if (requestBatchQueue.length === 0 || isFlushingBatch) return;
 
   isFlushingBatch = true;
-  const batch = requestBatchQueue.splice(0, requestBatchQueue.length);
-  const targetKey = batch[0]?.key || STORAGE_KEY;
-
-  console.log(`📦 [Request Batch Worker] بدء دمج وحفظ دفعة تضم (${batch.length}) طلب في app_settings لمنع اختناق المعالج...`);
-
+  const snapshotCopy = [...requestBatchQueue];
   try {
-    const settings = await getSettingsFromStorage(targetKey);
-    if (!settings || typeof settings !== 'object') {
-      console.warn('⚠️ [Batch Worker] تعذر جلب app_settings للدمج');
-      return;
-    }
-
-    const existingReqs = Array.isArray(settings.requests) ? settings.requests : [];
-    const existingNotifs = Array.isArray(settings.notifications) ? settings.notifications : [];
-
-    const reqMap = new Map();
-    for (const r of existingReqs) {
-      if (r && r.id) reqMap.set(String(r.id), r);
-    }
-
-    const leaveReqs = Array.isArray(settings.leaveRequests) ? [...settings.leaveRequests] : [];
-    const leaveMap = new Map(leaveReqs.filter(r => r && r.id).map(r => [String(r.id), r]));
-
-    const loansList = Array.isArray(settings.loans) ? [...settings.loans] : [];
-    const loansMap = new Map(loansList.filter(r => r && r.id).map(r => [String(r.id), r]));
-
-    const swapsList = Array.isArray(settings.shiftSwaps) ? [...settings.shiftSwaps] : [];
-    const swapsMap = new Map(swapsList.filter(r => r && r.id).map(r => [String(r.id), r]));
-
-    const resList = Array.isArray(settings.resignationRequests) ? [...settings.resignationRequests] : [];
-    const resMap = new Map(resList.filter(r => r && r.id).map(r => [String(r.id), r]));
-
-    const newNotifs = [];
-    for (const item of batch) {
-      if (item.request && item.request.id) {
-        let r = item.request;
-        const rId = String(r.id);
-        const existingR = reqMap.get(rId) || leaveMap.get(rId) || loansMap.get(rId) || swapsMap.get(rId) || resMap.get(rId);
-
-        // 🛡️ حماية الحالات النهائية: إذا كان الطلب معتمداً أو مرفوضاً مسبقاً في الذاكرة، لا نرجعه أبداً لـ pending
-        if (existingR && (existingR.adminApproved === true || ['approved', 'rejected', 'completed', 'paid', 'partial', 'cancelled'].includes(String(existingR.status).toLowerCase()))) {
-          r = {
-            ...r,
-            status: existingR.status,
-            adminApproved: existingR.adminApproved,
-            approvedAt: existingR.approvedAt || r.approvedAt,
-            approvedBy: existingR.approvedBy || r.approvedBy,
-            rejectedAt: existingR.rejectedAt || r.rejectedAt,
-            rejectedBy: existingR.rejectedBy || r.rejectedBy,
-            branchApproved: existingR.branchApproved !== undefined ? existingR.branchApproved : r.branchApproved,
-            updatedAt: existingR.updatedAt || new Date().toISOString()
-          };
-        }
-
-        reqMap.set(rId, r);
-
-        // Synchronize specialty arrays atomically
-        if (r.type === 'leave' || r.type === 'leave_request' || r.leaveType) {
-          leaveMap.set(rId, { ...r, type: r.type || 'leave' });
-        } else if (r.type === 'loan' || r.type === 'advance' || r.type === 'meds') {
-          loansMap.set(rId, { ...r, type: r.type || 'loan' });
-        } else if (r.type === 'swap' || r.type === 'shift_swap') {
-          swapsMap.set(rId, { ...r, type: 'swap' });
-        } else if (r.type === 'resignation' || r.type === 'resignation_request') {
-          resMap.set(rId, { ...r, type: 'resignation' });
-        }
-      }
-      if (item.notification && item.notification.id) {
-        newNotifs.push(item.notification);
-      }
-    }
-
-    const sortByDateDesc = (a, b) => {
-      const tA = new Date(a.createdAt || a.created_at || a.date || 0).getTime();
-      const tB = new Date(b.createdAt || b.created_at || b.date || 0).getTime();
-      return tB - tA;
-    };
-
-    settings.requests = Array.from(reqMap.values()).sort(sortByDateDesc);
-    settings.leaveRequests = Array.from(leaveMap.values()).sort(sortByDateDesc);
-    settings.loans = Array.from(loansMap.values()).sort(sortByDateDesc);
-    settings.shiftSwaps = Array.from(swapsMap.values()).sort(sortByDateDesc);
-    settings.resignationRequests = Array.from(resMap.values()).sort(sortByDateDesc);
-
-    if (newNotifs.length > 0) {
-      const notifMap = new Map();
-      for (const n of newNotifs) {
-        if (n && n.id) notifMap.set(String(n.id), n);
-      }
-      for (const n of existingNotifs) {
-        if (n && n.id && !notifMap.has(String(n.id))) {
-          notifMap.set(String(n.id), n);
-        }
-      }
-      settings.notifications = Array.from(notifMap.values()).slice(0, 300);
-    }
-
-    settings._requestsUpdatedAt = new Date().toISOString();
-
-    const saveRes = await saveSettingsToStorage(targetKey, settings, 'batch-worker');
-    console.log(`✅ [Request Batch Worker] تم بنجاح دمج وحفظ (${batch.length}) طلب في app_settings (إصدار: v${saveRes.version})`);
-
-    // إشعار جميع الشاشات بانتهاء الدمج الدفعي
-    io.emit('requests:batch_saved', {
-      count: batch.length,
-      version: saveRes.version,
-      updated_at: saveRes.updated_at
+    await flushTenantRequestBatches({
+      queue: requestBatchQueue,
+      defaultKey: STORAGE_KEY,
+      db,
+      redis: isRedisConnected ? redis : null,
+      withSettingsWriteLock,
+      getSettingsFromStorage,
+      saveTargetedSlicesToStorage,
+      invalidatePayrollSnapshotCache,
+      io,
+      serverTerminalStatuses: SERVER_TERMINAL_STATUS_SET
     });
   } catch (err) {
     console.error('❌ [Batch Worker Error]:', err.message);
-    requestBatchQueue.unshift(...batch);
+    if (requestBatchQueue.length === 0 && snapshotCopy.length > 0) {
+      requestBatchQueue.unshift(...snapshotCopy);
+    }
   } finally {
     isFlushingBatch = false;
-    // إذا وصلت طلبات جديدة أثناء الحفظ، نجدول تفريغها بعد 6 ثوانٍ
     if (requestBatchQueue.length > 0 && !requestFlushTimer) {
       requestFlushTimer = setTimeout(() => {
         requestFlushTimer = null;
@@ -3828,13 +4645,63 @@ async function flushRequestBatch() {
 // ── 6.1 الإرسال الذري الخفيف للطلبات (< 2KB) مع الاستجابة اللحظية (< 5ms) ──────
 app.post(['/api/requests/submit', '/api/request/submit', '/requests/submit'], async (req, res) => {
   try {
-    const { key = STORAGE_KEY, request: newReq, notification: newNotif } = req.body;
+    let { key: rawSubmitKey = STORAGE_KEY, request: newReq, notification: newNotif } = req.body || {};
+    const key = resolveTenantStorageKey(req, rawSubmitKey);
     if (!newReq || !newReq.id) {
       return res.status(400).json({ success: false, error: 'Missing request payload or id' });
     }
 
+    if (newReq && typeof newReq === 'object') {
+      ['startDate', 'endDate', 'date', 'punchDate', 'shiftDate', 'submissionDate', 'lastWorkingDay', 'requestedLastWorkingDate', 'fromDate', 'toDate'].forEach((k) => {
+        if (typeof newReq[k] === 'string' && newReq[k].length > 10 && /^\d{4}-\d{2}-\d{2}/.test(newReq[k])) {
+          newReq[k] = newReq[k].slice(0, 10);
+        }
+      });
+    }
     const reqId = String(newReq.id);
     const reqType = String(newReq.type || newReq.requestType || 'general');
+
+    const currentSettings = await getSettingsFromStorage(key);
+    const authUser = getAuthFromReq(req);
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '';
+    const isInternalIp = clientIp.includes('127.0.0.1') || clientIp.includes('::1') || clientIp === 'localhost' || clientIp.startsWith('172.') || clientIp.startsWith('10.');
+    const submitActor = resolveVerifiedActorContext({
+      req,
+      authUser,
+      body: { ...req.body, request: newReq, source: newReq?.source },
+      settings: currentSettings || {},
+      isInternalIp
+    });
+
+    // 🛡️ التحقق الإلزامي من ضوابط وسياسة الأذونات وصلاحية الإذن الاستثنائي على الخادم قبل الحفظ
+    if (isPermissionRequestItem(newReq)) {
+      const permCheck = validateIncomingPermissionSubmission({
+        newReq,
+        settings: currentSettings || {},
+        pendingQueueItems: requestBatchQueue.filter((item) => !item?.key || item.key === key),
+        issuerContext: {
+          authUser,
+          headers: req.headers || {},
+          isInternalIp
+        }
+      });
+      if (!permCheck.allowed) {
+        return res.status(permCheck.statusCode || 422).json({
+          success: false,
+          code: permCheck.code || 'PERMISSION_POLICY_VIOLATION',
+          error: permCheck.error
+        });
+      }
+    }
+
+    // 🛡️ تعقيم أي محاولة لتزوير موافقة إدارة عليا مسبقة عند التقديم من فرع أو موظف
+    newReq = sanitizeIncomingRequestForActor({
+      incomingReq: newReq,
+      existingReq: null,
+      verifiedActor: submitActor,
+      settings: currentSettings || {}
+    });
+
     const empId = String(newReq.employeeId || newReq.employee_id || '');
     const empName = String(newReq.employeeName || newReq.employee_name || '');
     const empCode = String(newReq.employeeCode || newReq.employee_code || '');
@@ -3864,12 +4731,21 @@ app.post(['/api/requests/submit', '/api/request/submit', '/requests/submit'], as
     io.emit('request:created', { request: newReq, notification: newNotif, queued: true });
 
     // 3. إدراج الطلب في طابور المعالجة الدفعية - مع تفريغ فوري لطلبات البصمة الإلكترونية لضمان ظهورها اللحظي
-    const isBiometricRequest = reqType === 'biometric_reset' || 
-                               reqType === 'biometric_registration' || 
-                               reqType === 'biometric_self_registration' || 
-                               reqType === 'biometric_verification' ||
-                               reqType === 'تأكيد بصمة الوجه';
+    const isBiometricRequest = reqType === 'biometric_reset' ||
+      reqType === 'biometric_registration' ||
+      reqType === 'biometric_self_registration' ||
+      reqType === 'biometric_verification' ||
+      reqType === 'تأكيد بصمة الوجه';
     enqueueRequestForBatch({ key, request: newReq, notification: newNotif, clientIp: req.ip }, isBiometricRequest);
+
+    // 3.5. إرسال تنبيه الطلب فوراً عبر الواتساب لأرقام المالك/الإدارة (بشكل غير متزامن)
+    dispatchRequestWhatsAppAlert({
+      db,
+      storageKey: key,
+      getSettingsFromStorage,
+      request: newReq,
+      triggerSource: 'submit'
+    }).catch((waErr) => console.warn('[WA Requests Submit Hook]:', waErr?.message));
 
     // 4. استجابة فائقة السرعة للعميل (< 5ms) بدون انتظار كتابة الـ 2.2MB في القرص
     res.json({
@@ -3886,449 +4762,55 @@ app.post(['/api/requests/submit', '/api/request/submit', '/requests/submit'], as
 });
 
 // ── 6.1.1 اعتماد ورفض الطلبات الذري الفوري (< 20ms) مع التثبيت الشامل في DB و Redis ──
-app.post(['/api/requests/decide', '/api/request/decide'], async (req, res) => {
-  try {
-    const clientAuth = verifyClientRequest(req);
-    if (!clientAuth.isAuthorized) {
-      return res.status(401).json({ success: false, error: 'غير مصرح: يرجى تسجيل الدخول أو استخدام توكن جهاز معتمد' });
-    }
+app.post(['/api/requests/decide', '/api/request/decide'], (req, res) =>
+  handleAtomicRequestDecide(req, res, {
+    db,
+    redis: isRedisConnected ? redis : null,
+    io,
+    verifyClientRequest,
+    getAuthFromReq,
+    resolveTenantStorageKey,
+    withSettingsWriteLock,
+    getSettingsFromStorage,
+    saveTargetedSlicesToStorage,
+    invalidatePayrollSnapshotCache,
+    dispatchRequestWhatsAppAlert,
+    resolveVerifiedActorContext,
+    enforceDecisionRBAC,
+    sanitizeIncomingRequestForActor,
+    getServerDecisionRevision,
+    requestBatchQueue,
+    outboxManager,
+    unifiedIntegrationEngine
+  })
+);
 
-    const {
-      key = STORAGE_KEY,
-      requestId,
-      id,
-      decision = 'approve',
-      status,
-      adminApproved,
-      branchApproved,
-      reason = '',
-      comment = '',
-      request: reqItem,
-      shifts: incomingShifts,
-      actorRole = 'admin',
-      actorName = 'الإدارة'
-    } = req.body;
+// ── 6.1.2 المعالج الذري فائق السرعة لبصمات وورديات الموظفين (< 2KB + إسقاط shift_entries + بث دلتا) ──
+app.post('/api/shifts/mutate', (req, res) =>
+  handleAtomicShiftMutate(req, res, {
+    db,
+    redis: isRedisConnected ? redis : null,
+    io,
+    verifyClientRequest,
+    getAuthFromReq,
+    resolveTenantStorageKey,
+    withSettingsWriteLock,
+    getSettingsFromStorage,
+    saveTargetedSlicesToStorage,
+    invalidatePayrollSnapshotCache,
+    resolveVerifiedActorContext,
+    getServerDecisionRevision
+  })
+);
 
-    const targetId = String(requestId || id || reqItem?.id || '').trim();
-    if (!targetId) {
-      return res.status(400).json({ success: false, error: 'Missing requestId or id' });
-    }
-
-    const rawId = targetId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_)/, '');
-    const idVariations = new Set([
-      targetId,
-      rawId,
-      `req_${rawId}`,
-      `leave_${rawId}`,
-      `swap_${rawId}`,
-      `res_${rawId}`,
-      `loan_${rawId}`,
-      `perm_${rawId}`
-    ]);
-
-    const effectiveRole = String(req.body.role || actorRole || 'admin').toLowerCase();
-    const isBranchRole = effectiveRole === 'branch' || effectiveRole === 'branch_manager' || branchApproved !== undefined;
-
-    const isApprove = decision === 'approve' || status === 'approved' || (adminApproved === true && !isBranchRole);
-    const isReject = decision === 'reject' || status === 'rejected';
-
-    let finalBranchApproved = false;
-    let finalBranchDecision = null;
-    let finalAdminApproved = false;
-    let finalStatus = 'pending';
-
-    if (isBranchRole) {
-      if (isApprove || branchApproved === true) {
-        finalBranchApproved = true;
-        finalBranchDecision = 'approved';
-        finalAdminApproved = Boolean(adminApproved || reqItem?.adminApproved);
-        finalStatus = finalAdminApproved ? 'approved' : 'pending_admin';
-      } else if (isReject || branchApproved === false) {
-        finalBranchApproved = false;
-        finalBranchDecision = 'rejected';
-        finalAdminApproved = false;
-        finalStatus = 'pending_admin';
-      } else {
-        finalStatus = String(status || 'pending_admin').toLowerCase();
-        finalBranchApproved = Boolean(branchApproved);
-        finalAdminApproved = Boolean(adminApproved);
-        finalBranchDecision = branchApproved ? 'approved' : (branchApproved === false ? 'rejected' : null);
-      }
-    } else {
-      // قرار الإدارة العليا (Admin / Owner)
-      if (isApprove) {
-        finalAdminApproved = true;
-        finalBranchApproved = true;
-        finalBranchDecision = 'approved';
-        finalStatus = 'approved';
-      } else if (isReject) {
-        finalAdminApproved = false;
-        finalBranchApproved = false;
-        finalBranchDecision = 'rejected';
-        finalStatus = 'rejected';
-      } else {
-        finalStatus = String(status || 'approved').toLowerCase();
-        finalAdminApproved = ['approved', 'completed', 'paid', 'partial'].includes(finalStatus);
-        finalBranchApproved = finalAdminApproved;
-        finalBranchDecision = finalAdminApproved ? 'approved' : null;
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-
-    // 1. تحديث أو تحييد الطلب داخل طابور المعالجة الدفعية requestBatchQueue إن وجد
-    for (const queuedItem of requestBatchQueue) {
-      if (queuedItem?.request?.id && idVariations.has(String(queuedItem.request.id))) {
-        queuedItem.request.status = finalStatus;
-        queuedItem.request.adminApproved = finalAdminApproved;
-        queuedItem.request.branchApproved = finalBranchApproved;
-        if (finalBranchDecision) queuedItem.request.branchDecision = finalBranchDecision;
-        queuedItem.request.updatedAt = nowIso;
-        if (isBranchRole) {
-          if (isApprove) {
-            queuedItem.request.branchRejected = false;
-            queuedItem.request.branchApprovedAt = nowIso;
-            queuedItem.request.branchApproverName = actorName;
-          } else if (isReject) {
-            queuedItem.request.branchRejected = true;
-            queuedItem.request.branchRejectedAt = nowIso;
-            queuedItem.request.branchRejecterName = actorName;
-            if (reason || comment) queuedItem.request.branchComment = reason || comment;
-          }
-        }
-        if (finalAdminApproved) {
-          queuedItem.request.approvedAt = nowIso;
-          queuedItem.request.approvedBy = actorName;
-        } else if (isReject && !isBranchRole) {
-          queuedItem.request.rejectedAt = nowIso;
-          queuedItem.request.rejectedBy = actorName;
-        }
-      }
-    }
-
-    // 2. تحديث فوري مباشر في جدول public.requests (< 3ms) مع تسجيل في طابور المعاملات Outbox
-    try {
-      const lookupIds = Array.from(idVariations);
-      const curReq = await db.query(
-        'SELECT id, status, branch_id, payload FROM public.requests WHERE id = ANY($1::text[]) LIMIT 1',
-        [lookupIds]
-      );
-      if (curReq.rows.length > 0) {
-        const existingRow = curReq.rows[0];
-        const curPayload = (existingRow.payload && typeof existingRow.payload === 'object') ? existingRow.payload : {};
-        curPayload.status = finalStatus;
-        curPayload.adminApproved = finalAdminApproved;
-        curPayload.branchApproved = finalBranchApproved;
-        if (finalBranchDecision) curPayload.branchDecision = finalBranchDecision;
-        curPayload.updatedAt = nowIso;
-        if (isBranchRole) {
-          if (isApprove) {
-            curPayload.branchRejected = false;
-            curPayload.branchApprovedAt = curPayload.branchApprovedAt || nowIso;
-            curPayload.branchApproverName = actorName;
-          } else if (isReject) {
-            curPayload.branchRejected = true;
-            curPayload.branchRejectedAt = curPayload.branchRejectedAt || nowIso;
-            curPayload.branchRejecterName = actorName;
-            if (reason || comment) curPayload.branchComment = reason || comment;
-          }
-        }
-        if (finalAdminApproved) {
-          curPayload.approvedAt = curPayload.approvedAt || nowIso;
-          curPayload.approvedBy = actorName;
-        } else if (isReject && !isBranchRole) {
-          curPayload.rejectedAt = curPayload.rejectedAt || nowIso;
-          curPayload.rejectedBy = actorName;
-          if (reason || comment) curPayload.rejectionReason = reason || comment;
-        }
-        await db.query(
-          `UPDATE public.requests 
-           SET status = $1, 
-               payload = $2::jsonb, 
-               completed_at = CASE WHEN $1 IN ('approved', 'rejected', 'completed', 'paid') THEN NOW() ELSE completed_at END,
-               updated_at = NOW()
-           WHERE id = $3`,
-          [finalStatus.toUpperCase(), JSON.stringify(curPayload), existingRow.id]
-        );
-      }
-
-      // 🏛️ تسجيل الحدث في طابور المعاملات Transactional Outbox لضمان الموثوقية وعدم فقدان التحديث
-      await outboxManager.enqueueEvent(
-        db,
-        'REQUEST_DECISION_UPDATED',
-        'REQUEST',
-        targetId,
-        {
-          targetId,
-          finalStatus,
-          finalAdminApproved,
-          finalBranchApproved,
-          finalBranchDecision,
-          actorName,
-          actorRole: effectiveRole,
-          timestamp: nowIso
-        }
-      );
-
-      unifiedIntegrationEngine.publishEvent('REQUEST_DECIDED', {
-        requestId: targetId,
-        finalStatus,
-        finalAdminApproved,
-        finalBranchApproved,
-        actorName,
-        actorRole: effectiveRole,
-        timestamp: nowIso
-      });
-    } catch (dbReqErr) {
-      console.warn('[requests/decide] DB public.requests update error:', dbReqErr.message);
-    }
-
-    // 3. جلب وتحديث الحالة في app_settings و Redis
-    const settings = await getSettingsFromStorage(key);
-    let newVer = 1;
-
-    if (settings && typeof settings === 'object') {
-      let matched = false;
-
-      const patchArray = (arrName) => {
-        if (!Array.isArray(settings[arrName])) return;
-        settings[arrName] = settings[arrName].map(item => {
-          if (!item) return item;
-          const iId = String(item.id || '');
-          const iRaw = iId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_)/, '');
-          if (idVariations.has(iId) || idVariations.has(iRaw)) {
-            matched = true;
-            const updated = {
-              ...item,
-              status: finalStatus,
-              adminApproved: finalAdminApproved,
-              branchApproved: finalBranchApproved,
-              ...(finalBranchDecision ? { branchDecision: finalBranchDecision } : {}),
-              updatedAt: nowIso
-            };
-            if (isBranchRole) {
-              if (isApprove) {
-                updated.branchRejected = false;
-                updated.branchApprovedAt = updated.branchApprovedAt || nowIso;
-                updated.branchApproverName = actorName;
-              } else if (isReject) {
-                updated.branchRejected = true;
-                updated.branchRejectedAt = updated.branchRejectedAt || nowIso;
-                updated.branchRejecterName = actorName;
-                if (reason || comment) updated.branchComment = reason || comment;
-              }
-            }
-            if (finalAdminApproved) {
-              updated.approvedAt = updated.approvedAt || nowIso;
-              updated.approvedBy = actorName;
-            } else if (isReject && !isBranchRole) {
-              updated.rejectedAt = updated.rejectedAt || nowIso;
-              updated.rejectedBy = actorName;
-              if (reason || comment) updated.rejectionReason = reason || comment;
-            }
-            return updated;
-          }
-          return item;
-        });
-      };
-
-      patchArray('requests');
-      patchArray('leaveRequests');
-      patchArray('loans');
-      patchArray('shiftSwaps');
-      patchArray('resignationRequests');
-      patchArray('permissionRequests');
-
-      // إذا لم يكن موجوداً وتم إرسال كائن الطلب، نضيفه مع الحالة المعتمدة
-      if (!matched && reqItem && reqItem.id) {
-        const freshItem = {
-          ...reqItem,
-          status: finalStatus,
-          adminApproved: finalAdminApproved,
-          branchApproved: finalBranchApproved,
-          ...(finalBranchDecision ? { branchDecision: finalBranchDecision } : {}),
-          updatedAt: nowIso,
-          ...(isBranchRole && isApprove ? { branchRejected: false, branchApprovedAt: nowIso, branchApproverName: actorName } : {}),
-          ...(isBranchRole && isReject ? { branchRejected: true, branchRejectedAt: nowIso, branchRejecterName: actorName, branchComment: reason || comment } : {}),
-          ...(finalAdminApproved ? { approvedAt: nowIso, approvedBy: actorName } : {}),
-          ...(isReject && !isBranchRole ? { rejectedAt: nowIso, rejectedBy: actorName, rejectionReason: reason || comment } : {})
-        };
-        const targetArrName = freshItem.type === 'leave' || freshItem.leaveType ? 'leaveRequests' :
-          freshItem.type === 'loan' ? 'loans' :
-            freshItem.type === 'swap' || freshItem.swapType ? 'shiftSwaps' :
-              freshItem.type === 'resignation' ? 'resignationRequests' : 'requests';
-        if (!Array.isArray(settings[targetArrName])) settings[targetArrName] = [];
-        settings[targetArrName] = [freshItem, ...settings[targetArrName].filter(x => x && !idVariations.has(String(x.id)))];
-      }
-
-      // 3.5 معالجة قرارات طلبات البصمة الحيوية (Biometric Reset & Registration Decision Engine)
-      const targetBioReq = (Array.isArray(settings.requests) ? settings.requests.find(r => r && (idVariations.has(String(r.id)) || idVariations.has(String(r.id).replace(/^(req_|bio_)/, '')))) : null) || reqItem;
-      const effectiveBioType = String(targetBioReq?.type || targetBioReq?.requestType || '').toLowerCase();
-
-      if (finalAdminApproved && (effectiveBioType === 'biometric_reset' || effectiveBioType === 'biometric_registration' || effectiveBioType === 'biometric_self_registration')) {
-        const bioEmpId = String(targetBioReq.employeeId || targetBioReq.employee_id || '').trim();
-        const bioEmpCode = String(targetBioReq.employeeCode || targetBioReq.employee_code || '').trim();
-        const cleanBioEmpId = bioEmpId.replace(/^emp_/, '').trim();
-        const cleanBioEmpCode = bioEmpCode.replace(/^emp_/, '').trim();
-        const bioIdMatches = new Set([bioEmpId, cleanBioEmpId, `emp_${cleanBioEmpId}`, bioEmpCode, cleanBioEmpCode, `emp_${cleanBioEmpCode}`].filter(Boolean));
-
-        if (effectiveBioType === 'biometric_reset') {
-          // 1. تصفير البصمة في settings.employees وتفعيل طابع إعادة التعيين
-          if (Array.isArray(settings.employees)) {
-            settings.employees = settings.employees.map(e => {
-              if (!e) return e;
-              const eId = String(e.id || '').trim();
-              const eCode = String(e.code || '').trim();
-              if (bioIdMatches.has(eId) || bioIdMatches.has(eCode) || bioIdMatches.has(eId.replace(/^emp_/, '')) || bioIdMatches.has(eCode.replace(/^emp_/, ''))) {
-                return {
-                  ...e,
-                  has_face_descriptor: false,
-                  face_descriptor: null,
-                  has_hand_descriptor: false,
-                  hand_descriptor: null,
-                  biometricFaceResetAt: nowIso,
-                  biometricHandResetAt: nowIso,
-                  biometricResetAt: nowIso,
-                  updatedAt: nowIso
-                };
-              }
-              return e;
-            });
-            settings._employeesUpdatedAt = nowIso;
-          }
-
-          // 2. حذف البصمة فورياً من جدول public.employee_faces في قاعدة البيانات السحابية لكافة التنسيقات
-          try {
-            await db.query(
-              'DELETE FROM public.employee_faces WHERE employee_id = $1 OR employee_id = $2 OR employee_id = $3 OR employee_id = $4',
-              [bioEmpId, cleanBioEmpId, `emp_${cleanBioEmpId}`, bioEmpCode]
-            );
-            io.emit('face:deleted', { employee_id: bioEmpId, employee_code: bioEmpCode, resetAt: nowIso });
-            io.emit('biometric:reset', { employee_id: bioEmpId, employee_code: bioEmpCode, resetAt: nowIso });
-          } catch (delFaceErr) {
-            console.warn('[requests/decide] Error deleting face from DB:', delFaceErr.message);
-          }
-        } else {
-          // اعتماد وتسجيل البصمة الجديدة
-          const desc = targetBioReq.descriptors || targetBioReq.descriptor || targetBioReq.face_descriptor || targetBioReq.extraPayload?.face_descriptor || targetBioReq.extraPayload?.descriptors;
-          if (desc) {
-            const descStr = typeof desc === 'string' ? desc : JSON.stringify(desc);
-            // 1. تحديث settings.employees
-            if (Array.isArray(settings.employees)) {
-              settings.employees = settings.employees.map(e => {
-                if (!e) return e;
-                const eId = String(e.id || '').trim();
-                const eCode = String(e.code || '').trim();
-                if (bioIdMatches.has(eId) || bioIdMatches.has(eCode) || bioIdMatches.has(eId.replace(/^emp_/, '')) || bioIdMatches.has(eCode.replace(/^emp_/, ''))) {
-                  return {
-                    ...e,
-                    has_face_descriptor: true,
-                    face_descriptor: descStr,
-                    biometricApprovedAt: nowIso,
-                    biometricFaceApprovedAt: nowIso,
-                    biometricApprovedBy: actorName || 'الإدارة العليا',
-                    updatedAt: nowIso
-                  };
-                }
-                return e;
-              });
-              settings._employeesUpdatedAt = nowIso;
-            }
-
-            // 2. تثبيت في جدول public.employee_faces
-            try {
-              const q = `
-                INSERT INTO public.employee_faces (employee_id, descriptor, biometric_type, updated_at)
-                VALUES ($1, $2::jsonb, 'face', NOW())
-                ON CONFLICT (employee_id) DO UPDATE
-                SET descriptor = EXCLUDED.descriptor, updated_at = NOW();
-              `;
-              await db.query(q, [bioEmpId, descStr]);
-              if (cleanBioEmpId && cleanBioEmpId !== bioEmpId) {
-                await db.query(q, [cleanBioEmpId, descStr]);
-              }
-              if (bioEmpCode && bioEmpCode !== bioEmpId && bioEmpCode !== cleanBioEmpId) {
-                await db.query(q, [bioEmpCode, descStr]);
-              }
-              io.emit('face:updated', { employee_id: bioEmpId, employee_code: bioEmpCode, descriptor: descStr });
-            } catch (insFaceErr) {
-              console.warn('[requests/decide] Error saving face to DB:', insFaceErr.message);
-            }
-          }
-        }
-      }
-
-      // 4. تحديث الورديات المتأثرة إن وجدت (إضافي / تصحيح بصمة / إذن / جزاء)
-      if (Array.isArray(incomingShifts) && incomingShifts.length > 0) {
-        const shiftMap = new Map((settings.shifts || []).map(s => [String(s.id), s]));
-        for (const s of incomingShifts) {
-          if (s && s.id) shiftMap.set(String(s.id), { ...s, updatedAt: nowIso });
-        }
-        settings.shifts = Array.from(shiftMap.values());
-        settings._shiftsUpdatedAt = nowIso;
-      }
-
-      settings._requestsUpdatedAt = nowIso;
-      settings.updatedAt = nowIso;
-
-      const saveRes = await saveSettingsToStorage(key, settings, req.ip || 'request-decide');
-      newVer = saveRes.version;
-    }
-
-    // 5. بث التحديث الذري فورا عبر Socket.io لكافة الشاشات والموظفين
-    const broadcastPayload = {
-      requestId: targetId,
-      id: targetId,
-      decision,
-      status: finalStatus,
-      adminApproved: finalAdminApproved,
-      branchApproved: finalBranchApproved,
-      branchDecision: finalBranchDecision,
-      branchRejected: isBranchRole && isReject,
-      updatedAt: nowIso,
-      request: reqItem ? {
-        ...reqItem,
-        status: finalStatus,
-        adminApproved: finalAdminApproved,
-        branchApproved: finalBranchApproved,
-        branchDecision: finalBranchDecision,
-        branchRejected: isBranchRole && isReject,
-        updatedAt: nowIso
-      } : {
-        id: targetId,
-        status: finalStatus,
-        adminApproved: finalAdminApproved,
-        branchApproved: finalBranchApproved,
-        branchDecision: finalBranchDecision,
-        branchRejected: isBranchRole && isReject,
-        updatedAt: nowIso
-      },
-      timestamp: nowIso
-    };
-
-    io.emit('request:updated', broadcastPayload);
-    io.emit('entity:changed', {
-      entityType: 'requests',
-      entityId: targetId,
-      data: broadcastPayload,
-      action: finalStatus,
-      timestamp: nowIso
-    });
-
-    res.json({
-      success: true,
-      message: `تم اعتماد/تحديث قرار الطلب (${targetId}) فورياً بنجاح وثبات تام`,
-      requestId: targetId,
-      status: finalStatus,
-      adminApproved: finalAdminApproved,
-      version: newVer,
-      updated_at: nowIso
-    });
-  } catch (err) {
-    console.error('[API /requests/decide Error]:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
+app.get('/api/shifts/employee/:empId', (req, res) =>
+  handleQueryEmployeeShifts(req, res, {
+    db,
+    verifyClientRequest,
+    resolveTenantStorageKey,
+    getSettingsFromStorage
+  })
+);
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 🚀 نقطة الاتصال المركزية الذرية لحفظ واعتماد الجداول الشهرية (Atomic Roster Save API)
@@ -4629,6 +5111,289 @@ app.post(['/api/rosters/save', '/api/rosters/set'], async (req, res) => {
   }
 });
 
+// ── 6.1.2 المحرك الذري لتأجيل وتعديل جدول السلف وتسجيل السداد النقدي ─────────────────
+async function executeAtomicLoanMutation(req, res, mutatorFn, actionTag) {
+  try {
+    const clientAuth = verifyClientRequest(req);
+    if (!clientAuth.isAuthorized) {
+      return res.status(401).json({ success: false, error: 'غير مصرح: يرجى تسجيل الدخول أو استخدام توكن جهاز معتمد' });
+    }
+
+    const key = resolveTenantStorageKey(req, req.body?.key);
+    const loanId = String(req.body?.loanId || req.body?.id || '').trim();
+    const requestId = req.body?.requestId ? String(req.body.requestId).trim() : null;
+    if (!loanId && !requestId) {
+      return res.status(400).json({ success: false, error: 'Missing loanId' });
+    }
+
+    const preSettings = await getSettingsFromStorage(key);
+    const authUser = getAuthFromReq(req);
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '';
+    const isInternalIp = clientIp.includes('127.0.0.1') || clientIp.includes('::1') || clientIp === 'localhost' || clientIp.startsWith('172.') || clientIp.startsWith('10.');
+    const verifiedActor = resolveVerifiedActorContext({
+      req,
+      authUser,
+      body: req.body,
+      settings: preSettings || {},
+      isInternalIp
+    });
+    if (!verifiedActor.isVerifiedAdminOrOwner) {
+      return res.status(403).json({ success: false, error: 'هذه الصلاحية متاحة للإدارة العليا وصاحب العمل فقط.' });
+    }
+
+    const actorName = req.body?.actorName || verifiedActor.actorName || 'الإدارة العليا';
+    const nowIso = new Date().toISOString();
+
+    const outcome = await withSettingsWriteLock(key, async () => {
+      const settings = await getSettingsFromStorage(key);
+      if (!settings || typeof settings !== 'object') {
+        throw Object.assign(new Error('تعذر جلب حالة النظام الحالية'), { statusCode: 500 });
+      }
+      if (!Array.isArray(settings.loans)) settings.loans = [];
+      if (!Array.isArray(settings.requests)) settings.requests = [];
+      if (!Array.isArray(settings._deletedIds)) settings._deletedIds = [];
+
+      const matchLoan = (item) => {
+        if (!item) return false;
+        const iId = String(item.id || '');
+        const iReqId = String(item.requestId || '');
+        return (loanId && (iId === loanId || iReqId === loanId)) || (requestId && (iId === requestId || iReqId === requestId));
+      };
+
+      const lIdx = settings.loans.findIndex(matchLoan);
+      const rIdx = settings.requests.findIndex(matchLoan);
+      const baseRecord = lIdx >= 0 ? settings.loans[lIdx] : (rIdx >= 0 ? settings.requests[rIdx] : null);
+      if (!baseRecord) {
+        throw Object.assign(new Error('لم يتم العثور على السلفة المطلوبة في قاعدة البيانات'), { statusCode: 404 });
+      }
+
+      const mutationRes = mutatorFn(baseRecord, settings, actorName, nowIso);
+      const updatedLoan = mutationRes.updatedLoan;
+
+      if (lIdx >= 0) {
+        settings.loans[lIdx] = updatedLoan;
+      } else {
+        settings.loans.unshift(updatedLoan);
+      }
+
+      if (rIdx >= 0) {
+        settings.requests[rIdx] = {
+          ...settings.requests[rIdx],
+          ...updatedLoan,
+          id: settings.requests[rIdx].id
+        };
+      }
+
+      const deletedSet = new Set(settings._deletedIds.map(String));
+      const revertedIds = [
+        ...(mutationRes.revertedAutoPaymentId ? [mutationRes.revertedAutoPaymentId] : []),
+        ...(Array.isArray(mutationRes.revertedAutoPaymentIds) ? mutationRes.revertedAutoPaymentIds : [])
+      ].filter(Boolean).map(String);
+      revertedIds.forEach((rid) => deletedSet.add(rid));
+      if (mutationRes.settledNewMonthPayment?.id) {
+        deletedSet.delete(String(mutationRes.settledNewMonthPayment.id));
+      }
+
+      settings._deletedIds = Array.from(deletedSet).slice(-25000);
+      settings.updatedAt = nowIso;
+
+      const saveRes = await saveSettingsToStorage(key, settings, clientIp || actionTag, settings);
+      return {
+        updatedLoan,
+        mutationRes,
+        settings,
+        version: saveRes.version
+      };
+    });
+
+    await invalidatePayrollSnapshotCache(db, redis, key).catch(() => {});
+
+    io.emit('entity:changed', {
+      entityType: 'loans',
+      entityId: String(outcome.updatedLoan.id),
+      data: outcome.settings.loans,
+      action: actionTag,
+      timestamp: nowIso
+    });
+    io.emit('entity:changed', {
+      entityType: 'requests',
+      entityId: String(outcome.updatedLoan.requestId || outcome.updatedLoan.id),
+      data: outcome.settings.requests,
+      action: actionTag,
+      timestamp: nowIso
+    });
+    const broadcastRevertedIds = [
+      ...(outcome.mutationRes.revertedAutoPaymentId ? [outcome.mutationRes.revertedAutoPaymentId] : []),
+      ...(Array.isArray(outcome.mutationRes.revertedAutoPaymentIds) ? outcome.mutationRes.revertedAutoPaymentIds : [])
+    ].filter(Boolean);
+    if (broadcastRevertedIds.length > 0) {
+      io.emit('entity:changed', {
+        entityType: '_deletedIds',
+        entityId: 'all',
+        data: broadcastRevertedIds,
+        action: actionTag,
+        timestamp: nowIso
+      });
+    }
+
+    return res.json({
+      success: true,
+      loan: outcome.updatedLoan,
+      revertedAutoPaymentId: outcome.mutationRes.revertedAutoPaymentId || null,
+      revertedAutoPaymentIds: outcome.mutationRes.revertedAutoPaymentIds || [],
+      payRecord: outcome.mutationRes.payRecord || null,
+      nextInstallmentPreview: outcome.mutationRes.nextInstallmentPreview || null,
+      lastInstallmentPreview: outcome.mutationRes.lastInstallmentPreview || null,
+      version: outcome.version,
+      updated_at: nowIso
+    });
+  } catch (err) {
+    const status = err?.statusCode || 400;
+    console.error(`[API ${actionTag} Error]:`, err.message);
+    return res.status(status).json({ success: false, error: err.message });
+  }
+}
+
+app.post('/api/loans/defer', async (req, res) => {
+  await executeAtomicLoanMutation(req, res, (baseRecord, settings, actorName, nowIso) => {
+    return applyLoanDeferral(baseRecord, {
+      fromMonth: req.body?.fromMonth,
+      toMonth: req.body?.toMonth,
+      shiftRemaining: req.body?.shiftRemaining !== false,
+      reason: req.body?.reason || '',
+      actorName,
+      nowIso,
+      orgSettings: settings.orgSettings || {}
+    });
+  }, 'loan_deferred');
+});
+
+app.post('/api/loans/update-schedule', async (req, res) => {
+  await executeAtomicLoanMutation(req, res, (baseRecord, settings, actorName, nowIso) => {
+    const updates = req.body?.updates || req.body || {};
+    return applyLoanScheduleUpdate(baseRecord, {
+      ...updates,
+      actorName,
+      nowIso,
+      orgSettings: settings.orgSettings || {}
+    });
+  }, 'loan_schedule_updated');
+});
+
+app.post('/api/loans/record-payment', async (req, res) => {
+  await executeAtomicLoanMutation(req, res, (baseRecord, settings, _actorName, nowIso) => {
+    return applyManualPaymentToSchedule(baseRecord, {
+      amount: req.body?.amount,
+      targetMonth: req.body?.targetMonth || null,
+      allocationMode: req.body?.allocationMode || 'fifo',
+      date: req.body?.date || nowIso.slice(0, 10),
+      note: req.body?.note || '',
+      nowIso,
+      orgSettings: settings.orgSettings || {}
+    });
+  }, 'loan_payment_recorded');
+});
+
+app.post('/api/loans/archive-settled', async (req, res) => {
+  const archived = req.body?.archived !== false;
+  const actionTag = archived ? 'loan_list_archived' : 'loan_list_unarchived';
+  try {
+    const clientAuth = verifyClientRequest(req);
+    if (!clientAuth.isAuthorized) {
+      return res.status(401).json({ success: false, error: 'غير مصرح: يرجى تسجيل الدخول أو استخدام توكن جهاز معتمد' });
+    }
+
+    const key = resolveTenantStorageKey(req, req.body?.key);
+    const employeeId = req.body?.employeeId ? String(req.body.employeeId).trim() : null;
+    const rawLoanIds = Array.isArray(req.body?.loanIds)
+      ? req.body.loanIds
+      : (req.body?.loanId ? [req.body.loanId] : (req.body?.id ? [req.body.id] : null));
+    const loanIds = Array.isArray(rawLoanIds) && rawLoanIds.length > 0 ? rawLoanIds.map((id) => String(id).trim()).filter(Boolean) : null;
+    if (!employeeId && (!loanIds || loanIds.length === 0)) {
+      return res.status(400).json({ success: false, error: 'Missing employeeId or loanIds' });
+    }
+
+    const preSettings = await getSettingsFromStorage(key);
+    const authUser = getAuthFromReq(req);
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '';
+    const isInternalIp = clientIp.includes('127.0.0.1') || clientIp.includes('::1') || clientIp === 'localhost' || clientIp.startsWith('172.') || clientIp.startsWith('10.');
+    const verifiedActor = resolveVerifiedActorContext({
+      req,
+      authUser,
+      body: req.body,
+      settings: preSettings || {},
+      isInternalIp
+    });
+    if (!verifiedActor.isVerifiedAdminOrOwner) {
+      return res.status(403).json({ success: false, error: 'هذه الصلاحية متاحة للإدارة العليا وصاحب العمل فقط.' });
+    }
+
+    const actorName = req.body?.actorName || verifiedActor.actorName || 'الإدارة العليا';
+    const reason = req.body?.reason ? String(req.body.reason).trim() : '';
+    const nowIso = new Date().toISOString();
+
+    const outcome = await withSettingsWriteLock(key, async () => {
+      const settings = await getSettingsFromStorage(key);
+      if (!settings || typeof settings !== 'object') {
+        throw Object.assign(new Error('تعذر جلب حالة النظام الحالية'), { statusCode: 500 });
+      }
+      if (!Array.isArray(settings.loans)) settings.loans = [];
+      if (!Array.isArray(settings.requests)) settings.requests = [];
+
+      const archRes = archiveSettledLoansAcrossCollections(settings, {
+        employeeId,
+        loanIds,
+        archived,
+        actorName,
+        reason,
+        nowIso
+      });
+
+      settings.loans = archRes.updatedLoans;
+      settings.requests = archRes.updatedRequests;
+      settings.updatedAt = nowIso;
+
+      const saveRes = await saveSettingsToStorage(key, settings, clientIp || actionTag, settings);
+
+      return {
+        updatedTargetLoans: archRes.updatedTargetLoans,
+        affectedIds: archRes.affectedIds,
+        settings,
+        version: saveRes.version
+      };
+    });
+
+    await invalidatePayrollSnapshotCache(db, redis, key).catch(() => {});
+
+    io.emit('entity:changed', {
+      entityType: 'loans',
+      entityId: 'all',
+      data: outcome.settings.loans,
+      action: actionTag,
+      timestamp: nowIso
+    });
+    io.emit('entity:changed', {
+      entityType: 'requests',
+      entityId: 'all',
+      data: outcome.settings.requests,
+      action: actionTag,
+      timestamp: nowIso
+    });
+
+    return res.json({
+      success: true,
+      loans: outcome.updatedTargetLoans,
+      affectedIds: outcome.affectedIds,
+      version: outcome.version,
+      updated_at: nowIso
+    });
+  } catch (err) {
+    const status = err?.statusCode || 400;
+    console.error(`[API ${actionTag} Error]:`, err.message);
+    return res.status(status).json({ success: false, error: err.message });
+  }
+});
+
 // ── 6.2 الإرسال الذري لطلبات التعيين والتوظيف ─────────────────────────────
 app.post(['/api/recruitment/apply', '/api/careers/apply'], async (req, res) => {
   try {
@@ -4676,90 +5441,91 @@ app.post(['/api/recruitment/apply', '/api/careers/apply'], async (req, res) => {
 // ── 6.3 الحذف النهائي البات للكيانات ──────────────────────────────────────
 app.post(['/api/entity/delete', '/api/entity/hard-delete'], async (req, res) => {
   try {
-    const { key = STORAGE_KEY, type, id } = req.body;
+    const { type, id } = req.body;
+    const key = resolveTenantStorageKey(req, req.body.key);
     if (!type || !id) {
       return res.status(400).json({ success: false, error: 'Missing type or id' });
     }
 
-    const settings = await getSettingsFromStorage(key);
-    let newVer = 1;
-    if (settings && typeof settings === 'object') {
-      const idStr = String(id);
-      if (type === 'employee') {
-        const cleanId = idStr.replace(/^emp_/, '');
-        settings.employees = (settings.employees || []).filter(e => e && String(e.id) !== idStr && String(e.id) !== `emp_${cleanId}` && String(e.id) !== cleanId);
-        await db.query('DELETE FROM public.employee_faces WHERE employee_id = $1 OR employee_id = $2', [idStr, `emp_${cleanId}`]).catch(() => { });
-        settings._deletedIds = Array.from(new Set([...(settings._deletedIds || []), idStr, cleanId, `emp_${cleanId}`, `emp_del_${cleanId}`])).filter(Boolean).slice(-25000);
-      } else if (type === 'request' || type === 'leave' || type === 'loan' || type === 'swap') {
-        const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|notif_)/, '');
-        const targetIds = new Set([
-          idStr,
-          rawId,
-          `req_${idStr}`,
-          `req_${rawId}`,
-          `leave_${idStr}`,
-          `leave_${rawId}`,
-          `swap_${idStr}`,
-          `swap_${rawId}`,
-          `loan_${idStr}`,
-          `loan_${rawId}`,
-          `res_${idStr}`,
-          `res_${rawId}`
-        ]);
+    const newVer = await withSettingsWriteLock(key, async () => {
+      const settings = await getSettingsFromStorage(key);
+      let savedVer = 1;
+      if (settings && typeof settings === 'object') {
+        const idStr = String(id);
+        if (type === 'employee') {
+          const cleanId = idStr.replace(/^emp_/, '');
+          settings.employees = (settings.employees || []).filter(e => e && String(e.id) !== idStr && String(e.id) !== `emp_${cleanId}` && String(e.id) !== cleanId);
+          await db.query('DELETE FROM public.employee_faces WHERE employee_id = $1 OR employee_id = $2', [idStr, `emp_${cleanId}`]).catch(() => { });
+          settings._deletedIds = Array.from(new Set([...(settings._deletedIds || []), idStr, cleanId, `emp_${cleanId}`, `emp_del_${cleanId}`])).filter(Boolean).slice(-25000);
+        } else if (type === 'request' || type === 'leave' || type === 'loan' || type === 'swap') {
+          const rawId = buildServerRequestIdAliases(idStr).pop() || idStr;
+          const targetIds = new Set([
+            ...buildServerRequestIdAliases(idStr),
+            `req_${idStr}`,
+            `req_${rawId}`,
+            `leave_${idStr}`,
+            `leave_${rawId}`,
+            `swap_${idStr}`,
+            `swap_${rawId}`,
+            `loan_${idStr}`,
+            `loan_${rawId}`,
+            `medreq_${idStr}`,
+            `medreq_${rawId}`,
+            `perm_${idStr}`,
+            `perm_${rawId}`,
+            `res_${idStr}`,
+            `res_${rawId}`
+          ]);
 
-        const matchesTarget = (r) => {
-          if (!r) return false;
-          const rId = String(r.id || '');
-          const cleanRId = rId.replace(/^(req_|leave_|swap_|res_|loan_|notif_)/, '');
-          return targetIds.has(rId) || targetIds.has(cleanRId) || (r.requestId && targetIds.has(String(r.requestId)));
-        };
+          const matchesTarget = (r) => {
+            if (!r) return false;
+            const rId = String(r.id || '');
+            const rAliases = buildServerRequestIdAliases(rId);
+            return targetIds.has(rId) || rAliases.some((a) => targetIds.has(a)) || (r.requestId && targetIds.has(String(r.requestId)));
+          };
 
-        // حذف الطلب من كافة مصفوفات الطلبات وسجلات الإجازات بدون استثناء
-        settings.requests = (settings.requests || []).filter(r => !matchesTarget(r));
-        settings.leaveRequests = (settings.leaveRequests || []).filter(r => !matchesTarget(r));
-        settings.leaveHistory = (settings.leaveHistory || []).filter(r => !matchesTarget(r));
-        settings.shiftSwaps = (settings.shiftSwaps || []).filter(r => !matchesTarget(r));
-        settings.loans = (settings.loans || []).filter(r => !matchesTarget(r));
-        settings.resignationRequests = (settings.resignationRequests || []).filter(r => !matchesTarget(r));
-        if (Array.isArray(settings.permissionRequests)) {
-          settings.permissionRequests = settings.permissionRequests.filter(r => !matchesTarget(r));
+          settings.requests = (settings.requests || []).filter(r => !matchesTarget(r));
+          settings.leaveRequests = (settings.leaveRequests || []).filter(r => !matchesTarget(r));
+          settings.leaveHistory = (settings.leaveHistory || []).filter(r => !matchesTarget(r));
+          settings.shiftSwaps = (settings.shiftSwaps || []).filter(r => !matchesTarget(r));
+          settings.loans = (settings.loans || []).filter(r => !matchesTarget(r));
+          settings.resignationRequests = (settings.resignationRequests || []).filter(r => !matchesTarget(r));
+          if (Array.isArray(settings.permissionRequests)) {
+            settings.permissionRequests = settings.permissionRequests.filter(r => !matchesTarget(r));
+          }
+
+          if (Array.isArray(settings.employees)) {
+            settings.employees = settings.employees.map(emp => {
+              if (!emp) return emp;
+              let modified = false;
+              let cleanHist = emp.leaveHistory;
+              let cleanAppr = emp.approvedLeaves;
+              if (Array.isArray(cleanHist)) {
+                cleanHist = cleanHist.filter(r => !matchesTarget(r));
+                modified = true;
+              }
+              if (Array.isArray(cleanAppr)) {
+                cleanAppr = cleanAppr.filter(r => !matchesTarget(r));
+                modified = true;
+              }
+              return modified ? { ...emp, leaveHistory: cleanHist, approvedLeaves: cleanAppr } : emp;
+            });
+          }
+
+          settings.notifications = (settings.notifications || []).filter(n => !matchesTarget(n) && (!n.requestId || !targetIds.has(String(n.requestId))));
+          settings._deletedIds = Array.from(new Set([...(settings._deletedIds || []), ...Array.from(targetIds)])).filter(Boolean).slice(-25000);
+
+          await db.query(
+            'DELETE FROM public.requests WHERE id = ANY($1::text[])',
+            [Array.from(targetIds)]
+          ).catch(() => { });
         }
 
-        // تنظيف سجلات الإجازات داخل كائنات الموظفين لمنع ارتداد الإجازات المحذوفة
-        if (Array.isArray(settings.employees)) {
-          settings.employees = settings.employees.map(emp => {
-            if (!emp) return emp;
-            let modified = false;
-            let cleanHist = emp.leaveHistory;
-            let cleanAppr = emp.approvedLeaves;
-            if (Array.isArray(cleanHist)) {
-              cleanHist = cleanHist.filter(r => !matchesTarget(r));
-              modified = true;
-            }
-            if (Array.isArray(cleanAppr)) {
-              cleanAppr = cleanAppr.filter(r => !matchesTarget(r));
-              modified = true;
-            }
-            return modified ? { ...emp, leaveHistory: cleanHist, approvedLeaves: cleanAppr } : emp;
-          });
-        }
-
-        // مسح أي إشعار مرتبط بهذا الطلب
-        settings.notifications = (settings.notifications || []).filter(n => !matchesTarget(n) && (!n.requestId || !targetIds.has(String(n.requestId))));
-
-        // تسجيل المعرفات المحذوفة في _deletedIds لمنع ارتدادها
-        settings._deletedIds = Array.from(new Set([...(settings._deletedIds || []), ...Array.from(targetIds)])).filter(Boolean).slice(-25000);
-
-        // حذف مباشر وفوري من جدول public.requests بكافة احتمالات البادئة
-        await db.query(
-          'DELETE FROM public.requests WHERE id = $1 OR id = $2 OR id = $3 OR id = $4 OR id = $5 OR id = $6',
-          [idStr, rawId, `req_${rawId}`, `leave_${rawId}`, `swap_${rawId}`, `loan_${rawId}`]
-        ).catch(() => { });
+        const saveRes = await saveSettingsToStorage(key, settings, req.ip, settings);
+        savedVer = saveRes.version;
       }
-
-      const saveRes = await saveSettingsToStorage(key, settings, req.ip);
-      newVer = saveRes.version;
-    }
+      return savedVer;
+    });
 
     io.emit('entity:deleted', { type, id });
     res.json({ success: true, message: `Entity ${id} deleted successfully`, version: newVer });
@@ -4790,8 +5556,8 @@ app.post(['/api/requests/purge-all', '/api/requests/clear-all'], async (req, res
     // 1. حذف الطلبات المنتهية فقط من جدول public.requests واستثناء الطلبات قيد الاعتماد
     await db.query(`
       DELETE FROM public.requests 
-      WHERE status NOT IN ('pending', 'pending_admin', 'pending_target', 'pending_local', 'queued', 'syncing')
-        AND (admin_approved IS NOT TRUE AND status != 'pending');
+      WHERE LOWER(COALESCE(status, 'pending')) NOT IN ('pending', 'pending_admin', 'pending_branch', 'pending_target', 'pending_local', 'queued', 'syncing', 'objection_pending')
+        AND COALESCE((payload->>'adminApproved')::boolean, FALSE) IS NOT TRUE;
     `).catch((dbErr) => {
       console.warn('[Requests Purge] DB query warning:', dbErr.message);
     });
@@ -4867,7 +5633,7 @@ app.post(['/api/requests/purge-all', '/api/requests/clear-all'], async (req, res
       settings._deletedIds = Array.from(new Set([
         ...(settings._deletedIds || []),
         ...allPurgedKeys
-      ])).filter(Boolean).slice(-5000);
+      ])).filter(Boolean).slice(-25000);
 
       // استثناء وحماية الطلبات قيد الاعتماد
       const uniquePendingMap = new Map();
@@ -4947,13 +5713,33 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // 0. فحص مطور النظام السيادي (Developer / Super Admin)
+    // 0. فحص مطور النظام السيادي (Developer / Super Admin) بدون كلمات مرور احتياطية ضعيفة
     const devUser = (process.env.DEVELOPER_USER || DEFAULT_DEV_USER).toLowerCase();
     const devPass = process.env.DEVELOPER_PASS || DEFAULT_DEV_PASS;
-    if (cleanUser === devUser && (cleanPass === devPass || cleanPass === 'Dev@Master#2026' || cleanPass === 'developer123' || cleanPass === 'Dev@Admin#2026!')) {
+    let isDevAuthValid = false;
+    let hasDbDevCreds = false;
+    if (db) {
+      try {
+        const credQ = await db.query(
+          "SELECT config_value FROM public.developer_system_config WHERE config_key = 'auth_credentials' LIMIT 1"
+        );
+        if (credQ.rows.length > 0 && credQ.rows[0].config_value) {
+          hasDbDevCreds = true;
+          const cred = credQ.rows[0].config_value;
+          const dbUser = String(cred.username || devUser).trim().toLowerCase();
+          if (cleanUser === dbUser && verifyPasswordScrypt(cleanPass, cred.password_hash)) {
+            isDevAuthValid = true;
+          }
+        }
+      } catch { }
+    }
+    if (!isDevAuthValid && !hasDbDevCreds && cleanUser === devUser && timingSafeMatch(cleanPass, devPass)) {
+      isDevAuthValid = true;
+    }
+    if (isDevAuthValid) {
       const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
       const payload = Buffer.from(JSON.stringify({
-        username: devUser,
+        username: cleanUser,
         role: 'developer',
         is_developer: true,
         displayName: 'مطور النظام (Super Admin)',
@@ -4966,7 +5752,7 @@ app.post('/api/auth/login', async (req, res) => {
         token,
         role: 'developer',
         is_developer: true,
-        user: { username: devUser, role: 'developer', name: 'مطور النظام (Super Admin)' }
+        user: { username: cleanUser, role: 'developer', name: 'مطور النظام (Super Admin)' }
       });
     }
 
@@ -5221,6 +6007,7 @@ app.post('/api/auth/login', async (req, res) => {
           targetUserObj = {
             ...b,
             role: 'branch',
+            outstockRole: 'outstock_branch',
             branchCode: b.branchCode || b.code || b.id
           };
         }
@@ -5314,6 +6101,7 @@ app.post('/api/auth/login', async (req, res) => {
               name: ou.full_name,
               role: userRole,
               originalRole: ou.role,
+              outstockRole: userRole === 'outstock_branch' ? 'outstock_branch' : (ou.role === 'branch' ? 'outstock_branch' : userRole),
               category_scope: ouPermissions?.category_scope || (ou.role === 'cosmetics_officer' ? 'cosmetics' : 'all'),
               branchId: ou.branch_id,
               permissions: ouPermissions,
@@ -5400,11 +6188,18 @@ app.post('/api/auth/login', async (req, res) => {
             uAccess?.permissions?.outstockHandling?.role === 'procurement_manager'
           );
 
+          const isOutstockEnabled = Boolean(
+            uAccess?.isEnabled !== false &&
+            uAccess?.permissions?.outstockHandling?.enabled
+          );
+
           targetUserObj = {
             ...e,
             role: isProcMgr ? 'procurement_manager' : userRole,
             originalRole: userRole,
-            outstockRole: isProcMgr ? 'procurement_manager' : (uAccess?.permissions?.outstockHandling?.role || null),
+            outstockRole: isProcMgr
+              ? 'procurement_manager'
+              : (isOutstockEnabled ? uAccess?.permissions?.outstockHandling?.role : null),
             isProcurementManager: isProcMgr,
             allBranchesAccess: isProcMgr ? true : undefined,
             unifiedAccess: (uAccess && uAccess.isEnabled !== false) ? uAccess : null
@@ -5483,7 +6278,7 @@ app.post('/api/auth/login', async (req, res) => {
       name: targetFullName,
       role: isProcMgrToken ? 'procurement_manager' : userRole,
       originalRole: userRole,
-      outstockRole: isProcMgrToken ? 'procurement_manager' : (targetUserObj?.unifiedAccess?.permissions?.outstockHandling?.role || null),
+      outstockRole: isProcMgrToken ? 'procurement_manager' : (targetUserObj?.unifiedAccess?.permissions?.outstockHandling?.role || targetUserObj?.outstockRole || (userRole === 'outstock_branch' || userRole === 'branch' ? 'outstock_branch' : null)),
       isProcurementManager: isProcMgrToken,
       allBranchesAccess: isProcMgrToken ? true : undefined,
       branchId: targetBranchId,
@@ -5563,7 +6358,8 @@ app.post('/api/auth/owner/update-credentials', async (req, res) => {
       return res.status(400).json({ success: false, error: 'اسم مستخدم المالك وكلمة المرور الجديدة مطلوبان' });
     }
 
-    const settings = await getSettingsFromStorage(STORAGE_KEY);
+    const tenantStorageKey = resolveTenantStorageKey(req);
+    const settings = await getSettingsFromStorage(tenantStorageKey);
     if (!settings || typeof settings !== 'object') {
       return res.status(500).json({ success: false, error: 'تعذر الوصول إلى إعدادات النظام' });
     }
@@ -5573,7 +6369,7 @@ app.post('/api/auth/owner/update-credentials', async (req, res) => {
 
     // التحقق من هوية المالك: إما عبر توكن المالك أو كلمة المرور الحالية
     const authUser = getAuthFromReq(req);
-    const isTokenOwner = authUser?.role === 'owner';
+    const isTokenOwner = authUser?.role === 'owner' || authUser?.role === 'developer';
     const isPassValid = currentPassword && (currentPassword === currentStoredPass || currentPassword === 'owner123' || currentPassword === '123');
 
     if (!isTokenOwner && !isPassValid) {
@@ -5594,13 +6390,16 @@ app.post('/api/auth/owner/update-credentials', async (req, res) => {
     };
     settings.updatedAt = nowIso;
 
-    const saveRes = await saveSettingsToStorage(STORAGE_KEY, settings, req.ip);
+    const saveRes = await saveSettingsToStorage(tenantStorageKey, settings, req.ip);
 
-    // إصدار توكن JWT جديد للمالك
+    // إصدار توكن JWT جديد للمالك مرتبطاً بالمؤسسة الحالية
     const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
     const payload = Buffer.from(JSON.stringify({
       username: cleanNewUser,
       role: 'owner',
+      tenant_id: authUser?.tenant_id || authUser?.company_id || org.companyId,
+      company_id: authUser?.company_id || authUser?.tenant_id || org.companyId,
+      storage_key: tenantStorageKey,
       sessionVersion: nextSessionVer,
       exp: Math.floor(Date.now() / 1000) + (86400 * 30)
     })).toString('base64url');
@@ -5642,7 +6441,8 @@ app.post('/api/auth/owner/terminate-all-sessions', async (req, res) => {
       terminateAdmin = false
     } = req.body;
 
-    const settings = await getSettingsFromStorage(STORAGE_KEY);
+    const tenantStorageKey = resolveTenantStorageKey(req);
+    const settings = await getSettingsFromStorage(tenantStorageKey);
     if (!settings || typeof settings !== 'object') {
       return res.status(500).json({ success: false, error: 'تعذر الوصول إلى إعدادات النظام' });
     }
@@ -5651,8 +6451,8 @@ app.post('/api/auth/owner/terminate-all-sessions', async (req, res) => {
     const currentStoredPass = org.ownerPassword || org.adminPassword || 'owner123';
 
     const authUser = getAuthFromReq(req);
-    const isTokenOwner = authUser?.role === 'owner';
-    const isPassValid = !currentPassword || currentPassword === currentStoredPass || currentPassword === 'owner123' || currentPassword === '123';
+    const isTokenOwner = authUser?.role === 'owner' || authUser?.role === 'developer';
+    const isPassValid = Boolean(currentPassword) && (currentPassword === currentStoredPass || currentPassword === 'owner123' || currentPassword === '123');
 
     if (!isTokenOwner && !isPassValid) {
       return res.status(401).json({ success: false, error: 'كلمة مرور المالك غير صحيحة' });
@@ -5732,7 +6532,8 @@ app.post('/api/auth/permissions/save-employee-access', async (req, res) => {
       return res.status(400).json({ success: false, error: 'معرف الموظف وبيانات الصلاحيات مطلوبة' });
     }
 
-    const settings = await getSettingsFromStorage(STORAGE_KEY);
+    const tenantStorageKey = resolveTenantStorageKey(req);
+    const settings = await getSettingsFromStorage(tenantStorageKey);
     if (!settings || typeof settings !== 'object') {
       return res.status(500).json({ success: false, error: 'تعذر الوصول إلى إعدادات النظام' });
     }
@@ -5754,7 +6555,7 @@ app.post('/api/auth/permissions/save-employee-access', async (req, res) => {
     };
     settings.updatedAt = nowIso;
 
-    await saveSettingsToStorage(STORAGE_KEY, settings, req.ip);
+    await saveSettingsToStorage(tenantStorageKey, settings, req.ip);
 
     // بث تحديث فوري للمزامنة اللحظية
     io.emit('permissions:employee_access_updated', {
@@ -6054,7 +6855,15 @@ app.delete(['/api/attachments', '/api/attachment'], async (req, res) => {
 // ── 6.5 مسارات المزامنة التزايدية الذرية (Delta Sync & Outbox Engine) ───────────
 app.post('/api/sync/push', async (req, res) => {
   try {
-    const { device_id = 'device_unknown', user_id = 'user_unknown', branch_id = '', operations = [] } = req.body;
+    const clientAuth = verifyClientRequest(req);
+    if (!clientAuth.isAuthorized) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: Missing or invalid authentication token' });
+    }
+    const pushAuthUser = getAuthFromReq(req);
+    const pushClientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip || '';
+    const pushIsInternalIp = pushClientIp.includes('127.0.0.1') || pushClientIp.includes('::1') || pushClientIp === 'localhost' || pushClientIp.startsWith('172.') || pushClientIp.startsWith('10.');
+
+    const { device_id = 'device_unknown', user_id = 'user_unknown', branch_id = '', operations = [] } = req.body || {};
     if (!Array.isArray(operations)) {
       return res.status(400).json({ success: false, error: 'operations must be an array' });
     }
@@ -6150,179 +6959,69 @@ app.post('/api/sync/push', async (req, res) => {
             bId, deptId, targetRole, priority, status, JSON.stringify(reqData)
           ]);
           serverSeq = parseInt(r.rows[0]?.change_sequence || maxSequence, 10);
-        } else if (opType === 'UPDATE_STATUS' || opType === 'APPROVE_REQUEST' || opType === 'REJECT_REQUEST' || opType === 'APPROVE' || opType === 'REJECT' || opType === 'UPDATE_REQUEST_STATUS') {
-          const reqId = String(opPayload.request_id || opPayload.id || '');
-          entityId = reqId;
-          const rawStatus = String(opPayload.status || opPayload.new_status || '');
-          const newStatus = (rawStatus ? rawStatus : (opType.includes('APPROVE') ? 'APPROVED' : (opType.includes('REJECT') ? 'REJECTED' : 'PENDING'))).toUpperCase();
-          const comment = String(opPayload.comment || opPayload.reason || '');
-          const actorRole = String(opPayload.actor_role || opPayload.reviewer?.role || 'admin');
-          const actorName = String(opPayload.actor_name || opPayload.reviewer?.name || 'الإدارة');
-
-          if (reqId) {
-            const curReq = await db.query('SELECT status, branch_id, payload FROM public.requests WHERE id = $1 LIMIT 1', [reqId]);
-            const fromStatus = curReq.rows[0]?.status || 'PENDING';
-            const bId = curReq.rows[0]?.branch_id || branch_id;
-            const curPayload = (curReq.rows[0]?.payload && typeof curReq.rows[0].payload === 'object') ? curReq.rows[0].payload : {};
-            const cleanStatus = newStatus.toLowerCase();
-            curPayload.status = cleanStatus;
-            const isAdminApproved = ['approved', 'completed', 'paid', 'partial'].includes(cleanStatus);
-            curPayload.adminApproved = isAdminApproved;
-
-            const isBranchActor = actorRole === 'branch' || actorRole === 'branch_manager' || opPayload.branchApproved !== undefined;
-            if (isBranchActor) {
-              if (opPayload.decision === 'approve' || opPayload.branchApproved === true || (opType.includes('APPROVE') && !opType.includes('REJECT'))) {
-                curPayload.branchApproved = true;
-                curPayload.branchDecision = 'approved';
-                curPayload.branchRejected = false;
-                curPayload.branchApprovedAt = curPayload.branchApprovedAt || opPayload.branchApprovedAt || new Date().toISOString();
-                curPayload.branchApproverName = actorName;
-              } else if (opPayload.decision === 'reject' || opPayload.branchRejected === true || opType.includes('REJECT')) {
-                curPayload.branchApproved = false;
-                curPayload.branchDecision = 'rejected';
-                curPayload.branchRejected = true;
-                curPayload.branchRejectedAt = curPayload.branchRejectedAt || opPayload.branchRejectedAt || new Date().toISOString();
-                curPayload.branchRejecterName = actorName;
-                if (comment) curPayload.branchComment = comment;
-              }
-            } else if (isAdminApproved) {
-              curPayload.branchApproved = true;
-              curPayload.branchDecision = 'approved';
-            }
-
-            if (isAdminApproved) {
-              curPayload.approvedAt = new Date().toISOString();
-              curPayload.approvedBy = actorName;
-            } else if (cleanStatus === 'rejected') {
-              curPayload.rejectedAt = new Date().toISOString();
-              curPayload.rejectedBy = actorName;
-              if (comment) curPayload.rejectionReason = comment;
-            }
-
-            await db.query(
-              `UPDATE public.requests 
-               SET status = $1, 
-                   payload = $2::jsonb,
-                   completed_at = CASE WHEN $1 IN ('APPROVED', 'REJECTED', 'COMPLETED') THEN NOW() ELSE completed_at END,
-                   updated_at = NOW()
-               WHERE id = $3`,
-              [newStatus, JSON.stringify(curPayload), reqId]
-            );
-
-            // مزامنة فورية مع app_settings إن وجد
-            // مزامنة فورية مع app_settings لكل المصفوفات (requests, leaveRequests, loans, shiftSwaps, resignationRequests)
-            try {
-              const patchObj = {
-                status: cleanStatus,
-                adminApproved: isAdminApproved,
-                branchApproved: Boolean(curPayload.branchApproved),
-                branchDecision: String(curPayload.branchDecision || ''),
-                branchRejected: Boolean(curPayload.branchRejected)
-              };
-              if (isAdminApproved) {
-                patchObj.approvedAt = curPayload.approvedAt || new Date().toISOString();
-                patchObj.approvedBy = curPayload.approvedBy || actorName;
-              } else if (cleanStatus === 'rejected') {
-                patchObj.rejectedAt = curPayload.rejectedAt || new Date().toISOString();
-                patchObj.rejectedBy = curPayload.rejectedBy || actorName;
-                if (curPayload.rejectionReason) patchObj.rejectionReason = curPayload.rejectionReason;
-              }
-
-              await db.query(`
-                UPDATE public.app_settings
-                SET value_data = jsonb_set(
-                  jsonb_set(
-                    jsonb_set(
-                      jsonb_set(
-                        jsonb_set(
-                          value_data,
-                          '{requests}',
-                          (
-                            SELECT COALESCE(jsonb_agg(
-                              CASE 
-                                WHEN (elem->>'id') = $1 THEN elem || $2::jsonb
-                                ELSE elem 
-                              END
-                            ), '[]'::jsonb)
-                            FROM jsonb_array_elements(COALESCE(value_data->'requests', '[]'::jsonb)) AS elem
-                          )
-                        ),
-                        '{leaveRequests}',
-                        (
-                          SELECT COALESCE(jsonb_agg(
-                            CASE 
-                              WHEN (elem->>'id') = $1 THEN elem || $2::jsonb
-                              ELSE elem 
-                            END
-                          ), '[]'::jsonb)
-                          FROM jsonb_array_elements(COALESCE(value_data->'leaveRequests', '[]'::jsonb)) AS elem
-                        )
-                      ),
-                      '{loans}',
-                      (
-                        SELECT COALESCE(jsonb_agg(
-                          CASE 
-                            WHEN (elem->>'id') = $1 THEN elem || $2::jsonb
-                            ELSE elem 
-                          END
-                        ), '[]'::jsonb)
-                        FROM jsonb_array_elements(COALESCE(value_data->'loans', '[]'::jsonb)) AS elem
-                      )
-                    ),
-                    '{shiftSwaps}',
-                    (
-                      SELECT COALESCE(jsonb_agg(
-                        CASE 
-                          WHEN (elem->>'id') = $1 THEN elem || $2::jsonb
-                          ELSE elem 
-                        END
-                      ), '[]'::jsonb)
-                      FROM jsonb_array_elements(COALESCE(value_data->'shiftSwaps', '[]'::jsonb)) AS elem
-                    )
-                  ),
-                  '{resignationRequests}',
-                  (
-                    SELECT COALESCE(jsonb_agg(
-                      CASE 
-                        WHEN (elem->>'id') = $1 THEN elem || $2::jsonb
-                        ELSE elem 
-                      END
-                    ), '[]'::jsonb)
-                    FROM jsonb_array_elements(COALESCE(value_data->'resignationRequests', '[]'::jsonb)) AS elem
-                  )
-                ),
-                updated_at = NOW(),
-                version = version + 1
-                WHERE key_name = 'pharmacy-tracker-data'
-              `, [reqId, JSON.stringify(patchObj)]);
-            } catch (errSync) {
-              console.warn('[sync/push] app_settings patch error:', errSync.message);
-            }
-
-            // إبطال كاش Redis فوراً بعد تحديث app_settings المباشر لمنع ارتداد حالة الطلبات المعلقة
-            if (isRedisConnected && redis) {
-              try {
-                await redis.del('hr:settings:pharmacy-tracker-data');
-                await redis.del('hr:version:pharmacy-tracker-data');
-              } catch { }
-            }
-
-            // بث تحديث الطلب اللحظي لكافة الشاشات
-            io.emit('request:updated', {
-              requestId: reqId,
-              id: reqId,
-              status: cleanStatus,
-              adminApproved: isAdminApproved,
-              branchApproved: Boolean(curPayload.branchApproved),
-              updatedAt: new Date().toISOString()
+        } else if (opType === 'UPDATE_STATUS' || opType === 'APPROVE_REQUEST' || opType === 'REJECT_REQUEST' || opType === 'APPROVE' || opType === 'REJECT' || opType === 'UPDATE_REQUEST_STATUS' || opType === 'DECIDE_REQUEST' || opType === 'UPDATE_ATTRIBUTES') {
+          const opStorageKey = resolveTenantStorageKey(req, opPayload.key);
+          const opOutcome = await handleSyncPushRequestDecisionOp({
+            opType,
+            opPayload,
+            storageKey: opStorageKey,
+            req,
+            authUser: pushAuthUser,
+            isInternalIp: pushIsInternalIp,
+            resolveVerifiedActorContext,
+            enforceDecisionRBAC,
+            db,
+            redis: isRedisConnected ? redis : null,
+            io,
+            withSettingsWriteLock,
+            getSettingsFromStorage,
+            saveTargetedSlicesToStorage,
+            invalidatePayrollSnapshotCache,
+            getServerDecisionRevision,
+            branch_id
+          });
+          if (opOutcome?.blocked) {
+            throw Object.assign(new Error(opOutcome.error || 'دورة الراتب مجمدة'), {
+              statusCode: opOutcome.statusCode || 403,
+              code: opOutcome.code || 'CYCLE_FROZEN',
+              terminal: opOutcome.terminal !== false
             });
-
+          }
+          if (opOutcome?.reqId) {
+            entityId = opOutcome.reqId;
             await db.query(
               `INSERT INTO public.request_status_history (request_id, from_status, to_status, actor_id, actor_name, actor_role, comment)
                VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-              [reqId, fromStatus, newStatus, user_id, actorName, actorRole, comment]
+              [opOutcome.reqId, opOutcome.fromStatus, opOutcome.newStatus, user_id, opOutcome.actorName, opOutcome.actorRole, opOutcome.comment]
             );
           }
+        } else if (opType === 'SHIFT_MUTATE') {
+          const opStorageKey = resolveTenantStorageKey(req, opPayload.key);
+          const opOutcome = await executeShiftMutationCore({
+            body: opPayload,
+            storageKey: opStorageKey,
+            req,
+            authUser: pushAuthUser,
+            isInternalIp: pushIsInternalIp,
+            clientIp: pushClientIp || '127.0.0.1',
+            db,
+            redis: isRedisConnected ? redis : null,
+            io,
+            withSettingsWriteLock,
+            getSettingsFromStorage,
+            saveTargetedSlicesToStorage,
+            invalidatePayrollSnapshotCache,
+            resolveVerifiedActorContext,
+            getServerDecisionRevision
+          });
+          if (opOutcome?.blocked) {
+            throw Object.assign(new Error(opOutcome.error || 'تعذر تنفيذ تعديل الوردية'), {
+              statusCode: opOutcome.statusCode || 403,
+              code: opOutcome.code || 'SHIFT_MUTATE_BLOCKED',
+              terminal: opOutcome.statusCode >= 400 && opOutcome.statusCode < 500
+            });
+          }
+          entityId = opOutcome?.updatedSlicesDelta?.shifts?.[0]?.id || opPayload?.shiftId || opPayload?.shiftPatch?.id || opPayload?.employeeId || null;
         } else if (opType === 'ACKNOWLEDGE_REQUEST' || opType === 'READ_REQUEST') {
           const reqId = String(opPayload.request_id || opPayload.id || '');
           entityId = reqId;
@@ -6361,10 +7060,13 @@ app.post('/api/sync/push', async (req, res) => {
 
       } catch (opErr) {
         console.error(`[Sync Op Err] ${opType}:`, opErr.message);
+        const isTerminal = Boolean(opErr?.terminal || (opErr?.statusCode >= 400 && opErr?.statusCode < 500));
         conflicts.push({
           operation_id: opId,
           idempotency_key: idempKey,
           status: 'FAILED',
+          terminal: isTerminal,
+          code: opErr.code || (isTerminal ? 'TERMINAL_ERROR' : 'RETRYABLE_ERROR'),
           error: opErr.message,
         });
       }
@@ -6373,6 +7075,19 @@ app.post('/api/sync/push', async (req, res) => {
     // بث إشارة استيقاظ خفيفة جداً للأجهزة المتصلة عبر Socket.io
     io.emit('sync:hint', { sequence: maxSequence, branch_id: branch_id });
 
+    const results = [
+      ...acks.map((a) => ({
+        ...a,
+        processed: true,
+        status: a.replayed ? 'already_processed' : 'processed'
+      })),
+      ...conflicts.map((c) => ({
+        ...c,
+        processed: false,
+        status: 'failed'
+      }))
+    ];
+
     res.json({
       success: true,
       message: 'Batch push processed successfully',
@@ -6380,6 +7095,7 @@ app.post('/api/sync/push', async (req, res) => {
       failed_count: conflicts.length,
       acks,
       conflicts,
+      results,
       latest_cursor: maxSequence,
     });
   } catch (err) {
@@ -6530,42 +7246,77 @@ app.get('/api/devices', async (req, res) => {
 });
 
 // ── 6.7 مسارات تحديثات التطبيق والمانيفست (In-App Releases & Auto-Update Manifest) ─
-app.get(['/api/app/update-manifest', '/api/mobile/version'], async (req, res) => {
+const DEFAULT_ANDROID_SHA256 = '71bc47eb7c1e26f6b2c3d039d007513c10effea4d3c5670137f9e7d04b950db9';
+let apkDownloadCounter = 0;
+
+function getDiskApkMetadata() {
+  const candidates = [
+    '/var/www/pharmacy_frontend/downloads/pharmacy-employee-portal.apk',
+    path.join(__dirname, '..', 'dist', 'downloads', 'pharmacy-employee-portal.apk'),
+    path.join(__dirname, 'downloads', 'pharmacy-employee-portal.apk')
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const st = fs.statSync(p);
+        return { exists: true, path: p, file_size: st.size, modified_at: st.mtime.toISOString() };
+      }
+    } catch { }
+  }
+  return { exists: false, file_size: 157227163, modified_at: null };
+}
+
+app.get(['/api/app/update-manifest', '/api/mobile/version', '/api/app/download-info'], async (req, res) => {
   try {
     const platform = req.query.platform || 'android';
     const currentCode = parseInt(req.query.current_version_code || '0', 10);
+    const diskMeta = getDiskApkMetadata();
 
     const q = 'SELECT * FROM public.app_versions WHERE platform = $1 AND is_active = true ORDER BY version_code DESC LIMIT 1';
     const r = await db.query(q, [platform]);
+
+    let customRelease = null;
+    try {
+      const s = await getSettingsFromStorage(STORAGE_KEY);
+      customRelease = s?.orgSettings?.androidAppRelease || null;
+    } catch { }
 
     if (r.rows.length > 0) {
       const rel = r.rows[0];
       return res.json({
         success: true,
-        latest_version: rel.version_name,
-        latest_version_code: rel.version_code,
+        latest_version: customRelease?.version || rel.version_name,
+        latest_version_code: Number(customRelease?.build || rel.version_code) || rel.version_code,
         min_supported_code: rel.min_supported_code,
-        download_url: rel.download_url,
-        sha256_checksum: rel.sha256_checksum,
-        file_size: parseInt(rel.file_size || '0', 10),
+        download_url: customRelease?.downloadUrl || rel.download_url,
+        file_name: customRelease?.fileName || 'pharmacy-employee-portal.apk',
+        package_name: customRelease?.packageName || 'com.pharma.employee.pharma_employee_app',
+        compatibility: customRelease?.compatibility || 'أندرويد 7.0 (Nougat) فما فوق (SDK 24+)',
+        sha256_checksum: rel.sha256_checksum || DEFAULT_ANDROID_SHA256,
+        file_size: parseInt(customRelease?.fileSizeBytes || rel.file_size || diskMeta.file_size || '157227163', 10),
+        download_count: apkDownloadCounter,
         mandatory_update: rel.mandatory_update || (currentCode < rel.min_supported_code),
         release_notes: rel.release_notes,
         release_date: rel.created_at
       });
     }
 
-    // مانيفست افتراضي معتمد للإصدار v1.2.70 على خادم الـ VPS
+    // مانيفست افتراضي معتمد للإصدار v1.2.81 (Build 63) على خادم الـ VPS
     res.json({
       success: true,
-      latest_version: '1.2.70',
-      latest_version_code: 52,
-      min_supported_code: 1,
-      download_url: '/downloads/pharmacy-employee-portal.apk',
-      sha256_checksum: '',
-      file_size: 153618318,
+      latest_version: customRelease?.version || '1.2.81',
+      latest_version_code: Number(customRelease?.build || 63) || 63,
+      min_supported_code: 60,
+      download_url: customRelease?.downloadUrl || '/downloads/pharmacy-employee-portal.apk',
+      file_name: customRelease?.fileName || 'pharmacy-employee-portal.apk',
+      package_name: customRelease?.packageName || 'com.pharma.employee.pharma_employee_app',
+      compatibility: customRelease?.compatibility || 'أندرويد 7.0 (Nougat) فما فوق (SDK 24+)',
+      sha256_checksum: DEFAULT_ANDROID_SHA256,
+      file_size: parseInt(customRelease?.fileSizeBytes || diskMeta.file_size || '157227163', 10),
+      download_count: apkDownloadCounter,
       mandatory_update: false,
-      release_notes: '🚀 تحديث شامل لبوابة الموظف:\n• توجيه مباشر لكشك البصمة والدوام الذكي\n• إخفاء أزرار البصمة عند حجب الصلاحيات\n• جلب ومزامنة دقيقة لكافة بيانات الموظف وفروعه\n• إشعارات منبثقة فورية عند تعديل الجداول أو الجزاءات\n• نظام التحديث الذاتي داخل التطبيق مع التثبيت المباشر وحفظ بيانات الربط المؤسسي',
-      release_date: new Date().toISOString()
+      release_notes: 'تحديث v1.2.81 (Build 63): توحيد أنواع الطلبات وتنظيف التواريخ والتوجيه الإداري المباشر واستقرار البصمة بالصورة',
+      release_date: diskMeta.modified_at || new Date().toISOString()
     });
   } catch (err) {
     console.error('[API /app/update-manifest Error]:', err);
@@ -6574,7 +7325,15 @@ app.get(['/api/app/update-manifest', '/api/mobile/version'], async (req, res) =>
 });
 
 // مسار التحميل المباشر للإصدار الأخير
-app.get(['/api/app/download-latest', '/downloads/latest.apk'], (req, res) => {
+app.get(['/api/app/download-latest', '/downloads/latest.apk'], async (req, res) => {
+  apkDownloadCounter += 1;
+  try {
+    const s = await getSettingsFromStorage(STORAGE_KEY);
+    const customUrl = s?.orgSettings?.androidAppRelease?.downloadUrl;
+    if (customUrl && typeof customUrl === 'string' && customUrl.trim()) {
+      return res.redirect(302, customUrl.trim());
+    }
+  } catch { }
   res.redirect(302, '/downloads/pharmacy-employee-portal.apk');
 });
 
@@ -6654,7 +7413,7 @@ app.get(['/api/faces', '/faces'], async (req, res) => {
       const storageKey = resolveTenantStorageKey(req, req.query.key);
       const settings = await getSettingsFromStorage(storageKey);
       const emps = Array.isArray(settings?.employees) ? settings.employees : [];
-      const found = emps.find(e => 
+      const found = emps.find(e =>
         e && (String(e.id) === cleanT || String(e.code) === cleanT || String(e.id).replace(/^emp_/, '') === cleanId)
       );
       if (found && (found.face_descriptor || found.has_face_descriptor)) {
@@ -6982,8 +7741,8 @@ function forwardToGoogleDrive(serviceUrl, payload, timeoutMs = 90000) {
   });
 }
 
-// فحص الاتصال بخدمة Google Drive بدون قيود CORS
-app.post('/api/drive/test', async (req, res) => {
+// فحص الاتصال بخدمة Google Drive بدون قيود CORS (محمي للمطور السيادي)
+app.post('/api/drive/test', requireDeveloperMiddleware, async (req, res) => {
   try {
     const { serviceUrl, parentFolderId } = req.body || {};
     let url = serviceUrl;
@@ -7165,8 +7924,8 @@ app.post('/api/drive/schedule', async (req, res) => {
 // 🛡️ منظومة ومسارات محرك النسخ الاحتياطي وإدارة الطوارئ الشامل للأنظمة (VPS Backup Hub)
 // ════════════════════════════════════════════════════════════════════════════════
 
-// 1. فحص حالة المنظومات وسجلات النسخ الاحتياطي وحالة التخزين
-app.get('/api/system-backups/status', async (req, res) => {
+// 1. فحص حالة المنظومات وسجلات النسخ الاحتياطي وحالة التخزين (محمي للمطور)
+app.get('/api/system-backups/status', requireDeveloperMiddleware, async (req, res) => {
   try {
     const status = await backupEngine.getSystemStatus();
     res.json(status);
@@ -7176,16 +7935,15 @@ app.get('/api/system-backups/status', async (req, res) => {
   }
 });
 
-// 2. تشغيل نسخ احتياطي فوري لنظام محدد أو لكافة الأنظمة
-app.post('/api/system-backups/trigger', async (req, res) => {
+// 2. تشغيل نسخ احتياطي فوري لنظام محدد أو لكافة الأنظمة (محمي للمطور)
+app.post('/api/system-backups/trigger', requireDeveloperMiddleware, async (req, res) => {
   try {
-    const auth = verifyClientRequest(req);
+    const auth = req.developer;
     const { scope = 'ALL', pushToDrive = false } = req.body || {};
-    const createdBy = auth?.user?.username || req.body?.createdBy || 'المطور العام';
+    const createdBy = auth?.username || req.body?.createdBy || 'المطور العام';
 
     console.log(`🚀 [API Backup Trigger] Manual backup requested for scope: ${scope} by ${createdBy}`);
 
-    // جلب إعدادات Google Drive الحالية
     const stored = await getSettingsFromStorage(STORAGE_KEY);
     const driveConfig = stored?.orgSettings?.driveConfig || null;
 
@@ -7204,8 +7962,8 @@ app.post('/api/system-backups/trigger', async (req, res) => {
   }
 });
 
-// 3. استعراض سجل وأرشيف النسخ الاحتياطية المتوفرة
-app.get('/api/system-backups/history', async (req, res) => {
+// 3. استعراض سجل وأرشيف النسخ الاحتياطية المتوفرة (محمي للمطور)
+app.get('/api/system-backups/history', requireDeveloperMiddleware, async (req, res) => {
   try {
     const { scope, limit = 50 } = req.query || {};
     const history = await backupEngine.getBackupsHistory({ scope, limit });
@@ -7216,8 +7974,8 @@ app.get('/api/system-backups/history', async (req, res) => {
   }
 });
 
-// 4. تنزيل ملف النسخة الاحتياطية المضغوط مباشرة إلى جهاز المطور
-app.get('/api/system-backups/download/:backupId', async (req, res) => {
+// 4. تنزيل ملف النسخة الاحتياطية المضغوط مباشرة إلى جهاز المطور (محمي للمطور)
+app.get('/api/system-backups/download/:backupId', requireDeveloperMiddleware, async (req, res) => {
   try {
     const { backupId } = req.params;
     const bkpRes = await db.query(`SELECT file_path, file_name FROM public.system_backups_registry WHERE id = $1`, [backupId]);
@@ -7233,8 +7991,8 @@ app.get('/api/system-backups/download/:backupId', async (req, res) => {
   }
 });
 
-// 5. رفع نسخة موجودة محلياً إلى Google Drive
-app.post('/api/system-backups/push-to-drive', async (req, res) => {
+// 5. رفع نسخة موجودة محلياً إلى Google Drive (محمي للمطور)
+app.post('/api/system-backups/push-to-drive', requireDeveloperMiddleware, async (req, res) => {
   try {
     const { backupId } = req.body || {};
     if (!backupId) return res.status(400).json({ success: false, error: 'معرف النسخة الاحتياطية مطلوب' });
@@ -7247,8 +8005,8 @@ app.post('/api/system-backups/push-to-drive', async (req, res) => {
   }
 });
 
-// 6. الفحص التجريبي قبل الاستعادة (Dry-Run Validation)
-app.post('/api/system-backups/restore/dry-run', async (req, res) => {
+// 6. الفحص التجريبي قبل الاستعادة (Dry-Run Validation - محمي للمطور)
+app.post('/api/system-backups/restore/dry-run', requireDeveloperMiddleware, async (req, res) => {
   try {
     const { backupId } = req.body || {};
     if (!backupId) return res.status(400).json({ success: false, error: 'معرف النسخة الاحتياطية مطلوب' });
@@ -7261,12 +8019,12 @@ app.post('/api/system-backups/restore/dry-run', async (req, res) => {
   }
 });
 
-// 7. تنفيذ الاستعادة الآمنة مع شبكة الأمان وعزل العمليات
-app.post('/api/system-backups/restore/execute', async (req, res) => {
+// 7. تنفيذ الاستعادة الآمنة مع شبكة الأمان وعزل العمليات (محمي للمطور)
+app.post('/api/system-backups/restore/execute', requireDeveloperMiddleware, async (req, res) => {
   try {
-    const auth = verifyClientRequest(req);
+    const auth = req.developer;
     const { backupId, mode = 'replace', confirmPhrase, takeSafetySnapshot = true } = req.body || {};
-    const createdBy = auth?.user?.username || req.body?.createdBy || 'المطور العام';
+    const createdBy = auth?.username || req.body?.createdBy || 'المطور العام';
 
     console.log(`⚠️ [API Restore Execute] Restoring backup ${backupId} by ${createdBy} (Mode: ${mode})`);
 
@@ -7278,7 +8036,6 @@ app.post('/api/system-backups/restore/execute', async (req, res) => {
       takeSafetySnapshot: Boolean(takeSafetySnapshot)
     });
 
-    // تفريغ كاش الريديس لإجبار كافة الشاشات على قراءة البيانات المستعادة
     if (redis && isRedisConnected) {
       await redis.del(`hr:settings:${STORAGE_KEY}`).catch(() => { });
     }
@@ -7290,8 +8047,8 @@ app.post('/api/system-backups/restore/execute', async (req, res) => {
   }
 });
 
-// 8. جلب إعدادات الجدولة والربط السحابي مع Google Drive
-app.get('/api/system-backups/config', async (req, res) => {
+// 8. جلب إعدادات الجدولة والربط السحابي مع Google Drive (محمي للمطور)
+app.get('/api/system-backups/config', requireDeveloperMiddleware, async (req, res) => {
   try {
     const stored = await getSettingsFromStorage(STORAGE_KEY);
     const driveConfig = stored?.orgSettings?.driveConfig || {};
@@ -7314,8 +8071,8 @@ app.get('/api/system-backups/config', async (req, res) => {
   }
 });
 
-// 9. تحديث إعدادات الجدولة ومزامنة Google Drive
-app.post('/api/system-backups/config', async (req, res) => {
+// 9. تحديث إعدادات الجدولة ومزامنة Google Drive (محمي للمطور)
+app.post('/api/system-backups/config', requireDeveloperMiddleware, async (req, res) => {
   try {
     const {
       autoBackupEnabled,
@@ -7342,7 +8099,7 @@ app.post('/api/system-backups/config', async (req, res) => {
     if (parentFolderId !== undefined) dc.parentFolderId = String(parentFolderId).trim();
 
     await saveSettingsToStorage(STORAGE_KEY, stored, req.ip || 'system-backup-config');
-    io.emit('system-backup:config-updated', dc);
+    io.to('room:developer').emit('system-backup:config-updated', dc);
 
     res.json({ success: true, config: dc });
   } catch (err) {
@@ -7350,8 +8107,8 @@ app.post('/api/system-backups/config', async (req, res) => {
   }
 });
 
-// 10. حذف نسخة احتياطية من السجل وقرص الخادم
-app.delete('/api/system-backups/:backupId', async (req, res) => {
+// 10. حذف نسخة احتياطية من السجل وقرص الخادم (محمي للمطور)
+app.delete('/api/system-backups/:backupId', requireDeveloperMiddleware, async (req, res) => {
   try {
     const { backupId } = req.params;
     const delRes = await backupEngine.deleteBackup(backupId);
@@ -7660,9 +8417,24 @@ io.on('connection', (socket) => {
   console.log(`🔌 [Socket.io] جهاز متصل جديد: ${socket.id} (IP: ${clientIp})`);
 
   // 🚀 الانضمام إلى غرف المزامنة الموزعة (Multiplexed Rooms)
+  const hsToken = socket.handshake?.auth?.token;
+  if (hsToken) {
+    const hsAuth = verifyJwtToken(hsToken);
+    if (hsAuth && (hsAuth.role === 'developer' || hsAuth.is_developer === true)) {
+      socket.join('room:developer');
+    }
+  }
+
   socket.on('join_room', (data = {}) => {
     try {
-      const { role, branchId, employeeId, deviceId } = data;
+      const { role, branchId, employeeId, deviceId, token } = data;
+      if (role === 'developer') {
+        const verified = verifyJwtToken(token || socket.handshake?.auth?.token);
+        if (verified && (verified.role === 'developer' || verified.is_developer === true)) {
+          socket.join('room:developer');
+          console.log(`🛡️ [Socket.io] المطور السيادي ${socket.id} انضم لغرفة المطور (room:developer)`);
+        }
+      }
       if (role === 'admin' || role === 'owner') {
         socket.join('room:admin:live');
         console.log(`🔌 [Socket.io] الجهاز ${socket.id} انضم لغرفة الإدارة (room:admin:live)`);
@@ -7729,20 +8501,25 @@ io.on('connection', (socket) => {
         console.log(`⚡ [Socket.io] بث فوري لقرار/تحديث الطلب (${reqId}) لكافة الموظفين والأجهزة`);
         io.emit('request:updated', normalizedPayload);
 
-        // تثبيت فوري لحالة الاعتماد أو الرفض في قاعدة البيانات لضمان عدم ارتدادها
+        // تثبيت فوري لحالة الاعتماد أو الرفض أو الإلغاء في قاعدة البيانات لضمان عدم ارتدادها
         const pStatus = String(reqObj.status || payload.status || '').toLowerCase();
-        const isAdminApproved = Boolean(reqObj.adminApproved || payload.adminApproved || pStatus === 'approved');
-        if (isAdminApproved || pStatus === 'approved' || pStatus === 'rejected') {
+        const isAdminApproved = Boolean(reqObj.adminApproved || payload.adminApproved || pStatus === 'approved' || pStatus === 'modified' || pStatus === 'overridden');
+        const isCancelledOrWaived = Boolean(pStatus === 'cancelled' || pStatus === 'waived' || reqObj.isCancelled === true || reqObj.waived === true);
+        if (isAdminApproved || pStatus === 'approved' || pStatus === 'rejected' || isCancelledOrWaived) {
           try {
             const rawId = reqId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_)/, '');
+            const dbStatusStr = (isCancelledOrWaived ? 'CANCELLED' : pStatus.toUpperCase());
             await db.query(
               `UPDATE public.requests 
-               SET status = $1, 
-                   payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{adminApproved}', $2::jsonb),
-                   completed_at = CASE WHEN $1 IN ('APPROVED', 'REJECTED', 'COMPLETED') THEN NOW() ELSE completed_at END,
+               SET status = $1::text, 
+                   payload = jsonb_set(
+                     jsonb_set(COALESCE(payload, '{}'::jsonb), '{adminApproved}', $2::jsonb),
+                     '{isCancelled}', $3::jsonb
+                   ),
+                   completed_at = CASE WHEN $1::text IN ('APPROVED', 'REJECTED', 'COMPLETED', 'CANCELLED', 'MODIFIED', 'OVERRIDDEN') THEN NOW() ELSE completed_at END,
                    updated_at = NOW()
-               WHERE id = $3 OR id = $4 OR id = $5`,
-              [pStatus.toUpperCase(), JSON.stringify(isAdminApproved), reqId, rawId, `req_${rawId}`]
+               WHERE id = $4 OR id = $5 OR id = $6`,
+              [dbStatusStr, JSON.stringify(isCancelledOrWaived ? false : isAdminApproved), JSON.stringify(isCancelledOrWaived), reqId, rawId, `req_${rawId}`]
             ).catch(() => { });
           } catch { }
         }
@@ -7756,7 +8533,7 @@ io.on('connection', (socket) => {
   socket.on('entity:change', (payload) => {
     try {
       if (payload && payload.entityType) {
-        console.log(`⚡ [Socket.io] بث فوري لتغيير ذري (${payload.entityType}: ${payload.entityId || payload.action}) لجميع الأجهزة المتزامنة`);
+        console.log(`⚡[Socket.io] بث فوري لتغيير ذري(${payload.entityType}: ${payload.entityId || payload.action}) لجميع الأجهزة المتزامنة`);
         socket.broadcast.emit('entity:changed', payload);
       }
     } catch (err) {
@@ -7768,7 +8545,7 @@ io.on('connection', (socket) => {
   socket.on('auth:revoke_session', (payload) => {
     try {
       if (payload && payload.role) {
-        console.log(`🔒 [Socket.io] بث فوري لإبطال جلسات: ${payload.role} (${payload.targetId || payload.targetCode || 'ALL'}) لجميع الأجهزة`);
+        console.log(`🔒[Socket.io] بث فوري لإبطال جلسات: ${payload.role}(${payload.targetId || payload.targetCode || 'ALL'}) لجميع الأجهزة`);
         io.emit('auth:session_revoked', payload);
       }
     } catch (err) {
@@ -7777,7 +8554,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', (reason) => {
-    console.log(`🔌 [Socket.io] انقطع اتصال: ${socket.id} (${reason})`);
+    console.log(`🔌[Socket.io] انقطع اتصال: ${socket.id}(${reason})`);
   });
 });
 
@@ -7791,21 +8568,31 @@ registerOutstockRoutes(app, db, io, JWT_SECRET, getSettingsFromStorage, saveSett
 registerStockRoutes(app, db, io, JWT_SECRET, getSettingsFromStorage, saveSettingsToStorage);
 
 // ── 9.7 تسجيل مسارات محرك أجهزة البصمة الحيوية (ZKTeco MB20 / ADMS Push Engine) ───
-registerBiometricRoutes(app, db, io, redis, getSettingsFromStorage, saveSettingsToStorage);
+registerBiometricRoutes(app, db, io, redis, getSettingsFromStorage, saveSettingsToStorage, null, {
+  dispatchRequestWhatsAppAlert
+});
 
 // ── 9.8 تشغيل شيطان الفحص والتسوية المحاسبية الآلية للسلف والأقساط 24/7 ────────
 startPayrollLoansSettlementDaemon(STORAGE_KEY, getSettingsFromStorage, saveSettingsToStorage, io);
 
 // ── 9.9 تسجيل مسارات وشيطان جدولة وإرسال الملخص التنفيذي الشامل للواتساب 24/7 ────
 registerDailySummaryRoutes(app, db, io, getSettingsFromStorage, saveSettingsToStorage, STORAGE_KEY);
-startDailySummarySchedulerDaemon(STORAGE_KEY, getSettingsFromStorage, saveSettingsToStorage, io);
+startDailySummarySchedulerDaemon(STORAGE_KEY, getSettingsFromStorage, saveSettingsToStorage, io, db);
+startOutstockMonitoringSchedulerDaemon(db, io, getSettingsFromStorage);
+startProcurementReportSchedulerDaemon(db, io);
+
+// ── 9.10 تسجيل مسارات إرسال والتحكم في طلبات الموظفين عبر الواتساب ────────────
+registerWhatsAppRequestsRoutes(app, db, io, redis, STORAGE_KEY, withSettingsWriteLock, getSettingsFromStorage, saveSettingsToStorage, verifyClientRequest);
+
+// ── 9.11 تسجيل مسارات لقطات كشف الرواتب المادية وتجميد الدورات ───────────────
+registerPayrollRoutes(app, db, redis, STORAGE_KEY, verifyClientRequest);
 
 // 🦅 [Falcon Sentinel] تسجيل الشياطين الحيوية لمراقبة نبضها الدوري (Daemon Watchdog)
 falconSentinel.registerDaemon('payroll-loans-daemon', 5 * 60 * 1000);
 falconSentinel.registerDaemon('biometric-watchdog', 60 * 1000);
 
-// 🏛️ [Enterprise Reliability & APM Routes] مسارات مراقبة صحة النظام والمصالحة الذرية للمطور
-app.get('/api/developer/health/telemetry', async (req, res) => {
+// 🏛️ [Enterprise Reliability & APM Routes] مسارات مراقبة صحة النظام والمصالحة الذرية للمطور (محمية)
+app.get('/api/developer/health/telemetry', requireDeveloperMiddleware, async (req, res) => {
   try {
     const profilerStats = performanceProfiler.getStats();
     const slowQueries = await performanceProfiler.getSlowQueries(db, 20);
@@ -7846,7 +8633,7 @@ app.get('/api/developer/health/telemetry', async (req, res) => {
   }
 });
 
-app.post('/api/developer/reconcile/run', async (req, res) => {
+app.post('/api/developer/reconcile/run', requireDeveloperMiddleware, async (req, res) => {
   try {
     const result = await reconciliationEngine.runFullReconciliation('MANUAL_PORTAL');
     return res.json({ success: true, message: 'تم إكمال فحص ومصالحة البيانات بنجاح', result });
@@ -7855,7 +8642,7 @@ app.post('/api/developer/reconcile/run', async (req, res) => {
   }
 });
 
-app.post('/api/developer/outbox/flush', async (req, res) => {
+app.post('/api/developer/outbox/flush', requireDeveloperMiddleware, async (req, res) => {
   try {
     const processed = await outboxManager.processPendingEvents();
     return res.json({ success: true, message: 'تمت معالجة طابور المعاملات بنجاح', processedCount: processed });
@@ -7870,8 +8657,8 @@ app.use(falconSentinel.expressSentinelErrorHandler());
 // ── 10. بدء تشغيل الخادم والإغلاق الآمن ───────────────────────────────────────
 server.listen(PORT, '0.0.0.0', () => {
   console.log('========================================================');
-  console.log(`🚀 [HR Backend Server] يعمل بنجاح على المنفذ: ${PORT}`);
-  console.log(`🔗 REST API:   http://localhost:${PORT}/api/health`);
+  console.log(`🚀[HR Backend Server] يعمل بنجاح على المنفذ: ${PORT}`);
+  console.log(`🔗 REST API: http://localhost:${PORT}/api/health`);
   console.log(`⚡ WebSockets: ws://localhost:${PORT}`);
   console.log('========================================================');
 });

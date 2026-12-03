@@ -8,6 +8,7 @@
  */
 
 import { resolveBranchThermalDetails } from './thermalReceiptEngine.js';
+import { renderOutstockClientTemplate } from './outstockWhatsappTemplates.js';
 
 // ── جدول محارف الترميز المعياري العالمي Code 128 (ISO/IEC 15417) ──────────────
 const CODE128_PATTERNS = [
@@ -661,7 +662,14 @@ export async function sendInvoicePdfViaWhatsApp({ order, branch, waServerUrl, cu
   }
   const targetSessionId = resolvedSessionId || 'default';
 
-  const caption = customMessage || `السلام عليكم ورحمة الله وبركاته،\nأهلاً بك أ/ *${cName}* 🌸\n\nمرفق لسيادتكم الفاتورة الرسمية / إيصال حجز وتوفير الدواء الخاص بكم من *${bName}* كملف PDF معتمد.\n\n📋 رقم الإيصال: *#${orderNo}*\n💵 المبلغ المتبقي عند الاستلام: *${remaining}*${pickupDate ? `\n📅 موعد الاستلام المتوقع: *${pickupDate}*` : ''}\n\nنسعد دائماً بخدمتكم وتوفير كافة احتياجاتكم الطبية ✨`;
+  const pickupDateLine = pickupDate ? `\n📅 موعد الاستلام المتوقع: *${pickupDate}*` : '';
+  const caption = customMessage || renderOutstockClientTemplate('invoice_pdf_caption', {
+    customer_name: cName,
+    branch_name: bName,
+    order_number: orderNo,
+    remaining_text: remaining,
+    pickup_date_line: pickupDateLine
+  });
 
   const pdfHtml = buildInvoicePdfHtml(order, branch, null, null, options);
 

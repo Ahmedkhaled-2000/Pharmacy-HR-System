@@ -77,7 +77,7 @@ export const getFaceEngineProgress = () => {
  * الاشتراك في تغيرات النسبة المئوية لتحميل المحرك
  */
 export const subscribeFaceEngineProgress = (listener) => {
-  if (typeof listener !== 'function') return () => {};
+  if (typeof listener !== 'function') return () => { };
   progressListeners.add(listener);
   listener(getFaceEngineProgress());
   return () => progressListeners.delete(listener);
@@ -86,7 +86,7 @@ export const subscribeFaceEngineProgress = (listener) => {
 function setEngineProgress(pct) {
   engineProgress = Math.max(0, Math.min(100, Math.round(pct)));
   progressListeners.forEach(fn => {
-    try { fn(engineProgress); } catch {}
+    try { fn(engineProgress); } catch { }
   });
 }
 
@@ -104,7 +104,7 @@ export const getFaceEngineStatus = () => {
  * الاشتراك في تغيرات حالة المحرك اللحظية
  */
 export const subscribeFaceEngineStatus = (listener) => {
-  if (typeof listener !== 'function') return () => {};
+  if (typeof listener !== 'function') return () => { };
   engineListeners.add(listener);
   listener(getFaceEngineStatus());
   return () => engineListeners.delete(listener);
@@ -116,7 +116,7 @@ function setEngineStatus(status) {
     setEngineProgress(100);
   }
   engineListeners.forEach(fn => {
-    try { fn(status); } catch {}
+    try { fn(status); } catch { }
   });
 }
 
@@ -224,17 +224,23 @@ export const initFaceRecognition = async () => {
       await yieldToBrowserFrame(30);
 
       // 3. تحميل نموذج MediaPipe FaceLandmarker مع مسار Fast-Path فوري وفحص ذكي للـ GPU/CPU
-      setEngineProgress(78);
+      setEngineProgress(75);
       const primaryWasmPath = baseUrl ? `${baseUrl}/mediapipe-wasm` : '/mediapipe-wasm';
       const candidatePaths = [
         primaryWasmPath,
         '/mediapipe-wasm',
-        './mediapipe-wasm',
         'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/wasm'
       ];
       const uniqueWasmPaths = Array.from(new Set(candidatePaths.filter(Boolean)));
 
-      const delegates = (isWebGlSupported() && !preferCpuDelegate) ? ['GPU', 'CPU'] : ['CPU'];
+      // فحص الأجهزة اللوحية والمحمولة: CPU SIMD أسرع وأكثر استقراراً بمراحل ويمنع تجميد الشيدرز
+      const isMobileOrTabletDevice = typeof navigator !== 'undefined' &&
+        /android|ipad|iphone|tablet|mobile|sm-t|kiosk/i.test(navigator.userAgent || '');
+
+      const delegates = (isMobileOrTabletDevice || preferCpuDelegate)
+        ? ['CPU']
+        : (isWebGlSupported() ? ['GPU', 'CPU'] : ['CPU']);
+
       let landmarkerCreated = false;
       let lastLandmarkerErr = null;
 
@@ -243,19 +249,31 @@ export const initFaceRecognition = async () => {
         let vision = cachedFilesetResolver;
         if (!vision) {
           try {
+            setEngineProgress(78);
             await yieldToBrowserFrame(20);
-            vision = await FilesetResolver.forVisionTasks(wasmPath);
+            // صمام مهلة أمان قصوى (7 ثوانٍ) لمنع تعليق FilesetResolver نهائياً
+            const resolverPromise = FilesetResolver.forVisionTasks(wasmPath);
+            const timeoutPromise = new Promise((_, reject) =>
+              setTimeout(() => reject(new Error(`FilesetResolver timeout after 7s (${wasmPath})`)), 7000)
+            );
+            vision = await Promise.race([resolverPromise, timeoutPromise]);
             cachedFilesetResolver = vision;
           } catch (visErr) {
-            console.warn(`[FaceEngine] Vision resolver (${wasmPath}) error:`, visErr);
+            console.warn(`[FaceEngine] Vision resolver (${wasmPath}) error/timeout:`, visErr.message || visErr);
             continue;
           }
         }
 
+        setEngineProgress(82);
+
         for (const dlg of delegates) {
           try {
             await yieldToBrowserFrame(25);
-            faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+            setEngineProgress(85);
+
+            // صمام مهلة أمان صارمة (3.5 ثانية للـ GPU لمنع تجميد المتصفح، و 8 ثوانٍ للـ CPU)
+            const timeoutMs = dlg === 'GPU' ? 3500 : 8000;
+            const landmarkerPromise = FaceLandmarker.createFromOptions(vision, {
               baseOptions: {
                 modelAssetBuffer: landmarkerBuffer,
                 delegate: dlg
@@ -264,6 +282,11 @@ export const initFaceRecognition = async () => {
               runningMode: 'VIDEO',
               numFaces: 1
             });
+            const timeoutPromise = new Promise((_, reject) =>
+              setTimeout(() => reject(new Error(`FaceLandmarker init timeout for delegate ${dlg}`)), timeoutMs)
+            );
+
+            faceLandmarker = await Promise.race([landmarkerPromise, timeoutPromise]);
             landmarkerCreated = true;
             console.log(`✅ [FaceEngine] FaceLandmarker loaded successfully (${wasmPath}, delegate: ${dlg})`);
             break;
@@ -271,8 +294,10 @@ export const initFaceRecognition = async () => {
             lastLandmarkerErr = dlgErr;
             if (dlg === 'GPU') {
               preferCpuDelegate = true;
+              console.warn(`[FaceEngine] GPU delegate timed out or failed (${dlgErr.message || dlgErr}), falling back immediately to CPU SIMD.`);
+            } else {
+              console.warn(`[FaceEngine] FaceLandmarker delegate note (${wasmPath}, ${dlg}):`, dlgErr.message || dlgErr);
             }
-            console.warn(`[FaceEngine] FaceLandmarker delegate note (${wasmPath}, ${dlg}):`, dlgErr.message || dlgErr);
           }
         }
       }
@@ -282,28 +307,34 @@ export const initFaceRecognition = async () => {
       }
 
       setEngineProgress(88);
-      // تسليم إطار شاشة إضافي قبل بناء شبكة ONNX الثقيلة لتفادي تجميد المتصفح
-      await yieldToBrowserFrame(40);
+      // تسليم إطار شاشة إضافي قبل بناء شبكة ONNX لتفادي تجميد المتصفح
+      await yieldToBrowserFrame(35);
 
       // 4. بناء جلسة الاستدلال ONNX InferenceSession (ArcFace 512D)
       setEngineProgress(92);
       try {
-        onnxSession = await ort.InferenceSession.create(onnxModelBuffer, {
+        const sessionPromise = ort.InferenceSession.create(onnxModelBuffer, {
           executionProviders: ['wasm'],
           graphOptimizationLevel: 'all',
           enableCpuMemArena: true,
           enableMemPattern: true
         });
+        const sessionTimeout = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('ONNX optimized session init timeout')), 6000)
+        );
+        onnxSession = await Promise.race([sessionPromise, sessionTimeout]);
         console.log('✅ [FaceEngine] ONNX InferenceSession created successfully with optimizations.');
       } catch (sessionErr) {
         console.warn('[FaceEngine] First session attempt failed, retrying with basic wasm configuration:', sessionErr);
-        await yieldToBrowserFrame(30);
+        setEngineProgress(95);
+        await yieldToBrowserFrame(25);
         onnxSession = await ort.InferenceSession.create(onnxModelBuffer, {
           executionProviders: ['wasm']
         });
         console.log('✅ [FaceEngine] ONNX InferenceSession created with basic configuration.');
       }
 
+      setEngineProgress(98);
       // تهيئة Canvas ثابت لإجراء عمليات التحويل (Zero-GC)
       if (!alignCanvas && typeof document !== 'undefined') {
         alignCanvas = document.createElement('canvas');
@@ -322,6 +353,14 @@ export const initFaceRecognition = async () => {
       faceLandmarker = null;
       onnxSession = null;
       setEngineStatus('error');
+      // إذا حدث خطأ، نقوم بجدولة إعادة محاولة واحدة هادئة وآمنة بوضع CPU SIMD فقط بعد ثانية ونصف
+      if (!preferCpuDelegate) {
+        preferCpuDelegate = true;
+        console.log('🔄 [FaceEngine] جدولة إعادة محاولة آمنة بوضع CPU SIMD...');
+        setTimeout(() => {
+          initFaceRecognition().catch(() => { });
+        }, 1500);
+      }
       throw error;
     }
   })();
@@ -528,7 +567,7 @@ export const checkLiveness = (videoElement, lastVideoTime) => {
  */
 export function calculateCosineSimilarity(v1, v2) {
   if (!v1 || !v2 || v1.length === 0 || v2.length === 0) return 0;
-  
+
   if (v1.length !== v2.length) {
     // في حال وجود بصمة قديمة (128D) مسجلة بالنظام القديم مقارنة ببصمة جديدة (512D)
     console.warn(`[FaceMatch] Vector dimension mismatch: ${v1.length} vs ${v2.length}`);

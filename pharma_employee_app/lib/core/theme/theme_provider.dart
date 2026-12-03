@@ -39,7 +39,6 @@ class AppThemeSettings {
   final ThemeMode themeMode;
   final Color primaryColor;
   final OrgBrandIcon brandIcon;
-  final bool isBiometricsEnabled;
   final bool isPrivacyMode;
   final String organizationName;
 
@@ -47,7 +46,6 @@ class AppThemeSettings {
     this.themeMode = ThemeMode.light,
     this.primaryColor = AppColors.primary,
     this.brandIcon = OrgBrandIcon.capsulePulse,
-    this.isBiometricsEnabled = true,
     this.isPrivacyMode = false,
     this.organizationName = 'مجموعة صيدليات النخبة',
   });
@@ -56,7 +54,6 @@ class AppThemeSettings {
     ThemeMode? themeMode,
     Color? primaryColor,
     OrgBrandIcon? brandIcon,
-    bool? isBiometricsEnabled,
     bool? isPrivacyMode,
     String? organizationName,
   }) {
@@ -64,7 +61,6 @@ class AppThemeSettings {
       themeMode: themeMode ?? this.themeMode,
       primaryColor: primaryColor ?? this.primaryColor,
       brandIcon: brandIcon ?? this.brandIcon,
-      isBiometricsEnabled: isBiometricsEnabled ?? this.isBiometricsEnabled,
       isPrivacyMode: isPrivacyMode ?? this.isPrivacyMode,
       organizationName: organizationName ?? this.organizationName,
     );
@@ -73,7 +69,9 @@ class AppThemeSettings {
 
 class AppThemeNotifier extends Notifier<AppThemeSettings> {
   @override
-  AppThemeSettings build() => const AppThemeSettings();
+  AppThemeSettings build() {
+    return const AppThemeSettings();
+  }
 
   void toggleThemeMode(ThemeMode mode) {
     state = state.copyWith(themeMode: mode);
@@ -85,10 +83,6 @@ class AppThemeNotifier extends Notifier<AppThemeSettings> {
 
   void setBrandIcon(OrgBrandIcon icon) {
     state = state.copyWith(brandIcon: icon);
-  }
-
-  void toggleBiometrics(bool enabled) {
-    state = state.copyWith(isBiometricsEnabled: enabled);
   }
 
   void togglePrivacyMode(bool enabled) {

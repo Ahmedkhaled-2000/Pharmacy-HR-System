@@ -42,11 +42,25 @@ let isDeltaPulling = false;
 let consecutiveSyncErrors = 0;
 let circuitCoolingUntil = 0;
 
+function isTenantSyncSuspendedForSystemRoute() {
+  if (typeof window === 'undefined') return false;
+  try {
+    const pathname = String(window.location?.pathname || '').toLowerCase();
+    const isImpersonating = localStorage.getItem('app_is_impersonating') === 'true';
+    const isSystemRoute = pathname.startsWith('/developer') || pathname.startsWith('/register');
+    if (isSystemRoute && !isImpersonating) return true;
+    const role = localStorage.getItem('app_auth_role') || '';
+    const hasAuthToken = Boolean(localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token'));
+    if (!hasAuthToken && (!role || role === 'none' || role === 'developer')) return true;
+  } catch { }
+  return false;
+}
+
 // ── نظام الاشتراكات والتنبيهات للواجهة (Event Listeners) ──────────────────────
 const syncEventListeners = new Set();
 
 export function subscribeToSyncEngine(listener) {
-  if (typeof listener !== 'function') return () => {};
+  if (typeof listener !== 'function') return () => { };
   syncEventListeners.add(listener);
   return () => syncEventListeners.delete(listener);
 }
@@ -56,7 +70,7 @@ function notifySubscribers(event) {
     syncEventListeners.forEach((listener) => {
       try { listener(event); } catch (e) { console.warn('[SyncEngine] Listener error:', e); }
     });
-  } catch {}
+  } catch { }
 }
 
 // ── حساب وقت المحاولة القادمة مع التراجع الأسي والتشويش العشوائي ──────────────────
@@ -121,7 +135,7 @@ export async function enqueueNewRequest(requestData, branchId = null) {
   if (deltaSyncChannel) {
     try {
       deltaSyncChannel.postMessage({ type: 'LOCAL_REQUEST_CREATED', request: localRequest });
-    } catch {}
+    } catch { }
   }
 
   // 4. إطلاق المزامنة في الخلفية فوراً دون انتظار
@@ -147,7 +161,10 @@ export async function enqueueRequestDecision({
 
   // جلب الطلب الحالي وتحديثه محلياً
   const existing = await getRequestById(requestId);
-  const targetStatus = newStatus || (decision === 'approve' ? REQUEST_STATES.COMPLETED : REQUEST_STATES.REJECTED);
+  const isUpdateAttributes = decision === 'update_attributes';
+  const targetStatus = isUpdateAttributes
+    ? (newStatus || existing?.status || additionalData?.status || REQUEST_STATES.COMPLETED)
+    : (newStatus || (decision === 'approve' ? REQUEST_STATES.COMPLETED : REQUEST_STATES.REJECTED));
 
   const hlcTimestamp = generateHlcTimestamp();
 
@@ -155,21 +172,23 @@ export async function enqueueRequestDecision({
   const isAdminReviewer = reviewer.role === 'admin' || reviewer.role === 'owner';
 
   const branchApprovalFields = {};
-  if (isBranchReviewer) {
-    if (decision === 'approve') {
+  if (!isUpdateAttributes) {
+    if (isBranchReviewer) {
+      if (decision === 'approve') {
+        branchApprovalFields.branchApproved = true;
+        branchApprovalFields.branchDecision = 'approved';
+        branchApprovalFields.branchRejected = false;
+        branchApprovalFields.branchApprovedAt = now;
+      } else if (decision === 'reject') {
+        branchApprovalFields.branchApproved = false;
+        branchApprovalFields.branchDecision = 'rejected';
+        branchApprovalFields.branchRejected = true;
+        branchApprovalFields.branchRejectedAt = now;
+      }
+    } else if (isAdminReviewer && decision === 'approve') {
+      branchApprovalFields.adminApproved = true;
       branchApprovalFields.branchApproved = true;
-      branchApprovalFields.branchDecision = 'approved';
-      branchApprovalFields.branchRejected = false;
-      branchApprovalFields.branchApprovedAt = now;
-    } else if (decision === 'reject') {
-      branchApprovalFields.branchApproved = false;
-      branchApprovalFields.branchDecision = 'rejected';
-      branchApprovalFields.branchRejected = true;
-      branchApprovalFields.branchRejectedAt = now;
     }
-  } else if (isAdminReviewer && decision === 'approve') {
-    branchApprovalFields.adminApproved = true;
-    branchApprovalFields.branchApproved = true;
   }
 
   const updatedRequest = {
@@ -187,8 +206,12 @@ export async function enqueueRequestDecision({
 
   await putRequest(updatedRequest);
 
-  const opType = decision === 'approve' ? 'APPROVE_REQUEST' : decision === 'reject' ? 'REJECT_REQUEST' : 'UPDATE_STATUS';
-  const opAction = decision === 'approve' ? 'approve_request' : decision === 'reject' ? 'reject_request' : 'update_status';
+  const opType = isUpdateAttributes
+    ? 'UPDATE_ATTRIBUTES'
+    : (decision === 'approve' ? 'APPROVE_REQUEST' : decision === 'reject' ? 'REJECT_REQUEST' : 'UPDATE_STATUS');
+  const opAction = isUpdateAttributes
+    ? 'update_attributes'
+    : (decision === 'approve' ? 'approve_request' : decision === 'reject' ? 'reject_request' : 'update_status');
 
   await enqueueOutboxOperation({
     idempotency_key: idempotencyKey,
@@ -231,7 +254,7 @@ export async function enqueueRequestDecision({
   if (deltaSyncChannel) {
     try {
       deltaSyncChannel.postMessage({ type: 'LOCAL_REQUEST_UPDATED', request: updatedRequest });
-    } catch {}
+    } catch { }
   }
 
   scheduleBackgroundSync();
@@ -239,8 +262,39 @@ export async function enqueueRequestDecision({
   return updatedRequest;
 }
 
+// ── إدراج تعديل/اعتماد/حذف وردية في طابور Outbox للعمل دون اتصال ─────────────
+export async function enqueueShiftMutation(mutatePayload) {
+  if (!mutatePayload || typeof mutatePayload !== 'object') {
+    throw new Error('Shift mutation payload is required');
+  }
+  const idempotencyKey = mutatePayload.clientMutationId || generateIdempotencyKey();
+  const targetId = String(
+    mutatePayload.shiftId ||
+    mutatePayload.shiftPatch?.id ||
+    mutatePayload.targets?.[0]?.shiftId ||
+    mutatePayload.employeeId ||
+    `shift_mut_${Date.now()}`
+  );
+
+  await enqueueOutboxOperation({
+    idempotency_key: idempotencyKey,
+    action: 'SHIFT_MUTATE',
+    entity_type: 'shift',
+    entity_id: targetId,
+    branch_id: mutatePayload.shiftPatch?.branchId || mutatePayload.branchId || null,
+    payload: {
+      ...mutatePayload,
+      clientMutationId: idempotencyKey
+    }
+  });
+
+  scheduleBackgroundSync();
+  return { queued: true, idempotencyKey };
+}
+
 // ── معالجة وإرسال دفعات الـ Outbox للخادم ──────────────────────────────────────
 export async function processOutbox() {
+  if (isTenantSyncSuspendedForSystemRoute()) return { skipped: true };
   if (isOutboxSyncing) return { inProgress: true };
   if (Date.now() < circuitCoolingUntil) {
     return { coolingDown: true, coolUntil: circuitCoolingUntil };
@@ -264,14 +318,22 @@ export async function processOutbox() {
     // إرسال الدفعة عبر الـ API
     const response = await apiPushSyncBatch(pendingBatch);
 
-    if (response && response.success && Array.isArray(response.results)) {
+    const normalizedResults = Array.isArray(response?.results)
+      ? response.results
+      : [
+        ...(Array.isArray(response?.acks) ? response.acks.map((a) => ({ ...a, processed: true, status: a.replayed ? 'already_processed' : 'processed' })) : []),
+        ...(Array.isArray(response?.conflicts) ? response.conflicts.map((c) => ({ ...c, processed: false, status: 'failed' })) : [])
+      ];
+
+    if (response && response.success && (Array.isArray(response.results) || Array.isArray(response.acks) || Array.isArray(response.conflicts))) {
       consecutiveSyncErrors = 0; // تصفير عداد الأخطاء
 
-      for (const res of response.results) {
+      for (const res of normalizedResults) {
         const matchingOp = pendingBatch.find((op) => op.idempotency_key === res.idempotency_key);
         if (!matchingOp) continue;
+        const stLower = String(res.status || '').toLowerCase();
 
-        if (res.processed || res.status === 'processed' || res.status === 'already_processed') {
+        if (res.processed || stLower === 'processed' || stLower === 'already_processed') {
           // نجاح العملية -> حذفها من صندوق الإرسال وتحديث حالة الطلب محلياً إلى 'sent'
           await removeOutboxOperation(res.idempotency_key);
 
@@ -338,6 +400,7 @@ export async function processOutbox() {
 
 // ── سحب التحديثات التزايدية الخفيفة (Delta Pull) ────────────────────────────────
 export async function pullDeltaSync(branchId = null) {
+  if (isTenantSyncSuspendedForSystemRoute()) return { skipped: true };
   if (isDeltaPulling) return { inProgress: true };
 
   isDeltaPulling = true;
@@ -375,14 +438,18 @@ export async function pullDeltaSync(branchId = null) {
               if (existingLocal) {
                 const curStatus = String(existingLocal.status || '').toLowerCase();
                 const incStatus = String(payload.status || '').toLowerCase();
-                const TERMINAL_STATUSES = ['approved', 'rejected', 'paid', 'partial', 'cancelled', 'waived', 'completed'];
+                const TERMINAL_STATUSES = ['approved', 'rejected', 'paid', 'partial', 'cancelled', 'waived', 'completed', 'modified', 'overridden'];
+                const localRev = Number(existingLocal.decisionRevision || 0);
+                const incRev = Number(payload.decisionRevision || 0);
 
                 // حسم الصلاحيات ومصفوفة فض النزاعات:
-                // 1. قرار الإدارة العليا (Admin) يسود حتماً على قرار مدير الفرع المعلق
+                // 1. الرتبة المتزايدة و/أو قرار الإدارة العليا (Admin) يسود حتماً على قرار مدير الفرع المعلق
                 const localIsAdmin = Boolean(existingLocal.adminApproved || existingLocal.decided_by === 'Admin' || existingLocal.actor_role === 'admin');
                 const incIsAdmin = Boolean(payload.adminApproved || payload.decided_by === 'Admin' || payload.actor_role === 'admin');
 
-                if (TERMINAL_STATUSES.includes(curStatus) && !TERMINAL_STATUSES.includes(incStatus) && (!incIsAdmin || localIsAdmin)) {
+                if (localRev > incRev) {
+                  finalPayload = existingLocal;
+                } else if (TERMINAL_STATUSES.includes(curStatus) && !TERMINAL_STATUSES.includes(incStatus) && (!incIsAdmin || localIsAdmin)) {
                   // حماية الحالة المعتمدة أو المرفوضة محلياً من الارتداد لمعلقة
                   finalPayload = {
                     ...payload,

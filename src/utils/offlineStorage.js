@@ -373,3 +373,53 @@ export async function clearLocalDatabase() {
     tx.objectStore(STORES.PENDING_QUEUE).clear();
   } catch {}
 }
+
+/**
+ * ⚡ حفظ لقطة كشف الرواتب محلياً في IndexedDB بنمط Stale-While-Revalidate (فتح فوري 0ms)
+ */
+export async function savePayrollSnapshotLocally(cycleKey, payload) {
+  if (!cycleKey || !payload) return false;
+  const fullKey = `payroll_swr::${getActiveStorageKey()}::${cycleKey}`;
+  const record = {
+    key: fullKey,
+    cycleKey,
+    updatedAt: Date.now(),
+    data: payload
+  };
+  try {
+    memoryStore.set(fullKey, record);
+  } catch {}
+  try {
+    const db = await openDB();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORES.APP_STATE, 'readwrite');
+      tx.objectStore(STORES.APP_STATE).put(record);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * ⚡ استرجاع لقطة كشف الرواتب المحفوظة محلياً (0ms Instant Hydration)
+ */
+export async function loadPayrollSnapshotLocally(cycleKey) {
+  if (!cycleKey) return null;
+  const fullKey = `payroll_swr::${getActiveStorageKey()}::${cycleKey}`;
+  if (memoryStore.has(fullKey)) {
+    return memoryStore.get(fullKey)?.data || null;
+  }
+  try {
+    const db = await openDB();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORES.APP_STATE, 'readonly');
+      const req = tx.objectStore(STORES.APP_STATE).get(fullKey);
+      req.onsuccess = () => resolve(req.result?.data || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}

@@ -22,50 +22,41 @@ console.log('📦 [2/6] Packaging frontend update tar.gz...');
 if (fs.existsSync('frontend_update.tar.gz')) {
   fs.unlinkSync('frontend_update.tar.gz');
 }
-execSync('tar --exclude="*.wasm" -czf frontend_update.tar.gz -C dist index.html assets sw.js registerSW.js manifest.webmanifest .htaccess', { stdio: 'inherit' });
+const workboxFiles = fs.readdirSync('dist').filter((f) => /^workbox-.*\.js$/.test(f));
+const extraDistItems = ['index.html', 'assets', 'sw.js', 'registerSW.js', 'manifest.webmanifest', '.htaccess', 'offline.html', ...workboxFiles]
+  .filter((f) => fs.existsSync(`dist/${f}`));
+execSync(`tar --exclude="*.wasm" -czf frontend_update.tar.gz -C dist ${extraDistItems.join(' ')}`, { stdio: 'inherit' });
 
 console.log('🚀 [3/6] Uploading backend files to VPS...');
-const backendFiles = [
-  'server/hr-backend.js',
-  'server/biometric-manager.js',
-  'server/daily-summary-daemon.js',
-  'server/daily-summary-engine.js',
-  'server/outstock-manager.js',
-  'server/stock-manager.js',
-  'server/saas-manager.js',
-  'server/egypt-time.js'
-].join(' ');
-execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no ${backendFiles} ${host}:${userHome}/`, { stdio: 'inherit' });
+const allServerJsFiles = fs.readdirSync('server')
+  .filter((f) => f.endsWith('.js'))
+  .sort();
+const backendFiles = allServerJsFiles.map((f) => `server/${f}`).join(' ');
+const tmpUploadDir = `${userHome}/deploy_tmp_server`;
+execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "mkdir -p ${tmpUploadDir} ${appDir}/server"`, { stdio: 'inherit' });
+execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no ${backendFiles} ${host}:${tmpUploadDir}/`, { stdio: 'inherit' });
 
 console.log('🚀 [4/6] Updating backend files on VPS and restarting hr-backend-server container...');
-const vpsBackendCmds = [
-  `cp ${userHome}/hr-backend.js ${appDir}/server/hr-backend.js 2>/dev/null || true`,
-  `cp ${userHome}/biometric-manager.js ${appDir}/server/biometric-manager.js 2>/dev/null || true`,
-  `cp ${userHome}/daily-summary-daemon.js ${appDir}/server/daily-summary-daemon.js 2>/dev/null || true`,
-  `cp ${userHome}/daily-summary-engine.js ${appDir}/server/daily-summary-engine.js 2>/dev/null || true`,
-  `cp ${userHome}/outstock-manager.js ${appDir}/server/outstock-manager.js 2>/dev/null || true`,
-  `cp ${userHome}/stock-manager.js ${appDir}/server/stock-manager.js 2>/dev/null || true`,
-  `cp ${userHome}/saas-manager.js ${appDir}/server/saas-manager.js 2>/dev/null || true`,
-  `cp ${userHome}/egypt-time.js ${appDir}/server/egypt-time.js 2>/dev/null || true`,
-  `sudo docker cp ${userHome}/hr-backend.js hr-backend-server:/app/server/hr-backend.js`,
-  `sudo docker cp ${userHome}/biometric-manager.js hr-backend-server:/app/server/biometric-manager.js`,
-  `sudo docker cp ${userHome}/daily-summary-daemon.js hr-backend-server:/app/server/daily-summary-daemon.js`,
-  `sudo docker cp ${userHome}/daily-summary-engine.js hr-backend-server:/app/server/daily-summary-engine.js`,
-  `sudo docker cp ${userHome}/outstock-manager.js hr-backend-server:/app/server/outstock-manager.js`,
-  `sudo docker cp ${userHome}/stock-manager.js hr-backend-server:/app/server/stock-manager.js`,
-  `sudo docker cp ${userHome}/saas-manager.js hr-backend-server:/app/server/saas-manager.js`,
-  `sudo docker cp ${userHome}/egypt-time.js hr-backend-server:/app/server/egypt-time.js`,
-  `sudo docker cp ${userHome}/hr-backend.js hr-backend-server:/app/hr-backend.js`,
-  `sudo docker cp ${userHome}/biometric-manager.js hr-backend-server:/app/biometric-manager.js`,
-  `sudo docker cp ${userHome}/daily-summary-daemon.js hr-backend-server:/app/daily-summary-daemon.js`,
-  `sudo docker cp ${userHome}/daily-summary-engine.js hr-backend-server:/app/daily-summary-engine.js`,
-  `sudo docker cp ${userHome}/outstock-manager.js hr-backend-server:/app/outstock-manager.js`,
-  `sudo docker cp ${userHome}/stock-manager.js hr-backend-server:/app/stock-manager.js`,
-  `sudo docker cp ${userHome}/saas-manager.js hr-backend-server:/app/saas-manager.js`,
-  `sudo docker cp ${userHome}/egypt-time.js hr-backend-server:/app/egypt-time.js`,
-  'sudo docker restart hr-backend-server'
-].join(' && ');
-execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${vpsBackendCmds}"`, { stdio: 'inherit' });
+const vpsBackendScript = [
+  'set -e',
+  `for f in "${tmpUploadDir}"/*.js; do`,
+  '  b=$(basename "$f")',
+  `  cp "$f" "${appDir}/server/$b"`,
+  '  if [ "$b" = "whatsapp-server.js" ]; then',
+  '    sudo docker cp "$f" hr-whatsapp-server:/app/server/whatsapp-server.js 2>/dev/null || true',
+  '    sudo docker cp "$f" hr-whatsapp-server:/app/whatsapp-server.js 2>/dev/null || true',
+  '  else',
+  '    sudo docker cp "$f" "hr-backend-server:/app/server/$b"',
+  '    sudo docker cp "$f" "hr-backend-server:/app/$b"',
+  '  fi',
+  'done',
+  `rm -rf "${tmpUploadDir}"`,
+  'sudo docker restart hr-backend-server hr-whatsapp-server'
+].join('\n');
+execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "bash -s"`, {
+  input: vpsBackendScript,
+  stdio: ['pipe', 'inherit', 'inherit']
+});
 
 console.log('🚀 [5/6] Uploading and extracting frontend bundle to /var/www/pharmacy_frontend/...');
 execSync(`scp -i ${sshKey} -o StrictHostKeyChecking=no frontend_update.tar.gz ${host}:/tmp/frontend_update.tar.gz`, { stdio: 'inherit' });
@@ -79,9 +70,16 @@ const vpsFrontendCmds = [
 execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${vpsFrontendCmds}"`, { stdio: 'inherit' });
 
 console.log('🔍 [6/6] Verifying live services...');
-const verifyCmd = 'sudo docker ps --filter name=hr-backend-server --format "table {{.Names}}\\t{{.Status}}" && echo "" && curl -s http://127.0.0.1:5000/api/health && echo ""';
+const verifyScript = [
+  'sudo docker ps --filter "name=hr-" --format "table {{.Names}}\\t{{.Status}}"',
+  'echo ""',
+  'curl -sS http://127.0.0.1:5000/api/health',
+  'echo ""'
+].join('\n');
 try {
-  const verifyOut = execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${verifyCmd}"`).toString();
+  const verifyOut = execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "bash -s"`, {
+    input: verifyScript
+  }).toString();
   console.log(verifyOut);
 } catch (e) {
   console.log('Verification check notice:', e.message);

@@ -3,6 +3,13 @@ import { fmt, getEmpDisplayName, isEmployeeActive } from '../../utils/formatters
 import { useUI } from '../../context/UIContext';
 import { notifyOnPenaltyApplied } from '../../utils/gmailService';
 import { createDatePredicate, getCycleDateRange } from '../../utils/periodEngine';
+import AdjustmentUnitInputCard from '../common/AdjustmentUnitInputCard';
+import {
+  computeAdjustmentMonetaryBreakdown,
+  formatAdjustmentDisplayForRole,
+  buildAdjustmentPayrollDescription,
+  normalizeAdjustmentUnitType
+} from '../../utils/adjustmentCalculationEngine';
 
 export default function AdjustmentsModule({
   state,
@@ -62,6 +69,7 @@ export default function AdjustmentsModule({
   const [targetEmpId, setTargetEmpId] = useState('');
   const [adjBranchId, setAdjBranchId] = useState('');
   const [adjType, setAdjType] = useState('bonus'); // 'bonus' | 'deduction' | 'penalty'
+  const [adjUnitType, setAdjUnitType] = useState('fixed'); // 'fixed' | 'days' | 'hours'
   const [adjAmount, setAdjAmount] = useState('');
   const [adjDate, setAdjDate] = useState(new Date().toISOString().slice(0, 10));
   const [adjReason, setAdjReason] = useState('');
@@ -133,25 +141,49 @@ export default function AdjustmentsModule({
 
   const handleAddAdjustment = async (e) => {
     e.preventDefault();
-    const amount = parseFloat(adjAmount);
-    if (!targetEmpId || !amount || amount <= 0 || !adjReason.trim()) {
-      showToast?.('يرجى اختيار الموظف وإدخال مبلغ وسبب المكافأة/الخصم');
+    const rawQty = parseFloat(adjAmount) || 0;
+    const empObj = employees.find((item) => item.id === targetEmpId);
+    const breakdown = computeAdjustmentMonetaryBreakdown({
+      emp: empObj,
+      branchId: adjBranchId || empObj?.branchId || null,
+      date: adjDate,
+      unitType: adjUnitType,
+      unitValue: rawQty,
+      explicitAmount: adjUnitType === 'fixed' ? rawQty : null,
+      state
+    });
+
+    if (!targetEmpId || breakdown.amount <= 0 || !adjReason.trim()) {
+      showToast?.('يرجى اختيار الموظف وإدخال قيمة/مدة وسبب المكافأة/الخصم بشكل صحيح');
       return;
     }
 
-    const empObj = employees.find((item) => item.id === targetEmpId);
     const performAdd = async () => {
+      const desc = buildAdjustmentPayrollDescription({
+        kind: adjType,
+        unitType: breakdown.unitType,
+        unitValue: breakdown.unitValue,
+        amount: breakdown.amount,
+        reason: adjReason.trim()
+      });
       const newAdj = {
         id: `adj_${Date.now()}`,
         employeeId: targetEmpId,
         employeeName: empObj?.name || '',
         employeeCode: empObj?.code || '',
-        branchId: adjBranchId || null,
+        branchId: adjBranchId || empObj?.branchId || null,
+        branchName: breakdown.branchName || '',
         type: adjType,
-        amount,
+        unitType: breakdown.unitType,
+        unitValue: breakdown.unitValue,
+        daysCount: breakdown.unitType === 'days' ? breakdown.unitValue : undefined,
+        hoursCount: breakdown.unitType === 'hours' ? breakdown.unitValue : undefined,
+        hideFinancialEquivalentFromBranch: breakdown.unitType !== 'fixed',
+        amount: breakdown.amount,
         date: adjDate,
         reason: adjReason.trim(),
         details: adjReason.trim(),
+        description: desc,
         createdBy: 'admin',
         createdAt: new Date().toISOString()
       };
@@ -164,7 +196,8 @@ export default function AdjustmentsModule({
       setShowAddModal(false);
       setAdjAmount('');
       setAdjReason('');
-      showToast?.(`✅ تم تسجيل ${adjType === 'bonus' ? 'المكافأة' : 'الخصم'} بنجاح للموظف ${empObj?.name}`);
+      setAdjUnitType('fixed');
+      showToast?.(`✅ تم تسجيل ${adjType === 'bonus' ? 'المكافأة' : 'الخصم'} (${breakdown.amount} ج.م) بنجاح للموظف ${empObj?.name}`);
 
       if (adjType === 'deduction' || adjType === 'penalty') {
         const branchObj = branches.find(b => b.id === (adjBranchId || empObj?.branchId));
@@ -173,13 +206,13 @@ export default function AdjustmentsModule({
           emp: empObj,
           penalty: {
             actionTitle: adjType === 'penalty' ? 'جزاء مالي مباشر' : 'خصم إداري مباشر',
-            amount,
+            amount: breakdown.amount,
             date: adjDate,
             reason: adjReason.trim()
           },
           branchName: branchObj?.name || empObj?.branchName,
           source: 'adjustment'
-        })?.catch?.(() => {});
+        })?.catch?.(() => { });
       }
     };
 
@@ -187,7 +220,7 @@ export default function AdjustmentsModule({
       executeWithOwnerGuard({
         lockKey: 'lockDirectBonusDeduction',
         actionTitle: adjType === 'bonus' ? 'إضافة مكافأة مالية مباشرة' : 'إضافة خصم / جزاء مالي مباشر',
-        actionDetails: `الموظف: ${empObj?.name || targetEmpId} - المبلغ: ${amount} ج.م`,
+        actionDetails: `الموظف: ${empObj?.name || targetEmpId} - (${breakdown.formulaText})`,
         onExecute: performAdd
       });
     } else {
@@ -197,7 +230,7 @@ export default function AdjustmentsModule({
 
   const handleDeleteAdjustment = async (adjId) => {
     const targetAdj = (state.adjustments || []).find((a) => String(a.id) === String(adjId)) ||
-                      (state.requests || []).find((r) => String(r.id) === String(adjId));
+      (state.requests || []).find((r) => String(r.id) === String(adjId));
     const isPenalty = targetAdj?.type === 'penalty' || targetAdj?.type === 'disciplinary_penalty' || targetAdj?.type === 'lateness' || targetAdj?.type === 'deduction';
 
     const isConfirmed = await showConfirm({
@@ -488,7 +521,14 @@ export default function AdjustmentsModule({
                                   {a.type === 'bonus' ? '➕ مكافأة' : '➖ خصم'}
                                 </span>
                               </td>
-                              <td style={{ fontWeight: 'bold' }}>{fmt(a.amount)} ج.م</td>
+                              <td style={{ fontWeight: 'bold' }}>
+                                <div>{fmt(a.amount)} ج.م</div>
+                                {normalizeAdjustmentUnitType(a) !== 'fixed' && (
+                                  <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                    {formatAdjustmentDisplayForRole(a, 'admin').secondaryNote}
+                                  </div>
+                                )}
+                              </td>
                               <td>{a.reason || a.details || '—'}</td>
                               <td>
                                 <button className="icon-btn danger" title="حذف البند" onClick={() => handleDeleteAdjustment(a.id)}>
@@ -556,31 +596,28 @@ export default function AdjustmentsModule({
                 return null;
               })()}
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '14px' }}>
-                <div className="field">
-                  <label>نوع الإجراء</label>
-                  <select value={adjType} onChange={(e) => setAdjType(e.target.value)}>
-                    <option value="bonus">➕ إضافة مكافأة / حافز</option>
-                    <option value="deduction">➖ إضافة خصم / جزاء مالى</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>المبلغ (ج.م)</label>
-                  <input type="number" min="1" placeholder="مثال: 150" value={adjAmount} onChange={(e) => setAdjAmount(e.target.value)} required />
-                </div>
-              </div>
+              <AdjustmentUnitInputCard
+                kind={adjType}
+                onChangeKind={(nextK) => setAdjType(nextK === 'bonus' ? 'bonus' : 'deduction')}
+                unitType={adjUnitType}
+                onChangeUnitType={(nextU) => {
+                  setAdjUnitType(nextU);
+                  setAdjAmount('');
+                }}
+                unitValue={adjAmount}
+                onChangeUnitValue={setAdjAmount}
+                date={adjDate}
+                onChangeDate={setAdjDate}
+                reason={adjReason}
+                onChangeReason={setAdjReason}
+                viewerRole="admin"
+                emp={employees.find((item) => item.id === targetEmpId) || null}
+                branchId={adjBranchId || null}
+                state={state}
+                showQuickReasons
+              />
 
-              <div className="field" style={{ marginBottom: '14px' }}>
-                <label>التاريخ</label>
-                <input type="date" value={adjDate} onChange={(e) => setAdjDate(e.target.value)} required />
-              </div>
-
-              <div className="field" style={{ marginBottom: '18px' }}>
-                <label>سبب الإجراء والتفاصيل</label>
-                <input type="text" placeholder="اكتب سبب المكافأة أو الخصم..." value={adjReason} onChange={(e) => setAdjReason(e.target.value)} required />
-              </div>
-
-              <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
+              <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '16px' }}>
                 <button type="button" className="btn btn-ghost" onClick={() => setShowAddModal(false)}>إلغاء</button>
                 <button type="submit" className="btn btn-start">💾 تسجيل الإجراء</button>
               </div>

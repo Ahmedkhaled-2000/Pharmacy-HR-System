@@ -11,6 +11,7 @@
 
 import { fmt, getRealTodayStr, arabicWeekday } from './formatters.js';
 import { calculateRatesAndSalaries } from './branchMatcher.js';
+import { getCycleDateRange } from './periodEngine.js';
 
 /**
  * فحص ما إذا كان الانتداب منتهي الصلاحية تاريخياً أو إدارياً
@@ -58,16 +59,16 @@ export function isDateOrPeriodCovered(sec, targetDateOrPeriod = null, options = 
 
   // 2. إذا كان الفحص لشهر كامل (مثل: '2026-11' أو '2026-9')
   if (/^\d{4}-\d{1,2}$/.test(str)) {
-    const parts = str.split('-');
-    const y = parseInt(parts[0], 10);
-    const m = parseInt(parts[1], 10);
-    const lastDay = new Date(y, m, 0).getDate();
-    const monthStart = `${y}-${String(m).padStart(2, '0')}-01`;
-    const monthEnd = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    const orgSettings = options.orgSettings || options.state?.orgSettings || {};
+    const cycleRange = getCycleDateRange(str, orgSettings);
 
-    // شرط التداخل: يبدأ قبل نهاية الشهر، وينتهي بعد بداية الشهر (أو مفتوح)
-    if (start && start > monthEnd) return false;
-    if (effectiveEnd && effectiveEnd < monthStart) return false;
+    const cycleStart = cycleRange?.startDate || `${str}-01`;
+    const cycleEnd = cycleRange?.endDate || `${str}-31`;
+
+    // شرط التداخل مع دورة الرواتب الفعلية:
+    // يبدأ قبل نهاية الدورة، وينتهي بعد بداية الدورة (أو مستمر/مفتوح)
+    if (start && start > cycleEnd) return false;
+    if (effectiveEnd && effectiveEnd < cycleStart) return false;
 
     // 🛡️ صمام الأمان الفوري: إذا كان المطلوب الكادر النشط فقط وكان الانتداب قد انتهى قبل اليوم
     if (options.currentActiveOnly) {
@@ -88,16 +89,81 @@ export function isDateOrPeriodCovered(sec, targetDateOrPeriod = null, options = 
 }
 
 /**
+ * حساب بدل الانتداب النسبي (Pro-Rata) للدورات المتقاطعة (Cross-Cycle)
+ * عندما يمتد الانتداب عبر أكثر من دورة رواتب (أو يبدأ/ينتهي في منتصف الدورة)
+ * يُحسب البدل المستحق للدورة بناءً على نسبة الأيام الواقعة داخل حدود دورة الصرف
+ * 
+ * @param {Object} sec - كائن الانتداب
+ * @param {string} cycleStartDate - بداية دورة الرواتب (YYYY-MM-DD)
+ * @param {string} cycleEndDate - نهاية دورة الرواتب (YYYY-MM-DD)
+ * @returns {Object} { daysInCycle, totalDays, apportionedAllowance }
+ */
+export function calculateApportionedSecondmentAllowance(sec, cycleStartDate, cycleEndDate) {
+  if (!sec) return { daysInCycle: 0, totalDays: 0, apportionedAllowance: 0 };
+  const allowance = parseFloat(sec.secondmentAllowance || sec.allowance || 0) || 0;
+  if (allowance <= 0) return { daysInCycle: 0, totalDays: 0, apportionedAllowance: 0 };
+
+  const start = sec.startDate ? String(sec.startDate).slice(0, 10) : null;
+  const rawEnd = sec.endDate ? String(sec.endDate).slice(0, 10) : null;
+  const recallDate = sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : null;
+  const effectiveEnd = recallDate && rawEnd ? (recallDate < rawEnd ? recallDate : rawEnd) : (recallDate || rawEnd);
+
+  // إذا لم يكن هناك تاريخ بداية، لا يمكن حساب الأيام بدقة
+  if (!start) {
+    return { daysInCycle: 0, totalDays: 0, apportionedAllowance: allowance };
+  }
+
+  // إذا كان الانتداب مفتوحاً ولم يُحدد تاريخ نهاية:
+  if (!effectiveEnd) {
+    // إذا كان يبدأ بعد نهاية دورة الصرف
+    if (cycleEndDate && start > cycleEndDate) {
+      return { daysInCycle: 0, totalDays: 0, apportionedAllowance: 0 };
+    }
+    return { daysInCycle: 30, totalDays: 30, apportionedAllowance: allowance };
+  }
+
+  // حساب إجمالي أيام الانتداب الفعلية (شاملة البداية والنهاية)
+  const dStart = new Date(start + 'T00:00:00Z');
+  const dEnd = new Date(effectiveEnd + 'T00:00:00Z');
+  const totalDays = Math.max(1, Math.round((dEnd - dStart) / (1000 * 60 * 60 * 24)) + 1);
+
+  // حساب التقاطع مع دورة الصرف
+  const cStart = cycleStartDate ? String(cycleStartDate).slice(0, 10) : start;
+  const cEnd = cycleEndDate ? String(cycleEndDate).slice(0, 10) : effectiveEnd;
+
+  const overlapStart = start > cStart ? start : cStart;
+  const overlapEnd = effectiveEnd < cEnd ? effectiveEnd : cEnd;
+
+  if (overlapStart > overlapEnd) {
+    return { daysInCycle: 0, totalDays, apportionedAllowance: 0 };
+  }
+
+  const dOverlapStart = new Date(overlapStart + 'T00:00:00Z');
+  const dOverlapEnd = new Date(overlapEnd + 'T00:00:00Z');
+  const daysInCycle = Math.round((dOverlapEnd - dOverlapStart) / (1000 * 60 * 60 * 24)) + 1;
+
+  const apportionedAllowance = Math.round((allowance * daysInCycle / totalDays) * 100) / 100;
+
+  return {
+    daysInCycle,
+    totalDays,
+    apportionedAllowance
+  };
+}
+
+/**
  * جلب وثيقة الانتداب النشطة لموظف في تاريخ معين أو شهر معين (أو اليوم)
  */
 export function getActiveSecondment(employeeId, dateStr = null, state = null, options = {}) {
   if (!employeeId || !state || !state.secondments) return null;
   const empIdStr = String(employeeId).trim();
   const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const sourceList = partition ? (partition.secondmentsByEmp.get(empIdStr) || []) : (state.secondments || []);
 
-  return (state.secondments || []).find((sec) => {
+  return sourceList.find((sec) => {
     if (!sec || sec.status === 'CANCELLED') return false;
-    
+
     // 🛡️ صمام الأمان الفوري: النقل النهائي ليس انتداباً ولا يُعامل ككائن انتداب نهائياً
     if (sec.assignmentType === 'permanent_transfer' || sec.status === 'TRANSFERRED' || sec.status === 'SCHEDULED') {
       return false;
@@ -225,7 +291,7 @@ export function getActivePermanentTransfer(employeeId, state = null) {
     if (!s || s.status === 'CANCELLED') return false;
     if (s.assignmentType !== 'permanent_transfer' && s.status !== 'TRANSFERRED') return false;
     const matchEmp = (empIdStr && String(s.employeeId).trim() === empIdStr) ||
-                     (s.employeeCode && String(s.employeeCode).trim() === empIdStr);
+      (s.employeeCode && String(s.employeeCode).trim() === empIdStr);
     return Boolean(matchEmp);
   }) || null;
 }

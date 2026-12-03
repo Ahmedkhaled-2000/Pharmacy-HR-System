@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
 import { Building2, Calendar, CheckCircle2, AlertTriangle, ArrowLeft, Clock, ShieldCheck } from 'lucide-react';
-import { getBranchOperatingHours, calcHourlyStaffDensity } from '../../utils/branchTimelineEngine';
+import {
+  getBranchOperatingHours,
+  calcHourlyStaffDensity,
+  calcSimultaneousOvertime,
+  calcBranchCoverageMetrics
+} from '../../utils/branchTimelineEngine';
 
 /**
  * 🌐 MultiBranchMatrixView
@@ -9,7 +14,10 @@ import { getBranchOperatingHours, calcHourlyStaffDensity } from '../../utils/bra
 export default function MultiBranchMatrixView({
   branches = [],
   shifts = [],
+  rosters = [],
   employees = [],
+  state = null,
+  graceMinutes = 30,
   defaultDate = '',
   onSelectBranch = () => {}
 }) {
@@ -109,15 +117,16 @@ export default function MultiBranchMatrixView({
               <th style={{ padding: '12px 14px', textAlign: 'right', width: '220px' }}>الفرع</th>
               <th style={{ padding: '12px 10px', textAlign: 'center', width: '150px' }}>ساعات عمل الفرع</th>
               <th style={{ padding: '12px 10px', textAlign: 'center', width: '160px' }}>تاريخ الفحص</th>
-              <th style={{ padding: '12px 10px', textAlign: 'center', width: '300px' }}>مخطط التغطية (24 ساعة)</th>
-              <th style={{ padding: '12px 10px', textAlign: 'center', width: '130px' }}>حالة التغطية</th>
-              <th style={{ padding: '12px 14px', textAlign: 'center', width: '110px' }}>إجراء</th>
+              <th style={{ padding: '12px 10px', textAlign: 'center', width: '280px' }}>مخطط التغطية (24 ساعة)</th>
+              <th style={{ padding: '12px 10px', textAlign: 'center', width: '165px' }}>التغطية وعجز الصيادلة</th>
+              <th style={{ padding: '12px 10px', textAlign: 'center', width: '130px' }}>التداخل الوظيفي</th>
+              <th style={{ padding: '12px 14px', textAlign: 'center', width: '100px' }}>إجراء</th>
             </tr>
           </thead>
           <tbody>
             {branches.length === 0 ? (
               <tr>
-                <td colSpan="6" style={{ textAlign: 'center', padding: '30px', color: '#64748b' }}>
+                <td colSpan="7" style={{ textAlign: 'center', padding: '30px', color: '#64748b' }}>
                   لا توجد فروع مسجلة بالمنظومة حتى الآن.
                 </td>
               </tr>
@@ -125,18 +134,16 @@ export default function MultiBranchMatrixView({
               branches.map((b, idx) => {
                 const targetDate = branchDates[b.id] || unifiedDate;
                 const opHours = getBranchOperatingHours(b);
-                const density = calcHourlyStaffDensity(shifts, targetDate, b, employees);
+                const density = calcHourlyStaffDensity(shifts, targetDate, b, employees, null, 'all');
+                const simList = calcSimultaneousOvertime(shifts, rosters, employees, targetDate, b, null, graceMinutes, state);
+                const metrics = calcBranchCoverageMetrics(density, shifts, b, simList);
 
-                // حساب التغطية
-                let coveredHours = 0;
-                let gapHours = 0;
-                for (const h of density) {
-                  if (h.count > 0) coveredHours++;
-                  else if (h.isInBranchHours) gapHours++;
-                }
-
-                const expected = opHours.expectedOperatingHours || 24;
-                const coveragePercent = Math.min(100, Math.round((coveredHours / expected) * 100));
+                const coveragePercent = metrics.coveragePercent;
+                const coveredHours = metrics.coveredHoursCount;
+                const expected = metrics.expectedHours;
+                const gapHours = metrics.gapHoursCount;
+                const pharmGapHours = metrics.pharmacistGapHoursCount;
+                const overlapCount = metrics.simultaneousOvertimeCount;
 
                 return (
                   <tr
@@ -216,10 +223,12 @@ export default function MultiBranchMatrixView({
                         {density.map((item) => {
                           const isCovered = item.count > 0;
                           const isInHours = item.isInBranchHours;
+                          const isPharmGap = Boolean(item.isPharmacistGap);
 
                           let bg = '#e2e8f0';
-                          if (isCovered) bg = item.count >= 2 ? '#10b981' : '#f59e0b';
-                          else if (isInHours) bg = '#ef4444'; // ثغرة
+                          if (isCovered && isPharmGap) bg = '#f97316';
+                          else if (isCovered) bg = item.count >= 2 ? '#10b981' : '#f59e0b';
+                          else if (isInHours) bg = '#ef4444';
 
                           return (
                             <div
@@ -230,33 +239,70 @@ export default function MultiBranchMatrixView({
                                 borderRadius: '2px',
                                 transition: 'transform 0.15s ease'
                               }}
-                              title={`س ${item.hourLabel}: ${item.count} موظفين`}
+                              title={`س ${item.hourLabel}: ${item.count} موظفين (${item.pharmacistCount ?? 0} صيدلي)${isPharmGap ? ' — ⚠️ عجز صيدلي' : ''}`}
                             />
                           );
                         })}
                       </div>
                     </td>
 
-                    {/* شارة نسبة التغطية */}
+                    {/* شارة نسبة التغطية وعجز الصيادلة */}
                     <td style={{ padding: '10px', textAlign: 'center' }}>
-                      <div
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
+                        <div
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            padding: '3px 10px',
+                            borderRadius: '12px',
+                            fontSize: '12px',
+                            fontWeight: 800,
+                            background: coveragePercent >= 95 && pharmGapHours === 0 ? '#dcfce7' : gapHours > 0 ? '#fee2e2' : '#fef3c7',
+                            color: coveragePercent >= 95 && pharmGapHours === 0 ? '#15803d' : gapHours > 0 ? '#dc2626' : '#b45309',
+                            border: `1px solid ${coveragePercent >= 95 && pharmGapHours === 0 ? '#86efac' : gapHours > 0 ? '#fca5a5' : '#fde68a'}`
+                          }}
+                        >
+                          {coveragePercent >= 95 && pharmGapHours === 0 ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+                          <span>{coveragePercent}%</span>
+                          {gapHours > 0 && <span style={{ fontSize: '10.5px' }}>({gapHours} س خلو)</span>}
+                        </div>
+                        {pharmGapHours > 0 && (
+                          <span
+                            style={{
+                              fontSize: '10.5px',
+                              fontWeight: 800,
+                              color: '#c2410c',
+                              background: '#ffedd5',
+                              border: '1px solid #fed7aa',
+                              borderRadius: '8px',
+                              padding: '1px 7px'
+                            }}
+                          >
+                            ⚠️ {pharmGapHours} س عجز صيدلي
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* شارة التداخل الوظيفي غير المخطط */}
+                    <td style={{ padding: '10px', textAlign: 'center' }}>
+                      <span
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: '4px',
                           padding: '3px 10px',
                           borderRadius: '12px',
-                          fontSize: '12px',
+                          fontSize: '11.5px',
                           fontWeight: 800,
-                          background: coveragePercent >= 95 ? '#dcfce7' : gapHours > 0 ? '#fee2e2' : '#fef3c7',
-                          color: coveragePercent >= 95 ? '#15803d' : gapHours > 0 ? '#dc2626' : '#b45309',
-                          border: `1px solid ${coveragePercent >= 95 ? '#86efac' : gapHours > 0 ? '#fca5a5' : '#fde68a'}`
+                          background: overlapCount > 0 ? '#ffedd5' : '#f0fdf4',
+                          color: overlapCount > 0 ? '#c2410c' : '#15803d',
+                          border: `1px solid ${overlapCount > 0 ? '#fed7aa' : '#bbf7d0'}`
                         }}
                       >
-                        {coveragePercent >= 95 ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
-                        <span>{coveragePercent}%</span>
-                        {gapHours > 0 && <span style={{ fontSize: '10.5px' }}>({gapHours} س عجز)</span>}
-                      </div>
+                        {overlapCount > 0 ? `${overlapCount} تداخل وظيفي` : '0 تداخل'}
+                      </span>
                     </td>
 
                     {/* زر الاستعراض التفصيلي */}

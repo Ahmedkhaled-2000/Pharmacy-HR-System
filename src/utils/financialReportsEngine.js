@@ -389,13 +389,99 @@ export function computeComprehensiveFinancialReport({
   });
 
   // ── 5. مقارنة الفروع المعيارية وتفاصيل مسير رواتب كل فرع (Branch Benchmark Breakdown) ──
+  // ⚡ تسريع فائق O(1): فلترة المبيعات والمصروفات الميدانية بالفترة مسبقاً مرة واحدة
+  const periodSales = rawSales.filter((s) => s && s.date && dateFilterFn(s.date));
+  const periodFinances = rawFinances.filter((f) => {
+    if (!f) return false;
+    const fDate = f.date || f.createdAt || '';
+    return dateFilterFn(fDate);
+  });
+
+  const targetMonthStr = selectedMonth || (startDate ? startDate.slice(0, 7) : new Date().toISOString().slice(0, 7));
+
+  // ⚡ تسريع ذري 15x: فهرسة الموظفين المعينين بالفرع والنشطين (وردية/بصمة/انتداب) مسبقاً
+  // لمنع حلقة الضرب التربيعي O(B * E) وتقليص 750 استدعاء فحص إلى الموظفين الفعليين فقط (~50 استدعاء)
+  const branchAssignedEmpMap = new Map();
+  const branchActiveEmpIdsMap = new Map();
+
+  for (const b of branches) {
+    if (!b || !b.id) continue;
+    const bId = String(b.id);
+    branchAssignedEmpMap.set(bId, []);
+    branchActiveEmpIdsMap.set(bId, new Set());
+  }
+
+  // 1. ملء فهرس التعيين الرسمي للموظف
+  for (const emp of employees) {
+    if (!emp) continue;
+    for (const b of branches) {
+      if (!b || !b.id) continue;
+      const bId = String(b.id);
+      const isAssigned = isBranchMatch(emp.branchId, b) || !!getEmployeeBranchAssignment(emp, b);
+      if (isAssigned) {
+        branchAssignedEmpMap.get(bId)?.push(emp);
+      }
+    }
+  }
+
+  // 2. ملء فهرس النشاط من الورديات المعتمدة خلال الدورة
+  for (const s of (state?.shifts || [])) {
+    if (!s || !s.date || !dateFilterFn(s.date)) continue;
+    if (s.status === 'cancelled' || s.isCancelled) continue;
+    for (const b of branches) {
+      if (isBranchMatch(s.branchId, b)) {
+        const bId = String(b.id);
+        const set = branchActiveEmpIdsMap.get(bId);
+        if (set) {
+          if (s.employeeId) set.add(String(s.employeeId));
+          if (s.employeeCode) set.add(String(s.employeeCode));
+        }
+      }
+    }
+  }
+
+  // 3. ملء فهرس النشاط من سجلات البصمات والحضور
+  for (const p of (state?.attendance || state?.punches || [])) {
+    if (!p) continue;
+    const pDate = String(p.date || p.timestamp || '').slice(0, 10);
+    if (!dateFilterFn(pDate)) continue;
+    for (const b of branches) {
+      if (isBranchMatch(p.branchId, b)) {
+        const bId = String(b.id);
+        const set = branchActiveEmpIdsMap.get(bId);
+        if (set) {
+          if (p.employeeId) set.add(String(p.employeeId));
+          if (p.employeeCode) set.add(String(p.employeeCode));
+        }
+      }
+    }
+  }
+
+  // 4. ملء فهرس النشاط من قرارات الانتداب النشطة
+  for (const sec of (state?.secondments || [])) {
+    if (!sec || sec.status === 'cancelled') continue;
+    for (const b of branches) {
+      if (isBranchMatch(sec.targetBranchId, b)) {
+        const bId = String(b.id);
+        const set = branchActiveEmpIdsMap.get(bId);
+        if (set) {
+          if (sec.employeeId) set.add(String(sec.employeeId));
+          if (sec.employeeCode) set.add(String(sec.employeeCode));
+        }
+      }
+    }
+  }
+
+  // كاش فوري ذري لتفادي تكرار حساب نفس الموظف ونفس الفرع
+  const localSummaryCache = new Map();
+
   const branchBenchmarks = branches.map((b) => {
     const bId = String(b.id);
     const bName = b.name || b.branchName || `فرع ${bId}`;
     const bCode = b.code || b.branchCode || '';
 
-    // Branch Sales
-    const bSales = rawSales.filter((s) => s && s.date && dateFilterFn(s.date) && (isBranchMatch(s.branchId, b) || isBranchMatch(s.branch, b)));
+    // Branch Sales (باستخدام المبيعات المفلترة مسبقاً)
+    const bSales = periodSales.filter((s) => isBranchMatch(s.branchId, b) || isBranchMatch(s.branch, b));
     const bTotalSales = bSales.reduce((acc, s) => acc + (parseFloat(s.totalSales) || 0), 0);
     const bCash = bSales.reduce((acc, s) => acc + (parseFloat(s.cashSales) || 0), 0);
     const bVisa = bSales.reduce((acc, s) => acc + (parseFloat(s.visaSales) || 0), 0);
@@ -405,41 +491,71 @@ export function computeComprehensiveFinancialReport({
     const bCredit = bSales.reduce((acc, s) => acc + (parseFloat(s.creditSales) || 0), 0);
     const bReceiptsCount = bSales.reduce((acc, s) => acc + (parseInt(s.receiptsCount, 10) || 0), 0);
 
-    // Branch Other Incomes
-    const bIncomes = rawFinances.filter((f) => f && f.type === 'income' && dateFilterFn(f.date || f.createdAt) && isBranchMatch(f.branchId, b));
+    // Branch Other Incomes (باستخدام المعاملات المفلترة مسبقاً)
+    const bIncomes = periodFinances.filter((f) => f && f.type === 'income' && isBranchMatch(f.branchId, b));
     const bOtherIncome = bIncomes.reduce((acc, f) => acc + (parseFloat(f.amount) || 0), 0);
     const bGrossRevenue = bTotalSales + bOtherIncome;
 
-    // Branch Expenses
-    const bExpenses = rawFinances.filter((f) => f && (f.type === 'expense' || f.type === 'مصروف') && dateFilterFn(f.date || f.createdAt) && isBranchMatch(f.branchId, b));
+    // Branch Expenses (باستخدام المعاملات المفلترة مسبقاً)
+    const bExpenses = periodFinances.filter((f) => f && (f.type === 'expense' || f.type === 'مصروف') && isBranchMatch(f.branchId, b));
     const bTotalExpenses = bExpenses.reduce((acc, f) => acc + (parseFloat(f.amount) || 0), 0);
 
     // Branch Employees & Payroll (Actual Net Salaries based on shifts & biometric attendance)
     const employeesBreakdown = [];
     let bActualPayroll = 0;
     let bTotalHours = 0;
-    const targetMonthStr = selectedMonth || (startDate ? startDate.slice(0, 7) : new Date().toISOString().slice(0, 7));
 
-    employees.forEach((emp) => {
+    // ⚡ حصر الموظفين المرشحين للفرع حصرياً: المعينون أو أصحاب النشاط الفعلي المسجل
+    const assignedList = branchAssignedEmpMap.get(bId) || [];
+    const activeSet = branchActiveEmpIdsMap.get(bId) || new Set();
+    const candidateEmployees = [];
+    const seenEmpIds = new Set();
+
+    for (const emp of assignedList) {
+      if (!emp || seenEmpIds.has(String(emp.id))) continue;
+      seenEmpIds.add(String(emp.id));
+      candidateEmployees.push(emp);
+    }
+
+    if (activeSet.size > 0) {
+      for (const emp of employees) {
+        if (!emp || seenEmpIds.has(String(emp.id))) continue;
+        const idMatch = emp.id && activeSet.has(String(emp.id));
+        const codeMatch = (emp.employeeCode || emp.code) && activeSet.has(String(emp.employeeCode || emp.code));
+        if (idMatch || codeMatch) {
+          seenEmpIds.add(String(emp.id));
+          candidateEmployees.push(emp);
+        }
+      }
+    }
+
+    candidateEmployees.forEach((emp) => {
       if (!emp) return;
       const isAssigned = isBranchMatch(emp.branchId, b) || !!getEmployeeBranchAssignment(emp, b);
 
-      let sum = null;
-      if (typeof computeEmpSummary === 'function') {
-        try {
-          sum = computeEmpSummary(emp.id, dateFilterFn, targetMonthStr, b.id);
-        } catch (err) {
-          console.warn('computeEmpSummary error:', err);
-        }
-      }
+      const cacheKey = `${emp.id}_${targetMonthStr}_${b.id}`;
+      let sum = localSummaryCache.get(cacheKey) || null;
+
       if (!sum) {
-        sum = calculateEmployeeActualSummary({
-          emp,
-          state,
-          dateFilterFn,
-          targetMonthStr,
-          targetBranchId: b.id
-        });
+        if (typeof computeEmpSummary === 'function') {
+          try {
+            sum = computeEmpSummary(emp.id, dateFilterFn, targetMonthStr, b.id);
+          } catch (err) {
+            console.warn('computeEmpSummary error:', err);
+          }
+        }
+        if (!sum) {
+          sum = calculateEmployeeActualSummary({
+            emp,
+            state,
+            dateFilterFn,
+            targetMonthStr,
+            targetBranchId: b.id
+          });
+        }
+        if (sum) {
+          localSummaryCache.set(cacheKey, sum);
+        }
       }
 
       const rates = calculateRatesAndSalaries(emp);

@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   UploadCloud
 } from 'lucide-react';
+import { API_BASE_URL } from '../../utils/apiClient';
 
 export default function SubscriptionBillingCard({
   state = {},
@@ -49,7 +50,7 @@ export default function SubscriptionBillingCard({
       const headers = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const url = `/api/tenant/subscription-details?company_id=${encodeURIComponent(compId)}&company_code=${encodeURIComponent(compCode)}&storage_key=${encodeURIComponent(storageKey)}`;
+      const url = `${API_BASE_URL}/tenant/subscription-details?company_id=${encodeURIComponent(compId)}&company_code=${encodeURIComponent(compCode)}&storage_key=${encodeURIComponent(storageKey)}`;
       const res = await fetch(url, { headers });
       const data = await res.json();
 
@@ -91,7 +92,7 @@ export default function SubscriptionBillingCard({
 
   const fetchPaymentMethods = async () => {
     try {
-      const res = await fetch('/api/system/payment-methods');
+      const res = await fetch(`${API_BASE_URL}/system/payment-methods`);
       const data = await res.json();
       if (data?.success && Array.isArray(data.payment_methods) && data.payment_methods.length > 0) {
         setPaymentMethods(data.payment_methods);
@@ -101,7 +102,7 @@ export default function SubscriptionBillingCard({
 
   const fetchInvoiceSettings = async () => {
     try {
-      const res = await fetch('/api/system/invoice-settings');
+      const res = await fetch(`${API_BASE_URL}/system/invoice-settings`);
       const data = await res.json();
       if (data?.success && data.settings) {
         setInvoiceSettings(data.settings);
@@ -201,9 +202,13 @@ export default function SubscriptionBillingCard({
 
     setApplyingPromo(true);
     try {
-      const res = await fetch('/api/tenant/apply-promo', {
+      const token = localStorage.getItem('app_auth_token');
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      const res = await fetch(`${API_BASE_URL}/tenant/apply-promo`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           code: promoCodeInput.trim(),
           company_id: company.id
@@ -258,7 +263,7 @@ export default function SubscriptionBillingCard({
       const headers = { 'Content-Type': 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const res = await fetch('/api/tenant/subscription/renew', {
+      const res = await fetch(`${API_BASE_URL}/tenant/subscription/renew`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -269,6 +274,7 @@ export default function SubscriptionBillingCard({
           amount: contractPrice,
           payment_method: renewMethod,
           transaction_reference: transactionRef,
+          payment_proof_url: receiptBase64,
           receipt_url: receiptBase64,
           notes: renewalNotes
         })
@@ -445,7 +451,7 @@ export default function SubscriptionBillingCard({
                 طلب تجديد الاشتراك قيد المراجعة والاعتماد لدى مطور المنظومة ⏳
               </div>
               <div style={{ fontSize: '12px', color: '#b45309', marginTop: '3px' }}>
-                رقم العقد: <b>{pendingRenewal.contract_number}</b> · مبلغ التجديد: <b>{Number(pendingRenewal.amount).toLocaleString()} ج.م</b> · المدة التعاقدية: <b>{pendingRenewal.months} شهر</b> · سيتم تفعيل التجديد وإرسال الفاتورة عبر الواتساب فور الاعتماد.
+                رقم العقد: <b>{pendingRenewal.contract_number || 'بدون عقد'}</b> · مبلغ التجديد: <b>{Number(pendingRenewal.amount || 0).toLocaleString()} ج.م</b> · المدة التعاقدية: <b>{pendingRenewal.duration_months || pendingRenewal.months || 1} شهر</b> · سيتم تفعيل التجديد وإرسال الفاتورة عبر الواتساب فور الاعتماد.
               </div>
             </div>
           </div>
@@ -1057,46 +1063,57 @@ export default function SubscriptionBillingCard({
                 border: '1px solid var(--border)',
                 fontSize: '12px'
               }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                  <span style={{ fontWeight: 800, color: 'var(--text)' }}>
-                    {renewMethod === 'instapay' ? '⚡ بيانات الدفع عبر انستاباي (InstaPay):' :
-                     renewMethod === 'vodafone_cash' ? '📱 بيانات الدفع عبر فودافون كاش:' :
-                     '🏛️ بيانات الحساب البنكي الرسمي:'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const val = renewMethod === 'instapay' ? '01080739315' :
-                                  renewMethod === 'vodafone_cash' ? '01080739315' :
-                                  'EG1200030000000001080739315';
-                      copyToClipboard(val, 'بيانات التحويل');
-                    }}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: '#0284c7',
-                      fontSize: '11px',
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px'
-                    }}
-                  >
-                    <Copy size={12} />
-                    <span>نسخ الرقم</span>
-                  </button>
-                </div>
-                <div style={{ fontSize: '13px', fontWeight: 900, color: '#0ea5e9', direction: 'ltr', textAlign: 'right' }}>
-                  {renewMethod === 'instapay' ? '01080739315 (InstaPay / Vodafone Cash)' :
-                   renewMethod === 'vodafone_cash' ? '01080739315' :
-                   'IBAN: EG1200030000000001080739315 - البنك الأهلي'}
-                </div>
-                <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
-                  {renewMethod === 'instapay' ? 'يرجى كتابة كود المؤسسة في وصف التحويل إن أمكن.' :
-                   renewMethod === 'vodafone_cash' ? 'يرجى تحويل صافي المبلغ المحدد بالعقد بالضبط.' :
-                   'اسم المستفيد: منظومة فارماكور السحابية.'}
-                </div>
+              {(() => {
+                const matchedMethod = paymentMethods.find((pm) => pm && (pm.id === renewMethod || pm.type === renewMethod));
+                const methodTitle = matchedMethod?.name || (
+                  renewMethod === 'instapay' ? 'بيانات الدفع عبر انستاباي (InstaPay):' :
+                  renewMethod === 'vodafone_cash' ? 'بيانات الدفع عبر فودافون كاش:' :
+                  'بيانات الحساب البنكي الرسمي:'
+                );
+                const methodAccount = matchedMethod?.account || (
+                  renewMethod === 'instapay' ? '01080739315' :
+                  renewMethod === 'vodafone_cash' ? '01080739315' :
+                  'EG1200030000000001080739315'
+                );
+                const methodDetails = matchedMethod?.details || (
+                  renewMethod === 'instapay' ? 'يرجى كتابة كود المؤسسة في وصف التحويل إن أمكن.' :
+                  renewMethod === 'vodafone_cash' ? 'يرجى تحويل صافي المبلغ المحدد بالعقد بالضبط.' :
+                  'اسم المستفيد: منظومة فارماكور السحابية.'
+                );
+                return (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                      <span style={{ fontWeight: 800, color: 'var(--text)' }}>
+                        {methodTitle}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyToClipboard(methodAccount, 'بيانات التحويل')}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: '#0284c7',
+                          fontSize: '11px',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '4px'
+                        }}
+                      >
+                        <Copy size={12} />
+                        <span>نسخ الرقم</span>
+                      </button>
+                    </div>
+                    <div style={{ fontSize: '13px', fontWeight: 900, color: '#0ea5e9', direction: 'ltr', textAlign: 'right' }}>
+                      {methodAccount}
+                    </div>
+                    <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
+                      {methodDetails}
+                    </div>
+                  </>
+                );
+              })()}
               </div>
 
               {/* Receipt Image Upload */}

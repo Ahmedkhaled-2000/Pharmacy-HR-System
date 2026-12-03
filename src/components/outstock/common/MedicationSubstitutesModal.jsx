@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { renderActiveIngredientBadges } from '../../../utils/activeIngredientsHelper';
+import { renderOutstockClientTemplate } from '../../../utils/outstockWhatsappTemplates';
 
 /**
  * MedicationSubstitutesModal.jsx
@@ -111,16 +112,16 @@ export default function MedicationSubstitutesModal({
   };
 
   const shareToWhatsApp = (sub) => {
-    const custTxt = customerName ? `عزيزنا العميل (${customerName})،\n` : 'تحية طيبة زميلنا العزيز،\n';
-    const brTxt = branchName ? `بصيدلية ${branchName}` : 'بالصيدلية';
-    const msg = `${custTxt}` +
-      `بخصوص استفساركم عن دواء: *${medicationName || searchTerm}*\n` +
-      `نفيدكم بتوفر البديل المعتمد بنفس المادة الفعالة والتركيز ${brTxt}:\n\n` +
-      `⭐ *الاسم التجاري:* ${sub.trade_name_ar || sub.trade_name_en} (${sub.dosage_form || 'أقراص'})\n` +
-      `💵 *السعر الرسمي:* ${sub.public_price} ج.م\n` +
-      (sub.unit_price ? `🏷️ *سعر الوحدة/الشريط:* ${sub.unit_price} ج.م\n` : '') +
-      `🏢 *الشركة المصنعة:* ${sub.manufacturer || 'معتمدة من هيئة الدواء'}\n\n` +
-      `يمكنكم تأكيد حجز الصنف أو استلامه مباشرة 🌸`;
+    const msg = renderOutstockClientTemplate('substitute_suggestion', {
+      customer_name: customerName || 'العميل العزيز',
+      order_number: '—',
+      branch_name: branchName || 'الصيدلية',
+      medication_name: medicationName || searchTerm || '',
+      substitute_name: `${sub.trade_name_ar || sub.trade_name_en} (${sub.dosage_form || 'أقراص'})`,
+      substitute_price: String(sub.public_price || '0'),
+      substitute_unit_price: String(sub.unit_price || ''),
+      substitute_company: sub.manufacturer || 'معتمدة من هيئة الدواء'
+    });
 
     let cleanPhone = customerPhone ? String(customerPhone).replace(/\D/g, '') : '';
     if (cleanPhone.startsWith('01') && cleanPhone.length === 11) {
@@ -476,109 +477,109 @@ export default function MedicationSubstitutesModal({
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '12px' }}>
-                {data.substitutes.map((sub, idx) => (
-                  <div
-                    key={sub.id || idx}
-                    style={{
-                      border: '1.5px solid #e2e8f0',
-                      borderRadius: '16px',
-                      padding: '14px 18px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: '12px',
-                      transition: 'all 0.2s',
-                      background: '#ffffff'
-                    }}
-                  >
-                    <div style={{ flex: 1, minWidth: '220px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span
-                          style={{
-                            background: '#ccfbf1',
-                            color: '#0f766e',
-                            fontSize: '11px',
-                            fontWeight: '800',
-                            padding: '3px 8px',
-                            borderRadius: '6px'
-                          }}
-                        >
-                          #{idx + 1}
-                        </span>
-                        <h4 style={{ margin: 0, fontSize: '15px', fontWeight: '800', color: '#0f172a' }}>
-                          {sub.trade_name_ar || sub.trade_name_en}
-                        </h4>
-                        {sub.trade_name_en && sub.trade_name_ar && (
-                          <span style={{ fontSize: '12px', color: '#64748b', direction: 'ltr' }}>
-                            ({sub.trade_name_en})
-                          </span>
-                        )}
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '12px', marginTop: '6px', fontSize: '12px', color: '#64748b' }}>
-                        {sub.dosage_form && <span>💊 {sub.dosage_form}</span>}
-                        {sub.manufacturer && <span>🏢 {sub.manufacturer}</span>}
-                        {sub.pack_size > 1 && <span>📦 عبوة {sub.pack_size} {sub.unit_name || 'شريط'}</span>}
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                      <div style={{ textAlign: 'left' }}>
-                        <div style={{ fontSize: '17px', fontWeight: '900', color: '#0f766e' }}>
-                          {sub.public_price} <span style={{ fontSize: '12px' }}>ج.م</span>
-                        </div>
-                        {sub.unit_price > 0 && sub.pack_size > 1 && (
-                          <div style={{ fontSize: '11px', color: '#64748b' }}>
-                            {sub.unit_price} ج.م / {sub.unit_name || 'شريط'}
+                    {data.substitutes.map((sub, idx) => (
+                      <div
+                        key={sub.id || idx}
+                        style={{
+                          border: '1.5px solid #e2e8f0',
+                          borderRadius: '16px',
+                          padding: '14px 18px',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '12px',
+                          transition: 'all 0.2s',
+                          background: '#ffffff'
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: '220px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span
+                              style={{
+                                background: '#ccfbf1',
+                                color: '#0f766e',
+                                fontSize: '11px',
+                                fontWeight: '800',
+                                padding: '3px 8px',
+                                borderRadius: '6px'
+                              }}
+                            >
+                              #{idx + 1}
+                            </span>
+                            <h4 style={{ margin: 0, fontSize: '15px', fontWeight: '800', color: '#0f172a' }}>
+                              {sub.trade_name_ar || sub.trade_name_en}
+                            </h4>
+                            {sub.trade_name_en && sub.trade_name_ar && (
+                              <span style={{ fontSize: '12px', color: '#64748b', direction: 'ltr' }}>
+                                ({sub.trade_name_en})
+                              </span>
+                            )}
                           </div>
-                        )}
-                      </div>
 
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <button
-                          onClick={() => copySubstituteToClipboard(sub)}
-                          style={{
-                            padding: '8px 12px',
-                            borderRadius: '10px',
-                            background: copiedId === sub.id ? '#dcfce7' : '#f1f5f9',
-                            color: copiedId === sub.id ? '#15803d' : '#334155',
-                            border: '1px solid #cbd5e1',
-                            fontSize: '12px',
-                            fontWeight: '700',
-                            cursor: 'pointer'
-                          }}
-                          title="نسخ بيانات البديل للحافظة"
-                        >
-                          {copiedId === sub.id ? 'تم النسخ ✓' : 'نسخ 📋'}
-                        </button>
+                          <div style={{ display: 'flex', gap: '12px', marginTop: '6px', fontSize: '12px', color: '#64748b' }}>
+                            {sub.dosage_form && <span>💊 {sub.dosage_form}</span>}
+                            {sub.manufacturer && <span>🏢 {sub.manufacturer}</span>}
+                            {sub.pack_size > 1 && <span>📦 عبوة {sub.pack_size} {sub.unit_name || 'شريط'}</span>}
+                          </div>
+                        </div>
 
-                        <button
-                          onClick={() => shareToWhatsApp(sub)}
-                          style={{
-                            padding: '8px 14px',
-                            borderRadius: '10px',
-                            background: '#25d366',
-                            color: '#ffffff',
-                            border: 'none',
-                            fontSize: '12px',
-                            fontWeight: '700',
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                          }}
-                          title="إرسال بيانات البديل للعميل بالواتساب"
-                        >
-                          واتساب 💬
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+                          <div style={{ textAlign: 'left' }}>
+                            <div style={{ fontSize: '17px', fontWeight: '900', color: '#0f766e' }}>
+                              {sub.public_price} <span style={{ fontSize: '12px' }}>ج.م</span>
+                            </div>
+                            {sub.unit_price > 0 && sub.pack_size > 1 && (
+                              <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                {sub.unit_price} ج.م / {sub.unit_name || 'شريط'}
+                              </div>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <button
+                              onClick={() => copySubstituteToClipboard(sub)}
+                              style={{
+                                padding: '8px 12px',
+                                borderRadius: '10px',
+                                background: copiedId === sub.id ? '#dcfce7' : '#f1f5f9',
+                                color: copiedId === sub.id ? '#15803d' : '#334155',
+                                border: '1px solid #cbd5e1',
+                                fontSize: '12px',
+                                fontWeight: '700',
+                                cursor: 'pointer'
+                              }}
+                              title="نسخ بيانات البديل للحافظة"
+                            >
+                              {copiedId === sub.id ? 'تم النسخ ✓' : 'نسخ 📋'}
+                            </button>
+
+                            <button
+                              onClick={() => shareToWhatsApp(sub)}
+                              style={{
+                                padding: '8px 14px',
+                                borderRadius: '10px',
+                                background: '#25d366',
+                                color: '#ffffff',
+                                border: 'none',
+                                fontSize: '12px',
+                                fontWeight: '700',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '4px'
+                              }}
+                              title="إرسال بيانات البديل للعميل بالواتساب"
+                            >
+                              واتساب 💬
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                </div>
+              )}
             </div>
           )}
         </div>

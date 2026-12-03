@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/app_haptic_service.dart';
 import '../../../core/services/device_provisioning_service.dart';
 import '../../../main.dart';
 import '../../providers/auth_provider.dart';
@@ -44,19 +45,18 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     final pass = _passwordController.text.trim();
 
     if (code.isEmpty || pass.isEmpty) {
+      AppHapticService.warning();
       setState(() => _localError = 'يرجى كتابة كود الموظف وكلمة المرور');
       return;
     }
 
+    AppHapticService.mediumImpact();
     setState(() => _localError = null);
     // التوجيه يدار تلقائياً وبتناغم كامل عبر AppAuthGate عند تحديث حالة authProvider
-    await ref.read(authProvider.notifier).login(code, pass);
-  }
-
-  Future<void> _submitBiometrics() async {
-    setState(() => _localError = null);
-    // التوجيه يدار تلقائياً عبر AppAuthGate
-    await ref.read(authProvider.notifier).loginWithBiometrics();
+    final success = await ref.read(authProvider.notifier).login(code, pass);
+    if (!success) {
+      AppHapticService.warning();
+    }
   }
 
   Future<void> _showUnpairConfirmation() async {
@@ -105,6 +105,17 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 🛡️ صمام أمان التوجيه اللحظي: بمجرد نجاح تسجيل الدخول، يتم نقله فورياً إلى AppAuthGate دون أي تجمد
+    ref.listen<AuthState>(authProvider, (previous, next) {
+      if (next.isAuthenticated && next.user != null && mounted) {
+        AppHapticService.success();
+        Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (_) => const AppAuthGate()),
+          (route) => false,
+        );
+      }
+    });
+
     final authState = ref.watch(authProvider);
     final displayedError = _localError ?? authState.errorMessage;
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -287,7 +298,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
                         // كود الموظف
                         Text(
-                          'كود الموظف أو اسم المستخدم',
+                          'كود الموظف / يوزر الصيدلية / إدارة المشتريات',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,
@@ -300,7 +311,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           keyboardType: TextInputType.text,
                           style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
                           decoration: InputDecoration(
-                            hintText: 'مثال: 00 أو emp-102',
+                            hintText: 'كود الموظف، هاتف، أو يوزر الصيدلية المباشر',
                             prefixIcon: const Icon(Icons.badge_outlined, color: AppColors.primary, size: 20),
                             filled: true,
                             fillColor: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
@@ -387,31 +398,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                   ),
                           ),
                         ),
-
-                        // زر الدخول السريع ببصمة الإصبع
-                        if (authState.isBiometricAvailable) ...[
-                          const SizedBox(height: 14),
-                          SizedBox(
-                            width: double.infinity,
-                            height: 48,
-                            child: OutlinedButton.icon(
-                              onPressed: authState.isLoading ? null : _submitBiometrics,
-                              style: OutlinedButton.styleFrom(
-                                side: BorderSide(color: isDark ? AppColors.accentCyan.withValues(alpha: 0.5) : AppColors.accentCyan),
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                              ),
-                              icon: const Icon(Icons.fingerprint, color: AppColors.accentCyan, size: 22),
-                              label: const Text(
-                                'الدخول السريع ببصمة الإصبع / الوجه',
-                                style: TextStyle(
-                                  color: AppColors.accentCyan,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
                       ],
                     ),
                   ),

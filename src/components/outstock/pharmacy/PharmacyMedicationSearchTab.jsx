@@ -32,6 +32,9 @@ import MedicationMasterCardModal from '../common/MedicationMasterCardModal';
 import AddMedicationModal from '../common/AddMedicationModal';
 import EmployeeCodeAuthModal from '../common/EmployeeCodeAuthModal';
 import CosmeticsProductModal from '../common/CosmeticsProductModal';
+import MedicalSupplyProductModal from '../common/MedicalSupplyProductModal';
+import PaperworkProductModal from '../common/PaperworkProductModal';
+import { getOutstockItemTypeMeta, normalizeOutstockItemType } from '../../../utils/outstockItemTypeHelper';
 import { renderActiveIngredientBadges } from '../../../utils/activeIngredientsHelper';
 
 /**
@@ -59,6 +62,8 @@ export default function PharmacyMedicationSearchTab({
   const [masterCardData, setMasterCardData] = useState(null);
   const [isLoadingMasterCard, setIsLoadingMasterCard] = useState(false);
   const [selectedCosmeticItem, setSelectedCosmeticItem] = useState(null);
+  const [selectedMedicalSupplyItem, setSelectedMedicalSupplyItem] = useState(null);
+  const [selectedPaperworkItem, setSelectedPaperworkItem] = useState(null);
 
   // تعديل السعر (سعر أعلى فقط)
   const [priceEditMed, setPriceEditMed] = useState(null);
@@ -474,35 +479,24 @@ export default function PharmacyMedicationSearchTab({
                   {/* شريط الشارات الجانبي */}
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
                     <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                      {(med.item_type === 'cosmetics' || med.item_type === 'cosmetic' || (med.category && med.category.includes('تجميل')) || (med.department && med.department.includes('تجميل'))) ? (
-                        <span
-                          style={{
-                            background: '#fdf2f8',
-                            color: '#db2777',
-                            border: '1px solid #fbcfe8',
-                            fontSize: '11px',
-                            fontWeight: '800',
-                            padding: '2px 8px',
-                            borderRadius: '6px'
-                          }}
-                        >
-                          💄 مستحضرات تجميل
-                        </span>
-                      ) : (
-                        <span
-                          style={{
-                            background: '#ecfdf5',
-                            color: '#059669',
-                            border: '1px solid #a7f3d0',
-                            fontSize: '11px',
-                            fontWeight: '800',
-                            padding: '2px 8px',
-                            borderRadius: '6px'
-                          }}
-                        >
-                          💊 صنف دوائي
-                        </span>
-                      )}
+                      {(() => {
+                        const typeMeta = getOutstockItemTypeMeta(med);
+                        return (
+                          <span
+                            style={{
+                              background: typeMeta.bg,
+                              color: typeMeta.color,
+                              border: `1px solid ${typeMeta.border}`,
+                              fontSize: '11px',
+                              fontWeight: '800',
+                              padding: '2px 8px',
+                              borderRadius: '6px'
+                            }}
+                          >
+                            {typeMeta.fullBadgeLabel}
+                          </span>
+                        );
+                      })()}
                       {med.is_table_drug && (
                         <span
                           style={{
@@ -603,7 +597,7 @@ export default function PharmacyMedicationSearchTab({
 
                   {/* أزرار الإجراءات للفرع */}
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '4px' }}>
-                    {(med.item_type === 'cosmetics' || med.category === 'مستحضرات تجميل') ? (
+                    {normalizeOutstockItemType(med) === 'cosmetics' ? (
                       <button
                         type="button"
                         onClick={() => setSelectedCosmeticItem({
@@ -629,6 +623,48 @@ export default function PharmacyMedicationSearchTab({
                         }}
                       >
                         <span>كارتة التجميل 💄</span>
+                      </button>
+                    ) : normalizeOutstockItemType(med) === 'medical_supplies' ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMedicalSupplyItem(med)}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          background: '#e0f2fe',
+                          color: '#0369a1',
+                          border: '1px solid #7dd3fc',
+                          fontSize: '12.5px',
+                          fontWeight: '800',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <span>كارتة المستلزم 🩺</span>
+                      </button>
+                    ) : normalizeOutstockItemType(med) === 'paperwork' ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPaperworkItem(med)}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          background: '#fffbeb',
+                          color: '#b45309',
+                          border: '1px solid #fde68a',
+                          fontSize: '12.5px',
+                          fontWeight: '800',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <span>كارتة الورقيات 📄</span>
                       </button>
                     ) : (
                       <button
@@ -1292,6 +1328,36 @@ export default function PharmacyMedicationSearchTab({
           isOpen={Boolean(selectedCosmeticItem)}
           item={selectedCosmeticItem}
           onClose={() => setSelectedCosmeticItem(null)}
+          showToast={showToast}
+        />
+      )}
+
+      {/* ── 6. كارتة المستلزمات الطبية 🩺 ── */}
+      {selectedMedicalSupplyItem && (
+        <MedicalSupplyProductModal
+          isOpen={Boolean(selectedMedicalSupplyItem)}
+          mode="view"
+          item={selectedMedicalSupplyItem}
+          onClose={() => setSelectedMedicalSupplyItem(null)}
+          onSaved={() => {
+            setSelectedMedicalSupplyItem(null);
+            handleSearch(searchTerm || '');
+          }}
+          showToast={showToast}
+        />
+      )}
+
+      {/* ── 7. كارتة الورقيات والمطبوعات 📄 ── */}
+      {selectedPaperworkItem && (
+        <PaperworkProductModal
+          isOpen={Boolean(selectedPaperworkItem)}
+          mode="view"
+          item={selectedPaperworkItem}
+          onClose={() => setSelectedPaperworkItem(null)}
+          onSaved={() => {
+            setSelectedPaperworkItem(null);
+            handleSearch(searchTerm || '');
+          }}
           showToast={showToast}
         />
       )}

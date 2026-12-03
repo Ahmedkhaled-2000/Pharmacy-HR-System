@@ -65,6 +65,18 @@ export async function exportProcurementOrdersExcel(aggregatedData = [], options 
     sheetName = 'طلبات الأدوية المجمعة';
     sheetTitle = '💊 كشف طلبات الأدوية المجمعة للفروع — إدارة المشتريات والتوريدات';
     headerColor = '059669';
+  } else if (category === 'medical_supplies') {
+    sheetName = 'طلبات المستلزمات الطبية';
+    sheetTitle = '🩺 كشف طلبات المستلزمات الطبية المجمعة للفروع — إدارة المشتريات والتوريدات';
+    headerColor = '0284C7';
+  } else if (category === 'paperwork') {
+    sheetName = 'طلبات الورقيات المجمعة';
+    sheetTitle = '📄 كشف طلبات الورقيات والمطبوعات المجمعة للفروع — إدارة المشتريات والتوريدات';
+    headerColor = 'D97706';
+  } else if (category === 'medication_supplies_paperwork' || category === 'medication_and_supplies') {
+    sheetName = 'أدوية ومستلزمات وورقيات';
+    sheetTitle = '💊🩺📄 كشف طلبات الأدوية والمستلزمات الطبية والورقيات المجمعة — إدارة المشتريات والتوريدات';
+    headerColor = '0F766E';
   } else if (category === 'cosmetics') {
     sheetName = 'طلبات مستحضرات التجميل المجمعة';
     sheetTitle = '💄 كشف طلبات مستحضرات التجميل والعناية المجمعة للفروع — إدارة المشتريات والتوريدات';
@@ -307,16 +319,16 @@ export async function exportProcurementOrdersExcel(aggregatedData = [], options 
   totalRow.eachCell((c) => { c.border = THIN_BORDER; });
 
   // ══════════════════════════════════════════════════════════════════════════════
-  // الورقة الثانية: كشف الطلبات الفردية المفصلة لكافة الفروع (بدون رقم العميل للخصوصية)
+  // الورقة الثانية: الأصناف المنفصلة للفروع (عدم التجميع — كل طلب فرع في سطر مستقل)
   // ══════════════════════════════════════════════════════════════════════════════
-  const wsDetails = wb.addWorksheet('الطلبات الفردية التفصيلية', {
+  const wsDetails = wb.addWorksheet('الأصناف المنفصلة للفروع', {
     views: [{ rightToLeft: true, showGridLines: true, state: 'frozen', ySplit: 2 }]
   });
 
   // ترويسة الورقة الثانية
   wsDetails.mergeCells('A1:J1');
   const dTitle = wsDetails.getCell('A1');
-  dTitle.value = '📋 كشف طلبات الفروع الفردية المفصلة (بالتاريخ والوقت الدقيق واسم الصيدلي والفرع)';
+  dTitle.value = '📋 كشف الأصناف المنفصلة للفروع (كل طلب في سطر مستقل دون تجميع الأصناف المتكررة)';
   dTitle.font = { name: 'Arial', bold: true, size: 13, color: { argb: THEME.white } };
   dTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: THEME.accentRoyal } };
   dTitle.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -451,6 +463,8 @@ export async function exportProcurementOrdersExcel(aggregatedData = [], options 
   const url = window.URL.createObjectURL(blob);
   let baseFileName = 'طلبات-الفروع-المجمعة';
   if (category === 'medication') baseFileName = 'طلبات-الأدوية-المجمعة';
+  else if (category === 'medical_supplies') baseFileName = 'طلبات-المستلزمات-الطبية-المجمعة';
+  else if (category === 'medication_and_supplies') baseFileName = 'طلبات-الأدوية-والمستلزمات-المجمعة';
   else if (category === 'cosmetics') baseFileName = 'طلبات-مستحضرات-التجميل-المجمعة';
 
   const fileNameClean = `${baseFileName}-${new Date().toISOString().slice(0, 10)}.xlsx`;

@@ -1,29 +1,51 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { applyShiftSwapToRosters, arabicWeekday, shouldShowRequestToBranch, getEmpDisplayName, isEmployeeActive, normalizeState, fmt } from '../../utils/formatters';
 import { calculateInclusiveLeaveDays } from '../../utils/universalCalculationKernel';
+import { normalizeLoanSchedule } from '../../utils/loansEngine';
 import { normalizeSchedule, getEmployeeDaySchedule, projectRosterToMonth } from '../../utils/rosterEngine';
 import { notifyEmployeeEarlyExitWarning, notifyOnPenaltyApplied } from '../../utils/gmailService';
-import { recalculateEmployeeCycleLateness, applyApprovedPermissionsToShifts, isApprovedPermissionForDate, reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
+import { recalculateEmployeeCycleLateness, applyApprovedPermissionsToShifts, isApprovedPermissionForDate, reconcileEmployeeScheduleOrPunchChange, changePermissionCompensationAndRecalculate, changePermissionDurationAndRecalculate } from '../../utils/latePenaltyEngine';
+import { mutateLeaveRequestAttributes } from '../../utils/leaveMutationEngine';
+import { normalizeLeaveTypeKey, resolveLeaveTypeInfo, formatPermissionDurationArabic, computeSyncedPermissionTimeRange } from '../../utils/requestHistoryHelper';
+import { ApprovalTimelineStepper, PermissionCycleHistoryAndControls, LeaveCycleHistoryAndControls } from './RequestCycleContextPanels';
 import { shouldRouteDirectToAdmin, isBranchWithoutManager, isDualApprovalRequest, isEmployeeBranchManager, isUpperManagementEmp } from '../../utils/jobsHelper';
-import { syncNow, fetchRemoteState, hardDeleteEntityFast, purgeAllRequestsCloudAndLocal, saveStateLocally } from '../../utils/offlineSync';
+import { syncNow, fetchRemoteState, hardDeleteEntityFast, purgeAllRequestsCloudAndLocal, saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
 import { apiSubmitRequestDecision, apiSaveSettingsSlice } from '../../utils/apiClient';
+import { emitLiveRequestUpdated, emitEntityChange } from '../../utils/socketClient';
 import { putRequestsBatch } from '../../utils/localDatabase';
 import { createRequestDecisionNotification } from '../../utils/notificationEngine';
+import { getActivePayrollMonth, getCycleDateRange, getPayrollMonthForDate, isPayrollMonthFrozen, AR_MONTHS_NAMES } from '../../utils/periodEngine';
+import { collectUnifiedRequests, isPendingRequestUnified, getUnifiedRequestDate, isDeviceMappingRequest } from '../../utils/requestsSelector';
 import { useUI } from '../../context/UIContext';
 import { saveFaceDescriptor, saveHandDescriptor, deleteFaceDescriptor, deleteHandDescriptor } from '../../utils/faceStorage';
 import { enqueueRequestDecision, executeFullSync } from '../../utils/syncEngine';
 import { getLifecycleBadge, REQUEST_STATES } from '../../utils/requestLifecycle';
 import { sendEmployeeRequestDecisionWhatsApp } from '../../utils/whatsappTemplates';
+import { nextDecisionRevision, buildWaivedIncidentFields, buildWaivedShiftFields } from '../../utils/penaltyDecisionHelpers';
+import {
+  formatArabicDateTime,
+  resolveBranchManager,
+  resolveBranchDecisionActor,
+  resolveHigherManagementActor,
+  isBranchCreatedRequest,
+  resolveBranchStageDisplay,
+  resolveHigherMgmtStageTimestamp
+} from '../../utils/requestAttributionHelper';
+import { AdjustmentPreviewAndEditPanel } from './RequestCycleContextPanels';
+import {
+  computeAdjustmentMonetaryBreakdown,
+  isPlainAdjustmentRequest,
+  mutateAdjustmentRequestAndSyncState,
+  normalizeAdjustmentKind,
+  normalizeAdjustmentUnitType,
+  resolveAdjustmentUnitValue,
+  buildAdjustmentPayrollDescription
+} from '../../utils/adjustmentCalculationEngine';
+import { dispatchAtomicRequestDecision } from '../../utils/requestDecisionDispatcher';
 
 export function isPendingRequest(r) {
-  if (!r) return false;
-  if (r.adminApproved === true) return false;
-  const status = String(r.status || '').toLowerCase().trim();
-  if (status === 'approved' || status === 'paid' || status === 'rejected' || status === 'cancelled') {
-    return false;
-  }
-  return true;
+  return isPendingRequestUnified(r);
 }
 
 export function getFormattedRequestBadge(type, leaveType, targetAction, fullReq = null) {
@@ -241,14 +263,75 @@ function RequestsModule({
   currentBranch = null,
   authRole = 'admin',
   currentRole = 'admin',
-  executeWithOwnerGuard
+  executeWithOwnerGuard,
+  currentEmpUser = null,
+  userProfile = null
 }) {
   const effectiveRole = currentRole || authRole || 'admin';
+  const resolvedCurrentUser = useMemo(() => {
+    let activeUser = currentEmpUser || userProfile;
+    if (!activeUser) {
+      try {
+        const uStr = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+        if (uStr) activeUser = JSON.parse(uStr);
+      } catch { }
+    }
+    if (!activeUser && state?.currentUser) {
+      activeUser = state.currentUser;
+    }
+
+    if (activeUser) {
+      const empId = activeUser.id || activeUser.employeeId || activeUser.code;
+      const matchedEmp = (state?.employees || []).find(
+        (e) => (empId && (String(e.id) === String(empId) || String(e.code) === String(empId))) ||
+          (activeUser.name && e.name?.trim() === activeUser.name?.trim())
+      );
+      if (matchedEmp) {
+        const orgSettings = state?.orgSettings || {};
+        const empUnified = orgSettings?.employeeUnifiedAccess || {};
+        const uAccess = matchedEmp.unifiedAccess || empUnified[String(matchedEmp.id)] || empUnified[String(matchedEmp.code)];
+        const hasTopMgmt = uAccess?.permissions?.topManagement?.enabled === true ||
+          uAccess?.topManagement?.enabled === true ||
+          matchedEmp.role === 'admin' || matchedEmp.role === 'owner';
+        return {
+          id: matchedEmp.id,
+          code: matchedEmp.code,
+          name: matchedEmp.name,
+          role: hasTopMgmt
+            ? `${matchedEmp.jobTitle || 'مدير إداري'} (صلاحية إدارة عليا)`
+            : (matchedEmp.jobTitle || activeUser.role || 'موظف'),
+          isTopManagement: hasTopMgmt,
+          isBranchManager: matchedEmp.isBranchManager || String(matchedEmp.jobTitle || '').includes('مدير فرع')
+        };
+      }
+
+      if (activeUser.name && !['admin', 'owner', 'مدير الفرع', 'الإدارة', 'الادارة'].includes(activeUser.name.trim())) {
+        return {
+          id: activeUser.id || 'emp_user',
+          name: activeUser.name,
+          role: activeUser.role || activeUser.jobTitle || 'مسؤول معتمد'
+        };
+      }
+    }
+
+    if (authRole === 'admin' || authRole === 'owner' || effectiveRole === 'admin' || effectiveRole === 'owner') {
+      return { id: 'admin', name: 'د/ سيف مقرب (المدير العام والمالك)', role: 'المالك والمشرف العام' };
+    }
+
+    const bMgr = resolveBranchManager(currentBranch?.id || currentBranch, state);
+    return {
+      id: bMgr.id || 'branch_manager',
+      name: bMgr.name || 'مدير الفرع',
+      role: bMgr.role || 'مدير الفرع'
+    };
+  }, [currentEmpUser, userProfile, state?.currentUser, state?.employees, state?.orgSettings, authRole, effectiveRole, currentBranch]);
+
   const { showConfirm } = useUI();
   const [inboxTab, setInboxTab] = useState('pending'); // 'all' | 'pending' | 'approved' | 'rejected' | 'outbox'
   const [filterType, setFilterType] = useState(() => {
     try {
-      return window.__lastRequestsFilterType || 'all';
+      const saved = window.__lastRequestsFilterType || 'all';
+      return (saved === 'device_punch_mapping' || saved === 'تعديل بصمه جهاز البصمه') ? 'all' : saved;
     } catch {
       return 'all';
     }
@@ -257,13 +340,41 @@ function RequestsModule({
   const [filterEmp, setFilterEmp] = useState('all');
   const [filterBranch, setFilterBranch] = useState('all');
   const [filterDate, setFilterDate] = useState('');
+  const activeCycleMonth = useMemo(() => getActivePayrollMonth(state?.orgSettings), [state?.orgSettings]);
+  const [filterCycleMonth, setFilterCycleMonth] = useState('all'); // 'all' | 'YYYY-MM'
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const PAGE_SIZE = 50;
 
+  const selectedCycleRange = useMemo(() => {
+    if (!filterCycleMonth || filterCycleMonth === 'all') return null;
+    return getCycleDateRange(filterCycleMonth, state?.orgSettings);
+  }, [filterCycleMonth, state?.orgSettings]);
+
+  const cycleOptions = useMemo(() => {
+    const opts = [];
+    const baseMonth = activeCycleMonth || new Date().toISOString().slice(0, 7);
+    const [baseY, baseM] = baseMonth.split('-').map(Number);
+    if (!isNaN(baseY) && !isNaN(baseM)) {
+      for (let offset = 1; offset >= -11; offset--) {
+        const d = new Date(baseY, baseM - 1 + offset, 1);
+        const mStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const range = getCycleDateRange(mStr, state?.orgSettings);
+        const arName = AR_MONTHS_NAMES[d.getMonth()] || mStr;
+        opts.push({
+          value: mStr,
+          label: `${mStr === activeCycleMonth ? '⭐ ' : ''}دورة ${arName} ${d.getFullYear()}`,
+          rangeText: `${range.startDate.slice(5)} ➔ ${range.endDate.slice(5)}`,
+          range
+        });
+      }
+    }
+    return opts;
+  }, [activeCycleMonth, state?.orgSettings]);
+
   useEffect(() => {
     setCurrentPage(1);
-  }, [inboxTab, filterType, filterStatus, filterEmp, filterBranch, searchQuery]);
+  }, [inboxTab, filterType, filterStatus, filterEmp, filterBranch, filterDate, filterCycleMonth, searchQuery]);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [previewModalReq, setPreviewModalReq] = useState(null);
 
@@ -278,6 +389,7 @@ function RequestsModule({
   const [loanCustomType, setLoanCustomType] = useState('monthly'); // 'monthly' | 'installment'
   const [loanCustomMonths, setLoanCustomMonths] = useState('1');
   const [loanCustomMonthlyDed, setLoanCustomMonthlyDed] = useState('');
+  const [loanCustomDueMonth, setLoanCustomDueMonth] = useState('');
   const [loanCustomNotes, setLoanCustomNotes] = useState('');
   const [isEditingLoan, setIsEditingLoan] = useState(false);
 
@@ -289,6 +401,32 @@ function RequestsModule({
   // Device Punch Mapping (تعديل بصمة جهاز البصمة - الكشف الذكي)
   const [mappingSelectedEmpId, setMappingSelectedEmpId] = useState('');
   const [mappingActionType, setMappingActionType] = useState('auto');
+
+  const isBranch = authRole === 'branch' || effectiveRole === 'branch';
+
+  // Permission Compensation/Duration & Leave Type/Duration interactive edits inside Preview Modal (Admin / Owner only)
+  const [previewPermCompChoice, setPreviewPermCompChoice] = useState('paid');
+  const [previewPermHoursChoice, setPreviewPermHoursChoice] = useState(2);
+  const [previewPermSyncTimeRange, setPreviewPermSyncTimeRange] = useState(true);
+  const [previewLeaveTypeChoice, setPreviewLeaveTypeChoice] = useState('annual');
+  const [previewLeaveStartChoice, setPreviewLeaveStartChoice] = useState('');
+  const [previewLeaveEndChoice, setPreviewLeaveEndChoice] = useState('');
+  const [previewLeaveDaysChoice, setPreviewLeaveDaysChoice] = useState(1);
+  const [previewAdjKindChoice, setPreviewAdjKindChoice] = useState('bonus');
+  const [previewAdjUnitTypeChoice, setPreviewAdjUnitTypeChoice] = useState('fixed');
+  const [previewAdjUnitValueChoice, setPreviewAdjUnitValueChoice] = useState('');
+  const [previewAdjBranchChoice, setPreviewAdjBranchChoice] = useState('');
+  const [previewAdjDateChoice, setPreviewAdjDateChoice] = useState('');
+  const [previewAdjReasonChoice, setPreviewAdjReasonChoice] = useState('');
+  const [previewAdjAdminNoteChoice, setPreviewAdjAdminNoteChoice] = useState('');
+  const [isSavingPreviewAttr, setIsSavingPreviewAttr] = useState(false);
+
+  const isHigherMgmtOrOwner = !isBranch && (
+    effectiveRole === 'admin' ||
+    effectiveRole === 'owner' ||
+    effectiveRole === 'super_admin' ||
+    resolvedCurrentUser?.isTopManagement === true
+  );
 
   const [showHiddenAdminRequests, setShowHiddenAdminRequests] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -323,10 +461,13 @@ function RequestsModule({
       const isInst = req.loanType === 'installments' || req.loanType === 'installment' || req.isInstallment || (parseInt(req.installmentsCount || req.monthsCount, 10) > 1);
       const months = String(req.installmentsCount || req.monthsCount || (isInst ? '2' : '1'));
       const monthly = req.monthlyDeduction || req.installmentAmount || (isInst && amt && months ? Math.ceil(parseFloat(amt) / parseInt(months, 10)) : amt);
+      const reqDateStr = String(req.date || req.createdAt || new Date().toISOString()).slice(0, 10);
+      const defaultDueMonth = req.dueMonth || req.firstInstallmentMonth || req.startMonth || getPayrollMonthForDate(reqDateStr, state.orgSettings || {});
       setLoanCustomAmount(String(amt));
       setLoanCustomType(isInst ? 'installment' : 'monthly');
       setLoanCustomMonths(months);
       setLoanCustomMonthlyDed(String(monthly));
+      setLoanCustomDueMonth(defaultDueMonth || '');
       setLoanCustomNotes(req.adminNotes || '');
       setIsEditingLoan(false);
     }
@@ -342,289 +483,529 @@ function RequestsModule({
       setMappingSelectedEmpId(req.suggestedEmployeeId || req.employeeId || '');
       setMappingActionType(req.targetAction || req.actionType || 'auto');
     }
+    if (req) {
+      const isUnp = req.compensationType === 'unpaid' || req.isUnpaid === true || req.isUnpaidPermission === true;
+      setPreviewPermCompChoice(isUnp ? 'unpaid' : 'paid');
+      let initPermHrs = parseFloat(req.hours);
+      if (isNaN(initPermHrs) || initPermHrs <= 0) {
+        if (req.durationMinutes) {
+          initPermHrs = Math.round((parseFloat(req.durationMinutes) / 60) * 100) / 100;
+        } else if (req.startTime && req.endTime) {
+          const [h1, m1] = String(req.startTime).split(':').map(Number);
+          const [h2, m2] = String(req.endTime).split(':').map(Number);
+          let dMins = (!isNaN(h1) && !isNaN(h2)) ? ((h2 * 60 + (m2 || 0)) - (h1 * 60 + (m1 || 0))) : 120;
+          if (dMins <= 0) dMins += 24 * 60;
+          initPermHrs = Math.round((dMins / 60) * 100) / 100;
+        } else {
+          initPermHrs = 2;
+        }
+      }
+      setPreviewPermHoursChoice(initPermHrs);
+      setPreviewPermSyncTimeRange(true);
+
+      setPreviewLeaveTypeChoice(normalizeLeaveTypeKey(req));
+      const lStart = String(req.startDate || req.date || '').slice(0, 10);
+      const lEnd = String(req.endDate || lStart).slice(0, 10);
+      setPreviewLeaveStartChoice(lStart);
+      setPreviewLeaveEndChoice(lEnd);
+      setPreviewLeaveDaysChoice(calculateInclusiveLeaveDays(lStart, lEnd));
+
+      if (isPlainAdjustmentRequest(req)) {
+        const uType = normalizeAdjustmentUnitType(req);
+        const uVal = resolveAdjustmentUnitValue(req, uType);
+        setPreviewAdjKindChoice(normalizeAdjustmentKind(req));
+        setPreviewAdjUnitTypeChoice(uType);
+        setPreviewAdjUnitValueChoice(uVal > 0 ? String(uVal) : '');
+        setPreviewAdjBranchChoice(req.targetBranchId || req.branchId || '');
+        setPreviewAdjDateChoice(String(req.date || req.startDate || req.createdAt || '').slice(0, 10));
+        setPreviewAdjReasonChoice(String(req.reason || req.details || '').trim());
+        setPreviewAdjAdminNoteChoice(String(req.adminNotes || '').trim());
+      }
+    }
   };
 
-  const isBranch = authRole === 'branch';
-  const cIdStr = String(currentBranch?.id || '');
-  const branchEmpIdSet = useMemo(() => {
-    if (!isBranch || !cIdStr) return new Set();
-    return new Set(
-      (state.employees || [])
-        .filter((e) => String(e.branchId || '') === cIdStr || (e.branchesDetails && e.branchesDetails.some((bd) => String(bd.branchId) === cIdStr)))
-        .flatMap((e) => [String(e.id), String(e.code || '')])
-        .filter(Boolean)
-    );
-  }, [state.employees, isBranch, cIdStr]);
+  const handleSavePreviewPermissionComp = async (targetCompMode) => {
+    if (!previewModalReq || !isHigherMgmtOrOwner || isSavingPreviewAttr) return;
+    const reqDate = String(previewModalReq.date || previewModalReq.startDate || '').slice(0, 10);
+    const reqCycleMonth = reqDate ? getPayrollMonthForDate(reqDate, state?.orgSettings) : activeCycleMonth;
+    const isFrozen = isPayrollMonthFrozen(reqCycleMonth, state?.orgSettings);
+    if (isFrozen && effectiveRole !== 'owner') {
+      showToast?.('🔒 دورة الراتب مقفلة/مجمدة؛ يتطلب التعديل صلاحية المالك.');
+      return;
+    }
 
-  const deletedIdsSet = useMemo(() => {
-    return new Set((state._deletedIds || []).map(String));
-  }, [state._deletedIds]);
+    const executeUpdate = async () => {
+      setIsSavingPreviewAttr(true);
+      try {
+        const actorName = resolvedCurrentUser?.name || 'الإدارة العليا';
+        const nextState = changePermissionCompensationAndRecalculate({
+          perm: previewModalReq,
+          state,
+          compensationType: targetCompMode,
+          actorName,
+          actorRole: effectiveRole
+        });
+        const updatedReq =
+          (nextState.requests || []).find((r) => r && String(r.id) === String(previewModalReq.id)) ||
+          (nextState.permissionRequests || []).find((r) => r && String(r.id) === String(previewModalReq.id)) ||
+          {
+            ...previewModalReq,
+            compensationType: targetCompMode,
+            isPaid: targetCompMode === 'paid',
+            isUnpaid: targetCompMode === 'unpaid'
+          };
 
-  const allRequests = useMemo(() => {
-    const isIdDeleted = (id, reqObj = null) => {
-      if (!id) return false;
-      // الطلبات قيد الاعتماد لا تعتبر محذوفة أبداً ومحمية من الحذف
-      if (reqObj && isPendingRequest(reqObj)) return false;
-      const s = String(id);
-      const raw = s.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_)/, '');
-      return (
-        deletedIdsSet.has(s) ||
-        deletedIdsSet.has(`req_${s}`) ||
-        deletedIdsSet.has(`req_${raw}`) ||
-        deletedIdsSet.has(`leave_${raw}`) ||
-        deletedIdsSet.has(`swap_${raw}`) ||
-        deletedIdsSet.has(`loan_${raw}`) ||
-        deletedIdsSet.has(`medreq_${raw}`) ||
-        deletedIdsSet.has(`obj_inc_${raw}`) ||
-        deletedIdsSet.has(raw)
-      );
-    };
+        const changedShifts = (nextState.shifts || []).filter((s, idx) => s && s !== (state.shifts || [])[idx] && !(state.shifts || []).includes(s));
+        const changedLateIncidents = (nextState.lateIncidents || []).filter((inc, idx) => inc && inc !== (state.lateIncidents || [])[idx] && !(state.lateIncidents || []).includes(inc));
 
-    const existingIds = new Set();
-    const seenSignatures = new Set();
-    const list = [];
-
-    const addIfUnique = (r, defaultType = null) => {
-      if (!r || !r.id) return;
-      const idStr = String(r.id);
-      const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_)/, '');
-
-      if (isIdDeleted(idStr, r) || isIdDeleted(`req_${rawId}`, r)) return;
-      if (existingIds.has(idStr) || existingIds.has(`req_${rawId}`)) return;
-
-      // Resignations are managed exclusively in their dedicated module
-      if (r.type === 'resignation' || r.type === 'withdraw' || r.type === 'resignation_request' || idStr.startsWith('res_')) return;
-
-      // Exclude auto-approved system penalties from the requests page (they are managed in bylaws tab)
-      const isAutoSystemPenalty =
-        (r.type === 'penalty' || r.type === 'late_penalty' || r.subType === 'lateness' || idStr.startsWith('req_late_inc_') || idStr.startsWith('req_inc_')) &&
-        (r.source === 'system' || r.source === 'late_penalty_engine' || r.subType === 'lateness' || idStr.startsWith('req_late_inc_') || r.adminApproved || r.status === 'approved');
-
-      // Preserve employee penalty objections (e.g. penalty_objection or obj_inc_...)
-      if (isAutoSystemPenalty && r.type !== 'penalty_objection' && !idStr.startsWith('obj_')) {
-        return;
-      }
-
-      // حماية صارمة: يمنع منعاً باتاً استبعاد أو إخفاء أي طلب معلق (Pending) من العرض
-      // إخفاء الطلب المعلق يجعله طلباً وهمياً يظهر في العدادات ويختفي من جدول الإدارة
-      const isPending = isPendingRequest(r);
-      const empKey = String(r.employeeId || r.employeeCode || '');
-      const typeKey = String(r.type || defaultType || 'gen');
-      const dateKey = String(r.date || r.startDate || (r.createdAt ? r.createdAt.substring(0, 10) : ''));
-      const timeKey = r.time ? String(r.time).trim() : (r.createdAt ? r.createdAt.substring(11, 19) : '');
-      const amtKey = String(r.amount || r.totalAmount || r.leaveType || r.targetEmployeeId || '');
-      const sigKey = `${empKey}_${typeKey}_${dateKey}_${timeKey}_${amtKey}`;
-
-      if (!isPending && sigKey.length > 8 && seenSignatures.has(sigKey)) {
-        return;
-      }
-
-      existingIds.add(idStr);
-      existingIds.add(rawId);
-      if (sigKey.length > 8) seenSignatures.add(sigKey);
-
-      list.push(defaultType && !r.type ? { ...r, type: defaultType } : r);
-    };
-
-    (state.requests || []).forEach((r) => addIfUnique(r));
-    (state.leaveRequests || []).forEach((lr) => addIfUnique(lr, 'leave'));
-    (state.shiftSwaps || []).forEach((sw) => addIfUnique(sw, 'swap'));
-    (state.loans || []).forEach((ln) => addIfUnique(ln, 'loan'));
-
-    // Aggregate any pending/resolved employee penalty objections from late incidents
-    (state.lateIncidents || []).forEach((inc) => {
-      if (inc && inc.objection && (inc.objection.status || inc.status === 'objection_pending')) {
-        const objReqId = `obj_inc_${inc.id}`;
-        if (!existingIds.has(objReqId) && !existingIds.has(String(inc.id)) && !isIdDeleted(objReqId)) {
-          const emp = (state.employees || []).find((e) => String(e.id) === String(inc.employeeId) || (inc.employeeCode && String(e.code) === String(inc.employeeCode)));
-          addIfUnique({
-            id: objReqId,
-            penaltyId: inc.id,
-            sourceType: 'late_incident',
-            type: 'penalty_objection',
-            typeLabel: 'تظلم على جزاء لائحى',
-            employeeId: inc.employeeId || emp?.id,
-            employeeCode: inc.employeeCode || emp?.code,
-            employeeName: inc.employeeName || emp?.name,
-            branchId: inc.branchId || emp?.branchId,
-            date: inc.date,
-            reason: inc.objection.reason || 'تظلم على واقعة تأخير / جزاء لائحى',
-            details: `تظلم على جزاء (${inc.penaltyAmount || 0} ج.م / ${inc.deductionMinutes || 0} دقيقة تأخير) — مبررات الموظف: ${inc.objection.reason || '—'}`,
-            penaltyAmount: inc.penaltyAmount || 0,
-            deductionMinutes: inc.deductionMinutes || 0,
-            violationTitle: inc.violationTitle || `تأخير (${inc.lateMinutes || 0} دقيقة)`,
-            status: inc.objection.status || (inc.status === 'objection_pending' ? 'pending' : 'pending'),
-            adminApproved: inc.objection.status === 'approved',
-            createdAt: inc.objection.submittedAt || inc.date || new Date().toISOString()
-          });
-        }
-      }
-    });
-
-    // Aggregate any employee objections from financial adjustments
-    (state.adjustments || []).forEach((adj) => {
-      if (adj && adj.objection && adj.objection.status) {
-        const objReqId = `obj_adj_${adj.id}`;
-        if (!existingIds.has(objReqId) && !existingIds.has(String(adj.id)) && !isIdDeleted(objReqId)) {
-          const emp = (state.employees || []).find((e) => String(e.id) === String(adj.employeeId) || (adj.employeeCode && String(e.code) === String(adj.employeeCode)));
-          addIfUnique({
-            id: objReqId,
-            penaltyId: adj.id,
-            sourceType: 'adjustment',
-            type: 'penalty_objection',
-            typeLabel: 'تظلم على خصم مالي',
-            employeeId: adj.employeeId || emp?.id,
-            employeeCode: adj.employeeCode || emp?.code,
-            employeeName: adj.employeeName || emp?.name,
-            branchId: adj.branchId || emp?.branchId,
-            date: adj.date,
-            reason: adj.objection.reason || 'تظلم على خصم مالي',
-            details: `تظلم على خصم (${adj.amount || 0} ج.م) — مبررات الموظف: ${adj.objection.reason || '—'}`,
-            penaltyAmount: adj.amount || 0,
-            status: adj.objection.status || 'pending',
-            adminApproved: adj.objection.status === 'approved',
-            createdAt: adj.objection.submittedAt || adj.date || new Date().toISOString()
-          });
-        }
-      }
-    });
-
-    // Aggregate any branch invoices / expenses from finances and transactions
-    const allFinances = [
-      ...(Array.isArray(state.finances) ? state.finances : []),
-      ...(Array.isArray(state.transactions) ? state.transactions : [])
-    ];
-    allFinances.forEach((tx) => {
-      if (!tx || !tx.id) return;
-      const txId = String(tx.id);
-      if (tx.approvalStatus || tx.createdByRole === 'branch' || tx.attachmentData || tx.attachmentName || tx.subType === 'invoice' || tx.type === 'expense' || tx.type === 'financial_expense') {
-        const isExpense = tx.type === 'expense' || !tx.type;
-        const bName = tx.branchName || 'الفرع';
-        addIfUnique({
-          id: txId,
-          transactionId: txId,
-          type: isExpense ? 'expense' : 'income',
-          subType: 'invoice',
-          typeLabel: isExpense ? 'فاتورة مصروف فرع' : 'حركة إيراد للفرع',
-          employeeName: tx.createdByName || `مدير فرع ${bName}`,
-          employeeId: tx.createdBy || tx.branchId,
-          branchId: tx.branchId,
-          branchName: bName,
-          category: tx.category,
-          amount: tx.amount,
-          totalAmount: tx.amount,
-          date: tx.date || (tx.createdAt ? tx.createdAt.slice(0, 10) : ''),
-          createdAt: tx.createdAt,
-          reason: tx.notes || tx.category || 'فاتورة مصروف',
-          details: `${tx.category || 'مصروف'} — بمبلغ ${tx.amount} ج.م ${tx.notes ? `(${tx.notes})` : ''}`,
-          notes: tx.notes,
-          status: tx.approvalStatus === 'approved' ? 'approved' : (tx.approvalStatus === 'rejected' ? 'rejected' : 'pending'),
-          adminApproved: tx.approvalStatus === 'approved',
-          attachmentData: tx.attachmentData,
-          attachmentName: tx.attachmentName,
-          attachmentType: tx.attachmentType,
-          driveFileId: tx.driveFileId,
-          driveFileUrl: tx.driveFileUrl,
-          driveWebViewLink: tx.driveWebViewLink,
-          driveMonthFolderUrl: tx.driveMonthFolderUrl,
-          submittedByBranchManager: true,
-          isDirectToAdmin: true
-        }, isExpense ? 'expense' : 'income');
-      }
-    });
-
-    const loansList = state.loans || [];
-
-    return list.map((r) => {
-      if (!r) return r;
-      const isLoanType = r.type === 'loan' || r.type === 'meds' || r.type === 'credit_medicine' || r.type === 'advance';
-      if (isLoanType) {
-        const rIdStr = String(r.id || '');
-        const rAmt = parseFloat(r.amount || r.totalAmount) || 0;
-        const matchingLoan = loansList.find((l) => {
-          if (!l) return false;
-          if (String(l.id) === rIdStr || String(l.requestId) === rIdStr || String(r.requestId) === String(l.id)) return true;
-          if (String(l.employeeId) === String(r.employeeId)) {
-            const lAmt = parseFloat(l.amount || l.totalAmount) || 0;
-            if (rAmt > 0 && lAmt > 0 && Math.abs(rAmt - lAmt) < 0.01) return true;
+        const dispatchRes = await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState,
+          setState,
+          payload: {
+            requestId: previewModalReq.id,
+            decision: 'update_attributes',
+            role: effectiveRole,
+            actorRole: effectiveRole,
+            actorName,
+            compensationType: targetCompMode,
+            isPaid: targetCompMode === 'paid',
+            isUnpaid: targetCompMode === 'unpaid',
+            overrides: {
+              compensationType: targetCompMode,
+              isPaid: targetCompMode === 'paid',
+              isUnpaid: targetCompMode === 'unpaid'
+            },
+            request: updatedReq,
+            ...(changedShifts.length ? { shifts: changedShifts } : {}),
+            ...(changedLateIncidents.length ? { lateIncidents: changedLateIncidents } : {})
+          },
+          offlineOutboxMeta: {
+            requestId: previewModalReq.id,
+            decision: 'update_attributes',
+            newStatus: updatedReq.status,
+            reviewer: { role: effectiveRole, name: actorName },
+            branchId: updatedReq.branchId,
+            additionalData: {
+              compensationType: targetCompMode,
+              isPaid: targetCompMode === 'paid',
+              isUnpaid: targetCompMode === 'unpaid'
+            }
+          },
+          showToast,
+          onServerSuccess: (srvRes) => {
+            setPreviewModalReq(srvRes?.request || updatedReq);
+            setPreviewPermCompChoice(targetCompMode);
+            showToast?.(`✅ تم تحويل الإذن إلى (${targetCompMode === 'unpaid' ? 'غير مدفوع الأجر - إعفاء فقط' : 'مدفوع الأجر'}) وتحديث البصمة والرواتب بنجاح`);
+          },
+          onQueuedOffline: () => {
+            setPreviewModalReq(updatedReq);
+            setPreviewPermCompChoice(targetCompMode);
+            showToast?.('📴 تم حفظ تعديل الإذن محلياً وجدولته للمزامنة فور عودة الاتصال');
           }
-          return false;
+        });
+        void dispatchRes;
+      } finally {
+        setIsSavingPreviewAttr(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (locks.lockApprovePermissions || locks.lockApproveRequests) {
+      executeWithOwnerGuard?.({
+        lockKey: locks.lockApprovePermissions ? 'lockApprovePermissions' : 'lockApproveRequests',
+        actionTitle: 'تعديل احتساب ساعات الإذن',
+        actionDetails: `${previewModalReq.employeeName || ''} · ${targetCompMode === 'unpaid' ? 'غير مدفوع' : 'مدفوع الأجر'}`,
+        onExecute: executeUpdate
+      });
+      return;
+    }
+
+    await executeUpdate();
+  };
+
+  const handleSavePreviewPermissionDuration = async ({ hours, syncTimeRange = true, compensationType = null } = {}) => {
+    if (!previewModalReq || !isHigherMgmtOrOwner || isSavingPreviewAttr) return;
+    const isAppr = previewModalReq.status === 'approved' || previewModalReq.adminApproved === true || previewModalReq.isApproved === true;
+    const reqDate = String(previewModalReq.date || previewModalReq.startDate || '').slice(0, 10);
+    const reqCycleMonth = reqDate ? getPayrollMonthForDate(reqDate, state?.orgSettings) : activeCycleMonth;
+    const isFrozen = isPayrollMonthFrozen(reqCycleMonth, state?.orgSettings);
+    if (isAppr && isFrozen && effectiveRole !== 'owner') {
+      showToast?.('🔒 دورة الراتب مقفلة/مجمدة؛ يتطلب تعديل ساعات إذن معتمد صلاحية المالك.');
+      return;
+    }
+
+    const executeUpdate = async () => {
+      setIsSavingPreviewAttr(true);
+      try {
+        const actorName = resolvedCurrentUser?.name || 'الإدارة العليا';
+        const nextState = changePermissionDurationAndRecalculate({
+          perm: previewModalReq,
+          state,
+          newHours: hours,
+          syncTimeRange,
+          compensationType: compensationType || previewPermCompChoice,
+          actorName,
+          actorRole: effectiveRole
+        });
+        const updatedReq =
+          (nextState.requests || []).find((r) => r && String(r.id) === String(previewModalReq.id)) ||
+          (nextState.permissionRequests || []).find((r) => r && String(r.id) === String(previewModalReq.id)) ||
+          { ...previewModalReq, hours };
+
+        const changedShifts = (nextState.shifts || []).filter((s, idx) => s && s !== (state.shifts || [])[idx] && !(state.shifts || []).includes(s));
+        const changedLateIncidents = (nextState.lateIncidents || []).filter((inc, idx) => inc && inc !== (state.lateIncidents || [])[idx] && !(state.lateIncidents || []).includes(inc));
+
+        await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState,
+          setState,
+          payload: {
+            requestId: previewModalReq.id,
+            decision: 'update_attributes',
+            role: effectiveRole,
+            actorRole: effectiveRole,
+            actorName,
+            hours: updatedReq.hours,
+            durationMinutes: updatedReq.durationMinutes,
+            durationText: updatedReq.durationText,
+            startTime: updatedReq.startTime,
+            endTime: updatedReq.endTime,
+            compensationType: updatedReq.compensationType,
+            isPaid: updatedReq.isPaid,
+            isUnpaid: updatedReq.isUnpaid,
+            overrides: {
+              hours: updatedReq.hours,
+              durationMinutes: updatedReq.durationMinutes,
+              durationText: updatedReq.durationText,
+              startTime: updatedReq.startTime,
+              endTime: updatedReq.endTime,
+              compensationType: updatedReq.compensationType,
+              isPaid: updatedReq.isPaid,
+              isUnpaid: updatedReq.isUnpaid
+            },
+            request: updatedReq,
+            ...(changedShifts.length ? { shifts: changedShifts } : {}),
+            ...(changedLateIncidents.length ? { lateIncidents: changedLateIncidents } : {})
+          },
+          offlineOutboxMeta: {
+            requestId: previewModalReq.id,
+            decision: 'update_attributes',
+            newStatus: updatedReq.status,
+            reviewer: { role: effectiveRole, name: actorName },
+            branchId: updatedReq.branchId,
+            additionalData: {
+              hours: updatedReq.hours,
+              durationMinutes: updatedReq.durationMinutes,
+              startTime: updatedReq.startTime,
+              endTime: updatedReq.endTime,
+              compensationType: updatedReq.compensationType,
+              isPaid: updatedReq.isPaid,
+              isUnpaid: updatedReq.isUnpaid
+            }
+          },
+          showToast,
+          onServerSuccess: (srvRes) => {
+            const finalReq = srvRes?.request || updatedReq;
+            setPreviewModalReq(finalReq);
+            if (finalReq.hours) setPreviewPermHoursChoice(finalReq.hours);
+            if (finalReq.compensationType) setPreviewPermCompChoice(finalReq.compensationType);
+            showToast?.(`✅ تم تعديل ساعات الإذن إلى (${finalReq.hours} س) وتحديث البصمات والرواتب بنجاح`);
+          },
+          onQueuedOffline: () => {
+            setPreviewModalReq(updatedReq);
+            if (updatedReq.hours) setPreviewPermHoursChoice(updatedReq.hours);
+            if (updatedReq.compensationType) setPreviewPermCompChoice(updatedReq.compensationType);
+            showToast?.('📴 تم حفظ تعديل مدة الإذن محلياً وجدولته للمزامنة');
+          }
+        });
+      } finally {
+        setIsSavingPreviewAttr(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (locks.lockApprovePermissions || locks.lockApproveRequests) {
+      executeWithOwnerGuard?.({
+        lockKey: locks.lockApprovePermissions ? 'lockApprovePermissions' : 'lockApproveRequests',
+        actionTitle: 'تعديل مدة ساعات الإذن',
+        actionDetails: `${previewModalReq.employeeName || ''} · ${hours} ساعة`,
+        onExecute: executeUpdate
+      });
+      return;
+    }
+
+    await executeUpdate();
+  };
+
+  const handleSavePreviewLeaveAttributes = async ({ leaveType, startDate, endDate, daysCount } = {}) => {
+    if (!previewModalReq || !isHigherMgmtOrOwner || isSavingPreviewAttr) return;
+    const isAppr = previewModalReq.status === 'approved' || previewModalReq.adminApproved === true;
+    const reqStart = String(startDate || previewModalReq.startDate || previewModalReq.date || '').slice(0, 10);
+    const reqCycleMonth = reqStart ? getPayrollMonthForDate(reqStart, state?.orgSettings) : activeCycleMonth;
+    const isFrozen = isPayrollMonthFrozen(reqCycleMonth, state?.orgSettings);
+    if (isAppr && isFrozen && effectiveRole !== 'owner') {
+      showToast?.('🔒 دورة الراتب مقفلة/مجمدة؛ يتطلب تعديل إجازة معتمدة صلاحية المالك.');
+      return;
+    }
+
+    const executeUpdate = async () => {
+      setIsSavingPreviewAttr(true);
+      try {
+        const actorName = resolvedCurrentUser?.name || 'الإدارة العليا';
+        const { updatedState, updatedRequest, touchedSlices, typeInfo } = mutateLeaveRequestAttributes({
+          state,
+          targetLeave: previewModalReq,
+          newLeaveType: leaveType || previewLeaveTypeChoice,
+          newStartDate: startDate || previewLeaveStartChoice || null,
+          newEndDate: endDate || previewLeaveEndChoice || null,
+          newDaysCount: daysCount || previewLeaveDaysChoice || null,
+          actorName,
+          actorRole: effectiveRole
+        });
+        const normalizedNext = normalizeState(updatedState);
+
+        const changedEmps = Array.isArray(touchedSlices.employees)
+          ? touchedSlices.employees.filter((e) => e && !(state.employees || []).includes(e))
+          : [];
+        const changedLeaveHistory = Array.isArray(touchedSlices.leaveHistory)
+          ? touchedSlices.leaveHistory.filter((lh) => lh && !(state.leaveHistory || []).includes(lh))
+          : [];
+
+        await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState: normalizedNext,
+          setState,
+          payload: {
+            requestId: previewModalReq.id,
+            decision: 'update_attributes',
+            role: effectiveRole,
+            actorRole: effectiveRole,
+            actorName,
+            leaveType: updatedRequest.leaveType,
+            type: updatedRequest.type,
+            typeLabel: updatedRequest.typeLabel,
+            isUnpaid: updatedRequest.isUnpaid,
+            startDate: updatedRequest.startDate,
+            endDate: updatedRequest.endDate,
+            daysCount: updatedRequest.daysCount,
+            days: updatedRequest.days,
+            overrides: {
+              leaveType: updatedRequest.leaveType,
+              startDate: updatedRequest.startDate,
+              endDate: updatedRequest.endDate,
+              daysCount: updatedRequest.daysCount,
+              reason: updatedRequest.reason
+            },
+            request: updatedRequest,
+            ...(changedEmps.length ? { employees: changedEmps } : {}),
+            ...(changedLeaveHistory.length ? { leaveHistory: changedLeaveHistory } : {})
+          },
+          offlineOutboxMeta: {
+            requestId: previewModalReq.id,
+            decision: 'update_attributes',
+            newStatus: updatedRequest.status,
+            reviewer: { role: effectiveRole, name: actorName },
+            branchId: updatedRequest.branchId,
+            additionalData: {
+              leaveType: updatedRequest.leaveType,
+              startDate: updatedRequest.startDate,
+              endDate: updatedRequest.endDate,
+              daysCount: updatedRequest.daysCount,
+              reason: updatedRequest.reason
+            }
+          },
+          showToast,
+          onServerSuccess: (srvRes) => {
+            const finalReq = srvRes?.request || updatedRequest;
+            setPreviewModalReq(finalReq);
+            setPreviewLeaveTypeChoice(typeInfo.key);
+            setPreviewLeaveStartChoice(String(finalReq.startDate || '').slice(0, 10));
+            setPreviewLeaveEndChoice(String(finalReq.endDate || '').slice(0, 10));
+            setPreviewLeaveDaysChoice(finalReq.daysCount || finalReq.days || 1);
+            showToast?.(`✅ تم حفظ تعديلات الإجازة (${typeInfo.label} · ${finalReq.daysCount || updatedRequest.daysCount} يوم) وتحديث الأرصدة والرواتب بنجاح`);
+          },
+          onQueuedOffline: () => {
+            setPreviewModalReq(updatedRequest);
+            setPreviewLeaveTypeChoice(typeInfo.key);
+            setPreviewLeaveStartChoice(String(updatedRequest.startDate || '').slice(0, 10));
+            setPreviewLeaveEndChoice(String(updatedRequest.endDate || '').slice(0, 10));
+            setPreviewLeaveDaysChoice(updatedRequest.daysCount || updatedRequest.days || 1);
+            showToast?.('📴 تم حفظ تعديلات الإجازة محلياً وجدولتها للمزامنة');
+          }
+        });
+      } finally {
+        setIsSavingPreviewAttr(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (locks.lockApproveRequests) {
+      executeWithOwnerGuard?.({
+        lockKey: 'lockApproveRequests',
+        actionTitle: 'تعديل بيانات الإجازة',
+        actionDetails: `${previewModalReq.employeeName || ''} · ${resolveLeaveTypeInfo(leaveType || previewLeaveTypeChoice).label} (${daysCount || previewLeaveDaysChoice} يوم)`,
+        onExecute: executeUpdate
+      });
+      return;
+    }
+
+    await executeUpdate();
+  };
+
+  const handleSavePreviewLeaveType = (targetLeaveType) =>
+    handleSavePreviewLeaveAttributes({ leaveType: targetLeaveType });
+
+  const handleSavePreviewAdjustmentAttributes = async (mode = 'update_attributes') => {
+    if (!previewModalReq || !isHigherMgmtOrOwner || isSavingPreviewAttr) return;
+    const qty = parseFloat(previewAdjUnitValueChoice);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      showToast?.('⚠️ يرجى إدخال قيمة أو مدة صحيحة أكبر من صفر');
+      return;
+    }
+
+    const reqDate = String(previewAdjDateChoice || previewModalReq.date || '').slice(0, 10);
+    const reqCycleMonth = reqDate ? getPayrollMonthForDate(reqDate, state?.orgSettings) : activeCycleMonth;
+    const isFrozen = isPayrollMonthFrozen(reqCycleMonth, state?.orgSettings);
+    if (isFrozen && effectiveRole !== 'owner') {
+      showToast?.('🔒 دورة الراتب مقفلة/مجمدة؛ يتطلب التعديل صلاحية المالك.');
+      return;
+    }
+
+    const executeAdjUpdate = async () => {
+      setIsSavingPreviewAttr(true);
+      try {
+        const actorName = resolvedCurrentUser?.name || 'الإدارة العليا';
+        const res = mutateAdjustmentRequestAndSyncState({
+          req: previewModalReq,
+          state,
+          updates: {
+            type: previewAdjKindChoice,
+            unitType: previewAdjUnitTypeChoice,
+            unitValue: qty,
+            targetBranchId: previewAdjBranchChoice || null,
+            date: reqDate,
+            reason: previewAdjReasonChoice,
+            adminNotes: previewAdjAdminNoteChoice
+          },
+          actorName,
+          actorRole: effectiveRole,
+          mode
         });
 
-        if (matchingLoan) {
-          const isApprovedOrPaid = matchingLoan.status === 'approved' ||
-                                   matchingLoan.status === 'paid' ||
-                                   matchingLoan.status === 'partial' ||
-                                   matchingLoan.adminApproved === true ||
-                                   (parseFloat(matchingLoan.paidAmount) > 0) ||
-                                   (Array.isArray(matchingLoan.paymentsHistory) && matchingLoan.paymentsHistory.length > 0);
+        const { nextState, updatedRequest, breakdown, removedAdjustmentIds } = res;
+        const isApprovingNow = mode === 'approve_modified';
+        const adjOverrides = {
+          type: previewAdjKindChoice,
+          unitType: previewAdjUnitTypeChoice,
+          unitValue: qty,
+          targetBranchId: previewAdjBranchChoice || null,
+          date: reqDate,
+          reason: previewAdjReasonChoice,
+          adminNotes: previewAdjAdminNoteChoice,
+          mode
+        };
 
-          if (isApprovedOrPaid) {
-            const mPaid = Math.max(parseFloat(matchingLoan.paidAmount) || 0, parseFloat(r.paidAmount) || 0);
-            const totalAmt = parseFloat(matchingLoan.amount || r.amount || rAmt) || 0;
-            const status = mPaid >= totalAmt && totalAmt > 0 ? 'paid' : (mPaid > 0 ? 'partial' : (matchingLoan.status || 'approved'));
-            const history = (Array.isArray(matchingLoan.paymentsHistory) && matchingLoan.paymentsHistory.length > 0)
-              ? matchingLoan.paymentsHistory
-              : (Array.isArray(r.paymentsHistory) ? r.paymentsHistory : []);
-
-            return {
-              ...r,
-              ...matchingLoan,
-              status,
-              adminApproved: true,
-              paidAmount: mPaid,
-              paymentsHistory: history
-            };
+        const handleDone = (srvRes, finalState, isOffline = false) => {
+          const finalReq = srvRes?.request || updatedRequest;
+          if (isApprovingNow) {
+            setPreviewModalReq(null);
+            if (!isOffline) {
+              const emp = ((finalState || nextState).employees || []).find((e) => e && String(e.id) === String(finalReq.employeeId));
+              if (emp) {
+                sendEmployeeRequestDecisionWhatsApp({
+                  state: finalState || nextState,
+                  request: finalReq,
+                  status: 'approved',
+                  decisionNotes: previewAdjAdminNoteChoice || '',
+                  targetEmp: emp
+                }).catch(() => { });
+              }
+              showToast?.(`✅ تم اعتماد ${previewAdjKindChoice === 'bonus' ? 'المكافأة' : 'الخصم'} (${finalReq.amount || breakdown.amount} ج.م) وتطبيقه على الراتب بنجاح`);
+            }
+          } else {
+            setPreviewModalReq(finalReq);
+            if (!isOffline) {
+              showToast?.(`✅ تم حفظ تعديل ${previewAdjKindChoice === 'bonus' ? 'المكافأة' : 'الخصم'} (${finalReq.amount || breakdown.amount} ج.م) بنجاح`);
+            }
           }
-        } else if (parseFloat(r.paidAmount) > 0 || (Array.isArray(r.paymentsHistory) && r.paymentsHistory.length > 0)) {
-          const mPaid = parseFloat(r.paidAmount) || 0;
-          const totalAmt = parseFloat(r.amount || r.totalAmount) || 0;
-          return {
-            ...r,
-            status: mPaid >= totalAmt && totalAmt > 0 ? 'paid' : 'partial',
-            adminApproved: true
-          };
-        }
-      }
-      return r;
-    }).filter((r) => {
-      if (!r || !r.id) return false;
-      const idStr = String(r.id);
-      if (isIdDeleted(idStr, r)) {
-        return false;
-      }
-      if (isBranch) {
-        if (!shouldShowRequestToBranch(r, state)) return false;
-        const reqBranchId = r.branchId || (state.employees || []).find((e) => String(e.id) === String(r.employeeId))?.branchId;
-        const isMatch = (reqBranchId && String(reqBranchId) === cIdStr) || (r.employeeId && branchEmpIdSet.has(String(r.employeeId)));
-        return isMatch;
-      }
-      return true;
-    });
-  }, [state.requests, state.leaveRequests, state.shiftSwaps, state.loans, state.resignationRequests, state.lateIncidents, state.adjustments, state.employees, state.approvalRules, state.finances, state.transactions, isBranch, cIdStr, branchEmpIdSet, deletedIdsSet]);
+        };
 
-  const adminHiddenSet = useMemo(() => {
-    return new Set((state.adminHiddenRequestIds || []).map(String));
-  }, [state.adminHiddenRequestIds]);
+        await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState,
+          setState,
+          payload: {
+            requestId: previewModalReq.id,
+            decision: isApprovingNow ? 'approve' : 'update_attributes',
+            status: updatedRequest.status,
+            adminApproved: updatedRequest.adminApproved,
+            branchApproved: updatedRequest.branchApproved,
+            role: effectiveRole,
+            actorRole: effectiveRole,
+            actorName,
+            reason: previewAdjAdminNoteChoice || undefined,
+            overrides: adjOverrides,
+            request: updatedRequest,
+            ...(removedAdjustmentIds?.length ? { removedAdjustmentIds } : {})
+          },
+          offlineOutboxMeta: {
+            requestId: previewModalReq.id,
+            decision: isApprovingNow ? 'approve' : 'update_attributes',
+            newStatus: updatedRequest.status,
+            reason: previewAdjAdminNoteChoice || '',
+            reviewer: { role: effectiveRole, name: actorName },
+            branchId: updatedRequest.branchId || previewModalReq.branchId,
+            additionalData: {
+              ...adjOverrides,
+              overrides: adjOverrides,
+              amount: breakdown.amount,
+              status: updatedRequest.status
+            }
+          },
+          showToast,
+          onServerSuccess: handleDone,
+          onQueuedOffline: (fallbackState) => handleDone(null, fallbackState, true)
+        });
+      } finally {
+        setIsSavingPreviewAttr(false);
+      }
+    };
+
+    const locks = state.orgSettings?.ownerModificationLocks || {};
+    if (executeWithOwnerGuard && locks.lockDirectBonusDeduction && effectiveRole !== 'owner') {
+      executeWithOwnerGuard({
+        lockKey: 'lockDirectBonusDeduction',
+        actionTitle: mode === 'approve_modified' ? 'اعتماد وتعديل مكافأة/خصم' : 'تعديل خصائص طلب مكافأة/خصم',
+        actionDetails: `${previewModalReq.employeeName || ''} · ${previewAdjUnitValueChoice} (${previewAdjUnitTypeChoice})`,
+        onExecute: executeAdjUpdate
+      });
+      return;
+    }
+
+    await executeAdjUpdate();
+  };
+
+  const unifiedBundle = useMemo(() => {
+    return collectUnifiedRequests(state, {
+      authRole: isBranch ? 'branch' : 'admin',
+      currentBranch,
+      includeAdminHidden: showHiddenAdminRequests
+    });
+  }, [state, isBranch, currentBranch, showHiddenAdminRequests]);
+
+  const deletedIdsSet = unifiedBundle.deletedIdsSet;
+  const adminHiddenSet = unifiedBundle.adminHiddenSet;
+  const allRequests = unifiedBundle.allRequests;
+  const hiddenAdminCount = unifiedBundle.hiddenAdminCount;
+  const visibleAdminRequests = unifiedBundle.visibleRequests;
+  const requests = visibleAdminRequests;
 
   const isHiddenFromAdmin = (r) => {
     if (!r) return false;
     const rId = String(r.id || '');
     return Boolean(r.hiddenFromAdmin || adminHiddenSet.has(rId));
   };
-
-  const hiddenAdminCount = isBranch ? 0 : allRequests.filter(isHiddenFromAdmin).length;
-  
-  // Higher management view: hide items with hiddenFromAdmin unless user toggles showHiddenAdminRequests
-  const visibleAdminRequests = isBranch
-    ? allRequests
-    : allRequests.filter((r) => {
-        if (!r) return false;
-        if (showHiddenAdminRequests) return true;
-        return !isHiddenFromAdmin(r);
-      });
-
-  const requests = visibleAdminRequests;
 
   const REQUEST_TYPE_LABELS = {
     all: 'كافة الطلبات',
@@ -646,6 +1027,7 @@ function RequestsModule({
     expense: 'فواتير ومصروفات الفروع',
     comp_off: 'إجازات بدل الراحة',
     recruitment_need: 'طلبات احتياج التوظيف للفروع',
+    evaluation_response: 'ردود وتحفظات التقييم',
     complaint: 'الشكاوى والتظلمات الإدارية',
     penalty: 'الجزاءات والمخالفات'
   };
@@ -772,7 +1154,10 @@ function RequestsModule({
         String(r.id || '').startsWith('req_punch_') ||
         r.type === 'branch_punch_edit' ||
         r.type === 'manual_punch' ||
-        r.type === 'manual_punch_request'
+        r.type === 'manual_punch_request' ||
+        r.type === 'missed_punch' ||
+        r.type === 'punch_edit' ||
+        r.type === 'punch_correction'
       );
     } else if (type === 'overtime') {
       return (
@@ -782,15 +1167,17 @@ function RequestsModule({
         (parseFloat(r.overtimeHours) > 0)
       );
     } else if (type === 'loan') {
-      return r.type === 'loan' || r.type === 'advance';
+      return (r.type === 'loan' || r.type === 'advance') && String(r.loanType || '').toLowerCase() !== 'medicine';
     } else if (type === 'meds') {
-      return r.type === 'meds' || r.type === 'credit_medicine';
+      return r.type === 'meds' || r.type === 'credit_medicine' || (r.type === 'loan' && String(r.loanType || '').toLowerCase() === 'medicine');
     } else if (type === 'swap') {
       return r.type === 'swap' || r.type === 'shift_swap';
     } else if (type === 'roster_edit') {
       return r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request';
+    } else if (type === 'evaluation_response') {
+      return r.type === 'evaluation_response' || String(r.id || '').startsWith('eval_resp_');
     } else if (type === 'complaint') {
-      return r.type === 'complaint' || r.type === 'eval_edit_request';
+      return r.type === 'complaint' || r.type === 'eval_edit_request' || r.type === 'evaluation_response';
     } else if (type === 'penalty_objection') {
       return r.type === 'penalty_objection' || r.type === 'objection' || Boolean(r.penaltyId) || Boolean(r.objection);
     } else if (type === 'biometric') {
@@ -841,20 +1228,20 @@ function RequestsModule({
         setTimeout(() => {
           let match = null;
           if (rId) {
-            match = allRequests.find(r => 
-              String(r.id) === rId || 
-              String(r.transactionId) === rId || 
+            match = allRequests.find(r =>
+              String(r.id) === rId ||
+              String(r.transactionId) === rId ||
               String(r.requestId) === rId ||
               rId.includes(String(r.id)) ||
               String(r.id).includes(rId)
             );
           }
           if (!match && (e?.detail?.filterType === 'expense' || rId.includes('notif_fin_') || rId.includes('trx_'))) {
-            match = allRequests.find(r => 
+            match = allRequests.find(r =>
               (r.type === 'expense' || r.type === 'financial_expense' || r.type === 'invoice') &&
               (r.status === 'pending' || !r.adminApproved) &&
               (!bName || String(r.branchName || '').includes(bName) || bName.includes(String(r.branchName || '')))
-            ) || allRequests.find(r => 
+            ) || allRequests.find(r =>
               (r.type === 'expense' || r.type === 'financial_expense' || r.type === 'invoice') &&
               (r.status === 'pending' || !r.adminApproved)
             );
@@ -875,10 +1262,13 @@ function RequestsModule({
     if (!r) return '';
     if (r.createdAt && typeof r.createdAt === 'string') return r.createdAt.slice(0, 10);
     if (r.date && typeof r.date === 'string') return r.date.slice(0, 10);
+    if (r.punchDate && typeof r.punchDate === 'string') return r.punchDate.slice(0, 10);
+    if (r.shiftDate && typeof r.shiftDate === 'string') return r.shiftDate.slice(0, 10);
     if (r.startDate && typeof r.startDate === 'string') return r.startDate.slice(0, 10);
     if (r.timestamp && typeof r.timestamp === 'string') return r.timestamp.slice(0, 10);
     if (r.requestDate && typeof r.requestDate === 'string') return r.requestDate.slice(0, 10);
     if (r.submissionDate && typeof r.submissionDate === 'string') return r.submissionDate.slice(0, 10);
+    if (r.lastWorkingDay && typeof r.lastWorkingDay === 'string') return r.lastWorkingDay.slice(0, 10);
     if (r.effectiveDate && typeof r.effectiveDate === 'string') return r.effectiveDate.slice(0, 10);
     if (r.month && typeof r.month === 'string') return `${r.month}-01`;
     if (r.id) {
@@ -888,7 +1278,7 @@ function RequestsModule({
         if (!isNaN(num) && num > 1000000000000) {
           try {
             return new Date(num).toISOString().slice(0, 10);
-          } catch {}
+          } catch { }
         }
       }
     }
@@ -901,13 +1291,13 @@ function RequestsModule({
       try {
         const d = new Date(r.createdAt);
         if (!isNaN(d.getTime())) return d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-      } catch {}
+      } catch { }
     }
     if (r.timestamp && typeof r.timestamp === 'string' && r.timestamp.includes('T')) {
       try {
         const d = new Date(r.timestamp);
         if (!isNaN(d.getTime())) return d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-      } catch {}
+      } catch { }
     }
     if (r.time) return String(r.time);
     if (r.id) {
@@ -917,7 +1307,7 @@ function RequestsModule({
         if (!isNaN(num) && num > 1000000000000) {
           try {
             return new Date(num).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-          } catch {}
+          } catch { }
         }
       }
     }
@@ -935,14 +1325,19 @@ function RequestsModule({
     }
   };
 
-  const formatTimeStr = (timeVal) => {
-    if (!timeVal) return '—';
+  const formatTimeStr = (timeVal, fallbackTime = null) => {
+    if (!timeVal) return fallbackTime || '—';
     if (typeof timeVal === 'object') return getRequestTime(timeVal);
-    if (typeof timeVal === 'string' && timeVal.includes('T')) {
-      try {
-        const d = new Date(timeVal);
-        if (!isNaN(d.getTime())) return d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-      } catch {}
+    if (typeof timeVal === 'string') {
+      if (timeVal.includes('T') || /\d{2}:\d{2}/.test(timeVal)) {
+        try {
+          const d = new Date(timeVal);
+          if (!isNaN(d.getTime())) return d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+        } catch { }
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(timeVal.trim())) {
+        return fallbackTime || '—';
+      }
     }
     return String(timeVal);
   };
@@ -960,16 +1355,14 @@ function RequestsModule({
   const filteredRequests = useMemo(() => {
     return requests.filter((r) => {
       if (!r) return false;
-      // استبعاد طلبات تعديل بصمة جهاز البصمة (الكشف الذكي) نهائياً
-      if (r.type === 'device_punch_mapping' || r.type === 'تعديل بصمه جهاز البصمه' || r.type === 'تعديل بصمة جهاز البصمة' || (r.id && String(r.id).startsWith('req_dev_punch_'))) {
-        return false;
-      }
+      if (isDeviceMappingRequest(r)) return false;
+
+      const isPending = isPendingRequestUnified(r);
 
       // Filter by Modern Inbox Tab (All, Pending, Approved, Rejected, Outbox)
       if (inboxTab !== 'all') {
-        const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target' || r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-        const isApproved = r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true;
-        const isRejected = r.status === 'rejected';
+        const isApproved = !isPending && (r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true);
+        const isRejected = !isPending && (r.status === 'rejected' || r.status === 'rejected_photo' || (typeof r.status === 'string' && r.status.includes('rejected')) || r.isRejected || r.rejected);
         const isOutbox = r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
 
         if (inboxTab === 'pending' && !isPending) return false;
@@ -983,9 +1376,9 @@ function RequestsModule({
       }
       if (filterStatus !== 'all') {
         if (filterStatus === 'pending') {
-          if (r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true || r.status === 'rejected' || r.status === 'cancelled') return false;
+          if (!isPending) return false;
         } else if (filterStatus === 'approved') {
-          if (r.status !== 'approved' && r.status !== 'paid' && r.status !== 'partial' && r.adminApproved !== true) return false;
+          if (isPending || (r.status !== 'approved' && r.status !== 'paid' && r.status !== 'partial' && r.adminApproved !== true)) return false;
         } else if (filterStatus === 'pending_admin') {
           if (r.status !== 'pending_admin' || r.adminApproved === true) return false;
         } else if (r.status !== filterStatus) {
@@ -1020,25 +1413,44 @@ function RequestsModule({
         if (!matchesSearch) return false;
       }
 
-      const rDate = getRequestDate(r);
-      const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target';
-      
-      // Period & Date Filtering (Custom Period / Month Cycle / Specific Date)
+      const rDate = getUnifiedRequestDate(r);
+
+      // Specific Date or Explicit Monthly Cycle Filter
       if (filterDate) {
-        if (rDate && !rDate.startsWith(filterDate)) return false;
+        if (!rDate || !rDate.startsWith(filterDate)) return false;
+      } else if (selectedCycleRange) {
+        if (!rDate || rDate < selectedCycleRange.startDate || rDate > selectedCycleRange.endDate) return false;
       } else if (!isPending) {
-        // الطلبات المعالجة والمنتهية فقط تخضع لتصفية دورة الشهر عند عدم تحديد تاريخ خاص
+        // عند اختيار "كل الدورات" في صفحة الطلبات، تخضع الطلبات المنتهية فقط لفترة الـ Layout العامة إذا وُجدت
         if ((filterMode === 'custom' || filterMode === 'range') && customFrom && customTo) {
           const from = customFrom <= customTo ? customFrom : customTo;
           const to = customFrom <= customTo ? customTo : customFrom;
           if (rDate && (rDate < from || rDate > to)) return false;
-        } else if (typeof filterFn === 'function' && rDate) {
+        } else if (typeof filterFn === 'function' && rDate && filterMode !== 'all') {
           if (!filterFn(rDate)) return false;
         }
       }
       return true;
+    }).sort((a, b) => {
+      const getT = (r) => {
+        if (!r) return 0;
+        if (r.createdAt) { const t = new Date(r.createdAt).getTime(); if (!isNaN(t) && t > 0) return t; }
+        if (r.timestamp) { const t = new Date(r.timestamp).getTime(); if (!isNaN(t) && t > 0) return t; }
+        if (r.updatedAt) { const t = new Date(r.updatedAt).getTime(); if (!isNaN(t) && t > 0) return t; }
+        if (r.id) {
+          const parts = String(r.id).split('_');
+          for (const p of parts) {
+            const num = parseInt(p, 10);
+            if (!isNaN(num) && num > 1000000000000) return num;
+          }
+        }
+        if (r.date) { const t = new Date(r.date).getTime(); if (!isNaN(t) && t > 0) return t; }
+        if (r.startDate) { const t = new Date(r.startDate).getTime(); if (!isNaN(t) && t > 0) return t; }
+        return 0;
+      };
+      return getT(b) - getT(a);
     });
-  }, [requests, inboxTab, filterType, filterStatus, filterEmp, filterBranch, searchQuery, filterDate, filterMode, customFrom, customTo, filterFn, employeesMap]);
+  }, [requests, inboxTab, filterType, filterStatus, filterEmp, filterBranch, searchQuery, filterDate, selectedCycleRange, filterMode, customFrom, customTo, filterFn, employeesMap]);
 
   // Calculate Executive KPI Stats strictly scoped to active request type and filters
   const kpis = useMemo(() => {
@@ -1051,39 +1463,42 @@ function RequestsModule({
     let completedCount = 0;
     let rejectedCount = 0;
     let outboxCount = 0;
+    const totalPendingAll = unifiedBundle.pendingRequests.length;
+    let pendingOutsideCycleCount = 0;
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const thisMonthStr = todayStr.slice(0, 7);
 
     const passDateScope = (r) => {
-      const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target';
-      if (isPending) return true;
-      const rDate = getRequestDate(r);
+      const isPending = isPendingRequestUnified(r);
+      const rDate = getUnifiedRequestDate(r);
       if (filterDate) {
-        return rDate && rDate.startsWith(filterDate);
+        return Boolean(rDate && rDate.startsWith(filterDate));
       }
+      if (selectedCycleRange) {
+        return Boolean(rDate && rDate >= selectedCycleRange.startDate && rDate <= selectedCycleRange.endDate);
+      }
+      if (isPending) return true;
       if ((filterMode === 'custom' || filterMode === 'range') && customFrom && customTo) {
         const from = customFrom <= customTo ? customFrom : customTo;
         const to = customFrom <= customTo ? customTo : customFrom;
         return Boolean(rDate && rDate >= from && rDate <= to);
       }
-      if (typeof filterFn === 'function' && rDate) {
+      if (typeof filterFn === 'function' && rDate && filterMode !== 'all') {
         return filterFn(rDate);
       }
       return true;
     };
 
     const typeScopedRequests = (requests || []).filter((r) => {
-      if (!r) return false;
+      if (!r || isDeviceMappingRequest(r)) return false;
       if (filterType !== 'all' && !isRequestMatchingFilterType(r, filterType)) return false;
 
-      // Filter by Employee if selected
       if (filterEmp !== 'all' && String(r.employeeId) !== String(filterEmp)) return false;
 
-      // Filter by Branch if selected
       if (filterBranch !== 'all') {
         const bId = String(filterBranch);
-        const emp = (state.employees || []).find(e => String(e.id) === String(r.employeeId) || (r.employeeCode && String(e.code) === String(r.employeeCode)));
+        const emp = (r.employeeId && employeesMap.get(String(r.employeeId))) || (r.employeeCode && employeesMap.get(String(r.employeeCode)));
         const matchesBranch =
           String(r.branchId || '') === bId ||
           String(emp?.branchId || '') === bId ||
@@ -1091,10 +1506,9 @@ function RequestsModule({
         if (!matchesBranch) return false;
       }
 
-      // Live Search across Employee Name, Code, Request ID, Branch, Details
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
-        const emp = (state.employees || []).find(e => String(e.id) === String(r.employeeId) || (r.employeeCode && String(e.code) === String(r.employeeCode)));
+        const emp = (r.employeeId && employeesMap.get(String(r.employeeId))) || (r.employeeCode && employeesMap.get(String(r.employeeCode)));
         const empName = (emp ? getEmpDisplayName(emp) : (r.employeeName || '')).toLowerCase();
         const empCode = String(r.employeeCode || emp?.code || '').toLowerCase();
         const reqIdStr = String(r.id || '').toLowerCase();
@@ -1108,30 +1522,33 @@ function RequestsModule({
     });
 
     typeScopedRequests.forEach((r) => {
-      const isPending = !r.status || r.status === 'pending' || r.status === 'pending_admin' || r.status === 'pending_target' || r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-      const isApproved = r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved;
-      const isRejected = r.status === 'rejected';
+      const isPending = isPendingRequestUnified(r);
+      const isApproved = !isPending && (r.status === 'approved' || r.status === 'paid' || r.status === 'partial' || r.adminApproved === true);
+      const isRejected = !isPending && (r.status === 'rejected' || r.status === 'rejected_photo' || (typeof r.status === 'string' && r.status.includes('rejected')) || r.isRejected || r.rejected);
       const isUrgent = r.type === 'complaint' || r.type === 'penalty_objection' || r.type === 'biometric_verification' || r.urgent;
       const isOutbox = r.status === 'pending_local' || r.status === 'queued' || r.status === 'syncing';
-      const rDate = getRequestDate(r);
+      const rDate = getUnifiedRequestDate(r);
       const isBio = r.type === 'biometric_verification' || r.type === 'biometric_registration' || r.type === 'biometric_reset' || r.type === 'تأكيد بصمة الوجه' || r.type === 'تأكيد بصمة اليد';
       const inScope = passDateScope(r);
 
-      if (isPending) pendingCount++;
-      if (isBio && isPending) biometricCount++;
+      if (isPending && inScope) pendingCount++;
+      if (isPending && selectedCycleRange && !inScope) pendingOutsideCycleCount++;
+      if (isBio && isPending && inScope) biometricCount++;
       if (isApproved && rDate && rDate.startsWith(thisMonthStr)) approvedMonthCount++;
       if (isApproved && inScope) completedCount++;
       if (isRejected && inScope) rejectedCount++;
-      if (isUrgent && isPending) urgentCount++;
-      if (isOutbox) outboxCount++;
+      if (isUrgent && isPending && inScope) urgentCount++;
+      if (isOutbox && inScope) outboxCount++;
       if ((r.type === 'leave' || r.type === 'permission' || r.type === 'late_permission') && (r.startDate === todayStr || r.date === todayStr)) todayLeavePermCount++;
-      if ((r.type === 'loan' || r.type === 'advance' || r.type === 'meds') && isPending) pendingLoansCount++;
+      if ((r.type === 'loan' || r.type === 'advance' || r.type === 'meds') && isPending && inScope) pendingLoansCount++;
     });
 
     const scopedTotal = typeScopedRequests.filter(passDateScope).length;
 
     return {
       pendingCount,
+      totalPendingAll,
+      pendingOutsideCycleCount,
       biometricCount,
       approvedMonthCount,
       todayLeavePermCount,
@@ -1143,7 +1560,7 @@ function RequestsModule({
       outboxCount,
       totalCount: scopedTotal
     };
-  }, [requests, filterType, filterEmp, filterBranch, searchQuery, state.employees, filterDate, filterMode, customFrom, customTo, filterFn]);
+  }, [requests, unifiedBundle.pendingRequests, filterType, filterEmp, filterBranch, searchQuery, employeesMap, filterDate, selectedCycleRange, filterMode, customFrom, customTo, filterFn]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRequests.length / PAGE_SIZE));
   const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
@@ -1170,33 +1587,12 @@ function RequestsModule({
     });
   };
 
-  // Sort descending by newest request first
-  filteredRequests.sort((a, b) => {
-    const getT = (r) => {
-      if (!r) return 0;
-      if (r.createdAt) { const t = new Date(r.createdAt).getTime(); if (!isNaN(t) && t > 0) return t; }
-      if (r.timestamp) { const t = new Date(r.timestamp).getTime(); if (!isNaN(t) && t > 0) return t; }
-      if (r.updatedAt) { const t = new Date(r.updatedAt).getTime(); if (!isNaN(t) && t > 0) return t; }
-      if (r.id) {
-        const parts = String(r.id).split('_');
-        for (const p of parts) {
-          const num = parseInt(p, 10);
-          if (!isNaN(num) && num > 1000000000000) return num;
-        }
-      }
-      if (r.date) { const t = new Date(r.date).getTime(); if (!isNaN(t) && t > 0) return t; }
-      if (r.startDate) { const t = new Date(r.startDate).getTime(); if (!isNaN(t) && t > 0) return t; }
-      return 0;
-    };
-    return getT(b) - getT(a);
-  });
-
   const handleApprove = async (reqId, customLoanData = null) => {
     let targetReq = (state.requests || []).find((r) => r.id === reqId) ||
-                    (state.leaveRequests || []).find((r) => r.id === reqId) ||
-                    (state.shiftSwaps || []).find((r) => r.id === reqId) ||
-                    (state.loans || []).find((r) => r.id === reqId) ||
-                    allRequests.find((r) => r.id === reqId);
+      (state.leaveRequests || []).find((r) => r.id === reqId) ||
+      (state.shiftSwaps || []).find((r) => r.id === reqId) ||
+      (state.loans || []).find((r) => r.id === reqId) ||
+      allRequests.find((r) => r.id === reqId);
 
     if (!targetReq) {
       showToast?.('لم يتم العثور على الطلب');
@@ -1204,13 +1600,121 @@ function RequestsModule({
     }
 
     const performApprove = async () => {
+      const isBranchActing = isBranch || currentRole === 'branch';
+      const nowIso = new Date().toISOString();
+      const approverName = resolvedCurrentUser?.name || 'الإدارة العليا (د/ سيف)';
+      const approverRole = resolvedCurrentUser?.role || 'الإدارة العليا';
+      const approverId = resolvedCurrentUser?.id || 'admin';
+
       let approvedTargetReq = {
         ...targetReq,
-        status: 'approved',
-        adminApproved: true,
-        approvedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        status: isBranchActing ? (targetReq.status || 'pending_admin') : 'approved',
+        adminApproved: !isBranchActing,
+        approvedAt: !isBranchActing ? (targetReq.approvedAt || nowIso) : (targetReq.approvedAt || null),
+        approvedBy: !isBranchActing ? (targetReq.approvedBy || approverName) : (targetReq.approvedBy || null),
+        approverRole: !isBranchActing ? (targetReq.approverRole || approverRole) : (targetReq.approverRole || null),
+        approverId: !isBranchActing ? (targetReq.approverId || approverId) : (targetReq.approverId || null),
+        ...(!isBranchActing && !targetReq.branchApprovedAt && !isBranchCreatedRequest(targetReq) ? { branchAutoApprovedByAdmin: true } : {}),
+        updatedAt: nowIso
       };
+
+      if (isBranchActing) {
+        approvedTargetReq.branchApproved = true;
+        approvedTargetReq.branchDecision = 'approved';
+        approvedTargetReq.branchApprovalStatus = 'approved';
+        approvedTargetReq.branchApprovedAt = targetReq.branchApprovedAt || nowIso;
+        approvedTargetReq.branchApproverName = targetReq.branchApproverName || resolvedCurrentUser?.name || 'مدير الفرع';
+        approvedTargetReq.branchApproverRole = targetReq.branchApproverRole || resolvedCurrentUser?.role || 'مدير الفرع';
+        approvedTargetReq.branchApproverId = targetReq.branchApproverId || resolvedCurrentUser?.id || 'branch_manager';
+        approvedTargetReq.branchAutoApprovedByAdmin = false;
+      }
+
+      if ((customLoanData?.compensationType || customLoanData?.hours) && (approvedTargetReq.type === 'permission' || approvedTargetReq.type === 'permission_request' || approvedTargetReq.type === 'إذن' || approvedTargetReq.type === 'late_permission' || approvedTargetReq.type === 'early_leave' || approvedTargetReq.permType)) {
+        if (customLoanData.compensationType) {
+          const compMode = customLoanData.compensationType === 'unpaid' ? 'unpaid' : 'paid';
+          approvedTargetReq.compensationType = compMode;
+          approvedTargetReq.isPaid = compMode === 'paid';
+          approvedTargetReq.isUnpaid = compMode === 'unpaid';
+          approvedTargetReq.isUnpaidPermission = compMode === 'unpaid';
+        }
+        if (customLoanData.hours !== undefined && customLoanData.hours !== null) {
+          const origHrs = parseFloat(approvedTargetReq.hours) || (approvedTargetReq.durationMinutes ? Math.round((parseFloat(approvedTargetReq.durationMinutes) / 60) * 100) / 100 : null);
+          const nextHrs = Math.max(0.25, Math.min(24, Math.round((parseFloat(customLoanData.hours) || 1) * 100) / 100));
+          const syncedRange = computeSyncedPermissionTimeRange({
+            perm: approvedTargetReq,
+            targetHours: nextHrs,
+            syncTimeRange: customLoanData.syncTimeRange !== false
+          });
+          if (origHrs !== null && Math.abs(nextHrs - origHrs) > 0.001) {
+            approvedTargetReq.originalHours = approvedTargetReq.originalHours ?? origHrs;
+            approvedTargetReq.originalDurationMinutes = approvedTargetReq.originalDurationMinutes ?? Math.round(origHrs * 60);
+            approvedTargetReq.originalStartTime = approvedTargetReq.originalStartTime || approvedTargetReq.startTime || approvedTargetReq.fromTime;
+            approvedTargetReq.originalEndTime = approvedTargetReq.originalEndTime || approvedTargetReq.endTime || approvedTargetReq.toTime;
+            approvedTargetReq.modifiedByAdmin = true;
+            approvedTargetReq.adminModified = true;
+            approvedTargetReq.durationUpdatedAt = nowIso;
+            approvedTargetReq.durationUpdatedBy = approverName;
+          }
+          approvedTargetReq.hours = nextHrs;
+          approvedTargetReq.duration = nextHrs;
+          approvedTargetReq.durationMinutes = syncedRange.durationMinutes;
+          approvedTargetReq.durationText = formatPermissionDurationArabic(nextHrs);
+          approvedTargetReq.startTime = syncedRange.startTime;
+          approvedTargetReq.fromTime = syncedRange.startTime;
+          approvedTargetReq.endTime = syncedRange.endTime;
+          approvedTargetReq.toTime = syncedRange.endTime;
+        }
+      }
+
+      if ((customLoanData?.leaveType || customLoanData?.startDate || customLoanData?.endDate || customLoanData?.daysCount) && (approvedTargetReq.leaveType !== undefined || approvedTargetReq.type === 'leave' || String(approvedTargetReq.type || '').includes('leave') || String(approvedTargetReq.id || '').startsWith('req_leave_'))) {
+        if (customLoanData.leaveType) {
+          const ltInfo = resolveLeaveTypeInfo(customLoanData.leaveType);
+          approvedTargetReq.leaveType = ltInfo.key;
+          approvedTargetReq.leaveTypeLabel = ltInfo.label;
+          approvedTargetReq.isUnpaid = ltInfo.isUnpaid;
+          approvedTargetReq.typeLabel = `طلب ${ltInfo.label}`;
+          if (ltInfo.key === 'unpaid') approvedTargetReq.type = 'unpaid_leave';
+          else if (ltInfo.key === 'sick') approvedTargetReq.type = 'sick_leave';
+          else if (ltInfo.key === 'comp_off') approvedTargetReq.type = 'comp_off';
+          else approvedTargetReq.type = 'leave';
+        }
+        if (customLoanData.startDate || customLoanData.endDate || customLoanData.daysCount) {
+          const origS = String(approvedTargetReq.startDate || approvedTargetReq.date || '').slice(0, 10);
+          const origE = String(approvedTargetReq.endDate || origS).slice(0, 10);
+          const origD = calculateInclusiveLeaveDays(origS, origE);
+          const nextS = String(customLoanData.startDate || origS).slice(0, 10);
+          const nextE = String(customLoanData.endDate || origE).slice(0, 10);
+          const nextD = customLoanData.daysCount ? Math.max(1, Math.round(parseFloat(customLoanData.daysCount) || 1)) : calculateInclusiveLeaveDays(nextS, nextE);
+          if (nextS !== origS || nextE !== origE || nextD !== origD) {
+            approvedTargetReq.originalDaysCount = approvedTargetReq.originalDaysCount ?? origD;
+            approvedTargetReq.originalStartDate = approvedTargetReq.originalStartDate || origS;
+            approvedTargetReq.originalEndDate = approvedTargetReq.originalEndDate || origE;
+            approvedTargetReq.modifiedByAdmin = true;
+            approvedTargetReq.adminModified = true;
+            approvedTargetReq.durationUpdatedAt = nowIso;
+            approvedTargetReq.durationUpdatedBy = approverName;
+          }
+          approvedTargetReq.startDate = nextS;
+          approvedTargetReq.date = nextS;
+          approvedTargetReq.endDate = nextE;
+          approvedTargetReq.daysCount = nextD;
+          approvedTargetReq.days = nextD;
+          approvedTargetReq.leaveDays = nextD;
+        }
+      }
+
+      if (customLoanData?.isAdjustmentOverride && isPlainAdjustmentRequest(approvedTargetReq)) {
+        const syncedOverride = mutateAdjustmentRequestAndSyncState({
+          req: approvedTargetReq,
+          state,
+          updates: customLoanData,
+          actorName: approverName,
+          actorRole: effectiveRole,
+          mode: 'approve_modified'
+        });
+        approvedTargetReq = syncedOverride.updatedRequest;
+      }
+
       if (approvedTargetReq.photoUrl) delete approvedTargetReq.photoUrl;
 
       // Apply any loan modifications decided by Higher Management
@@ -1229,6 +1733,12 @@ function RequestsModule({
         approvedTargetReq.monthsCount = months;
         approvedTargetReq.monthlyDeduction = monthly;
         approvedTargetReq.installmentAmount = monthly;
+        if (customLoanData.dueMonth || customLoanData.firstInstallmentMonth || customLoanData.startMonth) {
+          const effDue = customLoanData.dueMonth || customLoanData.firstInstallmentMonth || customLoanData.startMonth;
+          approvedTargetReq.dueMonth = effDue;
+          approvedTargetReq.startMonth = effDue;
+          approvedTargetReq.firstInstallmentMonth = isInst ? effDue : null;
+        }
         approvedTargetReq.adminNotes = customLoanData.adminNotes || '';
         approvedTargetReq.adminModified = (parseFloat(originalAmt) !== newAmt) || Boolean(customLoanData.isModified);
       }
@@ -1268,7 +1778,7 @@ function RequestsModule({
 
       // 0. Overtime Request Approval
       if (approvedTargetReq.type === 'overtime' || approvedTargetReq.type === 'extra_hours' || approvedTargetReq.type === 'طلب اضافي' || approvedTargetReq.type === 'إضافي') {
-        const targetEmp = (state.employees || []).find(e => 
+        const targetEmp = (state.employees || []).find(e =>
           e && (String(e.id) === String(approvedTargetReq.employeeId) || (approvedTargetReq.employeeCode && String(e.code) === String(approvedTargetReq.employeeCode)))
         );
         const tEmpId = String(approvedTargetReq.employeeId || targetEmp?.id || '');
@@ -1365,13 +1875,13 @@ function RequestsModule({
           : (Array.isArray(approvedTargetReq.dates) && approvedTargetReq.dates.length > 1)
             ? approvedTargetReq.dates.map(d => ({ date: d }))
             : [{
-                date: approvedTargetReq.date || approvedTargetReq.punchDate || new Date().toISOString().slice(0, 10),
-                timeIn: approvedTargetReq.timeIn,
-                timeOut: approvedTargetReq.timeOut,
-                breakHours: approvedTargetReq.breakHours,
-                shiftId: approvedTargetReq.shiftId,
-                punchType: approvedTargetReq.punchType
-              }];
+              date: approvedTargetReq.date || approvedTargetReq.punchDate || new Date().toISOString().slice(0, 10),
+              timeIn: approvedTargetReq.timeIn,
+              timeOut: approvedTargetReq.timeOut,
+              breakHours: approvedTargetReq.breakHours,
+              shiftId: approvedTargetReq.shiftId,
+              punchType: approvedTargetReq.punchType
+            }];
 
         const processedDates = [];
 
@@ -1379,11 +1889,11 @@ function RequestsModule({
           const punchDate = dayItem.date || approvedTargetReq.date || approvedTargetReq.punchDate || new Date().toISOString().slice(0, 10);
           processedDates.push(punchDate);
           const itemPunchType = dayItem.punchType || approvedTargetReq.punchType;
-          const isCheckInOnly = itemPunchType === 'in' || 
-                                approvedTargetReq.targetAction === 'shift_start' || 
-                                (!dayItem.timeOut && !approvedTargetReq.timeOut && Boolean(dayItem.timeIn || approvedTargetReq.timeIn)) ||
-                                (String(approvedTargetReq.details || '').includes('حضور فقط') && !(dayItem.timeOut || approvedTargetReq.timeOut));
-          
+          const isCheckInOnly = itemPunchType === 'in' ||
+            approvedTargetReq.targetAction === 'shift_start' ||
+            (!dayItem.timeOut && !approvedTargetReq.timeOut && Boolean(dayItem.timeIn || approvedTargetReq.timeIn)) ||
+            (String(approvedTargetReq.details || '').includes('حضور فقط') && !(dayItem.timeOut || approvedTargetReq.timeOut));
+
           const isCheckOutOnly = itemPunchType === 'out' || approvedTargetReq.targetAction === 'shift_end';
           const timeIn = dayItem.timeIn || approvedTargetReq.timeIn || '09:00';
           const timeOut = isCheckInOnly ? '' : (dayItem.timeOut || approvedTargetReq.timeOut || (isCheckOutOnly ? '17:00' : '17:00'));
@@ -1462,6 +1972,7 @@ function RequestsModule({
 
             if (isCheckInOnly && !hasExistingTimeOut) {
               // الموظف حالياً في شيفت ولم ينتهِ: تعديل وقت الدخول فقط دون تسجيل خروج ودون إنهاء الوردية
+              const manualNowIso = new Date().toISOString();
               updatedShifts[existingShiftIndex] = {
                 ...existingShift,
                 timeIn,
@@ -1469,10 +1980,15 @@ function RequestsModule({
                 isManual: true,
                 manualPunch: true,
                 source: 'manual_admin',
+                appliedRequestId: approvedTargetReq.id,
                 adminApproved: true,
+                approvedBy: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا',
+                manualApprovedAt: manualNowIso,
+                decisionUpdatedAt: manualNowIso,
+                decisionRevision: Math.max((Number(existingShift.decisionRevision) || 0) + 1, (Number(approvedTargetReq.decisionRevision) || 0) + 1),
                 statusLabel: 'وردية نشطة (بصمة حضور معدلة)',
                 note: `بصمة حضور معدلة ومعتمدة من الإدارة العليا (${approvedTargetReq.reason || 'بناءً على طلب مدير الفرع'}) — الوردية مستمرة`,
-                updatedAt: new Date().toISOString()
+                updatedAt: manualNowIso
               };
             } else {
               const effectiveTimeOut = isCheckInOnly ? existingShift.timeOut : timeOut;
@@ -1490,6 +2006,7 @@ function RequestsModule({
               }
               const finalReg = Math.min(finalNet, schedHours);
               const finalOt = Math.max(0, Math.round((finalNet - schedHours) * 100) / 100);
+              const manualNowIso = new Date().toISOString();
 
               updatedShifts[existingShiftIndex] = {
                 ...existingShift,
@@ -1505,18 +2022,29 @@ function RequestsModule({
                 scheduledHours: schedHours,
                 overtimeHours: finalOt,
                 overtimeStatus: finalOt > 0 ? 'approved' : 'none',
+                isOvertimeApproved: finalOt > 0,
                 isManual: true,
                 manualPunch: true,
                 source: 'manual_admin',
+                appliedRequestId: approvedTargetReq.id,
                 adminApproved: true,
+                approvedBy: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا',
+                manualApprovedAt: manualNowIso,
+                decisionUpdatedAt: manualNowIso,
+                decisionRevision: Math.max((Number(existingShift.decisionRevision) || 0) + 1, (Number(approvedTargetReq.decisionRevision) || 0) + 1),
+                lateMinutes: 0,
+                deductionMinutes: 0,
+                penaltyAmount: 0,
+                latePenaltyWaived: true,
                 note: finalOt > 0
                   ? `بصمة معدلة ومعتمدة من الإدارة العليا (${approvedTargetReq.reason || 'بناءً على طلب مدير الفرع'}) — (أساسي: ${finalReg} س + إضافي معتمد: ${finalOt} س)`
                   : `بصمة معدلة ومعتمدة من الإدارة العليا (${approvedTargetReq.reason || 'بناءً على طلب مدير الفرع'})`,
-                updatedAt: new Date().toISOString()
+                updatedAt: manualNowIso
               };
             }
           } else {
             savedShiftId = `shift_manual_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`;
+            const manualNowIso = new Date().toISOString();
             updatedShifts.unshift({
               id: savedShiftId,
               employeeId: approvedTargetReq.employeeId,
@@ -1536,16 +2064,26 @@ function RequestsModule({
               scheduledHours: schedHours,
               overtimeHours: overtimeHours,
               overtimeStatus: overtimeStatus,
+              isOvertimeApproved: overtimeHours > 0,
               isManual: true,
               manualPunch: true,
               source: 'manual_admin',
+              appliedRequestId: approvedTargetReq.id,
               adminApproved: true,
+              approvedBy: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا',
+              manualApprovedAt: manualNowIso,
+              decisionUpdatedAt: manualNowIso,
+              decisionRevision: Math.max((Number(approvedTargetReq.decisionRevision) || 0) + 1, 1),
+              lateMinutes: 0,
+              deductionMinutes: 0,
+              penaltyAmount: 0,
+              latePenaltyWaived: true,
               statusLabel: isCheckInOnly ? 'وردية نشطة (بصمة حضور معدلة)' : 'بصمة يدوية معتمدة',
               note: overtimeHours > 0
                 ? `بصمة يدوية معتمدة من الإدارة العليا (${approvedTargetReq.reason || 'بناءً على طلب مدير الفرع'}) — (أساسي: ${regularHours} س + إضافي معتمد: ${overtimeHours} س)`
                 : `بصمة يدوية معتمدة من الإدارة العليا (${approvedTargetReq.reason || 'بناءً على طلب مدير الفرع'})`,
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString()
+              createdAt: manualNowIso,
+              updatedAt: manualNowIso
             });
           }
 
@@ -1565,8 +2103,8 @@ function RequestsModule({
             if (updatedActiveShifts) {
               const empIdStr = String(approvedTargetReq.employeeId);
               const empCodeStr = emp?.code ? String(emp.code) : '';
-              const activeKey = updatedActiveShifts[empIdStr] 
-                ? empIdStr 
+              const activeKey = updatedActiveShifts[empIdStr]
+                ? empIdStr
                 : (empCodeStr && updatedActiveShifts[empCodeStr] ? empCodeStr : empIdStr);
               if (updatedActiveShifts[activeKey]) {
                 updatedActiveShifts[activeKey] = {
@@ -1957,7 +2495,7 @@ function RequestsModule({
               rawPunchId: approvedTargetReq.rawPunchId
             })
           }).catch(e => console.warn('[Map PIN Fetch Warn]:', e.message));
-        } catch (_) {}
+        } catch (_) { }
       }
 
       // ── Penalty, Early Exit, Disciplinary Violation, & Branch Adjustment Approval ──
@@ -1973,43 +2511,62 @@ function RequestsModule({
 
       if (isPenaltyType) {
         const emp = (state.employees || []).find((e) => e && String(e.id) === String(approvedTargetReq.employeeId));
-        let amount = 0;
-        const workDays = emp ? (parseFloat(emp.workDaysPerMonth) || parseFloat(emp.workDays) || 26) : 26;
-        const salary = emp ? (parseFloat(emp.salary) || 0) : 0;
-        const dailyRate = approvedTargetReq.dailyRate ? parseFloat(approvedTargetReq.dailyRate) : (workDays > 0 ? (salary / workDays) : (salary / 30));
-
-        if (approvedTargetReq.impactType === 'deduction_days' || approvedTargetReq.deductionDays || approvedTargetReq.penaltyDays) {
-          const days = parseFloat(approvedTargetReq.impactVal || approvedTargetReq.deductionDays || approvedTargetReq.penaltyDays || 1);
-          amount = Math.round(dailyRate * days * 100) / 100;
-        } else if (approvedTargetReq.impactType === 'fixed_amount' || approvedTargetReq.deductionFixedAmount) {
-          amount = parseFloat(approvedTargetReq.impactVal || approvedTargetReq.deductionFixedAmount) || 0;
-        } else if (approvedTargetReq.amount || approvedTargetReq.penaltyAmount) {
-          amount = parseFloat(approvedTargetReq.amount || approvedTargetReq.penaltyAmount) || 0;
-        }
+        const unitType = normalizeAdjustmentUnitType(approvedTargetReq);
+        const unitValue = resolveAdjustmentUnitValue(approvedTargetReq, unitType);
+        const breakdown = computeAdjustmentMonetaryBreakdown({
+          emp,
+          employeeId: approvedTargetReq.employeeId,
+          branchId: approvedTargetReq.targetBranchId || approvedTargetReq.branchId,
+          date: approvedTargetReq.date || approvedTargetReq.startDate,
+          unitType,
+          unitValue,
+          explicitAmount: unitType === 'fixed' ? (approvedTargetReq.amount ?? approvedTargetReq.penaltyAmount ?? unitValue) : null,
+          state
+        });
+        const amount = breakdown.amount;
 
         if (amount > 0) {
+          approvedTargetReq.amount = amount;
+          approvedTargetReq.unitType = breakdown.unitType;
+          approvedTargetReq.unitValue = breakdown.unitValue;
           const ruleTitle = approvedTargetReq.ruleTitle || approvedTargetReq.violationTitle || approvedTargetReq.reason || approvedTargetReq.details || 'مخالفة لائحية';
           const actionName = approvedTargetReq.actionTitle || approvedTargetReq.penaltyAction || 'خصم من الراتب';
-          const penaltyDesc = `خصم جزاء تأديبي لائحى: ${ruleTitle} (${actionName} - ${amount} ج.م)`;
+          const isDisciplinaryPen = approvedTargetReq.type === 'disciplinary_penalty' || approvedTargetReq.subType === 'disciplinary_penalty' || String(approvedTargetReq.id || '').startsWith('disc_');
+          const penaltyDesc = isDisciplinaryPen
+            ? `خصم جزاء تأديبي لائحى: ${ruleTitle} (${actionName} - ${amount} ج.م)`
+            : buildAdjustmentPayrollDescription({
+              kind: 'penalty',
+              unitType: breakdown.unitType,
+              unitValue: breakdown.unitValue,
+              amount,
+              reason: approvedTargetReq.reason || approvedTargetReq.details || ruleTitle
+            });
           const reqDate = approvedTargetReq.date || approvedTargetReq.startDate || (approvedTargetReq.createdAt ? approvedTargetReq.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10));
 
-          // Ensure adjustment exists in updatedAdjustments
           const existingAdjIdx = updatedAdjustments.findIndex(a => a.requestId === approvedTargetReq.id || a.id === `adj_pen_${approvedTargetReq.id}` || a.id === `adj_disc_${approvedTargetReq.id}`);
           const newAdj = {
-            id: `adj_pen_${approvedTargetReq.id || Date.now()}`,
+            id: existingAdjIdx >= 0 ? updatedAdjustments[existingAdjIdx].id : `adj_pen_${approvedTargetReq.id || Date.now()}`,
             requestId: approvedTargetReq.id,
             employeeId: approvedTargetReq.employeeId,
             employeeName: emp?.name || approvedTargetReq.employeeName,
             employeeCode: emp?.code || approvedTargetReq.employeeCode,
-            branchId: approvedTargetReq.branchId || emp?.branchId || null,
+            branchId: approvedTargetReq.targetBranchId || approvedTargetReq.branchId || emp?.branchId || null,
+            branchName: breakdown.branchName || approvedTargetReq.branchName || '',
             type: 'deduction',
-            subType: 'disciplinary_penalty',
+            subType: isDisciplinaryPen ? 'disciplinary_penalty' : 'manual_penalty',
+            unitType: breakdown.unitType,
+            unitValue: breakdown.unitValue,
+            daysCount: breakdown.unitType === 'days' ? breakdown.unitValue : undefined,
+            hoursCount: breakdown.unitType === 'hours' ? breakdown.unitValue : undefined,
+            hideFinancialEquivalentFromBranch: breakdown.unitType !== 'fixed' || Boolean(approvedTargetReq.hideFinancialEquivalentFromBranch),
             amount,
             description: penaltyDesc,
-            notes: penaltyDesc,
-            reason: penaltyDesc,
+            notes: approvedTargetReq.adminNotes ? `${penaltyDesc} (${approvedTargetReq.adminNotes})` : penaltyDesc,
+            reason: approvedTargetReq.reason || approvedTargetReq.details || penaltyDesc,
             date: reqDate,
-            createdAt: new Date().toISOString()
+            modifiedByAdmin: Boolean(approvedTargetReq.modifiedByAdmin),
+            createdAt: (existingAdjIdx >= 0 ? updatedAdjustments[existingAdjIdx].createdAt : null) || new Date().toISOString(),
+            updatedAt: new Date().toISOString()
           };
 
           if (existingAdjIdx >= 0) {
@@ -2042,23 +2599,55 @@ function RequestsModule({
 
       if (approvedTargetReq.type === 'bonus') {
         const emp = (state.employees || []).find((e) => e && String(e.id) === String(approvedTargetReq.employeeId));
-        const amount = parseFloat(approvedTargetReq.amount) || 0;
+        const unitType = normalizeAdjustmentUnitType(approvedTargetReq);
+        const unitValue = resolveAdjustmentUnitValue(approvedTargetReq, unitType);
+        const breakdown = computeAdjustmentMonetaryBreakdown({
+          emp,
+          employeeId: approvedTargetReq.employeeId,
+          branchId: approvedTargetReq.targetBranchId || approvedTargetReq.branchId,
+          date: approvedTargetReq.date || approvedTargetReq.startDate,
+          unitType,
+          unitValue,
+          explicitAmount: unitType === 'fixed' ? (approvedTargetReq.amount ?? unitValue) : null,
+          state
+        });
+        const amount = breakdown.amount;
+        approvedTargetReq.amount = amount;
+        approvedTargetReq.unitType = breakdown.unitType;
+        approvedTargetReq.unitValue = breakdown.unitValue;
+
         const reqDate = approvedTargetReq.date || approvedTargetReq.startDate || (approvedTargetReq.createdAt ? approvedTargetReq.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10));
+        const bonusDesc = buildAdjustmentPayrollDescription({
+          kind: 'bonus',
+          unitType: breakdown.unitType,
+          unitValue: breakdown.unitValue,
+          amount,
+          reason: approvedTargetReq.reason || approvedTargetReq.details || 'مكافأة معتمدة من الإدارة العليا'
+        });
         const existingAdjIdx = updatedAdjustments.findIndex(a => a.requestId === approvedTargetReq.id || a.id === `adj_bonus_${approvedTargetReq.id}`);
         const newBonusAdj = {
-          id: `adj_bonus_${approvedTargetReq.id || Date.now()}`,
+          id: existingAdjIdx >= 0 ? updatedAdjustments[existingAdjIdx].id : `adj_bonus_${approvedTargetReq.id || Date.now()}`,
           requestId: approvedTargetReq.id,
           employeeId: approvedTargetReq.employeeId,
           employeeName: emp?.name || approvedTargetReq.employeeName,
           employeeCode: emp?.code || approvedTargetReq.employeeCode,
-          branchId: approvedTargetReq.branchId || emp?.branchId || null,
+          branchId: approvedTargetReq.targetBranchId || approvedTargetReq.branchId || emp?.branchId || null,
+          branchName: breakdown.branchName || approvedTargetReq.branchName || '',
           type: 'bonus',
+          subType: 'bonus',
+          unitType: breakdown.unitType,
+          unitValue: breakdown.unitValue,
+          daysCount: breakdown.unitType === 'days' ? breakdown.unitValue : undefined,
+          hoursCount: breakdown.unitType === 'hours' ? breakdown.unitValue : undefined,
+          hideFinancialEquivalentFromBranch: breakdown.unitType !== 'fixed' || Boolean(approvedTargetReq.hideFinancialEquivalentFromBranch),
           amount,
-          description: approvedTargetReq.details || approvedTargetReq.reason || 'مكافأة معتمدة من الإدارة العليا',
-          notes: approvedTargetReq.details || approvedTargetReq.reason || 'مكافأة معتمدة من الإدارة العليا',
-          reason: approvedTargetReq.reason || approvedTargetReq.details || 'مكافأة معتمدة من الإدارة العليا',
+          description: bonusDesc,
+          notes: approvedTargetReq.adminNotes ? `${bonusDesc} (${approvedTargetReq.adminNotes})` : bonusDesc,
+          reason: approvedTargetReq.reason || approvedTargetReq.details || bonusDesc,
           date: reqDate,
-          createdAt: new Date().toISOString()
+          modifiedByAdmin: Boolean(approvedTargetReq.modifiedByAdmin),
+          createdAt: (existingAdjIdx >= 0 ? updatedAdjustments[existingAdjIdx].createdAt : null) || new Date().toISOString(),
+          updatedAt: new Date().toISOString()
         };
         if (existingAdjIdx >= 0) {
           updatedAdjustments[existingAdjIdx] = { ...updatedAdjustments[existingAdjIdx], ...newBonusAdj };
@@ -2075,8 +2664,10 @@ function RequestsModule({
 
         const isMeds = approvedTargetReq.type === 'meds' || approvedTargetReq.type === 'credit_medicine';
         const isInstallment = approvedTargetReq.loanType === 'installment' || approvedTargetReq.loanType === 'installments' || monthsCount > 1;
+        const loanBaseDate = approvedTargetReq.date || (approvedTargetReq.createdAt ? approvedTargetReq.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10));
+        const resolvedDueMonth = approvedTargetReq.dueMonth || approvedTargetReq.firstInstallmentMonth || approvedTargetReq.startMonth || getPayrollMonthForDate(loanBaseDate, state.orgSettings || {});
 
-        const approvedLoanObj = {
+        const baseApprovedLoanObj = {
           id: approvedTargetReq.id,
           employeeId: approvedTargetReq.employeeId,
           employeeCode: approvedTargetReq.employeeCode,
@@ -2090,14 +2681,27 @@ function RequestsModule({
           installmentAmount: monthlyInstallment,
           installmentsCount: monthsCount,
           monthsCount: monthsCount,
+          dueMonth: resolvedDueMonth,
+          startMonth: resolvedDueMonth,
+          firstInstallmentMonth: isInstallment ? resolvedDueMonth : null,
           medicines: approvedTargetReq.medicines || approvedTargetReq.medsItems || approvedTargetReq.items || [],
           medsItems: approvedTargetReq.medicines || approvedTargetReq.medsItems || approvedTargetReq.items || [],
           notes: approvedTargetReq.reason || approvedTargetReq.details || approvedTargetReq.adminNotes || (isMeds ? 'مشتريات أدوية آجل معتمدة' : 'سلفة مالية معتمدة'),
-          date: approvedTargetReq.date || (approvedTargetReq.createdAt ? approvedTargetReq.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10)),
+          date: loanBaseDate,
           status: 'approved',
           adminApproved: true,
           approvedAt: new Date().toISOString()
         };
+        const normSched = normalizeLoanSchedule(baseApprovedLoanObj, state.orgSettings || {});
+        const approvedLoanObj = {
+          ...baseApprovedLoanObj,
+          scheduleSource: 'explicit',
+          installmentSchedule: normSched.schedule
+        };
+        approvedTargetReq.dueMonth = resolvedDueMonth;
+        approvedTargetReq.startMonth = resolvedDueMonth;
+        approvedTargetReq.firstInstallmentMonth = isInstallment ? resolvedDueMonth : null;
+        approvedTargetReq.installmentSchedule = normSched.schedule;
 
         const lIdx = updatedLoans.findIndex((l) => String(l.id) === String(approvedTargetReq.id));
         if (lIdx >= 0) {
@@ -2114,24 +2718,25 @@ function RequestsModule({
       let updatedPermRequests = [...(state.permissionRequests || [])];
       if (approvedTargetReq.type === 'permission' || approvedTargetReq.type === 'إذن' || approvedTargetReq.type === 'late_permission' || approvedTargetReq.type === 'early_leave' || approvedTargetReq.permType === 'late' || approvedTargetReq.permType === 'early' || approvedTargetReq.type === 'permission_request') {
         const permDate = approvedTargetReq.date || approvedTargetReq.startDate;
-        updatedShifts = applyApprovedPermissionsToShifts({
-          ...state,
-          requests: updatedRequests,
-          shifts: updatedShifts
-        });
-
         const pIdx = updatedPermRequests.findIndex(p => p.id === approvedTargetReq.id || (String(p.employeeId) === String(approvedTargetReq.employeeId) && p.date === permDate));
         const approvedPermObj = {
           ...approvedTargetReq,
           status: 'approved',
           adminApproved: true,
-          approvedAt: new Date().toISOString()
+          approvedAt: approvedTargetReq.approvedAt || nowIso
         };
         if (pIdx >= 0) {
           updatedPermRequests[pIdx] = { ...updatedPermRequests[pIdx], ...approvedPermObj };
         } else {
           updatedPermRequests.unshift(approvedPermObj);
         }
+
+        updatedShifts = applyApprovedPermissionsToShifts({
+          ...state,
+          requests: updatedRequests,
+          permissionRequests: updatedPermRequests,
+          shifts: updatedShifts
+        });
 
         // Cancel any late penalties on this date and employee
         updatedRequests = updatedRequests.map((r) => {
@@ -2168,7 +2773,7 @@ function RequestsModule({
 
       const isRosterReq = ['roster_update', 'roster_edit', 'roster_edit_request', 'schedule_edit', 'assign_roster'].includes(approvedTargetReq.type) || approvedTargetReq.requestType === 'roster_update';
       if (isRosterReq) {
-        const targetEmp = (state.employees || []).find(e => 
+        const targetEmp = (state.employees || []).find(e =>
           e && (String(e.id) === String(approvedTargetReq.employeeId) || (approvedTargetReq.employeeCode && String(e.code) === String(approvedTargetReq.employeeCode)))
         );
         const targetBStr = approvedTargetReq.branchId ? String(approvedTargetReq.branchId) : (targetEmp?.branchId ? String(targetEmp.branchId) : '');
@@ -2225,9 +2830,9 @@ function RequestsModule({
             if (!ros) return false;
             const isSameId = String(ros.id) === String(approvedTargetReq.id) || String(ros.id) === String(rosterDocId);
             const empMatch = (
-              String(ros.employeeId) === String(approvedTargetReq.employeeId) || 
-              String(ros.employeeId) === String(targetEmp?.id) || 
-              (targetEmp?.code && String(ros.employeeCode) === String(targetEmp.code)) || 
+              String(ros.employeeId) === String(approvedTargetReq.employeeId) ||
+              String(ros.employeeId) === String(targetEmp?.id) ||
+              (targetEmp?.code && String(ros.employeeCode) === String(targetEmp.code)) ||
               (approvedTargetReq.employeeCode && String(ros.employeeCode) === String(approvedTargetReq.employeeCode))
             );
             if (!empMatch && !isSameId) return true;
@@ -2284,7 +2889,7 @@ function RequestsModule({
         if (normalizedSch && Object.keys(normalizedSch).length > 0) {
           const existingRosterIdx = updatedRosters.findIndex(
             (ros) => String(ros.employeeId) === String(approvedTargetReq.employeeId) &&
-                     (ros.month === targetMonth || !ros.month)
+              (ros.month === targetMonth || !ros.month)
           );
 
           if (existingRosterIdx >= 0) {
@@ -2382,7 +2987,7 @@ function RequestsModule({
 
           const existingRosterIdx = updatedRosters.findIndex(
             (ros) => String(ros.employeeId) === String(coveredEmpId) &&
-                     (ros.month === targetMonth || !ros.month)
+              (ros.month === targetMonth || !ros.month)
           );
 
           if (existingRosterIdx >= 0) {
@@ -2443,16 +3048,16 @@ function RequestsModule({
                 }]
               };
               if (window?.apiClient?.post) {
-                window.apiClient.post('/api/biometrics/dispatch-users', pushPayload).catch(() => {});
+                window.apiClient.post('/api/biometrics/dispatch-users', pushPayload).catch(() => { });
               } else {
                 fetch('/api/biometrics/dispatch-users', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify(pushPayload)
-                }).catch(() => {});
+                }).catch(() => { });
               }
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       }
 
@@ -2579,8 +3184,11 @@ function RequestsModule({
 
       let updatedLeaveRequests = [...(state.leaveRequests || [])];
       let updatedLeaveHistory = [...(state.leaveHistory || [])];
-      if (['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'leave_comp_off', 'comp_off'].includes(approvedTargetReq.type) || approvedTargetReq.leaveType === 'comp_off') {
-        const leaveTypeResolved = approvedTargetReq.leaveType || (approvedTargetReq.type === 'leave_comp_off' || approvedTargetReq.type === 'comp_off' ? 'comp_off' : 'annual');
+      const approvedCleanType = String(approvedTargetReq.type || '').trim().toLowerCase();
+      const approvedCleanLeaveType = String(approvedTargetReq.leaveType || '').trim().toLowerCase();
+      const isApprovedLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'leave_comp_off', 'comp_off', 'annual', 'sick', 'casual', 'casual_leave', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'weekly_rest'].includes(approvedCleanType) || Boolean(approvedCleanLeaveType) || Boolean(approvedTargetReq.leaveType) || String(approvedTargetReq.id || '').startsWith('req_leave_');
+      if (isApprovedLeave) {
+        const leaveTypeResolved = approvedTargetReq.leaveType || (['annual', 'sick', 'casual', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'leave_comp_off', 'weekly_rest'].includes(approvedCleanType) ? approvedCleanType : (approvedCleanType === 'leave_comp_off' || approvedCleanType === 'comp_off' ? 'comp_off' : 'annual'));
         const daysCountResolved = parseInt(approvedTargetReq.daysCount || approvedTargetReq.days || 1, 10);
         const approvedLeaveObj = {
           id: approvedTargetReq.id || `leave_${Date.now()}`,
@@ -2591,14 +3199,31 @@ function RequestsModule({
           branchId: approvedTargetReq.branchId || approvedTargetReq.targetBranchId || '',
           branchName: approvedTargetReq.branchName || approvedTargetReq.targetBranchName || '',
           leaveType: leaveTypeResolved,
+          isUnpaid: leaveTypeResolved === 'unpaid',
           startDate: approvedTargetReq.startDate || approvedTargetReq.date,
           endDate: approvedTargetReq.endDate || approvedTargetReq.startDate || approvedTargetReq.date,
           daysCount: daysCountResolved,
+          days: daysCountResolved,
+          leaveDays: daysCountResolved,
+          ...(approvedTargetReq.originalDaysCount !== undefined ? {
+            originalDaysCount: approvedTargetReq.originalDaysCount,
+            originalStartDate: approvedTargetReq.originalStartDate,
+            originalEndDate: approvedTargetReq.originalEndDate,
+            modifiedByAdmin: true,
+            adminModified: true
+          } : {}),
           status: 'approved',
           adminApproved: true,
           branchApproved: true,
+          ...(approvedTargetReq.branchApprovedAt ? { branchApprovedAt: approvedTargetReq.branchApprovedAt } : {}),
+          ...(approvedTargetReq.branchSubmittedAt ? { branchSubmittedAt: approvedTargetReq.branchSubmittedAt } : {}),
+          ...(approvedTargetReq.branchApproverName ? { branchApproverName: approvedTargetReq.branchApproverName } : {}),
+          ...(approvedTargetReq.branchAutoApprovedByAdmin ? { branchAutoApprovedByAdmin: true } : {}),
+          ...(approvedTargetReq.submittedByBranchManager ? { submittedByBranchManager: true } : {}),
+          ...(approvedTargetReq.createdAt ? { createdAt: approvedTargetReq.createdAt } : {}),
           reason: approvedTargetReq.reason || approvedTargetReq.details || '',
-          approvedAt: new Date().toISOString()
+          approvedAt: approvedTargetReq.approvedAt || nowIso,
+          approvedBy: approvedTargetReq.approvedBy || approverName
         };
 
         if (leaveTypeResolved === 'comp_off' || approvedTargetReq.type === 'leave_comp_off') {
@@ -2633,6 +3258,7 @@ function RequestsModule({
       if (approvedTargetReq.type === 'penalty_objection' || approvedTargetReq.penaltyId || approvedTargetReq.sourceType === 'late_incident') {
         const targetPenId = approvedTargetReq.penaltyId || String(approvedTargetReq.id).replace(/^obj_(inc|adj|req)_/, '');
         const cleanPenId = String(targetPenId).replace(/^req_/, '');
+        const objNowIso = new Date().toISOString();
 
         // 1. Cancel the penalty in lateIncidents
         updatedLateIncidents = updatedLateIncidents.map((inc) => {
@@ -2646,19 +3272,19 @@ function RequestsModule({
           if (isTarget) {
             return {
               ...inc,
-              status: 'cancelled',
-              actionType: 'grace',
-              actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
-              deductionMinutes: 0,
-              deductionHours: 0,
-              penaltyAmount: 0,
-              isCancelled: true,
-              cancellationReason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
-              objection: {
-                ...(inc.objection || {}),
-                status: 'approved',
-                resolvedAt: new Date().toISOString()
-              }
+              ...buildWaivedIncidentFields({
+                reason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
+                nowIso: objNowIso,
+                revision: nextDecisionRevision(inc, approvedTargetReq),
+                waiverSource: 'admin_objection_approval',
+                waiverLabel: '👔 إلغاء بقرار الإدارة (قبول تظلم)',
+                actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
+                objection: {
+                  ...(inc.objection || {}),
+                  status: 'approved',
+                  resolvedAt: objNowIso
+                }
+              })
             };
           }
           return inc;
@@ -2673,14 +3299,22 @@ function RequestsModule({
             rIdStr === cleanPenId ||
             r.penaltyId === targetPenId ||
             r.penaltyId === cleanPenId ||
-            (String(r.employeeId) === String(approvedTargetReq.employeeId) && r.date === approvedTargetReq.date && (r.subType === 'lateness' || r.type === 'penalty'));
+            (String(r.employeeId) === String(approvedTargetReq.employeeId) && r.date === approvedTargetReq.date && (r.subType === 'lateness' || r.type === 'penalty' || r.type === 'late_penalty' || rIdStr.startsWith('req_late_')));
 
           if (isTarget && r.id !== approvedTargetReq.id) {
             return {
               ...r,
               status: 'cancelled',
               isCancelled: true,
-              cancelledAt: new Date().toISOString(),
+              waived: true,
+              adminApproved: false,
+              isReactivated: false,
+              reactivatedAt: null,
+              decisionRevision: nextDecisionRevision(r, approvedTargetReq),
+              decisionUpdatedAt: objNowIso,
+              updatedAt: objNowIso,
+              cancelledAt: objNowIso,
+              waivedAt: objNowIso,
               cancelledBy: 'الإدارة العليا',
               cancellationReason: 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
               amount: 0,
@@ -2688,7 +3322,7 @@ function RequestsModule({
               objection: {
                 ...(r.objection || {}),
                 status: 'approved',
-                resolvedAt: new Date().toISOString()
+                resolvedAt: objNowIso
               }
             };
           }
@@ -2713,6 +3347,26 @@ function RequestsModule({
             (a.type === 'penalty' || a.type === 'deduction')
           ) return false;
           return true;
+        });
+
+        // 4. Update matching shift to exempt/waive late penalty and zero out penaltyAmount
+        updatedShifts = updatedShifts.map((s) => {
+          if (!s) return s;
+          const isTargetDate = s.date === approvedTargetReq.date;
+          const isTargetEmp = String(s.employeeId) === String(approvedTargetReq.employeeId) ||
+            (approvedTargetReq.employeeCode && String(s.employeeCode) === String(approvedTargetReq.employeeCode));
+          if (isTargetDate && isTargetEmp) {
+            return {
+              ...s,
+              ...buildWaivedShiftFields({
+                reason: 'تم قبول تظلم الموظف وإلغاء الجزاء',
+                nowIso: objNowIso,
+                revision: nextDecisionRevision(s, approvedTargetReq),
+                prevStatusLabel: s.statusLabel
+              })
+            };
+          }
+          return s;
         });
       } else if (approvedTargetReq && approvedTargetReq.employeeId && approvedTargetReq.type !== 'loan' && approvedTargetReq.type !== 'advance') {
         try {
@@ -2837,8 +3491,8 @@ function RequestsModule({
         });
 
         // Delete from persistent database / IndexedDB
-        deleteFaceDescriptor(empId).catch(() => {});
-        deleteHandDescriptor(empId).catch(() => {});
+        deleteFaceDescriptor(empId).catch(() => { });
+        deleteHandDescriptor(empId).catch(() => { });
       }
 
       const decisionNotif = createRequestDecisionNotification({
@@ -2848,11 +3502,11 @@ function RequestsModule({
         action: 'approved',
         approverRole: 'admin',
         title: approvedTargetReq.type === 'penalty_objection' ? '✅ تم قبول تظلمك وإلغاء الجزاء' :
-               (approvedTargetReq.type === 'biometric_registration' ? '🎉 تم اعتماد وتفعيل بصمتك الذكية' :
-               (approvedTargetReq.type === 'biometric_reset' ? '🔄 تمت الموافقة على إعادة تسجيل بصمتك' : undefined)),
+          (approvedTargetReq.type === 'biometric_registration' ? '🎉 تم اعتماد وتفعيل بصمتك الذكية' :
+            (approvedTargetReq.type === 'biometric_reset' ? '🔄 تمت الموافقة على إعادة تسجيل بصمتك' : undefined)),
         message: approvedTargetReq.type === 'penalty_objection' ? 'تم قبول تظلمك من قِبل الإدارة العليا وإلغاء الجزاء والخصم المالي' :
-                 (approvedTargetReq.type === 'biometric_registration' ? 'تمت مراجعة بصمتك واعتمادها بنجاح، يمكنك الآن تسجيل الحضور والانصراف بها عبر الكشك الذكي' :
-                 (approvedTargetReq.type === 'biometric_reset' ? 'تمت الموافقة على طلبك ومسح البصمة القديمة، يرجى تسجيل بصمتك الجديدة الآن' : undefined)),
+          (approvedTargetReq.type === 'biometric_registration' ? 'تمت مراجعة بصمتك واعتمادها بنجاح، يمكنك الآن تسجيل الحضور والانصراف بها عبر الكشك الذكي' :
+            (approvedTargetReq.type === 'biometric_reset' ? 'تمت الموافقة على طلبك ومسح البصمة القديمة، يرجى تسجيل بصمتك الجديدة الآن' : undefined)),
         details: approvedTargetReq.details || approvedTargetReq.reason || (approvedTargetReq.amount ? `${approvedTargetReq.amount} ج.م` : '')
       });
 
@@ -2940,59 +3594,61 @@ function RequestsModule({
         transactions: updatedTransactions,
         notifications: updatedNotifications
       };
-      if (setState) setState(updatedState);
+      const changedShiftsForDecision = updatedShifts !== state.shifts
+        ? updatedShifts.filter((s) => s && !(state.shifts || []).includes(s))
+        : undefined;
+      const changedIncidentsForDecision = updatedLateIncidents !== state.lateIncidents
+        ? updatedLateIncidents.filter((inc) => inc && !(state.lateIncidents || []).includes(inc))
+        : undefined;
+      const changedAdjustmentsForDecision = updatedAdjustments !== state.adjustments
+        ? updatedAdjustments.filter((a) => a && !(state.adjustments || []).includes(a))
+        : undefined;
+      const changedLeaveHistoryForDecision = updatedLeaveHistory !== state.leaveHistory
+        ? updatedLeaveHistory.filter((lh) => lh && !(state.leaveHistory || []).includes(lh))
+        : undefined;
 
-      // 1. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide (< 30ms)
-      try {
-        await apiSubmitRequestDecision({
+      const dispatchApproveRes = await dispatchAtomicRequestDecision({
+        currentState: state,
+        nextState: updatedState,
+        setState,
+        payload: {
           requestId: reqId,
           decision: 'approve',
           newStatus: 'approved',
           role: effectiveRole,
+          actorName: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || '',
+          actorRole: approvedTargetReq.approverRole || effectiveRole,
           approvedAt: approvedTargetReq.approvedAt || new Date().toISOString(),
           adminNotes: approvedTargetReq.adminNotes || '',
-          request: approvedTargetReq
-        }, { keepalive: true });
-      } catch (err) {
-        console.warn('apiSubmitRequestDecision error in RequestsModule:', err);
-      }
+          request: approvedTargetReq,
+          ...(changedShiftsForDecision?.length ? { shifts: changedShiftsForDecision } : {}),
+          ...(changedIncidentsForDecision?.length ? { lateIncidents: changedIncidentsForDecision } : {}),
+          ...(changedAdjustmentsForDecision?.length ? { adjustments: changedAdjustmentsForDecision } : {}),
+          ...(changedLeaveHistoryForDecision?.length ? { leaveHistory: changedLeaveHistoryForDecision } : {})
+        },
+        offlineOutboxMeta: {
+          requestId: reqId,
+          decision: 'approve',
+          newStatus: 'approved',
+          actor_name: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا',
+          reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin', name: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا' },
+          branchId: approvedTargetReq.branchId || approvedTargetReq.branch_id
+        },
+        showToast,
+        onServerSuccess: (srvRes) => {
+          emitLiveRequestUpdated({
+            request: srvRes?.request || approvedTargetReq,
+            notification: decisionNotif,
+            decision: 'approve',
+            requestId: reqId,
+            newStatus: srvRes?.status || 'approved'
+          });
+        }
+      });
 
-      // 2. حفظ ذري سريع للشرائح الأساسية (Slices) دفعة واحدة
-      const slicesToSave = { requests: updatedRequests };
-      if (updatedShifts !== state.shifts) slicesToSave.shifts = updatedShifts;
-      if (updatedRosters !== state.rosters) slicesToSave.rosters = updatedRosters;
-      if (updatedAdjustments !== state.adjustments) slicesToSave.adjustments = updatedAdjustments;
-      if (updatedEmployees !== state.employees) slicesToSave.employees = updatedEmployees;
-      if (updatedLoans !== state.loans) slicesToSave.loans = updatedLoans;
-      if (updatedLeaveRequests !== state.leaveRequests) slicesToSave.leaveRequests = updatedLeaveRequests;
-      if (updatedPermRequests !== state.permissionRequests) slicesToSave.permissionRequests = updatedPermRequests;
-      if (updatedLateIncidents !== state.lateIncidents) slicesToSave.lateIncidents = updatedLateIncidents;
-      try {
-        await apiSaveSettingsSlice(slicesToSave, null, { keepalive: true });
-      } catch (err) {
-        console.warn('apiSaveSettingsSlice error in RequestsModule:', err);
-      }
-
-      // 3. تثبيت محلي فوري في IndexedDB
-      try {
-        await saveStateLocally(updatedState);
-      } catch (err) {
-        console.warn('saveStateLocally error in RequestsModule:', err);
-      }
-
-      // 4. حفظ الحالة وتمرير تلميح الشريحة
-      if (saveState) {
-        await saveState(updatedState, { entityType: 'request', entityId: reqId }).catch(err => console.error('Background save error:', err));
-      }
-
+      if (!dispatchApproveRes.ok) return;
+      if (dispatchApproveRes.mode === 'offline_queued') return;
       showToast?.('✅ تم اعتماد موافقة الطلب وتطبيق التأثير فوراً على الأجور والجداول');
-      enqueueRequestDecision({
-        requestId: reqId,
-        decision: 'approve',
-        newStatus: 'approved',
-        reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
-        branchId: approvedTargetReq.branchId || approvedTargetReq.branch_id
-      }).catch(err => console.warn('Outbox enqueue decision error:', err));
 
       // إشعار فوري وتلقائي للموظف عبر الواتساب باعتماد وقبول طلبه
       sendEmployeeRequestDecisionWhatsApp({
@@ -3050,7 +3706,8 @@ function RequestsModule({
       }
 
       const reqType = String(targetReq.type || '').trim().toLowerCase();
-      const isLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'casual', 'marriage', 'maternity', 'bereavement'].includes(reqType);
+      const reqLeaveType = String(targetReq.leaveType || '').trim().toLowerCase();
+      const isLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'annual', 'sick', 'casual', 'casual_leave', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'leave_comp_off', 'weekly_rest'].includes(reqType) || Boolean(reqLeaveType) || Boolean(targetReq.leaveType) || String(targetReq.id || '').startsWith('req_leave_');
       const isLoan = ['loan', 'advance', 'meds', 'credit_medicine', 'سلفة'].includes(reqType);
       const isPermission = ['permission', 'permission_request', 'إذن', 'late_permission', 'early_leave'].includes(reqType);
       const isDisc = reqType === 'disciplinary_penalty' || reqType === 'violation' || reqType === 'penalty' || reqType === 'early_exit' || String(targetReq.id || '').startsWith('disc_');
@@ -3189,254 +3846,280 @@ function RequestsModule({
 
   const handleReject = async (reqId) => {
     let targetReq = (state.requests || []).find((r) => r.id === reqId) ||
-                    (state.leaveRequests || []).find((r) => r.id === reqId) ||
-                    (state.shiftSwaps || []).find((r) => r.id === reqId) ||
-                    (state.loans || []).find((r) => r.id === reqId) ||
-                    allRequests.find((r) => r.id === reqId);
+      (state.leaveRequests || []).find((r) => r.id === reqId) ||
+      (state.shiftSwaps || []).find((r) => r.id === reqId) ||
+      (state.loans || []).find((r) => r.id === reqId) ||
+      allRequests.find((r) => r.id === reqId);
 
     const performReject = async () => {
-      let rejectedTargetReq = targetReq ? { ...targetReq, status: 'rejected', adminApproved: false, rejectedAt: new Date().toISOString() } : null;
+      const isBranchActing = isBranch || currentRole === 'branch';
+      const nowIso = new Date().toISOString();
+      const rejectorName = resolvedCurrentUser?.name || 'الإدارة العليا (د/ سيف)';
+      const rejectorRole = resolvedCurrentUser?.role || 'الإدارة العليا';
+      const rejectorId = resolvedCurrentUser?.id || 'admin';
 
-    let updatedRequests = [...(state.requests || [])];
-    const rIdx = updatedRequests.findIndex((r) => r.id === reqId);
-    if (rIdx >= 0) {
-      updatedRequests[rIdx] = rejectedTargetReq;
-    } else if (rejectedTargetReq) {
-      updatedRequests.unshift(rejectedTargetReq);
-    }
+      let rejectedTargetReq = targetReq ? {
+        ...targetReq,
+        status: isBranchActing ? (targetReq.status || 'pending_admin') : 'rejected',
+        adminApproved: false,
+        rejectedAt: !isBranchActing ? (targetReq.rejectedAt || nowIso) : (targetReq.rejectedAt || null),
+        rejectedBy: !isBranchActing ? rejectorName : (targetReq.rejectedBy || null),
+        rejectorRole: !isBranchActing ? rejectorRole : (targetReq.rejectorRole || null),
+        rejectorId: !isBranchActing ? rejectorId : (targetReq.rejectorId || null),
+        updatedAt: nowIso
+      } : null;
 
-    let updatedLateIncidents = [...(state.lateIncidents || [])];
-    let updatedAdjustments = [...(state.adjustments || [])];
+      if (isBranchActing && rejectedTargetReq) {
+        rejectedTargetReq.branchApproved = false;
+        rejectedTargetReq.branchRejected = true;
+        rejectedTargetReq.branchDecision = 'rejected';
+        rejectedTargetReq.branchApprovalStatus = 'rejected';
+        rejectedTargetReq.branchRejectedAt = targetReq.branchRejectedAt || nowIso;
+        rejectedTargetReq.branchApproverName = resolvedCurrentUser?.name || 'مدير الفرع';
+        rejectedTargetReq.branchApproverRole = resolvedCurrentUser?.role || 'مدير الفرع';
+        rejectedTargetReq.branchApproverId = resolvedCurrentUser?.id || 'branch_manager';
+      }
 
-    if (rejectedTargetReq && (rejectedTargetReq.type === 'penalty_objection' || rejectedTargetReq.penaltyId || rejectedTargetReq.sourceType === 'late_incident')) {
-      const targetPenId = rejectedTargetReq.penaltyId || String(rejectedTargetReq.id).replace(/^obj_(inc|adj|req)_/, '');
-      const cleanPenId = String(targetPenId).replace(/^req_/, '');
+      let updatedRequests = [...(state.requests || [])];
+      const rIdx = updatedRequests.findIndex((r) => r.id === reqId);
+      if (rIdx >= 0) {
+        updatedRequests[rIdx] = rejectedTargetReq;
+      } else if (rejectedTargetReq) {
+        updatedRequests.unshift(rejectedTargetReq);
+      }
 
-      updatedLateIncidents = updatedLateIncidents.map((inc) => {
-        const incIdStr = String(inc.id);
-        const isTarget =
-          incIdStr === String(targetPenId) ||
-          incIdStr === cleanPenId ||
-          incIdStr === `late_inc_${cleanPenId}` ||
-          (String(inc.employeeId) === String(rejectedTargetReq.employeeId) && inc.date === rejectedTargetReq.date);
+      let updatedLateIncidents = [...(state.lateIncidents || [])];
+      let updatedAdjustments = [...(state.adjustments || [])];
 
-        if (isTarget) {
-          return {
-            ...inc,
-            status: 'approved',
-            objection: {
-              ...(inc.objection || {}),
-              status: 'rejected',
-              resolvedAt: new Date().toISOString()
-            }
-          };
-        }
-        return inc;
-      });
+      if (rejectedTargetReq && (rejectedTargetReq.type === 'penalty_objection' || rejectedTargetReq.penaltyId || rejectedTargetReq.sourceType === 'late_incident')) {
+        const targetPenId = rejectedTargetReq.penaltyId || String(rejectedTargetReq.id).replace(/^obj_(inc|adj|req)_/, '');
+        const cleanPenId = String(targetPenId).replace(/^req_/, '');
 
-      updatedRequests = updatedRequests.map((r) => {
-        const rIdStr = String(r.id);
-        const isTarget =
-          rIdStr === String(targetPenId) ||
-          rIdStr === `req_${cleanPenId}` ||
-          rIdStr === cleanPenId ||
-          r.penaltyId === targetPenId ||
-          r.penaltyId === cleanPenId ||
-          (String(r.employeeId) === String(rejectedTargetReq.employeeId) && r.date === rejectedTargetReq.date && (r.subType === 'lateness' || r.type === 'penalty'));
-
-        if (isTarget && r.id !== rejectedTargetReq.id) {
-          return {
-            ...r,
-            objection: {
-              ...(r.objection || {}),
-              status: 'rejected',
-              resolvedAt: new Date().toISOString()
-            }
-          };
-        }
-        return r;
-      });
-
-      updatedAdjustments = updatedAdjustments.map((a) => {
-        if (String(a.id) === String(targetPenId) || String(a.id) === String(rejectedTargetReq.penaltyId)) {
-          return {
-            ...a,
-            objection: {
-              ...(a.objection || {}),
-              status: 'rejected',
-              resolvedAt: new Date().toISOString()
-            }
-          };
-        }
-        return a;
-      });
-    }
-
-    let updatedShifts = [...(state.shifts || [])];
-    let updatedActiveShifts = { ...(state.activeShifts || {}) };
-
-    if (
-      rejectedTargetReq &&
-      (rejectedTargetReq.type === 'biometric_verification' ||
-       rejectedTargetReq.type === 'تأكيد بصمة الوجه' ||
-       rejectedTargetReq.type === 'تأكيد بصمة اليد' ||
-       rejectedTargetReq.requestType === 'biometric_verification')
-    ) {
-      const empId = rejectedTargetReq.employeeId;
-      const reqDate = rejectedTargetReq.date || (rejectedTargetReq.createdAt ? rejectedTargetReq.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10));
-      const targetAction = rejectedTargetReq.targetAction || rejectedTargetReq.actionType || 'shift_start';
-      const isBreakAction = targetAction === 'break_start' || targetAction === 'break_end' || targetAction === 'pause_shift' || targetAction === 'resume_shift';
-      const actionTitle = targetAction === 'shift_end' ? 'انصراف' : (isBreakAction ? 'استراحة' : 'حضور');
-
-      if (!isBreakAction) {
-        // 1. حذف الوردية النشطة نهائياً بكلا المعرفين فقط في حال رفض حضور أو انصراف الوردية
-        delete updatedActiveShifts[empId];
-        delete updatedActiveShifts[String(empId)];
-
-        // 2. إلغاء وتصفير الوردية بالكامل من سجل الورديات وشطبها نهائياً
-        updatedShifts = updatedShifts.map((s) => {
+        updatedLateIncidents = updatedLateIncidents.map((inc) => {
+          const incIdStr = String(inc.id);
           const isTarget =
-            (rejectedTargetReq.shiftId && s.id === rejectedTargetReq.shiftId) ||
-            (s.requestId && (s.requestId === rejectedTargetReq.id || s.requestId === reqId)) ||
-            (String(s.employeeId) === String(empId) && s.date === reqDate && (s.punchType === 'photo_attendance' || s.requestId === rejectedTargetReq.id));
+            incIdStr === String(targetPenId) ||
+            incIdStr === cleanPenId ||
+            incIdStr === `late_inc_${cleanPenId}` ||
+            (String(inc.employeeId) === String(rejectedTargetReq.employeeId) && inc.date === rejectedTargetReq.date);
 
           if (isTarget) {
             return {
-              ...s,
-              status: 'rejected_photo',
-              isRejectedPhoto: true,
-              isCancelled: false,
-              isRejected: true,
-              rejected: true,
-              hours: 0,
-              actualWorkedHours: 0,
-              netHours: 0,
-              workHours: 0,
-              regularHours: 0,
-              overtimeHours: 0,
-              overtimeStatus: 'rejected',
-              statusLabel: 'مرفوضة (رفض الصورة)',
-              photoRejectionReason: 'تم رفض البصمة بسبب رفض الصورة من قِبل الإدارة العليا',
-              rejectedBy: 'الإدارة العليا',
-              rejectedAt: new Date().toISOString(),
-              note: (s.note ? s.note + ' | ' : '') + `⚠️ تم رفض البصمة بسبب رفض الصورة (${actionTitle}) من قِبل الإدارة العليا - غير محتسبة في الأجور لحين اعتمادها يدوياً.`
+              ...inc,
+              status: 'approved',
+              objection: {
+                ...(inc.objection || {}),
+                status: 'rejected',
+                resolvedAt: new Date().toISOString()
+              }
             };
           }
-          return s;
+          return inc;
         });
-      } else {
-        // 🛡️ صمام الأمان: عند رفض صورة الاستراحة، لا تُشطب الوردية ولا تصفر ساعاتها، بل يستمر الموظف على رأس العمل
-        if (updatedActiveShifts[empId]) {
-          updatedActiveShifts[empId] = {
-            ...updatedActiveShifts[empId],
-            isPaused: false,
-            isOnBreak: false,
-            breakStartTime: null
-          };
-        }
-        updatedShifts = updatedShifts.map((s) => {
+
+        updatedRequests = updatedRequests.map((r) => {
+          const rIdStr = String(r.id);
           const isTarget =
-            (rejectedTargetReq.shiftId && s.id === rejectedTargetReq.shiftId) ||
-            (s.requestId && (s.requestId === rejectedTargetReq.id || s.requestId === reqId)) ||
-            (String(s.employeeId) === String(empId) && s.date === reqDate);
-          if (isTarget) {
+            rIdStr === String(targetPenId) ||
+            rIdStr === `req_${cleanPenId}` ||
+            rIdStr === cleanPenId ||
+            r.penaltyId === targetPenId ||
+            r.penaltyId === cleanPenId ||
+            (String(r.employeeId) === String(rejectedTargetReq.employeeId) && r.date === rejectedTargetReq.date && (r.subType === 'lateness' || r.type === 'penalty'));
+
+          if (isTarget && r.id !== rejectedTargetReq.id) {
             return {
-              ...s,
+              ...r,
+              objection: {
+                ...(r.objection || {}),
+                status: 'rejected',
+                resolvedAt: new Date().toISOString()
+              }
+            };
+          }
+          return r;
+        });
+
+        updatedAdjustments = updatedAdjustments.map((a) => {
+          if (String(a.id) === String(targetPenId) || String(a.id) === String(rejectedTargetReq.penaltyId)) {
+            return {
+              ...a,
+              objection: {
+                ...(a.objection || {}),
+                status: 'rejected',
+                resolvedAt: new Date().toISOString()
+              }
+            };
+          }
+          return a;
+        });
+      }
+
+      let updatedShifts = [...(state.shifts || [])];
+      let updatedActiveShifts = { ...(state.activeShifts || {}) };
+
+      if (
+        rejectedTargetReq &&
+        (rejectedTargetReq.type === 'biometric_verification' ||
+          rejectedTargetReq.type === 'تأكيد بصمة الوجه' ||
+          rejectedTargetReq.type === 'تأكيد بصمة اليد' ||
+          rejectedTargetReq.requestType === 'biometric_verification')
+      ) {
+        const empId = rejectedTargetReq.employeeId;
+        const reqDate = rejectedTargetReq.date || (rejectedTargetReq.createdAt ? rejectedTargetReq.createdAt.slice(0, 10) : new Date().toISOString().slice(0, 10));
+        const targetAction = rejectedTargetReq.targetAction || rejectedTargetReq.actionType || 'shift_start';
+        const isBreakAction = targetAction === 'break_start' || targetAction === 'break_end' || targetAction === 'pause_shift' || targetAction === 'resume_shift';
+        const actionTitle = targetAction === 'shift_end' ? 'انصراف' : (isBreakAction ? 'استراحة' : 'حضور');
+
+        if (!isBreakAction) {
+          // 1. حذف الوردية النشطة نهائياً بكلا المعرفين فقط في حال رفض حضور أو انصراف الوردية
+          delete updatedActiveShifts[empId];
+          delete updatedActiveShifts[String(empId)];
+
+          // 2. إلغاء وتصفير الوردية بالكامل من سجل الورديات وشطبها نهائياً
+          updatedShifts = updatedShifts.map((s) => {
+            const isTarget =
+              (rejectedTargetReq.shiftId && s.id === rejectedTargetReq.shiftId) ||
+              (s.requestId && (s.requestId === rejectedTargetReq.id || s.requestId === reqId)) ||
+              (String(s.employeeId) === String(empId) && s.date === reqDate && (s.punchType === 'photo_attendance' || s.requestId === rejectedTargetReq.id));
+
+            if (isTarget) {
+              return {
+                ...s,
+                status: 'rejected_photo',
+                isRejectedPhoto: true,
+                isCancelled: false,
+                isRejected: true,
+                rejected: true,
+                hours: 0,
+                actualWorkedHours: 0,
+                netHours: 0,
+                workHours: 0,
+                regularHours: 0,
+                overtimeHours: 0,
+                overtimeStatus: 'rejected',
+                statusLabel: 'مرفوضة (رفض الصورة)',
+                photoRejectionReason: 'تم رفض البصمة بسبب رفض الصورة من قِبل الإدارة العليا',
+                rejectedBy: 'الإدارة العليا',
+                rejectedAt: new Date().toISOString(),
+                note: (s.note ? s.note + ' | ' : '') + `⚠️ تم رفض البصمة بسبب رفض الصورة (${actionTitle}) من قِبل الإدارة العليا - غير محتسبة في الأجور لحين اعتمادها يدوياً.`
+              };
+            }
+            return s;
+          });
+        } else {
+          // 🛡️ صمام الأمان: عند رفض صورة الاستراحة، لا تُشطب الوردية ولا تصفر ساعاتها، بل يستمر الموظف على رأس العمل
+          if (updatedActiveShifts[empId]) {
+            updatedActiveShifts[empId] = {
+              ...updatedActiveShifts[empId],
               isPaused: false,
               isOnBreak: false,
-              breakStartTime: null,
-              note: (s.note ? s.note + ' | ' : '') + `⚠️ تم رفض توثيق الاستراحة بالصورة بقرار الإدارة - استمرار الوردية في العمل الفعلي.`
+              breakStartTime: null
             };
           }
-          return s;
-        });
-      }
-    }
-
-    if (rejectedTargetReq && rejectedTargetReq.type === 'overtime') {
-      updatedShifts = updatedShifts.map((s) => {
-        if (s.id === rejectedTargetReq.shiftId || (String(s.employeeId) === String(rejectedTargetReq.employeeId) && s.date === rejectedTargetReq.date)) {
-          const regHours = s.regularHours !== undefined ? s.regularHours : (s.scheduledHours || 8);
-          const cleanExistingNotes = (s.notes || s.note || '')
-            .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
-            .replace(/قيد الاعتماد/g, '')
-            .trim();
-          const rejectedNote = cleanExistingNotes
-            ? `${cleanExistingNotes} | ❌ إضافي مرفوض من الإدارة`
-            : `ساعات الوردية الأساسية (${regHours} س) — ❌ تم استبعاد الإضافي (${rejectedTargetReq.hours} س) بواسطة الإدارة`;
-          return {
-            ...s,
-            overtimeStatus: 'rejected',
-            isOvertimeApproved: false,
-            rejectedOvertime: true,
-            adminApproved: false,
-            note: rejectedNote,
-            notes: rejectedNote
-          };
+          updatedShifts = updatedShifts.map((s) => {
+            const isTarget =
+              (rejectedTargetReq.shiftId && s.id === rejectedTargetReq.shiftId) ||
+              (s.requestId && (s.requestId === rejectedTargetReq.id || s.requestId === reqId)) ||
+              (String(s.employeeId) === String(empId) && s.date === reqDate);
+            if (isTarget) {
+              return {
+                ...s,
+                isPaused: false,
+                isOnBreak: false,
+                breakStartTime: null,
+                note: (s.note ? s.note + ' | ' : '') + `⚠️ تم رفض توثيق الاستراحة بالصورة بقرار الإدارة - استمرار الوردية في العمل الفعلي.`
+              };
+            }
+            return s;
+          });
         }
-        return s;
-      });
-    }
+      }
 
-    // مزامنة الورديات عند رفض أو إسقاط جزاء أو مخالفة تأديبية
-    const isRejectedPenalty =
-      rejectedTargetReq && (
-        rejectedTargetReq.type === 'penalty' ||
-        rejectedTargetReq.type === 'disciplinary_penalty' ||
-        rejectedTargetReq.subType === 'disciplinary_penalty' ||
-        rejectedTargetReq.type === 'penalty_objection' ||
-        rejectedTargetReq.type === 'deduction'
-      );
-
-    if (isRejectedPenalty) {
-      const pDate = rejectedTargetReq.date || rejectedTargetReq.startDate || (rejectedTargetReq.createdAt ? rejectedTargetReq.createdAt.slice(0, 10) : null);
-      if (pDate) {
+      if (rejectedTargetReq && rejectedTargetReq.type === 'overtime') {
         updatedShifts = updatedShifts.map((s) => {
-          if (String(s.employeeId) === String(rejectedTargetReq.employeeId) && s.date === pDate) {
+          if (s.id === rejectedTargetReq.shiftId || (String(s.employeeId) === String(rejectedTargetReq.employeeId) && s.date === rejectedTargetReq.date)) {
+            const regHours = s.regularHours !== undefined ? s.regularHours : (s.scheduledHours || 8);
             const cleanExistingNotes = (s.notes || s.note || '')
-              .replace(/⚠️?\s*جزاء\s*قيد الاعتماد/g, '')
+              .replace(/⏳?\s*إضافي قيد الاعتماد\s*(\(\+?[0-9.]+\s*س\))?/g, '')
               .replace(/قيد الاعتماد/g, '')
               .trim();
-            const rejectedPenaltyNote = cleanExistingNotes
-              ? `${cleanExistingNotes} | 🛡️ تم رفض / إسقاط الجزاء من الإدارة العليا`
-              : '🛡️ تم رفض / إسقاط الجزاء بقرار الإدارة العليا';
+            const rejectedNote = cleanExistingNotes
+              ? `${cleanExistingNotes} | ❌ إضافي مرفوض من الإدارة`
+              : `ساعات الوردية الأساسية (${regHours} س) — ❌ تم استبعاد الإضافي (${rejectedTargetReq.hours} س) بواسطة الإدارة`;
             return {
               ...s,
-              penaltyStatus: 'rejected',
-              note: rejectedPenaltyNote,
-              notes: rejectedPenaltyNote
+              overtimeStatus: 'rejected',
+              isOvertimeApproved: false,
+              rejectedOvertime: true,
+              adminApproved: false,
+              note: rejectedNote,
+              notes: rejectedNote
             };
           }
           return s;
         });
       }
-    }
 
-    const updatedLeaveRequests = (state.leaveRequests || []).map((lr) =>
-      lr.id === reqId || (rejectedTargetReq && String(lr.employeeId) === String(rejectedTargetReq.employeeId) && lr.startDate === rejectedTargetReq.startDate)
-        ? { ...lr, status: 'rejected', adminApproved: false }
-        : lr
-    );
+      // مزامنة الورديات عند رفض أو إسقاط جزاء أو مخالفة تأديبية
+      const isRejectedPenalty =
+        rejectedTargetReq && (
+          rejectedTargetReq.type === 'penalty' ||
+          rejectedTargetReq.type === 'disciplinary_penalty' ||
+          rejectedTargetReq.subType === 'disciplinary_penalty' ||
+          rejectedTargetReq.type === 'penalty_objection' ||
+          rejectedTargetReq.type === 'deduction'
+        );
 
-    const updatedLoans = (state.loans || []).map((l) =>
-      l.id === reqId || l.requestId === reqId || (rejectedTargetReq && String(l.employeeId) === String(rejectedTargetReq.employeeId) && (l.amount === rejectedTargetReq.amount || l.totalAmount === rejectedTargetReq.totalAmount))
-        ? { ...l, status: 'rejected', adminApproved: false, rejectedAt: new Date().toISOString() }
-        : l
-    );
+      if (isRejectedPenalty) {
+        const pDate = rejectedTargetReq.date || rejectedTargetReq.startDate || (rejectedTargetReq.createdAt ? rejectedTargetReq.createdAt.slice(0, 10) : null);
+        if (pDate) {
+          updatedShifts = updatedShifts.map((s) => {
+            if (String(s.employeeId) === String(rejectedTargetReq.employeeId) && s.date === pDate) {
+              const cleanExistingNotes = (s.notes || s.note || '')
+                .replace(/⚠️?\s*جزاء\s*قيد الاعتماد/g, '')
+                .replace(/قيد الاعتماد/g, '')
+                .trim();
+              const rejectedPenaltyNote = cleanExistingNotes
+                ? `${cleanExistingNotes} | 🛡️ تم رفض / إسقاط الجزاء من الإدارة العليا`
+                : '🛡️ تم رفض / إسقاط الجزاء بقرار الإدارة العليا';
+              return {
+                ...s,
+                penaltyStatus: 'rejected',
+                note: rejectedPenaltyNote,
+                notes: rejectedPenaltyNote
+              };
+            }
+            return s;
+          });
+        }
+      }
 
-    const updatedPermRequests = (state.permissionRequests || []).map((p) =>
-      p.id === reqId || (rejectedTargetReq && String(p.employeeId) === String(rejectedTargetReq.employeeId) && p.date === rejectedTargetReq.date)
-        ? { ...p, status: 'rejected', adminApproved: false, rejectedAt: new Date().toISOString() }
-        : p
-    );
+      const updatedLeaveRequests = (state.leaveRequests || []).map((lr) =>
+        lr.id === reqId || (rejectedTargetReq && String(lr.employeeId) === String(rejectedTargetReq.employeeId) && lr.startDate === rejectedTargetReq.startDate)
+          ? { ...lr, status: 'rejected', adminApproved: false }
+          : lr
+      );
 
-    const updatedShiftSwaps = (state.shiftSwaps || []).map((s) =>
-      s.id === reqId ? { ...s, status: 'rejected', adminApproved: false } : s
-    );
+      const updatedLoans = (state.loans || []).map((l) =>
+        l.id === reqId || l.requestId === reqId || (rejectedTargetReq && String(l.employeeId) === String(rejectedTargetReq.employeeId) && (l.amount === rejectedTargetReq.amount || l.totalAmount === rejectedTargetReq.totalAmount))
+          ? { ...l, status: 'rejected', adminApproved: false, rejectedAt: new Date().toISOString() }
+          : l
+      );
 
-    const updatedResignations = (state.resignationRequests || []).map((r) =>
-      String(r.id) === String(reqId)
-        ? {
+      const updatedPermRequests = (state.permissionRequests || []).map((p) =>
+        p.id === reqId || (rejectedTargetReq && String(p.employeeId) === String(rejectedTargetReq.employeeId) && p.date === rejectedTargetReq.date)
+          ? { ...p, status: 'rejected', adminApproved: false, rejectedAt: new Date().toISOString() }
+          : p
+      );
+
+      const updatedShiftSwaps = (state.shiftSwaps || []).map((s) =>
+        s.id === reqId ? { ...s, status: 'rejected', adminApproved: false } : s
+      );
+
+      const updatedResignations = (state.resignationRequests || []).map((r) =>
+        String(r.id) === String(reqId)
+          ? {
             ...r,
             status: 'rejected',
             adminStatus: 'rejected',
@@ -3444,158 +4127,146 @@ function RequestsModule({
             rejectedAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
           }
-        : r
-    );
+          : r
+      );
 
-    const decisionNotif = createRequestDecisionNotification({
-      requestId: rejectedTargetReq?.id || reqId,
-      employeeId: rejectedTargetReq?.employeeId,
-      type: rejectedTargetReq?.type,
-      action: 'rejected',
-      approverRole: 'admin',
-      title: rejectedTargetReq?.type === 'penalty_objection' ? '❌ تم رفض التظلم وتثبيت الجزاء' :
-             (rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? '❌ تم رفض توثيق البصمة بالصورة وإلغاء الوردية' :
-             (rejectedTargetReq?.type === 'biometric_registration' ? '❌ تم رفض طلب اعتماد البصمة' :
-             (rejectedTargetReq?.type === 'biometric_reset' ? '❌ تم رفض طلب إعادة تسجيل البصمة' : undefined)),
-      message: rejectedTargetReq?.type === 'penalty_objection' ? 'تمت دراسة التظلم ورؤي عدم كفاية المبررات وتثبيت القرار التأديبي' :
-               (rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? 'تم رفض طلب اعتماد البصمة بالصورة من قِبل الإدارة، وبناءً عليه تم إلغاء الوردية وشطبها نهائياً من سجل البصمات ونظام الأجور.' :
-               (rejectedTargetReq?.type === 'biometric_registration' ? 'تم رفض اعتماد البصمة الملتقطة، يرجى إعادة تسجيل بصمة أوضح وفق الإرشادات' :
-               (rejectedTargetReq?.type === 'biometric_reset' ? 'تم رفض طلب مسح البصمة من قِبل الإدارة العليا' : undefined)),
-      details: rejectedTargetReq?.reason || rejectedTargetReq?.details || ''
-    });
-
-    // Financial / Expense / Branch Invoice rejection sync
-    const isExpenseReq = Boolean(
-      rejectedTargetReq && (
-        rejectedTargetReq.type === 'expense' ||
-        rejectedTargetReq.type === 'financial_expense' ||
-        rejectedTargetReq.type === 'financial_alert' ||
-        rejectedTargetReq.type === 'invoice' ||
-        rejectedTargetReq.subType === 'invoice' ||
-        rejectedTargetReq.transactionId ||
-        String(rejectedTargetReq.id || '').startsWith('req_fin_') ||
-        String(rejectedTargetReq.id || '').startsWith('req_tx_')
-      )
-    );
-
-    let updatedFinances = [...(state.finances || [])];
-    let updatedTransactions = [...(state.transactions || [])];
-
-    if (isExpenseReq) {
-      const targetTxId = rejectedTargetReq.transactionId || rejectedTargetReq.id;
-      const cleanTxId = String(targetTxId).replace(/^req_(fin|tx)_/, '');
-
-      updatedFinances = updatedFinances.map(f => {
-        if (String(f.id) === String(targetTxId) || String(f.id) === String(cleanTxId) || String(f.requestId) === String(reqId)) {
-          return {
-            ...f,
-            approvalStatus: 'rejected',
-            adminApproved: false,
-            status: 'rejected',
-            rejectedAt: new Date().toISOString()
-          };
-        }
-        return f;
+      const decisionNotif = createRequestDecisionNotification({
+        requestId: rejectedTargetReq?.id || reqId,
+        employeeId: rejectedTargetReq?.employeeId,
+        type: rejectedTargetReq?.type,
+        action: 'rejected',
+        approverRole: 'admin',
+        title: rejectedTargetReq?.type === 'penalty_objection' ? '❌ تم رفض التظلم وتثبيت الجزاء' :
+          (rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? '❌ تم رفض توثيق البصمة بالصورة وإلغاء الوردية' :
+            (rejectedTargetReq?.type === 'biometric_registration' ? '❌ تم رفض طلب اعتماد البصمة' :
+              (rejectedTargetReq?.type === 'biometric_reset' ? '❌ تم رفض طلب إعادة تسجيل البصمة' : undefined)),
+        message: rejectedTargetReq?.type === 'penalty_objection' ? 'تمت دراسة التظلم ورؤي عدم كفاية المبررات وتثبيت القرار التأديبي' :
+          (rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? 'تم رفض طلب اعتماد البصمة بالصورة من قِبل الإدارة، وبناءً عليه تم إلغاء الوردية وشطبها نهائياً من سجل البصمات ونظام الأجور.' :
+            (rejectedTargetReq?.type === 'biometric_registration' ? 'تم رفض اعتماد البصمة الملتقطة، يرجى إعادة تسجيل بصمة أوضح وفق الإرشادات' :
+              (rejectedTargetReq?.type === 'biometric_reset' ? 'تم رفض طلب مسح البصمة من قِبل الإدارة العليا' : undefined)),
+        details: rejectedTargetReq?.reason || rejectedTargetReq?.details || ''
       });
 
-      updatedTransactions = updatedTransactions.map(tx => {
-        if (String(tx.id) === String(targetTxId) || String(tx.id) === String(cleanTxId) || String(tx.requestId) === String(reqId)) {
-          return {
-            ...tx,
-            approvalStatus: 'rejected',
-            adminApproved: false,
-            status: 'rejected',
-            rejectedAt: new Date().toISOString()
-          };
-        }
-        return tx;
-      });
+      // Financial / Expense / Branch Invoice rejection sync
+      const isExpenseReq = Boolean(
+        rejectedTargetReq && (
+          rejectedTargetReq.type === 'expense' ||
+          rejectedTargetReq.type === 'financial_expense' ||
+          rejectedTargetReq.type === 'financial_alert' ||
+          rejectedTargetReq.type === 'invoice' ||
+          rejectedTargetReq.subType === 'invoice' ||
+          rejectedTargetReq.transactionId ||
+          String(rejectedTargetReq.id || '').startsWith('req_fin_') ||
+          String(rejectedTargetReq.id || '').startsWith('req_tx_')
+        )
+      );
 
-      const branchName = rejectedTargetReq.branchName || rejectedTargetReq.branch || 'الفرع';
-      const expNotif = {
-        id: `notif_exp_rej_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        title: '❌ رفض اعتماد فاتورة / مصروف',
-        message: `تم رفض اعتماد الفاتورة / المصروف بقيمة ${rejectedTargetReq.amount || 0} ج.م لفرع (${branchName})`,
-        type: 'financial_rejected',
-        branchName: branchName,
-        branchId: rejectedTargetReq.branchId || rejectedTargetReq.branch_id,
-        timestamp: new Date().toISOString(),
-        read: false,
-        targetTab: 'income-expenses'
+      let updatedFinances = [...(state.finances || [])];
+      let updatedTransactions = [...(state.transactions || [])];
+
+      if (isExpenseReq) {
+        const targetTxId = rejectedTargetReq.transactionId || rejectedTargetReq.id;
+        const cleanTxId = String(targetTxId).replace(/^req_(fin|tx)_/, '');
+
+        updatedFinances = updatedFinances.map(f => {
+          if (String(f.id) === String(targetTxId) || String(f.id) === String(cleanTxId) || String(f.requestId) === String(reqId)) {
+            return {
+              ...f,
+              approvalStatus: 'rejected',
+              adminApproved: false,
+              status: 'rejected',
+              rejectedAt: new Date().toISOString()
+            };
+          }
+          return f;
+        });
+
+        updatedTransactions = updatedTransactions.map(tx => {
+          if (String(tx.id) === String(targetTxId) || String(tx.id) === String(cleanTxId) || String(tx.requestId) === String(reqId)) {
+            return {
+              ...tx,
+              approvalStatus: 'rejected',
+              adminApproved: false,
+              status: 'rejected',
+              rejectedAt: new Date().toISOString()
+            };
+          }
+          return tx;
+        });
+
+        const branchName = rejectedTargetReq.branchName || rejectedTargetReq.branch || 'الفرع';
+        const expNotif = {
+          id: `notif_exp_rej_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          title: '❌ رفض اعتماد فاتورة / مصروف',
+          message: `تم رفض اعتماد الفاتورة / المصروف بقيمة ${rejectedTargetReq.amount || 0} ج.م لفرع (${branchName})`,
+          type: 'financial_rejected',
+          branchName: branchName,
+          branchId: rejectedTargetReq.branchId || rejectedTargetReq.branch_id,
+          timestamp: new Date().toISOString(),
+          read: false,
+          targetTab: 'income-expenses'
+        };
+        updatedNotifications.unshift(expNotif);
+      }
+
+      const updatedNotifications = [
+        decisionNotif,
+        ...(state.notifications || []).map((n) =>
+          String(n.requestId) === String(reqId) ? { ...n, read: true } : n
+        )
+      ];
+
+      const updatedState = {
+        ...state,
+        requests: updatedRequests,
+        lateIncidents: updatedLateIncidents,
+        adjustments: updatedAdjustments,
+        shifts: updatedShifts,
+        activeShifts: updatedActiveShifts,
+        leaveRequests: updatedLeaveRequests,
+        permissionRequests: updatedPermRequests,
+        loans: updatedLoans,
+        shiftSwaps: updatedShiftSwaps,
+        resignationRequests: updatedResignations,
+        finances: updatedFinances,
+        transactions: updatedTransactions,
+        notifications: updatedNotifications
       };
-      updatedNotifications.unshift(expNotif);
-    }
 
-    const updatedNotifications = [
-      decisionNotif,
-      ...(state.notifications || []).map((n) =>
-        String(n.requestId) === String(reqId) ? { ...n, read: true } : n
-      )
-    ];
-
-    const updatedState = {
-      ...state,
-      requests: updatedRequests,
-      lateIncidents: updatedLateIncidents,
-      adjustments: updatedAdjustments,
-      shifts: updatedShifts,
-      activeShifts: updatedActiveShifts,
-      leaveRequests: updatedLeaveRequests,
-      permissionRequests: updatedPermRequests,
-      loans: updatedLoans,
-      shiftSwaps: updatedShiftSwaps,
-      resignationRequests: updatedResignations,
-      finances: updatedFinances,
-      transactions: updatedTransactions,
-      notifications: updatedNotifications
-    };
-
-      if (setState) setState(updatedState);
-
-      // 1. إرسال فوري ومباشر لنقطة نهاية السيرفر الذرية /api/requests/decide (< 30ms)
-      try {
-        await apiSubmitRequestDecision({
+      const dispatchRejectRes = await dispatchAtomicRequestDecision({
+        currentState: state,
+        nextState: updatedState,
+        setState,
+        payload: {
           requestId: rejectedTargetReq?.id || reqId,
           decision: 'reject',
-          newStatus: 'rejected',
-          role: effectiveRole,
-          rejectedAt: new Date().toISOString(),
+          newStatus: isBranchActing ? (rejectedTargetReq?.status || 'pending_admin') : 'rejected',
+          role: isBranchActing ? 'branch' : effectiveRole,
+          actorName: isBranchActing ? (rejectedTargetReq?.branchApproverName || '') : rejectorName,
+          actorRole: isBranchActing ? (rejectedTargetReq?.branchApproverRole || 'branch') : rejectorRole,
+          rejectedAt: rejectedTargetReq?.rejectedAt || nowIso,
           request: rejectedTargetReq || targetReq
-        }, { keepalive: true });
-      } catch (err) {
-        console.warn('apiSubmitRequestDecision reject error in RequestsModule:', err);
-      }
+        },
+        offlineOutboxMeta: {
+          requestId: reqId,
+          decision: 'reject',
+          newStatus: 'rejected',
+          reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
+          branchId: rejectedTargetReq?.branchId || rejectedTargetReq?.branch_id
+        },
+        showToast,
+        onServerSuccess: (srvRes) => {
+          emitLiveRequestUpdated({
+            request: srvRes?.request || rejectedTargetReq || targetReq,
+            decision: 'reject',
+            requestId: reqId,
+            newStatus: srvRes?.status || 'rejected'
+          });
+        }
+      });
 
-      // 2. حفظ ذري سريع للشرائح الأساسية (Slices)
-      const slicesToSave = { requests: updatedRequests };
-      if (updatedShifts !== state.shifts) slicesToSave.shifts = updatedShifts;
-      if (updatedLoans !== state.loans) slicesToSave.loans = updatedLoans;
-      if (updatedLeaveRequests !== state.leaveRequests) slicesToSave.leaveRequests = updatedLeaveRequests;
-      if (updatedPermRequests !== state.permissionRequests) slicesToSave.permissionRequests = updatedPermRequests;
-      try {
-        await apiSaveSettingsSlice(slicesToSave, null, { keepalive: true });
-      } catch (err) {
-        console.warn('apiSaveSettingsSlice reject error in RequestsModule:', err);
-      }
-
-      // 3. تثبيت محلي فوري في IndexedDB
-      try {
-        await saveStateLocally(updatedState);
-      } catch (err) {
-        console.warn('saveStateLocally reject error in RequestsModule:', err);
-      }
-
-      // 4. حفظ الحالة وتمرير تلميح الشريحة
-      if (saveState) {
-        await saveState(updatedState, { entityType: 'request', entityId: reqId }).catch(err => console.error('Background save error:', err));
-      }
-      enqueueRequestDecision({
-        requestId: reqId,
-        decision: 'reject',
-        newStatus: 'rejected',
-        reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
-        branchId: rejectedTargetReq?.branchId || rejectedTargetReq?.branch_id
-      }).catch(err => console.warn('Outbox enqueue decision error:', err));
+      if (!dispatchRejectRes.ok) return;
+      if (dispatchRejectRes.mode === 'offline_queued') return;
 
       // إشعار فوري وتلقائي للموظف عبر الواتساب برفض طلبه
       sendEmployeeRequestDecisionWhatsApp({
@@ -3673,7 +4344,7 @@ function RequestsModule({
     if (!isConfirmed) return;
     const performDelete = async () => {
       const idStr = String(reqId);
-      const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+      const rawId = idStr.replace(/^(req_|leave_|swap_|resig_|res_|loan_|medreq_|perm_|photo_punch_|punch_|bio_reg_|bio_reset_|eval_resp_|complaint_|roster_req_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
       const updatedDeleted = Array.from(new Set([
         ...(state._deletedIds || []),
         idStr,
@@ -3690,16 +4361,18 @@ function RequestsModule({
         `loan_${rawId}`,
         `medreq_${idStr}`,
         `medreq_${rawId}`,
+        `perm_${idStr}`,
+        `perm_${rawId}`,
         `obj_inc_${idStr}`,
         `obj_inc_${rawId}`,
         `notif_${idStr}`,
         `notif_${rawId}`
-      ])).filter(Boolean).slice(-5000);
+      ])).filter(Boolean).slice(-25000);
 
       const matchesId = (item) => {
         if (!item) return false;
         const itemIdStr = String(item.id || '');
-        const itemRaw = itemIdStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+        const itemRaw = itemIdStr.replace(/^(req_|leave_|swap_|resig_|res_|loan_|medreq_|perm_|photo_punch_|punch_|bio_reg_|bio_reset_|eval_resp_|complaint_|roster_req_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
         return itemIdStr === idStr || itemIdStr === rawId || itemRaw === idStr || (rawId && itemRaw === rawId) || (item.originalRequestId && (String(item.originalRequestId) === idStr || String(item.originalRequestId) === rawId));
       };
 
@@ -3709,6 +4382,7 @@ function RequestsModule({
         leaveRequests: (state.leaveRequests || []).filter((r) => !matchesId(r)),
         shiftSwaps: (state.shiftSwaps || []).filter((r) => !matchesId(r)),
         loans: (state.loans || []).filter((r) => !matchesId(r)),
+        permissionRequests: (state.permissionRequests || []).filter((r) => !matchesId(r)),
         resignationRequests: (state.resignationRequests || []).filter((r) => !matchesId(r)),
         leaveHistory: (state.leaveHistory || []).filter((r) => !matchesId(r)),
         notifications: (state.notifications || []).filter((n) => !matchesId(n) && String(n.requestId || '') !== idStr && String(n.requestId || '') !== rawId),
@@ -3717,7 +4391,7 @@ function RequestsModule({
 
       try {
         await hardDeleteEntityFast('request', reqId);
-      } catch {}
+      } catch { }
 
       if (setState) setState(updatedState);
       if (saveState) await saveState(updatedState);
@@ -3740,54 +4414,144 @@ function RequestsModule({
   const handleApprovePenaltyObjection = async (reqId) => {
     const performApproveObjection = async () => {
       let empId = null;
+      let targetDate = null;
       let ruleTitle = '';
+      const nowIso = new Date().toISOString();
+      const cleanId = String(reqId).replace(/^(req_|obj_req_|obj_inc_|obj_adj_)/, '');
       const updatedRequests = requests.map((r) => {
-        if (r.id === reqId) {
-          empId = r.employeeId;
-          ruleTitle = r.ruleTitle;
+        if (r.id === reqId || r.id === cleanId || r.id === `req_${cleanId}`) {
+          empId = empId || r.employeeId;
+          targetDate = targetDate || r.date;
+          ruleTitle = ruleTitle || r.ruleTitle;
           return {
             ...r,
             status: 'cancelled',
             isCancelled: true,
-            cancelledAt: new Date().toISOString(),
+            waived: true,
+            adminApproved: false,
+            isReactivated: false,
+            reactivatedAt: null,
+            cancelledAt: nowIso,
+            waivedAt: nowIso,
+            cancelledBy: 'الإدارة العليا',
+            decisionRevision: nextDecisionRevision(r),
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso,
+            amount: 0,
+            deductionMinutes: 0,
             objection: {
               ...(r.objection || {}),
               status: 'approved',
-              resolvedAt: new Date().toISOString()
+              resolvedAt: nowIso
             }
           };
         }
         return r;
       });
 
+      const changedIncidents = [];
+      const updatedLateIncidents = (state.lateIncidents || []).map((inc) => {
+        if (!inc) return inc;
+        const isMatch = String(inc.id) === String(reqId) || String(inc.id) === cleanId || String(inc.id) === `late_inc_${cleanId}` ||
+          (empId && targetDate && String(inc.employeeId) === String(empId) && inc.date === targetDate);
+        if (isMatch) {
+          const nextInc = {
+            ...inc,
+            ...buildWaivedIncidentFields({
+              reason: 'تم قبول تظلم الموظف وإلغاء الجزاء والخصم المالي',
+              nowIso,
+              revision: nextDecisionRevision(inc),
+              waiverSource: 'admin_objection_approval',
+              waiverLabel: '👔 إلغاء بقرار الإدارة (قبول تظلم)',
+              actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
+              objection: { ...(inc.objection || {}), status: 'approved', resolvedAt: nowIso }
+            })
+          };
+          changedIncidents.push(nextInc);
+          return nextInc;
+        }
+        return inc;
+      });
+
+      const changedShifts = [];
+      const updatedShifts = (state.shifts || []).map((s) => {
+        if (!s) return s;
+        if (empId && targetDate && String(s.employeeId) === String(empId) && s.date === targetDate) {
+          const nextS = {
+            ...s,
+            ...buildWaivedShiftFields({
+              reason: 'تم قبول تظلم الموظف وإلغاء الجزاء',
+              nowIso,
+              revision: nextDecisionRevision(s),
+              prevStatusLabel: s.statusLabel
+            })
+          };
+          changedShifts.push(nextS);
+          return nextS;
+        }
+        return s;
+      });
+
+      const deletedIds = new Set((state._deletedIds || []).map(String));
       const updatedAdjustments = (state.adjustments || []).filter((a) => {
-        if (a.id === reqId || a.id === `adj_${reqId}` || a.id === `adj_penalty_${reqId}`) return false;
-        if (empId && String(a.employeeId) === String(empId) && (a.type === 'penalty' || a.type === 'deduction') && (a.reason === ruleTitle || a.details === ruleTitle)) return false;
+        const match =
+          a.id === reqId || a.id === cleanId || a.id === `adj_${reqId}` || a.id === `adj_penalty_${reqId}` ||
+          a.id === `adj_pen_${reqId}` || a.id === `adj_disc_${reqId}` || a.requestId === reqId || a.requestId === cleanId ||
+          (empId && String(a.employeeId) === String(empId) && (a.type === 'penalty' || a.type === 'deduction') && (a.reason === ruleTitle || a.details === ruleTitle));
+        if (match) {
+          if (a.id) deletedIds.add(String(a.id));
+          return false;
+        }
         return true;
       });
 
-      const updatedState = { ...state, requests: updatedRequests, adjustments: updatedAdjustments };
+      const updatedState = {
+        ...state,
+        requests: updatedRequests,
+        lateIncidents: updatedLateIncidents,
+        shifts: updatedShifts,
+        adjustments: updatedAdjustments,
+        _deletedIds: Array.from(deletedIds)
+      };
       if (setState) setState(updatedState);
 
+      const finalReqObj = updatedRequests.find(r => r && String(r.id) === String(reqId));
       try {
         await apiSubmitRequestDecision({
           requestId: reqId,
-          decision: 'approve',
+          decision: 'cancel',
           newStatus: 'cancelled',
           role: 'admin',
-          approvedAt: new Date().toISOString()
+          approvedAt: nowIso,
+          request: finalReqObj,
+          shifts: changedShifts.length > 0 ? changedShifts : undefined,
+          lateIncidents: changedIncidents.length > 0 ? changedIncidents : undefined,
+          deletedIds: updatedState._deletedIds
         }, { keepalive: true });
-      } catch (err) {}
+      } catch (err) { }
 
-      try {
-        await apiSaveSettingsSlice({ requests: updatedRequests, adjustments: updatedAdjustments }, null, { keepalive: true });
-      } catch (err) {}
-
-      try {
-        await saveStateLocally(updatedState);
-      } catch (err) {}
-
-      if (saveState) await saveState(updatedState, { entityType: 'request', entityId: reqId }).catch(() => {});
+      if (saveState) {
+        await saveState(updatedState, { entityType: 'request', entityId: reqId, immediate: true, keepalive: true }, {
+          requests: updatedRequests,
+          lateIncidents: updatedLateIncidents,
+          shifts: updatedShifts,
+          adjustments: updatedAdjustments,
+          _deletedIds: updatedState._deletedIds
+        }, { immediate: true, keepalive: true }).catch(() => { });
+      } else {
+        try {
+          await apiSaveSettingsSlice({
+            requests: updatedRequests,
+            lateIncidents: updatedLateIncidents,
+            shifts: updatedShifts,
+            adjustments: updatedAdjustments,
+            _deletedIds: updatedState._deletedIds
+          }, null, { keepalive: true });
+        } catch (err) { }
+        try {
+          await saveStateLocally(updatedState);
+        } catch (err) { }
+      }
 
       const approvedObjectionReq = (requests || []).find(r => r.id === reqId);
       if (approvedObjectionReq) {
@@ -3839,13 +4603,13 @@ function RequestsModule({
 
       try {
         await apiSaveSettingsSlice({ requests: updatedRequests }, null, { keepalive: true });
-      } catch (err) {}
+      } catch (err) { }
 
       try {
         await saveStateLocally(updatedState);
-      } catch (err) {}
+      } catch (err) { }
 
-      if (saveState) await saveState(updatedState, { entityType: 'request', entityId: reqId }).catch(() => {});
+      if (saveState) await saveState(updatedState, { entityType: 'request', entityId: reqId }).catch(() => { });
 
       const rejectedObjectionReq = (requests || []).find(r => r.id === reqId);
       if (rejectedObjectionReq) {
@@ -3961,7 +4725,7 @@ function RequestsModule({
     const updatedResignations = (state.resignationRequests || []).map(hideItem);
 
     // تحديث الكاش المحلي في IndexedDB لضمان عدم ارتداد الطلبات بدون إخفاء
-    putRequestsBatch(updatedRequests).catch(() => {});
+    putRequestsBatch(updatedRequests).catch(() => { });
 
     const updatedHiddenList = Array.from(new Set([
       ...(state.adminHiddenRequestIds || []),
@@ -3971,6 +4735,7 @@ function RequestsModule({
     const updatedState = {
       ...state,
       adminHiddenRequestIds: updatedHiddenList,
+      _adminHiddenUpdatedAt: nowIso,
       requests: updatedRequests,
       leaveRequests: updatedLeaveRequests,
       shiftSwaps: updatedShiftSwaps,
@@ -4044,7 +4809,7 @@ function RequestsModule({
     const updatedLoans = (state.loans || []).map(hideItem);
     const updatedResignations = (state.resignationRequests || []).map(hideItem);
 
-    putRequestsBatch(updatedRequests).catch(() => {});
+    putRequestsBatch(updatedRequests).catch(() => { });
 
     const updatedHiddenList = Array.from(new Set([
       ...(state.adminHiddenRequestIds || []),
@@ -4054,6 +4819,7 @@ function RequestsModule({
     const updatedState = {
       ...state,
       adminHiddenRequestIds: updatedHiddenList,
+      _adminHiddenUpdatedAt: nowIso,
       requests: updatedRequests,
       leaveRequests: updatedLeaveRequests,
       shiftSwaps: updatedShiftSwaps,
@@ -4077,11 +4843,12 @@ function RequestsModule({
     const updatedLoans = (state.loans || []).map(unhideItem);
     const updatedResignations = (state.resignationRequests || []).map(unhideItem);
 
-    putRequestsBatch(updatedRequests).catch(() => {});
+    putRequestsBatch(updatedRequests).catch(() => { });
 
     const updatedState = {
       ...state,
       adminHiddenRequestIds: [],
+      _adminHiddenUpdatedAt: nowIso,
       requests: updatedRequests,
       leaveRequests: updatedLeaveRequests,
       shiftSwaps: updatedShiftSwaps,
@@ -4162,7 +4929,9 @@ function RequestsModule({
       const allCandidateLeaves = [...(state.leaveRequests || []), ...(state.requests || []), ...currentReqs];
       allCandidateLeaves.forEach((r) => {
         if (!r) return;
-        const isLeave = r.type === 'leave' || r.type === 'leave_request' || r.leaveType || r.type === 'annual_leave' || r.type === 'leave_comp_off';
+        const cType = String(r.type || '').trim().toLowerCase();
+        const cLeaveType = String(r.leaveType || '').trim().toLowerCase();
+        const isLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'leave_comp_off', 'comp_off', 'annual', 'sick', 'casual', 'casual_leave', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'weekly_rest'].includes(cType) || Boolean(cLeaveType) || Boolean(r.leaveType) || String(r.id || '').startsWith('req_leave_');
         const isApproved = r.status === 'approved' || r.adminApproved;
         if (isLeave && isApproved) {
           const leaveId = r.id || `lhist_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -4256,7 +5025,7 @@ function RequestsModule({
         }
       });
 
-      const updatedDeleted = Array.from(new Set([...(state._deletedIds || []), ...allDeletedKeys])).filter(Boolean).slice(-5000);
+      const updatedDeleted = Array.from(new Set([...(state._deletedIds || []), ...allDeletedKeys])).filter(Boolean).slice(-25000);
 
       // 5. ربط الإجازات المعتمدة بملفات الموظفين
       const updatedEmployees = (state.employees || []).map(emp => {
@@ -4724,13 +5493,55 @@ function RequestsModule({
             <option value="shift_adjustment">⏱️ تعديلات الشفتات والمواعيد</option>
             <option value="roster_edit">📅 تعديلات الجداول الشهرية</option>
             <option value="biometric">📸 اعتمادات البصمة والكشك (AI)</option>
-            
+
             <option value="expense">📑 فواتير ومصروفات الفروع</option>
             <option value="recruitment_need">👥 طلبات احتياج توظيف للفروع</option>
             <option value="comp_off">🛋️ إجازات بدل الراحة والتشغيل</option>
+            <option value="evaluation_response">📊 ردود وتحفظات التقييم</option>
             <option value="complaint">📢 الشكاوى والتظلمات الإدارية</option>
             <option value="penalty">⚠️ جزاءات ومخالفات لائحية</option>
           </select>
+        </div>
+
+        {/* Filter Cycle Month (الدورة الشهرية) */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: filterCycleMonth !== 'all' ? 'var(--primary-light, #f0fdfa)' : 'transparent', padding: filterCycleMonth !== 'all' ? '4px 8px' : '0', borderRadius: '10px', border: filterCycleMonth !== 'all' ? '1px solid var(--primary-tint, #99f6e4)' : 'none' }}>
+          <label style={{ fontSize: '13px', fontWeight: 'bold', color: filterCycleMonth !== 'all' ? '#0f766e' : 'inherit' }}>🗓️ الدورة الشهرية:</label>
+          <select
+            value={filterCycleMonth}
+            onChange={(e) => {
+              setFilterCycleMonth(e.target.value);
+              if (e.target.value !== 'all' && filterDate) setFilterDate('');
+            }}
+            style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--border)', fontSize: '13px', fontWeight: filterCycleMonth !== 'all' ? '800' : '600', color: filterCycleMonth !== 'all' ? '#0f766e' : 'inherit' }}
+          >
+            <option value="all">♾️ جميع الدورات</option>
+            {cycleOptions.map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.label} [{c.rangeText}]
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => {
+              setFilterCycleMonth(filterCycleMonth === activeCycleMonth ? 'all' : activeCycleMonth);
+              if (filterDate) setFilterDate('');
+            }}
+            style={{
+              padding: '6px 10px',
+              borderRadius: '8px',
+              border: '1px solid #0d9488',
+              background: filterCycleMonth === activeCycleMonth ? '#0d9488' : '#fff',
+              color: filterCycleMonth === activeCycleMonth ? '#fff' : '#0d9488',
+              fontSize: '12px',
+              fontWeight: '800',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap'
+            }}
+            title="تصفية الطلبات بالدورة الشهرية النشطة الحالية"
+          >
+            الدورة الحالية
+          </button>
         </div>
 
         {/* Filter Status (Default: pending) */}
@@ -4744,7 +5555,83 @@ function RequestsModule({
             <option value="rejected">🔴 مرفوض</option>
           </select>
         </div>
+
+        {(filterType !== 'all' || filterBranch !== 'all' || filterEmp !== 'all' || filterDate !== '' || filterCycleMonth !== 'all' || searchQuery.trim() !== '') && (
+          <button
+            type="button"
+            onClick={() => {
+              setFilterType('all');
+              setFilterBranch('all');
+              setFilterEmp('all');
+              setFilterDate('');
+              setFilterCycleMonth('all');
+              setSearchQuery('');
+            }}
+            style={{
+              padding: '7px 12px',
+              borderRadius: '8px',
+              border: '1px solid #cbd5e1',
+              background: '#f8fafc',
+              color: '#475569',
+              fontSize: '12px',
+              fontWeight: '800',
+              cursor: 'pointer'
+            }}
+          >
+            ↺ تصفير الفلاتر
+          </button>
+        )}
       </div>
+
+      {/* ── Safeguard Banner: تنبيه وجود طلبات معلقة خارج الفلتر أو الدورة الحالية ── */}
+      {(inboxTab === 'pending' || filterStatus === 'pending') && kpis.totalPendingAll > filteredRequests.length && (
+        <div style={{
+          background: '#fffbeb',
+          border: '1.5px solid #fcd34d',
+          color: '#92400e',
+          padding: '10px 16px',
+          borderRadius: '12px',
+          marginBottom: '14px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '10px',
+          fontSize: '13px',
+          fontWeight: '700'
+        }}>
+          <span>
+            💡 يوجد <strong>{kpis.totalPendingAll - filteredRequests.length}</strong> طلب معلق إضافي خارج الفلتر الحالي
+            {kpis.pendingOutsideCycleCount > 0 ? ` (منها ${kpis.pendingOutsideCycleCount} خارج الدورة الشهرية المحددة)` : ''}
+            — إجمالي المعلق بالمنظومة: <strong>{kpis.totalPendingAll}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setInboxTab('pending');
+              setFilterStatus('pending');
+              setFilterType('all');
+              setFilterBranch('all');
+              setFilterEmp('all');
+              setFilterDate('');
+              setFilterCycleMonth('all');
+              setSearchQuery('');
+            }}
+            style={{
+              background: '#d97706',
+              color: '#fff',
+              border: 'none',
+              padding: '5px 12px',
+              borderRadius: '8px',
+              fontSize: '12px',
+              fontWeight: '800',
+              cursor: 'pointer'
+            }}
+          >
+            👁️ عرض كل الطلبات المعلقة ({kpis.totalPendingAll})
+          </button>
+        </div>
+      )}
 
       {/* ── Batch Action Bar (العمليات الجماعية) ── */}
       {selectedIds.size > 0 && (
@@ -4834,7 +5721,7 @@ function RequestsModule({
                 const isOldProcessed = req.status === 'approved' || req.status === 'rejected';
 
                 return (
-                  <tr key={req.id} style={{ background: selectedIds.has(req.id) ? 'rgba(59, 130, 246, 0.06)' : undefined }}>
+                  <tr key={req.id} data-id={req.id} data-req-id={req.id} style={{ background: selectedIds.has(req.id) ? 'rgba(59, 130, 246, 0.06)' : undefined }}>
                     <td style={{ textAlign: 'center' }}>
                       <input
                         type="checkbox"
@@ -4861,6 +5748,29 @@ function RequestsModule({
                         <span style={{ fontWeight: '800', color: req.isMultiDay ? '#0d9488' : 'var(--primary)', fontSize: '12px' }}>
                           {req.isMultiDay ? `🗓️ دفعة (${req.daysCount || req.dates?.length || req.batchDays?.length || 0} أيام)` : `⏰ ${getRequestTime(req)}`}
                         </span>
+                        {(() => {
+                          if (!isPendingRequestUnified(req)) return null;
+                          const rDate = getUnifiedRequestDate(req);
+                          if (!rDate) return null;
+                          const reqCycle = getPayrollMonthForDate(rDate, state?.orgSettings);
+                          if (reqCycle && activeCycleMonth && reqCycle < activeCycleMonth) {
+                            const frozen = isPayrollMonthFrozen(reqCycle, state?.orgSettings);
+                            return (
+                              <span style={{
+                                fontSize: '10.5px',
+                                fontWeight: '800',
+                                color: frozen ? '#991b1b' : '#b45309',
+                                background: frozen ? '#fef2f2' : '#fffbeb',
+                                border: `1px solid ${frozen ? '#fecaca' : '#fde68a'}`,
+                                borderRadius: '6px',
+                                padding: '2px 6px'
+                              }}>
+                                ⏳ من دورة {reqCycle}{frozen ? ' (مجمدة)' : ' — بت عاجل'}
+                              </span>
+                            );
+                          }
+                          return null;
+                        })()}
                       </div>
                     </td>
                     <td style={{ fontWeight: '800' }}>
@@ -4951,14 +5861,14 @@ function RequestsModule({
                         const isDirectAdmin = isDual
                           ? (noManager || (emp && (isEmployeeBranchManager(emp, effectiveBranchId, state) || isUpperManagementEmp(emp))))
                           : (
-                              noManager ||
-                              req.targetApproval === 'admin_only' ||
-                              req.targetApproval === 'admin' ||
-                              ['loan', 'advance', 'credit_medicine', 'eval_edit_request', 'complaint', 'penalty_objection', 'objection', 'biometric_registration', 'biometric_reset'].includes(req.type) ||
-                              req.branchNotRequired ||
-                              req.isDirectToAdmin ||
-                              shouldRouteDirectToAdmin(emp, effectiveBranchId, state, req)
-                            );
+                            noManager ||
+                            req.targetApproval === 'admin_only' ||
+                            req.targetApproval === 'admin' ||
+                            ['loan', 'advance', 'credit_medicine', 'eval_edit_request', 'complaint', 'penalty_objection', 'objection', 'biometric_registration', 'biometric_reset'].includes(req.type) ||
+                            req.branchNotRequired ||
+                            req.isDirectToAdmin ||
+                            shouldRouteDirectToAdmin(emp, effectiveBranchId, state, req)
+                          );
 
                         // 1. الأولوية الأولى: هل الطلب صادر ومرسل من مدير الفرع؟
                         const isFromBranchMgr = Boolean(
@@ -5014,10 +5924,26 @@ function RequestsModule({
                           );
                         }
                         if (req.branchApproved || req.branchApprovalStatus === 'approved' || req.managerStatus === 'approved' || req.branchDecision === 'approved') {
-                          return <span style={{ color: '#16a34a', fontWeight: '700', background: '#f0fdf4', padding: '3px 8px', borderRadius: '6px', border: '1px solid #bbf7d0', fontSize: '12px' }}>🟢 معتمد من الفرع</span>;
+                          const branchActor = resolveBranchDecisionActor(req, state);
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', alignItems: 'flex-start' }}>
+                              <span style={{ color: '#16a34a', fontWeight: '700', background: '#f0fdf4', padding: '3px 8px', borderRadius: '6px', border: '1px solid #bbf7d0', fontSize: '12px' }}>🟢 معتمد من الفرع</span>
+                              <span style={{ fontSize: '10.5px', color: '#475569', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                👤 {branchActor.name}
+                              </span>
+                            </div>
+                          );
                         }
                         if (req.branchRejected || req.branchApprovalStatus === 'rejected' || req.managerStatus === 'rejected' || req.branchDecision === 'rejected' || (req.branchApproved === false && (req.branchRejectedAt || req.branchDecision))) {
-                          return <span style={{ color: '#dc2626', fontWeight: '700', background: '#fef2f2', padding: '3px 8px', borderRadius: '6px', border: '1px solid #fecaca', fontSize: '12px' }}>❌ لم يوافق (محال للإدارة)</span>;
+                          const branchActor = resolveBranchDecisionActor(req, state);
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', alignItems: 'flex-start' }}>
+                              <span style={{ color: '#dc2626', fontWeight: '700', background: '#fef2f2', padding: '3px 8px', borderRadius: '6px', border: '1px solid #fecaca', fontSize: '12px' }}>❌ لم يوافق (محال للإدارة)</span>
+                              <span style={{ fontSize: '10.5px', color: '#475569', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                👤 {branchActor.name}
+                              </span>
+                            </div>
+                          );
                         }
                         return <span style={{ color: '#d97706', fontWeight: '700', background: '#fffbeb', padding: '3px 8px', borderRadius: '6px', border: '1px solid #fde68a', fontSize: '12px' }}>⏳ بانتظار الفرع</span>;
                       })()}
@@ -5025,15 +5951,45 @@ function RequestsModule({
                     <td>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
                         {(req.status === 'approved' || req.adminApproved === true || req.status === 'paid' || req.status === 'partial') ? (
-                          <span className="approval-status-badge approved" style={{ background: '#dcfce7', color: '#15803d', padding: '4px 10px', borderRadius: '8px', fontWeight: 'bold', fontSize: '12px' }}>
-                            {parseFloat(req.paidAmount) >= (parseFloat(req.amount || req.totalAmount) || 0) && (parseFloat(req.amount || req.totalAmount) || 0) > 0
-                              ? '🟢 مسدد بالكامل'
-                              : (parseFloat(req.paidAmount) > 0 ? '🟢 سلفة معتمدة (سداد جزئي)' : '🟢 معتمد نهائياً')}
-                          </span>
+                          (() => {
+                            const mgmtActor = resolveHigherManagementActor(req, state);
+                            return (
+                              <>
+                                <span className="approval-status-badge approved" style={{ background: '#dcfce7', color: '#15803d', padding: '4px 10px', borderRadius: '8px', fontWeight: 'bold', fontSize: '12px' }}>
+                                  {parseFloat(req.paidAmount) >= (parseFloat(req.amount || req.totalAmount) || 0) && (parseFloat(req.amount || req.totalAmount) || 0) > 0
+                                    ? '🟢 مسدد بالكامل'
+                                    : (parseFloat(req.paidAmount) > 0 ? '🟢 سلفة معتمدة (سداد جزئي)' : '🟢 معتمد نهائياً')}
+                                </span>
+                                <span style={{ fontSize: '10.5px', color: '#15803d', display: 'inline-flex', alignItems: 'center', gap: '3px', fontWeight: '700' }}>
+                                  👤 {mgmtActor.name}
+                                </span>
+                                {String(req.decidedVia || '').startsWith('wa_') && (
+                                  <span style={{ fontSize: '10px', background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', padding: '1px 6px', borderRadius: '6px', fontWeight: 800 }}>
+                                    📱 معتمد عبر واتساب
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()
                         ) : req.status === 'rejected' ? (
-                          <span className="approval-status-badge rejected" style={{ background: '#fee2e2', color: '#b91c1c', padding: '4px 10px', borderRadius: '8px', fontWeight: 'bold', fontSize: '12px' }}>
-                            🔴 مرفوض نهائياً
-                          </span>
+                          (() => {
+                            const mgmtActor = resolveHigherManagementActor(req, state);
+                            return (
+                              <>
+                                <span className="approval-status-badge rejected" style={{ background: '#fee2e2', color: '#b91c1c', padding: '4px 10px', borderRadius: '8px', fontWeight: 'bold', fontSize: '12px' }}>
+                                  🔴 مرفوض نهائياً
+                                </span>
+                                <span style={{ fontSize: '10.5px', color: '#b91c1c', display: 'inline-flex', alignItems: 'center', gap: '3px', fontWeight: '700' }}>
+                                  👤 {mgmtActor.name}
+                                </span>
+                                {String(req.decidedVia || '').startsWith('wa_') && (
+                                  <span style={{ fontSize: '10px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', padding: '1px 6px', borderRadius: '6px', fontWeight: 800 }}>
+                                    📱 مرفوض عبر واتساب
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()
                         ) : req.status === 'cancelled' ? (
                           <span className="approval-status-badge cancelled">⚪ ملغي</span>
                         ) : (req.branchRejected || req.branchApprovalStatus === 'rejected' || req.managerStatus === 'rejected' || req.branchDecision === 'rejected') ? (
@@ -5162,6 +6118,27 @@ function RequestsModule({
         const branchObj = branches.find(b => String(b.id) === String(effectiveReqBranchId) || String(b.branchCode) === String(effectiveReqBranchId) || b.name === effectiveReqBranchId);
         const targetEmpObj = employees.find(e => String(e.id) === String(previewModalReq.targetEmpId || previewModalReq.targetEmployeeId || previewModalReq.peerEmployeeId));
 
+        const formatCleanDate = (dateVal) => {
+          if (!dateVal) return '—';
+          return String(dateVal).split('T')[0];
+        };
+
+        const getResolvedLeaveTypeLabel = (req) => {
+          const raw = String(req?.leaveType || req?.type || '').trim().toLowerCase();
+          if (raw === 'annual' || raw === 'annual_leave') return 'إجازة سنوية اعتيادية';
+          if (raw === 'casual' || raw === 'casual_leave') return 'إجازة عارضة';
+          if (raw === 'sick' || raw === 'sick_leave') return 'إجازة مرضية';
+          if (raw === 'unpaid' || raw === 'unpaid_leave') return 'إجازة بدون أجر';
+          if (raw === 'marriage') return 'إجازة زواج';
+          if (raw === 'maternity') return 'إجازة وضع';
+          if (raw === 'paternity') return 'إجازة رعاية طفل / أبوة';
+          if (raw === 'bereavement') return 'إجازة وفاة';
+          if (raw === 'comp_off' || raw === 'leave_comp_off') return 'إجازة بدل راحة (Comp-Off)';
+          if (raw === 'weekly_rest') return 'راحة أسبوعية';
+          if (raw.includes('رسمي') || raw.includes('official') || String(req?.details || '').includes('إجازة رسمية')) return 'إجازة رسمية';
+          return req?.leaveTypeLabel || req?.typeLabel || 'إجازة اعتيادية';
+        };
+
         // Calculate leave days count accurately (Universal SSOT Kernel)
         const calculateLeaveDays = () => {
           if (previewModalReq.startDate && previewModalReq.endDate) {
@@ -5172,7 +6149,18 @@ function RequestsModule({
           return 1;
         };
 
-        const isLeave = ['leave', 'leave_request', 'annual_leave', 'sick_leave', 'emergency_leave', 'unpaid_leave', 'leave_comp_off', 'comp_off'].includes(previewModalReq.type) || previewModalReq.leaveType === 'comp_off';
+        const cleanReqType = String(previewModalReq.type || previewModalReq.requestType || '').trim().toLowerCase();
+        const cleanLeaveType = String(previewModalReq.leaveType || '').trim().toLowerCase();
+        const isLeave = Boolean(
+          cleanReqType === 'leave' ||
+          cleanReqType === 'leave_request' ||
+          cleanReqType.includes('leave') ||
+          ['annual', 'sick', 'casual', 'unpaid', 'marriage', 'maternity', 'bereavement', 'paternity', 'comp_off', 'weekly_rest'].includes(cleanReqType) ||
+          cleanLeaveType ||
+          previewModalReq.leaveType !== undefined ||
+          String(previewModalReq.id || '').startsWith('req_leave_') ||
+          (previewModalReq.startDate && previewModalReq.endDate && (previewModalReq.daysCount || previewModalReq.days) && !previewModalReq.permType && !previewModalReq.loanType)
+        );
         const isShiftAdjustment = previewModalReq.type === 'shift_adjustment';
         const isCompOffGrant = previewModalReq.type === 'comp_off_grant';
         const isPermission = ['permission', 'permission_request', 'إذن', 'late_permission', 'early_leave'].includes(previewModalReq.type) || Boolean(previewModalReq.permType);
@@ -5186,6 +6174,7 @@ function RequestsModule({
           previewModalReq.subType === 'disciplinary_penalty' ||
           String(previewModalReq.id || '').startsWith('disc_');
         const isPenalty = previewModalReq.type === 'penalty' || isDisciplinaryViolation;
+        const isPlainAdj = isPlainAdjustmentRequest(previewModalReq);
         const isPenaltyObjection = previewModalReq.type === 'penalty_objection' || previewModalReq.type === 'objection' || Boolean(previewModalReq.penaltyId) || Boolean(previewModalReq.objection);
         const isRoster = ['roster_update', 'roster_edit', 'roster_edit_request', 'shift_adjustment'].includes(previewModalReq.type);
         const isComplaint = ['complaint', 'eval_edit_request'].includes(previewModalReq.type);
@@ -5208,18 +6197,18 @@ function RequestsModule({
         const isBranchNotReq = isDual
           ? (empObj && (isEmployeeBranchManager(empObj, effectiveReqBranchId, state) || isUpperManagementEmp(empObj)))
           : (
-              previewModalReq.targetApproval === 'admin_only' ||
-              previewModalReq.targetApproval === 'admin' ||
-              isLoan ||
-              isExpense ||
-              isRecruitmentNeed ||
-              isComplaint ||
-              isPenaltyObjection ||
-              isProfileUpdate ||
-              previewModalReq.branchNotRequired ||
-              previewModalReq.isDirectToAdmin ||
-              shouldRouteDirectToAdmin(empObj, effectiveReqBranchId, state, previewModalReq)
-            );
+            previewModalReq.targetApproval === 'admin_only' ||
+            previewModalReq.targetApproval === 'admin' ||
+            isLoan ||
+            isExpense ||
+            isRecruitmentNeed ||
+            isComplaint ||
+            isPenaltyObjection ||
+            isProfileUpdate ||
+            previewModalReq.branchNotRequired ||
+            previewModalReq.isDirectToAdmin ||
+            shouldRouteDirectToAdmin(empObj, effectiveReqBranchId, state, previewModalReq)
+          );
 
         const modalJSX = (
           <div
@@ -5264,7 +6253,7 @@ function RequestsModule({
                 boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.5)'
               }}
             >
-              
+
               {/* Modal Top Header */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '2px solid var(--border)', padding: '14px 20px', flexShrink: 0, background: 'var(--surface)', flexWrap: 'wrap', gap: '10px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -5274,7 +6263,7 @@ function RequestsModule({
                       تفاصيل ومعاينة الطلب الكاملة
                     </h3>
                     <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                      معرف الطلب: #{previewModalReq.id}
+                      معرف الطلب: <span dir="ltr" style={{ unicodeBidi: 'isolate' }}>#{previewModalReq.id}</span>
                     </span>
                   </div>
                 </div>
@@ -5295,10 +6284,10 @@ function RequestsModule({
                     previewModalReq.type === 'roster_edit_request' ||
                     (typeof previewModalReq.details === 'string' && (previewModalReq.details.includes('قام مدير فرع') || previewModalReq.details.includes('مدير الفرع')))
                   ) && (
-                    <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontWeight: '800' }}>
-                      🏢 مرسل من مدير الفرع
-                    </span>
-                  )}
+                      <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontWeight: '800' }}>
+                        🏢 مرسل من مدير الفرع
+                      </span>
+                    )}
                   <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '14px' }} onClick={() => setPreviewModalReq(null)}>✕ إغلاق</button>
                 </div>
               </div>
@@ -5308,7 +6297,7 @@ function RequestsModule({
                 className="modal-card-body"
                 style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '16px', fontSize: '13.5px', WebkitOverflowScrolling: 'touch' }}
               >
-                
+
                 {/* 1. Employee & Branch Information Card */}
                 <div style={{ background: 'var(--surface)', padding: '16px', borderRadius: '12px', border: '1px solid var(--border)' }}>
                   <h4 style={{ margin: '0 0 12px', color: 'var(--text)', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -5342,81 +6331,156 @@ function RequestsModule({
                     <div>
                       <span style={{ color: 'var(--muted)', fontSize: '12px' }}>تاريخ ووقت الإرسال:</span>
                       <div style={{ fontWeight: 'bold', color: 'var(--primary-dark)' }}>
-                        📅 {formatDateStr(previewModalReq.createdAt || previewModalReq.date)} • ⏰ {formatTimeStr(previewModalReq.createdAt || previewModalReq.time)}
+                        📅 {formatDateStr(previewModalReq.createdAt || previewModalReq.date)} • ⏰ {formatTimeStr(previewModalReq.createdAt || previewModalReq.time, previewModalReq.time)}
                       </div>
                     </div>
                   </div>
                 </div>
 
-                {/* 2. Approvals Status Bar */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}>
-                  <div style={{ background: 'var(--surface)', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>موقف موافقة مدير الفرع:</span>
-                    <div style={{ marginTop: '4px', fontWeight: 'bold', fontSize: '13.5px' }}>
-                      {Boolean(
-                        previewModalReq.submittedByBranchManager ||
-                        previewModalReq.createdRole === 'branch' ||
-                        previewModalReq.createdRole === 'branch_manager' ||
-                        previewModalReq.creatorRole === 'branch' ||
-                        previewModalReq.creatorRole === 'branch_manager' ||
-                        previewModalReq.createdBy === 'branch' ||
-                        previewModalReq.senderRole === 'branch' ||
-                        previewModalReq.submittedBy === 'branch_manager' ||
-                        previewModalReq.submittedBy === 'branch' ||
-                        previewModalReq.branchManagerStatus === 'branch_sent' ||
-                        previewModalReq.branchStatus === 'branch_sent' ||
-                        previewModalReq.type === 'disciplinary_penalty' ||
-                        previewModalReq.type === 'roster_update' ||
-                        previewModalReq.type === 'roster_edit' ||
-                        previewModalReq.type === 'roster_edit_request' ||
-                        (typeof previewModalReq.details === 'string' && (previewModalReq.details.includes('قام مدير فرع') || previewModalReq.details.includes('مدير الفرع')))
-                      ) ? (
-                        <span style={{
-                          color: '#047857',
-                          background: '#ecfdf5',
-                          padding: '4px 10px',
-                          borderRadius: '8px',
-                          border: '1px solid #a7f3d0',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          fontWeight: '800'
-                        }}>
-                          <span>🏢</span>
-                          <span>مرسل من مدير الفرع</span>
-                        </span>
-                      ) : (previewModalReq.managerComment === 'الفرع بدون مدير' || previewModalReq.managerStatus === 'skipped' || previewModalReq.branchApprovalStatus === 'skipped' || isBranchWithoutManager(effectiveReqBranchId, state)) ? (
-                        <span style={{ color: '#0284c7' }}>🏢 الفرع بدون مدير (محال للإدارة العليا مباشرة)</span>
-                      ) : isBranchNotReq ? (
-                        <span style={{ color: 'var(--muted)' }}>🔒 موجهة للإدارة العليا فقط (لا تتطلب موافقة الفرع)</span>
-                      ) : (previewModalReq.branchApproved || previewModalReq.branchApprovalStatus === 'approved' || previewModalReq.managerStatus === 'approved' || previewModalReq.branchDecision === 'approved') ? (
-                        <span style={{ color: 'var(--success)' }}>🟢 معتمد وموافق عليه من مدير الفرع</span>
-                      ) : (previewModalReq.branchRejected || previewModalReq.branchApprovalStatus === 'rejected' || previewModalReq.managerStatus === 'rejected' || previewModalReq.branchDecision === 'rejected' || (previewModalReq.branchApproved === false && (previewModalReq.branchRejectedAt || previewModalReq.branchDecision))) ? (
-                        <span style={{ color: 'var(--danger)' }}>❌ لم يوافق مدير الفرع (محال لقرار الإدارة العليا)</span>
-                      ) : (
-                        <span style={{ color: 'var(--accent)' }}>⏳ بانتظار مراجعة واعتماد مدير الفرع</span>
-                      )}
-                    </div>
-                  </div>
+                {/* 2. Approvals Status, Timeline Stepper & Attribution Audit Trail Cards */}
+                {(() => {
+                  const branchStage = resolveBranchStageDisplay(previewModalReq, state, {
+                    isBranchNotReq,
+                    isWithoutManager: isBranchWithoutManager(effectiveReqBranchId, state)
+                  });
+                  const higherMgmtTs = resolveHigherMgmtStageTimestamp(previewModalReq);
+                  const branchBadgePalette = branchStage.kind === 'rejected'
+                    ? { color: '#b91c1c', background: '#fee2e2', border: '1px solid #fecaca' }
+                    : branchStage.kind === 'approved' || branchStage.kind === 'submitted'
+                      ? { color: '#047857', background: '#ecfdf5', border: '1px solid #a7f3d0' }
+                      : branchStage.kind === 'auto_admin'
+                        ? { color: '#1d4ed8', background: '#eff6ff', border: '1px solid #bfdbfe' }
+                        : branchStage.kind === 'without_manager'
+                          ? { color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd' }
+                          : branchStage.kind === 'admin_only'
+                            ? { color: '#64748b', background: '#f1f5f9', border: '1px solid #e2e8f0' }
+                            : { color: '#b45309', background: '#fef3c7', border: '1px solid #fde68a' };
 
-                  <div style={{ background: 'var(--surface)', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>موقف اعتماد الإدارة العليا:</span>
-                    <div style={{ marginTop: '4px', fontWeight: 'bold', fontSize: '13.5px' }}>
-                      {previewModalReq.status === 'approved' || previewModalReq.adminApproved ? (
-                        <span style={{ color: 'var(--success)' }}>🟢 معتمد نهائياً ومطبق بالنظام</span>
-                      ) : previewModalReq.status === 'rejected' ? (
-                        <span style={{ color: 'var(--danger)' }}>🔴 مرفوض من الإدارة العليا</span>
-                      ) : (previewModalReq.branchRejected || previewModalReq.branchApprovalStatus === 'rejected' || previewModalReq.managerStatus === 'rejected' || previewModalReq.branchDecision === 'rejected') ? (
-                        <span style={{ color: 'var(--accent)' }}>⏳ قيد نظر الإدارة العليا (لم يوافق الفرع)</span>
-                      ) : (
-                        <span style={{ color: 'var(--accent)' }}>🟡 بانتظار قرار واعتماد الإدارة العليا</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                  return (
+                    <>
+                      <ApprovalTimelineStepper
+                        req={previewModalReq}
+                        branchStage={branchStage}
+                        higherMgmtTimestamp={higherMgmtTs}
+                      />
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '14px', marginBottom: '4px' }}>
+
+                        {/* Branch Manager Decision Card */}
+                        <div style={{
+                          background: '#f8fafc',
+                          padding: '14px 16px',
+                          borderRadius: '12px',
+                          border: '1px solid #e2e8f0',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px'
+                        }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                            <span style={{ fontSize: '13px', fontWeight: '800', color: '#475569', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <span>🏢</span>
+                              <span>موقف اعتماد مدير الفرع:</span>
+                            </span>
+                            <span style={{ ...branchBadgePalette, padding: '3px 9px', borderRadius: '8px', fontSize: '12px', fontWeight: '800' }}>
+                              {branchStage.badgeText}
+                            </span>
+                          </div>
+
+                          {branchStage.showDetailsBox && (
+                            <div style={{ background: '#ffffff', padding: '10px 12px', borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ color: '#64748b' }}>{branchStage.actorLabel || '👤 المسؤول المعتمد:'}</span>
+                                <strong style={{ color: '#0f172a' }}>{branchStage.actor?.name || 'مدير الفرع'}</strong>
+                              </div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ color: '#64748b' }}>🏷️ الصفة والصلاحية:</span>
+                                <span style={{ color: '#0369a1', fontWeight: '700' }}>{branchStage.actor?.role || 'مدير فرع'}</span>
+                              </div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ color: '#64748b' }}>{branchStage.timestampLabel || '⏱️ التوقيت بالثانية:'}</span>
+                                <span style={{ color: '#334155', direction: 'rtl', fontWeight: '700' }}>
+                                  {branchStage.timestamp ? formatArabicDateTime(branchStage.timestamp) : (branchStage.fallbackTimeText || '—')}
+                                </span>
+                              </div>
+                              {previewModalReq.branchManagerNotes && (
+                                <div style={{ marginTop: '4px', paddingTop: '4px', borderTop: '1px dashed #e2e8f0', color: '#475569' }}>
+                                  <span>💬 ملاحظات الفرع: </span>
+                                  <strong>{previewModalReq.branchManagerNotes}</strong>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Higher Management Decision Card */}
+                        <div style={{
+                          background: '#f8fafc',
+                          padding: '14px 16px',
+                          borderRadius: '12px',
+                          border: '1px solid #e2e8f0',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px'
+                        }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                            <span style={{ fontSize: '13px', fontWeight: '800', color: '#475569', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <span>👑</span>
+                              <span>موقف اعتماد الإدارة العليا:</span>
+                            </span>
+                            {(() => {
+                              if (previewModalReq.status === 'approved' || previewModalReq.adminApproved) {
+                                return <span style={{ color: '#15803d', background: '#dcfce7', padding: '3px 9px', borderRadius: '8px', border: '1px solid #bbf7d0', fontSize: '12px', fontWeight: '800' }}>🟢 معتمد نهائياً ومطبق</span>;
+                              }
+                              if (previewModalReq.status === 'rejected') {
+                                return <span style={{ color: '#b91c1c', background: '#fee2e2', padding: '3px 9px', borderRadius: '8px', border: '1px solid #fecaca', fontSize: '12px', fontWeight: '800' }}>🔴 مرفوض من الإدارة العليا</span>;
+                              }
+                              if (previewModalReq.branchRejected || previewModalReq.branchApprovalStatus === 'rejected' || previewModalReq.managerStatus === 'rejected' || previewModalReq.branchDecision === 'rejected') {
+                                return <span style={{ color: '#c2410c', background: '#ffedd5', padding: '3px 9px', borderRadius: '8px', border: '1px solid #fed7aa', fontSize: '12px', fontWeight: '700' }}>⏳ قيد نظر الإدارة (لم يوافق الفرع)</span>;
+                              }
+                              return <span style={{ color: '#b45309', background: '#fef3c7', padding: '3px 9px', borderRadius: '8px', border: '1px solid #fde68a', fontSize: '12px', fontWeight: '700' }}>🟡 بانتظار قرار الإدارة العليا</span>;
+                            })()}
+                          </div>
+
+                          {/* Higher Management Approver Details if decided */}
+                          {(previewModalReq.status === 'approved' || previewModalReq.status === 'rejected' || previewModalReq.adminApproved || previewModalReq.approvedAt || previewModalReq.rejectedAt) && (() => {
+                            const mgmtActor = resolveHigherManagementActor(previewModalReq, state);
+                            return (
+                              <div style={{ background: '#ffffff', padding: '10px 12px', borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span style={{ color: '#64748b' }}>👤 المسؤول المعتمد:</span>
+                                  <strong style={{ color: '#0f172a' }}>
+                                    {mgmtActor.name}
+                                  </strong>
+                                </div>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span style={{ color: '#64748b' }}>🏷️ الصفة والصلاحية:</span>
+                                  <span style={{ color: previewModalReq.status === 'rejected' ? '#b91c1c' : '#15803d', fontWeight: '700' }}>
+                                    {mgmtActor.role}
+                                  </span>
+                                </div>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span style={{ color: '#64748b' }}>⏱️ التوقيت بالثانية:</span>
+                                  <span style={{ color: '#334155', direction: 'rtl', fontWeight: '700' }}>
+                                    {higherMgmtTs ? formatArabicDateTime(higherMgmtTs) : '—'}
+                                  </span>
+                                </div>
+                                {(previewModalReq.adminNotes || previewModalReq.rejectionReason) && (
+                                  <div style={{ marginTop: '4px', paddingTop: '4px', borderTop: '1px dashed #e2e8f0', color: '#475569' }}>
+                                    <span>💬 ملاحظات الإدارة: </span>
+                                    <strong>{previewModalReq.adminNotes || previewModalReq.rejectionReason}</strong>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
 
                 {/* 3. Specific Details Based on Request Type */}
-                
+
                 {/* ── LEAVE DETAILS ── */}
                 {isLeave && (
                   <div style={{ background: 'var(--surface-muted)', padding: '16px', borderRadius: '12px', border: '1px solid var(--border)' }}>
@@ -5427,19 +6491,19 @@ function RequestsModule({
                       <div>
                         <span style={{ fontSize: '12px', color: 'var(--muted)' }}>نوع الإجازة:</span>
                         <div style={{ fontWeight: 'bold', color: 'var(--text)', fontSize: '14px' }}>
-                          {previewModalReq.leaveType === 'annual' ? 'إجازة سنوية اعتيادية' : previewModalReq.leaveType === 'sick' ? 'إجازة مرضية' : previewModalReq.leaveType === 'unpaid' ? 'إجازة بدون أجر' : 'إجازة رسمية'}
+                          {getResolvedLeaveTypeLabel(previewModalReq)}
                         </div>
                       </div>
                       <div>
                         <span style={{ fontSize: '12px', color: 'var(--muted)' }}>تاريخ البدء:</span>
                         <div style={{ fontWeight: 'bold', color: 'var(--text)' }}>
-                          📅 {previewModalReq.startDate || '—'} {previewModalReq.startDate && `(${arabicWeekday(previewModalReq.startDate)})`}
+                          📅 {formatCleanDate(previewModalReq.startDate || previewModalReq.date)} {previewModalReq.startDate && `(${arabicWeekday(previewModalReq.startDate)})`}
                         </div>
                       </div>
                       <div>
                         <span style={{ fontSize: '12px', color: 'var(--muted)' }}>تاريخ الانتهاء:</span>
                         <div style={{ fontWeight: 'bold', color: 'var(--text)' }}>
-                          📅 {previewModalReq.endDate || '—'} {previewModalReq.endDate && `(${arabicWeekday(previewModalReq.endDate)})`}
+                          📅 {formatCleanDate(previewModalReq.endDate || previewModalReq.date || previewModalReq.startDate)} {previewModalReq.endDate && `(${arabicWeekday(previewModalReq.endDate)})`}
                         </div>
                       </div>
                       <div style={{ background: 'var(--success-tint)', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--success)' }}>
@@ -5449,6 +6513,31 @@ function RequestsModule({
                         </div>
                       </div>
                     </div>
+
+                    <LeaveCycleHistoryAndControls
+                      req={previewModalReq}
+                      employee={empObj}
+                      state={state}
+                      canEditLeaveType={isHigherMgmtOrOwner}
+                      selectedLeaveType={previewLeaveTypeChoice}
+                      onSelectLeaveType={setPreviewLeaveTypeChoice}
+                      onSaveLeaveType={handleSavePreviewLeaveType}
+                      canEditDuration={isHigherMgmtOrOwner}
+                      selectedStartDate={previewLeaveStartChoice}
+                      selectedEndDate={previewLeaveEndChoice}
+                      selectedDaysCount={previewLeaveDaysChoice}
+                      onChangeDatesAndDays={({ startDate, endDate, daysCount }) => {
+                        setPreviewLeaveStartChoice(startDate);
+                        setPreviewLeaveEndChoice(endDate);
+                        setPreviewLeaveDaysChoice(daysCount);
+                      }}
+                      onSaveLeaveAttributes={handleSavePreviewLeaveAttributes}
+                      isSaving={isSavingPreviewAttr}
+                      isCycleFrozen={isPayrollMonthFrozen(
+                        getPayrollMonthForDate(String(previewModalReq.startDate || previewModalReq.date || '').slice(0, 10), state?.orgSettings),
+                        state?.orgSettings
+                      ) && effectiveRole !== 'owner'}
+                    />
                   </div>
                 )}
 
@@ -5508,6 +6597,30 @@ function RequestsModule({
                         <div style={{ fontWeight: 'bold', color: 'var(--primary)', fontSize: '14px' }}>
                           {monthlyDed > 0 ? `${monthlyDed} ج.م / شهر` : `${totalAmount} ج.م`}
                         </div>
+                      </div>
+                      <div>
+                        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                          {isInstallment ? '📅 شهر بدء أول قسط:' : '📅 شهر الاستحقاق (دورة الخصم):'}
+                        </span>
+                        {isHigherMgmtOrOwner && previewModalReq.status !== 'approved' && previewModalReq.status !== 'rejected' ? (
+                          <div style={{ marginTop: '3px' }}>
+                            <input
+                              type="month"
+                              value={loanCustomDueMonth}
+                              onChange={(e) => setLoanCustomDueMonth(e.target.value)}
+                              style={{ padding: '4px 8px', borderRadius: '6px', border: '1.5px solid var(--primary)', fontWeight: 'bold', fontSize: '13px', color: '#0f766e', background: 'var(--surface)' }}
+                            />
+                            {loanCustomDueMonth && isPayrollMonthFrozen(loanCustomDueMonth, state.orgSettings || {}) && (
+                              <small style={{ color: '#dc2626', fontWeight: 'bold', display: 'block', marginTop: '2px' }}>
+                                🔒 دورة مجمدة
+                              </small>
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ fontWeight: 'bold', color: '#0f766e', fontSize: '13.5px' }}>
+                            {previewModalReq.dueMonth || previewModalReq.firstInstallmentMonth || previewModalReq.startMonth || getPayrollMonthForDate(String(previewModalReq.date || previewModalReq.createdAt || '').slice(0, 10), state.orgSettings || {})}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -5676,6 +6789,23 @@ function RequestsModule({
                               />
                             </div>
                           )}
+
+                          <div>
+                            <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text)', marginBottom: '4px' }}>
+                              {loanCustomType === 'installment' ? '📅 شهر بدء أول قسط' : '📅 شهر استحقاق السلفة الشهرية'}
+                            </label>
+                            <input
+                              type="month"
+                              value={loanCustomDueMonth}
+                              onChange={(e) => setLoanCustomDueMonth(e.target.value)}
+                              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1.5px solid var(--primary)', fontSize: '13px', fontWeight: 'bold', color: '#0f766e' }}
+                            />
+                            {loanCustomDueMonth && isPayrollMonthFrozen(loanCustomDueMonth, state.orgSettings || {}) && (
+                              <small style={{ color: '#dc2626', fontWeight: 'bold', display: 'block', marginTop: '2px' }}>
+                                🔒 دورة شهر ({loanCustomDueMonth}) مجمدة
+                              </small>
+                            )}
+                          </div>
                         </div>
 
                         <div style={{ marginTop: '10px' }}>
@@ -5698,16 +6828,9 @@ function RequestsModule({
                 {/* ── PERMISSION DETAILS ── */}
                 {isPermission && (() => {
                   const permDurationTxt = (() => {
+                    if (previewModalReq.hours) return formatPermissionDurationArabic(previewModalReq.hours);
+                    if (previewModalReq.durationMinutes) return formatPermissionDurationArabic(previewModalReq.durationMinutes / 60);
                     if (previewModalReq.durationText) return previewModalReq.durationText;
-                    if (previewModalReq.durationMinutes) {
-                      const hrs = Math.floor(previewModalReq.durationMinutes / 60);
-                      const mins = previewModalReq.durationMinutes % 60;
-                      let txt = '';
-                      if (hrs > 0) txt += `${hrs} ساعة `;
-                      if (mins > 0) txt += `${mins} دقيقة`;
-                      return txt || `${previewModalReq.durationMinutes} دقيقة`;
-                    }
-                    if (previewModalReq.hours) return `${previewModalReq.hours} ساعة`;
                     const st = previewModalReq.startTime || previewModalReq.fromTime;
                     const et = previewModalReq.endTime || previewModalReq.toTime;
                     if (st && et) {
@@ -5743,7 +6866,7 @@ function RequestsModule({
                         <div>
                           <span style={{ fontSize: '12px', color: '#92400e' }}>يوم وتاريخ الإذن:</span>
                           <div style={{ fontWeight: 'bold', color: '#78350f' }}>
-                            📅 {previewModalReq.date || previewModalReq.startDate || '—'} { (previewModalReq.date || previewModalReq.startDate) && `(${arabicWeekday(previewModalReq.date || previewModalReq.startDate)})` }
+                            📅 {previewModalReq.date || previewModalReq.startDate || '—'} {(previewModalReq.date || previewModalReq.startDate) && `(${arabicWeekday(previewModalReq.date || previewModalReq.startDate)})`}
                           </div>
                         </div>
                         <div>
@@ -5759,6 +6882,27 @@ function RequestsModule({
                           </div>
                         </div>
                       </div>
+
+                      <PermissionCycleHistoryAndControls
+                        req={previewModalReq}
+                        employee={empObj}
+                        state={state}
+                        canEditCompensation={isHigherMgmtOrOwner}
+                        selectedCompensation={previewPermCompChoice}
+                        onSelectCompensation={setPreviewPermCompChoice}
+                        onSaveCompensation={handleSavePreviewPermissionComp}
+                        canEditDuration={isHigherMgmtOrOwner}
+                        selectedHours={previewPermHoursChoice}
+                        syncTimeRange={previewPermSyncTimeRange}
+                        onChangeHours={setPreviewPermHoursChoice}
+                        onToggleSyncTimeRange={setPreviewPermSyncTimeRange}
+                        onSaveDuration={handleSavePreviewPermissionDuration}
+                        isSaving={isSavingPreviewAttr}
+                        isCycleFrozen={isPayrollMonthFrozen(
+                          getPayrollMonthForDate(String(previewModalReq.date || previewModalReq.startDate || '').slice(0, 10), state?.orgSettings),
+                          state?.orgSettings
+                        ) && effectiveRole !== 'owner'}
+                      />
                     </div>
                   );
                 })()}
@@ -5776,7 +6920,7 @@ function RequestsModule({
                           {previewModalReq.employeeName || empObj?.name || 'مقدم الطلب'} {empObj?.code ? `(كود: ${empObj.code})` : ''}
                         </div>
                         <div style={{ fontSize: '13px', color: 'var(--muted)', marginTop: '4px' }}>
-                          📅 تاريخ شيفت الموظف: <strong>{previewModalReq.requesterDate || previewModalReq.startDate || previewModalReq.date || '—'}</strong> { (previewModalReq.requesterDate || previewModalReq.startDate || previewModalReq.date) && `(${arabicWeekday(previewModalReq.requesterDate || previewModalReq.startDate || previewModalReq.date)})` }
+                          📅 تاريخ شيفت الموظف: <strong>{previewModalReq.requesterDate || previewModalReq.startDate || previewModalReq.date || '—'}</strong> {(previewModalReq.requesterDate || previewModalReq.startDate || previewModalReq.date) && `(${arabicWeekday(previewModalReq.requesterDate || previewModalReq.startDate || previewModalReq.date)})`}
                         </div>
                       </div>
 
@@ -5786,7 +6930,7 @@ function RequestsModule({
                           {previewModalReq.targetEmpName || targetEmpObj?.name || 'الزميل البديل'} {targetEmpObj?.code ? `(كود: ${targetEmpObj.code})` : ''}
                         </div>
                         <div style={{ fontSize: '13px', color: 'var(--muted)', marginTop: '4px' }}>
-                          📅 تاريخ شيفت الزميل: <strong>{previewModalReq.targetDate || previewModalReq.peerDate || '—'}</strong> { (previewModalReq.targetDate || previewModalReq.peerDate) && `(${arabicWeekday(previewModalReq.targetDate || previewModalReq.peerDate)})` }
+                          📅 تاريخ شيفت الزميل: <strong>{previewModalReq.targetDate || previewModalReq.peerDate || '—'}</strong> {(previewModalReq.targetDate || previewModalReq.peerDate) && `(${arabicWeekday(previewModalReq.targetDate || previewModalReq.peerDate)})`}
                         </div>
                       </div>
                     </div>
@@ -5943,21 +7087,21 @@ function RequestsModule({
                               previewModalReq.actualWorkedHours !== undefined
                                 ? previewModalReq.actualWorkedHours
                                 : previewModalReq.netHours !== undefined
-                                ? previewModalReq.netHours
-                                : previewModalReq.grossHours !== undefined
-                                ? (parseFloat(previewModalReq.grossHours) - bH)
-                                : previewModalReq.hours || 0
+                                  ? previewModalReq.netHours
+                                  : previewModalReq.grossHours !== undefined
+                                    ? (parseFloat(previewModalReq.grossHours) - bH)
+                                    : previewModalReq.hours || 0
                             ) || 0;
                           }
 
                           if (!realNetHours && !previewModalReq.hours && !previewModalReq.regularHours) return null;
 
                           const schedH = parseFloat(previewModalReq.scheduledHours) || (empObj?.workHoursPerDay ? parseFloat(empObj.workHoursPerDay) : 8);
-                          const regH = previewModalReq.regularHours !== undefined 
-                            ? parseFloat(previewModalReq.regularHours) 
+                          const regH = previewModalReq.regularHours !== undefined
+                            ? parseFloat(previewModalReq.regularHours)
                             : Math.min(realNetHours, schedH);
-                          const otH = previewModalReq.overtimeHours !== undefined 
-                            ? parseFloat(previewModalReq.overtimeHours) 
+                          const otH = previewModalReq.overtimeHours !== undefined
+                            ? parseFloat(previewModalReq.overtimeHours)
                             : Math.max(0, Math.round((realNetHours - regH) * 100) / 100);
 
                           return (
@@ -6001,10 +7145,10 @@ function RequestsModule({
                         <span style={{ fontSize: '12px', color: '#0f766e', fontWeight: 600 }}>نوع الإجراء المطلوب:</span>
                         <div style={{ fontWeight: 800, color: '#115e59', fontSize: '14px' }}>
                           {previewModalReq.targetAction === 'shift_start' ? '🟢 تسجيل دخول (بداية الوردية)' :
-                           previewModalReq.targetAction === 'shift_end' ? '🔴 تسجيل خروج (نهاية الوردية)' :
-                           previewModalReq.targetAction === 'break_start' ? '☕ بدء استراحة (بريك)' :
-                           previewModalReq.targetAction === 'break_end' ? '⏱️ انتهاء استراحة (بريك)' :
-                           (previewModalReq.actionLabel || previewModalReq.targetAction || 'بصمة حية')}
+                            previewModalReq.targetAction === 'shift_end' ? '🔴 تسجيل خروج (نهاية الوردية)' :
+                              previewModalReq.targetAction === 'break_start' ? '☕ بدء استراحة (بريك)' :
+                                previewModalReq.targetAction === 'break_end' ? '⏱️ انتهاء استراحة (بريك)' :
+                                  (previewModalReq.actionLabel || previewModalReq.targetAction || 'بصمة حية')}
                         </div>
                       </div>
 
@@ -6203,33 +7347,36 @@ function RequestsModule({
                   </div>
                 )}
 
-                {/* ── BONUS DETAILS ── */}
-                {previewModalReq.type === 'bonus' && (
-                  <div style={{ background: 'var(--surface-muted)', padding: '16px', borderRadius: '12px', border: '1px solid var(--border)' }}>
-                    <h4 style={{ margin: '0 0 10px', color: 'var(--success)', fontSize: '14.5px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      🎁 تفاصيل طلب المكافأة / الحافز:
-                    </h4>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
-                      <div style={{ background: 'var(--success-tint)', padding: '10px 14px', borderRadius: '8px', border: '1px solid var(--success)' }}>
-                        <span style={{ fontSize: '12px', color: 'var(--success)', fontWeight: 'bold' }}>مبلغ المكافأة المقترح:</span>
-                        <div style={{ fontWeight: '900', color: 'var(--success)', fontSize: '18px' }}>
-                          💰 {previewModalReq.amount} ج.م
-                        </div>
-                      </div>
-                      <div>
-                        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>تاريخ الاستحقاق:</span>
-                        <div style={{ fontWeight: 'bold', color: 'var(--text)' }}>
-                          📅 {previewModalReq.date || previewModalReq.createdAt?.slice(0, 10) || '—'}
-                        </div>
-                      </div>
-                      <div style={{ gridColumn: '1 / -1' }}>
-                        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>مبررات وأسباب المكافأة:</span>
-                        <div style={{ fontWeight: 'bold', color: 'var(--text)', background: 'var(--surface)', padding: '8px 12px', borderRadius: '6px', border: '1px solid var(--border)', marginTop: '4px' }}>
-                          {previewModalReq.reason || previewModalReq.details || '—'}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                {/* ── BONUS / PENALTY / ADJUSTMENT UNIFIED PREVIEW & ADMIN EDIT PANEL ── */}
+                {isPlainAdj && (
+                  <AdjustmentPreviewAndEditPanel
+                    req={previewModalReq}
+                    employee={empObj}
+                    state={state}
+                    isHigherMgmtOrOwner={isHigherMgmtOrOwner}
+                    isSaving={isSavingPreviewAttr}
+                    selectedKind={previewAdjKindChoice}
+                    selectedUnitType={previewAdjUnitTypeChoice}
+                    selectedUnitValue={previewAdjUnitValueChoice}
+                    selectedBranchId={previewAdjBranchChoice}
+                    selectedDate={previewAdjDateChoice}
+                    selectedReason={previewAdjReasonChoice}
+                    selectedAdminNote={previewAdjAdminNoteChoice}
+                    onChangeKind={setPreviewAdjKindChoice}
+                    onChangeUnitType={(nextUnit) => {
+                      setPreviewAdjUnitTypeChoice(nextUnit);
+                      if (nextUnit === 'fixed' && previewModalReq.amount > 0 && !previewAdjUnitValueChoice) {
+                        setPreviewAdjUnitValueChoice(String(previewModalReq.amount));
+                      }
+                    }}
+                    onChangeUnitValue={setPreviewAdjUnitValueChoice}
+                    onChangeBranchId={setPreviewAdjBranchChoice}
+                    onChangeDate={setPreviewAdjDateChoice}
+                    onChangeReason={setPreviewAdjReasonChoice}
+                    onChangeAdminNote={setPreviewAdjAdminNoteChoice}
+                    onSaveEditsOnly={() => handleSavePreviewAdjustmentAttributes('update_attributes')}
+                    onApproveModified={() => handleSavePreviewAdjustmentAttributes('approve_modified')}
+                  />
                 )}
 
                 {/* ── DISCIPLINARY VIOLATION & BRANCH MANAGER DECISION DETAILS (جزاء تأديبي ومخالفة موثقة من الفرع) ── */}
@@ -6593,7 +7740,7 @@ function RequestsModule({
 
                 {/* ── ROSTER EDIT DETAILS & COMPARISON (الجدول السابق مقابل الجديد) ── */}
                 {isRoster && (() => {
-                  const existingRoster = (state.rosters || []).find(r => 
+                  const existingRoster = (state.rosters || []).find(r =>
                     (String(r.employeeId) === String(previewModalReq.employeeId) || (previewModalReq.employeeCode && String(r.employeeCode) === String(previewModalReq.employeeCode))) &&
                     (!previewModalReq.month || r.month === previewModalReq.month)
                   );
@@ -6626,12 +7773,12 @@ function RequestsModule({
                   ]));
                   const hasCustomDates = customDateKeys.length > 0;
 
-                  const displayList = hasCustomDates 
+                  const displayList = hasCustomDates
                     ? customDateKeys.sort().map(dateKey => {
-                        const d = new Date(dateKey + 'T00:00:00');
-                        const arDay = !isNaN(d.getTime()) ? d.toLocaleDateString('ar-EG', { weekday: 'long' }) : '';
-                        return { key: dateKey, label: arDay ? `${dateKey} (${arDay})` : dateKey, isDate: true };
-                      })
+                      const d = new Date(dateKey + 'T00:00:00');
+                      const arDay = !isNaN(d.getTime()) ? d.toLocaleDateString('ar-EG', { weekday: 'long' }) : '';
+                      return { key: dateKey, label: arDay ? `${dateKey} (${arDay})` : dateKey, isDate: true };
+                    })
                     : standardDays;
 
                   return (
@@ -6694,7 +7841,7 @@ function RequestsModule({
                               return (
                                 <tr key={dayItem.key} style={{ background: isChanged ? 'var(--accent-tint)' : 'var(--surface)', borderBottom: '1px solid var(--border)' }}>
                                   <td style={{ fontWeight: 'bold', color: 'var(--text)' }}>{dayItem.label}</td>
-                                  
+
                                   {/* Previous Schedule */}
                                   <td style={{ background: isOldOff ? 'var(--danger-tint)' : 'transparent' }}>
                                     {isOldOff ? (
@@ -6791,7 +7938,7 @@ function RequestsModule({
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                        
+
                         {/* 1. Profile Photo Comparison */}
                         <div style={{ background: hasPhotoChange ? '#f0fdf4' : 'var(--surface)', border: hasPhotoChange ? '1.5px solid #86efac' : '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px' }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
@@ -6806,7 +7953,7 @@ function RequestsModule({
                               <span style={{ fontSize: '11px', color: 'var(--muted)' }}>لم يتم تعديل الصورة</span>
                             )}
                           </div>
-                          
+
                           <div style={{ display: 'flex', alignItems: 'center', gap: '24px', flexWrap: 'wrap' }}>
                             {/* Old Photo */}
                             <div style={{ textAlign: 'center' }}>
@@ -7229,8 +8376,8 @@ function RequestsModule({
                             color: previewModalReq.urgency === 'urgent' ? '#b91c1c' : previewModalReq.urgency === 'high' ? '#c2410c' : '#334155'
                           }}>
                             {previewModalReq.urgency === 'urgent' ? '🔴 عاجل جداً وفوري' :
-                             previewModalReq.urgency === 'high' ? '🟠 أولوية قصوى' :
-                             previewModalReq.urgency === 'medium' ? '🟡 متوسط الأهمية' : '🟢 عادي / روتيني'}
+                              previewModalReq.urgency === 'high' ? '🟠 أولوية قصوى' :
+                                previewModalReq.urgency === 'medium' ? '🟡 متوسط الأهمية' : '🟢 عادي / روتيني'}
                           </span>
                         </div>
                       </div>
@@ -7239,10 +8386,10 @@ function RequestsModule({
                         <span style={{ fontSize: '12px', color: '#6d28d9', fontWeight: 600 }}>⏰ نظام / فترة الوردية:</span>
                         <div style={{ fontWeight: 800, color: '#1e293b', fontSize: '14px', marginTop: '3px' }}>
                           {previewModalReq.shiftPreference === 'morning' ? '🌅 وردية صباحية' :
-                           previewModalReq.shiftPreference === 'evening' ? '🌆 وردية مسائية' :
-                           previewModalReq.shiftPreference === 'night' ? '🌙 وردية ليلية (سهر)' :
-                           previewModalReq.shiftPreference === 'rotational' ? '🔄 ورديات متغيرة (روتيشن)' :
-                           (previewModalReq.shiftPreference || 'مرن / غير محدد')}
+                            previewModalReq.shiftPreference === 'evening' ? '🌆 وردية مسائية' :
+                              previewModalReq.shiftPreference === 'night' ? '🌙 وردية ليلية (سهر)' :
+                                previewModalReq.shiftPreference === 'rotational' ? '🔄 ورديات متغيرة (روتيشن)' :
+                                  (previewModalReq.shiftPreference || 'مرن / غير محدد')}
                         </div>
                       </div>
 
@@ -7299,9 +8446,9 @@ function RequestsModule({
                     const attName = previewModalReq.attachmentName || previewModalReq.fileName || (typeof attData === 'string' && attData.startsWith('data:video/') ? 'فيديو توثيق المخالفة.mp4' : typeof attData === 'string' && attData.startsWith('data:application/pdf') ? 'مستند_التحقيق.pdf' : 'مستند / مرفق رسمي');
                     const attType = previewModalReq.attachmentType || (
                       (typeof attData === 'string' && (attData.startsWith('data:image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(attData) || previewModalReq.photoUrl || previewModalReq.drivePhotoUrl)) ? 'image' :
-                      (typeof attData === 'string' && (attData.startsWith('data:application/pdf') || /\.pdf$/i.test(attData) || /\.pdf$/i.test(attName))) ? 'pdf' :
-                      (typeof attData === 'string' && (attData.startsWith('data:video/') || /\.(mp4|webm|mov|ogg)$/i.test(attData) || previewModalReq.videoUrl)) ? 'video' :
-                      'image'
+                        (typeof attData === 'string' && (attData.startsWith('data:application/pdf') || /\.pdf$/i.test(attData) || /\.pdf$/i.test(attName))) ? 'pdf' :
+                          (typeof attData === 'string' && (attData.startsWith('data:video/') || /\.(mp4|webm|mov|ogg)$/i.test(attData) || previewModalReq.videoUrl)) ? 'video' :
+                            'image'
                     );
 
                     if (!attData) return null;
@@ -7543,6 +8690,7 @@ function RequestsModule({
                   </div>
                 ) : (() => {
                   const isDecided = previewModalReq.status === 'approved' ||
+                    previewModalReq.status === 'modified' ||
                     previewModalReq.adminApproved ||
                     previewModalReq.status === 'paid' ||
                     previewModalReq.status === 'partial' ||
@@ -7552,9 +8700,9 @@ function RequestsModule({
                   if (isDecided) {
                     return (
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        {(previewModalReq.status === 'approved' || previewModalReq.adminApproved) ? (
+                        {(previewModalReq.status === 'approved' || previewModalReq.status === 'modified' || previewModalReq.adminApproved) ? (
                           <span className="approval-status-badge approved" style={{ padding: '8px 18px', fontSize: '13px', fontWeight: 'bold' }}>
-                            🟢 هذا الطلب معتمد وموافق عليه
+                            {previewModalReq.status === 'modified' ? '✏️ هذا الطلب معتمد ومعدّل من الإدارة العليا' : '🟢 هذا الطلب معتمد وموافق عليه'}
                           </span>
                         ) : previewModalReq.status === 'rejected' ? (
                           <span className="approval-status-badge rejected" style={{ padding: '8px 18px', fontSize: '13px', fontWeight: 'bold' }}>
@@ -7594,14 +8742,53 @@ function RequestsModule({
                               mappingEmpId: mappingSelectedEmpId || previewModalReq.suggestedEmployeeId || previewModalReq.employeeId,
                               mappingAction: mappingActionType || 'auto'
                             });
-                          } else if (isLoan && (isEditingLoan || (loanCustomAmount && parseFloat(loanCustomAmount) !== parseFloat(previewModalReq.amount)))) {
+                          } else if (isLoan) {
+                            if (loanCustomDueMonth && isPayrollMonthFrozen(loanCustomDueMonth, state.orgSettings || {})) {
+                              showToast?.(`🔒 دورة شهر (${loanCustomDueMonth}) مجمدة ولا يمكن جدولة السلفة عليها.`);
+                              return;
+                            }
+                            const origReqDate = String(previewModalReq.date || previewModalReq.createdAt || '').slice(0, 10);
+                            const origDue = previewModalReq.dueMonth || previewModalReq.firstInstallmentMonth || previewModalReq.startMonth || (origReqDate ? getPayrollMonthForDate(origReqDate, state.orgSettings || {}) : '');
+                            const amountChanged = Boolean(loanCustomAmount && parseFloat(loanCustomAmount) !== parseFloat(previewModalReq.amount));
+                            const dueChanged = Boolean(loanCustomDueMonth && origDue && loanCustomDueMonth !== origDue);
+                            if (isEditingLoan || amountChanged || dueChanged) {
+                              handleApprove(previewModalReq.id, {
+                                amount: loanCustomAmount || previewModalReq.amount,
+                                loanType: loanCustomType,
+                                installmentsCount: loanCustomMonths,
+                                monthlyDeduction: loanCustomMonthlyDed,
+                                dueMonth: loanCustomDueMonth || origDue,
+                                firstInstallmentMonth: loanCustomType === 'installment' ? (loanCustomDueMonth || origDue) : null,
+                                startMonth: loanCustomDueMonth || origDue,
+                                adminNotes: loanCustomNotes,
+                                isModified: isEditingLoan || amountChanged || dueChanged
+                              });
+                            } else {
+                              handleApprove(previewModalReq.id);
+                            }
+                          } else if (isPermission && isHigherMgmtOrOwner) {
                             handleApprove(previewModalReq.id, {
-                              amount: loanCustomAmount,
-                              loanType: loanCustomType,
-                              installmentsCount: loanCustomMonths,
-                              monthlyDeduction: loanCustomMonthlyDed,
-                              adminNotes: loanCustomNotes,
-                              isModified: true
+                              compensationType: previewPermCompChoice,
+                              hours: previewPermHoursChoice,
+                              syncTimeRange: previewPermSyncTimeRange
+                            });
+                          } else if (isLeave && isHigherMgmtOrOwner) {
+                            handleApprove(previewModalReq.id, {
+                              leaveType: previewLeaveTypeChoice,
+                              startDate: previewLeaveStartChoice,
+                              endDate: previewLeaveEndChoice,
+                              daysCount: previewLeaveDaysChoice
+                            });
+                          } else if (isPlainAdj && isHigherMgmtOrOwner) {
+                            handleApprove(previewModalReq.id, {
+                              isAdjustmentOverride: true,
+                              type: previewAdjKindChoice,
+                              unitType: previewAdjUnitTypeChoice,
+                              unitValue: previewAdjUnitValueChoice,
+                              targetBranchId: previewAdjBranchChoice || null,
+                              date: previewAdjDateChoice,
+                              reason: previewAdjReasonChoice,
+                              adminNotes: previewAdjAdminNoteChoice
                             });
                           } else {
                             handleApprove(previewModalReq.id);
@@ -7612,12 +8799,30 @@ function RequestsModule({
                         {isDevicePunchMapping
                           ? '✓ اعتماد وتطبيق البصمة وربط الماكينة بالموظف'
                           : isLoan && (isEditingLoan || (loanCustomAmount && parseFloat(loanCustomAmount) !== parseFloat(previewModalReq.amount)))
-                          ? `✓ اعتماد السلفة بالمبلغ المعتمد (${loanCustomAmount || previewModalReq.amount} ج.م)`
-                          : isExpense
-                          ? '✓ موافقة واعتماد الفاتورة / المصروف'
-                          : isRecruitmentNeed
-                          ? '✓ موافقة واعتماد طلب احتياج التوظيف'
-                          : '✓ اعتماد وموافقة الطلب فوراً'}
+                            ? `✓ اعتماد السلفة بالمبلغ المعتمد (${loanCustomAmount || previewModalReq.amount} ج.م)`
+                            : isPermission && isHigherMgmtOrOwner
+                              ? `✓ اعتماد الإذن (${previewPermHoursChoice} س · ${previewPermCompChoice === 'unpaid' ? 'غير مدفوع' : 'مدفوع الأجر'})`
+                              : isLeave && isHigherMgmtOrOwner
+                                ? `✓ اعتماد الإجازة (${resolveLeaveTypeInfo(previewLeaveTypeChoice).shortLabel} · ${previewLeaveDaysChoice} يوم)`
+                                : isPlainAdj && isHigherMgmtOrOwner
+                                  ? (() => {
+                                      const calcPrev = computeAdjustmentMonetaryBreakdown({
+                                        emp: empObj,
+                                        employeeId: previewModalReq.employeeId,
+                                        branchId: previewAdjBranchChoice || previewModalReq.branchId,
+                                        date: previewAdjDateChoice || previewModalReq.date,
+                                        unitType: previewAdjUnitTypeChoice,
+                                        unitValue: previewAdjUnitValueChoice,
+                                        explicitAmount: previewAdjUnitTypeChoice === 'fixed' ? previewAdjUnitValueChoice : null,
+                                        state
+                                      });
+                                      return `✓ اعتماد ${previewAdjKindChoice === 'bonus' ? 'المكافأة' : 'الخصم'} (${calcPrev.amount} ج.م)`;
+                                    })()
+                                  : isExpense
+                                  ? '✓ موافقة واعتماد الفاتورة / المصروف'
+                                  : isRecruitmentNeed
+                                    ? '✓ موافقة واعتماد طلب احتياج التوظيف'
+                                    : '✓ اعتماد وموافقة الطلب فوراً'}
                       </button>
                     </div>
                   );

@@ -1,15 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/mobile_permission_service.dart';
 import '../../../data/models/user_model.dart';
+import '../../providers/outstock/outstock_workspace_provider.dart';
+import '../../screens/workspace/workspace_selection_screen.dart';
 import '../permission_gate.dart';
 
-class EnterpriseDrawer extends StatelessWidget {
+class EnterpriseDrawer extends ConsumerWidget {
   final UserModel user;
   final String activeTab;
   final ValueChanged<String> onTabSelected;
   final VoidCallback onLogout;
+  final Map<String, dynamic>? orgSettings;
 
   const EnterpriseDrawer({
     super.key,
@@ -17,11 +22,19 @@ class EnterpriseDrawer extends StatelessWidget {
     required this.activeTab,
     required this.onTabSelected,
     required this.onLogout,
+    this.orgSettings,
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final workspaceState = ref.watch(outstockWorkspaceProvider);
+    final u = user.unifiedAccess;
+    final bool isCustomUnifiedEnabled =
+        u != null &&
+        (u['isEnabled'] == true || u['isEnabled']?.toString() == 'true');
+    final bool canShowWorkspaceSwitcher =
+        isCustomUnifiedEnabled && workspaceState.availableWorkspaces.length > 1;
 
     return Drawer(
       backgroundColor:
@@ -162,6 +175,47 @@ class EnterpriseDrawer extends StatelessWidget {
             child: ListView(
               padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
               children: [
+                if (canShowWorkspaceSwitcher) ...[
+                  _buildSectionHeader(context, 'الأنظمة ومسارات العمل'),
+                  ListTile(
+                    dense: true,
+                    leading: Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: AppColors.primary.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(
+                        Icons.swap_horiz_rounded,
+                        color: AppColors.primary,
+                        size: 20,
+                      ),
+                    ),
+                    title: const Text(
+                      'تبديل مسار العمل / مساحات العمل 🔄',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                        color: AppColors.primary,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'التبديل بين إدارة المشتريات، الصيدلية، وبوابتي الشخصية',
+                      style: TextStyle(fontSize: 10.5),
+                    ),
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const WorkspaceSelectionScreen(
+                            isStandaloneModal: true,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 _buildSectionHeader(context, 'الرئيسية والدوام'),
                 _buildDrawerItem(
                   context,
@@ -372,6 +426,12 @@ class EnterpriseDrawer extends StatelessWidget {
                   'إعدادات التطبيق والمظهر',
                   Icons.settings_rounded,
                 ),
+                _buildDrawerItem(
+                  context,
+                  'check_update',
+                  'فحص تحديثات التطبيق 🔄',
+                  Icons.system_update_alt_rounded,
+                ),
               ],
             ),
           ),
@@ -428,6 +488,23 @@ class EnterpriseDrawer extends StatelessWidget {
     String title,
     IconData icon,
   ) {
+    if (orgSettings != null &&
+        MobilePermissionService.isStealthMode(orgSettings) &&
+        !MobilePermissionService.canAccess(
+          tabId,
+          user: user,
+          orgSettings: orgSettings,
+        )) {
+      return const SizedBox.shrink();
+    }
+
+    final bool isAllowed =
+        orgSettings == null ||
+        MobilePermissionService.canAccess(
+          tabId,
+          user: user,
+          orgSettings: orgSettings,
+        );
     final isSelected = activeTab == tabId;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
@@ -442,7 +519,9 @@ class EnterpriseDrawer extends StatelessWidget {
       leading: Icon(
         icon,
         size: 19,
-        color: isSelected
+        color: !isAllowed
+            ? const Color(0xFF94A3B8)
+            : isSelected
             ? AppColors.primary
             : (isDark ? Colors.grey.shade400 : const Color(0xFF64748B)),
       ),
@@ -451,11 +530,16 @@ class EnterpriseDrawer extends StatelessWidget {
         style: TextStyle(
           fontSize: 12.5,
           fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-          color: isSelected
+          color: !isAllowed
+              ? const Color(0xFF94A3B8)
+              : isSelected
               ? AppColors.primary
               : (isDark ? Colors.white70 : const Color(0xFF334155)),
         ),
       ),
+      trailing: !isAllowed
+          ? const Icon(Icons.lock_rounded, size: 14, color: Color(0xFFEF4444))
+          : null,
       onTap: () => onTabSelected(tabId),
     );
   }

@@ -2328,20 +2328,28 @@ export default function ElectronicKioskView({
                 borderRadius: '12px',
                 fontSize: '0.82rem',
                 fontWeight: 700,
-                background: faceEngineState === 'ready' ? '#ecfdf5' : faceEngineState === 'loading' ? '#fef3c7' : '#f1f5f9',
-                color: faceEngineState === 'ready' ? '#059669' : faceEngineState === 'loading' ? '#b45309' : '#64748b',
-                border: `1px solid ${faceEngineState === 'ready' ? '#a7f3d0' : faceEngineState === 'loading' ? '#fde68a' : '#cbd5e1'}`,
+                background: faceEngineState === 'ready' ? '#ecfdf5' : faceEngineState === 'loading' ? '#fef3c7' : faceEngineState === 'error' ? '#fef2f2' : '#f1f5f9',
+                color: faceEngineState === 'ready' ? '#059669' : faceEngineState === 'loading' ? '#b45309' : faceEngineState === 'error' ? '#dc2626' : '#64748b',
+                border: `1px solid ${faceEngineState === 'ready' ? '#a7f3d0' : faceEngineState === 'loading' ? '#fde68a' : faceEngineState === 'error' ? '#fecaca' : '#cbd5e1'}`,
                 minWidth: faceEngineState === 'loading' ? '180px' : 'auto',
-                boxShadow: faceEngineState === 'ready' ? '0 0 10px rgba(16, 185, 129, 0.15)' : 'none'
+                boxShadow: faceEngineState === 'ready' ? '0 0 10px rgba(16, 185, 129, 0.15)' : 'none',
+                cursor: faceEngineState === 'error' ? 'pointer' : 'default'
               }}
-              title={faceEngineState === 'ready' ? 'محرك التعرف على الوجه جاهز للعمل الفوري بدون أي انتظار' : `جاري تجهيز محرك الذكاء الاصطناعي (${faceEngineProgress}%)`}
+              onClick={() => {
+                if (faceEngineState === 'error') {
+                  setFaceEngineState('loading');
+                  setFaceEngineProgress(10);
+                  getFaceEngineModule().then(m => m.preWarmFaceModels?.()).catch(() => { });
+                }
+              }}
+              title={faceEngineState === 'ready' ? 'محرك التعرف على الوجه جاهز للعمل الفوري بدون أي انتظار' : faceEngineState === 'error' ? 'انقر لإعادة محاولة إقلاع محرك الذكاء الاصطناعي بوضع الأمان السريع' : `جاري تجهيز محرك الذكاء الاصطناعي (${faceEngineProgress}%)`}
             >
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <span style={{
                   width: '7px',
                   height: '7px',
                   borderRadius: '50%',
-                  backgroundColor: faceEngineState === 'ready' ? '#10b981' : faceEngineState === 'loading' ? '#f59e0b' : '#94a3b8',
+                  backgroundColor: faceEngineState === 'ready' ? '#10b981' : faceEngineState === 'loading' ? '#f59e0b' : faceEngineState === 'error' ? '#ef4444' : '#94a3b8',
                   display: 'inline-block',
                   boxShadow: faceEngineState === 'ready' ? '0 0 6px #10b981' : 'none'
                 }} />
@@ -2349,8 +2357,10 @@ export default function ElectronicKioskView({
                   {faceEngineState === 'ready'
                     ? '⚡ المحرك: جاهز فورياً (100%)'
                     : faceEngineState === 'loading'
-                    ? `⏳ جاري تجهيز المحرك... (${faceEngineProgress}%)`
-                    : 'محرك البصمة'}
+                      ? `⏳ جاري تجهيز المحرك... (${faceEngineProgress}%)`
+                      : faceEngineState === 'error'
+                        ? '⚠️ تعذر المحرك (انقر للمحاولة)'
+                        : 'محرك البصمة'}
                 </span>
               </div>
               {faceEngineState === 'loading' && (

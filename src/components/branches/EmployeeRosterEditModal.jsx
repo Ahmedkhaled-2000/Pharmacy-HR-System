@@ -5,20 +5,60 @@ import { DAYS_OF_WEEK, formatTime12H, formatShiftRange12H } from './BranchMonthl
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
 import { getRealTodayStr } from '../../utils/timeEngine';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
-import { getEmployeeDaySchedule, getResolvedEmployeeRoster, projectRosterToMonth, splitUnifiedRosterForBranches, checkShiftsOverlap, getDayShiftsList, checkAnyShiftsOverlap } from '../../utils/rosterEngine';
+import {
+  getEmployeeDaySchedule,
+  getResolvedEmployeeRoster,
+  projectRosterToMonth,
+  splitUnifiedRosterForBranches,
+  checkShiftsOverlap,
+  getDayShiftsList,
+  checkAnyShiftsOverlap,
+  isNoShiftDayItem,
+  isOffDayItem,
+  resolveDayItemType,
+  buildNonWorkingDayItem
+} from '../../utils/rosterEngine';
+
+function getDayTypeSelectStyles(dayType) {
+  if (dayType === 'no_shift') {
+    return {
+      border: '#94a3b8',
+      background: '#f1f5f9',
+      color: '#334155',
+      rowBg: '#f8fafc',
+      icon: '⏸️'
+    };
+  }
+  if (dayType === 'off') {
+    return {
+      border: '#fde68a',
+      background: '#fefce8',
+      color: '#92400e',
+      rowBg: '#fefce8',
+      icon: '🏖️'
+    };
+  }
+  return {
+    border: 'var(--border)',
+    background: '#fff',
+    color: 'var(--text)',
+    rowBg: 'transparent',
+    icon: '🟢'
+  };
+}
 import { getActiveSecondment, isEmployeeInBranchWithSecondment } from '../../utils/secondmentEngine';
 import { reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
 import { apiSaveSettingsSlice, apiSaveRosterAtomic, apiSubmitRequestAtomic } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
 
 const DEFAULT_SCHEDULE = {
-  'السبت': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الأحد': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الاثنين': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الثلاثاء': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الأربعاء': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الخميس': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الجمعة': { type: 'off', isOff: true, start: '', end: '', hours: 0 }
+  'السبت': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 },
+  'الأحد': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 },
+  'الاثنين': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 },
+  'الثلاثاء': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 },
+  'الأربعاء': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 },
+  'الخميس': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 },
+  'الجمعة': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 }
 };
 
 export default function EmployeeRosterEditModal({
@@ -198,6 +238,7 @@ export default function EmployeeRosterEditModal({
     if (isMultiBranchEmp) {
       const unifiedApproved = (state?.rosters || []).find(
         (r) =>
+          !r.isFallback &&
           (String(r.employeeId) === String(targetEmp.id) || (targetEmp.code && String(r.employeeCode) === String(targetEmp.code))) &&
           (r.month === selectedMonth || !r.month) &&
           (r.isUnifiedMaster || r.id?.includes('unified')) &&
@@ -208,17 +249,18 @@ export default function EmployeeRosterEditModal({
 
       // استرجاع الجدول الموحد الكامل بدون تقييد بفرع محدد
       const resolvedMaster = getResolvedEmployeeRoster(targetEmp, null, state, selectedMonth);
-      if (resolvedMaster && resolvedMaster.schedule && typeof resolvedMaster.schedule === 'object' && Object.keys(resolvedMaster.schedule).length > 0) {
+      if (resolvedMaster && !resolvedMaster.isFallback && resolvedMaster.schedule && typeof resolvedMaster.schedule === 'object' && Object.keys(resolvedMaster.schedule).length > 0) {
         return resolvedMaster;
       }
     }
 
     const resolved = getResolvedEmployeeRoster(targetEmp, targetEmp.branchId || branchId, state, selectedMonth);
-    if (resolved && resolved.schedule && typeof resolved.schedule === 'object' && Object.keys(resolved.schedule).length > 0) {
+    if (resolved && !resolved.isFallback && resolved.schedule && typeof resolved.schedule === 'object' && Object.keys(resolved.schedule).length > 0) {
       return resolved;
     }
     return (state?.rosters || []).find(
       (r) =>
+        !r.isFallback &&
         (String(r.employeeId) === String(targetEmp.id) || (targetEmp.code && String(r.employeeCode) === String(targetEmp.code))) &&
         (r.month === selectedMonth || !r.month) &&
         (String(r.branchId || '') === String(targetEmp.branchId || branchId || '') || !r.branchId)
@@ -488,51 +530,56 @@ export default function EmployeeRosterEditModal({
     });
   };
 
+  const buildToggledDayConfig = (cur, newType, targetDefBranchId, shiftIdPrefix) => {
+    if (newType === 'no_shift') {
+      return buildNonWorkingDayItem('no_shift', cur);
+    }
+    if (newType === 'off') {
+      return {
+        ...cur,
+        type: 'off',
+        isOff: true,
+        isNoShift: false,
+        hours: 0,
+        start: '',
+        end: '',
+        hasSecondShift: false,
+        secondShift: null
+      };
+    }
+    const existingShifts = getDayShiftsList(cur);
+    const bObj = allBranches.find(b => String(b.id) === String(targetDefBranchId));
+    const initShifts = existingShifts.length > 0 ? existingShifts : [{
+      id: `${shiftIdPrefix}_1`,
+      shiftIndex: 1,
+      branchId: String(targetDefBranchId),
+      branchName: bObj?.name || branchName || '',
+      start: cur.start || '08:00',
+      end: cur.end || '16:00',
+      hours: calculateShiftHours(cur.start || '08:00', cur.end || '16:00')
+    }];
+    const totalHours = initShifts.reduce((acc, s) => acc + (Number(s.hours) || 0), 0);
+    return {
+      ...cur,
+      type: 'shift',
+      isOff: false,
+      isNoShift: false,
+      shifts: initShifts,
+      start: initShifts[0]?.start || '08:00',
+      end: initShifts[0]?.end || '16:00',
+      hours: Math.round(totalHours * 10) / 10,
+      branchId: initShifts[0]?.branchId || targetDefBranchId,
+      branchName: initShifts[0]?.branchName || (bObj ? bObj.name : ''),
+      hasSecondShift: initShifts.length > 1,
+      secondShift: initShifts[1] ? { ...initShifts[1] } : null
+    };
+  };
+
   const handleToggleWeeklyDayType = (dayLabel, newType) => {
-    const isOff = newType === 'off';
     let nextDayConfig = null;
     setScheduleInputs((prev) => {
       const cur = prev[dayLabel] || {};
-      let updated;
-      if (isOff) {
-        updated = {
-          ...cur,
-          type: 'off',
-          isOff: true,
-          hours: 0,
-          start: '',
-          end: '',
-          hasSecondShift: false,
-          secondShift: null
-        };
-      } else {
-        const existingShifts = getDayShiftsList(cur);
-        const defBId = defaultBranchId;
-        const bObj = allBranches.find(b => String(b.id) === String(defBId));
-        const initShifts = existingShifts.length > 0 ? existingShifts : [{
-          id: `weekly_shift_${dayLabel}_1`,
-          shiftIndex: 1,
-          branchId: String(defBId),
-          branchName: bObj?.name || branchName || '',
-          start: cur.start || '08:00',
-          end: cur.end || '16:00',
-          hours: calculateShiftHours(cur.start || '08:00', cur.end || '16:00')
-        }];
-        const totalHours = initShifts.reduce((acc, s) => acc + (Number(s.hours) || 0), 0);
-        updated = {
-          ...cur,
-          type: 'shift',
-          isOff: false,
-          shifts: initShifts,
-          start: initShifts[0]?.start || '08:00',
-          end: initShifts[0]?.end || '16:00',
-          hours: Math.round(totalHours * 10) / 10,
-          branchId: initShifts[0]?.branchId || defBId,
-          branchName: initShifts[0]?.branchName || (bObj ? bObj.name : ''),
-          hasSecondShift: initShifts.length > 1,
-          secondShift: initShifts[1] ? { ...initShifts[1] } : null
-        };
-      }
+      const updated = buildToggledDayConfig(cur, newType, defaultBranchId, `weekly_shift_${dayLabel}`);
       nextDayConfig = updated;
       return { ...prev, [dayLabel]: updated };
     });
@@ -682,8 +729,8 @@ export default function EmployeeRosterEditModal({
           if (!isMultiBranchEmp) {
             sList = sList.filter(s => !s.branchId || String(s.branchId) === String(defBId));
           }
-          const isDayOff = prev[day.dateStr].type === 'off' || prev[day.dateStr].isOff === true;
-          const cleanHours = isDayOff ? 0 : (!isMultiBranchEmp ? (calculateShiftHours(prev[day.dateStr].start, prev[day.dateStr].end) || 8) : (Number(prev[day.dateStr].hours) || 8));
+          const isNonWorking = isOffDayItem(prev[day.dateStr]) || isNoShiftDayItem(prev[day.dateStr]);
+          const cleanHours = isNonWorking ? 0 : (!isMultiBranchEmp ? (calculateShiftHours(prev[day.dateStr].start, prev[day.dateStr].end) || 8) : (Number(prev[day.dateStr].hours) || 8));
           updated[day.dateStr] = {
             branchId: prev[day.dateStr].branchId || defBId,
             branchName: prev[day.dateStr].branchName || defBName,
@@ -705,8 +752,8 @@ export default function EmployeeRosterEditModal({
           if (!isMultiBranchEmp) {
             sList = sList.filter(s => !s.branchId || String(s.branchId) === String(defBId));
           }
-          const isDayOff = rawItem.type === 'off' || rawItem.isOff === true;
-          const cleanHours = isDayOff ? 0 : (!isMultiBranchEmp ? (calculateShiftHours(rawItem.start, rawItem.end) || 8) : (Number(rawItem.hours) || 8));
+          const isNonWorking = isOffDayItem(rawItem) || isNoShiftDayItem(rawItem);
+          const cleanHours = isNonWorking ? 0 : (!isMultiBranchEmp ? (calculateShiftHours(rawItem.start, rawItem.end) || 8) : (Number(rawItem.hours) || 8));
           updated[day.dateStr] = {
             branchId: rawItem.branchId || defBId,
             branchName: rawItem.branchName || (bObj ? bObj.name : defBName),
@@ -732,25 +779,16 @@ export default function EmployeeRosterEditModal({
               shifts: sList
             };
           } else {
-            const isFri = day.dayLabel === 'الجمعة';
-            const initShifts = isFri ? [] : [{
-              id: `shift_${day.dateStr}_1`,
-              shiftIndex: 1,
-              branchId: String(defBId),
-              branchName: defBName,
-              start: '08:00',
-              end: '16:00',
-              hours: 8
-            }];
             updated[day.dateStr] = {
-              type: isFri ? 'off' : 'shift',
-              isOff: isFri,
-              start: isFri ? '' : '08:00',
-              end: isFri ? '' : '16:00',
-              hours: isFri ? 0 : 8,
-              branchId: defBId,
-              branchName: defBName,
-              shifts: initShifts
+              type: 'no_shift',
+              isNoShift: true,
+              isOff: false,
+              start: '',
+              end: '',
+              hours: 0,
+              shifts: [],
+              branchId: String(defBId),
+              branchName: defBName
             };
           }
         }
@@ -921,54 +959,14 @@ export default function EmployeeRosterEditModal({
   };
 
   const handleToggleDayType = (dateStr, newType) => {
-    const isOff = newType === 'off';
     setMonthlyDaysSchedule((prev) => {
       const cur = prev[dateStr] || {};
-      if (isOff) {
-        return {
-          ...prev,
-          [dateStr]: {
-            ...cur,
-            type: 'off',
-            isOff: true,
-            hours: 0,
-            start: '',
-            end: '',
-            hasSecondShift: false,
-            secondShift: null
-          }
-        };
-      } else {
-        const existingShifts = getDayShiftsList(cur);
-        const defBId = activeBranchTab !== 'all' ? activeBranchTab : (cur.branchId || defaultBranchId);
-        const bObj = allBranches.find(b => String(b.id) === String(defBId));
-        const initShifts = existingShifts.length > 0 ? existingShifts : [{
-          id: `shift_${Date.now()}_1`,
-          shiftIndex: 1,
-          branchId: String(defBId),
-          branchName: bObj?.name || branchName || '',
-          start: cur.start || '08:00',
-          end: cur.end || '16:00',
-          hours: calculateShiftHours(cur.start || '08:00', cur.end || '16:00')
-        }];
-        const totalHours = initShifts.reduce((acc, s) => acc + (Number(s.hours) || 0), 0);
-        return {
-          ...prev,
-          [dateStr]: {
-            ...cur,
-            type: 'shift',
-            isOff: false,
-            shifts: initShifts,
-            start: initShifts[0]?.start || '08:00',
-            end: initShifts[0]?.end || '16:00',
-            hours: Math.round(totalHours * 10) / 10,
-            branchId: initShifts[0]?.branchId || defBId,
-            branchName: initShifts[0]?.branchName || (bObj ? bObj.name : ''),
-            hasSecondShift: initShifts.length > 1,
-            secondShift: initShifts[1] ? { ...initShifts[1] } : null
-          }
-        };
-      }
+      const defBId = activeBranchTab !== 'all' ? activeBranchTab : (cur.branchId || defaultBranchId);
+      const updated = buildToggledDayConfig(cur, newType, defBId, `shift_${Date.now()}`);
+      return {
+        ...prev,
+        [dateStr]: updated
+      };
     });
   };
 
@@ -1115,7 +1113,9 @@ export default function EmployeeRosterEditModal({
           ? { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: targetB.id, branchName: targetB.name, shifts: [] }
           : { type: 'shift', isOff: false, start: '08:00', end: '16:00', hours: 8, branchId: targetB.id, branchName: targetB.name, shifts: [s1] };
       } else if (presetType === 'all_off') {
-        updated[day.dateStr] = { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] };
+        updated[day.dateStr] = { type: 'off', isOff: true, isNoShift: false, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] };
+      } else if (presetType === 'all_no_shift') {
+        updated[day.dateStr] = buildNonWorkingDayItem('no_shift', { branchId: b1.id, branchName: b1.name });
       }
     });
     setMonthlyDaysSchedule(updated);
@@ -1203,7 +1203,9 @@ export default function EmployeeRosterEditModal({
           ? { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: targetB.id, branchName: targetB.name, shifts: [] }
           : { type: 'shift', isOff: false, start: '08:00', end: '16:00', hours: 8, branchId: targetB.id, branchName: targetB.name, shifts: [s1] };
       } else if (presetType === 'all_off') {
-        newInputs[d.label] = { type: 'off', isOff: true, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] };
+        newInputs[d.label] = { type: 'off', isOff: true, isNoShift: false, start: '', end: '', hours: 0, branchId: b1.id, branchName: b1.name, shifts: [] };
+      } else if (presetType === 'all_no_shift') {
+        newInputs[d.label] = buildNonWorkingDayItem('no_shift', { branchId: b1.id, branchName: b1.name });
       }
     });
     setScheduleInputs(newInputs);
@@ -1221,6 +1223,7 @@ export default function EmployeeRosterEditModal({
             ...cur,
             type: pattern.type,
             isOff: pattern.isOff,
+            isNoShift: Boolean(pattern.isNoShift),
             shifts: sList,
             start: pattern.start,
             end: pattern.end,
@@ -1254,7 +1257,7 @@ export default function EmployeeRosterEditModal({
       cycleDays.forEach((day) => {
         if (day.isPreHire) return;
         const cur = updated[day.dateStr] || { type: 'shift', isOff: false, branchId: defaultBranchId };
-        if (cur.type === 'off' || cur.isOff) return;
+        if (isOffDayItem(cur) || isNoShiftDayItem(cur)) return;
 
         let curShifts = [...getShiftsForDay(cur)];
         if (isTargetAll) {
@@ -1323,7 +1326,7 @@ export default function EmployeeRosterEditModal({
       const updated = { ...prev };
       DAYS_OF_WEEK.forEach((d) => {
         const cur = updated[d.label] || { type: 'shift', isOff: false, branchId: defaultBranchId };
-        if (cur.type === 'off' || cur.isOff) return;
+        if (isOffDayItem(cur) || isNoShiftDayItem(cur)) return;
 
         let curShifts = [...getShiftsForDay(cur)];
         if (isTargetAll) {
@@ -1457,11 +1460,14 @@ export default function EmployeeRosterEditModal({
     let totalMonthHours = 0;
     let workDaysCount = 0;
     let offDaysCount = 0;
+    let noShiftDaysCount = 0;
     let multiShiftsCount = 0;
 
     cycleDays.forEach((day) => {
       const conf = monthlyDaysSchedule[day.dateStr];
-      if (!conf || conf.type === 'off' || conf.isOff === true) {
+      if (!conf || isNoShiftDayItem(conf)) {
+        noShiftDaysCount++;
+      } else if (isOffDayItem(conf)) {
         offDaysCount++;
       } else {
         workDaysCount++;
@@ -1489,6 +1495,7 @@ export default function EmployeeRosterEditModal({
       totalMonthHours: Math.round(totalMonthHours * 10) / 10,
       workDaysCount,
       offDaysCount,
+      noShiftDaysCount,
       dualShiftsCount: multiShiftsCount,
       totalDays: cycleDays.length
     };
@@ -1510,7 +1517,7 @@ export default function EmployeeRosterEditModal({
 
     cycleDays.forEach((day) => {
       const conf = monthlyDaysSchedule[day.dateStr];
-      if (conf && conf.type !== 'off' && !conf.isOff) {
+      if (conf && !isOffDayItem(conf) && !isNoShiftDayItem(conf)) {
         const shifts = getDayShiftsList(conf);
         shifts.forEach((s) => {
           const bId = String(s.branchId || defaultBranchId);
@@ -1534,16 +1541,55 @@ export default function EmployeeRosterEditModal({
     return Object.values(map);
   }, [isMultiBranchEmp, availableBranchesForEmp, cycleDays, monthlyDaysSchedule, defaultBranchId, allBranches]);
 
+  // ⚠️ تنبيه استرشادي غير مانع لمقارنة ساعات الورديات المجدولة بساعات ملف الموظف لكل فرع
+  const profileHoursMismatchWarnings = useMemo(() => {
+    if (!targetEmp) return [];
+    const branchDetailsPool = [
+      ...(Array.isArray(targetEmp.branchesDetails) ? targetEmp.branchesDetails : []),
+      ...(Array.isArray(targetEmp.archivedBranchesDetails) ? targetEmp.archivedBranchesDetails : [])
+    ];
+    const resolveBranchProfHours = (bId) => {
+      const matched = bId ? branchDetailsPool.find((bd) => bd && String(bd.branchId || bd.id) === String(bId)) : null;
+      return parseFloat(matched?.workHoursPerDay || targetEmp.workHoursPerDay || targetEmp.workHours || 8) || 8;
+    };
+    const byBranch = new Map();
+    const items = activeTabMode === 'monthly_calendar'
+      ? cycleDays.filter((d) => !d.isPreHire).map((d) => monthlyDaysSchedule[d.dateStr])
+      : DAYS_OF_WEEK.map((d) => scheduleInputs[d.label]);
+
+    items.forEach((conf) => {
+      if (!conf || isOffDayItem(conf) || isNoShiftDayItem(conf)) return;
+      const shifts = getDayShiftsList(conf);
+      shifts.forEach((s) => {
+        const bId = String(s.branchId || conf.branchId || defaultBranchId || '');
+        const profH = resolveBranchProfHours(bId);
+        const shiftH = s.start && s.end ? calculateShiftHours(s.start, s.end) : (parseFloat(s.hours) || 0);
+        if (shiftH > 0 && Math.abs(shiftH - profH) >= 0.25) {
+          const bName = allBranches.find((b) => String(b.id) === bId)?.name || s.branchName || branchName || 'الفرع';
+          const existing = byBranch.get(bId) || { branchId: bId, branchName: bName, profileHours: profH, mismatchDaysCount: 0, sampleScheduledHours: shiftH };
+          existing.mismatchDaysCount += 1;
+          existing.sampleScheduledHours = shiftH;
+          byBranch.set(bId, existing);
+        }
+      });
+    });
+
+    return Array.from(byBranch.values());
+  }, [targetEmp, activeTabMode, cycleDays, monthlyDaysSchedule, scheduleInputs, defaultBranchId, allBranches, branchName]);
+
   // إحصائيات الجدول الأسبوعي المعد
   const stats = useMemo(() => {
     let totalWeeklyHours = 0;
     let workDaysCount = 0;
     let offDaysCount = 0;
+    let noShiftDaysCount = 0;
     let multiShiftsCount = 0;
 
     DAYS_OF_WEEK.forEach((d) => {
       const conf = scheduleInputs[d.label];
-      if (!conf || conf.type === 'off' || conf.isOff === true) {
+      if (!conf || isNoShiftDayItem(conf)) {
+        noShiftDaysCount++;
+      } else if (isOffDayItem(conf)) {
         offDaysCount++;
       } else {
         workDaysCount++;
@@ -1557,7 +1603,7 @@ export default function EmployeeRosterEditModal({
       }
     });
 
-    return { totalWeeklyHours: Math.round(totalWeeklyHours * 10) / 10, workDaysCount, offDaysCount, dualShiftsCount: multiShiftsCount };
+    return { totalWeeklyHours: Math.round(totalWeeklyHours * 10) / 10, workDaysCount, offDaysCount, noShiftDaysCount, dualShiftsCount: multiShiftsCount };
   }, [scheduleInputs]);
 
   // ── 🌟 المعاينة الذكية اللحظية لأثر تعديل الجدول على الجزاءات والتأخيرات ──
@@ -1616,12 +1662,15 @@ export default function EmployeeRosterEditModal({
           const matchingDays = cycleDays.filter((cd) => cd.dayLabel === dayLabel);
           if (matchingDays.length > 0) {
             let offCount = 0;
+            let noShiftCount = 0;
             let shiftCount = 0;
             let sampleShift = null;
             matchingDays.forEach((cd) => {
               const conf = monthlyDaysSchedule[cd.dateStr];
               if (conf) {
-                if (conf.type === 'off' || conf.isOff === true) {
+                if (isNoShiftDayItem(conf)) {
+                  noShiftCount++;
+                } else if (isOffDayItem(conf)) {
                   offCount++;
                 } else {
                   shiftCount++;
@@ -1629,12 +1678,15 @@ export default function EmployeeRosterEditModal({
                 }
               }
             });
-            if (offCount > shiftCount) {
-              syncedWeeklyInputs[dayLabel] = { type: 'off', isOff: true, start: '', end: '', hours: 0 };
-            } else if (shiftCount >= offCount && sampleShift) {
+            if (noShiftCount > shiftCount && noShiftCount >= offCount) {
+              syncedWeeklyInputs[dayLabel] = buildNonWorkingDayItem('no_shift');
+            } else if (offCount > shiftCount) {
+              syncedWeeklyInputs[dayLabel] = { type: 'off', isOff: true, isNoShift: false, start: '', end: '', hours: 0 };
+            } else if (shiftCount >= (offCount + noShiftCount) && sampleShift) {
               syncedWeeklyInputs[dayLabel] = {
                 type: 'shift',
                 isOff: false,
+                isNoShift: false,
                 start: sampleShift.start || '08:00',
                 end: sampleShift.end || '16:00',
                 hours: sampleShift.hours !== undefined ? sampleShift.hours : 8,
@@ -1674,7 +1726,7 @@ export default function EmployeeRosterEditModal({
       // ضمان تطبيع مصفوفة الورديات shifts والمرايا الرجعية لكافة أيام الشهر والنمط الأسبوعي
       Object.keys(safeInputs).forEach((k) => {
         const item = safeInputs[k];
-        if (item && !item.isPreHire && item.type !== 'off' && !item.isOff) {
+        if (item && !item.isPreHire && !isOffDayItem(item) && !isNoShiftDayItem(item)) {
           let sList = getDayShiftsList(item);
           if (!isMultiBranchEmp) {
             sList = sList.filter(s => !s.branchId || String(s.branchId) === String(defaultBranchId));
@@ -2403,6 +2455,44 @@ export default function EmployeeRosterEditModal({
               </div>
             )}
 
+            {/* ── تنبيه استرشادي غير مانع لمقارنة ساعات الجدول بساعات ملف الموظف ── */}
+            {profileHoursMismatchWarnings.length > 0 && (
+              <div
+                style={{
+                  background: '#fffbeb',
+                  border: '1.5px solid #f59e0b',
+                  borderRadius: '10px',
+                  padding: '10px 14px',
+                  marginBottom: '12px',
+                  fontSize: '12.5px',
+                  color: '#92400e',
+                  lineHeight: 1.65
+                }}
+              >
+                <div style={{ fontWeight: 900, marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span>⚠️</span>
+                  <span>تنبيه استرشادي: اختلاف بين ساعات الجدول الشهري وساعات ملف الموظف (لا يمنع الحفظ أو الاعتماد)</span>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                  {profileHoursMismatchWarnings.map((w) => (
+                    <span
+                      key={w.branchId}
+                      style={{
+                        background: '#fef3c7',
+                        border: '1px solid #fcd34d',
+                        borderRadius: '8px',
+                        padding: '3px 10px',
+                        fontWeight: 800,
+                        fontSize: '12px'
+                      }}
+                    >
+                      🏢 {w.branchName}: ساعات الملف ({w.profileHours} س) مقابل المجدول ({w.sampleScheduledHours} س في {w.mismatchDaysCount} {activeTabMode === 'monthly_calendar' ? 'يوم' : 'أيام أسبوعية'})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* ── أزرار تبديل العرض: التقويم الشهري التفاعلي الكامل vs النمط الأسبوعي ── */}
             <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', borderBottom: '1.5px solid var(--border)', paddingBottom: '10px', flexWrap: 'wrap' }}>
               <button
@@ -2634,6 +2724,15 @@ export default function EmployeeRosterEditModal({
                     >
                       🧹 راحة للكل
                     </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => applyMonthlyPreset('all_no_shift')}
+                      style={{ fontSize: '11px', padding: '4px 10px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '6px', fontWeight: 700 }}
+                      title="تعيين كافة أيام الشهر كـ ليس له وردية (بدون ساعات مدفوعة وبدون غياب)"
+                    >
+                      ⏸️ ليس له وردية للكل
+                    </button>
                   </div>
                 </div>
 
@@ -2660,6 +2759,14 @@ export default function EmployeeRosterEditModal({
                     <div>
                       <div style={{ fontSize: '10.5px', color: '#854d0e', fontWeight: 700 }}>أيام الراحة بالشهر</div>
                       <div style={{ fontSize: '15px', fontWeight: 900, color: '#a16207' }}>{monthlyStats.offDaysCount} يوم</div>
+                    </div>
+                  </div>
+
+                  <div style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '8px 12px', borderRadius: '10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '18px' }}>⏸️</span>
+                    <div>
+                      <div style={{ fontSize: '10.5px', color: '#334155', fontWeight: 700 }}>أيام بدون وردية</div>
+                      <div style={{ fontSize: '15px', fontWeight: 900, color: '#475569' }}>{monthlyStats.noShiftDaysCount} يوم</div>
                     </div>
                   </div>
 
@@ -2831,8 +2938,12 @@ export default function EmployeeRosterEditModal({
                           );
                         }
 
-                        const conf = monthlyDaysSchedule[day.dateStr] || { type: 'shift', start: '08:00', end: '16:00', hours: 8, branchId: defaultBranchId };
-                        const isOff = conf.type === 'off' || conf.isOff === true;
+                        const conf = monthlyDaysSchedule[day.dateStr] || { ...DEFAULT_SCHEDULE[day.dayLabel], branchId: defaultBranchId };
+                        const dayType = resolveDayItemType(conf);
+                        const isOff = dayType === 'off';
+                        const isNoShift = dayType === 'no_shift';
+                        const isNonWork = isOff || isNoShift;
+                        const dtStyle = getDayTypeSelectStyles(dayType);
                         const isFri = day.dayLabel === 'الجمعة';
                         const dayShifts = getDayShiftsList(conf);
                         const hasOverlap = checkAnyShiftsOverlap(dayShifts);
@@ -2842,9 +2953,9 @@ export default function EmployeeRosterEditModal({
                           <tr
                             key={day.dateStr}
                             style={{
-                              background: isOff ? (isFri ? '#fffbeb' : '#fefce8') : (!hasShiftInActiveBranch ? '#f8fafc' : isFri ? '#fafafa' : 'transparent'),
+                              background: isNoShift ? '#f8fafc' : isOff ? (isFri ? '#fffbeb' : '#fefce8') : (!hasShiftInActiveBranch ? '#f8fafc' : isFri ? '#fafafa' : 'transparent'),
                               borderBottom: '1px solid var(--border)',
-                              opacity: (!hasShiftInActiveBranch && activeBranchTab !== 'all') ? 0.75 : 1
+                              opacity: (!hasShiftInActiveBranch && activeBranchTab !== 'all' && !isNonWork) ? 0.75 : 1
                             }}
                           >
                             <td style={{ fontWeight: 800, padding: '7px 6px', direction: 'ltr', textAlign: 'center', boxSizing: 'border-box' }}>
@@ -2854,36 +2965,40 @@ export default function EmployeeRosterEditModal({
                             </td>
 
                             <td style={{ fontWeight: 800, padding: '7px 6px', textAlign: 'center', boxSizing: 'border-box' }}>
-                              <span style={{ color: isFri ? '#b45309' : isOff ? '#854d0e' : 'var(--text)', fontSize: '12px', fontWeight: 800 }}>
+                              <span style={{ color: isNoShift ? '#475569' : isFri ? '#b45309' : isOff ? '#854d0e' : 'var(--text)', fontSize: '12px', fontWeight: 800 }}>
                                 {day.dayLabel || arabicWeekday(day.dateStr)}
                               </span>
                               {isOff && <span style={{ marginRight: '3px', fontSize: '11px' }}>🏖️</span>}
+                              {isNoShift && <span style={{ marginRight: '3px', fontSize: '11px' }}>⏸️</span>}
                             </td>
 
                             <td style={{ padding: '6px 6px', textAlign: 'center', boxSizing: 'border-box' }}>
                               <select
-                                value={isOff ? 'off' : 'shift'}
+                                value={dayType}
                                 onChange={(e) => handleToggleDayType(day.dateStr, e.target.value)}
                                 style={{
                                   width: '100%',
                                   boxSizing: 'border-box',
                                   padding: '5px 6px',
                                   borderRadius: '6px',
-                                  border: `1.5px solid ${isOff ? '#fde68a' : 'var(--border)'}`,
-                                  background: isOff ? '#fefce8' : '#fff',
+                                  border: `1.5px solid ${dtStyle.border}`,
+                                  background: dtStyle.background,
                                   fontWeight: 700,
                                   fontSize: '11.5px',
-                                  color: isOff ? '#92400e' : 'var(--text)'
+                                  color: dtStyle.color
                                 }}
                               >
                                 <option value="shift">🟢 وردية</option>
                                 <option value="off">🏖️ راحة</option>
+                                <option value="no_shift">⏸️ ليس له وردية</option>
                               </select>
                             </td>
 
                             {isMultiBranchEmp ? (
                               <td style={{ padding: '6px 8px', boxSizing: 'border-box' }}>
-                                {isOff ? (
+                                {isNoShift ? (
+                                  <span style={{ color: '#475569', fontSize: '11.5px', fontWeight: 700 }}>— ليس له وردية (⏸️ لا ساعات مدفوعة ولا غياب)</span>
+                                ) : isOff ? (
                                   <span style={{ color: '#b45309', fontSize: '11.5px', fontWeight: 700 }}>— يوم راحة أسبوعية (🏖️)</span>
                                 ) : (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
@@ -3050,14 +3165,16 @@ export default function EmployeeRosterEditModal({
                             ) : (
                               <>
                                 <td style={{ padding: '6px 6px', textAlign: 'center', boxSizing: 'border-box' }}>
-                                  {isOff ? (
+                                  {isNoShift ? (
+                                    <span style={{ color: '#64748b', fontSize: '11px' }}>— بدون وردية</span>
+                                  ) : isOff ? (
                                     <span style={{ color: 'var(--muted)', fontSize: '11px' }}>— راحة</span>
                                   ) : (
                                     <input
                                       type="time"
                                       value={conf.start || '08:00'}
                                       onChange={(e) => handleUpdateDayShift(day.dateStr, 0, 'start', e.target.value)}
-                                      required={!isOff}
+                                      required={!isNonWork}
                                       style={{
                                         padding: '5px 6px',
                                         borderRadius: '6px',
@@ -3073,14 +3190,16 @@ export default function EmployeeRosterEditModal({
                                 </td>
 
                                 <td style={{ padding: '6px 6px', textAlign: 'center', boxSizing: 'border-box' }}>
-                                  {isOff ? (
+                                  {isNoShift ? (
+                                    <span style={{ color: '#64748b', fontSize: '11px' }}>— بدون وردية</span>
+                                  ) : isOff ? (
                                     <span style={{ color: 'var(--muted)', fontSize: '11px' }}>— راحة</span>
                                   ) : (
                                     <input
                                       type="time"
                                       value={conf.end || '16:00'}
                                       onChange={(e) => handleUpdateDayShift(day.dateStr, 0, 'end', e.target.value)}
-                                      required={!isOff}
+                                      required={!isNonWork}
                                       style={{
                                         padding: '5px 6px',
                                         borderRadius: '6px',
@@ -3098,8 +3217,8 @@ export default function EmployeeRosterEditModal({
                             )}
 
                             <td style={{ textAlign: 'center', fontWeight: 800, padding: '6px 4px', boxSizing: 'border-box' }}>
-                              {isOff ? (
-                                <span style={{ color: '#b45309', fontSize: '11px' }}>0 س</span>
+                              {isNonWork ? (
+                                <span style={{ color: isNoShift ? '#64748b' : '#b45309', fontSize: '11px' }}>0 س</span>
                               ) : (
                                 (() => {
                                   const displayRowHours = !isMultiBranchEmp
@@ -3186,6 +3305,15 @@ export default function EmployeeRosterEditModal({
                     >
                       🧹 تفريغ (راحة للكل)
                     </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => applyPreset('all_no_shift')}
+                      style={{ fontSize: '11.5px', padding: '4px 10px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '6px', fontWeight: 700 }}
+                      title="تعيين كافة الأيام كـ ليس له وردية"
+                    >
+                      ⏸️ ليس له وردية للكل
+                    </button>
                   </div>
                 </div>
 
@@ -3216,8 +3344,12 @@ export default function EmployeeRosterEditModal({
                     </thead>
                     <tbody>
                       {DAYS_OF_WEEK.map((d) => {
-                        const conf = scheduleInputs[d.label] || { type: 'shift', start: '08:00', end: '16:00', hours: 8 };
-                        const isOff = conf.type === 'off' || conf.isOff === true;
+                        const conf = scheduleInputs[d.label] || DEFAULT_SCHEDULE[d.label];
+                        const dayType = resolveDayItemType(conf);
+                        const isOff = dayType === 'off';
+                        const isNoShift = dayType === 'no_shift';
+                        const isNonWork = isOff || isNoShift;
+                        const dtStyle = getDayTypeSelectStyles(dayType);
                         const dayShifts = getDayShiftsList(conf);
                         const hasOverlap = checkAnyShiftsOverlap(dayShifts);
 
@@ -3225,38 +3357,41 @@ export default function EmployeeRosterEditModal({
                           <tr
                             key={d.key}
                             style={{
-                              background: isOff ? 'rgba(245, 158, 11, 0.04)' : 'transparent',
+                              background: isNoShift ? 'rgba(100, 116, 139, 0.05)' : isOff ? 'rgba(245, 158, 11, 0.04)' : 'transparent',
                               borderBottom: '1px solid var(--border)'
                             }}
                           >
                             <td style={{ fontWeight: 800, padding: '10px 8px', textAlign: 'center', boxSizing: 'border-box' }}>
-                              <span style={{ display: 'inline-block', marginLeft: '6px' }}>{isOff ? '🏖️' : '🟢'}</span>
+                              <span style={{ display: 'inline-block', marginLeft: '6px' }}>{dtStyle.icon}</span>
                               {d.label}
                             </td>
 
                             <td style={{ padding: '8px 8px', textAlign: 'center', boxSizing: 'border-box' }}>
                               <select
-                                value={isOff ? 'off' : 'shift'}
+                                value={dayType}
                                 onChange={(e) => handleToggleWeeklyDayType(d.label, e.target.value)}
                                 style={{
                                   width: '100%',
                                   boxSizing: 'border-box',
                                   padding: '6px 8px',
                                   borderRadius: '8px',
-                                  border: `1.5px solid ${isOff ? '#fde68a' : 'var(--border)'}`,
-                                  background: isOff ? '#fefce8' : '#fff',
+                                  border: `1.5px solid ${dtStyle.border}`,
+                                  background: dtStyle.background,
                                   fontWeight: 700,
-                                  color: isOff ? '#92400e' : 'var(--text)'
+                                  color: dtStyle.color
                                 }}
                               >
                                 <option value="shift">🟢 وردية</option>
                                 <option value="off">🏖️ راحة</option>
+                                <option value="no_shift">⏸️ ليس له وردية</option>
                               </select>
                             </td>
 
                             {isMultiBranchEmp ? (
                               <td style={{ padding: '6px 8px', boxSizing: 'border-box' }}>
-                                {isOff ? (
+                                {isNoShift ? (
+                                  <span style={{ color: '#475569', fontSize: '11.5px', fontWeight: 700 }}>— ليس له وردية (⏸️ لا ساعات ولا غياب)</span>
+                                ) : isOff ? (
                                   <span style={{ color: '#b45309', fontSize: '11.5px', fontWeight: 700 }}>— يوم راحة أسبوعية (🏖️)</span>
                                 ) : (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
@@ -3419,14 +3554,16 @@ export default function EmployeeRosterEditModal({
                             ) : (
                               <>
                                 <td style={{ padding: '8px 8px', textAlign: 'center', boxSizing: 'border-box' }}>
-                                  {isOff ? (
+                                  {isNoShift ? (
+                                    <span style={{ color: '#64748b', fontSize: '12px' }}>— بدون وردية</span>
+                                  ) : isOff ? (
                                     <span style={{ color: 'var(--muted)', fontSize: '12px' }}>— غير محدد</span>
                                   ) : (
                                     <input
                                       type="time"
                                       value={conf.start || '08:00'}
                                       onChange={(e) => handleDayChange(d.label, 'start', e.target.value)}
-                                      required={!isOff}
+                                      required={!isNonWork}
                                       style={{
                                         padding: '6px 8px',
                                         borderRadius: '8px',
@@ -3442,14 +3579,16 @@ export default function EmployeeRosterEditModal({
                                 </td>
 
                                 <td style={{ padding: '8px 8px', textAlign: 'center', boxSizing: 'border-box' }}>
-                                  {isOff ? (
+                                  {isNoShift ? (
+                                    <span style={{ color: '#64748b', fontSize: '12px' }}>— بدون وردية</span>
+                                  ) : isOff ? (
                                     <span style={{ color: 'var(--muted)', fontSize: '12px' }}>— غير محدد</span>
                                   ) : (
                                     <input
                                       type="time"
                                       value={conf.end || '16:00'}
                                       onChange={(e) => handleDayChange(d.label, 'end', e.target.value)}
-                                      required={!isOff}
+                                      required={!isNonWork}
                                       style={{
                                         padding: '6px 8px',
                                         borderRadius: '8px',
@@ -3467,8 +3606,8 @@ export default function EmployeeRosterEditModal({
                             )}
 
                             <td style={{ textAlign: 'center', fontWeight: 800, padding: '8px 6px', boxSizing: 'border-box' }}>
-                              {isOff ? (
-                                <span style={{ color: '#b45309', fontSize: '12px' }}>0 س</span>
+                              {isNonWork ? (
+                                <span style={{ color: isNoShift ? '#64748b' : '#b45309', fontSize: '12px' }}>0 س</span>
                               ) : (
                                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                                   <span style={{ color: 'var(--primary)', fontSize: '13px' }}>

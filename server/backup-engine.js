@@ -23,6 +23,14 @@ import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { sanitizeSqlIdentifier } from './saas-billing-helpers.js';
+
+const PRIMARY_KEY_MAP = {
+  app_settings: 'key_name',
+  developer_system_config: 'config_key',
+  idempotency_keys: 'idempotency_key',
+  devices: 'device_id'
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -644,9 +652,9 @@ export class EnterpriseBackupEngine {
    */
   async pushBackupFileToGoogleDrive({ backupId, fileName, compressedBuffer, manifest, driveConfig }) {
     if (!driveConfig || !driveConfig.serviceUrl) {
-      // Fetch stored drive config if not provided
-      const storedRes = await this.db.query(`SELECT data FROM public.app_settings WHERE key = 'pharmacy-tracker-data'`);
-      const stored = storedRes.rows[0]?.data;
+      // Fetch stored drive config using authoritative columns (key_name / value_data)
+      const storedRes = await this.db.query(`SELECT value_data FROM public.app_settings WHERE key_name = 'pharmacy-tracker-data' LIMIT 1`);
+      const stored = storedRes.rows[0]?.value_data;
       driveConfig = stored?.orgSettings?.driveConfig;
     }
 
@@ -958,6 +966,7 @@ export class EnterpriseBackupEngine {
       await client.query("SET session_replication_role = 'replica';");
 
       const scopeDef = SYSTEM_SCOPES[bkpRecord.scope] || SYSTEM_SCOPES.ALL;
+      const allowedTablesSet = new Set(scopeDef.tables);
       // Truncate order: reverse of definition (children first)
       const tablesToDelete = [...scopeDef.tables].reverse();
       // Insert order: as defined (parents first)
@@ -970,9 +979,12 @@ export class EnterpriseBackupEngine {
 
         for (const tbl of tablesToDelete) {
           if (tables[tbl] !== undefined) {
-            await client.query(`TRUNCATE TABLE "${tbl}" CASCADE;`).catch(async () => {
-              await client.query(`DELETE FROM "${tbl}";`).catch(() => {});
-            });
+            const safeTbl = sanitizeSqlIdentifier(tbl, allowedTablesSet);
+            try {
+              await client.query(`TRUNCATE TABLE "${safeTbl}" CASCADE;`);
+            } catch {
+              await client.query(`DELETE FROM "${safeTbl}";`);
+            }
           }
         }
       }
@@ -984,26 +996,27 @@ export class EnterpriseBackupEngine {
 
       for (let t = 0; t < totalTablesToRestore; t++) {
         const tbl = tablesToInsert[t];
+        const safeTbl = sanitizeSqlIdentifier(tbl, allowedTablesSet);
         const rows = tables[tbl];
         if (!Array.isArray(rows) || rows.length === 0) continue;
 
         const progressPercent = 30 + Math.round(((t + 1) / totalTablesToRestore) * 55);
         this.activeTask.progress = progressPercent;
-        this.activeTask.currentStep = `استعادة وإدراج سجلات [${tbl}] (${rows.length} سجل)...`;
+        this.activeTask.currentStep = `استعادة وإدراج سجلات [${safeTbl}] (${rows.length} سجل)...`;
         this.emitEvent('system-restore:progress', { ...this.activeTask });
 
+        const pkCol = PRIMARY_KEY_MAP[safeTbl] || 'id';
         const chunkSize = 200;
         for (let i = 0; i < rows.length; i += chunkSize) {
           const chunk = rows.slice(i, i + chunkSize);
           for (const row of chunk) {
-            const keys = Object.keys(row);
+            const keys = Object.keys(row).map(k => sanitizeSqlIdentifier(k));
             if (keys.length === 0) continue;
 
             const cols = keys.map(k => `"${k}"`).join(', ');
             const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
             const values = keys.map(k => {
               const val = row[k];
-              // Convert object/array to JSON string if needed
               if (val !== null && typeof val === 'object' && !(val instanceof Date)) {
                 return JSON.stringify(val);
               }
@@ -1011,18 +1024,18 @@ export class EnterpriseBackupEngine {
             });
 
             if (mode === 'replace') {
-              const insertQuery = `INSERT INTO "${tbl}" (${cols}) VALUES (${placeholders})`;
+              const insertQuery = `INSERT INTO "${safeTbl}" (${cols}) VALUES (${placeholders})`;
               await client.query(insertQuery, values);
             } else {
-              // Merge mode (UPSERT if primary key exists, otherwise ignore)
+              const conflictCol = keys.includes(pkCol) ? pkCol : (keys.includes('id') ? 'id' : null);
               const updateAssignments = keys
-                .filter(k => k !== 'id')
-                .map((k, idx) => `"${k}" = EXCLUDED."${k}"`)
+                .filter(k => k !== conflictCol)
+                .map(k => `"${k}" = EXCLUDED."${k}"`)
                 .join(', ');
 
-              const upsertQuery = keys.includes('id') && updateAssignments.length > 0
-                ? `INSERT INTO "${tbl}" (${cols}) VALUES (${placeholders}) ON CONFLICT ("id") DO UPDATE SET ${updateAssignments}`
-                : `INSERT INTO "${tbl}" (${cols}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`;
+              const upsertQuery = conflictCol && updateAssignments.length > 0
+                ? `INSERT INTO "${safeTbl}" (${cols}) VALUES (${placeholders}) ON CONFLICT ("${conflictCol}") DO UPDATE SET ${updateAssignments}`
+                : `INSERT INTO "${safeTbl}" (${cols}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`;
 
               await client.query(upsertQuery, values);
             }

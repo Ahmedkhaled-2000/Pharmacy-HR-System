@@ -168,32 +168,42 @@ class RequestsNotifier extends Notifier<RequestsState> {
   Future<void> addPermission(PermissionRequest req, {UserModel? user}) async {
     state = state.copyWith(permissions: [req, ...state.permissions]);
     if (user != null) {
-      await _employeeRepo.submitRequestToServer(
-        user: user,
-        requestType: 'permission',
-        reqId: req.id,
-        reason: req.reason,
-        details:
-            'إذن خروج مؤقت لمدة ${req.hours} ساعة من ${req.exitTime} إلى ${req.returnTime}',
-        targetBranchId: user.branchId,
-        targetBranchName: user.branchName,
-        extraPayload: req.toJson(),
-      );
+      try {
+        await _employeeRepo.submitRequestToServer(
+          user: user,
+          requestType: 'permission',
+          reqId: req.id,
+          reason: req.reason,
+          details:
+              'إذن خروج مؤقت لمدة ${req.hours} ساعة من ${req.exitTime} إلى ${req.returnTime}',
+          targetBranchId: req.branchId ?? user.branchId,
+          targetBranchName: req.branchName ?? user.branchName,
+          extraPayload: req.toJson(),
+        );
+      } catch (e) {
+        // تراجع فوري عن الإضافة المتفائلة في حال رفض الخادم الطلب (مثل تجاوز الحد الشهري)
+        state = state.copyWith(
+          permissions: state.permissions.where((p) => p.id != req.id).toList(),
+        );
+        rethrow;
+      }
     }
   }
 
   Future<void> addLoan(LoanRequest req, {UserModel? user}) async {
     state = state.copyWith(loans: [req, ...state.loans]);
     if (user != null) {
+      final resolvedReqType =
+          req.loanType == LoanType.medicine ? 'meds' : 'loan';
       await _employeeRepo.submitRequestToServer(
         user: user,
-        requestType: 'loan',
+        requestType: resolvedReqType,
         reqId: req.id,
         reason: req.reason,
         details:
             'طلب ${req.loanType.labelAr} بمبلغ ${req.amount} ج.م على ${req.installmentsCount} أقساط',
-        targetBranchId: user.branchId,
-        targetBranchName: user.branchName,
+        targetBranchId: req.branchId ?? user.branchId,
+        targetBranchName: req.branchName ?? user.branchName,
         extraPayload: req.toJson(),
       );
     }
@@ -204,7 +214,7 @@ class RequestsNotifier extends Notifier<RequestsState> {
     if (user != null) {
       await _employeeRepo.submitRequestToServer(
         user: user,
-        requestType: 'shift_swap',
+        requestType: 'swap',
         reqId: req.id,
         reason: req.reason,
         details:

@@ -15,6 +15,7 @@ import {
   Sparkles,
   Camera,
   X,
+  ExternalLink,
   Pill,
   Filter,
   Edit3,
@@ -28,7 +29,9 @@ import {
   Layers,
   User,
   SlidersHorizontal,
-  Tag
+  Tag,
+  Stethoscope,
+  FileText
 } from 'lucide-react';
 import {
   outstockGetProcurementAggregated,
@@ -41,9 +44,17 @@ import {
 import { exportProcurementOrdersExcel } from '../../../utils/outstockExcelExporter';
 import OutstockConfirmModal from '../common/OutstockConfirmModal';
 import CosmeticsProductModal from '../common/CosmeticsProductModal';
+import MedicalSupplyProductModal from '../common/MedicalSupplyProductModal';
+import PaperworkProductModal from '../common/PaperworkProductModal';
 import ItemUnavailabilityModal from './ItemUnavailabilityModal';
 import ProcurementCyclesModal from './ProcurementCyclesModal';
 import { getSocket } from '../../../utils/socketClient';
+import {
+  getOutstockItemTypeMeta,
+  normalizeOutstockItemType,
+  hasMedicalSuppliesPermission,
+  hasPaperworkPermission
+} from '../../../utils/outstockItemTypeHelper';
 
 /**
  * ProcurementOrdersTab.jsx
@@ -68,6 +79,12 @@ const normalizeItemStatus = (status, prunedFromBill = false) => {
 };
 
 export default function ProcurementOrdersTab({ showToast, categoryScope = null, currentUser = null }) {
+  const normRole = String(currentUser?.role || '').toLowerCase().trim().replace(/^outstock_/, '');
+  const isOwnerUser = ['owner', 'admin', 'developer'].includes(normRole) || currentUser?.isOwner === true;
+  const isManagerOrOwner = isOwnerUser || normRole === 'procurement_manager' || currentUser?.isProcurementManager === true || currentUser?.username === 'admin-stock';
+  const canViewMedicalSupplies = hasMedicalSuppliesPermission(currentUser);
+  const canViewPaperwork = hasPaperworkPermission(currentUser);
+
   // نمط العرض: 'individual' (عرض كل طلب فرع في سطر مستقل - افتراضي) | 'aggregated' (عرض كميات الأصناف المجمعة)
   const [viewMode, setViewMode] = useState('individual');
 
@@ -80,7 +97,9 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [visibleIndividualCount, setVisibleIndividualCount] = useState(40);
   const [visibleAggregatedCount, setVisibleAggregatedCount] = useState(50);
-  const [categoryFilter, setCategoryFilter] = useState(() => categoryScope || 'medication'); // 'medication' | 'cosmetics' | 'all'
+  const [categoryFilter, setCategoryFilter] = useState(() =>
+    categoryScope || ((canViewMedicalSupplies || canViewPaperwork) ? 'medication_supplies_paperwork' : 'medication')
+  ); // 'medication_supplies_paperwork' | 'medication' | 'medical_supplies' | 'paperwork' | 'cosmetics' | 'all'
 
   // فلتر حالة البند: 'all_active' (النشط) | 'pending' (بانتظار القرار) | 'in_preparation' (قيد التجهيز)
   const [statusFilter, setStatusFilter] = useState('all_active');
@@ -94,7 +113,22 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
   const [isProcessing, setIsProcessing] = useState(false);
   const [previewOrderImageUrl, setPreviewOrderImageUrl] = useState(null);
   const [previewOrderImageTitle, setPreviewOrderImageTitle] = useState('');
+  const [imageLoading, setImageLoading] = useState(false);
+  const [imageError, setImageError] = useState(false);
+  const [imageRetryCount, setImageRetryCount] = useState(0);
+
+  const handleOpenImagePreview = useCallback((url, title) => {
+    if (!url) return;
+    setPreviewOrderImageUrl(url);
+    setPreviewOrderImageTitle(title || 'طلب صيدلية');
+    setImageLoading(true);
+    setImageError(false);
+    setImageRetryCount(0);
+  }, []);
+
   const [selectedCosmeticsItem, setSelectedCosmeticsItem] = useState(null);
+  const [selectedMedicalSupplyItem, setSelectedMedicalSupplyItem] = useState(null);
+  const [selectedPaperworkItem, setSelectedPaperworkItem] = useState(null);
 
   // حالة نافذة شطب الصنف وسبب عدم التوفر والبدائل الذكية
   const [unavailabilityModalItem, setUnavailabilityModalItem] = useState(null);
@@ -138,7 +172,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
         if (res?.success && res.config) {
           setCyclesConfig(res.config);
         }
-      } catch (_) {}
+      } catch (_) { }
     };
     loadCycles();
   }, []);
@@ -473,8 +507,8 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
     });
   };
 
-  // تحويل نوع طلب فردي (دوائي <-> تجميل)
-  const handleConvertOrderTypePrompt = (order) => {
+  // تحويل نوع طلب فردي (دوائي <-> مستلزمات طبية <-> تجميل)
+  const handleConvertOrderTypePrompt = (order, explicitTargetType = null) => {
     handleConvertItemTypePrompt({
       medication_name: order.medicationName,
       item_type: order.itemType,
@@ -483,7 +517,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       total_requested_qty: order.quantity,
       unit_type: order.unitType,
       item_details: [{ itemId: order.itemId }]
-    });
+    }, explicitTargetType);
   };
 
   // فتح نافذة تعديل الكمية المعتمدة وتدوين الملاحظات (المتطلب 20)
@@ -562,28 +596,27 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
     }
   };
 
-  // تحويل وتصحيح نوع الصنف (دوائي <-> تجميل) ونقله فوراً للمسؤول المختص وتحديث الكتالوج
+  // تحويل وتصحيح نوع الصنف (دوائي <-> مستلزمات طبية <-> تجميل) ونقله فوراً للمسؤول المختص وتحديث الكتالوج
   const handleConvertItemTypePrompt = (item, explicitTargetType = null) => {
     if (!canChangeStatus) {
       showToast?.('⛔ ليس لديك صلاحية تحويل تصنيف الأصناف');
       return;
     }
-    const isCurrentlyCosmetics = item.item_type === 'cosmetics';
-    const targetType = explicitTargetType || (isCurrentlyCosmetics ? 'medication' : 'cosmetics');
-    const isTargetingCosmetics = targetType === 'cosmetics';
+    const currentType = normalizeOutstockItemType(item.item_type);
+    const targetType = explicitTargetType || (currentType === 'cosmetics' ? 'medication' : 'cosmetics');
+    const targetMeta = getOutstockItemTypeMeta(targetType);
+    const currentMeta = getOutstockItemTypeMeta(currentType);
     const itemIds = (item.item_details || []).map(d => d.itemId).filter(Boolean);
 
-    const title = isTargetingCosmetics
-      ? 'تحويل الصنف إلى مستحضرات تجميل 💄'
-      : 'تحويل الصنف إلى صنف دوائي 💊';
+    const title = `تحويل الصنف إلى ${targetMeta.label} ${targetMeta.emoji}`;
+    const destinationText = targetType === 'cosmetics'
+      ? 'شاشة مسؤول المستحضرات'
+      : 'شاشة مدير المشتريات';
+    const message = `هل أنت متأكد من تحويل الصنف "${item.medication_name}" من (${currentMeta.label}) إلى (${targetMeta.label})؟\nسيتم نقله فوراً إلى ${destinationText}، وتحديث الكتالوج العام تلقائياً لتصحيح الطلبات المستقبلية.`;
 
-    const message = isTargetingCosmetics
-      ? `هل أنت متأكد من تحويل الصنف "${item.medication_name}" من صنف دوائي إلى مستحضرات تجميل؟\nسيتم نقله فوراً إلى شاشة مسؤول المستحضرات، وتحديث الكتالوج العام تلقائياً لتصحيح الطلبات المستقبلية.`
-      : `هل أنت متأكد من تحويل الصنف "${item.medication_name}" من مستحضرات تجميل إلى صنف دوائي؟\nسيتم نقله فوراً إلى شاشة مدير المشتريات، وتحديث الكتالوج العام تلقائياً لتصحيح الطلبات المستقبلية.`;
-
-    const badge = isTargetingCosmetics ? '💄 نقل لقسم التجميل' : '💊 نقل للأدوية';
-    const confirmText = isTargetingCosmetics ? 'نعم، تحويل لتجميل' : 'نعم، تحويل لدوائي';
-    const confirmBtnStyle = isTargetingCosmetics ? 'secondary' : 'primary';
+    const badge = `${targetMeta.emoji} نقل لقسم ${targetMeta.label}`;
+    const confirmText = `نعم، تحويل لـ ${targetMeta.shortLabel}`;
+    const confirmBtnStyle = targetType === 'cosmetics' ? 'secondary' : 'primary';
 
     setConfirmConfig({
       isOpen: true,
@@ -612,7 +645,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
           });
 
           if (res?.success) {
-            showToast?.(`✅ ${res.message || (isTargetingCosmetics ? 'تم تحويل الصنف إلى مستحضرات تجميل ونقله بنجاح' : 'تم تحويل الصنف إلى صنف دوائي ونقله بنجاح')}`);
+            showToast?.(`✅ ${res.message || `تم تحويل الصنف إلى ${targetMeta.label} ونقله بنجاح`}`);
             fetchAggregatedOrders();
           } else {
             showToast?.(`⚠️ ${res?.error || 'تعذر تحويل نوع الصنف'}`);
@@ -788,6 +821,11 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
   // تصفية وترتيب طلبات الفروع الفردية (سطر لكل طلب فرع)
   const filteredIndividualOrders = useMemo(() => {
     const list = individualOrders.filter(order => {
+      const itType = normalizeOutstockItemType(order.itemType || order.item_type);
+      if (categoryScope === 'cosmetics' && itType !== 'cosmetics') return false;
+      if (categoryScope !== 'cosmetics' && categoryFilter !== 'cosmetics' && itType === 'cosmetics') return false;
+      if (!canViewMedicalSupplies && itType === 'medical_supplies') return false;
+      if (!canViewPaperwork && itType === 'paperwork') return false;
       if (Array.isArray(currentUser?.allowedBranches) && currentUser.allowedBranches.length > 0 && !currentUser.allBranchesAccess) {
         if (!currentUser.allowedBranches.includes(order.branchId)) return false;
       }
@@ -810,7 +848,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       const timeB = new Date(b.createdAt || 0).getTime();
       return timeB - timeA;
     });
-  }, [individualOrders, selectedBranchId, debouncedSearchQuery, currentUser]);
+  }, [individualOrders, selectedBranchId, debouncedSearchQuery, currentUser, categoryScope, categoryFilter, canViewMedicalSupplies, canViewPaperwork]);
 
   // تصدير شيت إكسل فاخر لطلبات الفروع (شيت 1 تنفيذي موحد للموزعين + شيت 2 تفصيلي بالطلبات بدون أرقام العملاء)
   const handleExportExcel = async () => {
@@ -841,6 +879,11 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
   // تطبيق الفلاتر وترتيب الطلبات من الأحدث إلى الأقدم
   const filteredItems = useMemo(() => {
     const items = aggregatedData.filter(item => {
+      const itType = normalizeOutstockItemType(item.item_type);
+      if (categoryScope === 'cosmetics' && itType !== 'cosmetics') return false;
+      if (categoryScope !== 'cosmetics' && categoryFilter !== 'cosmetics' && itType === 'cosmetics') return false;
+      if (!canViewMedicalSupplies && itType === 'medical_supplies') return false;
+      if (!canViewPaperwork && itType === 'paperwork') return false;
       // عزل الفروع وفق الصلاحيات الممنوحة لمسؤول المشتريات
       if (Array.isArray(currentUser?.allowedBranches) && currentUser.allowedBranches.length > 0 && !currentUser.allBranchesAccess) {
         if (!currentUser.allowedBranches.includes(item.branch_id)) return false;
@@ -867,7 +910,7 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
       };
       return getLatest(b) - getLatest(a);
     });
-  }, [aggregatedData, selectedBranchId, debouncedSearchQuery, currentUser]);
+  }, [aggregatedData, selectedBranchId, debouncedSearchQuery, currentUser, categoryScope, categoryFilter, canViewMedicalSupplies, canViewPaperwork]);
 
   return (
     <div>
@@ -1143,9 +1186,38 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
             </button>
           </div>
 
-          {/* أزرار فلتر تصنيف الصنف (أصناف دوائية افتراضياً / مستحضرات / الكل) */}
+          {/* أزرار فلتر تصنيف الصنف (أدوية ومستلزمات وورقيات افتراضياً / أدوية / مستلزمات طبية / ورقيات / مستحضرات / الكل) */}
           {!categoryScope ? (
-            <div style={{ display: 'flex', gap: '4px', background: '#f1f5f9', padding: '3px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
+            <div style={{ display: 'flex', gap: '4px', background: '#f1f5f9', padding: '3px', borderRadius: '10px', border: '1px solid #cbd5e1', flexWrap: 'wrap' }}>
+              {(canViewMedicalSupplies || canViewPaperwork) && (
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('medication_supplies_paperwork')}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    border: 'none',
+                    background: categoryFilter === 'medication_supplies_paperwork' ? '#0f766e' : 'transparent',
+                    color: categoryFilter === 'medication_supplies_paperwork' ? '#ffffff' : '#475569',
+                    boxShadow: categoryFilter === 'medication_supplies_paperwork' ? '0 2px 4px rgba(15, 118, 110, 0.25)' : 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <Pill size={14} />
+                  <span>أدوية ومستلزمات وورقيات 💊🩺📄</span>
+                  {categoryFilter === 'medication_supplies_paperwork' && (
+                    <span style={{ background: 'rgba(255,255,255,0.22)', padding: '1px 6px', borderRadius: '999px', fontSize: '11px' }}>
+                      {viewMode === 'individual' ? filteredIndividualOrders.length : filteredItems.length}
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setCategoryFilter('medication')}
@@ -1166,11 +1238,103 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                 }}
               >
                 <Pill size={14} />
-                <span>أصناف دوائية 💊 (افتراضي)</span>
+                <span>أصناف دوائية 💊</span>
+                {categoryFilter === 'medication' && (
+                  <span style={{ background: 'rgba(255,255,255,0.22)', padding: '1px 6px', borderRadius: '999px', fontSize: '11px' }}>
+                    {viewMode === 'individual' ? filteredIndividualOrders.length : filteredItems.length}
+                  </span>
+                )}
               </button>
+              {canViewMedicalSupplies && (
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('medical_supplies')}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    border: 'none',
+                    background: categoryFilter === 'medical_supplies' ? '#0284c7' : 'transparent',
+                    color: categoryFilter === 'medical_supplies' ? '#ffffff' : '#475569',
+                    boxShadow: categoryFilter === 'medical_supplies' ? '0 2px 4px rgba(2, 132, 199, 0.25)' : 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <Stethoscope size={14} />
+                  <span>مستلزمات طبية 🩺</span>
+                  {categoryFilter === 'medical_supplies' && (
+                    <span style={{ background: 'rgba(255,255,255,0.22)', padding: '1px 6px', borderRadius: '999px', fontSize: '11px' }}>
+                      {viewMode === 'individual' ? filteredIndividualOrders.length : filteredItems.length}
+                    </span>
+                  )}
+                </button>
+              )}
+              {canViewPaperwork && (
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('paperwork')}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    border: 'none',
+                    background: categoryFilter === 'paperwork' ? '#d97706' : 'transparent',
+                    color: categoryFilter === 'paperwork' ? '#ffffff' : '#475569',
+                    boxShadow: categoryFilter === 'paperwork' ? '0 2px 4px rgba(217, 119, 6, 0.25)' : 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <FileText size={14} />
+                  <span>ورقيات 📄</span>
+                  {categoryFilter === 'paperwork' && (
+                    <span style={{ background: 'rgba(255,255,255,0.22)', padding: '1px 6px', borderRadius: '999px', fontSize: '11px' }}>
+                      {viewMode === 'individual' ? filteredIndividualOrders.length : filteredItems.length}
+                    </span>
+                  )}
+                </button>
+              )}
+              {isManagerOrOwner && (
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('cosmetics')}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    border: 'none',
+                    background: categoryFilter === 'cosmetics' ? '#db2777' : 'transparent',
+                    color: categoryFilter === 'cosmetics' ? '#ffffff' : '#475569',
+                    boxShadow: categoryFilter === 'cosmetics' ? '0 2px 4px rgba(219, 39, 119, 0.25)' : 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span>مستحضرات تجميل 💄</span>
+                  {categoryFilter === 'cosmetics' && (
+                    <span style={{ background: 'rgba(255,255,255,0.22)', padding: '1px 6px', borderRadius: '999px', fontSize: '11px' }}>
+                      {viewMode === 'individual' ? filteredIndividualOrders.length : filteredItems.length}
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setCategoryFilter('cosmetics')}
+                onClick={() => setCategoryFilter('non_cosmetics')}
                 style={{
                   padding: '6px 12px',
                   borderRadius: '8px',
@@ -1178,38 +1342,21 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
                   fontWeight: '800',
                   cursor: 'pointer',
                   border: 'none',
-                  background: categoryFilter === 'cosmetics' ? '#db2777' : 'transparent',
-                  color: categoryFilter === 'cosmetics' ? '#ffffff' : '#475569',
-                  boxShadow: categoryFilter === 'cosmetics' ? '0 2px 4px rgba(219, 39, 119, 0.25)' : 'none',
+                  background: (categoryFilter === 'all' || categoryFilter === 'non_cosmetics') ? '#1e293b' : 'transparent',
+                  color: (categoryFilter === 'all' || categoryFilter === 'non_cosmetics') ? '#ffffff' : '#475569',
+                  boxShadow: (categoryFilter === 'all' || categoryFilter === 'non_cosmetics') ? '0 2px 4px rgba(30, 41, 59, 0.25)' : 'none',
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '4px',
                   transition: 'all 0.15s ease'
                 }}
               >
-                <Sparkles size={14} />
-                <span>مستحضرات تجميل 💄</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCategoryFilter('all')}
-                style={{
-                  padding: '6px 12px',
-                  borderRadius: '8px',
-                  fontSize: '12px',
-                  fontWeight: '800',
-                  cursor: 'pointer',
-                  border: 'none',
-                  background: categoryFilter === 'all' ? '#1e293b' : 'transparent',
-                  color: categoryFilter === 'all' ? '#ffffff' : '#475569',
-                  boxShadow: categoryFilter === 'all' ? '0 2px 4px rgba(30, 41, 59, 0.25)' : 'none',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  transition: 'all 0.15s ease'
-                }}
-              >
-                <span>🌐 كافة الأصناف</span>
+                <span>🌐 كل الأصناف (بدون التجميل)</span>
+                {(categoryFilter === 'all' || categoryFilter === 'non_cosmetics') && (
+                  <span style={{ background: 'rgba(255,255,255,0.22)', padding: '1px 6px', borderRadius: '999px', fontSize: '11px' }}>
+                    {viewMode === 'individual' ? filteredIndividualOrders.length : filteredItems.length}
+                  </span>
+                )}
               </button>
             </div>
           ) : (
@@ -1450,467 +1597,519 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
             </div>
           ) : (
             <>
-            <div className="outstock-table-wrap">
-              <table className="outstock-table">
-                <thead>
-                  <tr>
-                    <th>الفرع الطالب والصيدلي 🏢</th>
-                    <th>اسم المستحضر / الصنف 💊</th>
-                    <th>الوحدة</th>
-                    <th>الكمية المطلوبة 🔢</th>
-                    <th>ملاحظات واستعجال 📝</th>
-                    <th>الحالة الحالية 📊</th>
-                    <th>القرار السريع لإدارة المشتريات ⚡</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredIndividualOrders.slice(0, visibleIndividualCount).map((order, idx) => {
-                    const isStock = order.isBranchStock || order.orderType === 'branch';
-                    return (
-                      <tr key={order.itemId || idx} style={{ transition: 'background 0.15s' }}>
-                        {/* 1. الفرع الطالب والصيدلي + نوع الطلب وتاريخ ووقت الإرسال مدمجين بالأسفل */}
-                        <td style={{ minWidth: '190px', verticalAlign: 'top' }}>
-                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
-                            <div style={{
-                              width: '32px',
-                              height: '32px',
-                              borderRadius: '8px',
-                              background: '#f0fdfa',
-                              border: '1px solid #ccfbf1',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              color: '#0d9488',
-                              flexShrink: 0,
-                              marginTop: '2px'
-                            }}>
-                              <Building2 size={16} />
+              <div className="outstock-table-wrap">
+                <table className="outstock-table">
+                  <thead>
+                    <tr>
+                      <th>الفرع الطالب والصيدلي 🏢</th>
+                      <th>اسم المستحضر / الصنف 💊</th>
+                      <th>الوحدة</th>
+                      <th>الكمية المطلوبة 🔢</th>
+                      <th>ملاحظات واستعجال 📝</th>
+                      <th>الحالة الحالية 📊</th>
+                      <th>القرار السريع لإدارة المشتريات ⚡</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredIndividualOrders.slice(0, visibleIndividualCount).map((order, idx) => {
+                      const isStock = order.isBranchStock || order.orderType === 'branch';
+                      return (
+                        <tr key={order.itemId || idx} style={{ transition: 'background 0.15s' }}>
+                          {/* 1. الفرع الطالب والصيدلي + نوع الطلب وتاريخ ووقت الإرسال مدمجين بالأسفل */}
+                          <td style={{ minWidth: '190px', verticalAlign: 'top' }}>
+                            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+                              <div style={{
+                                width: '32px',
+                                height: '32px',
+                                borderRadius: '8px',
+                                background: '#f0fdfa',
+                                border: '1px solid #ccfbf1',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                color: '#0d9488',
+                                flexShrink: 0,
+                                marginTop: '2px'
+                              }}>
+                                <Building2 size={16} />
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                {/* اسم الفرع */}
+                                <div style={{ fontWeight: '800', color: '#0f172a', fontSize: '13.5px', lineHeight: 1.3 }}>
+                                  {order.branchName || order.branchId}
+                                </div>
+                                {/* الصيدلي المسؤول */}
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#64748b', fontSize: '11px' }}>
+                                  <User size={12} />
+                                  <span>الصيدلي: {order.responsiblePharmacist || 'صيدلي الفرع'}</span>
+                                </div>
+                                {/* نوع الطلب */}
+                                <div style={{ marginTop: '2px' }}>
+                                  {isStock ? (
+                                    <span style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      padding: '2px 7px',
+                                      borderRadius: '5px',
+                                      fontSize: '11px',
+                                      fontWeight: '800',
+                                      background: '#fef3c7',
+                                      color: '#92400e',
+                                      border: '1px solid #fde68a'
+                                    }}>
+                                      🏢 عجز رفوف للفرع
+                                    </span>
+                                  ) : (
+                                    <span style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      padding: '2px 7px',
+                                      borderRadius: '5px',
+                                      fontSize: '11px',
+                                      fontWeight: '800',
+                                      background: '#e0f2fe',
+                                      color: '#0369a1',
+                                      border: '1px solid #bae6fd'
+                                    }}>
+                                      👤 طلب عميل نقدي (طلب #{order.orderNumber})
+                                    </span>
+                                  )}
+                                </div>
+                                {/* تاريخ ووقت الإرسال */}
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#64748b', fontWeight: '700', fontSize: '11px', marginTop: '1px' }}>
+                                  <Clock size={12} color="#0d9488" />
+                                  <span>{formatDateTime(order.createdAt)}</span>
+                                </div>
+                              </div>
                             </div>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                              {/* اسم الفرع */}
-                              <div style={{ fontWeight: '800', color: '#0f172a', fontSize: '13.5px', lineHeight: 1.3 }}>
-                                {order.branchName || order.branchId}
+                          </td>
+
+                          {/* 2. اسم المستحضر وتصنيفه وصورته - التفاف سطر ذكي لمنع التمدد الأفقي */}
+                          <td style={{ minWidth: '160px', maxWidth: '280px', verticalAlign: 'top' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '5px' }}>
+                              <div style={{
+                                fontWeight: '900',
+                                fontSize: '14px',
+                                color: '#0f172a',
+                                wordBreak: 'break-word',
+                                overflowWrap: 'anywhere',
+                                whiteSpace: 'normal',
+                                lineHeight: 1.4
+                              }}>
+                                {order.medicationName}
                               </div>
-                              {/* الصيدلي المسؤول */}
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#64748b', fontSize: '11px' }}>
-                                <User size={12} />
-                                <span>الصيدلي: {order.responsiblePharmacist || 'صيدلي الفرع'}</span>
-                              </div>
-                              {/* نوع الطلب */}
-                              <div style={{ marginTop: '2px' }}>
-                                {isStock ? (
-                                  <span style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '4px',
-                                    padding: '2px 7px',
-                                    borderRadius: '5px',
-                                    fontSize: '11px',
-                                    fontWeight: '800',
-                                    background: '#fef3c7',
-                                    color: '#92400e',
-                                    border: '1px solid #fde68a'
-                                  }}>
-                                    🏢 عجز رفوف للفرع
-                                  </span>
-                                ) : (
-                                  <span style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '4px',
-                                    padding: '2px 7px',
-                                    borderRadius: '5px',
-                                    fontSize: '11px',
-                                    fontWeight: '800',
-                                    background: '#e0f2fe',
-                                    color: '#0369a1',
-                                    border: '1px solid #bae6fd'
-                                  }}>
-                                    👤 طلب عميل نقدي (طلب #{order.orderNumber})
-                                  </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                                {(() => {
+                                  const typeMeta = getOutstockItemTypeMeta(order.itemType || order.item_type);
+                                  return (
+                                    <span style={{ fontSize: '10.5px', background: typeMeta.bgStrong, color: typeMeta.darkText, padding: '2px 6px', borderRadius: '5px', fontWeight: '800', whiteSpace: 'nowrap' }}>
+                                      {typeMeta.badgeLabel}
+                                    </span>
+                                  );
+                                })()}
+                                {order.medicationImageUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenImagePreview(order.medicationImageUrl, `${order.medicationName} - فرع ${order.branchName || ''}`)}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '3px',
+                                      padding: '2px 6px',
+                                      borderRadius: '5px',
+                                      background: '#ecfeff',
+                                      color: '#0891b2',
+                                      border: '1px solid #a5f3fc',
+                                      fontSize: '10.5px',
+                                      fontWeight: '700',
+                                      cursor: 'pointer',
+                                      whiteSpace: 'nowrap'
+                                    }}
+                                    title="عرض صورة الدواء أو الروشتة المرفقة"
+                                  >
+                                    <Camera size={12} color="#0891b2" />
+                                    <span>📷 صورة</span>
+                                  </button>
                                 )}
                               </div>
-                              {/* تاريخ ووقت الإرسال */}
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#64748b', fontWeight: '700', fontSize: '11px', marginTop: '1px' }}>
-                                <Clock size={12} color="#0d9488" />
-                                <span>{formatDateTime(order.createdAt)}</span>
-                              </div>
+                              {order.bestSupplierMatch && (
+                                <div
+                                  style={{
+                                    marginTop: '4px',
+                                    padding: '3px 8px',
+                                    borderRadius: '6px',
+                                    background: '#f0fdf4',
+                                    border: '1px solid #86efac',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '5px',
+                                    fontSize: '11px',
+                                    fontWeight: '800',
+                                    color: '#15803d',
+                                    boxShadow: '0 1px 2px rgba(16, 185, 129, 0.08)'
+                                  }}
+                                  title={`سعر الشراء المتوقع: ${order.bestSupplierMatch.unitPrice} ج (الرسمي: ${order.bestSupplierMatch.publicPrice} ج) — وفر ${order.bestSupplierMatch.savingsPerPack} ج`}
+                                >
+                                  <Tag size={12} color="#16a34a" />
+                                  <span>أفضل خصم: <strong>{order.bestSupplierMatch.supplierName}</strong> ({order.bestSupplierMatch.discountPercent}%)</span>
+                                  {order.bestSupplierMatch.savingsPerPack > 0 && (
+                                    <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 5px', borderRadius: '4px', fontSize: '10px' }}>
+                                      وفر {order.bestSupplierMatch.savingsPerPack} ج
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                          </div>
-                        </td>
+                          </td>
 
-                        {/* 2. اسم المستحضر وتصنيفه وصورته - التفاف سطر ذكي لمنع التمدد الأفقي */}
-                        <td style={{ minWidth: '160px', maxWidth: '280px', verticalAlign: 'top' }}>
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '5px' }}>
-                            <div style={{
+                          {/* 3. الوحدة */}
+                          <td>
+                            <span className="outstock-badge" style={{ background: '#f1f5f9', color: '#334155' }}>
+                              {order.unitType === 'strip' ? 'شريط' : 'علبة'}
+                            </span>
+                          </td>
+
+                          {/* 6. الكمية المطلوبة */}
+                          <td>
+                            <span style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '4px 10px',
+                              borderRadius: '8px',
+                              background: '#ecfeff',
+                              color: '#0e7490',
                               fontWeight: '900',
                               fontSize: '14px',
-                              color: '#0f172a',
-                              wordBreak: 'break-word',
-                              overflowWrap: 'anywhere',
-                              whiteSpace: 'normal',
-                              lineHeight: 1.4
+                              border: '1px solid #cffafe'
                             }}>
-                              {order.medicationName}
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                              {order.itemType === 'cosmetics' ? (
-                                <span style={{ fontSize: '10.5px', background: '#fce7f3', color: '#be185d', padding: '2px 6px', borderRadius: '5px', fontWeight: '800', whiteSpace: 'nowrap' }}>
-                                  💄 تجميل
-                                </span>
-                              ) : (
-                                <span style={{ fontSize: '10.5px', background: '#ecfdf5', color: '#047857', padding: '2px 6px', borderRadius: '5px', fontWeight: '800', whiteSpace: 'nowrap' }}>
-                                  💊 دوائي
-                                </span>
-                              )}
-                              {order.medicationImageUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPreviewOrderImageUrl(order.medicationImageUrl);
-                                    setPreviewOrderImageTitle(`${order.medicationName} - فرع ${order.branchName || ''}`);
-                                  }}
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '3px',
-                                    padding: '2px 6px',
-                                    borderRadius: '5px',
-                                    background: '#ecfeff',
-                                    color: '#0891b2',
-                                    border: '1px solid #a5f3fc',
-                                    fontSize: '10.5px',
-                                    fontWeight: '700',
-                                    cursor: 'pointer',
-                                    whiteSpace: 'nowrap'
-                                  }}
-                                  title="عرض صورة الدواء أو الروشتة المرفقة"
-                                >
-                                  <Camera size={12} color="#0891b2" />
-                                  <span>📷 صورة</span>
-                                </button>
-                              )}
-                            </div>
-                            {order.bestSupplierMatch && (
-                              <div
-                                style={{
-                                  marginTop: '4px',
-                                  padding: '3px 8px',
-                                  borderRadius: '6px',
-                                  background: '#f0fdf4',
-                                  border: '1px solid #86efac',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '5px',
-                                  fontSize: '11px',
-                                  fontWeight: '800',
-                                  color: '#15803d',
-                                  boxShadow: '0 1px 2px rgba(16, 185, 129, 0.08)'
-                                }}
-                                title={`سعر الشراء المتوقع: ${order.bestSupplierMatch.unitPrice} ج (الرسمي: ${order.bestSupplierMatch.publicPrice} ج) — وفر ${order.bestSupplierMatch.savingsPerPack} ج`}
-                              >
-                                <Tag size={12} color="#16a34a" />
-                                <span>أفضل خصم: <strong>{order.bestSupplierMatch.supplierName}</strong> ({order.bestSupplierMatch.discountPercent}%)</span>
-                                {order.bestSupplierMatch.savingsPerPack > 0 && (
-                                  <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 5px', borderRadius: '4px', fontSize: '10px' }}>
-                                    وفر {order.bestSupplierMatch.savingsPerPack} ج
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        </td>
+                              <Package size={14} />
+                              {order.quantity}
+                            </span>
+                          </td>
 
-                        {/* 3. الوحدة */}
-                        <td>
-                          <span className="outstock-badge" style={{ background: '#f1f5f9', color: '#334155' }}>
-                            {order.unitType === 'strip' ? 'شريط' : 'علبة'}
-                          </span>
-                        </td>
-
-                        {/* 6. الكمية المطلوبة */}
-                        <td>
-                          <span style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            padding: '4px 10px',
-                            borderRadius: '8px',
-                            background: '#ecfeff',
-                            color: '#0e7490',
-                            fontWeight: '900',
-                            fontSize: '14px',
-                            border: '1px solid #cffafe'
-                          }}>
-                            <Package size={14} />
-                            {order.quantity}
-                          </span>
-                        </td>
-
-                        {/* 7. ملاحظات الصيدلي ومستوى الاستعجال */}
-                        <td>
-                          <div style={{ maxWidth: '240px' }}>
-                            {order.urgencyLevel === 'urgent' && (
-                              <span style={{
-                                display: 'inline-block',
-                                background: '#fee2e2',
-                                color: '#b91c1c',
-                                padding: '1px 6px',
-                                borderRadius: '4px',
-                                fontSize: '11px',
-                                fontWeight: '800',
-                                marginBottom: '3px'
-                              }}>
-                                🔥 عاجل جداً
-                              </span>
-                            )}
-                            <div style={{ fontSize: '12px', color: '#475569', wordBreak: 'break-word' }}>
-                              {order.pharmacistNotes || '-'}
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* 8. الحالة الحالية */}
-                        <td>
-                          {(() => {
-                            const normStatus = normalizeItemStatus(order.itemStatus);
-                            if (normStatus === 'in_preparation') {
-                              return (
+                          {/* 7. ملاحظات الصيدلي ومستوى الاستعجال */}
+                          <td>
+                            <div style={{ maxWidth: '240px' }}>
+                              {order.urgencyLevel === 'urgent' && (
                                 <span style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  background: '#e0f2fe',
-                                  color: '#0284c7',
-                                  padding: '3px 8px',
-                                  borderRadius: '6px',
-                                  fontWeight: '800',
-                                  fontSize: '11.5px',
-                                  border: '1px solid #bae6fd'
-                                }}>
-                                  <Truck size={13} />
-                                  <span>قيد التجهيز والشحن 🚚</span>
-                                </span>
-                              );
-                            }
-                            if (normStatus === 'available') {
-                              return (
-                                <span style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  background: '#dcfce7',
-                                  color: '#15803d',
-                                  padding: '3px 8px',
-                                  borderRadius: '6px',
-                                  fontWeight: '800',
-                                  fontSize: '11.5px',
-                                  border: '1px solid #bbf7d0'
-                                }}>
-                                  <CheckCircle2 size={13} />
-                                  <span>متوفر بالفرع ✅</span>
-                                </span>
-                              );
-                            }
-                            if (normStatus === 'unavailable') {
-                              return (
-                                <span style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
+                                  display: 'inline-block',
                                   background: '#fee2e2',
                                   color: '#b91c1c',
+                                  padding: '1px 6px',
+                                  borderRadius: '4px',
+                                  fontSize: '11px',
+                                  fontWeight: '800',
+                                  marginBottom: '3px'
+                                }}>
+                                  🔥 عاجل جداً
+                                </span>
+                              )}
+                              <div style={{ fontSize: '12px', color: '#475569', wordBreak: 'break-word' }}>
+                                {order.pharmacistNotes || '-'}
+                              </div>
+                            </div>
+                          </td>
+
+                          {/* 8. الحالة الحالية */}
+                          <td>
+                            {(() => {
+                              const normStatus = normalizeItemStatus(order.itemStatus);
+                              if (normStatus === 'in_preparation') {
+                                return (
+                                  <span style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: '#e0f2fe',
+                                    color: '#0284c7',
+                                    padding: '3px 8px',
+                                    borderRadius: '6px',
+                                    fontWeight: '800',
+                                    fontSize: '11.5px',
+                                    border: '1px solid #bae6fd'
+                                  }}>
+                                    <Truck size={13} />
+                                    <span>قيد التجهيز والشحن 🚚</span>
+                                  </span>
+                                );
+                              }
+                              if (normStatus === 'available') {
+                                return (
+                                  <span style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: '#dcfce7',
+                                    color: '#15803d',
+                                    padding: '3px 8px',
+                                    borderRadius: '6px',
+                                    fontWeight: '800',
+                                    fontSize: '11.5px',
+                                    border: '1px solid #bbf7d0'
+                                  }}>
+                                    <CheckCircle2 size={13} />
+                                    <span>متوفر بالفرع ✅</span>
+                                  </span>
+                                );
+                              }
+                              if (normStatus === 'unavailable') {
+                                return (
+                                  <span style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    background: '#fee2e2',
+                                    color: '#b91c1c',
+                                    padding: '3px 8px',
+                                    borderRadius: '6px',
+                                    fontWeight: '800',
+                                    fontSize: '11.5px',
+                                    border: '1px solid #fecaca'
+                                  }}>
+                                    <XCircle size={13} />
+                                    <span>غير متوفر ❌</span>
+                                  </span>
+                                );
+                              }
+                              return (
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: '#fef3c7',
+                                  color: '#92400e',
                                   padding: '3px 8px',
                                   borderRadius: '6px',
                                   fontWeight: '800',
                                   fontSize: '11.5px',
-                                  border: '1px solid #fecaca'
+                                  border: '1px solid #fde68a'
                                 }}>
-                                  <XCircle size={13} />
-                                  <span>غير متوفر ❌</span>
+                                  <Clock size={13} />
+                                  <span>بانتظار القرار ⏳</span>
                                 </span>
                               );
-                            }
-                            return (
-                              <span style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                background: '#fef3c7',
-                                color: '#92400e',
-                                padding: '3px 8px',
-                                borderRadius: '6px',
-                                fontWeight: '800',
-                                fontSize: '11.5px',
-                                border: '1px solid #fde68a'
-                              }}>
-                                <Clock size={13} />
-                                <span>بانتظار القرار ⏳</span>
-                              </span>
-                            );
-                          })()}
-                        </td>
+                            })()}
+                          </td>
 
-                        {/* 9. القرار السريع الفردي لكل بند */}
-                        <td>
-                          {(() => {
-                            const stagedAction = individualDecisions[order.itemId];
-                            const isStagedAvail = stagedAction === 'available';
-                            const isStagedPrep = stagedAction === 'in_preparation';
+                          {/* 9. القرار السريع الفردي لكل بند */}
+                          <td>
+                            {(() => {
+                              const stagedAction = individualDecisions[order.itemId];
+                              const isStagedAvail = stagedAction === 'available';
+                              const isStagedPrep = stagedAction === 'in_preparation';
 
-                            return (
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                {/* زر متوفر (تحديد مجمع بنقرة واحدة) */}
-                                <button
-                                  type="button"
-                                  className={`outstock-btn ${isStagedAvail ? 'outstock-btn-staged-available' : 'outstock-btn-secondary'}`}
-                                  onClick={() => handleToggleIndividualDecision(order, 'available')}
-                                  disabled={!canChangeStatus || isProcessing}
-                                  style={{
-                                    padding: '5px 9px',
-                                    fontSize: '11.5px',
-                                    fontWeight: '800',
-                                    ...(isStagedAvail ? {} : {
-                                      borderColor: '#86efac',
-                                      color: '#15803d',
-                                      background: '#f0fdf4'
-                                    })
-                                  }}
-                                  title={isStagedAvail ? "انقر لإلغاء التحديد" : "تحديد الصنف كـ متوفر لإرساله ضمن الدفعة المجمعة"}
-                                >
-                                  <CheckCircle2 size={13} />
-                                  <span>{isStagedAvail ? 'متوفر (محدد ✓)' : 'متوفر'}</span>
-                                </button>
+                              return (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                  {/* زر متوفر (تحديد مجمع بنقرة واحدة) */}
+                                  <button
+                                    type="button"
+                                    className={`outstock-btn ${isStagedAvail ? 'outstock-btn-staged-available' : 'outstock-btn-secondary'}`}
+                                    onClick={() => handleToggleIndividualDecision(order, 'available')}
+                                    disabled={!canChangeStatus || isProcessing}
+                                    style={{
+                                      padding: '5px 9px',
+                                      fontSize: '11.5px',
+                                      fontWeight: '800',
+                                      ...(isStagedAvail ? {} : {
+                                        borderColor: '#86efac',
+                                        color: '#15803d',
+                                        background: '#f0fdf4'
+                                      })
+                                    }}
+                                    title={isStagedAvail ? "انقر لإلغاء التحديد" : "تحديد الصنف كـ متوفر لإرساله ضمن الدفعة المجمعة"}
+                                  >
+                                    <CheckCircle2 size={13} />
+                                    <span>{isStagedAvail ? 'متوفر (محدد ✓)' : 'متوفر'}</span>
+                                  </button>
 
-                                {/* زر قيد التجهيز (تحديد مجمع بنقرة واحدة) */}
-                                <button
-                                  type="button"
-                                  className={`outstock-btn ${isStagedPrep ? 'outstock-btn-staged-prep' : 'outstock-btn-secondary'}`}
-                                  onClick={() => handleToggleIndividualDecision(order, 'in_preparation')}
-                                  disabled={!canChangeStatus || isProcessing}
-                                  style={{
-                                    padding: '5px 9px',
-                                    fontSize: '11.5px',
-                                    fontWeight: '800',
-                                    ...(isStagedPrep ? {} : {
-                                      borderColor: '#7dd3fc',
-                                      color: '#0369a1',
-                                      background: '#f0f9ff'
-                                    })
-                                  }}
-                                  title={isStagedPrep ? "انقر لإلغاء التحديد" : "تحديد الصنف كـ قيد التجهيز والشحن لإرساله ضمن الدفعة"}
-                                >
-                                  <Truck size={13} />
-                                  <span>{isStagedPrep ? 'قيد التجهيز (محدد ✓)' : 'قيد التجهيز 🚚'}</span>
-                                </button>
+                                  {/* زر قيد التجهيز (تحديد مجمع بنقرة واحدة) */}
+                                  <button
+                                    type="button"
+                                    className={`outstock-btn ${isStagedPrep ? 'outstock-btn-staged-prep' : 'outstock-btn-secondary'}`}
+                                    onClick={() => handleToggleIndividualDecision(order, 'in_preparation')}
+                                    disabled={!canChangeStatus || isProcessing}
+                                    style={{
+                                      padding: '5px 9px',
+                                      fontSize: '11.5px',
+                                      fontWeight: '800',
+                                      ...(isStagedPrep ? {} : {
+                                        borderColor: '#7dd3fc',
+                                        color: '#0369a1',
+                                        background: '#f0f9ff'
+                                      })
+                                    }}
+                                    title={isStagedPrep ? "انقر لإلغاء التحديد" : "تحديد الصنف كـ قيد التجهيز والشحن لإرساله ضمن الدفعة"}
+                                  >
+                                    <Truck size={13} />
+                                    <span>{isStagedPrep ? 'قيد التجهيز (محدد ✓)' : 'قيد التجهيز 🚚'}</span>
+                                  </button>
 
-                                {/* زر غير متوفر */}
-                                <button
-                                  type="button"
-                                  className="outstock-btn outstock-btn-secondary"
-                                  onClick={() => handleQuickOrderAction(order, 'unavailable')}
-                                  disabled={!canChangeStatus || isProcessing}
-                                  style={{
-                                    padding: '5px 9px',
-                                    fontSize: '11.5px',
-                                    fontWeight: '800',
-                                    borderColor: '#fca5a5',
-                                    color: '#b91c1c',
-                                    background: '#fef2f2'
-                                  }}
-                                  title="شطب الصنف وتحديد السبب واقتراح البدائل الذكية"
-                                >
-                                  <XCircle size={13} />
-                                  <span>غير متوفر</span>
-                                </button>
+                                  {/* زر غير متوفر */}
+                                  <button
+                                    type="button"
+                                    className="outstock-btn outstock-btn-secondary"
+                                    onClick={() => handleQuickOrderAction(order, 'unavailable')}
+                                    disabled={!canChangeStatus || isProcessing}
+                                    style={{
+                                      padding: '5px 9px',
+                                      fontSize: '11.5px',
+                                      fontWeight: '800',
+                                      borderColor: '#fca5a5',
+                                      color: '#b91c1c',
+                                      background: '#fef2f2'
+                                    }}
+                                    title="شطب الصنف وتحديد السبب واقتراح البدائل الذكية"
+                                  >
+                                    <XCircle size={13} />
+                                    <span>غير متوفر</span>
+                                  </button>
 
-                                {/* زر تعديل الكمية */}
-                            <button
-                              type="button"
-                              className="outstock-btn outstock-btn-secondary"
-                              onClick={() => handleOpenAdjustOrderModal(order)}
-                              disabled={!canChangeStatus || isProcessing}
-                              style={{
-                                padding: '5px 8px',
-                                fontSize: '11.5px',
-                                borderColor: '#fde68a',
-                                color: '#b45309',
-                                background: '#fffbeb'
-                              }}
-                              title="تعديل الكمية المعتمدة وتدوين الملاحظات"
-                            >
-                              <Edit3 size={13} />
-                            </button>
+                                  {/* زر تعديل الكمية */}
+                                  <button
+                                    type="button"
+                                    className="outstock-btn outstock-btn-secondary"
+                                    onClick={() => handleOpenAdjustOrderModal(order)}
+                                    disabled={!canChangeStatus || isProcessing}
+                                    style={{
+                                      padding: '5px 8px',
+                                      fontSize: '11.5px',
+                                      borderColor: '#fde68a',
+                                      color: '#b45309',
+                                      background: '#fffbeb'
+                                    }}
+                                    title="تعديل الكمية المعتمدة وتدوين الملاحظات"
+                                  >
+                                    <Edit3 size={13} />
+                                  </button>
 
-                            {/* زر تحويل الصنف */}
-                            <button
-                              type="button"
-                              className="outstock-btn outstock-btn-secondary"
-                              onClick={() => handleConvertOrderTypePrompt(order)}
-                              disabled={!canChangeStatus || isProcessing}
-                              style={{
-                                padding: '5px 8px',
-                                fontSize: '11.5px',
-                                borderColor: order.itemType === 'cosmetics' ? '#bae6fd' : '#fbcfe8',
-                                color: order.itemType === 'cosmetics' ? '#0284c7' : '#db2777',
-                                background: order.itemType === 'cosmetics' ? '#f0f9ff' : '#fdf2f8'
-                              }}
-                              title={order.itemType === 'cosmetics' ? 'تحويل لدوائي' : 'تحويل لتجميل'}
-                            >
-                              {order.itemType === 'cosmetics' ? <Pill size={13} /> : <Sparkles size={13} />}
-                            </button>
-                          </div>
-                        );
-                      })()}
-                    </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {filteredIndividualOrders.length > visibleIndividualCount && (
-              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleIndividualCount((prev) => prev + 40)}
-                  style={{
-                    padding: '9px 20px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f8fafc',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#0f172a',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض المزيد (+40 طلب) ⚡</span>
-                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
-                    (المتبقي {filteredIndividualOrders.length - visibleIndividualCount} من أصل {filteredIndividualOrders.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleIndividualCount(filteredIndividualOrders.length)}
-                  style={{
-                    padding: '9px 16px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f1f5f9',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#475569',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض الكل ({filteredIndividualOrders.length})</span>
-                </button>
+                                  {/* أزرار تحويل تصنيف الصنف (دوائي / مستلزمات طبية / تجميل) */}
+                                  {normalizeOutstockItemType(order.itemType) !== 'medication' && (
+                                    <button
+                                      type="button"
+                                      className="outstock-btn outstock-btn-secondary"
+                                      onClick={() => handleConvertOrderTypePrompt(order, 'medication')}
+                                      disabled={!canChangeStatus || isProcessing}
+                                      style={{
+                                        padding: '5px 7px',
+                                        fontSize: '11px',
+                                        borderColor: '#a7f3d0',
+                                        color: '#059669',
+                                        background: '#ecfdf5'
+                                      }}
+                                      title="تحويل لدوائي 💊"
+                                    >
+                                      <Pill size={13} />
+                                    </button>
+                                  )}
+                                  {normalizeOutstockItemType(order.itemType) !== 'medical_supplies' && (
+                                    <button
+                                      type="button"
+                                      className="outstock-btn outstock-btn-secondary"
+                                      onClick={() => handleConvertOrderTypePrompt(order, 'medical_supplies')}
+                                      disabled={!canChangeStatus || isProcessing}
+                                      style={{
+                                        padding: '5px 7px',
+                                        fontSize: '11px',
+                                        borderColor: '#7dd3fc',
+                                        color: '#0284c7',
+                                        background: '#e0f2fe'
+                                      }}
+                                      title="تحويل لمستلزمات طبية 🩺"
+                                    >
+                                      <Stethoscope size={13} />
+                                    </button>
+                                  )}
+                                  {normalizeOutstockItemType(order.itemType) !== 'paperwork' && (
+                                    <button
+                                      type="button"
+                                      className="outstock-btn outstock-btn-secondary"
+                                      onClick={() => handleConvertOrderTypePrompt(order, 'paperwork')}
+                                      disabled={!canChangeStatus || isProcessing}
+                                      style={{
+                                        padding: '5px 7px',
+                                        fontSize: '11px',
+                                        borderColor: '#fde68a',
+                                        color: '#d97706',
+                                        background: '#fffbeb'
+                                      }}
+                                      title="تحويل لورقيات 📄"
+                                    >
+                                      <FileText size={13} />
+                                    </button>
+                                  )}
+                                  {normalizeOutstockItemType(order.itemType) !== 'cosmetics' && (
+                                    <button
+                                      type="button"
+                                      className="outstock-btn outstock-btn-secondary"
+                                      onClick={() => handleConvertOrderTypePrompt(order, 'cosmetics')}
+                                      disabled={!canChangeStatus || isProcessing}
+                                      style={{
+                                        padding: '5px 7px',
+                                        fontSize: '11px',
+                                        borderColor: '#fbcfe8',
+                                        color: '#db2777',
+                                        background: '#fdf2f8'
+                                      }}
+                                      title="تحويل لمستحضرات تجميل 💄"
+                                    >
+                                      <Sparkles size={13} />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
-            )}
+
+              {filteredIndividualOrders.length > visibleIndividualCount && (
+                <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleIndividualCount((prev) => prev + 40)}
+                    style={{
+                      padding: '9px 20px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f8fafc',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#0f172a',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض المزيد (+40 طلب) ⚡</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                      (المتبقي {filteredIndividualOrders.length - visibleIndividualCount} من أصل {filteredIndividualOrders.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleIndividualCount(filteredIndividualOrders.length)}
+                    style={{
+                      padding: '9px 16px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f1f5f9',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#475569',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض الكل ({filteredIndividualOrders.length})</span>
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1948,480 +2147,564 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
             </div>
           ) : (
             <>
-            <div className="outstock-table-wrap">
-              <table className="outstock-table">
-                <thead>
-                  <tr>
-                    <th>الفرع الطالب</th>
-                    <th>صنف الدواء</th>
-                    <th>الوحدة المطلوبة</th>
-                    <th>إجمالي الكمية</th>
-                    <th>عدد طلبات العملاء</th>
-                    <th>القرار السريع لإدارة المشتريات</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredItems.slice(0, visibleAggregatedCount).map((item, idx) => {
-                    const key = `${item.branch_id}_${item.medication_name}_${item.unit_type}`;
-                    const decision = decisions[key];
+              <div className="outstock-table-wrap">
+                <table className="outstock-table">
+                  <thead>
+                    <tr>
+                      <th>الفرع الطالب</th>
+                      <th>صنف الدواء</th>
+                      <th>الوحدة المطلوبة</th>
+                      <th>إجمالي الكمية</th>
+                      <th>عدد طلبات العملاء</th>
+                      <th>القرار السريع لإدارة المشتريات</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredItems.slice(0, visibleAggregatedCount).map((item, idx) => {
+                      const key = `${item.branch_id}_${item.medication_name}_${item.unit_type}`;
+                      const decision = decisions[key];
 
-                    return (
-                      <tr
-                        key={idx}
-                        className={
-                          decision === 'available'
-                            ? 'table-row-selected'
-                            : decision === 'unavailable'
-                            ? 'table-row-danger'
-                            : ''
-                        }
-                      >
-                        {/* الفرع */}
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <div style={{
-                              width: '32px',
-                              height: '32px',
-                              borderRadius: '8px',
-                              background: '#f0fdfa',
-                              border: '1px solid #ccfbf1',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              color: '#0d9488'
-                            }}>
-                              <Building2 size={16} />
-                            </div>
-                            <div>
-                              <div style={{ fontWeight: '800', color: 'var(--text, #0f172a)' }}>
-                                {item.branch_name || item.branch_id}
+                      return (
+                        <tr
+                          key={idx}
+                          className={
+                            decision === 'available'
+                              ? 'table-row-selected'
+                              : decision === 'unavailable'
+                                ? 'table-row-danger'
+                                : ''
+                          }
+                        >
+                          {/* الفرع */}
+                          <td>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <div style={{
+                                width: '32px',
+                                height: '32px',
+                                borderRadius: '8px',
+                                background: '#f0fdfa',
+                                border: '1px solid #ccfbf1',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                color: '#0d9488'
+                              }}>
+                                <Building2 size={16} />
                               </div>
-                              {(item.item_details || []).some(d => d.isTransferred) ? (
-                                <small style={{ color: '#7c3aed', fontSize: '11px', fontWeight: '800' }}>
-                                  فرع الاستلام (محول إليه) 🔄
-                                </small>
-                              ) : (
-                                <small style={{ color: 'var(--muted, #64748b)', fontSize: '11px' }}>
-                                  فرع صيدلية معتمد
-                                </small>
-                              )}
+                              <div>
+                                <div style={{ fontWeight: '800', color: 'var(--text, #0f172a)' }}>
+                                  {item.branch_name || item.branch_id}
+                                </div>
+                                {(item.item_details || []).some(d => d.isTransferred) ? (
+                                  <small style={{ color: '#7c3aed', fontSize: '11px', fontWeight: '800' }}>
+                                    فرع الاستلام (محول إليه) 🔄
+                                  </small>
+                                ) : (
+                                  <small style={{ color: 'var(--muted, #64748b)', fontSize: '11px' }}>
+                                    فرع صيدلية معتمد
+                                  </small>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        </td>
+                          </td>
 
-                        {/* صنف الدواء */}
-                        <td style={{ minWidth: '160px', maxWidth: '300px', verticalAlign: 'top' }}>
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '5px' }}>
-                            <div style={{
-                              fontWeight: '900',
-                              fontSize: '14px',
-                              color: '#0d9488',
-                              wordBreak: 'break-word',
-                              overflowWrap: 'anywhere',
-                              whiteSpace: 'normal',
-                              lineHeight: 1.4
-                            }}>
-                              {item.medication_name}
+                          {/* صنف الدواء */}
+                          <td style={{ minWidth: '160px', maxWidth: '300px', verticalAlign: 'top' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '5px' }}>
+                              <div style={{
+                                fontWeight: '900',
+                                fontSize: '14px',
+                                color: '#0d9488',
+                                wordBreak: 'break-word',
+                                overflowWrap: 'anywhere',
+                                whiteSpace: 'normal',
+                                lineHeight: 1.4
+                              }}>
+                                {item.medication_name}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                {normalizeOutstockItemType(item.item_type) === 'cosmetics' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedCosmeticsItem(item)}
+                                    style={{
+                                      fontSize: '11px',
+                                      background: '#fce7f3',
+                                      color: '#be185d',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      fontWeight: '800',
+                                      border: '1px solid #fbcfe8',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px'
+                                    }}
+                                    title="عرض وتعديل مواصفات مستحضر التجميل، الماركة، وطريقة الاستخدام 💄"
+                                  >
+                                    <span>💄 بطاقة المستحضر</span>
+                                  </button>
+                                ) : normalizeOutstockItemType(item.item_type) === 'medical_supplies' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedMedicalSupplyItem(item)}
+                                    style={{
+                                      fontSize: '11px',
+                                      background: '#e0f2fe',
+                                      color: '#0369a1',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      fontWeight: '800',
+                                      border: '1px solid #7dd3fc',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px'
+                                    }}
+                                    title="عرض مواصفات المستلزم الطبي 🩺"
+                                  >
+                                    <span>🩺 مستلزمات طبية</span>
+                                  </button>
+                                ) : normalizeOutstockItemType(item.item_type) === 'paperwork' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedPaperworkItem(item)}
+                                    style={{
+                                      fontSize: '11px',
+                                      background: '#fffbeb',
+                                      color: '#b45309',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      fontWeight: '800',
+                                      border: '1px solid #fde68a',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px'
+                                    }}
+                                    title="عرض مواصفات الورقيات والمطبوعات 📄"
+                                  >
+                                    <span>📄 ورقيات</span>
+                                  </button>
+                                ) : (
+                                  <span style={{ fontSize: '11px', background: '#ecfdf5', color: '#047857', padding: '2px 7px', borderRadius: '6px', fontWeight: '800' }}>
+                                    💊 دواء
+                                  </span>
+                                )}
+                                {Boolean(item.order_type === 'branch' || (item.item_details || []).some(d => d.orderType === 'branch')) && (
+                                  <span style={{ fontSize: '11px', background: '#fef3c7', color: '#92400e', padding: '2px 7px', borderRadius: '6px', fontWeight: '800' }}>
+                                    🏢 طلب فرع
+                                  </span>
+                                )}
+                                {Boolean((item.item_details || []).some(d => d.isTransferred)) && (
+                                  <span
+                                    style={{
+                                      fontSize: '11px',
+                                      background: '#f5f3ff',
+                                      color: '#6d28d9',
+                                      padding: '2px 8px',
+                                      borderRadius: '6px',
+                                      fontWeight: '800',
+                                      border: '1px solid #ddd6fe'
+                                    }}
+                                    title={(item.item_details || [])
+                                      .filter(d => d.isTransferred)
+                                      .map(d => `طلب #${d.orderNumber}: محرر بفرع [${d.sourceBranchName || 'آخر'}] ومحول للاستلام بهذا الفرع`)
+                                      .join(' | ')}
+                                  >
+                                    🔄 محول للاستلام بهذا الفرع
+                                  </span>
+                                )}
+                                {(() => {
+                                  const attachedImg = item.medication_image_url || (item.item_details || []).find(d => d.medicationImageUrl)?.medicationImageUrl;
+                                  if (!attachedImg) return null;
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenImagePreview(attachedImg, `${item.medication_name} - ${item.branch_name || ''}`)}
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        padding: '3px 8px',
+                                        borderRadius: '6px',
+                                        background: '#ecfeff',
+                                        color: '#0891b2',
+                                        border: '1px solid #a5f3fc',
+                                        fontSize: '11px',
+                                        fontWeight: '700',
+                                        cursor: 'pointer'
+                                      }}
+                                      title="عرض صورة الدواء أو الروشتة المرفقة بطلب العميل"
+                                    >
+                                      <Camera size={13} color="#0891b2" />
+                                      <span>📷 روشتة / صورة مرفقة</span>
+                                    </button>
+                                  );
+                                })()}
+                                {item.bestSupplierMatch && (
+                                  <div
+                                    style={{
+                                      marginTop: '5px',
+                                      padding: '4px 9px',
+                                      borderRadius: '6px',
+                                      background: '#f0fdf4',
+                                      border: '1.5px solid #86efac',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '6px',
+                                      fontSize: '11.5px',
+                                      fontWeight: '800',
+                                      color: '#15803d',
+                                      boxShadow: '0 1px 2px rgba(16, 185, 129, 0.1)'
+                                    }}
+                                    title={`سعر الشراء المتوقع: ${item.bestSupplierMatch.unitPrice} ج (الرسمي: ${item.bestSupplierMatch.publicPrice} ج) — وفر ${item.bestSupplierMatch.savingsPerPack} ج لكل علبة`}
+                                  >
+                                    <Tag size={13} color="#16a34a" />
+                                    <span>أفضل خصم: <strong>{item.bestSupplierMatch.supplierName}</strong> ({item.bestSupplierMatch.discountPercent}%)</span>
+                                    {item.bestSupplierMatch.savingsPerPack > 0 && (
+                                      <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 5px', borderRadius: '4px', fontSize: '10.5px' }}>
+                                        وفر {item.bestSupplierMatch.savingsPerPack} ج/علبة
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              <small style={{ color: 'var(--muted, #64748b)', fontSize: '11px' }}>
+                                {(item.order_type === 'branch' || (item.item_details || []).some(d => d.orderType === 'branch'))
+                                  ? 'نواقص مخزن الفرع الداخلي'
+                                  : 'مسجل كحجز مسبق للعملاء'}
+                              </small>
                             </div>
+                          </td>
+
+                          {/* الوحدة */}
+                          <td>
+                            <span className="outstock-badge" style={{ background: '#f1f5f9', color: '#334155' }}>
+                              {item.unit_type === 'strip' ? 'شريط' : 'علبة'}
+                            </span>
+                          </td>
+
+                          {/* إجمالي الكمية المطلوبة */}
+                          <td>
+                            <span style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '4px 10px',
+                              borderRadius: '8px',
+                              background: '#ecfeff',
+                              color: '#0e7490',
+                              fontWeight: '900',
+                              fontSize: '14.5px',
+                              border: '1px solid #cffafe'
+                            }}>
+                              <Package size={14} />
+                              {item.total_requested_qty}
+                            </span>
+                          </td>
+
+                          {/* عدد طلبات العملاء */}
+                          <td>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <span className="outstock-badge partial">
+                                {item.orders_count} عميل بانتظار التوفير
+                              </span>
+                              {(() => {
+                                const inPrepCount = (item.item_details || []).filter(d => normalizeItemStatus(d.itemStatus) === 'in_preparation').length;
+                                const totalCount = (item.item_details || []).length || item.orders_count || 1;
+                                if (inPrepCount === totalCount && totalCount > 0) {
+                                  return (
+                                    <span style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: '#e0f2fe',
+                                      color: '#0284c7',
+                                      padding: '2px 7px',
+                                      borderRadius: '5px',
+                                      fontWeight: '800',
+                                      fontSize: '11px',
+                                      border: '1px solid #bae6fd'
+                                    }}>
+                                      <Truck size={11} />
+                                      <span>قيد التجهيز بالفعل 🚚</span>
+                                    </span>
+                                  );
+                                }
+                                if (inPrepCount > 0) {
+                                  return (
+                                    <span style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: '#e0f2fe',
+                                      color: '#0284c7',
+                                      padding: '2px 7px',
+                                      borderRadius: '5px',
+                                      fontWeight: '800',
+                                      fontSize: '11px',
+                                      border: '1px solid #bae6fd'
+                                    }}>
+                                      <Truck size={11} />
+                                      <span>قيد التجهيز ({inPrepCount}/{totalCount}) 🚚</span>
+                                    </span>
+                                  );
+                                }
+                                return null;
+                              })()}
+                            </div>
+                          </td>
+
+                          {/* أزرار اتخاذ القرار المباشرة */}
+                          <td>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                              {item.item_type === 'cosmetics' ? (
+                              {/* 1. متوفر بالفرع */}
+                              <button
+                                type="button"
+                                className={`outstock-btn ${decision === 'available' ? 'outstock-btn-success' : 'outstock-btn-secondary'}`}
+                                onClick={() => canChangeStatus ? handleSetDecision(key, 'available') : showToast?.('⛔ ليس لديك صلاحية تغيير أو اتخاذ قرارات بشأن حالة الطلبات')}
+                                disabled={!canChangeStatus}
+                                style={{
+                                  padding: '6px 10px',
+                                  fontSize: '12px',
+                                  borderColor: decision === 'available' ? '#059669' : '#a7f3d0',
+                                  color: decision === 'available' ? '#ffffff' : '#047857',
+                                  background: decision === 'available' ? '#059669' : '#f0fdf4',
+                                  opacity: !canChangeStatus ? 0.45 : 1,
+                                  cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
+                                }}
+                                title={!canChangeStatus ? 'ليس لديك صلاحية اتخاذ قرارات التوفير' : 'تحديد الصنف كمتوفر وإضافته لدفعة الإرسال'}
+                              >
+                                <CheckCircle2 size={14} />
+                                <span>متوفر</span>
+                              </button>
+
+                              {/* 2. قيد التجهيز 🚚 */}
+                              {(() => {
+                                const inPrepCount = (item.item_details || []).filter(d => normalizeItemStatus(d.itemStatus) === 'in_preparation').length;
+                                const totalCount = (item.item_details || []).length || item.orders_count || 1;
+                                const isAlreadyInPrep = inPrepCount === totalCount && totalCount > 0;
+
+                                return (
+                                  <button
+                                    type="button"
+                                    className={`outstock-btn ${decision === 'in_preparation' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
+                                    onClick={() => canChangeStatus ? handleSetDecision(key, 'in_preparation', item) : showToast?.('⛔ ليس لديك صلاحية')}
+                                    disabled={!canChangeStatus}
+                                    style={{
+                                      padding: '6px 10px',
+                                      fontSize: '12px',
+                                      borderColor: decision === 'in_preparation' ? '#0284c7' : (isAlreadyInPrep ? '#38bdf8' : '#7dd3fc'),
+                                      color: decision === 'in_preparation' ? '#ffffff' : (isAlreadyInPrep ? '#0284c7' : '#0369a1'),
+                                      background: decision === 'in_preparation' ? '#0284c7' : '#f0f9ff',
+                                      opacity: !canChangeStatus ? 0.45 : 1,
+                                      cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
+                                    }}
+                                    title={!canChangeStatus ? 'ليس لديك صلاحية' : (isAlreadyInPrep ? 'الصنف معتمد كـ قيد التجهيز بالفعل بقاعدة البيانات 🚚' : 'تحديد الصنف كقيد التجهيز والشحن للفرع')}
+                                  >
+                                    <Truck size={14} />
+                                    <span>{isAlreadyInPrep && !decision ? 'قيد التجهيز (معتمد) 🚚' : 'قيد التجهيز 🚚'}</span>
+                                  </button>
+                                );
+                              })()}
+
+                              {/* 3. غير متوفر بالسوق */}
+                              <button
+                                type="button"
+                                className={`outstock-btn ${decision === 'unavailable' ? 'outstock-btn-danger' : 'outstock-btn-secondary'}`}
+                                onClick={() => canChangeStatus ? handleSetDecision(key, 'unavailable', item) : showToast?.('⛔ ليس لديك صلاحية شطب الأصناف أو تغيير حالتها')}
+                                disabled={!canChangeStatus}
+                                style={{
+                                  padding: '6px 10px',
+                                  fontSize: '12px',
+                                  borderColor: decision === 'unavailable' ? '#dc2626' : '#fecdd3',
+                                  color: decision === 'unavailable' ? '#ffffff' : '#be123c',
+                                  background: decision === 'unavailable' ? '#dc2626' : '#fff1f2',
+                                  opacity: !canChangeStatus ? 0.45 : 1,
+                                  cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
+                                }}
+                                title={!canChangeStatus ? 'ليس لديك صلاحية شطب الأصناف' : 'تحديد الصنف كغير متوفر بالسوق وشطبه'}
+                              >
+                                <XCircle size={14} />
+                                <span>غير متوفر</span>
+                              </button>
+
+                              {/* 4. تعديل الكمية وإضافة ملاحظات المشتريات */}
+                              <button
+                                type="button"
+                                className="outstock-btn outstock-btn-secondary"
+                                onClick={() => canChangeStatus ? handleOpenAdjustModal(item) : showToast?.('⛔ ليس لديك صلاحية تعديل كميات طلبات الفروع')}
+                                disabled={!canChangeStatus}
+                                style={{
+                                  padding: '6px 10px',
+                                  fontSize: '12px',
+                                  borderColor: '#fde68a',
+                                  color: '#b45309',
+                                  background: '#fffbeb',
+                                  opacity: !canChangeStatus ? 0.45 : 1,
+                                  cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
+                                }}
+                                title={!canChangeStatus ? 'ليس لديك صلاحية تعديل الكميات' : 'تعديل الكمية المعتمدة وتدوين ملاحظات مدير المشتريات / مسؤول المستحضرات وإشعار الصيدلية'}
+                              >
+                                <Edit3 size={14} />
+                                <span>تعديل</span>
+                              </button>
+
+                              {/* 5. أزرار تحويل وتصحيح نوع الصنف (دوائي / مستلزمات طبية / تجميل) لنقله للمسؤول المختص فوراً */}
+                              {normalizeOutstockItemType(item.item_type) !== 'medication' && (
                                 <button
                                   type="button"
-                                  onClick={() => setSelectedCosmeticsItem(item)}
+                                  className="outstock-btn outstock-btn-secondary"
+                                  onClick={() => handleConvertItemTypePrompt(item, 'medication')}
+                                  disabled={isProcessing}
                                   style={{
-                                    fontSize: '11px',
-                                    background: '#fce7f3',
-                                    color: '#be185d',
-                                    padding: '2px 8px',
-                                    borderRadius: '6px',
-                                    fontWeight: '800',
-                                    border: '1px solid #fbcfe8',
-                                    cursor: 'pointer',
+                                    padding: '6px 9px',
+                                    fontSize: '12px',
+                                    borderColor: '#a7f3d0',
+                                    color: '#047857',
+                                    background: '#ecfdf5',
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     gap: '4px'
                                   }}
-                                  title="عرض وتعديل مواصفات مستحضر التجميل، الماركة، وطريقة الاستخدام 💄"
+                                  title="تصحيح تصنيف الصنف إلى (صنف دوائي) ونقله فوراً لشاشة مدير المشتريات"
                                 >
-                                  <span>💄 بطاقة المستحضر</span>
+                                  <Pill size={14} color="#059669" />
+                                  <span>دوائي</span>
                                 </button>
-                            ) : (
-                              <span style={{ fontSize: '11px', background: '#e0f2fe', color: '#0369a1', padding: '2px 7px', borderRadius: '6px', fontWeight: '800' }}>
-                                💊 دواء
-                              </span>
-                            )}
-                            {Boolean(item.order_type === 'branch' || (item.item_details || []).some(d => d.orderType === 'branch')) && (
-                              <span style={{ fontSize: '11px', background: '#fef3c7', color: '#92400e', padding: '2px 7px', borderRadius: '6px', fontWeight: '800' }}>
-                                🏢 طلب فرع
-                              </span>
-                            )}
-                            {Boolean((item.item_details || []).some(d => d.isTransferred)) && (
-                              <span
-                                style={{
-                                  fontSize: '11px',
-                                  background: '#f5f3ff',
-                                  color: '#6d28d9',
-                                  padding: '2px 8px',
-                                  borderRadius: '6px',
-                                  fontWeight: '800',
-                                  border: '1px solid #ddd6fe'
-                                }}
-                                title={(item.item_details || [])
-                                  .filter(d => d.isTransferred)
-                                  .map(d => `طلب #${d.orderNumber}: محرر بفرع [${d.sourceBranchName || 'آخر'}] ومحول للاستلام بهذا الفرع`)
-                                  .join(' | ')}
-                              >
-                                🔄 محول للاستلام بهذا الفرع
-                              </span>
-                            )}
-                            {(() => {
-                              const attachedImg = item.medication_image_url || (item.item_details || []).find(d => d.medicationImageUrl)?.medicationImageUrl;
-                              if (!attachedImg) return null;
-                              return (
+                              )}
+                              {normalizeOutstockItemType(item.item_type) !== 'medical_supplies' && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setPreviewOrderImageUrl(attachedImg);
-                                    setPreviewOrderImageTitle(`${item.medication_name} - ${item.branch_name || ''}`);
-                                  }}
+                                  className="outstock-btn outstock-btn-secondary"
+                                  onClick={() => handleConvertItemTypePrompt(item, 'medical_supplies')}
+                                  disabled={isProcessing}
                                   style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '4px',
-                                    padding: '3px 8px',
-                                    borderRadius: '6px',
-                                    background: '#ecfeff',
-                                    color: '#0891b2',
-                                    border: '1px solid #a5f3fc',
-                                    fontSize: '11px',
-                                    fontWeight: '700',
-                                    cursor: 'pointer'
-                                  }}
-                                  title="عرض صورة الدواء أو الروشتة المرفقة بطلب العميل"
-                                >
-                                  <Camera size={13} color="#0891b2" />
-                                  <span>📷 روشتة / صورة مرفقة</span>
-                                </button>
-                              );
-                            })()}
-                            {item.bestSupplierMatch && (
-                              <div
-                                style={{
-                                  marginTop: '5px',
-                                  padding: '4px 9px',
-                                  borderRadius: '6px',
-                                  background: '#f0fdf4',
-                                  border: '1.5px solid #86efac',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '6px',
-                                  fontSize: '11.5px',
-                                  fontWeight: '800',
-                                  color: '#15803d',
-                                  boxShadow: '0 1px 2px rgba(16, 185, 129, 0.1)'
-                                }}
-                                title={`سعر الشراء المتوقع: ${item.bestSupplierMatch.unitPrice} ج (الرسمي: ${item.bestSupplierMatch.publicPrice} ج) — وفر ${item.bestSupplierMatch.savingsPerPack} ج لكل علبة`}
-                              >
-                                <Tag size={13} color="#16a34a" />
-                                <span>أفضل خصم: <strong>{item.bestSupplierMatch.supplierName}</strong> ({item.bestSupplierMatch.discountPercent}%)</span>
-                                {item.bestSupplierMatch.savingsPerPack > 0 && (
-                                  <span style={{ background: '#dcfce7', color: '#166534', padding: '1px 5px', borderRadius: '4px', fontSize: '10.5px' }}>
-                                    وفر {item.bestSupplierMatch.savingsPerPack} ج/علبة
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                            <small style={{ color: 'var(--muted, #64748b)', fontSize: '11px' }}>
-                              {(item.order_type === 'branch' || (item.item_details || []).some(d => d.orderType === 'branch'))
-                                ? 'نواقص مخزن الفرع الداخلي'
-                                : 'مسجل كحجز مسبق للعملاء'}
-                            </small>
-                          </div>
-                        </td>
-
-                        {/* الوحدة */}
-                        <td>
-                          <span className="outstock-badge" style={{ background: '#f1f5f9', color: '#334155' }}>
-                            {item.unit_type === 'strip' ? 'شريط' : 'علبة'}
-                          </span>
-                        </td>
-
-                        {/* إجمالي الكمية المطلوبة */}
-                        <td>
-                          <span style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            padding: '4px 10px',
-                            borderRadius: '8px',
-                            background: '#ecfeff',
-                            color: '#0e7490',
-                            fontWeight: '900',
-                            fontSize: '14.5px',
-                            border: '1px solid #cffafe'
-                          }}>
-                            <Package size={14} />
-                            {item.total_requested_qty}
-                          </span>
-                        </td>
-
-                        {/* عدد طلبات العملاء */}
-                        <td>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                            <span className="outstock-badge partial">
-                              {item.orders_count} عميل بانتظار التوفير
-                            </span>
-                            {(() => {
-                              const inPrepCount = (item.item_details || []).filter(d => normalizeItemStatus(d.itemStatus) === 'in_preparation').length;
-                              const totalCount = (item.item_details || []).length || item.orders_count || 1;
-                              if (inPrepCount === totalCount && totalCount > 0) {
-                                return (
-                                  <span style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '4px',
-                                    background: '#e0f2fe',
-                                    color: '#0284c7',
-                                    padding: '2px 7px',
-                                    borderRadius: '5px',
-                                    fontWeight: '800',
-                                    fontSize: '11px',
-                                    border: '1px solid #bae6fd'
-                                  }}>
-                                    <Truck size={11} />
-                                    <span>قيد التجهيز بالفعل 🚚</span>
-                                  </span>
-                                );
-                              }
-                              if (inPrepCount > 0) {
-                                return (
-                                  <span style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '4px',
-                                    background: '#e0f2fe',
-                                    color: '#0284c7',
-                                    padding: '2px 7px',
-                                    borderRadius: '5px',
-                                    fontWeight: '800',
-                                    fontSize: '11px',
-                                    border: '1px solid #bae6fd'
-                                  }}>
-                                    <Truck size={11} />
-                                    <span>قيد التجهيز ({inPrepCount}/{totalCount}) 🚚</span>
-                                  </span>
-                                );
-                              }
-                              return null;
-                            })()}
-                          </div>
-                        </td>
-
-                        {/* أزرار اتخاذ القرار المباشرة */}
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            {/* 1. متوفر بالفرع */}
-                            <button
-                              type="button"
-                              className={`outstock-btn ${decision === 'available' ? 'outstock-btn-success' : 'outstock-btn-secondary'}`}
-                              onClick={() => canChangeStatus ? handleSetDecision(key, 'available') : showToast?.('⛔ ليس لديك صلاحية تغيير أو اتخاذ قرارات بشأن حالة الطلبات')}
-                              disabled={!canChangeStatus}
-                              style={{
-                                padding: '6px 10px',
-                                fontSize: '12px',
-                                borderColor: decision === 'available' ? '#059669' : '#a7f3d0',
-                                color: decision === 'available' ? '#ffffff' : '#047857',
-                                background: decision === 'available' ? '#059669' : '#f0fdf4',
-                                opacity: !canChangeStatus ? 0.45 : 1,
-                                cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
-                              }}
-                              title={!canChangeStatus ? 'ليس لديك صلاحية اتخاذ قرارات التوفير' : 'تحديد الصنف كمتوفر وإضافته لدفعة الإرسال'}
-                            >
-                              <CheckCircle2 size={14} />
-                              <span>متوفر</span>
-                            </button>
-
-                            {/* 2. قيد التجهيز 🚚 */}
-                            {(() => {
-                              const inPrepCount = (item.item_details || []).filter(d => normalizeItemStatus(d.itemStatus) === 'in_preparation').length;
-                              const totalCount = (item.item_details || []).length || item.orders_count || 1;
-                              const isAlreadyInPrep = inPrepCount === totalCount && totalCount > 0;
-
-                              return (
-                                <button
-                                  type="button"
-                                  className={`outstock-btn ${decision === 'in_preparation' ? 'outstock-btn-primary' : 'outstock-btn-secondary'}`}
-                                  onClick={() => canChangeStatus ? handleSetDecision(key, 'in_preparation', item) : showToast?.('⛔ ليس لديك صلاحية')}
-                                  disabled={!canChangeStatus}
-                                  style={{
-                                    padding: '6px 10px',
+                                    padding: '6px 9px',
                                     fontSize: '12px',
-                                    borderColor: decision === 'in_preparation' ? '#0284c7' : (isAlreadyInPrep ? '#38bdf8' : '#7dd3fc'),
-                                    color: decision === 'in_preparation' ? '#ffffff' : (isAlreadyInPrep ? '#0284c7' : '#0369a1'),
-                                    background: decision === 'in_preparation' ? '#0284c7' : '#f0f9ff',
-                                    opacity: !canChangeStatus ? 0.45 : 1,
-                                    cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
+                                    borderColor: '#7dd3fc',
+                                    color: '#0369a1',
+                                    background: '#e0f2fe',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px'
                                   }}
-                                  title={!canChangeStatus ? 'ليس لديك صلاحية' : (isAlreadyInPrep ? 'الصنف معتمد كـ قيد التجهيز بالفعل بقاعدة البيانات 🚚' : 'تحديد الصنف كقيد التجهيز والشحن للفرع')}
+                                  title="تصحيح تصنيف الصنف إلى (مستلزمات طبية) ونقله فوراً لشاشة مدير المشتريات"
                                 >
-                                  <Truck size={14} />
-                                  <span>{isAlreadyInPrep && !decision ? 'قيد التجهيز (معتمد) 🚚' : 'قيد التجهيز 🚚'}</span>
+                                  <Stethoscope size={14} color="#0284c7" />
+                                  <span>مستلزمات</span>
                                 </button>
-                              );
-                            })()}
+                              )}
+                              {normalizeOutstockItemType(item.item_type) !== 'paperwork' && (
+                                <button
+                                  type="button"
+                                  className="outstock-btn outstock-btn-secondary"
+                                  onClick={() => handleConvertItemTypePrompt(item, 'paperwork')}
+                                  disabled={isProcessing}
+                                  style={{
+                                    padding: '6px 9px',
+                                    fontSize: '12px',
+                                    borderColor: '#fde68a',
+                                    color: '#b45309',
+                                    background: '#fffbeb',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px'
+                                  }}
+                                  title="تصحيح تصنيف الصنف إلى (ورقيات) ونقله فوراً لشاشة مدير المشتريات"
+                                >
+                                  <FileText size={14} color="#d97706" />
+                                  <span>ورقيات</span>
+                                </button>
+                              )}
+                              {normalizeOutstockItemType(item.item_type) !== 'cosmetics' && (
+                                <button
+                                  type="button"
+                                  className="outstock-btn outstock-btn-secondary"
+                                  onClick={() => handleConvertItemTypePrompt(item, 'cosmetics')}
+                                  disabled={isProcessing}
+                                  style={{
+                                    padding: '6px 9px',
+                                    fontSize: '12px',
+                                    borderColor: '#fbcfe8',
+                                    color: '#db2777',
+                                    background: '#fdf2f8',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px'
+                                  }}
+                                  title="تصحيح تصنيف الصنف إلى (مستحضرات تجميل) ونقله فوراً لشاشة مسؤول التجميل"
+                                >
+                                  <Sparkles size={14} color="#db2777" />
+                                  <span>تجميل</span>
+                                </button>
+                              )}
 
-                            {/* 3. غير متوفر بالسوق */}
-                            <button
-                              type="button"
-                              className={`outstock-btn ${decision === 'unavailable' ? 'outstock-btn-danger' : 'outstock-btn-secondary'}`}
-                              onClick={() => canChangeStatus ? handleSetDecision(key, 'unavailable', item) : showToast?.('⛔ ليس لديك صلاحية شطب الأصناف أو تغيير حالتها')}
-                              disabled={!canChangeStatus}
-                              style={{
-                                padding: '6px 10px',
-                                fontSize: '12px',
-                                borderColor: decision === 'unavailable' ? '#dc2626' : '#fecdd3',
-                                color: decision === 'unavailable' ? '#ffffff' : '#be123c',
-                                background: decision === 'unavailable' ? '#dc2626' : '#fff1f2',
-                                opacity: !canChangeStatus ? 0.45 : 1,
-                                cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
-                              }}
-                              title={!canChangeStatus ? 'ليس لديك صلاحية شطب الأصناف' : 'تحديد الصنف كغير متوفر بالسوق وشطبه'}
-                            >
-                              <XCircle size={14} />
-                              <span>غير متوفر</span>
-                            </button>
-
-                            {/* 4. تعديل الكمية وإضافة ملاحظات المشتريات */}
-                            <button
-                              type="button"
-                              className="outstock-btn outstock-btn-secondary"
-                              onClick={() => canChangeStatus ? handleOpenAdjustModal(item) : showToast?.('⛔ ليس لديك صلاحية تعديل كميات طلبات الفروع')}
-                              disabled={!canChangeStatus}
-                              style={{
-                                padding: '6px 10px',
-                                fontSize: '12px',
-                                borderColor: '#fde68a',
-                                color: '#b45309',
-                                background: '#fffbeb',
-                                opacity: !canChangeStatus ? 0.45 : 1,
-                                cursor: !canChangeStatus ? 'not-allowed' : 'pointer'
-                              }}
-                              title={!canChangeStatus ? 'ليس لديك صلاحية تعديل الكميات' : 'تعديل الكمية المعتمدة وتدوين ملاحظات مدير المشتريات / مسؤول المستحضرات وإشعار الصيدلية'}
-                            >
-                              <Edit3 size={14} />
-                              <span>تعديل</span>
-                            </button>
-
-                            {/* 5. زر تحويل وتصحيح نوع الصنف (دوائي <-> تجميل) لنقله للمسؤول المختص فوراً وتصحيح خطأ الصيدلي */}
-                            {item.item_type === 'cosmetics' ? (
-                              <button
-                                type="button"
-                                className="outstock-btn outstock-btn-secondary"
-                                onClick={() => handleConvertItemTypePrompt(item, 'medication')}
-                                disabled={isProcessing}
-                                style={{
-                                  padding: '6px 9px',
-                                  fontSize: '12px',
-                                  borderColor: '#bae6fd',
-                                  color: '#0369a1',
-                                  background: '#f0f9ff',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px'
-                                }}
-                                title="تصحيح تصنيف الصنف من تجميل إلى (صنف دوائي) ونقله فوراً لشاشة مدير المشتريات"
-                              >
-                                <Pill size={14} color="#0284c7" />
-                                <span>دوائي</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="outstock-btn outstock-btn-secondary"
-                                onClick={() => handleConvertItemTypePrompt(item, 'cosmetics')}
-                                disabled={isProcessing}
-                                style={{
-                                  padding: '6px 9px',
-                                  fontSize: '12px',
-                                  borderColor: '#fbcfe8',
-                                  color: '#db2777',
-                                  background: '#fdf2f8',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px'
-                                }}
-                                title="تصحيح تصنيف الصنف من دواء إلى (مستحضرات تجميل) ونقله فوراً لشاشة مسؤول التجميل"
-                              >
-                                <Sparkles size={14} color="#db2777" />
-                                <span>تجميل</span>
-                              </button>
-                            )}
-
-                            {/* زر الإرسال السريع الفردي في حال رغبة الصيدلي في إنهاء بند واحد فوراً */}
-                            {decision && (
-                              <button
-                                type="button"
-                                className="outstock-btn outstock-btn-primary"
-                                onClick={() => handleQuickAction(item, decision)}
-                                disabled={isProcessing}
-                                style={{ padding: '6px 10px', fontSize: '11.5px', fontWeight: '800' }}
-                                title="إرسال القرار لهذا الصنف فوراً ومزامنة الفرع"
-                              >
-                                <Send size={12} />
-                                <span>إرسال</span>
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {filteredItems.length > visibleAggregatedCount && (
-              <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleAggregatedCount((prev) => prev + 50)}
-                  style={{
-                    padding: '9px 20px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f8fafc',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#0f172a',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض المزيد (+50 صنف) ⚡</span>
-                  <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
-                    (المتبقي {filteredItems.length - visibleAggregatedCount} من أصل {filteredItems.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="outstock-btn outstock-btn-secondary"
-                  onClick={() => setVisibleAggregatedCount(filteredItems.length)}
-                  style={{
-                    padding: '9px 16px',
-                    fontWeight: '800',
-                    fontSize: '13px',
-                    borderRadius: '8px',
-                    background: '#f1f5f9',
-                    border: '1.5px solid #cbd5e1',
-                    color: '#475569',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <span>عرض الكل ({filteredItems.length})</span>
-                </button>
+                              {/* زر الإرسال السريع الفردي في حال رغبة الصيدلي في إنهاء بند واحد فوراً */}
+                              {decision && (
+                                <button
+                                  type="button"
+                                  className="outstock-btn outstock-btn-primary"
+                                  onClick={() => handleQuickAction(item, decision)}
+                                  disabled={isProcessing}
+                                  style={{ padding: '6px 10px', fontSize: '11.5px', fontWeight: '800' }}
+                                  title="إرسال القرار لهذا الصنف فوراً ومزامنة الفرع"
+                                >
+                                  <Send size={12} />
+                                  <span>إرسال</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
-            )}
+
+              {filteredItems.length > visibleAggregatedCount && (
+                <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleAggregatedCount((prev) => prev + 50)}
+                    style={{
+                      padding: '9px 20px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f8fafc',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#0f172a',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض المزيد (+50 صنف) ⚡</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b', marginRight: '6px' }}>
+                      (المتبقي {filteredItems.length - visibleAggregatedCount} من أصل {filteredItems.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary"
+                    onClick={() => setVisibleAggregatedCount(filteredItems.length)}
+                    style={{
+                      padding: '9px 16px',
+                      fontWeight: '800',
+                      fontSize: '13px',
+                      borderRadius: '8px',
+                      background: '#f1f5f9',
+                      border: '1.5px solid #cbd5e1',
+                      color: '#475569',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <span>عرض الكل ({filteredItems.length})</span>
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -2438,54 +2721,200 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
             style={{
               position: 'relative',
               maxWidth: '92vw',
-              maxHeight: '90vh',
+              maxHeight: '92vh',
               background: '#ffffff',
               borderRadius: '16px',
-              padding: '16px',
+              padding: '16px 20px',
               boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.5)',
               display: 'flex',
               flexDirection: 'column',
-              alignItems: 'center'
+              alignItems: 'center',
+              minWidth: '360px'
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Camera size={18} color="#0d9488" />
-                <span style={{ fontWeight: '800', color: '#0f172a', fontSize: '14px' }}>
+            {/* رأس النافذة مع أدوات التحكم */}
+            <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                <div style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#ecfeff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <Camera size={18} color="#0891b2" />
+                </div>
+                <span style={{ fontWeight: '800', color: '#0f172a', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   معاينة صورة طلب العميل: {previewOrderImageTitle}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setPreviewOrderImageUrl(null)}
-                style={{
-                  background: '#f1f5f9',
-                  border: 'none',
-                  borderRadius: '50%',
-                  width: '32px',
-                  height: '32px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  cursor: 'pointer',
-                  color: '#64748b'
-                }}
-              >
-                <X size={18} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                {previewOrderImageUrl && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => window.open(previewOrderImageUrl, '_blank', 'noopener,noreferrer')}
+                      title="فتح الصورة في نافذة جديدة"
+                      style={{
+                        background: '#f8fafc',
+                        border: '1px solid #e2e8f0',
+                        borderRadius: '8px',
+                        padding: '6px 10px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        cursor: 'pointer',
+                        color: '#475569',
+                        fontSize: '12px',
+                        fontWeight: '700'
+                      }}
+                    >
+                      <ExternalLink size={14} />
+                      <span className="hidden sm:inline">نافذة جديدة</span>
+                    </button>
+                    <a
+                      href={previewOrderImageUrl}
+                      download="order_prescription_image"
+                      title="تحميل الصورة"
+                      style={{
+                        background: '#f8fafc',
+                        border: '1px solid #e2e8f0',
+                        borderRadius: '8px',
+                        padding: '6px 10px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        cursor: 'pointer',
+                        color: '#475569',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                        textDecoration: 'none'
+                      }}
+                    >
+                      <Download size={14} />
+                      <span className="hidden sm:inline">تحميل</span>
+                    </a>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewOrderImageUrl(null)}
+                  style={{
+                    background: '#f1f5f9',
+                    border: 'none',
+                    borderRadius: '50%',
+                    width: '32px',
+                    height: '32px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                    color: '#64748b'
+                  }}
+                  title="إغلاق"
+                >
+                  <X size={18} />
+                </button>
+              </div>
             </div>
-            <img
-              src={previewOrderImageUrl}
-              alt="صورة طلب العميل"
-              style={{
-                maxWidth: '85vw',
-                maxHeight: '75vh',
-                borderRadius: '8px',
-                objectFit: 'contain',
-                boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)'
-              }}
-            />
+
+            {/* منطقة عرض الصورة أو حالة الخطأ / التحميل */}
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '200px', width: '100%' }}>
+              {imageLoading && !imageError && (
+                <div style={{ position: 'absolute', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', color: '#0891b2' }}>
+                  <Loader2 size={32} className="animate-spin" />
+                  <span style={{ fontSize: '12px', fontWeight: '700' }}>جاري تحميل ومعالجة الصورة...</span>
+                </div>
+              )}
+
+              {imageError ? (
+                <div style={{
+                  padding: '36px 24px',
+                  background: '#f8fafc',
+                  border: '2px dashed #cbd5e1',
+                  borderRadius: '12px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: '12px',
+                  textAlign: 'center',
+                  maxWidth: '450px'
+                }}>
+                  <div style={{ width: '48px', height: '48px', borderRadius: '50%', background: '#fee2e2', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    <AlertCircle size={26} color="#ef4444" />
+                  </div>
+                  <div>
+                    <h4 style={{ margin: '0 0 4px', fontSize: '15px', fontWeight: '800', color: '#0f172a' }}>تعذر عرض المعاينة المباشرة للصورة</h4>
+                    <p style={{ margin: 0, fontSize: '12px', color: '#64748b', lineHeight: 1.6 }}>
+                      قد تكون الصورة مخزنة بتنسيق خاص أو تتطلب فتح الرابط مباشرة من الخادم.
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', marginTop: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImageLoading(true);
+                        setImageError(false);
+                        setImageRetryCount(c => c + 1);
+                      }}
+                      style={{
+                        padding: '6px 14px',
+                        background: '#0d9488',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '6px',
+                        fontWeight: '700',
+                        fontSize: '12px',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <RefreshCw size={13} />
+                      إعادة المحاولة
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.open(previewOrderImageUrl, '_blank', 'noopener,noreferrer')}
+                      style={{
+                        padding: '6px 14px',
+                        background: '#ffffff',
+                        color: '#0369a1',
+                        border: '1px solid #bae6fd',
+                        borderRadius: '6px',
+                        fontWeight: '700',
+                        fontSize: '12px',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <ExternalLink size={13} />
+                      فتح في نافذة مستقلة
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <img
+                  src={imageRetryCount > 0 ? `${previewOrderImageUrl}${previewOrderImageUrl.includes('?') ? '&' : '?'}retry=${imageRetryCount}` : previewOrderImageUrl}
+                  alt="صورة طلب العميل"
+                  onLoad={() => {
+                    setImageLoading(false);
+                    setImageError(false);
+                  }}
+                  onError={() => {
+                    setImageLoading(false);
+                    setImageError(true);
+                  }}
+                  style={{
+                    maxWidth: '85vw',
+                    maxHeight: '75vh',
+                    borderRadius: '8px',
+                    objectFit: 'contain',
+                    boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)',
+                    opacity: imageLoading ? 0.2 : 1,
+                    transition: 'opacity 0.2s ease-in-out'
+                  }}
+                />
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -2496,6 +2925,28 @@ export default function ProcurementOrdersTab({ showToast, categoryScope = null, 
           isOpen={Boolean(selectedCosmeticsItem)}
           item={selectedCosmeticsItem}
           onClose={() => setSelectedCosmeticsItem(null)}
+          showToast={showToast}
+        />
+      )}
+
+      {/* ── نافذة بطاقة ومواصفات المستلزم الطبي ── */}
+      {selectedMedicalSupplyItem && (
+        <MedicalSupplyProductModal
+          isOpen={Boolean(selectedMedicalSupplyItem)}
+          mode="view"
+          item={selectedMedicalSupplyItem}
+          onClose={() => setSelectedMedicalSupplyItem(null)}
+          showToast={showToast}
+        />
+      )}
+
+      {/* ── نافذة بطاقة ومواصفات الورقيات والمطبوعات ── */}
+      {selectedPaperworkItem && (
+        <PaperworkProductModal
+          isOpen={Boolean(selectedPaperworkItem)}
+          mode="view"
+          item={selectedPaperworkItem}
+          onClose={() => setSelectedPaperworkItem(null)}
           showToast={showToast}
         />
       )}

@@ -4,7 +4,7 @@
  * يتواصل مع مسارات /api/outstock/* ويدعم استرجاع وحفظ التوكن
  */
 
-import { API_BASE_URL } from './apiClient';
+import { API_BASE_URL, getValidAuthToken } from './apiClient';
 import {
   enqueueOfflineOrder,
   cacheOrders,
@@ -17,7 +17,11 @@ import {
 
 export function getOutstockToken() {
   try {
-    return localStorage.getItem('outstock_token') || localStorage.getItem('app_auth_token') || '';
+    return localStorage.getItem('outstock_token') ||
+      localStorage.getItem('app_auth_token') ||
+      localStorage.getItem('token') ||
+      localStorage.getItem('pos_token') ||
+      localStorage.getItem('app_token') || '';
   } catch {
     return '';
   }
@@ -25,9 +29,46 @@ export function getOutstockToken() {
 
 export function setOutstockToken(token) {
   try {
-    if (token) localStorage.setItem('outstock_token', token);
-    else localStorage.removeItem('outstock_token');
-  } catch {}
+    if (token) {
+      localStorage.setItem('outstock_token', token);
+      localStorage.setItem('app_auth_token', token);
+    } else {
+      localStorage.removeItem('outstock_token');
+    }
+  } catch { }
+}
+
+export function isTokenExpired(token) {
+  if (!token || typeof token !== 'string') return true;
+  try {
+    const parts = token.split('.');
+    if (parts.length >= 2) {
+      const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const jsonPayload = decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+      const payload = JSON.parse(jsonPayload);
+      if (payload && payload.exp) {
+        return payload.exp * 1000 <= Date.now() + 30000;
+      }
+    }
+  } catch { }
+  return false;
+}
+
+export async function ensureValidOutstockToken(forceRefresh = false) {
+  try {
+    let token = getOutstockToken();
+    if (!forceRefresh && token && !isTokenExpired(token)) {
+      return token;
+    }
+    const freshToken = await getValidAuthToken();
+    if (freshToken) {
+      setOutstockToken(freshToken);
+      return freshToken;
+    }
+  } catch (e) {
+    console.warn('[OutstockApiClient] Token renewal error:', e);
+  }
+  return getOutstockToken();
 }
 
 // ── كاش الذاكرة الحية فائق السرعة ودمج الطلبات المتزامنة (SWR In-Memory Cache) ──
@@ -55,14 +96,36 @@ export function invalidateOutstockCache(pattern = null) {
   }
 }
 
-async function executeOutstockFetch(endpoint, options = {}) {
-  const token = getOutstockToken();
+async function executeOutstockFetch(endpoint, options = {}, isRetry = false) {
+  let token = getOutstockToken();
+  if (!token || isTokenExpired(token)) {
+    token = await ensureValidOutstockToken().catch(() => getOutstockToken());
+  }
+
   const url = `${API_BASE_URL}/outstock/${endpoint.replace(/^\/+/, '')}`;
+
+  // استخراج معرّفات الفرع والموظف لدعم التوثيق السلس في ترويسات الطلب
+  let activeBranchId = '';
+  let activeEmpCode = '';
+  try {
+    const bRaw = localStorage.getItem('app_current_branch') || localStorage.getItem('outstock_branch');
+    if (bRaw) {
+      const bObj = JSON.parse(bRaw);
+      activeBranchId = bObj.id || bObj.code || bObj.branchCode || '';
+    }
+    const eRaw = localStorage.getItem('app_current_emp_user') || localStorage.getItem('outstock_user');
+    if (eRaw) {
+      const eObj = JSON.parse(eRaw);
+      activeEmpCode = eObj.code || eObj.employeeCode || eObj.id || '';
+    }
+  } catch { }
 
   const headers = {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
     ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+    ...(activeBranchId ? { 'x-branch-id': String(activeBranchId) } : {}),
+    ...(activeEmpCode ? { 'x-employee-code': String(activeEmpCode) } : {}),
     ...options.headers
   };
 
@@ -74,6 +137,15 @@ async function executeOutstockFetch(endpoint, options = {}) {
     });
 
     const data = await res.json().catch(() => null);
+
+    // 🛡️ معالج الاعتراض الذكي 401 (Self-Healing 401 Interceptor): تجديد التوكن وإعادة المحاولة تلقائياً لمرة واحدة
+    if (res.status === 401 && !isRetry) {
+      console.warn('[OutstockApiClient] 401 Unauthorized encountered. Attempting silent token renewal & auto-retry...');
+      const renewedToken = await ensureValidOutstockToken(true);
+      if (renewedToken) {
+        return await executeOutstockFetch(endpoint, options, true);
+      }
+    }
 
     if (!res.ok) {
       const errorMsg = data?.error || `خطأ في الخادم (${res.status})`;
@@ -187,7 +259,7 @@ export async function outstockGetEmployees(branchId = '') {
   if (res?.success && Array.isArray(res.employees)) {
     try {
       localStorage.setItem(`outstock_cached_employees_${branchId || 'all'}`, JSON.stringify(res.employees));
-    } catch {}
+    } catch { }
     return res;
   }
   try {
@@ -195,7 +267,7 @@ export async function outstockGetEmployees(branchId = '') {
     if (cached) {
       return { success: true, employees: JSON.parse(cached), isFromCache: true };
     }
-  } catch {}
+  } catch { }
   return res || { success: false, employees: [] };
 }
 
@@ -235,7 +307,7 @@ export async function outstockGetCustomers(params = {}) {
           else merged.unshift(nc);
         });
         cacheCustomers(merged.slice(0, 500));
-      } catch (_) {}
+      } catch (_) { }
     }
     return res;
   }
@@ -296,7 +368,7 @@ export async function outstockGetOrders(params = {}, options = {}) {
     if (params.branchId && !params.orderType && !params.dateFrom && !params.transferredOnly) {
       try {
         cacheOrders(params.branchId, res.orders);
-      } catch (_) {}
+      } catch (_) { }
       try {
         const cached = getCachedOrders(params.branchId);
         if (Array.isArray(cached) && cached.length > 0) {
@@ -307,7 +379,7 @@ export async function outstockGetOrders(params = {}, options = {}) {
             return { ...res, orders: [...pendingToAdd, ...res.orders] };
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     return res;
   }
@@ -479,8 +551,16 @@ export async function outstockGetProcurementTracking(params = {}) {
   return await outstockRequest(`procurement/delivery-tracking?${qs.toString()}`, { method: 'GET' });
 }
 
-export async function outstockGetUnavailableItems() {
-  return await outstockRequest('procurement/unavailable-items', { method: 'GET' });
+export async function outstockGetUnavailableItems(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.category_scope) qs.append('category_scope', params.category_scope);
+  if (params.categoryScope) qs.append('category_scope', params.categoryScope);
+  if (params.category) qs.append('category', params.category);
+  if (params.itemType) qs.append('itemType', params.itemType);
+  if (params.branchId) qs.append('branchId', params.branchId);
+  if (params.search) qs.append('search', params.search);
+  const query = qs.toString();
+  return await outstockRequest(`procurement/unavailable-items${query ? `?${query}` : ''}`, { method: 'GET' });
 }
 
 export async function outstockNotifyRestocked(payload) {
@@ -624,7 +704,7 @@ export async function outstockGetSettings(options = {}) {
   if (res?.success && res.settings) {
     try {
       localStorage.setItem('outstock_general_settings', JSON.stringify(res.settings));
-    } catch {}
+    } catch { }
     return res;
   }
 
@@ -634,7 +714,7 @@ export async function outstockGetSettings(options = {}) {
     if (cached) {
       return { success: true, settings: JSON.parse(cached), isFromCache: true };
     }
-  } catch {}
+  } catch { }
 
   return res;
 }
@@ -648,7 +728,7 @@ export async function outstockSaveSettings(settingsData) {
   if (res?.success && res.settings) {
     try {
       localStorage.setItem('outstock_general_settings', JSON.stringify(res.settings));
-    } catch {}
+    } catch { }
   }
 
   return res;
@@ -689,10 +769,14 @@ export async function outstockGetFinancialReports({ branchId, fromDate, toDate }
 
 // ── 12. التحقق من كود الموظف السري (طلب العميل وتسليم الطلب) ───────────────────
 export async function outstockVerifyEmployeeCode(code) {
-  return await outstockRequest('verify-employee-code', {
+  const res = await outstockRequest('verify-employee-code', {
     method: 'POST',
     body: JSON.stringify({ code })
   });
+  if (res?.success && res.token) {
+    setOutstockToken(res.token);
+  }
+  return res;
 }
 
 // ── 13. البحث عن المواد الفعالة ──────────────────────────────────────────────
@@ -1070,7 +1154,7 @@ export function broadcastOutstockLocalMessage(payload) {
 }
 
 export function listenToOutstockLocalMessages(callback) {
-  if (typeof window === 'undefined') return () => {};
+  if (typeof window === 'undefined') return () => { };
 
   let bc = null;
   const channelListener = (event) => {
@@ -1081,7 +1165,7 @@ export function listenToOutstockLocalMessages(callback) {
     try {
       bc = new BroadcastChannel(OUTSTOCK_SYNC_CHANNEL_NAME);
       bc.onmessage = channelListener;
-    } catch (_) {}
+    } catch (_) { }
   }
 
   const storageListener = (e) => {
@@ -1089,7 +1173,7 @@ export function listenToOutstockLocalMessages(callback) {
       try {
         const data = JSON.parse(e.newValue);
         callback(data);
-      } catch (_) {}
+      } catch (_) { }
     }
   };
 
@@ -1104,7 +1188,7 @@ export function listenToOutstockLocalMessages(callback) {
     if (bc) {
       try {
         bc.close();
-      } catch (_) {}
+      } catch (_) { }
     }
     window.removeEventListener('storage', storageListener);
     window.removeEventListener('outstock:sync_event', customEventListener);
@@ -1419,6 +1503,224 @@ export async function outstockConvertRequestItemType(requestId, targetItemType =
   return outstockRequest(`medication-requests/${encodeURIComponent(requestId)}/convert-type`, {
     method: 'PUT',
     body: JSON.stringify({ targetItemType, updateCatalog })
+  });
+}
+
+// ── 24. استوديو قوالب واتساب OutStock ومراقبة النظام الشاملة ────────────────────
+export async function outstockGetWhatsappTemplates() {
+  return outstockRequest('whatsapp-templates');
+}
+
+export async function outstockSaveWhatsappTemplates(payload) {
+  return outstockRequest('whatsapp-templates', {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockResetWhatsappTemplates(templateKey = null) {
+  return outstockRequest('whatsapp-templates/reset', {
+    method: 'POST',
+    body: JSON.stringify({ templateKey })
+  });
+}
+
+export async function outstockTestSendWhatsappTemplate(payload) {
+  return outstockRequest('whatsapp-templates/test-send', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockGetMonitoringReport(params = {}) {
+  const query = new URLSearchParams();
+  if (params.fromDate) query.append('fromDate', params.fromDate);
+  if (params.toDate) query.append('toDate', params.toDate);
+  if (params.rangeMode) query.append('rangeMode', params.rangeMode);
+  if (params.branchId) query.append('branchId', params.branchId);
+  if (params.sections) query.append('sections', JSON.stringify(params.sections));
+  const qStr = query.toString();
+  return outstockRequest(`monitoring/comprehensive-report${qStr ? `?${qStr}` : ''}`, {}, 25000);
+}
+
+export async function outstockDownloadMonitoringPdf(params = {}) {
+  const token = getOutstockToken();
+  const query = new URLSearchParams();
+  if (params.fromDate) query.append('fromDate', params.fromDate);
+  if (params.toDate) query.append('toDate', params.toDate);
+  if (params.rangeMode) query.append('rangeMode', params.rangeMode);
+  if (params.branchId) query.append('branchId', params.branchId);
+  if (params.sections) query.append('sections', JSON.stringify(params.sections));
+  const url = `${API_BASE_URL}/outstock/monitoring/comprehensive-report/pdf?${query.toString()}`;
+  try {
+    const res = await fetch(url, {
+      headers: {
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+      }
+    });
+    if (!res.ok) throw new Error('فشل توليد ملف الـ PDF التنفيذي');
+    const blob = await res.blob();
+    const downloadUrl = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = downloadUrl;
+    a.download = `OutStock_Monitoring_Report_${params.fromDate || new Date().toISOString().slice(0, 10)}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(downloadUrl);
+    document.body.removeChild(a);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function outstockSendMonitoringReport(payload) {
+  return outstockRequest('monitoring/send-report', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }, 45000);
+}
+
+export async function outstockGetMonitoringConfig() {
+  return outstockRequest('monitoring/config');
+}
+
+export async function outstockSaveMonitoringConfig(payload) {
+  return outstockRequest('monitoring/config', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockGetMonitoringHistory() {
+  return outstockRequest('monitoring/history');
+}
+
+// ── 25. مركز تقارير واتساب المشتريات وتعدد الأرقام والجدولة ─────────────────
+export async function outstockGetProcurementWaRecipients() {
+  return outstockRequest('procurement/whatsapp/recipients', { method: 'GET' });
+}
+
+export async function outstockSaveProcurementWaRecipient(payload) {
+  const isUpdate = Boolean(payload?.id);
+  return outstockRequest(
+    isUpdate ? `procurement/whatsapp/recipients/${encodeURIComponent(payload.id)}` : 'procurement/whatsapp/recipients',
+    {
+      method: isUpdate ? 'PUT' : 'POST',
+      body: JSON.stringify(payload)
+    }
+  );
+}
+
+export async function outstockDeleteProcurementWaRecipient(id) {
+  return outstockRequest(`procurement/whatsapp/recipients/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  });
+}
+
+export async function outstockSendProcurementWaHelp(id) {
+  return outstockRequest(`procurement/whatsapp/recipients/${encodeURIComponent(id)}/send-help`, {
+    method: 'POST',
+    body: JSON.stringify({})
+  }, 20000);
+}
+
+export async function outstockPreviewProcurementWaReport(filters = {}) {
+  return outstockRequest('procurement/whatsapp/reports/preview', {
+    method: 'POST',
+    body: JSON.stringify(filters)
+  }, 20000);
+}
+
+export async function outstockSendProcurementWaReport(payload = {}) {
+  return outstockRequest('procurement/whatsapp/reports/send', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }, 45000);
+}
+
+export async function outstockDownloadProcurementWaExcel(filters = {}) {
+  const token = getOutstockToken();
+  const url = `${API_BASE_URL}/outstock/procurement/whatsapp/reports/export-excel`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      },
+      body: JSON.stringify(filters)
+    });
+    if (!res.ok) throw new Error('فشل توليد شيت الإكسل الاحترافي');
+    const blob = await res.blob();
+    const downloadUrl = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = downloadUrl;
+    a.download = `Procurement_Orders_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(downloadUrl);
+    document.body.removeChild(a);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function outstockGetProcurementWaSchedules() {
+  return outstockRequest('procurement/whatsapp/schedules', { method: 'GET' });
+}
+
+export async function outstockSaveProcurementWaSchedule(payload = {}) {
+  return outstockRequest('procurement/whatsapp/schedules', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockDeleteProcurementWaSchedule(id) {
+  return outstockRequest(`procurement/whatsapp/schedules/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  });
+}
+
+export async function outstockRunProcurementWaScheduleNow(id) {
+  return outstockRequest(`procurement/whatsapp/schedules/${encodeURIComponent(id)}/run-now`, {
+    method: 'POST',
+    body: JSON.stringify({})
+  }, 45000);
+}
+
+export async function outstockGetProcurementWaBotSettings() {
+  return outstockRequest('procurement/whatsapp/bot-settings', { method: 'GET' });
+}
+
+export async function outstockSaveProcurementWaBotSettings(payload = {}) {
+  return outstockRequest('procurement/whatsapp/bot-settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockGetProcurementWaCommandsCatalog() {
+  return outstockRequest('procurement/whatsapp/commands-catalog', { method: 'GET' });
+}
+
+export async function outstockGetProcurementWaReportTemplates() {
+  return outstockRequest('procurement/whatsapp/report-templates', { method: 'GET' });
+}
+
+export async function outstockSaveProcurementWaReportTemplate(payload = {}) {
+  return outstockRequest('procurement/whatsapp/report-templates', {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockResetProcurementWaReportTemplate(templateKey = null) {
+  return outstockRequest('procurement/whatsapp/report-templates/reset', {
+    method: 'POST',
+    body: JSON.stringify({ templateKey })
   });
 }
 

@@ -57,6 +57,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: 5000
+      PUBLIC_APP_URL: "https://169-58-214-20.sslip.io"
+      PUBLIC_SYSTEM_URL: "https://169-58-214-20.sslip.io"
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: postgres

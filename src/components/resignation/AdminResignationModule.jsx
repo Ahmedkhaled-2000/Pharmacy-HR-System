@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { arabicWeekday, getRealTodayStr, getEmpDisplayName, isEmployeeActive, fmt } from '../../utils/formatters';
+import { getPayrollMonthForDate } from '../../utils/periodEngine';
 import { shouldRouteDirectToAdmin } from '../../utils/jobsHelper';
 
 export default function AdminResignationModule({
@@ -59,7 +60,7 @@ export default function AdminResignationModule({
     // A. Single-branch terminations
     (emp.archivedBranchesDetails || []).forEach((ab, idx) => {
       const archKey = `archived_${emp.id}_${ab.branchId || idx}`;
-      const existsInList = rawList.some(r => 
+      const existsInList = rawList.some(r =>
         (String(r.employeeId) === String(emp.id) || (emp.code && String(r.employeeCode) === String(emp.code))) &&
         String(r.branchId) === String(ab.branchId)
       );
@@ -96,7 +97,7 @@ export default function AdminResignationModule({
     const isInactive = !isEmployeeActive(emp) || emp.status === 'تم الاستقالة' || emp.isTerminated || emp.isResigned;
     if (isInactive) {
       const empResignKey = `term_emp_${emp.id}`;
-      const existsInList = rawList.some(r => 
+      const existsInList = rawList.some(r =>
         String(r.employeeId) === String(emp.id) || (emp.code && String(r.employeeCode) === String(emp.code))
       );
       if (!existsInList && !seenIds.has(empResignKey)) {
@@ -224,10 +225,10 @@ export default function AdminResignationModule({
     const performAction = async () => {
       let updatedResignations = (state.resignationRequests || []).map(r => {
         if (String(r.id) === String(reqId)) {
-          return { 
-            ...r, 
+          return {
+            ...r,
             status: status,
-            adminStatus: status, 
+            adminStatus: status,
             adminApproved: status === 'approved',
             adminComment: comment,
             conditionsDaysRemaining: (!isWithdraw && status === 'approved') ? nDays : 0,
@@ -267,7 +268,7 @@ export default function AdminResignationModule({
 
       let updatedEmployees = state.employees || [];
       let updatedActiveShifts = { ...(state.activeShifts || {}) };
-      
+
       // Case 1: If approved and it is a WITHDRAW request
       if (status === 'approved' && isWithdraw) {
         updatedResignations = updatedResignations.map(r => {
@@ -308,6 +309,10 @@ export default function AdminResignationModule({
       if (status === 'approved' && !isWithdraw && nDays === 0) {
         delete updatedActiveShifts[targetReq.employeeId];
         if (targetReq.employeeId) delete updatedActiveShifts[String(targetReq.employeeId)];
+        const effectiveTermDate = String(
+          targetReq.terminationDate || targetReq.lastWorkingDate || targetReq.requestDate || targetReq.date || getRealTodayStr()
+        ).slice(0, 10);
+        const termCycleMonth = getPayrollMonthForDate(effectiveTermDate, state.orgSettings);
 
         updatedEmployees = updatedEmployees.map(e => {
           const isTarget = String(e.id) === String(targetReq.employeeId) || (e.code && String(e.code) === String(targetReq.employeeId));
@@ -315,7 +320,14 @@ export default function AdminResignationModule({
             return {
               ...e,
               status: 'تم الاستقالة',
+              employmentStatus: 'terminated',
               is_active: false,
+              isTerminated: true,
+              isResigned: true,
+              terminationDate: effectiveTermDate,
+              resignationDate: effectiveTermDate,
+              terminatedCycleMonth: termCycleMonth,
+              terminatedAt: new Date().toISOString(),
               suspension_reason: `تم قبول الاستقالة فوراً: ${comment}`,
               fingerprint_active: false,
               updatedAt: new Date().toISOString()
@@ -335,8 +347,8 @@ export default function AdminResignationModule({
         action: status === 'approved' ? 'approved' : 'rejected',
         approverRole: 'admin',
         title: status === 'approved' ? '🟢 اعتماد الإدارة العليا لطلب الاستقالة' : '❌ قرار الإدارة العليا: رفض الاستقالة',
-        message: status === 'approved' 
-          ? `اعتمدت الإدارة العليا طلب الاستقالة رسمياً. تعليق الإدارة: ${comment}` 
+        message: status === 'approved'
+          ? `اعتمدت الإدارة العليا طلب الاستقالة رسمياً. تعليق الإدارة: ${comment}`
           : `رفضت الإدارة العليا طلب الاستقالة واستمرار الموظف على رأس العمل. تعليق الإدارة: ${comment}`,
         details: comment,
         date: getRealTodayStr(),
@@ -357,8 +369,8 @@ export default function AdminResignationModule({
         branchId: targetReq?.branchId
       };
 
-      const updatedState = { 
-        ...state, 
+      const updatedState = {
+        ...state,
         resignationRequests: updatedResignations,
         requests: updatedGeneralRequests,
         employees: updatedEmployees,
@@ -368,8 +380,8 @@ export default function AdminResignationModule({
       setState(updatedState);
       if (saveState) await saveState(updatedState);
 
-      showToast(status === 'approved' 
-        ? (isWithdraw ? '✅ تم قبول طلب التراجع وإعادة الموظف على رأس العمل' : '✅ تم اعتماد الاستقالة وتحديث سجلات الموظف') 
+      showToast(status === 'approved'
+        ? (isWithdraw ? '✅ تم قبول طلب التراجع وإعادة الموظف على رأس العمل' : '✅ تم اعتماد الاستقالة وتحديث سجلات الموظف')
         : '❌ تم رفض الطلب من الإدارة العليا'
       );
     };
@@ -413,7 +425,7 @@ export default function AdminResignationModule({
 
     const emp = (state.employees || []).find(e => String(e.id) === String(manualData.employeeId));
     if (!emp) return;
-    
+
     const performManualSubmit = async () => {
       const newReq = {
         id: 'res_manual_' + Date.now(),
@@ -437,7 +449,7 @@ export default function AdminResignationModule({
 
       let updatedEmployees = state.employees || [];
       let updatedActiveShifts = { ...(state.activeShifts || {}) };
-      
+
       // If immediate (nDays === 0) -> stop account and fingerprint and shift
       if (nDays === 0) {
         delete updatedActiveShifts[emp.id];
@@ -446,12 +458,22 @@ export default function AdminResignationModule({
       updatedEmployees = updatedEmployees.map(e => {
         if (String(e.id) === String(emp.id)) {
           if (nDays === 0) {
+            const effectiveTermDate = String(nStart || getRealTodayStr()).slice(0, 10);
+            const termCycleMonth = getPayrollMonthForDate(effectiveTermDate, state.orgSettings);
             return {
               ...e,
               status: 'تم الاستقالة',
+              employmentStatus: 'terminated',
               is_active: false,
+              isTerminated: true,
+              isResigned: true,
+              terminationDate: effectiveTermDate,
+              resignationDate: effectiveTermDate,
+              terminatedCycleMonth: termCycleMonth,
+              terminatedAt: new Date().toISOString(),
               suspension_reason: `تم ${manualData.type === 'resignation' ? 'قبول الاستقالة' : 'إنهاء الخدمة'} يدوياً: ${manualData.reason}`,
-              fingerprint_active: false
+              fingerprint_active: false,
+              updatedAt: new Date().toISOString()
             };
           } else {
             return {
@@ -463,8 +485,8 @@ export default function AdminResignationModule({
         return e;
       });
 
-      const updatedState = { 
-        ...state, 
+      const updatedState = {
+        ...state,
         resignationRequests: [newReq, ...(state.resignationRequests || [])],
         employees: updatedEmployees,
         activeShifts: updatedActiveShifts
@@ -492,7 +514,7 @@ export default function AdminResignationModule({
   };
 
   const readyCount = rawList.filter(isReadyForAdmin).length;
-  const totalCount = (state.resignationRequests || []).filter(r => 
+  const totalCount = (state.resignationRequests || []).filter(r =>
     r.adminStatus === 'approved' || r.adminStatus === 'rejected' || r.adminStatus === 'cancelled' || r.isCancelled || r.isAdminCreated
   ).length;
 
@@ -534,14 +556,14 @@ export default function AdminResignationModule({
         </div>
 
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <button 
+          <button
             onClick={() => setShowSettingsModal(true)}
             className="btn btn-ghost"
             style={{ padding: '8px 14px', borderRadius: '8px', fontWeight: 'bold', fontSize: '13px', border: '1px solid var(--border)' }}
           >
             ⚙️ ضوابط ومهلة الاستقالة
           </button>
-          <button 
+          <button
             onClick={() => setShowManualForm(!showManualForm)}
             className="btn btn-start"
             style={{ padding: '8px 16px', background: showManualForm ? 'var(--danger)' : 'var(--primary)', color: 'white', border: 'none', borderRadius: '8px', fontWeight: 'bold' }}
@@ -753,11 +775,11 @@ export default function AdminResignationModule({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '15px' }}>
               <div>
                 <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '14px' }}>اختيار الموظف</label>
-                <select 
+                <select
                   className="ep-input"
                   style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border)' }}
                   value={manualData.employeeId}
-                  onChange={(e) => setManualData({...manualData, employeeId: e.target.value})}
+                  onChange={(e) => setManualData({ ...manualData, employeeId: e.target.value })}
                   required
                 >
                   <option value="">-- اختر موظف --</option>
@@ -768,16 +790,16 @@ export default function AdminResignationModule({
                       <option key={e.id} value={e.id}>
                         {getEmpDisplayName(e)} - {state.branches?.find(b => b.id === e.branchId)?.name || 'بدون فرع'} (كود: {e.code || '-'})
                       </option>
-                  ))}
+                    ))}
                 </select>
               </div>
               <div>
                 <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '14px' }}>نوع الإجراء</label>
-                <select 
+                <select
                   className="ep-input"
                   style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border)' }}
                   value={manualData.type}
-                  onChange={(e) => setManualData({...manualData, type: e.target.value})}
+                  onChange={(e) => setManualData({ ...manualData, type: e.target.value })}
                 >
                   <option value="resignation">استقالة</option>
                   <option value="termination">إنهاء خدمة (رفد)</option>
@@ -787,11 +809,11 @@ export default function AdminResignationModule({
 
             <div>
               <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '14px' }}>السبب / المبرر (يظهر في السجل وعند الإيقاف)</label>
-              <textarea 
+              <textarea
                 className="ep-input"
                 style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border)', minHeight: '60px' }}
                 value={manualData.reason}
-                onChange={(e) => setManualData({...manualData, reason: e.target.value})}
+                onChange={(e) => setManualData({ ...manualData, reason: e.target.value })}
                 required
               />
             </div>
@@ -799,23 +821,23 @@ export default function AdminResignationModule({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '15px' }}>
               <div>
                 <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '14px' }}>فترة الإشعار (بالأيام - صفر للإيقاف الفوري)</label>
-                <input 
+                <input
                   type="number"
                   min="0"
                   className="ep-input"
                   style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border)' }}
                   value={manualData.noticeDays}
-                  onChange={(e) => setManualData({...manualData, noticeDays: e.target.value})}
+                  onChange={(e) => setManualData({ ...manualData, noticeDays: e.target.value })}
                 />
               </div>
               <div>
                 <label style={{ display: 'block', marginBottom: '5px', fontWeight: 'bold', fontSize: '14px' }}>تاريخ البدء</label>
-                <input 
+                <input
                   type="date"
                   className="ep-input"
                   style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border)' }}
                   value={manualData.noticeStart}
-                  onChange={(e) => setManualData({...manualData, noticeStart: e.target.value})}
+                  onChange={(e) => setManualData({ ...manualData, noticeStart: e.target.value })}
                 />
               </div>
             </div>
@@ -876,11 +898,11 @@ export default function AdminResignationModule({
                     </div>
                   </div>
                   <div style={{ textAlign: 'left', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
-                    <div style={{ 
-                      display: 'inline-block', 
-                      padding: '4px 8px', 
-                      borderRadius: '6px', 
-                      fontSize: '13px', 
+                    <div style={{
+                      display: 'inline-block',
+                      padding: '4px 8px',
+                      borderRadius: '6px',
+                      fontSize: '13px',
                       fontWeight: 'bold',
                       background: req.type === 'resignation' ? 'var(--danger-light)' : 'var(--primary-light)',
                       color: req.type === 'resignation' ? 'var(--danger-dark)' : 'var(--primary-dark)'
@@ -942,7 +964,7 @@ export default function AdminResignationModule({
                     <strong style={{ color: 'var(--text)', display: 'block', marginBottom: '5px' }}>سبب الطلب (من الموظف):</strong>
                     <span style={{ color: 'var(--muted)', lineHeight: '1.6' }}>{req.employeeReason}</span>
                   </div>
-                  
+
                   <div style={{ background: 'var(--surface)', padding: '15px', borderRadius: '8px' }}>
                     <strong style={{ color: 'var(--text)', display: 'block', marginBottom: '5px' }}>موقف مدير الفرع:</strong>
                     <span style={{
@@ -979,70 +1001,70 @@ export default function AdminResignationModule({
                       <h4 style={{ margin: '0 0 15px 0', color: 'var(--primary-dark)' }}>
                         {req.type === 'withdraw' ? '↩️ قرار الإدارة العليا بشأن طلب التراجع والعودة للعمل' : '🚪 قرار الإدارة العليا والشروط'}
                       </h4>
-                    
-                    <div style={{ display: 'grid', gridTemplateColumns: req.type === 'withdraw' ? '1fr' : '1fr 1fr', gap: '15px', marginBottom: '15px' }}>
-                      <div>
-                        <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>تعليق الإدارة (مطلوب)</label>
-                        <input 
-                          type="text" 
-                          className="ep-input"
-                          style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
-                          placeholder={req.type === 'withdraw' ? 'أدخل ملاحظات قبول أو رفض التراجع...' : 'ملاحظات الإدارة...'}
-                          value={adminComment[req.id] || ''}
-                          onChange={(e) => handleInputChange(req.id, 'comment', e.target.value)}
-                        />
+
+                      <div style={{ display: 'grid', gridTemplateColumns: req.type === 'withdraw' ? '1fr' : '1fr 1fr', gap: '15px', marginBottom: '15px' }}>
+                        <div>
+                          <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>تعليق الإدارة (مطلوب)</label>
+                          <input
+                            type="text"
+                            className="ep-input"
+                            style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                            placeholder={req.type === 'withdraw' ? 'أدخل ملاحظات قبول أو رفض التراجع...' : 'ملاحظات الإدارة...'}
+                            value={adminComment[req.id] || ''}
+                            onChange={(e) => handleInputChange(req.id, 'comment', e.target.value)}
+                          />
+                        </div>
+
+                        {req.type === 'resignation' && (
+                          <div style={{ display: 'flex', gap: '10px' }}>
+                            <div style={{ flex: 1 }}>
+                              <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>فترة الإشعار (بالأيام)</label>
+                              <input
+                                type="number"
+                                className="ep-input"
+                                min="0"
+                                style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                                placeholder="0 للتنفيذ الفوري"
+                                value={noticeDays[req.id] || ''}
+                                onChange={(e) => handleInputChange(req.id, 'days', e.target.value)}
+                              />
+                            </div>
+                            <div style={{ flex: 1 }}>
+                              <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>تاريخ بدء الإشعار</label>
+                              <input
+                                type="date"
+                                className="ep-input"
+                                style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                                value={noticeStart[req.id] || getRealTodayStr()}
+                                onChange={(e) => handleInputChange(req.id, 'start', e.target.value)}
+                              />
+                            </div>
+                          </div>
+                        )}
                       </div>
 
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        <button
+                          onClick={() => handleAction(req.id, 'approved')}
+                          className="btn btn-start"
+                          style={{ flex: 1, padding: '10px', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', background: 'var(--success)', color: 'white' }}
+                        >
+                          {req.type === 'withdraw' ? '✅ قبول التراجع وإعادة الموظف للعمل' : '✅ اعتماد الاستقالة'}
+                        </button>
+                        <button
+                          onClick={() => handleAction(req.id, 'rejected')}
+                          className="btn btn-start"
+                          style={{ flex: 1, padding: '10px', background: 'var(--danger)', color: 'white', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px' }}
+                        >
+                          {req.type === 'withdraw' ? '❌ رفض طلب التراجع' : '❌ رفض الاستقالة'}
+                        </button>
+                      </div>
                       {req.type === 'resignation' && (
-                        <div style={{ display: 'flex', gap: '10px' }}>
-                          <div style={{ flex: 1 }}>
-                            <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>فترة الإشعار (بالأيام)</label>
-                            <input 
-                              type="number" 
-                              className="ep-input"
-                              min="0"
-                              style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
-                              placeholder="0 للتنفيذ الفوري"
-                              value={noticeDays[req.id] || ''}
-                              onChange={(e) => handleInputChange(req.id, 'days', e.target.value)}
-                            />
-                          </div>
-                          <div style={{ flex: 1 }}>
-                            <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>تاريخ بدء الإشعار</label>
-                            <input 
-                              type="date" 
-                              className="ep-input"
-                              style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
-                              value={noticeStart[req.id] || getRealTodayStr()}
-                              onChange={(e) => handleInputChange(req.id, 'start', e.target.value)}
-                            />
-                          </div>
+                        <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '10px', textAlign: 'center' }}>
+                          ملاحظة: عند وضع أيام في فترة الإشعار سيتم إرسال الشروط للموظف للموافقة، وسيتم إيقاف بصمته الإلكترونية خلال تلك الفترة تلقائياً فور قبوله.
                         </div>
                       )}
                     </div>
-
-                    <div style={{ display: 'flex', gap: '10px' }}>
-                      <button 
-                        onClick={() => handleAction(req.id, 'approved')}
-                        className="btn btn-start" 
-                        style={{ flex: 1, padding: '10px', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', background: 'var(--success)', color: 'white' }}
-                      >
-                        {req.type === 'withdraw' ? '✅ قبول التراجع وإعادة الموظف للعمل' : '✅ اعتماد الاستقالة'}
-                      </button>
-                      <button 
-                        onClick={() => handleAction(req.id, 'rejected')}
-                        className="btn btn-start" 
-                        style={{ flex: 1, padding: '10px', background: 'var(--danger)', color: 'white', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px' }}
-                      >
-                        {req.type === 'withdraw' ? '❌ رفض طلب التراجع' : '❌ رفض الاستقالة'}
-                      </button>
-                    </div>
-                    {req.type === 'resignation' && (
-                      <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '10px', textAlign: 'center' }}>
-                        ملاحظة: عند وضع أيام في فترة الإشعار سيتم إرسال الشروط للموظف للموافقة، وسيتم إيقاف بصمته الإلكترونية خلال تلك الفترة تلقائياً فور قبوله.
-                      </div>
-                    )}
-                  </div>
                   )
                 ) : (
                   <div style={{ background: 'var(--surface)', padding: '15px', borderRadius: '8px', border: '1px solid var(--border)' }}>

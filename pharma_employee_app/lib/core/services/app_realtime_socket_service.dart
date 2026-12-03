@@ -87,6 +87,8 @@ class AppRealtimeSocketService {
         'face:deleted',
         'state:updated',
         'kiosk:punch',
+        'mobile_permissions:updated',
+        'permissions:employee_access_updated',
       ];
 
       for (final event in events) {

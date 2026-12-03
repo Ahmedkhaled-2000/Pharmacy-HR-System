@@ -135,7 +135,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
       const buf = await window.desktopAPI.readModelBinary(`models/${fileName}`);
       if (buf && buf.byteLength >= minBytes) {
         console.log(`✅ [ModelLoader] ${fileName} loaded directly from native desktop disk (${buf.byteLength} bytes)`);
-        try { onProgress?.({ fileName, loadedBytes: buf.byteLength, totalBytes: buf.byteLength, percent: 100 }); } catch {}
+        try { onProgress?.({ fileName, loadedBytes: buf.byteLength, totalBytes: buf.byteLength, percent: 100 }); } catch { }
         return new Uint8Array(buf);
       }
     } catch (desktopErr) {
@@ -147,7 +147,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
   const idbBuffer = await getModelFromIndexedDb(fileName, minBytes);
   if (idbBuffer) {
     console.log(`⚡ [ModelLoader] ${fileName} loaded from persistent IndexedDB (${idbBuffer.byteLength} bytes) [0ms Instant]`);
-    try { onProgress?.({ fileName, loadedBytes: idbBuffer.byteLength, totalBytes: idbBuffer.byteLength, percent: 100 }); } catch {}
+    try { onProgress?.({ fileName, loadedBytes: idbBuffer.byteLength, totalBytes: idbBuffer.byteLength, percent: 100 }); } catch { }
     return idbBuffer;
   }
 
@@ -161,8 +161,8 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
         if (buffer && buffer.byteLength >= minBytes) {
           console.log(`⚡ [ModelLoader] ${fileName} loaded from persistent CacheStorage (${buffer.byteLength} bytes) [0ms Instant]`);
           // نسخه احتياطياً إلى IndexedDB لضمان دوامه واستقراره
-          saveModelToIndexedDb(fileName, buffer).catch(() => {});
-          try { onProgress?.({ fileName, loadedBytes: buffer.byteLength, totalBytes: buffer.byteLength, percent: 100 }); } catch {}
+          saveModelToIndexedDb(fileName, buffer).catch(() => { });
+          try { onProgress?.({ fileName, loadedBytes: buffer.byteLength, totalBytes: buffer.byteLength, percent: 100 }); } catch { }
           return new Uint8Array(buffer);
         } else {
           // ملف تالف أو أصغر من المتوقع، نقوم بحذفه من الكاش لتحديثه
@@ -189,7 +189,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
   for (const url of allCandidates) {
     try {
       console.log(`🌐 [ModelLoader] Fetching ${fileName} from: ${url}`);
-      
+
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const isRemote = url.startsWith('http') && typeof window !== 'undefined' && !url.includes(window.location.host);
       const timeoutMs = isRemote ? 15000 : 8000;
@@ -233,7 +233,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
           receivedBytes += value.length;
           const pct = Math.min(100, Math.round((receivedBytes / (totalBytes || minBytes)) * 100));
           if (typeof onProgress === 'function') {
-            try { onProgress({ fileName, loadedBytes: receivedBytes, totalBytes, percent: pct }); } catch {}
+            try { onProgress({ fileName, loadedBytes: receivedBytes, totalBytes, percent: pct }); } catch { }
           }
         }
 
@@ -248,7 +248,7 @@ export async function fetchModelBufferWithCache(fileName, extraCandidateUrls = [
         arrayBuffer = await response.arrayBuffer();
         uint8 = new Uint8Array(arrayBuffer);
         if (typeof onProgress === 'function') {
-          try { onProgress({ fileName, loadedBytes: uint8.byteLength, totalBytes: uint8.byteLength, percent: 100 }); } catch {}
+          try { onProgress({ fileName, loadedBytes: uint8.byteLength, totalBytes: uint8.byteLength, percent: 100 }); } catch { }
         }
       }
 

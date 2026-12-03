@@ -2,7 +2,7 @@
  * Notification Engine for HR Pharmacy System
  * Handles creation, filtering, and marking of notifications across Admin, Branch, and Employee Portals.
  */
-import { isDualApprovalRequest, isBranchWithoutManager, isEmployeeBranchManager, isUpperManagementEmp } from './jobsHelper';
+import { isDualApprovalRequest, isBranchWithoutManager, isEmployeeBranchManager, isUpperManagementEmp } from './jobsHelper.js';
 
 export const REQUEST_TYPE_LABELS = {
   leave: 'طلب إجازة',
@@ -62,7 +62,7 @@ export function getRequestTypeArabicLabel(type) {
   if (!type) return 'طلب إداري';
   const cleanType = String(type).trim();
   if (REQUEST_TYPE_LABELS[cleanType]) return REQUEST_TYPE_LABELS[cleanType];
-  
+
   // Normalized fallback lookup
   const lower = cleanType.toLowerCase();
   if (lower.includes('recruit') || lower.includes('job_app') || lower.includes('applicant')) return 'طلب توظيف جديد';
@@ -300,21 +300,21 @@ export function filterEmployeeNotifications(notifications = [], employeeId = nul
     }
 
     // 4. Decision notifications (approvals / rejections) for this employee
-    if ((n.action === 'approved' || n.action === 'rejected' || n.action === 'decision') && 
-        (String(n.employeeId).trim() === empIdStr || String(n.targetEmployeeId).trim() === empIdStr || 
+    if ((n.action === 'approved' || n.action === 'rejected' || n.action === 'decision') &&
+      (String(n.employeeId).trim() === empIdStr || String(n.targetEmployeeId).trim() === empIdStr ||
         (empCodeStr && (String(n.employeeCode).trim() === empCodeStr || String(n.targetEmployeeCode).trim() === empCodeStr)))) {
       return true;
     }
 
     // 4.5. Role update, administrative status, or biometric notifications addressing this employee
     if ((n.type === 'role_update' || n.type === 'biometric_cleared' || n.id?.startsWith('NOTIF-ADMIN-ROLE-') || n.id?.startsWith('NOTIF-BIO-DELETED-') || n.title?.includes('تم تعيينك') || n.title?.includes('تم مسح بصمتك')) &&
-        (String(n.employeeId).trim() === empIdStr || String(n.targetEmployeeId).trim() === empIdStr || (empCodeStr && String(n.employeeCode).trim() === empCodeStr))) {
+      (String(n.employeeId).trim() === empIdStr || String(n.targetEmployeeId).trim() === empIdStr || (empCodeStr && String(n.employeeCode).trim() === empCodeStr))) {
       return true;
     }
 
     // 5. Evaluation notification for this employee (even if created before targetRole was saved)
-    if ((n.type === 'eval_pending_employee' || n.type === 'eval_finalized' || n.evalId || (n.linkTab === 'evaluations' && n.title?.includes('تقييم'))) && 
-        (String(n.employeeId).trim() === empIdStr || String(n.targetEmployeeId).trim() === empIdStr ||
+    if ((n.type === 'eval_pending_employee' || n.type === 'eval_finalized' || n.evalId || (n.linkTab === 'evaluations' && n.title?.includes('تقييم'))) &&
+      (String(n.employeeId).trim() === empIdStr || String(n.targetEmployeeId).trim() === empIdStr ||
         (empCodeStr && (String(n.employeeCode).trim() === empCodeStr || String(n.targetEmployeeCode).trim() === empCodeStr)))) {
       return true;
     }
@@ -335,7 +335,7 @@ export function filterEmployeeNotifications(notifications = [], employeeId = nul
   });
 }
 
-import { shouldShowRequestToBranch } from './formatters';
+import { shouldShowRequestToBranch } from './formatters.js';
 
 /**
  * Filter notifications meant for Senior Management / Admins
@@ -715,8 +715,8 @@ export function filterBranchManagerNotifications(notifications = [], currentBran
     if (n.targetRole === 'branch' || n.targetRole === 'branch_manager' || n.targetRole === 'manager' || n.targetRole === 'branch_and_admin') {
       if (!branchIdStr && !branchCodeStr && !branchName) return false;
       const directBranchMatch = (n.branchId && (String(n.branchId).trim() === branchIdStr || (branchCodeStr && String(n.branchId).trim() === branchCodeStr) || (branchName && String(n.branchId).trim() === branchName))) ||
-                                (n.branchCode && (String(n.branchCode).trim() === branchCodeStr || (branchIdStr && String(n.branchCode).trim() === branchIdStr))) ||
-                                (n.branchName && branchName && n.branchName === branchName);
+        (n.branchCode && (String(n.branchCode).trim() === branchCodeStr || (branchIdStr && String(n.branchCode).trim() === branchIdStr))) ||
+        (n.branchName && branchName && n.branchName === branchName);
       if (directBranchMatch) return true;
 
       // Don't show notifications where the manager himself is the subject
@@ -898,7 +898,7 @@ export function getNotificationTarget(notification, role = 'admin') {
   }
 
   // 2. الإدارة العليا ومدير الفرع (Admin & Branch Manager)
-  
+
   // ── الأولوية القصوى (أ): طلبات التوظيف والتعيينات والمقابلات الشخصية ──
   if (
     type.includes('recruit') ||
@@ -1025,8 +1025,8 @@ export function getNotificationTargetTab(notification, role = 'admin') {
  * الحصول على اسم التبويب بالعربية لرسائل التوجيه
  */
 export function getNotificationTabLabel(targetTab, role = 'admin') {
-  const tabKey = typeof targetTab === 'object' && targetTab !== null 
-    ? (targetTab.subTab || targetTab.tab) 
+  const tabKey = typeof targetTab === 'object' && targetTab !== null
+    ? (targetTab.subTab || targetTab.tab)
     : targetTab;
 
   const labels = {

@@ -3,7 +3,8 @@ import {
   Clock, Calendar, Send, Download, Copy, Check, RefreshCw, Sparkles,
   ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Phone, Plus, Trash2,
   FileText, Layers, TrendingUp, Users, DollarSign, Wifi, Building2, Eye,
-  ChevronRight, ChevronLeft, AlertCircle, Info, Sliders, CheckSquare
+  ChevronRight, ChevronLeft, AlertCircle, Info, Sliders, CheckSquare,
+  Package, ShoppingCart, Truck, AlertOctagon, MessageSquare
 } from 'lucide-react';
 import {
   compileDailySummaryData,
@@ -82,15 +83,50 @@ export default function DailySummarySection({
     fetchConfigFromServer();
   }, [fetchConfigFromServer]);
 
-  // حساب بيانات الملخص محلياً ولحظياً من الـ DataContext
+  // ── جلب بيانات الملخص الشامل المعتمدة من الخادم متضمنة دورة النواقص والمشتريات (OutStock) ──
+  const [serverSummary, setServerSummary] = useState(null);
+  const [isFetchingServerSummary, setIsFetchingServerSummary] = useState(false);
+
+  useEffect(() => {
+    let isCancelled = false;
+    const fetchServerSummary = async () => {
+      setIsFetchingServerSummary(true);
+      try {
+        const resp = await fetch(`/api/whatsapp/daily-summary?date=${selectedDate}`, {
+          headers: {
+            'Authorization': `Bearer ${localStorage.getItem('app_auth_token') || ''}`,
+            'X-App-Role': localStorage.getItem('app_auth_role') || 'owner'
+          }
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (!isCancelled && data.success && data.summary) {
+            setServerSummary(data);
+          }
+        }
+      } catch (e) {
+        console.warn('[Fetch Server Daily Summary Error]:', e.message);
+      } finally {
+        if (!isCancelled) setIsFetchingServerSummary(false);
+      }
+    };
+    fetchServerSummary();
+    return () => { isCancelled = true; };
+  }, [selectedDate]);
+
+  // حساب بيانات الملخص محلياً ولحظياً كاحتياطي فوري
   const localSummaryData = useMemo(() => {
     return compileDailySummaryData(state, selectedDate);
   }, [state, selectedDate]);
 
-  // صياغة نص رسالة الواتساب الحية
+  // صياغة نص رسالة الواتساب المحلية
   const formattedTextMessage = useMemo(() => {
     return formatDailySummaryWhatsAppMessage(localSummaryData);
   }, [localSummaryData]);
+
+  // البيانات والنص النهائي المعتمد (يفضل بيانات الخادم الشاملة لدمج النواقص وسدادات الموردين)
+  const effectiveSummaryData = serverSummary?.summary || localSummaryData;
+  const effectiveTextMessage = serverSummary?.message || formattedTextMessage;
 
   // حفظ الإعدادات مع الحفظ المزدوج والتثبيت الذري المنيع ضد الارتداد
   const handleSaveConfig = async () => {
@@ -194,7 +230,7 @@ export default function DailySummarySection({
 
   // نسخ نص الرسالة للحافظة
   const handleCopyMessage = () => {
-    navigator.clipboard.writeText(formattedTextMessage);
+    navigator.clipboard.writeText(effectiveTextMessage);
     setIsCopied(true);
     setTimeout(() => setIsCopied(false), 2000);
     if (typeof showToast === 'function') showToast('تم نسخ نص الملخص الشامل للحافظة', 'success');
@@ -268,7 +304,8 @@ export default function DailySummarySection({
     setSelectedDate(d.toISOString().slice(0, 10));
   };
 
-  const kpis = localSummaryData?.overallKPIs || {};
+  const kpis = effectiveSummaryData?.overallKPIs || {};
+  const outstock = effectiveSummaryData?.outstock;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', direction: 'rtl' }}>
@@ -862,7 +899,7 @@ export default function DailySummarySection({
       </div>
 
       {/* ── 4. بطاقة الموجز التنفيذي الذكي (AI Executive Briefing) ── */}
-      {localSummaryData?.aiBriefPoints && localSummaryData.aiBriefPoints.length > 0 && (
+      {effectiveSummaryData?.aiBriefPoints && effectiveSummaryData.aiBriefPoints.length > 0 && (
         <div
           style={{
             background: 'linear-gradient(135deg, #f0fdfa, #f8fafc)',
@@ -880,7 +917,7 @@ export default function DailySummarySection({
             </h4>
           </div>
           <ul style={{ margin: 0, paddingRight: '22px', fontSize: '13px', color: '#334155', lineHeight: '1.8' }}>
-            {localSummaryData.aiBriefPoints.map((point, idx) => (
+            {effectiveSummaryData.aiBriefPoints.map((point, idx) => (
               <li key={idx} dangerouslySetInnerHTML={{ __html: point.replace(/\*(.*?)\*/g, '<strong style="color: #0f172a;">$1</strong>') }} />
             ))}
           </ul>
@@ -888,13 +925,13 @@ export default function DailySummarySection({
       )}
 
       {/* ── 4.1 بطاقة الطلبات المعلقة للإدارة العليا ── */}
-      {localSummaryData?.pendingRequestsList && localSummaryData.pendingRequestsList.length > 0 && (
+      {effectiveSummaryData?.pendingRequestsList && effectiveSummaryData.pendingRequestsList.length > 0 && (
         <div style={{ background: '#fffdf5', border: '1.5px solid #fde68a', borderRadius: '12px', padding: '16px', boxShadow: '0 2px 8px rgba(217, 119, 6, 0.05)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <Clock size={18} color="#d97706" />
               <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#92400e' }}>
-                ⏳ طلبات معلقة لم يتم الرد عليها من قبل الإدارة ({localSummaryData.pendingRequestsList.length} طلبات):
+                ⏳ طلبات معلقة لم يتم الرد عليها من قبل الإدارة ({effectiveSummaryData.pendingRequestsList.length} طلبات):
               </h4>
             </div>
             <span style={{ fontSize: '11px', background: '#fef3c7', color: '#92400e', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
@@ -902,7 +939,7 @@ export default function DailySummarySection({
             </span>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '10px' }}>
-            {localSummaryData.pendingRequestsList.map((req) => (
+            {effectiveSummaryData.pendingRequestsList.map((req) => (
               <div key={req.id} style={{ background: '#ffffff', border: '1px solid #fde68a', borderRadius: '8px', padding: '12px', fontSize: '12px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                   <span style={{ background: '#fef3c7', color: '#92400e', padding: '2px 8px', borderRadius: '4px', fontWeight: 800, fontSize: '11px' }}>
@@ -926,13 +963,13 @@ export default function DailySummarySection({
       )}
 
       {/* ── 4.2 بطاقة الجزاءات التأديبية وجزاءات التأخير المنفذة ── */}
-      {localSummaryData?.penaltiesList && localSummaryData.penaltiesList.length > 0 && (
+      {effectiveSummaryData?.penaltiesList && effectiveSummaryData.penaltiesList.length > 0 && (
         <div style={{ background: '#fff5f5', border: '1.5px solid #fecdd3', borderRadius: '12px', padding: '16px', boxShadow: '0 2px 8px rgba(220, 38, 38, 0.05)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <AlertTriangle size={18} color="#dc2626" />
               <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#991b1b' }}>
-                ⚖️ سجل الجزاءات التأديبية وجزاءات التأخير المنفذة اليوم ({localSummaryData.penaltiesList.length} حالة):
+                ⚖️ سجل الجزاءات التأديبية وجزاءات التأخير المنفذة اليوم ({effectiveSummaryData.penaltiesList.length} حالة):
               </h4>
             </div>
             <span style={{ fontSize: '11px', background: '#fee2e2', color: '#991b1b', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
@@ -940,7 +977,7 @@ export default function DailySummarySection({
             </span>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '10px' }}>
-            {localSummaryData.penaltiesList.map((pen) => (
+            {effectiveSummaryData.penaltiesList.map((pen) => (
               <div key={pen.id} style={{ background: '#ffffff', border: '1px solid #fecdd3', borderRadius: '8px', padding: '12px', fontSize: '12px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                   <span style={{ background: '#fee2e2', color: '#991b1b', padding: '2px 8px', borderRadius: '4px', fontWeight: 800, fontSize: '11px' }}>
@@ -960,6 +997,130 @@ export default function DailySummarySection({
         </div>
       )}
 
+      {/* ── 4.3 حصاد دورة النواقص والمشتريات وتوريدات الموردين (OutStock Supply Chain) ── */}
+      {outstock && (
+        <div style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', borderRadius: '12px', padding: '16px', boxShadow: '0 2px 8px rgba(15, 118, 110, 0.05)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Package size={18} color="#0d9488" />
+              <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#0f766e' }}>
+                📦 حصاد دورة النواقص والمشتريات وتوريدات الموردين (OutStock Supply Chain):
+              </h4>
+            </div>
+            <span style={{ fontSize: '11px', background: '#ccfbf1', color: '#0f766e', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
+              دورة التوريد والمشتريات
+            </span>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', marginBottom: '10px' }}>
+            <div style={{ background: '#ffffff', border: '1px solid #bfdbfe', borderRadius: '8px', padding: '10px' }}>
+              <div style={{ fontSize: '11px', color: '#1e40af', fontWeight: 800 }}>🛒 طلبات العملاء الجديدة</div>
+              <div style={{ fontSize: '18px', fontWeight: 900, color: '#1d4ed8' }}>{outstock.orders?.totalOrders || 0} طلب</div>
+              <div style={{ fontSize: '10.5px', color: '#475569' }}>بقيمة {(outstock.orders?.totalAmount || 0).toLocaleString('ar-EG')} ج.م (عربون {(outstock.orders?.totalDeposits || 0).toLocaleString('ar-EG')})</div>
+            </div>
+
+            <div style={{ background: '#ffffff', border: '1px solid #bbf7d0', borderRadius: '8px', padding: '10px' }}>
+              <div style={{ fontSize: '11px', color: '#166534', fontWeight: 800 }}>✅ تسليمات الصيدليات</div>
+              <div style={{ fontSize: '18px', fontWeight: 900, color: '#15803d' }}>{outstock.orders?.deliveredOrders || 0} مسلّم</div>
+              <div style={{ fontSize: '10.5px', color: '#475569' }}>تحصيل تسليم: {(outstock.orders?.totalCollectedOnDelivery || 0).toLocaleString('ar-EG')} ج.م</div>
+            </div>
+
+            <div style={{ background: '#ffffff', border: '1px solid #e9d5ff', borderRadius: '8px', padding: '10px' }}>
+              <div style={{ fontSize: '11px', color: '#6b21a8', fontWeight: 800 }}>🎯 كفاءة المشتريات (SLA)</div>
+              <div style={{ fontSize: '18px', fontWeight: 900, color: '#7e22ce' }}>{outstock.procurement?.fulfillmentRate || 0}%</div>
+              <div style={{ fontSize: '10.5px', color: '#475569' }}>تم توفير {outstock.procurement?.fulfilledItems || 0} | تعذر {outstock.procurement?.unavailableItems || 0} صنف</div>
+            </div>
+
+            <div style={{ background: '#ffffff', border: '1px solid #fed7aa', borderRadius: '8px', padding: '10px' }}>
+              <div style={{ fontSize: '11px', color: '#9a3412', fontWeight: 800 }}>🚚 فواتير واستلامات الموردين</div>
+              <div style={{ fontSize: '18px', fontWeight: 900, color: '#c2410c' }}>{outstock.suppliers?.invoicesCount || 0} فواتير</div>
+              <div style={{ fontSize: '10.5px', color: '#475569' }}>بقيمة {(outstock.suppliers?.totalInvoicesAmount || 0).toLocaleString('ar-EG')} ج.م | {outstock.suppliers?.receiptsCount || 0} استلامة</div>
+            </div>
+          </div>
+
+          {(outstock.suppliers?.paymentsCount > 0 || outstock.withdrawals?.withdrawalsCount > 0) && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f1f5f9', padding: '8px 12px', borderRadius: '6px', fontSize: '11.5px', color: '#334155' }}>
+              <span>💳 سدادات الموردين: <strong>{(outstock.suppliers?.totalPaymentsAmount || 0).toLocaleString('ar-EG')} ج.م</strong> ({outstock.suppliers?.paymentsCount || 0} دفعة)</span>
+              <span>🏦 مسحوبات الفروع: <strong>{(outstock.withdrawals?.totalWithdrawalsAmount || 0).toLocaleString('ar-EG')} ج.م</strong> ({outstock.withdrawals?.withdrawalsCount || 0} حركة)</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── 4.4 بطاقة أصناف النواقص التي تعذر توفيرها في السوق ── */}
+      {outstock?.unavailableItemsList && outstock.unavailableItemsList.length > 0 && (
+        <div style={{ background: '#fff5f5', border: '1.5px solid #fca5a5', borderRadius: '12px', padding: '16px', boxShadow: '0 2px 8px rgba(220, 38, 38, 0.05)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <AlertOctagon size={18} color="#dc2626" />
+              <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#991b1b' }}>
+                🚨 أصناف نواقص تعذر توفيرها في السوق اليوم ({outstock.unavailableItemsList.length} صنف):
+              </h4>
+            </div>
+            <span style={{ fontSize: '11px', background: '#fee2e2', color: '#991b1b', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
+              نقص عام بالموزعين
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '10px' }}>
+            {outstock.unavailableItemsList.map((item, idx) => (
+              <div key={idx} style={{ background: '#ffffff', border: '1px solid #fca5a5', borderRadius: '8px', padding: '12px', fontSize: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                  <span style={{ fontWeight: 900, color: '#b91c1c', fontSize: '13px' }}>{item.medication_name}</span>
+                  <span style={{ background: '#fee2e2', color: '#991b1b', padding: '2px 8px', borderRadius: '4px', fontWeight: 800, fontSize: '11px' }}>
+                    كمية: {item.quantity}
+                  </span>
+                </div>
+                <div style={{ color: '#0f766e', fontWeight: 700, fontSize: '11px', margin: '4px 0' }}>
+                  📍 {item.branch_name || item.branch_id} | طلب #{item.order_number || '—'}
+                </div>
+                <div style={{ color: '#475569', fontSize: '11px' }}>العميل: {item.customer_name || 'عميل الصيدلية'}</div>
+                <div style={{ color: '#b45309', fontSize: '10.5px', marginTop: '4px', background: '#fefce8', padding: '4px 6px', borderRadius: '4px' }}>
+                  {item.procurement_notes || 'تعذر توفيره بالسوق والموزعين'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ── 4.5 بطاقة شكاوى الفروع التشغيلية ── */}
+      {outstock?.complaintsList && outstock.complaintsList.length > 0 && (
+        <div style={{ background: '#fffaf0', border: '1.5px solid #fed7aa', borderRadius: '12px', padding: '16px', boxShadow: '0 2px 8px rgba(234, 88, 12, 0.05)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <MessageSquare size={18} color="#ea580c" />
+              <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#c2410c' }}>
+                📢 شكاوى الفروع التشغيلية حول طلبيات النواقص ({outstock.complaintsList.length} شكوى):
+              </h4>
+            </div>
+            <span style={{ fontSize: '11px', background: '#ffedd5', color: '#9a3412', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
+              متابعة قسم المشتريات
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '10px' }}>
+            {outstock.complaintsList.map((c) => (
+              <div key={c.id} style={{ background: '#ffffff', border: '1px solid #fed7aa', borderRadius: '8px', padding: '12px', fontSize: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                  <span style={{ background: '#ffedd5', color: '#9a3412', padding: '2px 8px', borderRadius: '4px', fontWeight: 800, fontSize: '11px' }}>
+                    {c.complaintType}
+                  </span>
+                  <span style={{ color: '#0284c7', fontWeight: 800 }}>#{c.orderNumber || 'عام'}</span>
+                </div>
+                <div style={{ fontWeight: 800, color: '#0f172a', margin: '4px 0' }}>
+                  📍 {c.branchName} <span style={{ fontSize: '11px', color: '#64748b' }}>({c.pharmacistName || 'صيدلي'})</span>
+                </div>
+                <div style={{ color: '#475569', fontSize: '11px', background: '#f8fafc', padding: '6px 8px', borderRadius: '4px', marginBottom: '4px' }}>
+                  {c.notes || 'لا توجد ملاحظات'}
+                </div>
+                <div style={{ color: '#0f766e', fontSize: '10.5px', fontWeight: 700 }}>
+                  رد الإدارة: {c.procurementReply || 'قيد المتابعة والحل'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* ── 5. الشبكة المزدوجة: تفصيل الفروع (يمين) + محاكي رسالة الواتساب (يسار) ── */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '20px', alignItems: 'start' }}>
 
@@ -968,11 +1129,11 @@ export default function DailySummarySection({
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Building2 size={18} color="#0d9488" />
             <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#0f172a' }}>
-              التقرير التفصيلي لكل فرع بالأسماء والمؤشرات ({localSummaryData?.branchReports?.length || 0} فروع):
+              التقرير التفصيلي لكل فرع بالأسماء والمؤشرات ({effectiveSummaryData?.branchReports?.length || 0} فروع):
             </h4>
           </div>
 
-          {(localSummaryData?.branchReports || []).map((br) => {
+          {(effectiveSummaryData?.branchReports || []).map((br) => {
             const isGreen = br.trafficLight === 'green';
             const isYellow = br.trafficLight === 'yellow';
             const isRed = br.trafficLight === 'red';
@@ -1020,33 +1181,41 @@ export default function DailySummarySection({
                   <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', textAlign: 'center' }}>
                     <div style={{ fontSize: '11px', color: '#64748b' }}>المبيعات</div>
                     <div style={{ fontSize: '15px', fontWeight: 900, color: '#0284c7' }}>
-                      {br.sales.totalSales.toLocaleString('ar-EG')} <span style={{ fontSize: '10px' }}>ج.م</span>
+                      {Number(br.sales?.totalSales || 0).toLocaleString('ar-EG')} <span style={{ fontSize: '10px' }}>ج.م</span>
                     </div>
                     <div style={{ fontSize: '10px', color: '#059669', fontWeight: 700 }}>
-                      {br.sales.dailyTarget > 0 ? `🎯 ${br.sales.achievementRate}%` : `${br.sales.receiptsCount} فاتورة`}
+                      {Number(br.sales?.dailyTarget || 0) > 0 ? `🎯 ${br.sales?.achievementRate || 0}%` : `${br.sales?.receiptsCount || 0} فاتورة`}
                     </div>
                   </div>
 
                   <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', textAlign: 'center' }}>
                     <div style={{ fontSize: '11px', color: '#64748b' }}>الحضور</div>
                     <div style={{ fontSize: '15px', fontWeight: 900, color: '#0f172a' }}>
-                      {br.attendance.presentCount} / {br.attendance.scheduledCount}
+                      {br.attendance?.presentCount || 0} / {br.attendance?.scheduledCount || 0}
                     </div>
                     <div style={{ fontSize: '10px', color: '#059669', fontWeight: 700 }}>
-                      نسبة {br.attendance.attendanceRate}%
+                      نسبة {br.attendance?.attendanceRate || 0}%
                     </div>
                   </div>
 
                   <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', textAlign: 'center' }}>
                     <div style={{ fontSize: '11px', color: '#64748b' }}>جهاز البصمة</div>
-                    <div style={{ fontSize: '13px', fontWeight: 800, color: br.hardware.isDeviceOnline ? '#059669' : '#dc2626', marginTop: '2px' }}>
-                      {br.hardware.isDeviceOnline ? 'متصل 🟢' : 'منقطع 🔴'}
+                    <div style={{ fontSize: '13px', fontWeight: 800, color: br.hardware?.isDeviceOnline ? '#059669' : '#dc2626', marginTop: '2px' }}>
+                      {br.hardware?.isDeviceOnline ? 'متصل 🟢' : 'منقطع 🔴'}
                     </div>
                     <div style={{ fontSize: '10px', color: '#94a3b8' }}>
-                      {br.attendance.activeOnDutyCount} بالعمل الآن
+                      {br.attendance?.activeOnDutyCount || 0} بالعمل الآن
                     </div>
                   </div>
                 </div>
+
+                {/* ملخص نواقص ومشتريات الفرع */}
+                {br.outstock && (Number(br.outstock.ordersCount || 0) > 0 || Number(br.outstock.deliveredOrdersCount || 0) > 0) && (
+                  <div style={{ background: '#f0fdfa', border: '1px solid #ccfbf1', borderRadius: '8px', padding: '8px 10px', marginBottom: '10px', fontSize: '11.5px', color: '#0f766e', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                    <span>📦 طلبات نواقص جديدة: <strong>{br.outstock.ordersCount || 0}</strong> (عربون {Number(br.outstock.depositsCollected || br.outstock.deposits || 0).toLocaleString('ar-EG')} ج.م)</span>
+                    <span>✅ تم تسليمه للعميل: <strong>{br.outstock.deliveredOrdersCount || 0}</strong> (تحصيل {Number(br.outstock.collectedOnDelivery || 0).toLocaleString('ar-EG')} ج.م)</span>
+                  </div>
+                )}
 
                 {/* مخطط التداخل الساعي للفرع (Hourly Staff Overlap 24h) */}
                 {br.coverage?.hourlyCoverage && (
@@ -1208,7 +1377,7 @@ export default function DailySummarySection({
                 fontFamily: 'system-ui, -apple-system, sans-serif'
               }}
             >
-              {formattedTextMessage}
+              {effectiveTextMessage}
               <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '4px', marginTop: '8px', color: '#6b7280', fontSize: '11px' }}>
                 <span>{summaryConfig.dispatchTime}</span>
                 <span style={{ color: '#3b82f6', fontWeight: 'bold' }}>✓✓</span>

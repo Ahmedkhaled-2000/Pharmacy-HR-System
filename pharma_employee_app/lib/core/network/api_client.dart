@@ -85,8 +85,8 @@ class ApiClient {
         onRequest: (options, handler) async {
           // 🌐 التوجيه الديناميكي للـ VPS الخاص بالمؤسسة المربوطة في كل طلب مع الشفاء الذاتي والترقية لـ HTTPS
           try {
-            final savedApiUrl = await storage.read(
-              key: 'provisioned_api_base_url',
+            final savedApiUrl = await SecurityService.instance.read(
+              'provisioned_api_base_url',
             );
             if (savedApiUrl != null && savedApiUrl.trim().isNotEmpty) {
               var sanitized = savedApiUrl.trim();
@@ -97,9 +97,9 @@ class ApiClient {
                   !sanitized.contains('10.')) {
                 sanitized = 'https://${sanitized.substring(7)}';
                 try {
-                  await storage.write(
-                    key: 'provisioned_api_base_url',
-                    value: sanitized,
+                  await SecurityService.instance.write(
+                    'provisioned_api_base_url',
+                    sanitized,
                   );
                 } catch (_) {}
               }
@@ -117,23 +117,29 @@ class ApiClient {
             options.path = sanitizePath(options.path);
           }
 
-          final token = await storage.read(key: 'jwt_token');
+          final token = await SecurityService.instance.read('jwt_token');
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           }
 
           // 🏢 تضمين سياق المؤسسة وبصمة الجهاز تلقائياً لكافة استدعاءات الـ API
-          final compId = await storage.read(key: 'provisioned_company_id');
+          final compId = await SecurityService.instance.read(
+            'provisioned_company_id',
+          );
           if (compId != null && compId.isNotEmpty) {
             options.headers['X-Company-Id'] = compId;
           }
 
-          final compCode = await storage.read(key: 'provisioned_company_code');
+          final compCode = await SecurityService.instance.read(
+            'provisioned_company_code',
+          );
           if (compCode != null && compCode.isNotEmpty) {
             options.headers['X-Company-Code'] = compCode;
           }
 
-          final deviceFp = await storage.read(key: 'device_fingerprint');
+          final deviceFp = await SecurityService.instance.read(
+            'device_fingerprint',
+          );
           if (deviceFp != null && deviceFp.isNotEmpty) {
             options.headers['X-Device-Fingerprint'] = deviceFp;
           }
@@ -142,15 +148,15 @@ class ApiClient {
         },
         onError: (DioException error, handler) async {
           if (error.response?.statusCode == 401) {
-            await storage.delete(key: 'jwt_token');
+            await SecurityService.instance.delete('jwt_token');
           } else if (error.response?.statusCode == 403) {
             final data = error.response?.data;
             if (data is Map &&
                 (data['device_blocked'] == true ||
                     data['device_wiped'] == true)) {
-              await storage.delete(key: 'jwt_token');
+              await SecurityService.instance.delete('jwt_token');
               if (data['device_wiped'] == true) {
-                await storage.deleteAll();
+                await SecurityService.instance.deleteAll();
               }
             }
           }

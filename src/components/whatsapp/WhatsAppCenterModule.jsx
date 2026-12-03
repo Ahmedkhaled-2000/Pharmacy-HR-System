@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { getEmpDisplayName, isEmployeeActive, fmt, getEmpWhatsAppPhone } from '../../utils/formatters';
 import {
   WHATSAPP_TEMPLATE_CATEGORIES,
@@ -12,11 +12,136 @@ import {
 import {
   Send, FileText, CheckCircle2, AlertCircle, RefreshCw, Sparkles, Filter, Users, UserCheck,
   LogOut, Globe, Network, Copy, Check, ExternalLink, Smartphone, Wifi, ShieldCheck, QrCode,
-  Download, Bell, Activity, Clock, Phone, Plus, Trash2, Crown, Sliders, CheckSquare, MessageSquare, Layers
+  Download, Bell, Activity, Clock, Phone, Plus, Trash2, Crown, Sliders, CheckSquare, MessageSquare, Layers, Inbox, Eye, RotateCcw
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useUI } from '../../context/UIContext';
 import DailySummarySection from './DailySummarySection';
+import RequestsWhatsAppSection from './RequestsWhatsAppSection';
+
+const BIOMETRIC_TEMPLATE_DEFINITIONS = [
+  { key: 'admin_check_in', label: '🟢 حضور (للإدارة العليا)', target: 'admin', action: 'check_in' },
+  { key: 'admin_check_out', label: '🔴 انصراف (للإدارة العليا)', target: 'admin', action: 'check_out' },
+  { key: 'admin_break_start', label: '☕ بدء استراحة كشك (للإدارة)', target: 'admin', action: 'break_start' },
+  { key: 'admin_break_end', label: '⚡ عودة استراحة كشك (للإدارة)', target: 'admin', action: 'break_end' },
+  { key: 'employee_check_in', label: '👋 ترحيب الحضور (للموظف)', target: 'employee', action: 'check_in' },
+  { key: 'employee_check_out', label: '🌟 شكر الانصراف (للموظف)', target: 'employee', action: 'check_out' },
+  { key: 'employee_break_start', label: '🌿 بدء استراحة (للموظف)', target: 'employee', action: 'break_start' },
+  { key: 'employee_break_end', label: '💪 العودة للعمل (للموظف)', target: 'employee', action: 'break_end' },
+  { key: 'open_shift_15h_warning', label: '⏰ تحذير وردية +15 ساعة', target: 'admin', action: 'check_out' }
+];
+
+const DEFAULT_BIOMETRIC_TEMPLATES = {
+  admin_check_in: `🔔 *إشعار تسجيل حضور لحظي* 🟢
+━━━━━━━━━━━━━━━━━━━━━━
+👤 *الموظف:* {employee_name} *(كود: {employee_code})*
+🏢 *الفرع:* {branch_name}
+🕒 *الوقت:* {time} | {date}
+📌 *الحركة:* {action_icon} {action}
+🧬 *وسيلة التحقق:* {verify_type}
+📟 *الجهاز / المصدر:* {device_name}
+━━━━━━━━━━━━━━━━━━━━━━
+🏛️ _{company_name}_`,
+  employee_check_in: `👋 *مرحباً بك يا د/ {employee_name}* *(كود: {employee_code})* 🌟
+━━━━━━━━━━━━━━━━━━━━━━
+✅ *تم تسجيل حضورك بنجاح* 🟢
+🏢 *الفرع:* {branch_name}
+🕒 *الوقت:* {time} | {date}
+🧬 *طريقة التبصيم:* {verify_type}
+━━━━━━━━━━━━━━━━━━━━━━
+✨ نتمنى لك يوماً موفقاً ومثمراً مليئاً بالإنجاز والعطاء!
+🏛️ _{company_name}_`,
+  admin_check_out: `🔔 *إشعار تسجيل انصراف لحظي* 🔴
+━━━━━━━━━━━━━━━━━━━━━━
+👤 *الموظف:* {employee_name} *(كود: {employee_code})*
+🏢 *الفرع:* {branch_name}
+🕒 *الوقت:* {time} | {date}
+📌 *الحركة:* {action_icon} {action}
+⏱️ *ساعات العمل:* {shift_hours}
+🧬 *وسيلة التحقق:* {verify_type}
+📟 *الجهاز / المصدر:* {device_name}
+━━━━━━━━━━━━━━━━━━━━━━
+🏛️ _{company_name}_`,
+  employee_check_out: `👋 *شكراً لك يا د/ {employee_name}* *(كود: {employee_code})* 🌟
+━━━━━━━━━━━━━━━━━━━━━━
+✅ *تم تسجيل انصرافك بنجاح* 🔴
+🏢 *الفرع:* {branch_name}
+🕒 *الوقت:* {time} | {date}
+⏱️ *إجمالي ساعات العمل:* {shift_hours}
+━━━━━━━━━━━━━━━━━━━━━━
+🌟 شكراً جزيلاً لجهودك وعطائك المتميز اليوم، ودمت بخير وسعادة!
+🏛️ _{company_name}_`,
+  admin_break_start: `☕ *إشعار بدء استراحة (Break Start)* 🟡
+━━━━━━━━━━━━━━━━━━━━━━
+👤 *الموظف:* {employee_name} *(كود: {employee_code})*
+🏢 *الفرع:* {branch_name}
+🕒 *وقت البدء:* {time} | {date}
+📌 *الحركة:* {action_icon} {action}
+📱 *المصدر:* كشك البصمة الإلكترونية الذكي
+━━━━━━━━━━━━━━━━━━━━━━
+🏛️ _{company_name}_`,
+  employee_break_start: `☕ *استراحة هنيئة يا د/ {employee_name}* *(كود: {employee_code})* 🌿
+━━━━━━━━━━━━━━━━━━━━━━
+⏸️ *تم تسجيل بدء استراحتك بنجاح*
+🏢 *الفرع:* {branch_name}
+🕒 *وقت الخروج للراحة:* {time}
+━━━━━━━━━━━━━━━━━━━━━━
+🌿 نرجو لك وقتاً طيباً لتجديد طاقتك والعودة بهمة ونشاط!
+🏛️ _{company_name}_`,
+  admin_break_end: `⚡ *إشعار انتهاء الاستراحة والعودة للعمل* 🟢
+━━━━━━━━━━━━━━━━━━━━━━
+👤 *الموظف:* {employee_name} *(كود: {employee_code})*
+🏢 *الفرع:* {branch_name}
+🕒 *وقت العودة:* {time} | {date}
+⏱️ *مدة الاستراحة:* {break_duration}
+📌 *الحركة:* {action_icon} {action}
+📱 *المصدر:* كشك البصمة الإلكترونية الذكي
+━━━━━━━━━━━━━━━━━━━━━━
+🏛️ _{company_name}_`,
+  employee_break_end: `👋 *أهلاً بك مجدداً يا د/ {employee_name}* *(كود: {employee_code})* ⚡
+━━━━━━━━━━━━━━━━━━━━━━
+▶️ *تم تسجيل العودة واستئناف العمل بنجاح*
+🏢 *الفرع:* {branch_name}
+🕒 *وقت استئناف العمل:* {time}
+⏱️ *مدة الاستراحة:* {break_duration}
+━━━━━━━━━━━━━━━━━━━━━━
+💪 طاقة متجددة وعمل موفق ومتميز بإذن الله!
+🏛️ _{company_name}_`,
+  open_shift_15h_warning: `⏰ *تنبيه أمان: وردية عمل مفتوحة تجاوزت 15 ساعة دون انصراف* ⚠️
+━━━━━━━━━━━━━━━━━━━━━━
+👤 *الموظف:* {employee_name} *(كود: {employee_code})*
+🏢 *الفرع:* {branch_name}
+🕒 *وقت وتاريخ الدخول:* {start_time} | {start_date}
+⏳ *ساعات العمل المنقضية:* {elapsed_hours}
+━━━━━━━━━━━━━━━━━━━━━━
+⚠️ نرجو التكرم بالتأكد من تسجيل بصمة الانصراف أو إغلاق الوردية يدوياً منعاً للإغلاق التلقائي بصمام الأمان بعد 20 ساعة.
+🏛️ _{company_name}_`
+};
+
+const BIOMETRIC_TEMPLATE_VARIABLES = [
+  { token: '{employee_code}', label: 'كود الموظف' },
+  { token: '{employee_name}', label: 'اسم الموظف' },
+  { token: '{branch_name}', label: 'الفرع' },
+  { token: '{time}', label: 'الوقت' },
+  { token: '{date}', label: 'التاريخ' },
+  { token: '{action}', label: 'نوع الحركة' },
+  { token: '{action_icon}', label: 'أيقونة الحركة' },
+  { token: '{verify_type}', label: 'وسيلة التحقق' },
+  { token: '{device_name}', label: 'الجهاز / الكشك' },
+  { token: '{shift_hours}', label: 'ساعات العمل' },
+  { token: '{break_duration}', label: 'مدة الاستراحة' },
+  { token: '{company_name}', label: 'اسم المؤسسة' },
+  { token: '{كود_الموظف}', label: 'كود الموظف (عربي)' },
+  { token: '{اسم_الموظف}', label: 'اسم الموظف (عربي)' }
+];
+
+const VALID_BIOMETRIC_PLACEHOLDER_SET = new Set([
+  'employee_code', 'employee_name', 'branch_name', 'time', 'date', 'action', 'action_icon',
+  'verify_type', 'device_name', 'shift_hours', 'break_duration', 'company_name',
+  'start_time', 'start_date', 'elapsed_hours',
+  'كود_الموظف', 'اسم_الموظف', 'الفرع', 'الوقت', 'التاريخ', 'الحركة', 'وسيلة_التحقق',
+  'الجهاز', 'ساعات_العمل', 'مدة_الاستراحة', 'اسم_المؤسسة'
+]);
 
 export default function WhatsAppCenterModule({
   state,
@@ -30,7 +155,7 @@ export default function WhatsAppCenterModule({
   const { showConfirm } = useUI();
   const [selectedBranch, setSelectedBranch] = useState('');
   const [targetEmpId, setTargetEmpId] = useState('');
-  
+
   // فئات وقوالب الرسائل الجاهزة
   const [selectedCategory, setSelectedCategory] = useState('payslips');
   const [selectedTemplateId, setSelectedTemplateId] = useState('payslip_detailed');
@@ -38,9 +163,10 @@ export default function WhatsAppCenterModule({
   const [attachPdfPayslip, setAttachPdfPayslip] = useState(true);
 
   // حالة خادم الواتساب الحية
-  const [waStatus, setWaStatus] = useState('checking'); // 'checking' | 'CONNECTED' | 'QR_READY' | 'DISCONNECTED'
+  const [waStatus, setWaStatus] = useState('checking'); // 'checking' | 'CONNECTED' | 'CONNECTING' | 'QR_READY' | 'DISCONNECTED'
   const [waPhone, setWaPhone] = useState('');
   const [waLiveQr, setWaLiveQr] = useState('');
+  const [waLastError, setWaLastError] = useState(null);
   const [isRestarting, setIsRestarting] = useState(false);
   const [isChangingNumber, setIsChangingNumber] = useState(false);
   const [isSending, setIsSending] = useState(false);
@@ -56,7 +182,7 @@ export default function WhatsAppCenterModule({
       const v = (localStorage.getItem('PHARMACY_DEVICE_WA_URL') || '').trim();
       // تنظيف العناوين غير المتوافقة مع أمان HTTPS أو العناوين القديمة
       if (
-        v.includes('172.20.10.3') || 
+        v.includes('172.20.10.3') ||
         v.includes('apexthunder.com') ||
         (typeof window !== 'undefined' && window.location?.protocol === 'https:' && v.startsWith('http:'))
       ) {
@@ -177,9 +303,9 @@ export default function WhatsAppCenterModule({
     if (!primaryLanUrl) return;
     try {
       if (isDesktop && window.desktopAPI?.allowFirewall) {
-        window.desktopAPI.allowFirewall().catch(() => {});
+        window.desktopAPI.allowFirewall().catch(() => { });
       }
-    } catch {}
+    } catch { }
     await handleSaveServerUrl(primaryLanUrl);
     showToast?.(`📱 تم تفعيل وتعميم سيرفر الواتساب (${primaryLanUrl}) لجميع الهواتف والموبايلات بنجاح ليعمل 24 ساعة!`);
   };
@@ -192,7 +318,7 @@ export default function WhatsAppCenterModule({
     try {
       localStorage.removeItem('PHARMACY_DEVICE_WA_URL');
       setDeviceServerUrl('');
-    } catch {}
+    } catch { }
     await handleSaveServerUrl(vpsUrl);
     showToast?.('⚡ تم تحويل خادم الواتساب إلى سيرفر الـ VPS السحابي ليعمل على مدار 24 ساعة!');
   };
@@ -221,7 +347,7 @@ export default function WhatsAppCenterModule({
           handleSaveDeviceServerUrl(cleanWa);
           showToast?.(`📲 تم التعرف على خادم الصيدلية وضبطه للهاتف تلقائياً: ${cleanWa}`);
         }
-      } catch {}
+      } catch { }
     }
   }, []);
 
@@ -281,6 +407,9 @@ export default function WhatsAppCenterModule({
   const [isTestingAlert, setIsTestingAlert] = useState(false);
   const [testPunchAction, setTestPunchAction] = useState('check_in');
   const [testPunchTarget, setTestPunchTarget] = useState('admin');
+  const [selectedBioTemplateKey, setSelectedBioTemplateKey] = useState('admin_check_in');
+  const [previewBioEmpId, setPreviewBioEmpId] = useState('');
+  const bioTemplateTextareaRef = useRef(null);
 
   // جلب إعدادات التنبيهات من الخادم
   const fetchWaAlertsConfig = useCallback(async () => {
@@ -337,7 +466,9 @@ export default function WhatsAppCenterModule({
   // حفظ التعديلات في السيرفر وتحديث الحالة مع الحفظ الثلاثي الحصين
   const handleSaveAlertsConfig = async (customConfig = null, silent = false) => {
     setIsSavingAlertsConfig(true);
-    const toSave = { ...(customConfig || waAlertsConfig), updatedAt: new Date().toISOString() };
+    const baseCfg = customConfig || waAlertsConfig;
+    const nextRevision = Math.max(Number(baseCfg?.configRevision) || 0, Number(state?.orgSettings?.biometricWhatsAppAlerts?.configRevision) || 0) + 1;
+    const toSave = { ...baseCfg, configRevision: nextRevision, updatedAt: new Date().toISOString() };
     try {
       const res = await fetch('/api/biometrics/whatsapp-config', {
         method: 'POST',
@@ -414,10 +545,11 @@ export default function WhatsAppCenterModule({
     await handleSaveAlertsConfig(nextConfig, false);
   };
 
-  // اختبار إرسال إشعار تجريبي فوري
-  const handleTestAlert = async (testPhone, actionType, target = 'admin') => {
+  // اختبار إرسال إشعار تجريبي فوري (يدعم القالب المخصص قيد التعديل)
+  const handleTestAlert = async (testPhone, actionType, target = 'admin', customTemplate = null) => {
     setIsTestingAlert(true);
     try {
+      const sampleEmp = (state?.employees || []).find((e) => e && String(e.id) === String(previewBioEmpId)) || (state?.employees || [])[0];
       const res = await fetch('/api/biometrics/whatsapp-test', {
         method: 'POST',
         headers: {
@@ -428,7 +560,9 @@ export default function WhatsAppCenterModule({
         body: JSON.stringify({
           testPhone: testPhone ? normalizeAlertPhone(testPhone) : undefined,
           actionType,
-          target
+          target,
+          employeeCode: sampleEmp?.code || '1146',
+          ...(customTemplate ? { customTemplate } : {})
         })
       });
       const data = await res.json();
@@ -600,7 +734,7 @@ export default function WhatsAppCenterModule({
       } else {
         localStorage.removeItem('PHARMACY_DEVICE_WA_URL');
       }
-    } catch {}
+    } catch { }
     setCustomServerUrl(cleanUrl);
     showToast?.(cleanUrl ? `📌 تم تثبيت رابط السيرفر (${cleanUrl}) لهذا الجهاز فقط` : '🔄 تم إلغاء التثبيت المحلي والعودة للاكتشاف التلقائي');
     setTimeout(() => {
@@ -656,12 +790,13 @@ export default function WhatsAppCenterModule({
         setWaStatus(data.status || 'DISCONNECTED');
         setWaPhone(data.phone || '');
         setWaLiveQr(data.qrCodeDataUrl || '');
+        setWaLastError(data.lastError || null);
         statusFound = true;
         if (!silent && data.status === 'CONNECTED') {
           showToast?.(`🟢 خادم الواتساب (جلسة الـ HR) متصل ومقترن بنجاح (+${data.phone})`);
         }
       }
-    } catch {}
+    } catch { }
 
     // 2. Fallback: إذا فشل الرابط النشط وكان التطبيق لا يعمل على HTTPS ولم نكن على 127.0.0.1
     if (!statusFound && typeof window !== 'undefined' && window.location?.protocol !== 'https:' && activeUrl !== 'http://127.0.0.1:3100') {
@@ -675,9 +810,10 @@ export default function WhatsAppCenterModule({
           setWaStatus(data.status || 'DISCONNECTED');
           setWaPhone(data.phone || '');
           setWaLiveQr(data.qrCodeDataUrl || '');
+          setWaLastError(data.lastError || null);
           statusFound = true;
         }
-      } catch {}
+      } catch { }
     }
 
     // 3. إذا كنا داخل تطبيق الويندوز، نقرأ الحالة مباشرة عبر IPC
@@ -690,7 +826,7 @@ export default function WhatsAppCenterModule({
           setWaLiveQr(desktopStatus.qrCodeDataUrl || '');
           statusFound = true;
         }
-      } catch {}
+      } catch { }
     }
 
     if (!statusFound) {
@@ -705,7 +841,7 @@ export default function WhatsAppCenterModule({
               fetchWaStatus(true);
             }, 3500);
           }
-        } catch {}
+        } catch { }
       } else if (!silent) {
         showToast?.('⚠️ تعذر الوصول لخادم الواتساب، يرجى التأكد من تشغيله أو الضغط على "استكشاف تلقائي للشبكة".');
       }
@@ -719,7 +855,7 @@ export default function WhatsAppCenterModule({
           setNetworkInfo(net);
           return;
         }
-      } catch {}
+      } catch { }
     }
 
     // 5. استكشاف عناوين الشبكة المحلية في الخلفية (لبيئة سطح المكتب أو عند عدم العمل بـ HTTPS)
@@ -745,7 +881,7 @@ export default function WhatsAppCenterModule({
             setNetworkInfo(netData);
           }
         }
-      } catch {}
+      } catch { }
     }
   }, [serverUrl, showToast, isDesktop]);
 
@@ -764,7 +900,7 @@ export default function WhatsAppCenterModule({
         if (net && net.localIps?.length > 0) {
           setNetworkInfo(net);
         }
-      } catch {}
+      } catch { }
     }
 
     const candidateUrls = [];
@@ -878,7 +1014,7 @@ export default function WhatsAppCenterModule({
       setDeviceServerUrl(foundUrl);
       try {
         localStorage.setItem('PHARMACY_DEVICE_WA_URL', foundUrl);
-      } catch {}
+      } catch { }
       setCustomServerUrl(foundUrl);
       if (showFeedback) {
         showToast?.(`🟢 تم اكتشاف وربط خادم الواتساب بنجاح: ${foundUrl}`);
@@ -940,10 +1076,10 @@ export default function WhatsAppCenterModule({
             try {
               printWin.focus();
               printWin.print();
-            } catch {}
+            } catch { }
           }, 400);
         }
-      } catch {}
+      } catch { }
     }
 
     const waWebUrl = `https://web.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(msgText)}`;
@@ -958,7 +1094,7 @@ export default function WhatsAppCenterModule({
         if (info && info.localIps?.length > 0) {
           setNetworkInfo(info);
         }
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     if (typeof window !== 'undefined' && window.desktopAPI?.onWhatsAppNetworkInfo) {
@@ -1148,7 +1284,7 @@ export default function WhatsAppCenterModule({
             return;
           }
         }
-      } catch {}
+      } catch { }
 
       if (attempts >= 12) {
         clearInterval(pollInterval);
@@ -1205,7 +1341,7 @@ export default function WhatsAppCenterModule({
           return data.pdfBase64;
         }
       }
-    } catch {}
+    } catch { }
 
     return null;
   };
@@ -1870,7 +2006,7 @@ export default function WhatsAppCenterModule({
       <div style={{
         background: waStatus === 'CONNECTED'
           ? 'linear-gradient(135deg, #059669 0%, #10b981 100%)'
-          : waStatus === 'QR_READY'
+          : (waStatus === 'QR_READY' || waStatus === 'CONNECTING' || waStatus === 'checking')
             ? 'linear-gradient(135deg, #d97706 0%, #f59e0b 100%)'
             : 'linear-gradient(135deg, #dc2626 0%, #ef4444 100%)',
         color: '#fff',
@@ -1887,16 +2023,23 @@ export default function WhatsAppCenterModule({
         <div>
           <h4 style={{ margin: '0 0 4px 0', fontSize: '15.5px', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '8px' }}>
             {waStatus === 'CONNECTED' && `🟢 خادم الواتساب: متصل ومقترن بنجاح ${waPhone ? `(+${waPhone})` : ''}`}
+            {waStatus === 'CONNECTING' && `🟡 خادم الواتساب: جاري استعادة الاتصال والاقتران تلقائياً... ${waPhone ? `(+${waPhone})` : ''}`}
             {waStatus === 'QR_READY' && '🟡 خادم الواتساب: بانتظار مسح رمز QR للاقتران بالهاتف'}
             {waStatus === 'DISCONNECTED' && '🔴 خادم الواتساب: غير متصل أو قيد الإطلاق'}
             {waStatus === 'checking' && '⏳ جاري فحص حالة اتصال الخادم...'}
           </h4>
           <span style={{ fontSize: '12.5px', opacity: 0.95, fontWeight: 500 }}>
             {waStatus === 'CONNECTED' && 'الخادم يعمل بالخلفية 24/7 ومستعد لإرسال مفردات المرتبات وملفات الـ PDF فوراً وبأمان تام.'}
+            {waStatus === 'CONNECTING' && 'البوابة السحابية تعمل وجاري ربط الجلسة مع خوادم واتساب ويب تلقائياً دون الحاجة لإعادة المسح.'}
             {waStatus === 'QR_READY' && 'امسح رمز الـ QR الظاهر بالأسفل من واتساب الهاتف لمرة واحدة فقط لربط الجهازين.'}
             {waStatus === 'DISCONNECTED' && 'اضغط على زر "إعادة تشغيل الخادم" لتشغيله في الخلفية وحل أي تعليق تلقائياً.'}
             {waStatus === 'checking' && 'يتم التحقق من استجابة المقبس الخلفي للواتساب...'}
           </span>
+          {waStatus !== 'CONNECTED' && waLastError && (
+            <div style={{ marginTop: '8px', padding: '6px 12px', background: 'rgba(0,0,0,0.28)', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span>⚠️ السبب المرصود: {waLastError}</span>
+            </div>
+          )}
           {typeof window !== 'undefined' && waStatus === 'DISCONNECTED' && (
             <div style={{ marginTop: '8px', padding: '6px 12px', background: 'rgba(0,0,0,0.25)', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span>💡 اضغط على زر "فحص الاتصال" أو "إعادة تشغيل الخادم" لإيقاظ الخادم والاتصال الفوري دون تأخير.</span>
@@ -2073,6 +2216,14 @@ export default function WhatsAppCenterModule({
             badge: isAutoNotifyOnDecision ? 'مفعل تلقائياً' : 'معطل'
           },
           {
+            id: 'requestsAlerts',
+            label: 'الطلبات',
+            icon: Inbox,
+            badge: state?.orgSettings?.whatsappRequestsConfig?.enabled
+              ? `مفعل · ${(state?.orgSettings?.whatsappRequestsConfig?.recipients || []).length} رقم`
+              : 'جديد'
+          },
+          {
             id: 'dailySummary',
             label: 'الملخص الشامل اليومي',
             icon: Layers,
@@ -2103,14 +2254,14 @@ export default function WhatsAppCenterModule({
                   : '1px solid transparent',
                 background: isActive
                   ? (tab.highlight
-                      ? 'linear-gradient(135deg, #f59e0b, #d97706)'
-                      : 'linear-gradient(135deg, #059669, #10b981)')
+                    ? 'linear-gradient(135deg, #f59e0b, #d97706)'
+                    : 'linear-gradient(135deg, #059669, #10b981)')
                   : 'var(--surface-variant, rgba(0,0,0,0.02))',
                 color: isActive ? '#ffffff' : 'var(--text)',
                 boxShadow: isActive
                   ? (tab.highlight
-                      ? '0 4px 14px rgba(217, 119, 6, 0.35)'
-                      : '0 4px 14px rgba(16, 185, 129, 0.35)')
+                    ? '0 4px 14px rgba(217, 119, 6, 0.35)'
+                    : '0 4px 14px rgba(16, 185, 129, 0.35)')
                   : 'none'
               }}
             >
@@ -2132,6 +2283,17 @@ export default function WhatsAppCenterModule({
           );
         })}
       </div>
+
+      {/* ── تبويب: الطلبات (إرسال طلبات الموظفين للمالك والتحكم الفوري) ── */}
+      {activeMainTab === 'requestsAlerts' && (
+        <RequestsWhatsAppSection
+          state={state}
+          setState={setState}
+          saveState={saveState}
+          showToast={showToast}
+          ownerWhatsAppFallback={waAlertsConfig.ownerWhatsAppNumber}
+        />
+      )}
 
       {/* ── تبويب: الملخص الشامل اليومي المجدول والتفاعلي ── */}
       {activeMainTab === 'dailySummary' && (
@@ -2470,6 +2632,302 @@ export default function WhatsAppCenterModule({
               )}
             </div>
           </div>
+
+          {/* 3.5 استوديو تعديل ومعاينة قوالب إشعارات البصمة والحضور والانصراف */}
+          {(() => {
+            const activeMeta = BIOMETRIC_TEMPLATE_DEFINITIONS.find((d) => d.key === selectedBioTemplateKey) || BIOMETRIC_TEMPLATE_DEFINITIONS[0];
+            const currentTemplateText = (waAlertsConfig.templates && waAlertsConfig.templates[selectedBioTemplateKey])
+              ? waAlertsConfig.templates[selectedBioTemplateKey]
+              : (DEFAULT_BIOMETRIC_TEMPLATES[selectedBioTemplateKey] || '');
+
+            const updateTemplateValue = (nextVal) => {
+              setWaAlertsConfig((prev) => ({
+                ...prev,
+                templates: {
+                  ...(prev.templates || {}),
+                  [selectedBioTemplateKey]: nextVal
+                }
+              }));
+            };
+
+            const insertTokenAtCursor = (token) => {
+              const el = bioTemplateTextareaRef.current;
+              if (!el) {
+                updateTemplateValue(`${currentTemplateText} ${token}`);
+                return;
+              }
+              const start = el.selectionStart ?? currentTemplateText.length;
+              const end = el.selectionEnd ?? currentTemplateText.length;
+              const nextVal = currentTemplateText.slice(0, start) + token + currentTemplateText.slice(end);
+              updateTemplateValue(nextVal);
+              requestAnimationFrame(() => {
+                el.focus();
+                el.setSelectionRange(start + token.length, start + token.length);
+              });
+            };
+
+            const rawPlaceholders = Array.from(String(currentTemplateText).matchAll(/\{([^{}\n]+)\}/g)).map((m) => m[1].trim());
+            const invalidPlaceholders = rawPlaceholders.filter((p) => !VALID_BIOMETRIC_PLACEHOLDER_SET.has(p));
+            const hasEmpCodeToken = rawPlaceholders.includes('employee_code') || rawPlaceholders.includes('كود_الموظف');
+
+            const sampleEmp = (state?.employees || []).find((e) => e && String(e.id) === String(previewBioEmpId))
+              || (state?.employees || []).find((e) => e && e.code)
+              || null;
+            const sampleBranch = (state?.branches || []).find((b) => b && sampleEmp && String(b.id) === String(sampleEmp.branchId))
+              || (state?.branches || [])[0]
+              || null;
+
+            const actionMeta = {
+              check_in: { icon: '🟢', label: 'تسجيل حضور (Check-In)' },
+              check_out: { icon: '🔴', label: 'تسجيل انصراف (Check-Out)' },
+              break_start: { icon: '🟡', label: 'بدء استراحة (Break-Start)' },
+              break_end: { icon: '⚡', label: 'إنهاء استراحة وعودة للعمل (Break-End)' }
+            }[activeMeta.action] || { icon: '📌', label: 'بصمة' };
+
+            const previewVars = {
+              employee_name: sampleEmp?.name || 'مروان محمود حسن محمد',
+              employee_code: String(sampleEmp?.code || '1146'),
+              branch_name: sampleBranch?.name || 'عماد القيم - المخزن',
+              time: '21:14',
+              date: new Date().toISOString().slice(0, 10),
+              action: actionMeta.label,
+              action_icon: actionMeta.icon,
+              verify_type: activeMeta.action.startsWith('break') ? 'كشك البصمة الإلكترونية الذكي 📱' : 'بصمة الإصبع الحيوية (MB20) 🧬',
+              device_name: activeMeta.action.startsWith('break') ? 'كشك البصمة الإلكترونية 📱' : 'ZKTeco MB20 🧬',
+              shift_hours: '9.35 ساعة',
+              break_duration: '30 دقيقة',
+              company_name: state?.orgSettings?.companyName || state?.orgSettings?.orgName || 'مجموعة الصيدليات الطبية',
+              start_time: '08:00',
+              start_date: new Date().toISOString().slice(0, 10),
+              elapsed_hours: '15 ساعة و 15 دقيقة'
+            };
+            const bilingualPreviewMap = {
+              ...previewVars,
+              كود_الموظف: previewVars.employee_code,
+              اسم_الموظف: previewVars.employee_name,
+              الفرع: previewVars.branch_name,
+              الوقت: previewVars.time,
+              التاريخ: previewVars.date,
+              الحركة: previewVars.action,
+              وسيلة_التحقق: previewVars.verify_type,
+              الجهاز: previewVars.device_name,
+              ساعات_العمل: previewVars.shift_hours,
+              مدة_الاستراحة: previewVars.break_duration,
+              اسم_المؤسسة: previewVars.company_name
+            };
+            let livePreviewText = String(currentTemplateText || '');
+            for (const [k, v] of Object.entries(bilingualPreviewMap)) {
+              livePreviewText = livePreviewText.replace(new RegExp(`\\{${k}\\}`, 'g'), v);
+            }
+
+            return (
+              <div style={{
+                background: 'var(--bg-card, #ffffff)',
+                border: '1.5px solid #c7d2fe',
+                borderRadius: '14px',
+                padding: '16px',
+                marginBottom: '18px'
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+                  <div>
+                    <h4 style={{ margin: 0, fontSize: '14.5px', fontWeight: 900, color: '#312e81', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <FileText style={{ width: '16px', height: '16px', color: '#4f46e5' }} />
+                      <span>استوديو تخصيص قوالب رسائل حركات البصمة والدوام (شامل كود الموظف)</span>
+                    </h4>
+                    <p style={{ margin: '3px 0 0', fontSize: '12px', color: '#64748b' }}>
+                      عدّل صياغة رسائل الحضور والانصراف والاستراحة للإدارة والموظفين بحرية مع معاينة فورية وإدراج كود الموظف {'{employee_code}'}.
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => updateTemplateValue(DEFAULT_BIOMETRIC_TEMPLATES[selectedBioTemplateKey] || '')}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '7px 12px',
+                        borderRadius: '9px', border: '1px solid #cbd5e1', background: '#f8fafc',
+                        color: '#334155', fontSize: '12px', fontWeight: 800, cursor: 'pointer'
+                      }}
+                    >
+                      <RotateCcw style={{ width: '13px', height: '13px' }} />
+                      <span>استعادة الافتراضي</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isTestingAlert}
+                      onClick={() => handleTestAlert(null, activeMeta.action, activeMeta.target, currentTemplateText)}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '7px 12px',
+                        borderRadius: '9px', border: 'none', background: '#4f46e5',
+                        color: '#ffffff', fontSize: '12px', fontWeight: 800, cursor: isTestingAlert ? 'wait' : 'pointer'
+                      }}
+                    >
+                      <Send style={{ width: '13px', height: '13px' }} />
+                      <span>اختبار هذا القالب الآن</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* أزرار اختيار القالب */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
+                  {BIOMETRIC_TEMPLATE_DEFINITIONS.map((def) => {
+                    const isActive = def.key === selectedBioTemplateKey;
+                    const isCustomized = Boolean(
+                      waAlertsConfig.templates?.[def.key] &&
+                      waAlertsConfig.templates[def.key].trim() !== (DEFAULT_BIOMETRIC_TEMPLATES[def.key] || '').trim()
+                    );
+                    return (
+                      <button
+                        key={def.key}
+                        type="button"
+                        onClick={() => setSelectedBioTemplateKey(def.key)}
+                        style={{
+                          padding: '6px 11px',
+                          borderRadius: '9px',
+                          border: isActive ? '1.5px solid #4f46e5' : '1px solid #cbd5e1',
+                          background: isActive ? '#eef2ff' : '#f8fafc',
+                          color: isActive ? '#312e81' : '#334155',
+                          fontSize: '12px',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px'
+                        }}
+                      >
+                        <span>{def.label}</span>
+                        {isCustomized && <span style={{ color: '#059669', fontSize: '10px' }}>● معدّل</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* أزرار إدراج المتغيرات الذكية */}
+                <div style={{ background: '#f8fafc', borderRadius: '10px', padding: '10px 12px', border: '1px solid #e2e8f0', marginBottom: '12px' }}>
+                  <div style={{ fontSize: '11.5px', fontWeight: 800, color: '#475569', marginBottom: '6px' }}>
+                    🧩 اضغط لإدراج متغير داخل النص عند موضع المؤشر:
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {BIOMETRIC_TEMPLATE_VARIABLES.map((v) => {
+                      const isEmpCodeChip = v.token === '{employee_code}' || v.token === '{كود_الموظف}';
+                      return (
+                        <button
+                          key={v.token}
+                          type="button"
+                          onClick={() => insertTokenAtCursor(v.token)}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: '7px',
+                            border: isEmpCodeChip ? '1px solid #10b981' : '1px solid #cbd5e1',
+                            background: isEmpCodeChip ? '#ecfdf5' : '#ffffff',
+                            color: isEmpCodeChip ? '#065f46' : '#1e293b',
+                            fontSize: '11.5px',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <span style={{ fontFamily: 'monospace', direction: 'ltr', unicodeBidi: 'embed' }}>{v.token}</span> · {v.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* تحذيرات التحقق الذكي من المتغيرات */}
+                {invalidPlaceholders.length > 0 && (
+                  <div style={{
+                    background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b',
+                    borderRadius: '9px', padding: '8px 12px', fontSize: '12px', fontWeight: 700, marginBottom: '10px'
+                  }}>
+                    ⚠️ متغيرات غير معروفة قد لا تُستبدل عند الإرسال: {invalidPlaceholders.map((p) => `{${p}}`).join(' ، ')}
+                  </div>
+                )}
+                {!hasEmpCodeToken && (
+                  <div style={{
+                    background: '#fffbeb', border: '1px solid #fcd34d', color: '#92400e',
+                    borderRadius: '9px', padding: '8px 12px', fontSize: '12px', fontWeight: 700, marginBottom: '10px',
+                    display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap'
+                  }}>
+                    <span>💡 هذا القالب لا يحتوي حالياً على متغير كود الموظف {'{employee_code}'}.</span>
+                    <button
+                      type="button"
+                      onClick={() => insertTokenAtCursor(' *(كود: {employee_code})*')}
+                      style={{ padding: '3px 9px', borderRadius: '6px', border: '1px solid #d97706', background: '#ffffff', color: '#92400e', fontSize: '11px', fontWeight: 800, cursor: 'pointer' }}
+                    >
+                      + إدراج كود الموظف الآن
+                    </button>
+                  </div>
+                )}
+
+                {/* محرر القالب + المعاينة الحية بفقاعة الواتساب */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '14px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 800, color: '#334155', marginBottom: '6px' }}>
+                      ✏️ نص القالب المخصص ({activeMeta.label}):
+                    </label>
+                    <textarea
+                      ref={bioTemplateTextareaRef}
+                      value={currentTemplateText}
+                      onChange={(e) => updateTemplateValue(e.target.value)}
+                      rows={11}
+                      style={{
+                        width: '100%',
+                        padding: '10px 12px',
+                        borderRadius: '10px',
+                        border: '1.5px solid #cbd5e1',
+                        fontSize: '12.5px',
+                        lineHeight: 1.65,
+                        fontFamily: 'inherit',
+                        background: '#ffffff',
+                        resize: 'vertical'
+                      }}
+                    />
+                  </div>
+
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 800, color: '#065f46', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                        <Eye style={{ width: '14px', height: '14px' }} />
+                        <span>معاينة حية كرسالة واتساب:</span>
+                      </span>
+                      <select
+                        value={previewBioEmpId}
+                        onChange={(e) => setPreviewBioEmpId(e.target.value)}
+                        style={{ padding: '4px 8px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11.5px', fontWeight: 700, maxWidth: '175px' }}
+                      >
+                        <option value="">موظف افتراضي (كود 1146)</option>
+                        {(state?.employees || []).slice(0, 60).map((e) => (
+                          <option key={e.id} value={e.id}>
+                            {e.code ? `[${e.code}] ` : ''}{e.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div style={{
+                      background: '#e5ddd5',
+                      borderRadius: '12px',
+                      padding: '12px',
+                      minHeight: '235px',
+                      border: '1px solid #cbd5e1'
+                    }}>
+                      <div style={{
+                        background: '#dcf8c6',
+                        borderRadius: '10px',
+                        padding: '10px 12px',
+                        fontSize: '12.5px',
+                        lineHeight: 1.6,
+                        color: '#0f172a',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                        boxShadow: '0 1px 3px rgba(0,0,0,0.08)'
+                      }}>
+                        {livePreviewText}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* 4. أداة الاختبار الميداني اللحظي */}
           <div style={{
@@ -3142,607 +3600,607 @@ export default function WhatsAppCenterModule({
 
       {/* ── تبويب 5: إشعارات القرارات الإدارية (قبول / رفض) ── */}
       {activeMainTab === 'decisions' && (
-      <div style={{
-        background: isAutoNotifyOnDecision
-          ? 'linear-gradient(135deg, rgba(16, 185, 129, 0.06) 0%, rgba(5, 150, 105, 0.02) 100%)'
-          : 'linear-gradient(135deg, rgba(239, 68, 68, 0.05) 0%, rgba(185, 28, 28, 0.02) 100%)',
-        border: `1.5px solid ${isAutoNotifyOnDecision ? '#10b981' : 'rgba(239, 68, 68, 0.35)'}`,
-        borderRadius: '16px',
-        padding: '22px 24px',
-        marginBottom: '22px',
-        boxShadow: isAutoNotifyOnDecision
-          ? '0 6px 20px rgba(16, 185, 129, 0.08)'
-          : '0 6px 20px rgba(0, 0, 0, 0.04)',
-        transition: 'all 0.3s ease'
-      }}>
-        {/* رأس البطاقة ومفتاح التبديل الذكي */}
         <div style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '16px',
-          borderBottom: '1px solid var(--border)',
-          paddingBottom: '16px',
-          marginBottom: '18px'
+          background: isAutoNotifyOnDecision
+            ? 'linear-gradient(135deg, rgba(16, 185, 129, 0.06) 0%, rgba(5, 150, 105, 0.02) 100%)'
+            : 'linear-gradient(135deg, rgba(239, 68, 68, 0.05) 0%, rgba(185, 28, 28, 0.02) 100%)',
+          border: `1.5px solid ${isAutoNotifyOnDecision ? '#10b981' : 'rgba(239, 68, 68, 0.35)'}`,
+          borderRadius: '16px',
+          padding: '22px 24px',
+          marginBottom: '22px',
+          boxShadow: isAutoNotifyOnDecision
+            ? '0 6px 20px rgba(16, 185, 129, 0.08)'
+            : '0 6px 20px rgba(0, 0, 0, 0.04)',
+          transition: 'all 0.3s ease'
         }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-            <div style={{
-              width: '46px',
-              height: '46px',
-              borderRadius: '12px',
-              background: isAutoNotifyOnDecision
-                ? 'linear-gradient(135deg, #10b981, #059669)'
-                : 'linear-gradient(135deg, #94a3b8, #64748b)',
-              color: '#ffffff',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '22px',
-              boxShadow: isAutoNotifyOnDecision
-                ? '0 4px 14px rgba(16, 185, 129, 0.35)'
-                : 'none'
-            }}>
-              <Bell style={{ width: '22px', height: '22px' }} />
-            </div>
-
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <h4 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: 'var(--text)' }}>
-                  إشعارات قرارات الطلبات التلقائية عبر الواتساب (قبول / رفض)
-                </h4>
-                {isAutoNotifyOnDecision ? (
-                  <span style={{
-                    fontSize: '11.5px',
-                    background: '#d1fae5',
-                    color: '#065f46',
-                    padding: '3px 10px',
-                    borderRadius: '20px',
-                    fontWeight: 800,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '4px'
-                  }}>
-                    <CheckCircle2 style={{ width: '13px', height: '13px' }} />
-                    مفعّلة تلقائياً
-                  </span>
-                ) : (
-                  <span style={{
-                    fontSize: '11.5px',
-                    background: '#fee2e2',
-                    color: '#991b1b',
-                    padding: '3px 10px',
-                    borderRadius: '20px',
-                    fontWeight: 800,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '4px'
-                  }}>
-                    <AlertCircle style={{ width: '13px', height: '13px' }} />
-                    معطّلة حالياً
-                  </span>
-                )}
-              </div>
-              <p style={{ margin: '4px 0 0 0', fontSize: '12.5px', color: 'var(--muted)', maxWidth: '650px', lineHeight: 1.5 }}>
-                عند تفعيل هذا الخيار، سيقوم النظام تلقائياً بإرسال رسالة واتساب رسمية وموثقة إلى هاتف الموظف فور قيام الإدارة باعتماد أو رفض أي طلب (إجازات، أذونات، سلف، تظلمات جزاءات، استقالات، تبديل ورديات، إلخ) دون أي تدخل يدوي.
-              </p>
-            </div>
-          </div>
-
-          {/* مفتاح التبديل (Switch Button) */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <span style={{
-              fontSize: '13px',
-              fontWeight: 700,
-              color: isAutoNotifyOnDecision ? '#059669' : 'var(--muted)'
-            }}>
-              {isAutoNotifyOnDecision ? 'الإشعارات تعمل' : 'الإشعارات متوقفة'}
-            </span>
-            <button
-              type="button"
-              disabled={isUpdatingAutoNotify}
-              onClick={() => handleToggleAutoNotify(!isAutoNotifyOnDecision)}
-              aria-label="تفعيل أو تعطيل إشعارات الواتساب للطلبات"
-              style={{
-                width: '56px',
-                height: '30px',
-                borderRadius: '30px',
-                background: isAutoNotifyOnDecision ? '#10b981' : '#cbd5e1',
-                border: 'none',
-                position: 'relative',
-                cursor: isUpdatingAutoNotify ? 'not-allowed' : 'pointer',
-                transition: 'background 0.25s ease',
-                padding: '3px',
-                display: 'flex',
-                alignItems: 'center',
-                boxShadow: isAutoNotifyOnDecision ? '0 2px 8px rgba(16, 185, 129, 0.4)' : 'inset 0 1px 3px rgba(0,0,0,0.1)'
-              }}
-            >
-              <div style={{
-                width: '24px',
-                height: '24px',
-                borderRadius: '50%',
-                background: '#ffffff',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.2)',
-                transform: isAutoNotifyOnDecision ? 'translateX(-26px)' : 'translateX(0)',
-                transition: 'transform 0.25s cubic-bezier(0.4, 0, 0.2, 1)'
-              }} />
-            </button>
-          </div>
-        </div>
-
-        {/* أنواع الطلبات المشمولة بالإشعار التلقائي */}
-        <div style={{
-          display: 'flex',
-          gap: '8px',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          marginBottom: '16px'
-        }}>
-          <span style={{ fontSize: '12px', fontWeight: 800, color: 'var(--muted)' }}>
-            📋 الطلبات المدعومة تلقائياً:
-          </span>
-          {[
-            { label: '🏖️ الإجازات', desc: 'عادية وعارضة ومرضية' },
-            { label: '⏰ أذونات الاستئذان', desc: 'تأخير وانصراف مبكر' },
-            { label: '💳 السلف والعهد', desc: 'اعتماد الخصم والأقساط' },
-            { label: '⚖️ تظلمات الجزاءات', desc: 'قبول أو رفض الاعتراض' },
-            { label: '🔄 تبديل الورديات', desc: 'تحديث جداول الدوام' },
-            { label: '🚪 طلبات الاستقالة', desc: 'موافقة إنهاء الخدمة' },
-            { label: '⏱️ البصمات الذكية', desc: 'اعتماد وتعديل البصمة' }
-          ].map((tag, idx) => (
-            <span
-              key={idx}
-              title={tag.desc}
-              style={{
-                fontSize: '11.5px',
-                fontWeight: 700,
-                padding: '4px 10px',
-                borderRadius: '8px',
-                background: isAutoNotifyOnDecision ? 'rgba(16, 185, 129, 0.1)' : 'rgba(0,0,0,0.04)',
-                border: isAutoNotifyOnDecision ? '1px solid rgba(16, 185, 129, 0.25)' : '1px solid var(--border)',
-                color: isAutoNotifyOnDecision ? '#065f46' : 'var(--muted)'
-              }}
-            >
-              {tag.label}
-            </span>
-          ))}
-        </div>
-
-        {/* قسم المعاينة الحية واختبار الإرسال التجريبي */}
-        <div style={{
-          background: 'var(--card-bg, rgba(255,255,255,0.7))',
-          border: '1px solid var(--border)',
-          borderRadius: '12px',
-          padding: '16px'
-        }}>
+          {/* رأس البطاقة ومفتاح التبديل الذكي */}
           <div style={{
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
             flexWrap: 'wrap',
-            gap: '12px',
-            marginBottom: '12px'
+            gap: '16px',
+            borderBottom: '1px solid var(--border)',
+            paddingBottom: '16px',
+            marginBottom: '18px'
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ fontSize: '13px', fontWeight: 800 }}>
-                📱 المعاينة الحية لرسالة الواتساب:
+            <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+              <div style={{
+                width: '46px',
+                height: '46px',
+                borderRadius: '12px',
+                background: isAutoNotifyOnDecision
+                  ? 'linear-gradient(135deg, #10b981, #059669)'
+                  : 'linear-gradient(135deg, #94a3b8, #64748b)',
+                color: '#ffffff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '22px',
+                boxShadow: isAutoNotifyOnDecision
+                  ? '0 4px 14px rgba(16, 185, 129, 0.35)'
+                  : 'none'
+              }}>
+                <Bell style={{ width: '22px', height: '22px' }} />
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  <h4 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: 'var(--text)' }}>
+                    إشعارات قرارات الطلبات التلقائية عبر الواتساب (قبول / رفض)
+                  </h4>
+                  {isAutoNotifyOnDecision ? (
+                    <span style={{
+                      fontSize: '11.5px',
+                      background: '#d1fae5',
+                      color: '#065f46',
+                      padding: '3px 10px',
+                      borderRadius: '20px',
+                      fontWeight: 800,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px'
+                    }}>
+                      <CheckCircle2 style={{ width: '13px', height: '13px' }} />
+                      مفعّلة تلقائياً
+                    </span>
+                  ) : (
+                    <span style={{
+                      fontSize: '11.5px',
+                      background: '#fee2e2',
+                      color: '#991b1b',
+                      padding: '3px 10px',
+                      borderRadius: '20px',
+                      fontWeight: 800,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px'
+                    }}>
+                      <AlertCircle style={{ width: '13px', height: '13px' }} />
+                      معطّلة حالياً
+                    </span>
+                  )}
+                </div>
+                <p style={{ margin: '4px 0 0 0', fontSize: '12.5px', color: 'var(--muted)', maxWidth: '650px', lineHeight: 1.5 }}>
+                  عند تفعيل هذا الخيار، سيقوم النظام تلقائياً بإرسال رسالة واتساب رسمية وموثقة إلى هاتف الموظف فور قيام الإدارة باعتماد أو رفض أي طلب (إجازات، أذونات، سلف، تظلمات جزاءات، استقالات، تبديل ورديات، إلخ) دون أي تدخل يدوي.
+                </p>
+              </div>
+            </div>
+
+            {/* مفتاح التبديل (Switch Button) */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span style={{
+                fontSize: '13px',
+                fontWeight: 700,
+                color: isAutoNotifyOnDecision ? '#059669' : 'var(--muted)'
+              }}>
+                {isAutoNotifyOnDecision ? 'الإشعارات تعمل' : 'الإشعارات متوقفة'}
               </span>
-              <div style={{ display: 'inline-flex', background: 'var(--bg, #f1f5f9)', padding: '2px', borderRadius: '8px', border: '1px solid var(--border)' }}>
-                <button
-                  type="button"
-                  onClick={() => setDecisionPreviewStatus('approved')}
+              <button
+                type="button"
+                disabled={isUpdatingAutoNotify}
+                onClick={() => handleToggleAutoNotify(!isAutoNotifyOnDecision)}
+                aria-label="تفعيل أو تعطيل إشعارات الواتساب للطلبات"
+                style={{
+                  width: '56px',
+                  height: '30px',
+                  borderRadius: '30px',
+                  background: isAutoNotifyOnDecision ? '#10b981' : '#cbd5e1',
+                  border: 'none',
+                  position: 'relative',
+                  cursor: isUpdatingAutoNotify ? 'not-allowed' : 'pointer',
+                  transition: 'background 0.25s ease',
+                  padding: '3px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  boxShadow: isAutoNotifyOnDecision ? '0 2px 8px rgba(16, 185, 129, 0.4)' : 'inset 0 1px 3px rgba(0,0,0,0.1)'
+                }}
+              >
+                <div style={{
+                  width: '24px',
+                  height: '24px',
+                  borderRadius: '50%',
+                  background: '#ffffff',
+                  boxShadow: '0 2px 4px rgba(0,0,0,0.2)',
+                  transform: isAutoNotifyOnDecision ? 'translateX(-26px)' : 'translateX(0)',
+                  transition: 'transform 0.25s cubic-bezier(0.4, 0, 0.2, 1)'
+                }} />
+              </button>
+            </div>
+          </div>
+
+          {/* أنواع الطلبات المشمولة بالإشعار التلقائي */}
+          <div style={{
+            display: 'flex',
+            gap: '8px',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            marginBottom: '16px'
+          }}>
+            <span style={{ fontSize: '12px', fontWeight: 800, color: 'var(--muted)' }}>
+              📋 الطلبات المدعومة تلقائياً:
+            </span>
+            {[
+              { label: '🏖️ الإجازات', desc: 'عادية وعارضة ومرضية' },
+              { label: '⏰ أذونات الاستئذان', desc: 'تأخير وانصراف مبكر' },
+              { label: '💳 السلف والعهد', desc: 'اعتماد الخصم والأقساط' },
+              { label: '⚖️ تظلمات الجزاءات', desc: 'قبول أو رفض الاعتراض' },
+              { label: '🔄 تبديل الورديات', desc: 'تحديث جداول الدوام' },
+              { label: '🚪 طلبات الاستقالة', desc: 'موافقة إنهاء الخدمة' },
+              { label: '⏱️ البصمات الذكية', desc: 'اعتماد وتعديل البصمة' }
+            ].map((tag, idx) => (
+              <span
+                key={idx}
+                title={tag.desc}
+                style={{
+                  fontSize: '11.5px',
+                  fontWeight: 700,
+                  padding: '4px 10px',
+                  borderRadius: '8px',
+                  background: isAutoNotifyOnDecision ? 'rgba(16, 185, 129, 0.1)' : 'rgba(0,0,0,0.04)',
+                  border: isAutoNotifyOnDecision ? '1px solid rgba(16, 185, 129, 0.25)' : '1px solid var(--border)',
+                  color: isAutoNotifyOnDecision ? '#065f46' : 'var(--muted)'
+                }}
+              >
+                {tag.label}
+              </span>
+            ))}
+          </div>
+
+          {/* قسم المعاينة الحية واختبار الإرسال التجريبي */}
+          <div style={{
+            background: 'var(--card-bg, rgba(255,255,255,0.7))',
+            border: '1px solid var(--border)',
+            borderRadius: '12px',
+            padding: '16px'
+          }}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '12px',
+              marginBottom: '12px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '13px', fontWeight: 800 }}>
+                  📱 المعاينة الحية لرسالة الواتساب:
+                </span>
+                <div style={{ display: 'inline-flex', background: 'var(--bg, #f1f5f9)', padding: '2px', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                  <button
+                    type="button"
+                    onClick={() => setDecisionPreviewStatus('approved')}
+                    style={{
+                      border: 'none',
+                      padding: '5px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      background: decisionPreviewStatus === 'approved' ? '#10b981' : 'transparent',
+                      color: decisionPreviewStatus === 'approved' ? '#ffffff' : 'var(--text)'
+                    }}
+                  >
+                    ✅ حالة القبول والاعتماد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDecisionPreviewStatus('rejected')}
+                    style={{
+                      border: 'none',
+                      padding: '5px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      background: decisionPreviewStatus === 'rejected' ? '#dc2626' : 'transparent',
+                      color: decisionPreviewStatus === 'rejected' ? '#ffffff' : 'var(--text)'
+                    }}
+                  >
+                    ❌ حالة الرفض
+                  </button>
+                </div>
+              </div>
+
+              {/* أداة فحص وإرسال إشعار تجريبي */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <select
+                  value={testNotificationEmpId}
+                  onChange={(e) => setTestNotificationEmpId(e.target.value)}
                   style={{
-                    border: 'none',
-                    padding: '5px 12px',
-                    borderRadius: '6px',
                     fontSize: '12px',
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    background: decisionPreviewStatus === 'approved' ? '#10b981' : 'transparent',
-                    color: decisionPreviewStatus === 'approved' ? '#ffffff' : 'var(--text)'
+                    padding: '6px 10px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border)',
+                    background: 'var(--surface)',
+                    color: 'var(--text)'
                   }}
                 >
-                  ✅ حالة القبول والاعتماد
-                </button>
+                  <option value="">-- اختر موظف للإرسال التجريبي --</option>
+                  {employees.map(e => (
+                    <option key={e.id} value={e.id}>
+                      {getEmpDisplayName(e)} ({e.code || 'EMP'}) {getEmpWhatsAppPhone(e) ? `📞 +${getEmpWhatsAppPhone(e)}` : '⚠️ بلا هاتف'}
+                    </option>
+                  ))}
+                </select>
+
                 <button
                   type="button"
-                  onClick={() => setDecisionPreviewStatus('rejected')}
+                  className="btn"
+                  disabled={isSendingTestDecision}
+                  onClick={handleSendTestDecisionNotification}
                   style={{
-                    border: 'none',
-                    padding: '5px 12px',
-                    borderRadius: '6px',
+                    background: '#0284c7',
+                    color: '#ffffff',
                     fontSize: '12px',
                     fontWeight: 800,
-                    cursor: 'pointer',
-                    background: decisionPreviewStatus === 'rejected' ? '#dc2626' : 'transparent',
-                    color: decisionPreviewStatus === 'rejected' ? '#ffffff' : 'var(--text)'
+                    padding: '6px 14px',
+                    borderRadius: '8px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    cursor: isSendingTestDecision ? 'not-allowed' : 'pointer'
                   }}
                 >
-                  ❌ حالة الرفض
+                  <Send style={{ width: '13px', height: '13px' }} className={isSendingTestDecision ? 'animate-spin' : ''} />
+                  <span>{isSendingTestDecision ? 'جاري الإرسال...' : '🧪 إرسال إشعار تجريبي'}</span>
                 </button>
               </div>
             </div>
 
-            {/* أداة فحص وإرسال إشعار تجريبي */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <select
-                value={testNotificationEmpId}
-                onChange={(e) => setTestNotificationEmpId(e.target.value)}
-                style={{
-                  fontSize: '12px',
-                  padding: '6px 10px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface)',
-                  color: 'var(--text)'
-                }}
-              >
-                <option value="">-- اختر موظف للإرسال التجريبي --</option>
-                {employees.map(e => (
-                  <option key={e.id} value={e.id}>
-                    {getEmpDisplayName(e)} ({e.code || 'EMP'}) {getEmpWhatsAppPhone(e) ? `📞 +${getEmpWhatsAppPhone(e)}` : '⚠️ بلا هاتف'}
-                  </option>
-                ))}
-              </select>
-
-              <button
-                type="button"
-                className="btn"
-                disabled={isSendingTestDecision}
-                onClick={handleSendTestDecisionNotification}
-                style={{
-                  background: '#0284c7',
-                  color: '#ffffff',
-                  fontSize: '12px',
-                  fontWeight: 800,
-                  padding: '6px 14px',
-                  borderRadius: '8px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  cursor: isSendingTestDecision ? 'not-allowed' : 'pointer'
-                }}
-              >
-                <Send style={{ width: '13px', height: '13px' }} className={isSendingTestDecision ? 'animate-spin' : ''} />
-                <span>{isSendingTestDecision ? 'جاري الإرسال...' : '🧪 إرسال إشعار تجريبي'}</span>
-              </button>
+            {/* فقاعة محاكاة واتساب الواقعية */}
+            <div style={{
+              background: 'rgba(217, 253, 211, 0.35)',
+              border: '1px solid rgba(16, 185, 129, 0.25)',
+              borderRadius: '12px',
+              padding: '14px 18px',
+              fontSize: '12.5px',
+              lineHeight: 1.6,
+              color: 'var(--text)',
+              whiteSpace: 'pre-wrap',
+              fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+              direction: 'rtl',
+              boxShadow: '0 2px 8px rgba(0, 0, 0, 0.03)'
+            }}>
+              {sampleDecisionMessageText}
             </div>
           </div>
-
-          {/* فقاعة محاكاة واتساب الواقعية */}
-          <div style={{
-            background: 'rgba(217, 253, 211, 0.35)',
-            border: '1px solid rgba(16, 185, 129, 0.25)',
-            borderRadius: '12px',
-            padding: '14px 18px',
-            fontSize: '12.5px',
-            lineHeight: 1.6,
-            color: 'var(--text)',
-            whiteSpace: 'pre-wrap',
-            fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-            direction: 'rtl',
-            boxShadow: '0 2px 8px rgba(0, 0, 0, 0.03)'
-          }}>
-            {sampleDecisionMessageText}
-          </div>
         </div>
-      </div>
       )}
 
       {/* ── تبويب 1: كشوفات المرتبات والمراسلات العامة ── */}
       {activeMainTab === 'payslips' && (
-      <>
-      {/* ── قسم اختيار القوالب الجاهزة والتخصيص ─────────────────────────────── */}
-      <div style={{
-        background: 'var(--surface)',
-        border: '1px solid var(--border)',
-        borderRadius: '16px',
-        padding: '20px',
-        marginBottom: '22px'
-      }}>
-        {/* شريط تبويبات فئات القوالب */}
-        <div style={{ marginBottom: '16px' }}>
-          <label style={{ display: 'block', fontSize: '13px', fontWeight: 800, marginBottom: '8px', color: 'var(--text)' }}>
-            اختر فئة القالب الجاهز:
-          </label>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            {WHATSAPP_TEMPLATE_CATEGORIES.map((cat) => {
-              const active = selectedCategory === cat.id;
-              return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedCategory(cat.id);
-                    const firstInCat = READY_WHATSAPP_TEMPLATES.find(t => t.category === cat.id);
-                    if (firstInCat) setSelectedTemplateId(firstInCat.id);
-                  }}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: '10px',
-                    fontSize: '13px',
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    transition: 'all 0.15s ease',
-                    border: active ? '1.5px solid #10b981' : '1px solid var(--border)',
-                    background: active ? 'linear-gradient(135deg, #059669, #10b981)' : 'var(--card-bg, rgba(255,255,255,0.05))',
-                    color: active ? '#ffffff' : 'var(--text)',
-                    boxShadow: active ? '0 4px 12px rgba(16, 185, 129, 0.3)' : 'none'
-                  }}
-                >
-                  {cat.name}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        <>
+          {/* ── قسم اختيار القوالب الجاهزة والتخصيص ─────────────────────────────── */}
+          <div style={{
+            background: 'var(--surface)',
+            border: '1px solid var(--border)',
+            borderRadius: '16px',
+            padding: '20px',
+            marginBottom: '22px'
+          }}>
+            {/* شريط تبويبات فئات القوالب */}
+            <div style={{ marginBottom: '16px' }}>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 800, marginBottom: '8px', color: 'var(--text)' }}>
+                اختر فئة القالب الجاهز:
+              </label>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {WHATSAPP_TEMPLATE_CATEGORIES.map((cat) => {
+                  const active = selectedCategory === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCategory(cat.id);
+                        const firstInCat = READY_WHATSAPP_TEMPLATES.find(t => t.category === cat.id);
+                        if (firstInCat) setSelectedTemplateId(firstInCat.id);
+                      }}
+                      style={{
+                        padding: '8px 16px',
+                        borderRadius: '10px',
+                        fontSize: '13px',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                        border: active ? '1.5px solid #10b981' : '1px solid var(--border)',
+                        background: active ? 'linear-gradient(135deg, #059669, #10b981)' : 'var(--card-bg, rgba(255,255,255,0.05))',
+                        color: active ? '#ffffff' : 'var(--text)',
+                        boxShadow: active ? '0 4px 12px rgba(16, 185, 129, 0.3)' : 'none'
+                      }}
+                    >
+                      {cat.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-        {/* شبكة القوالب التابعة للفئة */}
-        <div style={{ marginBottom: '16px' }}>
-          <label style={{ display: 'block', fontSize: '13px', fontWeight: 800, marginBottom: '8px', color: 'var(--text)' }}>
-            القوالب المتاحة:
-          </label>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
-            {currentCategoryTemplates.map((tpl) => {
-              const isSelected = selectedTemplateId === tpl.id;
-              return (
-                <div
-                  key={tpl.id}
-                  onClick={() => setSelectedTemplateId(tpl.id)}
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: '12px',
-                    cursor: 'pointer',
-                    border: isSelected ? '1.5px solid #10b981' : '1px solid var(--border)',
-                    background: isSelected ? 'rgba(16, 185, 129, 0.12)' : 'rgba(0,0,0,0.02)',
-                    transition: 'all 0.15s ease',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px'
-                  }}
-                >
-                  <span style={{ fontSize: '20px' }}>{tpl.icon}</span>
-                  <div style={{ flexGrow: 1 }}>
-                    <div style={{ fontSize: '13px', fontWeight: 800, color: isSelected ? '#059669' : 'var(--text)' }}>
-                      {tpl.title}
+            {/* شبكة القوالب التابعة للفئة */}
+            <div style={{ marginBottom: '16px' }}>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 800, marginBottom: '8px', color: 'var(--text)' }}>
+                القوالب المتاحة:
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
+                {currentCategoryTemplates.map((tpl) => {
+                  const isSelected = selectedTemplateId === tpl.id;
+                  return (
+                    <div
+                      key={tpl.id}
+                      onClick={() => setSelectedTemplateId(tpl.id)}
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: '12px',
+                        cursor: 'pointer',
+                        border: isSelected ? '1.5px solid #10b981' : '1px solid var(--border)',
+                        background: isSelected ? 'rgba(16, 185, 129, 0.12)' : 'rgba(0,0,0,0.02)',
+                        transition: 'all 0.15s ease',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px'
+                      }}
+                    >
+                      <span style={{ fontSize: '20px' }}>{tpl.icon}</span>
+                      <div style={{ flexGrow: 1 }}>
+                        <div style={{ fontSize: '13px', fontWeight: 800, color: isSelected ? '#059669' : 'var(--text)' }}>
+                          {tpl.title}
+                        </div>
+                        {tpl.supportsPdf && (
+                          <span style={{ fontSize: '11px', color: '#059669', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                            <FileText style={{ width: '11px', height: '11px' }} /> يدعم إرفاق PDF
+                          </span>
+                        )}
+                      </div>
+                      {isSelected && <CheckCircle2 style={{ width: '18px', height: '18px', color: '#10b981' }} />}
                     </div>
-                    {tpl.supportsPdf && (
-                      <span style={{ fontSize: '11px', color: '#059669', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                        <FileText style={{ width: '11px', height: '11px' }} /> يدعم إرفاق PDF
-                      </span>
-                    )}
-                  </div>
-                  {isSelected && <CheckCircle2 style={{ width: '18px', height: '18px', color: '#10b981' }} />}
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* فلاتر الاستهداف والفرع */}
+            <form onSubmit={handleSendBroadcast}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
+                <div className="field">
+                  <label style={{ fontSize: '12.5px', fontWeight: 700 }}>تصفية حسب الفرع</label>
+                  <select value={selectedBranch} onChange={(e) => setSelectedBranch(e.target.value)}>
+                    <option value="">-- جميع فروع الصيدليات ({employees.length} موظف) --</option>
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>{b.name}</option>
+                    ))}
+                  </select>
                 </div>
-              );
-            })}
-          </div>
-        </div>
 
-        {/* فلاتر الاستهداف والفرع */}
-        <form onSubmit={handleSendBroadcast}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
-            <div className="field">
-              <label style={{ fontSize: '12.5px', fontWeight: 700 }}>تصفية حسب الفرع</label>
-              <select value={selectedBranch} onChange={(e) => setSelectedBranch(e.target.value)}>
-                <option value="">-- جميع فروع الصيدليات ({employees.length} موظف) --</option>
-                {branches.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="field">
-              <label style={{ fontSize: '12.5px', fontWeight: 700 }}>تحديد موظف محدد (اختياري)</label>
-              <select value={targetEmpId} onChange={(e) => setTargetEmpId(e.target.value)}>
-                <option value="">-- إرسال جماعي لكافة موظفي الفرع المختار ({filteredEmployees.length} موظف) --</option>
-                {filteredEmployees.map((emp) => (
-                  <option key={emp.id} value={emp.id}>{getEmpDisplayName(emp)} ({emp.code})</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* خيار إرفاق ملف الـ PDF المعتمد */}
-          {selectedTemplate?.supportsPdf && (
-            <div style={{
-              background: 'rgba(16, 185, 129, 0.1)',
-              border: '1.5px solid rgba(16, 185, 129, 0.35)',
-              padding: '12px 16px',
-              borderRadius: '12px',
-              marginBottom: '16px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '10px'
-            }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={attachPdfPayslip}
-                  onChange={(e) => setAttachPdfPayslip(e.target.checked)}
-                  style={{ width: '18px', height: '18px', accentColor: '#10b981', cursor: 'pointer' }}
-                />
-                <div>
-                  <strong style={{ fontSize: '13.5px', color: 'var(--text)' }}>
-                    {selectedTemplate?.category === 'promotions'
-                      ? '📜 إرفاق شهادة زيادة الراتب كـ PDF رسمي معتمد مع كل رسالة واتساب'
-                      : '📄 إرفاق كشف المرتب كملف PDF معتمد مع كل رسالة واتساب'}
-                  </strong>
-                  <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
-                    {selectedTemplate?.category === 'promotions'
-                      ? 'يقوم السيرفر بتوليد شهادة زيادة راتب رسمية فاخرة A4 لكل موظف بقرار ونسبة الزيادة وإرسالها فوراً كمستند معتمد.'
-                      : 'يقوم محرك التطبيق المكتبي بتوليد ملف PDF عالي الدقة A4 لكل موظف بمفردات مرتبه وإرساله فوراً كمستند معتمد.'}
-                  </div>
+                <div className="field">
+                  <label style={{ fontSize: '12.5px', fontWeight: 700 }}>تحديد موظف محدد (اختياري)</label>
+                  <select value={targetEmpId} onChange={(e) => setTargetEmpId(e.target.value)}>
+                    <option value="">-- إرسال جماعي لكافة موظفي الفرع المختار ({filteredEmployees.length} موظف) --</option>
+                    {filteredEmployees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>{getEmpDisplayName(emp)} ({emp.code})</option>
+                    ))}
+                  </select>
                 </div>
-              </label>
+              </div>
 
-              {attachPdfPayslip && (
-                <span style={{ fontSize: '12px', background: '#10b981', color: '#fff', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
-                  ✓ مفعل
-                </span>
-              )}
-            </div>
-          )}
-
-          {/* محرر ومعاينة نص الرسالة */}
-          <div className="field" style={{ marginBottom: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-              <label style={{ fontSize: '13px', fontWeight: 800, margin: 0 }}>
-                نص الرسالة (المعاينة الحية والتعديل الحر):
-              </label>
-              {previewEmp && (
-                <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
-                  المعاينة الحية للموظف: <strong>{getEmpDisplayName(previewEmp)}</strong>
-                </span>
-              )}
-            </div>
-            <textarea
-              rows="9"
-              value={editableMessage}
-              onChange={(e) => setEditableMessage(e.target.value)}
-              placeholder="اكتب أو عدل نص الرسالة هنا..."
-              style={{
-                width: '100%',
-                padding: '14px',
-                borderRadius: '12px',
-                fontSize: '13.5px',
-                lineHeight: '1.6',
-                fontFamily: 'inherit',
-                border: '1px solid var(--border)'
-              }}
-            />
-          </div>
-
-          {/* شريط أزرار الإرسال والإحصائيات */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
-            <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
-              🛡️ الإرسال محمي تلقائياً بتقنية الفواصل الزمنية (Anti-Ban) لمنع حظر الرقم من WhatsApp.
-            </div>
-
-            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-              {/* زر الإرسال المباشر واليدوي عبر WhatsApp Web (Fallback الذكي عند عدم توفر السيرفر أو للإنترنت الخارجي) */}
-              {previewEmp && (
-                <button
-                  type="button"
-                  className="btn"
-                  style={{
-                    padding: '12px 20px',
-                    fontSize: '14px',
-                    fontWeight: 800,
-                    background: '#25D366',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '12px',
-                    boxShadow: '0 4px 14px rgba(37, 211, 102, 0.3)',
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    transition: 'all 0.2s ease'
-                  }}
-                  onClick={() => handleDirectWhatsAppWeb(previewEmp)}
-                  title="إرسال فوري ومباشر لهذا الموظف عبر فتح محادثة WhatsApp Web الرسمية (يعمل من أي متصفح دون الحاجة لسيرفر)"
-                >
-                  <Smartphone style={{ width: '16px', height: '16px' }} />
-                  <span>📲 إرسال مباشر عبر WhatsApp Web</span>
-                </button>
-              )}
-
-              <button
-                type="submit"
-                disabled={isSending}
-                className="btn btn-start"
-                style={{
-                  padding: '12px 28px',
-                  fontSize: '15px',
-                  fontWeight: 800,
-                  background: 'linear-gradient(135deg, #059669, #10b981)',
-                  color: '#ffffff',
-                  border: 'none',
+              {/* خيار إرفاق ملف الـ PDF المعتمد */}
+              {selectedTemplate?.supportsPdf && (
+                <div style={{
+                  background: 'rgba(16, 185, 129, 0.1)',
+                  border: '1.5px solid rgba(16, 185, 129, 0.35)',
+                  padding: '12px 16px',
                   borderRadius: '12px',
-                  boxShadow: '0 6px 20px rgba(16, 185, 129, 0.4)',
-                  cursor: isSending ? 'wait' : 'pointer',
-                  display: 'inline-flex',
+                  marginBottom: '16px',
+                  display: 'flex',
                   alignItems: 'center',
-                  gap: '8px'
-                }}
-              >
-                <Send style={{ width: '16px', height: '16px' }} />
-                <span>
-                  {isSending
-                    ? (sendProgressText || 'جاري الإرسال...')
-                    : targetEmpId
-                    ? `إرسال إلى ${getEmpDisplayName(previewEmp || {})}`
-                    : `إرسال إلى كافة موظفي الفرع (${filteredEmployees.length} موظف)`}
-                </span>
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '10px'
+                }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={attachPdfPayslip}
+                      onChange={(e) => setAttachPdfPayslip(e.target.checked)}
+                      style={{ width: '18px', height: '18px', accentColor: '#10b981', cursor: 'pointer' }}
+                    />
+                    <div>
+                      <strong style={{ fontSize: '13.5px', color: 'var(--text)' }}>
+                        {selectedTemplate?.category === 'promotions'
+                          ? '📜 إرفاق شهادة زيادة الراتب كـ PDF رسمي معتمد مع كل رسالة واتساب'
+                          : '📄 إرفاق كشف المرتب كملف PDF معتمد مع كل رسالة واتساب'}
+                      </strong>
+                      <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                        {selectedTemplate?.category === 'promotions'
+                          ? 'يقوم السيرفر بتوليد شهادة زيادة راتب رسمية فاخرة A4 لكل موظف بقرار ونسبة الزيادة وإرسالها فوراً كمستند معتمد.'
+                          : 'يقوم محرك التطبيق المكتبي بتوليد ملف PDF عالي الدقة A4 لكل موظف بمفردات مرتبه وإرساله فوراً كمستند معتمد.'}
+                      </div>
+                    </div>
+                  </label>
 
-      {/* ── جدول الموظفين المستهدفين وحالة أرقام الهواتف ─────────────────────── */}
-      <h4 style={{ margin: '0 0 12px 0', fontSize: '16px', fontWeight: 800 }}>
-        👥 قائمة الموظفين المستهدفين بالإرسال ({filteredEmployees.length} موظف)
-      </h4>
-      <div className="table-responsive">
-        <table className="bylaws-table">
-          <thead>
-            <tr>
-              <th>كود الموظف</th>
-              <th>اسم الموظف</th>
-              <th>الفرع</th>
-              <th>المسمى الوظيفي</th>
-              <th>رقم الهاتف</th>
-              <th>حالة الواتساب</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredEmployees.length === 0 ? (
-              <tr>
-                <td colSpan="6" style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>
-                  لا يوجد موظفين مسجلين بهذا الفرع.
-                </td>
-              </tr>
-            ) : (
-              filteredEmployees.map((emp) => {
-                const b = branches.find((br) => br.id === emp.branchId);
-                const empWaNum = getEmpWhatsAppPhone(emp);
-                const hasPhone = empWaNum && empWaNum.length >= 10;
-                // تحديد نوع الرقم: هل هو رقم مخصص للواتساب أم رقم افتراضي
-                const waPhoneObj = Array.isArray(emp.phones)
-                  ? emp.phones.find(p => typeof p === 'object' && p?.type === 'whatsapp' && String(p?.number || '').replace(/\D/g,'').length >= 10)
-                  : null;
-                const phoneLabel = empWaNum
-                  ? (waPhoneObj ? `💬 ${empWaNum}` : `📱 ${empWaNum}`)
-                  : '❌ بدون رقم';
-                return (
-                  <tr key={emp.id}>
-                    <td style={{ fontWeight: '700' }}>{emp.code}</td>
-                    <td style={{ fontWeight: '800' }}>{getEmpDisplayName(emp)}</td>
-                    <td>{b?.name || 'المركز الرئيسي'}</td>
-                    <td>{emp.jobTitle || 'عضو كادر'}</td>
-                    <td style={{ direction: 'ltr', textAlign: 'right', fontWeight: 700 }}>
-                      {phoneLabel}
-                    </td>
-                    <td>
-                      {hasPhone ? (
-                        <span className="badge badge-success">🟢 جاهز للاستلام</span>
-                      ) : (
-                        <span className="badge badge-danger">🔴 غير مسجل رقم</span>
-                      )}
+                  {attachPdfPayslip && (
+                    <span style={{ fontSize: '12px', background: '#10b981', color: '#fff', padding: '3px 10px', borderRadius: '12px', fontWeight: 800 }}>
+                      ✓ مفعل
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* محرر ومعاينة نص الرسالة */}
+              <div className="field" style={{ marginBottom: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <label style={{ fontSize: '13px', fontWeight: 800, margin: 0 }}>
+                    نص الرسالة (المعاينة الحية والتعديل الحر):
+                  </label>
+                  {previewEmp && (
+                    <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                      المعاينة الحية للموظف: <strong>{getEmpDisplayName(previewEmp)}</strong>
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  rows="9"
+                  value={editableMessage}
+                  onChange={(e) => setEditableMessage(e.target.value)}
+                  placeholder="اكتب أو عدل نص الرسالة هنا..."
+                  style={{
+                    width: '100%',
+                    padding: '14px',
+                    borderRadius: '12px',
+                    fontSize: '13.5px',
+                    lineHeight: '1.6',
+                    fontFamily: 'inherit',
+                    border: '1px solid var(--border)'
+                  }}
+                />
+              </div>
+
+              {/* شريط أزرار الإرسال والإحصائيات */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+                <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
+                  🛡️ الإرسال محمي تلقائياً بتقنية الفواصل الزمنية (Anti-Ban) لمنع حظر الرقم من WhatsApp.
+                </div>
+
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  {/* زر الإرسال المباشر واليدوي عبر WhatsApp Web (Fallback الذكي عند عدم توفر السيرفر أو للإنترنت الخارجي) */}
+                  {previewEmp && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{
+                        padding: '12px 20px',
+                        fontSize: '14px',
+                        fontWeight: 800,
+                        background: '#25D366',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '12px',
+                        boxShadow: '0 4px 14px rgba(37, 211, 102, 0.3)',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        transition: 'all 0.2s ease'
+                      }}
+                      onClick={() => handleDirectWhatsAppWeb(previewEmp)}
+                      title="إرسال فوري ومباشر لهذا الموظف عبر فتح محادثة WhatsApp Web الرسمية (يعمل من أي متصفح دون الحاجة لسيرفر)"
+                    >
+                      <Smartphone style={{ width: '16px', height: '16px' }} />
+                      <span>📲 إرسال مباشر عبر WhatsApp Web</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isSending}
+                    className="btn btn-start"
+                    style={{
+                      padding: '12px 28px',
+                      fontSize: '15px',
+                      fontWeight: 800,
+                      background: 'linear-gradient(135deg, #059669, #10b981)',
+                      color: '#ffffff',
+                      border: 'none',
+                      borderRadius: '12px',
+                      boxShadow: '0 6px 20px rgba(16, 185, 129, 0.4)',
+                      cursor: isSending ? 'wait' : 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px'
+                    }}
+                  >
+                    <Send style={{ width: '16px', height: '16px' }} />
+                    <span>
+                      {isSending
+                        ? (sendProgressText || 'جاري الإرسال...')
+                        : targetEmpId
+                          ? `إرسال إلى ${getEmpDisplayName(previewEmp || {})}`
+                          : `إرسال إلى كافة موظفي الفرع (${filteredEmployees.length} موظف)`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          {/* ── جدول الموظفين المستهدفين وحالة أرقام الهواتف ─────────────────────── */}
+          <h4 style={{ margin: '0 0 12px 0', fontSize: '16px', fontWeight: 800 }}>
+            👥 قائمة الموظفين المستهدفين بالإرسال ({filteredEmployees.length} موظف)
+          </h4>
+          <div className="table-responsive">
+            <table className="bylaws-table">
+              <thead>
+                <tr>
+                  <th>كود الموظف</th>
+                  <th>اسم الموظف</th>
+                  <th>الفرع</th>
+                  <th>المسمى الوظيفي</th>
+                  <th>رقم الهاتف</th>
+                  <th>حالة الواتساب</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredEmployees.length === 0 ? (
+                  <tr>
+                    <td colSpan="6" style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>
+                      لا يوجد موظفين مسجلين بهذا الفرع.
                     </td>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
-      </>
+                ) : (
+                  filteredEmployees.map((emp) => {
+                    const b = branches.find((br) => br.id === emp.branchId);
+                    const empWaNum = getEmpWhatsAppPhone(emp);
+                    const hasPhone = empWaNum && empWaNum.length >= 10;
+                    // تحديد نوع الرقم: هل هو رقم مخصص للواتساب أم رقم افتراضي
+                    const waPhoneObj = Array.isArray(emp.phones)
+                      ? emp.phones.find(p => typeof p === 'object' && p?.type === 'whatsapp' && String(p?.number || '').replace(/\D/g, '').length >= 10)
+                      : null;
+                    const phoneLabel = empWaNum
+                      ? (waPhoneObj ? `💬 ${empWaNum}` : `📱 ${empWaNum}`)
+                      : '❌ بدون رقم';
+                    return (
+                      <tr key={emp.id}>
+                        <td style={{ fontWeight: '700' }}>{emp.code}</td>
+                        <td style={{ fontWeight: '800' }}>{getEmpDisplayName(emp)}</td>
+                        <td>{b?.name || 'المركز الرئيسي'}</td>
+                        <td>{emp.jobTitle || 'عضو كادر'}</td>
+                        <td style={{ direction: 'ltr', textAlign: 'right', fontWeight: 700 }}>
+                          {phoneLabel}
+                        </td>
+                        <td>
+                          {hasPhone ? (
+                            <span className="badge badge-success">🟢 جاهز للاستلام</span>
+                          ) : (
+                            <span className="badge badge-danger">🔴 غير مسجل رقم</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
     </div>
   );

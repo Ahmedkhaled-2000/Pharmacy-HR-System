@@ -1,7 +1,8 @@
 import { isManagementJob, isBranchWithoutManager, getJobsList, shouldRouteDirectToAdmin, isDualApprovalRequest, isEmployeeBranchManager, isUpperManagementEmp } from './jobsHelper.js';
-import { getActivePayrollMonth, reconcileCycleTerminatedBranches } from './periodEngine.js';
+import { getActivePayrollMonth, getPayrollMonthForDate, reconcileCycleTerminatedBranches } from './periodEngine.js';
 export { getRealDate, getRealTodayStr, getRealNowTimeStr } from './timeEngine.js';
 import { getRealDate, getRealTodayStr } from './timeEngine.js';
+import { compareDecisionAuthority, getDecisionRevision } from './penaltyDecisionHelpers.js';
 
 export const AR_MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
 export const AR_WEEKDAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
@@ -276,6 +277,102 @@ export function deduplicateAndConsolidateEmployees(rawEmployees = [], stateObj =
   return { deduplicatedEmployees: result, idRemap };
 }
 
+function addCalendarDaysUtc(dateStr, deltaDays) {
+  const clean = String(dateStr || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+  const d = new Date(`${clean}T12:00:00Z`);
+  if (isNaN(d.getTime())) return clean;
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * معالجة وقائية لترحيل بصمات الحضور الليلي المبكر (23:20–23:59) دون أي انزياح متسلسل:
+ * 1) تعالج الورديات المنزاحة سابقاً (date > timeOutDate) وتعيدها إلى تاريخ الخروج الفعلي timeOutDate.
+ * 2) ترحّل الوردية +1 يوم مرة واحدة فقط عند التزامن مع وردية أخرى في نفس اليوم، ولا تعيد الترحيل أبداً
+ *    إذا كانت isEarlyOvernightIn === true أو actualPunchDate !== date أو timeOutDate <= date.
+ */
+export function reconcileEarlyOvernightShiftDate(rawShifts = []) {
+  if (!Array.isArray(rawShifts)) return [];
+
+  // 1) تصحيح استشفائي ذاتي لأي وردية منزاحة سابقاً تجاوز تاريخها التشغيلي تاريخ الانصراف الفعلي timeOutDate
+  const healedShifts = rawShifts.map((s) => {
+    if (!s || !s.date) return s;
+    const cleanDate = String(s.date).slice(0, 10);
+    const cleanOutDate = s.timeOutDate ? String(s.timeOutDate).slice(0, 10) : '';
+    const tIn = String(s.timeIn || '').slice(0, 5);
+    const [inH, inM] = tIn.split(':').map(Number);
+    const isNightCheckIn = !isNaN(inH) && inH === 23 && (inM || 0) >= 20;
+
+    if (
+      cleanOutDate &&
+      /^\d{4}-\d{2}-\d{2}$/.test(cleanOutDate) &&
+      cleanDate > cleanOutDate &&
+      (s.isEarlyOvernightIn || s.isOvernight || isNightCheckIn)
+    ) {
+      const repairedActual = isNightCheckIn ? addCalendarDaysUtc(cleanOutDate, -1) : (s.actualPunchDate ? String(s.actualPunchDate).slice(0, 10) : cleanOutDate);
+      return {
+        ...s,
+        date: cleanOutDate,
+        actualPunchDate: repairedActual,
+        isOvernight: repairedActual !== cleanOutDate || Boolean(s.isOvernight)
+      };
+    }
+    return s;
+  });
+
+  // 2) ترحيل آمن لمرة واحدة فقط للورديات الليلية المبكرة غير المرحّلة مسبقاً
+  return healedShifts.map((s) => {
+    if (!s || !s.date || !s.timeIn) return s;
+    const cleanDate = String(s.date).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return s;
+
+    // حصانة صارمة: يُمنع منعاً باتاً إعادة ترحيل وردية مُرحّلة سابقاً أو معدلة يدوياً
+    if (s.isEarlyOvernightIn === true) return s;
+    if (s.isManual || s.manualPunch || s.editedByAdmin) return s;
+    const cleanActual = s.actualPunchDate ? String(s.actualPunchDate).slice(0, 10) : '';
+    if (cleanActual && cleanActual !== cleanDate) return s;
+
+    const cleanOutDate = s.timeOutDate ? String(s.timeOutDate).slice(0, 10) : '';
+    if (cleanOutDate && /^\d{4}-\d{2}-\d{2}$/.test(cleanOutDate) && cleanOutDate <= cleanDate) {
+      return s;
+    }
+
+    const tIn = String(s.timeIn).slice(0, 5);
+    const [inH, inM] = tIn.split(':').map(Number);
+    const tOut = String(s.timeOut || '').slice(0, 5);
+    const [outH] = tOut.split(':').map(Number);
+    const isLateNightArrivalCrossingMidnight = (inH === 23 && inM >= 20) && (outH >= 6 && outH <= 14);
+    if (!isLateNightArrivalCrossingMidnight) return s;
+
+    if (s.startEpoch && Number(s.startEpoch) > 0) {
+      try {
+        const epCairo = new Date(Number(s.startEpoch)).toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' });
+        if (/^\d{4}-\d{2}-\d{2}$/.test(epCairo) && cleanDate > epCairo) {
+          return s;
+        }
+      } catch { }
+    }
+
+    const otherDayShift = healedShifts.find((os) =>
+      os && os.id !== s.id &&
+      String(os.employeeId) === String(s.employeeId) &&
+      String(os.date || '').slice(0, 10) === cleanDate &&
+      (String(os.timeIn || '').slice(0, 2) !== '23')
+    );
+    if (!otherDayShift) return s;
+
+    const nextDateStr = addCalendarDaysUtc(cleanDate, 1);
+    return {
+      ...s,
+      date: nextDateStr,
+      actualPunchDate: cleanDate,
+      isEarlyOvernightIn: true,
+      isOvernight: true
+    };
+  });
+}
+
 export function normalizeState(parsed) {
   if (!parsed || typeof parsed !== 'object') {
     return parsed;
@@ -291,7 +388,9 @@ export function normalizeState(parsed) {
     nickname: e.nickname || '',
     phone: e.phone || '',
     username: e.username || e.code || '',
-    annualLeaveBalance: parseAnnualLeaveBalance(e.annualLeaveBalance, 21)
+    annualLeaveBalance: parseAnnualLeaveBalance(e.annualLeaveBalance, 21),
+    ...(Array.isArray(e.leaveHistory) ? { leaveHistory: e.leaveHistory.filter(Boolean).map(normalizeLeaveRecord) } : {}),
+    ...(Array.isArray(e.approvedLeaves) ? { approvedLeaves: e.approvedLeaves.filter(Boolean).map(normalizeLeaveRecord) } : {})
   }));
 
   // Ensure existing employees have devices array and normalized permissions
@@ -385,6 +484,42 @@ export function normalizeState(parsed) {
     };
   });
 
+  // ── 2.5. تطهير واستكمال تواريخ انتهاء الخدمة للمستقيلين القدامى لمنع بقائهم في الدورات اللاحقة ──
+  const resignationDateByEmpKey = new Map();
+  const allResignSources = [
+    ...toSafeArray(parsed.resignationRequests || []),
+    ...toSafeArray(parsed.requests || []).filter((r) => r && (r.type === 'resignation' || r.type === 'resignation_request'))
+  ];
+  for (const r of allResignSources) {
+    if (!r) continue;
+    const isAppr = r.status === 'approved' || r.adminApproved === true || r.adminStatus === 'approved';
+    if (!isAppr || r.isCancelled || r.status === 'cancelled') continue;
+    const d = r.terminationDate || r.lastWorkingDate || r.requestDate || r.date || (r.approvedAt ? String(r.approvedAt).slice(0, 10) : '');
+    if (!d) continue;
+    const cleanD = String(d).slice(0, 10);
+    if (r.employeeId) resignationDateByEmpKey.set(String(r.employeeId), cleanD);
+    if (r.employeeCode) resignationDateByEmpKey.set(String(r.employeeCode), cleanD);
+  }
+
+  employees = employees.map((emp) => {
+    if (!emp || isEmployeeActive(emp)) return emp;
+    const existingTerm = emp.terminationDate || emp.resignationDate || (emp.terminatedAt ? String(emp.terminatedAt).slice(0, 10) : '') || (emp.resignedAt ? String(emp.resignedAt).slice(0, 10) : '');
+    const resolvedTerm = existingTerm
+      ? String(existingTerm).slice(0, 10)
+      : (resignationDateByEmpKey.get(String(emp.id)) || (emp.code ? resignationDateByEmpKey.get(String(emp.code)) : '') || (emp.updatedAt ? String(emp.updatedAt).slice(0, 10) : ''));
+    if (!resolvedTerm && emp.isTerminated && emp.isResigned) return emp;
+    return {
+      ...emp,
+      is_active: false,
+      isTerminated: true,
+      isResigned: true,
+      ...(resolvedTerm ? {
+        terminationDate: emp.terminationDate || resolvedTerm,
+        resignationDate: emp.resignationDate || resolvedTerm
+      } : {})
+    };
+  });
+
   // ── 3. الترحيل التلقائي الذاتي للفروع المنتهية عند انقضاء دورتها الشهرية (Auto-Rollover) ──
   try {
     const { updatedEmployees: rolledOverEmployees } = reconcileCycleTerminatedBranches(employees, parsed.orgSettings || {});
@@ -403,7 +538,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('payroll_payout_start_day');
       if (v !== null && v !== '') return parseInt(v, 10);
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -411,7 +546,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('payroll_payout_end_day');
       if (v !== null && v !== '') return parseInt(v, 10);
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -419,7 +554,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('payroll_period_type');
       if (v) return v;
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -427,7 +562,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('payroll_custom_from');
       if (v) return v;
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -435,7 +570,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('payroll_custom_to');
       if (v) return v;
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -443,7 +578,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('pharmacy-owner-locks');
       if (v) return JSON.parse(v);
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -459,8 +594,8 @@ export function normalizeState(parsed) {
   let rawEndDay = (parsed.orgSettings?.payrollPayoutEndDay !== undefined)
     ? parseInt(parsed.orgSettings.payrollPayoutEndDay, 10)
     : (parsed.orgSettings?.payrollPayoutDay !== undefined
-        ? parseInt(parsed.orgSettings.payrollPayoutDay, 10)
-        : (savedEndDay !== null && savedEndDay !== undefined ? savedEndDay : 20));
+      ? parseInt(parsed.orgSettings.payrollPayoutDay, 10)
+      : (savedEndDay !== null && savedEndDay !== undefined ? savedEndDay : 20));
 
   if (effectiveStartDay > 1 && (rawEndDay === effectiveStartDay || isNaN(rawEndDay))) {
     rawEndDay = effectiveStartDay - 1;
@@ -475,7 +610,7 @@ export function normalizeState(parsed) {
     try {
       const v = localStorage.getItem('pharmacy_gmail_config');
       if (v) return JSON.parse(v);
-    } catch {}
+    } catch { }
     return null;
   })();
 
@@ -490,8 +625,8 @@ export function normalizeState(parsed) {
     targetAdminEmails: (Array.isArray(rawParsedGmail.targetAdminEmails) && rawParsedGmail.targetAdminEmails.length > 0)
       ? rawParsedGmail.targetAdminEmails
       : (Array.isArray(savedGmailConfig?.targetAdminEmails) && savedGmailConfig.targetAdminEmails.length > 0)
-      ? savedGmailConfig.targetAdminEmails
-      : [],
+        ? savedGmailConfig.targetAdminEmails
+        : [],
     serviceUrl: rawParsedGmail.serviceUrl || savedGmailConfig?.serviceUrl || '',
     systemUrl: rawParsedGmail.systemUrl || savedGmailConfig?.systemUrl || '',
     dailyDigestTime: rawParsedGmail.dailyDigestTime !== undefined && rawParsedGmail.dailyDigestTime !== null && String(rawParsedGmail.dailyDigestTime).trim()
@@ -522,7 +657,7 @@ export function normalizeState(parsed) {
       if (typeof localStorage !== 'undefined') {
         return localStorage.getItem('pharmacy_owner_username') || '';
       }
-    } catch {}
+    } catch { }
     return '';
   })();
   const savedOwnerPass = (() => {
@@ -530,7 +665,7 @@ export function normalizeState(parsed) {
       if (typeof localStorage !== 'undefined') {
         return localStorage.getItem('pharmacy_owner_password') || '';
       }
-    } catch {}
+    } catch { }
     return '';
   })();
 
@@ -570,7 +705,16 @@ export function normalizeState(parsed) {
     payrollPayoutEndDay: effectiveEndDay,
     payrollPayoutDay: effectiveEndDay,
     payrollCustomFrom: effectiveCustomFrom,
-    payrollCustomTo: effectiveCustomTo
+    payrollCustomTo: effectiveCustomTo,
+    mobileAppPermissions: parsed.orgSettings?.mobileAppPermissions || (() => {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const cached = localStorage.getItem('cached_mobile_permissions');
+          if (cached) return JSON.parse(cached);
+        }
+      } catch { }
+      return { global: {}, branches: {}, employees: {}, displayMode: 'locked' };
+    })()
   };
 
   try {
@@ -582,7 +726,7 @@ export function normalizeState(parsed) {
           if (localStorage.getItem(key) !== str) {
             localStorage.setItem(key, str);
           }
-        } catch {}
+        } catch { }
       };
 
       if (Object.keys(effectiveOwnerLocks).length > 0) {
@@ -615,7 +759,7 @@ export function normalizeState(parsed) {
         setIfChanged('payroll_custom_to', orgSettings.payrollCustomTo);
       }
     }
-  } catch {}
+  } catch { }
 
   let rawShifts = toSafeArray(parsed.shifts)
     .filter((s) => s && typeof s === 'object')
@@ -650,44 +794,8 @@ export function normalizeState(parsed) {
     return true;
   });
 
-  // 2. معالجة وتصحيح بصمات الحضور المبكر قبل منتصف الليل (Overnight Early Arrival Shift Alignment):
-  // إذا حضر الموظف بين 23:20 و 23:59 وامتدت الوردية لصباح الغد، وكان للموظف بالفعل وردية أخرى نهارية في نفس التاريخ
-  // فإن هذه الوردية الليلية تنسب حتماً لتاريخ الغد (operationalDate = nextDate)
-  rawShifts = rawShifts.map((s) => {
-    if (!s || !s.date || !s.timeIn) return s;
-    const tIn = String(s.timeIn).slice(0, 5);
-    const [inH, inM] = tIn.split(':').map(Number);
-    const tOut = String(s.timeOut || '').slice(0, 5);
-    const [outH] = tOut.split(':').map(Number);
-    // حضور بين 23:20 و 23:59 وانصراف صباحي في الغد (بين 06:00 و 14:00)
-    const isLateNightArrivalCrossingMidnight = (inH === 23 && inM >= 20) && (outH >= 6 && outH <= 14);
-    if (isLateNightArrivalCrossingMidnight) {
-      // فحص هل يوجد بالفعل وردية أخرى للموظف في نفس التاريخ s.date؟
-      const otherDayShift = rawShifts.find(os =>
-        os && os.id !== s.id &&
-        String(os.employeeId) === String(s.employeeId) &&
-        os.date === s.date &&
-        (String(os.timeIn).slice(0, 2) !== '23')
-      );
-      if (otherDayShift) {
-        // ننسب هذه الوردية للغد
-        const curDate = new Date(s.date);
-        curDate.setDate(curDate.getDate() + 1);
-        const y = curDate.getFullYear();
-        const m = String(curDate.getMonth() + 1).padStart(2, '0');
-        const d = String(curDate.getDate()).padStart(2, '0');
-        const nextDateStr = `${y}-${m}-${d}`;
-        return {
-          ...s,
-          date: nextDateStr,
-          actualPunchDate: s.date,
-          isEarlyOvernightIn: true,
-          isOvernight: true
-        };
-      }
-    }
-    return s;
-  });
+  // 2. معالجة وتصحيح بصمات الحضور المبكر قبل منتصف الليل (Overnight Early Arrival Shift Alignment) بشكل آمن ضد التكرار المتسلسل:
+  rawShifts = reconcileEarlyOvernightShiftDate(rawShifts);
 
   // 3. الاستشفاء الذاتي ومنع تكرار البصمات الذكي (Smart Shift Deduplication Guard):
   // 🛡️ دعم كامل واحترافي لتعدد الفروع والورديات المنفصلة للموظف في نفس اليوم (سواء في فروع مختلفة أو ورديات منفصلة في نفس الفرع).
@@ -807,10 +915,13 @@ export function normalizeState(parsed) {
   const branches = toSafeArray(parsed.branches).filter((b) => b && typeof b === 'object' && b.id);
   let requests = toSafeArray(parsed.requests)
     .filter((r) => r && typeof r === 'object')
-    .map((r) => ({
-      ...r,
-      employeeId: remapEmpId(r.employeeId)
-    }));
+    .map((r) => {
+      const base = {
+        ...r,
+        employeeId: remapEmpId(r.employeeId)
+      };
+      return isLeaveRequestItem(base) ? normalizeLeaveRecord(base) : base;
+    });
   const resignationRequests = toSafeArray(parsed.resignationRequests)
     .filter((r) => r && typeof r === 'object')
     .map((r) => ({
@@ -819,7 +930,7 @@ export function normalizeState(parsed) {
     }));
   const leaveRequests = toSafeArray(parsed.leaveRequests)
     .filter((r) => r && typeof r === 'object')
-    .map((r) => ({
+    .map((r) => normalizeLeaveRecord({
       ...r,
       employeeId: remapEmpId(r.employeeId)
     }));
@@ -924,11 +1035,11 @@ export function normalizeState(parsed) {
 
       if (matchingLoan) {
         const isApprovedOrPaid = matchingLoan.status === 'approved' ||
-                                 matchingLoan.status === 'paid' ||
-                                 matchingLoan.status === 'partial' ||
-                                 matchingLoan.adminApproved === true ||
-                                 (parseFloat(matchingLoan.paidAmount) > 0) ||
-                                 (Array.isArray(matchingLoan.paymentsHistory) && matchingLoan.paymentsHistory.length > 0);
+          matchingLoan.status === 'paid' ||
+          matchingLoan.status === 'partial' ||
+          matchingLoan.adminApproved === true ||
+          (parseFloat(matchingLoan.paidAmount) > 0) ||
+          (Array.isArray(matchingLoan.paymentsHistory) && matchingLoan.paymentsHistory.length > 0);
 
         if (isApprovedOrPaid) {
           const mPaid = Math.max(parseFloat(matchingLoan.paidAmount) || 0, parseFloat(r.paidAmount) || 0);
@@ -956,13 +1067,37 @@ export function normalizeState(parsed) {
   const approvedObjections = requests.filter(
     (r) =>
       (r.type === 'penalty_objection' || r.type === 'objection') &&
+      r.status !== 'cancelled' &&
+      !r.isCancelled &&
+      r.objection?.status !== 'overridden_by_admin' &&
       (r.status === 'approved' || r.adminApproved === true || r.objection?.status === 'approved')
   );
 
   if (approvedObjections.length > 0) {
+    const isReactivatedAfterObj = (item, objReq, objResolvedTime) => {
+      if (!item || item.isReactivated !== true) return false;
+      if (item.status === 'cancelled' || item.status === 'waived' || item.isCancelled === true || item.waived === true) return false;
+      const itemRev = getDecisionRevision(item);
+      const objRev = getDecisionRevision(objReq);
+      if (itemRev > objRev) return true;
+      const reactTime = new Date(item.reactivatedAt || item.decisionUpdatedAt || item.updatedAt || item.modifiedAt || 0).getTime();
+      return !isNaN(reactTime) && reactTime >= objResolvedTime;
+    };
+
     approvedObjections.forEach((objReq) => {
       const penId = objReq.penaltyId || String(objReq.id).replace(/^obj_(inc|adj|req)_/, '');
       const cleanPenId = String(penId).replace(/^req_/, '');
+      const objResolvedTime = new Date(objReq.objection?.resolvedAt || objReq.approvedAt || objReq.updatedAt || objReq.createdAt || 0).getTime();
+      const reactivatedIncidentsForObj = lateIncidents.some((inc) => {
+        if (!inc) return false;
+        const incIdStr = String(inc.id);
+        const matchesObj =
+          incIdStr === String(penId) ||
+          incIdStr === cleanPenId ||
+          incIdStr === `late_inc_${cleanPenId}` ||
+          (String(inc.employeeId) === String(objReq.employeeId) && inc.date === objReq.date);
+        return matchesObj && isReactivatedAfterObj(inc, objReq, objResolvedTime);
+      });
 
       requests = requests.map((r) => {
         const rIdStr = String(r.id);
@@ -975,10 +1110,17 @@ export function normalizeState(parsed) {
           (String(r.employeeId) === String(objReq.employeeId) && r.date === objReq.date && (r.subType === 'lateness' || r.type === 'penalty'));
 
         if (isTarget && r.id !== objReq.id) {
+          if (reactivatedIncidentsForObj || isReactivatedAfterObj(r, objReq, objResolvedTime)) {
+            return r;
+          }
           return {
             ...r,
             status: 'cancelled',
             isCancelled: true,
+            waived: true,
+            adminApproved: false,
+            isReactivated: false,
+            reactivatedAt: null,
             amount: 0,
             deductionMinutes: 0,
             cancellationReason: r.cancellationReason || 'تم قبول تظلم الموظف وإلغاء الجزاء التأديبي',
@@ -1001,10 +1143,16 @@ export function normalizeState(parsed) {
           (String(inc.employeeId) === String(objReq.employeeId) && inc.date === objReq.date);
 
         if (isTarget) {
+          if (isReactivatedAfterObj(inc, objReq, objResolvedTime)) {
+            return inc;
+          }
           return {
             ...inc,
             status: 'cancelled',
             isCancelled: true,
+            waived: true,
+            isReactivated: false,
+            reactivatedAt: null,
             actionType: 'grace',
             actionLabel: 'سماح (تم قبول التظلم وإلغاء الخصم)',
             deductionMinutes: 0,
@@ -1021,34 +1169,70 @@ export function normalizeState(parsed) {
         return inc;
       });
 
-      cleanAdjustments = cleanAdjustments.filter((a) => {
-        const aIdStr = String(a.id);
-        if (
-          aIdStr === String(penId) ||
-          aIdStr === cleanPenId ||
-          aIdStr === `adj_${penId}` ||
-          aIdStr === `adj_disc_${penId}` ||
-          aIdStr === `adj_disc_${cleanPenId}` ||
-          a.requestId === penId ||
-          a.requestId === cleanPenId
-        ) return false;
-        if (
-          String(a.employeeId) === String(objReq.employeeId) &&
-          a.date === objReq.date &&
-          (a.type === 'penalty' || a.type === 'deduction')
-        ) return false;
-        return true;
-      });
+      if (!reactivatedIncidentsForObj) {
+        cleanAdjustments = cleanAdjustments.filter((a) => {
+          const aIdStr = String(a.id);
+          if (
+            aIdStr === String(penId) ||
+            aIdStr === cleanPenId ||
+            aIdStr === `adj_${penId}` ||
+            aIdStr === `adj_disc_${penId}` ||
+            aIdStr === `adj_disc_${cleanPenId}` ||
+            a.requestId === penId ||
+            a.requestId === cleanPenId
+          ) return false;
+          if (
+            String(a.employeeId) === String(objReq.employeeId) &&
+            a.date === objReq.date &&
+            (a.type === 'penalty' || a.type === 'deduction')
+          ) return false;
+          return true;
+        });
+      }
     });
   }
 
   // ── Auto-sanitize approved permissions against late penalties ──
-  const approvedPermissions = requests.filter(
+  const mergedPermById = new Map();
+  [...requests, ...permissionRequests, ...toSafeArray(parsed.permissions), ...toSafeArray(parsed.employeePermissions)].forEach((r) => {
+    if (!r || typeof r !== 'object') return;
+    const t = String(r.type || r.requestType || r.subType || '').toLowerCase();
+    const isPermType =
+      t.includes('perm') ||
+      t.includes('إذن') ||
+      t.includes('اذن') ||
+      r.permType === 'late' ||
+      r.permType === 'early' ||
+      t === 'late_permission' ||
+      t === 'early_leave' ||
+      t === 'permission';
+    if (!isPermType) return;
+    const idKey = r.id ? String(r.id) : `${r.employeeId || ''}_${r.date || ''}_${r.startTime || ''}`;
+    const prev = mergedPermById.get(idKey);
+    if (!prev) {
+      mergedPermById.set(idKey, r);
+    } else {
+      const prevRev = getDecisionRevision(prev);
+      const curRev = getDecisionRevision(r);
+      if (curRev > prevRev) {
+        mergedPermById.set(idKey, { ...prev, ...r });
+      } else if (curRev === prevRev) {
+        const prevT = new Date(prev.decisionUpdatedAt || prev.reactivatedAt || prev.cancelledAt || prev.updatedAt || prev.approvedAt || 0).getTime() || 0;
+        const curT = new Date(r.decisionUpdatedAt || r.reactivatedAt || r.cancelledAt || r.updatedAt || r.approvedAt || 0).getTime() || 0;
+        if (curT > prevT || (curT === prevT && (r.isCancelled || r.status === 'cancelled'))) {
+          mergedPermById.set(idKey, { ...prev, ...r });
+        }
+      }
+    }
+  });
+
+  const approvedPermissions = Array.from(mergedPermById.values()).filter(
     (r) =>
-      (r.type === 'permission' || r.type === 'إذن' || r.type === 'late_permission' || r.type === 'early_leave' || r.permType === 'late' || r.permType === 'early') &&
-      (r.status === 'approved' || r.adminApproved === true || (r.branchApproved && r.status !== 'rejected')) &&
+      !r.isCancelled &&
       r.status !== 'rejected' &&
-      r.status !== 'cancelled'
+      r.status !== 'cancelled' &&
+      r.status !== 'waived' &&
+      (r.status === 'approved' || r.adminApproved === true || (!r.isExceptional && r.branchApproved))
   );
 
   if (approvedPermissions.length > 0) {
@@ -1070,6 +1254,9 @@ export function normalizeState(parsed) {
             amount: 0,
             deductionMinutes: 0,
             actionType: 'grace',
+            waiverSource: 'system_permission',
+            waiverType: 'system',
+            permissionRequestId: permReq.id,
             cancellationReason: `تم إلغاء الجزاء تلقائياً لوجود إذن معتمد بتاريخ ${pDate}`
           };
         }
@@ -1087,6 +1274,9 @@ export function normalizeState(parsed) {
             deductionMinutes: 0,
             deductionHours: 0,
             penaltyAmount: 0,
+            waiverSource: 'system_permission',
+            waiverType: 'system',
+            permissionRequestId: permReq.id,
             cancellationReason: `تم إلغاء الجزاء تلقائياً لوجود إذن معتمد بتاريخ ${pDate}`
           };
         }
@@ -1158,18 +1348,25 @@ export function normalizeState(parsed) {
       return;
     }
     // أكثر من واقعة لنفس اليوم! نحدد الوردية الفعلية للموظف في هذا اليوم
-    const [empId, dateStr] = groupKey.split('_');
-    const matchingShift = (shifts || []).find(s => String(s.employeeId) === empId && s.date === dateStr);
-    
-    // إذا وُجدت وردية، نبحث عن الواقعة التي تطابق timeIn الخاص بها
-    let bestMatch = null;
+    const lastSep = groupKey.lastIndexOf('_');
+    const empId = lastSep > 0 ? groupKey.slice(0, lastSep) : groupKey;
+    const dateStr = lastSep > 0 ? groupKey.slice(lastSep + 1) : '';
+    const matchingShift = (shifts || []).find(s => s && String(s.employeeId) === empId && s.date === dateStr);
+
+    // إذا وُجدت وردية، نبحث عن كافة الوقائع المطابقة لوقت البصمة ثم نختار الأعلى سلطة/الأحدث
+    let candidates = group;
     if (matchingShift && matchingShift.timeIn) {
-      bestMatch = group.find(inc => inc.actualPunchInTime === matchingShift.timeIn);
+      const punchMatches = group.filter(inc => inc.actualPunchInTime === matchingShift.timeIn);
+      if (punchMatches.length > 0) {
+        candidates = punchMatches;
+      }
     }
-    // إذا لم تتطابق بالأوقات، نختار الواقعة الأحدث تعديلاً
-    if (!bestMatch) {
-      bestMatch = [...group].sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0))[0];
-    }
+    const bestMatch = [...candidates].sort((a, b) => {
+      const auth = compareDecisionAuthority(a, b);
+      if (auth.winner === 'local') return -1;
+      if (auth.winner === 'remote') return 1;
+      return 0;
+    })[0];
 
     if (bestMatch && bestMatch.id) {
       validIncIds.add(bestMatch.id);
@@ -1338,8 +1535,18 @@ export function normalizeState(parsed) {
     });
   }
 
+  const topPermPolicy = parsed.permissionPolicy && typeof parsed.permissionPolicy === 'object' ? parsed.permissionPolicy : null;
+  const orgPermPolicy = orgSettings.permissionPolicy && typeof orgSettings.permissionPolicy === 'object' ? orgSettings.permissionPolicy : null;
+  const topPermTime = topPermPolicy?.updatedAt ? new Date(topPermPolicy.updatedAt).getTime() : 0;
+  const orgPermTime = orgPermPolicy?.updatedAt ? new Date(orgPermPolicy.updatedAt).getTime() : 0;
+  const syncedPermPolicy = (orgPermTime > topPermTime ? orgPermPolicy : topPermPolicy) || orgPermPolicy || topPermPolicy || null;
+  if (syncedPermPolicy) {
+    orgSettings.permissionPolicy = syncedPermPolicy;
+  }
+
   return {
     ...parsed,
+    ...(syncedPermPolicy ? { permissionPolicy: syncedPermPolicy } : {}),
     orgSettings,
     employees,
     branches,
@@ -1351,7 +1558,7 @@ export function normalizeState(parsed) {
     resignationRequests,
     leaveRequests,
     permissionRequests,
-    leaveHistory: toSafeArray(parsed.leaveHistory),
+    leaveHistory: toSafeArray(parsed.leaveHistory).filter((r) => r && typeof r === 'object').map(normalizeLeaveRecord),
     shiftSwaps,
     loans,
     evaluations,
@@ -1380,7 +1587,7 @@ export function normalizeState(parsed) {
     _bylawsUpdatedAt: parsed._bylawsUpdatedAt || null,
     _notificationsClearedAt: parsed._notificationsClearedAt || null,
     _endedShiftEmpIds: Array.from(endedEmpIdsSet).slice(-1000),
-    _deletedIds: Array.from(deletedSet).slice(-3000)
+    _deletedIds: Array.from(deletedSet).slice(-25000)
   };
 }
 
@@ -1435,18 +1642,134 @@ export function shouldShowRequestToBranch(req, state) {
   return true;
 }
 
+export function toCleanDateOnly(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return isNaN(val.getTime()) ? '' : val.toISOString().slice(0, 10);
+  }
+  const s = String(val).trim();
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : s;
+}
+
+const LEAVE_ITEM_TYPES = new Set([
+  'leave',
+  'leave_request',
+  'annual_leave',
+  'unpaid_leave',
+  'sick_leave',
+  'casual_leave',
+  'comp_off',
+  'leave_comp_off',
+  'sick',
+  'annual',
+  'casual',
+  'unpaid',
+  'marriage',
+  'maternity',
+  'paternity',
+  'bereavement',
+  'official',
+  'official_holiday',
+  'holiday',
+  'mission'
+]);
+
+export function isLeaveRequestItem(r) {
+  if (!r || typeof r !== 'object') return false;
+  if (r.leaveType) return true;
+  const t = String(r.type || r.requestType || r.subType || '').trim().toLowerCase();
+  return LEAVE_ITEM_TYPES.has(t);
+}
+
+export function resolveCleanLeaveType(r) {
+  if (!r) return 'annual';
+  let cleanLeaveType = String(r.leaveType || r.type || 'annual').trim().toLowerCase();
+  if (r.leaveType === 'unpaid' || r.type === 'unpaid_leave' || cleanLeaveType === 'unpaid' || r.isUnpaid === true) {
+    return 'unpaid';
+  }
+  if (r.leaveType === 'sick' || r.type === 'sick_leave' || cleanLeaveType === 'sick') {
+    return 'sick';
+  }
+  if (r.leaveType === 'comp_off' || r.type === 'comp_off' || r.type === 'leave_comp_off') {
+    return 'comp_off';
+  }
+  if (r.leaveType === 'casual' || r.type === 'casual_leave' || cleanLeaveType === 'casual') {
+    return 'casual';
+  }
+  if (r.leaveType === 'marriage' || cleanLeaveType === 'marriage') return 'marriage';
+  if (r.leaveType === 'maternity' || cleanLeaveType === 'maternity') return 'maternity';
+  if (r.leaveType === 'paternity' || cleanLeaveType === 'paternity') return 'paternity';
+  if (r.leaveType === 'bereavement' || cleanLeaveType === 'bereavement') return 'bereavement';
+  if (r.leaveType === 'mission' || cleanLeaveType === 'mission') return 'mission';
+  if (r.leaveType === 'official' || r.type === 'official_holiday' || cleanLeaveType === 'holiday') {
+    return 'official';
+  }
+  if (cleanLeaveType === 'leave' || cleanLeaveType === 'leave_request' || cleanLeaveType === 'annual_leave' || cleanLeaveType === 'annual' || !cleanLeaveType) {
+    return 'annual';
+  }
+  return cleanLeaveType;
+}
+
+export function getLeaveTypeBadgeInfo(leaveOrType) {
+  const lt = typeof leaveOrType === 'string'
+    ? leaveOrType.toLowerCase()
+    : resolveCleanLeaveType(leaveOrType);
+  switch (lt) {
+    case 'sick':
+      return { key: 'sick', shortLabel: 'مرضية', fullLabel: 'إجازة مرضية', icon: '🩺', bg: '#f5f3ff', color: '#7c3aed', border: '#ddd6fe' };
+    case 'casual':
+      return { key: 'casual', shortLabel: 'عارضة', fullLabel: 'إجازة عارضة', icon: '📋', bg: '#fef3c7', color: '#b45309', border: '#fde68a' };
+    case 'unpaid':
+      return { key: 'unpaid', shortLabel: 'بدون أجر', fullLabel: 'إجازة بدون راتب', icon: '⏸️', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' };
+    case 'comp_off':
+      return { key: 'comp_off', shortLabel: 'بدل راحة', fullLabel: 'إجازة بدل راحة', icon: '🛋️', bg: '#f3e8ff', color: '#7c3aed', border: '#d8b4fe' };
+    case 'marriage':
+      return { key: 'marriage', shortLabel: 'زواج', fullLabel: 'إجازة زواج', icon: '💍', bg: '#fdf2f8', color: '#be185d', border: '#fbcfe8' };
+    case 'maternity':
+      return { key: 'maternity', shortLabel: 'وضع', fullLabel: 'إجازة وضع ورعاية', icon: '👶', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' };
+    case 'paternity':
+      return { key: 'paternity', shortLabel: 'أبوة', fullLabel: 'إجازة أبوة', icon: '🍼', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' };
+    case 'bereavement':
+      return { key: 'bereavement', shortLabel: 'عزاء', fullLabel: 'إجازة وفاة / حداد', icon: '🖤', bg: '#f1f5f9', color: '#334155', border: '#cbd5e1' };
+    case 'official':
+      return { key: 'official', shortLabel: 'رسمية', fullLabel: 'إجازة رسمية / أعياد', icon: '🎈', bg: '#ecfdf5', color: '#059669', border: '#a7f3d0' };
+    case 'mission':
+      return { key: 'mission', shortLabel: 'مأمورية', fullLabel: 'مأمورية عمل', icon: '🚗', bg: '#f0f9ff', color: '#0369a1', border: '#bae6fd' };
+    case 'annual':
+    default:
+      return { key: 'annual', shortLabel: 'سنوية', fullLabel: 'إجازة سنوية', icon: '🏖️', bg: '#f0fdf4', color: '#16a34a', border: '#bbf7d0' };
+  }
+}
+
 /**
  * حساب عدد أيام الإجازة الشاملة لطرفي المدة بدقة حتمية (اليوم الأول واليوم الأخير)
  * مثال: من 2026-11-05 إلى 2026-11-06 = يومان كاملان
  */
 export function calculateInclusiveLeaveDays(startDate, endDate) {
   if (!startDate) return 1;
-  const effectiveEnd = endDate || startDate;
-  if (effectiveEnd < startDate) return 1;
-  const [y1, m1, d1] = String(startDate).split('-').map(Number);
-  const [y2, m2, d2] = String(effectiveEnd).split('-').map(Number);
+  const cleanStart = toCleanDateOnly(startDate);
+  const cleanEnd = toCleanDateOnly(endDate) || cleanStart;
+  if (!cleanStart || cleanEnd < cleanStart) return 1;
+  const [y1, m1, d1] = cleanStart.split('-').map(Number);
+  const [y2, m2, d2] = cleanEnd.split('-').map(Number);
   if (isNaN(y1) || isNaN(m1) || isNaN(d1) || isNaN(y2) || isNaN(m2) || isNaN(d2)) return 1;
   return Math.max(1, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24)) + 1);
+}
+
+export function normalizeLeaveRecord(r) {
+  if (!r || typeof r !== 'object') return r;
+  const sDate = toCleanDateOnly(r.startDate || r.date || (r.createdAt ? String(r.createdAt).slice(0, 10) : ''));
+  const eDate = toCleanDateOnly(r.endDate || r.date) || sDate;
+  const cleanLeaveType = resolveCleanLeaveType(r);
+  const days = sDate ? calculateInclusiveLeaveDays(sDate, eDate) : (parseFloat(r.daysCount || r.days || 1) || 1);
+  return {
+    ...r,
+    ...(sDate ? { startDate: sDate, endDate: eDate, date: toCleanDateOnly(r.date) || sDate } : {}),
+    leaveType: r.leaveType || cleanLeaveType,
+    daysCount: days,
+    days
+  };
 }
 
 /**
@@ -1457,57 +1780,126 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
   if (!emp) return [];
   const empIdStr = String(emp.id || '').trim();
   const empCodeStr = String(emp.code || '').trim();
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const memoKey = empIdStr || empCodeStr;
 
-  // تجميع قائمة بالمعرفات والتوقيعات المحذوفة أو الملغاة لمنع انبعاثها مجدداً
-  const cancelledIds = new Set();
-  const cancelledSignatures = new Set();
-  const allReqs = [...(state?.requests || []), ...(state?.leaveRequests || [])];
-  allReqs.forEach(req => {
-    if (!req) return;
-    const isReqCancelled = req.isCancelled === true || req.status === 'cancelled' || req.status === 'rejected' || req.isRejected === true;
-    if (isReqCancelled) {
-      if (req.id) {
-        const idStr = String(req.id);
-        const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
-        cancelledIds.add(idStr);
-        if (rawId) cancelledIds.add(rawId);
+  const filterLeavesByPeriod = (list) => {
+    if (!periodFilterFn) return list;
+    return list.filter((item) => {
+      const sDate = item.startDate || item.date;
+      const eDate = item.endDate || item.date || sDate;
+      if (!sDate) return true;
+      if (periodFilterFn(sDate) || (eDate && periodFilterFn(eDate))) return true;
+      if (eDate && eDate > sDate) {
+        let cur = new Date(sDate + 'T12:00:00');
+        const endD = new Date(eDate + 'T12:00:00');
+        if (!isNaN(cur.getTime()) && !isNaN(endD.getTime())) {
+          let step = 0;
+          while (cur <= endD && step < 90) {
+            const cy = cur.getFullYear();
+            const cm = String(cur.getMonth() + 1).padStart(2, '0');
+            const cd = String(cur.getDate()).padStart(2, '0');
+            if (periodFilterFn(`${cy}-${cm}-${cd}`)) return true;
+            cur.setDate(cur.getDate() + 1);
+            step++;
+          }
+        }
       }
-      const s = req.startDate || req.date;
-      const e = req.endDate || req.date || s;
-      const rEmpId = String(req.employeeId || '');
-      const rEmpCode = String(req.employeeCode || '');
-      if (s && (rEmpId === empIdStr || (empCodeStr && rEmpCode === empCodeStr))) {
-        cancelledSignatures.add(`${s}_${e}`);
-      }
-    }
-  });
-
-  if (Array.isArray(state?._deletedIds)) {
-    state._deletedIds.forEach(id => {
-      if (id) {
-        const idStr = String(id);
-        const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
-        cancelledIds.add(idStr);
-        if (rawId) cancelledIds.add(rawId);
-      }
+      return false;
     });
+  };
+
+  if (partition && memoKey && partition.approvedLeavesMemo?.has(memoKey)) {
+    return filterLeavesByPeriod(partition.approvedLeavesMemo.get(memoKey));
   }
 
-  const fromRequests = (state?.requests || []).filter(
-    (r) =>
-      (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
-      (r.type === 'leave' || r.type === 'leave_request' || r.type === 'annual_leave' || r.type === 'unpaid_leave' || r.type === 'sick_leave' || r.leaveType)
-  );
+  // تجميع قائمة بالمعرفات والتوقيعات المحذوفة أو الملغاة لمنع انبعاثها مجدداً
+  let cancelledIds;
+  let cancelledSignatures;
+  let fromRequests;
+  let fromLeaveRequests;
+  let fromLeaveHistory;
+  let empBucketLeaves = null;
 
-  const fromLeaveRequests = (state?.leaveRequests || []).filter(
-    (r) =>
-      String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)
-  );
+  if (partition) {
+    cancelledIds = partition.cancelledReqIdsSet;
+    cancelledSignatures = new Set();
+    const s1 = empIdStr ? partition.cancelledLeaveSigsByEmp.get(empIdStr) : null;
+    const s2 = empCodeStr ? partition.cancelledLeaveSigsByEmp.get(empCodeStr) : null;
+    if (s1) s1.forEach((sig) => cancelledSignatures.add(sig));
+    if (s2) s2.forEach((sig) => cancelledSignatures.add(sig));
 
-  const fromLeaveHistory = (state?.leaveHistory || []).filter(
-    (r) =>
-      String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)
-  );
+    const b1 = empIdStr ? partition.reqBucketsByEmp.get(empIdStr) : null;
+    const b2 = empCodeStr && empCodeStr !== empIdStr ? partition.reqBucketsByEmp.get(empCodeStr) : null;
+    const combinedLeaves = [];
+    if (b1?.leaves?.length) combinedLeaves.push(...b1.leaves);
+    if (b2?.leaves?.length) combinedLeaves.push(...b2.leaves);
+    empBucketLeaves = combinedLeaves;
+
+    fromRequests = [];
+    fromLeaveRequests = [];
+    fromLeaveHistory = [];
+    for (let i = 0; i < combinedLeaves.length; i++) {
+      const r = combinedLeaves[i];
+      if (!r) continue;
+      if (r._sourceKind === 'leaveHistory') fromLeaveHistory.push(r);
+      else if (r._sourceKind === 'leaveRequests') fromLeaveRequests.push(r);
+      else if (isLeaveRequestItem(r)) {
+        fromRequests.push(r);
+      }
+    }
+  } else {
+    cancelledIds = new Set();
+    cancelledSignatures = new Set();
+    const allReqs = [...(state?.requests || []), ...(state?.leaveRequests || [])];
+    allReqs.forEach(req => {
+      if (!req) return;
+      const isReqCancelled = req.isCancelled === true || req.status === 'cancelled' || req.status === 'rejected' || req.isRejected === true;
+      if (isReqCancelled) {
+        if (req.id) {
+          const idStr = String(req.id);
+          const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+          cancelledIds.add(idStr);
+          if (rawId) cancelledIds.add(rawId);
+        }
+        const s = toCleanDateOnly(req.startDate || req.date);
+        const e = toCleanDateOnly(req.endDate || req.date) || s;
+        const rEmpId = String(req.employeeId || '');
+        const rEmpCode = String(req.employeeCode || '');
+        if (s && (rEmpId === empIdStr || (empCodeStr && rEmpCode === empCodeStr))) {
+          cancelledSignatures.add(`${s}_${e}`);
+        }
+      }
+    });
+
+    if (Array.isArray(state?._deletedIds)) {
+      state._deletedIds.forEach(id => {
+        if (id) {
+          const idStr = String(id);
+          const rawId = idStr.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|lhist_|obj_inc_|obj_adj_|obj_|notif_)/, '');
+          cancelledIds.add(idStr);
+          if (rawId) cancelledIds.add(rawId);
+        }
+      });
+    }
+
+    fromRequests = (state?.requests || []).filter(
+      (r) =>
+        r &&
+        (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) &&
+        isLeaveRequestItem(r)
+    );
+
+    fromLeaveRequests = (state?.leaveRequests || []).filter(
+      (r) =>
+        r && (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr))
+    );
+
+    fromLeaveHistory = (state?.leaveHistory || []).filter(
+      (r) =>
+        r && (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr))
+    );
+  }
 
   const fromEmpHistory = Array.isArray(emp?.leaveHistory) ? emp.leaveHistory : [];
   const fromEmpLeaves = Array.isArray(emp?.approvedLeaves) ? emp.approvedLeaves : [];
@@ -1526,73 +1918,22 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
 
     if (r.isCancelled === true || r.status === 'cancelled' || r.status === 'rejected' || r.isRejected === true) return;
 
-    const sDate = r.startDate || r.date || (r.createdAt ? r.createdAt.slice(0, 10) : '');
-    const eDate = r.endDate || r.date || sDate;
+    const sDate = toCleanDateOnly(r.startDate || r.date || (r.createdAt ? r.createdAt.slice(0, 10) : ''));
+    const eDate = toCleanDateOnly(r.endDate || r.date) || sDate;
     if (sDate && cancelledSignatures.has(`${sDate}_${eDate}`)) return;
 
     const isApproved = (r.status === 'approved' || r.adminApproved === true || (!r.status && !r.isCancelled)) && !r.isCancelled && r.status !== 'cancelled' && r.status !== 'rejected';
     if (!isApproved) return;
 
-    if (periodFilterFn && sDate) {
-      const startMatches = periodFilterFn(sDate);
-      const endMatches = eDate ? periodFilterFn(eDate) : false;
-      let hasOverlap = startMatches || endMatches;
-      if (!hasOverlap && eDate && eDate > sDate) {
-        let cur = new Date(sDate + 'T12:00:00');
-        const endD = new Date(eDate + 'T12:00:00');
-        if (!isNaN(cur.getTime()) && !isNaN(endD.getTime())) {
-          let step = 0;
-          while (cur <= endD && step < 90) {
-            const cy = cur.getFullYear();
-            const cm = String(cur.getMonth() + 1).padStart(2, '0');
-            const cd = String(cur.getDate()).padStart(2, '0');
-            const dStr = `${cy}-${cm}-${cd}`;
-            if (periodFilterFn(dStr)) {
-              hasOverlap = true;
-              break;
-            }
-            cur.setDate(cur.getDate() + 1);
-            step++;
-          }
-        }
-      }
-      if (!hasOverlap) {
-        return;
-      }
-    }
-
-    let cleanLeaveType = r.leaveType || r.type || 'annual';
-    if (r.leaveType === 'unpaid' || r.type === 'unpaid_leave' || r.isUnpaid) {
-      cleanLeaveType = 'unpaid';
-    } else if (r.leaveType === 'sick' || r.type === 'sick_leave') {
-      cleanLeaveType = 'sick';
-    } else if (r.leaveType === 'comp_off' || r.type === 'comp_off' || r.type === 'leave_comp_off') {
-      cleanLeaveType = 'comp_off';
-    } else if (r.leaveType === 'casual' || r.type === 'casual_leave') {
-      cleanLeaveType = 'casual';
-    } else if (r.leaveType === 'marriage') {
-      cleanLeaveType = 'marriage';
-    } else if (r.leaveType === 'maternity') {
-      cleanLeaveType = 'maternity';
-    } else if (r.leaveType === 'bereavement') {
-      cleanLeaveType = 'bereavement';
-    } else if (r.leaveType === 'official' || r.type === 'official_holiday') {
-      cleanLeaveType = 'official';
-    } else if (cleanLeaveType === 'leave' || cleanLeaveType === 'leave_request' || cleanLeaveType === 'annual_leave') {
-      cleanLeaveType = 'annual';
-    }
-
-    // Deduplication signature key by employee + start date + end date + leave type
-    const sigKey = `${empIdStr || empCodeStr}_${sDate}_${eDate}_${cleanLeaveType}`;
-    if (sDate && seenDateKeySet.has(sigKey)) return;
-    if (sDate) seenDateKeySet.add(sigKey);
+    const cleanLeaveType = resolveCleanLeaveType(r);
 
     let bId = r.branchId;
     if (!bId) {
-      const matchReq = (state?.requests || []).find(req => req.id === r.id || req.id === r.originalRequestId);
+      const reqLookupSource = partition ? (empBucketLeaves || []) : (state?.requests || []);
+      const matchReq = reqLookupSource.find(req => req && (req.id === r.id || req.id === r.originalRequestId));
       if (matchReq && matchReq.branchId) bId = matchReq.branchId;
     }
-    if (!bId) {
+    if (!bId && !partition) {
       const matchLeaveReq = (state?.leaveRequests || []).find(lr => lr.id === r.id || lr.id === r.originalRequestId);
       if (matchLeaveReq && matchLeaveReq.branchId) bId = matchLeaveReq.branchId;
     }
@@ -1600,17 +1941,26 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
       bId = emp.branchId || (emp.branchesDetails && emp.branchesDetails[0]?.branchId) || '';
     }
 
+    // Deduplication signature key by employee + start date + end date + leave type + branch
+    const sigKey = `${empIdStr || empCodeStr}_${sDate}_${eDate}_${cleanLeaveType}_${String(bId || 'all')}`;
+    if (sDate && seenDateKeySet.has(sigKey)) return;
+    if (sDate) seenDateKeySet.add(sigKey);
+
     let resolvedDays = (sDate && eDate)
       ? calculateInclusiveLeaveDays(sDate, eDate)
       : (parseFloat(r.daysCount || r.days || 1) || 1);
     if (resolvedDays <= 0) resolvedDays = 1;
 
     const rIdResolved = String(r.id || sigKey);
+    const branchObj = partition?.branchLookup
+      ? (bId ? (partition.branchLookup.exactMap.get(String(bId)) || partition.branchLookup.exactMap.get(String(bId).toLowerCase())) : null)
+      : (state?.branches || []).find(b => String(b.id) === String(bId));
+
     uniqueMap.set(rIdResolved, {
       ...r,
       id: r.id || sigKey,
       branchId: bId,
-      branchName: r.branchName || (state?.branches || []).find(b => String(b.id) === String(bId))?.name || '',
+      branchName: r.branchName || branchObj?.name || '',
       leaveType: cleanLeaveType,
       startDate: sDate,
       endDate: eDate,
@@ -1621,7 +1971,7 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
     });
   });
 
-  return Array.from(uniqueMap.values()).sort((a, b) => {
+  const allSorted = Array.from(uniqueMap.values()).sort((a, b) => {
     const getT = (r) => {
       if (!r) return 0;
       if (r.createdAt) { const t = new Date(r.createdAt).getTime(); if (!isNaN(t) && t > 0) return t; }
@@ -1630,6 +1980,11 @@ export function getEmployeeApprovedLeaves(emp, state, periodFilterFn = null) {
     };
     return getT(b) - getT(a);
   });
+
+  if (partition && memoKey && partition.approvedLeavesMemo) {
+    partition.approvedLeavesMemo.set(memoKey, allSorted);
+  }
+  return filterLeavesByPeriod(allSorted);
 }
 
 export const getUniqueApprovedLeavesForEmployee = getEmployeeApprovedLeaves;
@@ -1668,16 +2023,31 @@ export function isEmployeeOnApprovedLeave(emp, dateStr, state) {
 /**
  * Returns the active approved leave object for an employee on a given date, if any
  */
-export function getEmployeeCurrentApprovedLeave(emp, dateStr, state) {
+export function getEmployeeCurrentApprovedLeave(emp, dateStr, state, targetBranchId = null) {
   if (!emp || !dateStr) return null;
+  const cleanTargetDate = toCleanDateOnly(dateStr);
+  if (!cleanTargetDate) return null;
   const leaves = getEmployeeApprovedLeaves(emp, state);
-  return (
-    leaves.find((l) => {
-      const s = l.startDate;
-      const e = l.endDate || s;
-      return s && dateStr >= s && dateStr <= e;
-    }) || null
-  );
+  const tBranchStr = targetBranchId ? String(targetBranchId).trim() : '';
+
+  const matching = leaves.filter((l) => {
+    const s = toCleanDateOnly(l.startDate);
+    const e = toCleanDateOnly(l.endDate) || s;
+    if (!s || cleanTargetDate < s || cleanTargetDate > e) return false;
+    if (tBranchStr && Array.isArray(l.cancelledBranchIds) && l.cancelledBranchIds.some((cb) => String(cb) === tBranchStr)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (matching.length === 0) return null;
+  if (tBranchStr) {
+    const exactBranchLeave = matching.find((l) => l.branchId && l.branchId !== 'all' && String(l.branchId) === tBranchStr);
+    if (exactBranchLeave) return exactBranchLeave;
+    const globalOrPrimaryLeave = matching.find((l) => !l.branchId || l.branchId === 'all' || String(l.branchId) === String(emp.branchId || ''));
+    return globalOrPrimaryLeave || null;
+  }
+  return matching[0];
 }
 
 /**
@@ -1965,6 +2335,165 @@ export function getPunchMethodDetails(p) {
     border: '#bfdbfe'
   };
 }
+
+/**
+ * تطهير ومعالجة فروع الموظف آلياً (Auto-Healing of Employee Branch Assignments):
+ * يضمن بقاء الفروع النشطة فعلياً فقط في branchesDetails، ونقل أي فرع منتهي الخدمة
+ * (cycle_terminated / isTerminatedInCycle / resigned) إلى archivedBranchesDetails
+ * مع وسم الدورة المالية payrollGraceCycle لضمان استحقاقه للأجر دون تلويث الجداول التشغيلية.
+ */
+export function sanitizeEmployeeBranchAssignments(emp) {
+  if (!emp) return emp;
+  const branchesDetails = Array.isArray(emp.branchesDetails) ? emp.branchesDetails : [];
+  const archived = Array.isArray(emp.archivedBranchesDetails) ? [...emp.archivedBranchesDetails] : [];
+
+  let hasChanges = false;
+  const activeBranches = [];
+
+  for (const bd of branchesDetails) {
+    if (!bd) continue;
+    const isTerm = bd.isResigned || bd.resigned || bd.status === 'resigned' || bd.status === 'cycle_terminated' || bd.status === 'terminated' || bd.isTerminatedInCycle;
+    if (isTerm) {
+      hasChanges = true;
+      const termDate = bd.terminationDate || bd.date || emp.terminationDate || new Date().toISOString().slice(0, 10);
+      const termCycleMonth = bd.terminatedCycleMonth || bd.payrollGraceCycle || termDate.slice(0, 7);
+
+      const alreadyInArchived = archived.some(ad => String(ad.branchId) === String(bd.branchId) && (ad.terminatedCycleMonth === termCycleMonth || ad.payrollGraceCycle === termCycleMonth));
+      if (!alreadyInArchived) {
+        archived.push({
+          branchId: bd.branchId,
+          branchName: bd.branchName || `فرع ${bd.branchId}`,
+          salary: bd.salary || 0,
+          workHoursPerDay: bd.workHoursPerDay || bd.workHours || 8,
+          workDaysPerMonth: bd.workDaysPerMonth || bd.workDays || 26,
+          breakHours: bd.breakHours || 0,
+          terminationDate: termDate,
+          terminatedCycleMonth: termCycleMonth,
+          payrollGraceCycle: termCycleMonth,
+          terminationReason: bd.terminationReason || 'إنهاء خدمة من الفرع',
+          finalSettlement: bd.finalSettlement || null,
+          clearanceNotes: bd.clearanceNotes || '',
+          signedClearanceDoc: bd.signedClearanceDoc || null,
+          terminatedAt: bd.terminatedAt || new Date().toISOString()
+        });
+      }
+    } else {
+      activeBranches.push(bd);
+    }
+  }
+
+  // إذا كان الفرع الأساسي للموظف نفسه يطابق فرعاً تم إنهاؤه، نحدد فرعاً نشطاً جديداً
+  let updatedPrimaryBranchId = emp.branchId;
+  const isPrimaryTerminated = archived.some(ad => String(ad.branchId) === String(emp.branchId) && (!ad.terminationDate || ad.terminationDate <= (emp.terminationDate || new Date().toISOString().slice(0, 10))));
+  if (isPrimaryTerminated && activeBranches.length > 0) {
+    updatedPrimaryBranchId = activeBranches[0].branchId;
+    hasChanges = true;
+  }
+
+  if (!hasChanges && activeBranches.length === branchesDetails.length) {
+    return emp;
+  }
+
+  return {
+    ...emp,
+    branchId: updatedPrimaryBranchId,
+    branchesDetails: activeBranches,
+    archivedBranchesDetails: archived
+  };
+}
+
+/**
+ * فحص صارم وموحد لتبعية ونشاط الموظف في الفرع في تاريخ محدد:
+ * يستبعد فورياً أي فرع تم إنهاء خدمة الموظف منه، أو إذا كان تاريخ العرض >= تاريخ إنهاء الخدمة.
+ */
+export function isEmployeeActiveInBranch(emp, branchId, dateStr = null) {
+  if (!emp || !branchId) return false;
+  const bIdStr = String(branchId).trim();
+  const targetDate = dateStr ? String(dateStr).slice(0, 10) : (typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10));
+
+  // 1. إذا كان الموظف مستقيلاً أو منتهية خدمته كلياً وتاريخ العرض >= تاريخ الإنهاء
+  if (!isEmployeeActive(emp)) {
+    return false;
+  }
+  if (emp.terminationDate && targetDate >= String(emp.terminationDate).slice(0, 10)) {
+    return false;
+  }
+
+  // 2. فحص الأرشيف: إذا كان هذا الفرع مؤرخاً كفرع منتهي وتاريخ العرض >= تاريخ إنهاء الفرع
+  if (Array.isArray(emp.archivedBranchesDetails)) {
+    const archTerm = emp.archivedBranchesDetails.find(ad => ad && String(ad.branchId).trim() === bIdStr);
+    if (archTerm) {
+      const termDate = archTerm.terminationDate ? String(archTerm.terminationDate).slice(0, 10) : '';
+      if (!termDate || targetDate >= termDate) {
+        return false;
+      }
+    }
+  }
+
+  // 3. فحص الفروع النشطة الحالية
+  const isPrimary = String(emp.branchId || '').trim() === bIdStr;
+  const isSecondary = Array.isArray(emp.branchesDetails) && emp.branchesDetails.some(bd => {
+    if (!bd) return false;
+    if (bd.isResigned || bd.resigned || bd.status === 'resigned' || bd.status === 'cycle_terminated' || bd.status === 'terminated' || bd.isTerminatedInCycle) return false;
+    return String(bd.branchId || '').trim() === bIdStr;
+  });
+
+  return isPrimary || isSecondary;
+}
+
+/**
+ * التحقق مما إذا كان الموظف مستحقاً للعرض والاحتساب في كشف رواتب أو سجل حضور دورة محددة
+ * حتى لو كان مستقيلاً أو منتهية خدمته (Retention for Final Settlement in Termination Cycle ONLY):
+ * يظهر في دورة إنهاء الخدمة فقط، ويختفي تماماً بمجرد انتهاء تلك الدورة.
+ */
+export function isEmployeeInPayrollCycle(emp, cycleMonthStr, filterBranch = null, orgSettings = {}) {
+  if (!emp || !cycleMonthStr) return false;
+  const targetMonth = String(cycleMonthStr).slice(0, 7);
+
+  const doesDateMatchCycle = (dStr) => {
+    if (!dStr) return false;
+    const clean = String(dStr).trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return false;
+    try {
+      return getPayrollMonthForDate(clean, orgSettings) === targetMonth;
+    } catch {
+      return clean.slice(0, 7) === targetMonth;
+    }
+  };
+
+  // 1. فحص الفروع المؤرشفة خلال الدورة
+  if (Array.isArray(emp.archivedBranchesDetails)) {
+    const archMatch = emp.archivedBranchesDetails.find((ad) => {
+      if (!ad) return false;
+      const bMatch = !filterBranch || String(ad.branchId) === String(filterBranch);
+      if (!bMatch) return false;
+      if (ad.terminationDate) {
+        return doesDateMatchCycle(ad.terminationDate);
+      }
+      const graceCycle = ad.payrollGraceCycle || ad.terminatedCycleMonth;
+      return Boolean(graceCycle && String(graceCycle).slice(0, 7) === targetMonth);
+    });
+    if (archMatch) return true;
+  }
+
+  // 2. إذا كان إنهاء خدمة شاملاً في هذه الدورة فقط (باستخدام محرك الدورة الشهرية الفعلي)
+  const termDate =
+    emp.terminationDate ||
+    emp.resignationDate ||
+    (emp.terminatedAt ? String(emp.terminatedAt).slice(0, 10) : '') ||
+    (emp.resignedAt ? String(emp.resignedAt).slice(0, 10) : '');
+
+  if (termDate && doesDateMatchCycle(termDate)) {
+    if (!filterBranch) return true;
+    const bMatch = String(emp.branchId) === String(filterBranch) ||
+      (Array.isArray(emp.branchesDetails) && emp.branchesDetails.some((bd) => String(bd.branchId) === String(filterBranch))) ||
+      (Array.isArray(emp.archivedBranchesDetails) && emp.archivedBranchesDetails.some((ad) => String(ad.branchId) === String(filterBranch)));
+    return Boolean(bMatch);
+  }
+
+  return false;
+}
+
 
 
 

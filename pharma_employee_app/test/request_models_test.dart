@@ -22,7 +22,8 @@ void main() {
       final json = leave.toJson();
       expect(json['id'], 'req-leave-1');
       expect(json['daysCount'], 3);
-      expect(json['type'], 'annual');
+      expect(json['type'], 'leave');
+      expect(json['leaveType'], 'annual');
       expect(json['status'], 'pending');
 
       final fromJson = LeaveRequest.fromJson(json);
@@ -109,4 +110,3 @@ void main() {
     });
   });
 }
-

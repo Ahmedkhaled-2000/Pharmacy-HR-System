@@ -93,10 +93,14 @@ export default function MedicationMasterCardModal({
     }
   };
 
-  const handleToggleConvertType = async () => {
+  const handleToggleConvertType = async (explicitTarget = null) => {
     if (!med?.id || isConverting) return;
-    const target = currentType === 'cosmetics' ? 'medication' : 'cosmetics';
-    const targetLabel = target === 'cosmetics' ? 'مستحضر تجميل 💄' : 'دواء 💊';
+    const target = explicitTarget || (currentType === 'cosmetics' ? 'medication' : 'cosmetics');
+    const targetLabel = target === 'cosmetics'
+      ? 'مستحضر تجميل 💄'
+      : (target === 'medical_supplies'
+        ? 'مستلزمات طبية 🩺'
+        : (target === 'paperwork' ? 'ورقيات 📄' : 'دواء 💊'));
     const medName = med.trade_name_ar || med.trade_name_en || med.medication_name || 'الصنف';
 
     setIsConverting(true);
@@ -191,34 +195,88 @@ export default function MedicationMasterCardModal({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {med && (
-              <button
-                type="button"
-                onClick={handleToggleConvertType}
-                disabled={isConverting}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: 'rgba(255, 255, 255, 0.22)',
-                  border: '1px solid rgba(255, 255, 255, 0.4)',
-                  color: '#ffffff',
-                  borderRadius: '10px',
-                  padding: '7px 14px',
-                  fontSize: '12.5px',
-                  fontWeight: '800',
-                  cursor: isConverting ? 'not-allowed' : 'pointer',
-                  transition: 'all 0.2s ease',
-                  opacity: isConverting ? 0.7 : 1
-                }}
-                onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.35)'}
-                onMouseLeave={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)'}
-                title={currentType === 'cosmetics' ? 'تحويل إلى دواء 💊🔄' : 'تحويل إلى مستحضر تجميل 💄🔄'}
-              >
-                <Sparkles size={15} />
-                <span>{currentType === 'cosmetics' ? 'تحويل إلى دواء 💊🔄' : 'تحويل إلى مستحضر تجميل 💄🔄'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleToggleConvertType(currentType === 'cosmetics' ? 'medication' : 'cosmetics')}
+                  disabled={isConverting}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    background: 'rgba(255, 255, 255, 0.22)',
+                    border: '1px solid rgba(255, 255, 255, 0.4)',
+                    color: '#ffffff',
+                    borderRadius: '10px',
+                    padding: '7px 14px',
+                    fontSize: '12.5px',
+                    fontWeight: '800',
+                    cursor: isConverting ? 'not-allowed' : 'pointer',
+                    transition: 'all 0.2s ease',
+                    opacity: isConverting ? 0.7 : 1
+                  }}
+                  onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.35)'}
+                  onMouseLeave={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)'}
+                  title={currentType === 'cosmetics' ? 'تحويل إلى دواء 💊🔄' : 'تحويل إلى مستحضر تجميل 💄🔄'}
+                >
+                  <Sparkles size={15} />
+                  <span>{currentType === 'cosmetics' ? 'تحويل إلى دواء 💊🔄' : 'تحويل إلى مستحضر تجميل 💄🔄'}</span>
+                </button>
+
+                {currentType !== 'medical_supplies' && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleConvertType('medical_supplies')}
+                    disabled={isConverting}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      background: 'rgba(255, 255, 255, 0.22)',
+                      border: '1px solid rgba(255, 255, 255, 0.4)',
+                      color: '#ffffff',
+                      borderRadius: '10px',
+                      padding: '7px 14px',
+                      fontSize: '12.5px',
+                      fontWeight: '800',
+                      cursor: isConverting ? 'not-allowed' : 'pointer',
+                      transition: 'all 0.2s ease',
+                      opacity: isConverting ? 0.7 : 1
+                    }}
+                    title="تحويل إلى مستلزمات طبية 🩺🔄"
+                  >
+                    <span>تحويل لمستلزمات طبية 🩺</span>
+                  </button>
+                )}
+
+                {currentType !== 'paperwork' && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleConvertType('paperwork')}
+                    disabled={isConverting}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      background: 'rgba(255, 255, 255, 0.22)',
+                      border: '1px solid rgba(255, 255, 255, 0.4)',
+                      color: '#ffffff',
+                      borderRadius: '10px',
+                      padding: '7px 14px',
+                      fontSize: '12.5px',
+                      fontWeight: '800',
+                      cursor: isConverting ? 'not-allowed' : 'pointer',
+                      transition: 'all 0.2s ease',
+                      opacity: isConverting ? 0.7 : 1
+                    }}
+                    title="تحويل إلى ورقيات 📄🔄"
+                  >
+                    <span>تحويل لورقيات 📄</span>
+                  </button>
+                )}
+              </>
             )}
 
             {med && (

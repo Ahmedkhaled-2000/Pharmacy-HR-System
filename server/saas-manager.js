@@ -20,6 +20,20 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import falconSentinel from './error-sentinel.js';
 import falconHealthAuditor from './code-server-auditor.js';
+import {
+  PLAN_DEFAULT_PRICES,
+  DEFAULT_ENABLED_MODULES,
+  hashPasswordScrypt,
+  verifyPasswordScrypt,
+  sanitizeNumericParam,
+  calculateDiscountAmountPure,
+  isDiscountEligibleForCompany,
+  calculateAuthoritativeQuote,
+  calculateAffiliateCommission,
+  buildTenantStorageKey,
+  buildSubdomainSlug,
+  buildInitialTenantState
+} from './saas-billing-helpers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -329,6 +343,32 @@ export async function initSaasTables(db) {
       ALTER TABLE public.system_error_logs ADD COLUMN IF NOT EXISTS error_fingerprint VARCHAR(64) NULL;
       CREATE INDEX IF NOT EXISTS idx_sys_err_fp ON public.system_error_logs(error_fingerprint);
 
+      -- تحديث أعمدة الأخطاء والدعم الفني والفوترة الآلية (Observability 2.0 + SLA + Dunning + Affiliates)
+      ALTER TABLE public.system_error_logs ADD COLUMN IF NOT EXISTS release_version VARCHAR(50) NULL;
+      ALTER TABLE public.system_support_tickets ADD COLUMN IF NOT EXISTS first_developer_reply_at TIMESTAMPTZ NULL;
+      ALTER TABLE public.system_support_tickets ADD COLUMN IF NOT EXISTS sla_first_response_minutes INTEGER NULL;
+      ALTER TABLE public.system_companies ADD COLUMN IF NOT EXISTS last_dunning_stage VARCHAR(30) NULL;
+      ALTER TABLE public.system_companies ADD COLUMN IF NOT EXISTS last_dunning_sent_at TIMESTAMPTZ NULL;
+
+      CREATE TABLE IF NOT EXISTS public.system_deployment_markers (
+          id VARCHAR(50) PRIMARY KEY,
+          release_version VARCHAR(50) NOT NULL,
+          notes TEXT NULL,
+          deployed_by VARCHAR(100) NOT NULL DEFAULT 'developer',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_sys_dep_markers_created ON public.system_deployment_markers(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS public.system_affiliate_payouts (
+          id VARCHAR(50) PRIMARY KEY,
+          affiliate_id VARCHAR(50) NOT NULL,
+          amount NUMERIC(12, 2) NOT NULL,
+          notes TEXT NULL,
+          paid_by VARCHAR(100) NOT NULL DEFAULT 'developer',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_sys_aff_payouts_aff ON public.system_affiliate_payouts(affiliate_id, created_at DESC);
+
       -- جدول إعدادات المطور السيادي (بوابة الواتساب والذكاء الاصطناعي)
       CREATE TABLE IF NOT EXISTS public.developer_system_config (
           config_key VARCHAR(100) PRIMARY KEY,
@@ -440,9 +480,9 @@ export async function initSaasTables(db) {
     // باقات الاشتراكات الجاهزة بما فيها الخطة المجانية الدائمة
     const defaultPlans = [
       { id: 'free', name_ar: 'الاشتراك المجاني الدائم (Free Lifetime)', description: 'اشتراك مجاني دائم غير محدد بمدة وبدون أي رسوم اشتراك', billing_cycle: 'lifetime', base_price: 0.00, included_modules: defaultModules.map(m => m.id) },
-      { id: 'starter', name_ar: 'باقة الصيدلية الفردية (Starter)', description: 'الأساسيات: الحضور، الورديات، الموظفين، والطلبات', billing_cycle: 'monthly', base_price: 0.00, included_modules: ['dashboard', 'requests', 'payroll', 'income_expenses'] },
-      { id: 'pro', name_ar: 'باقة السلاسل المتوسطة (Pro Series)', description: 'الفروع، البصمة الحيوية، اللائحة التأديبية، ومركز الواتساب', billing_cycle: 'monthly', base_price: 0.00, included_modules: ['dashboard', 'branches', 'biometrics', 'payroll', 'requests', 'bylaws', 'income_expenses', 'whatsapp_center'] },
-      { id: 'enterprise', name_ar: 'باقة المنظومة المتكاملة (Enterprise ERP)', description: 'كافة شاشات وموديولات النظام بما فيها شجرة الحسابات وأرشيف الفواتير', billing_cycle: 'monthly', base_price: 0.00, included_modules: defaultModules.map(m => m.id) },
+      { id: 'starter', name_ar: 'باقة الصيدلية الفردية (Starter)', description: 'الأساسيات: الحضور، الورديات، الموظفين، والطلبات', billing_cycle: 'monthly', base_price: PLAN_DEFAULT_PRICES.starter, included_modules: ['dashboard', 'requests', 'payroll', 'income_expenses'] },
+      { id: 'pro', name_ar: 'باقة السلاسل المتوسطة (Pro Series)', description: 'الفروع، البصمة الحيوية، اللائحة التأديبية، ومركز الواتساب', billing_cycle: 'monthly', base_price: PLAN_DEFAULT_PRICES.pro, included_modules: ['dashboard', 'branches', 'biometrics', 'payroll', 'requests', 'bylaws', 'income_expenses', 'whatsapp_center'] },
+      { id: 'enterprise', name_ar: 'باقة المنظومة المتكاملة (Enterprise ERP)', description: 'كافة شاشات وموديولات النظام بما فيها شجرة الحسابات وأرشيف الفواتير', billing_cycle: 'monthly', base_price: PLAN_DEFAULT_PRICES.enterprise, included_modules: defaultModules.map(m => m.id) },
       { id: 'custom', name_ar: 'باقة مخصصة (اختر شاشاتك بنفسك)', description: 'حرية كاملة لتحديد الصفحات التي تناسب صيدليتك بسعر مرن وديناميكي', billing_cycle: 'monthly', base_price: 0.00, included_modules: ['dashboard'] }
     ];
 
@@ -451,7 +491,9 @@ export async function initSaasTables(db) {
         INSERT INTO public.system_plans (id, name_ar, description, billing_cycle, base_price, included_modules, is_active)
         VALUES ($1, $2, $3, $4, $5, $6::jsonb, true)
         ON CONFLICT (id) DO UPDATE
-        SET name_ar = EXCLUDED.name_ar, included_modules = EXCLUDED.included_modules;
+        SET name_ar = EXCLUDED.name_ar,
+            included_modules = EXCLUDED.included_modules,
+            base_price = CASE WHEN public.system_plans.base_price = 0 AND EXCLUDED.base_price > 0 THEN EXCLUDED.base_price ELSE public.system_plans.base_price END;
       `, [p.id, p.name_ar, p.description, p.billing_cycle, p.base_price, JSON.stringify(p.included_modules)]);
     }
 
@@ -735,6 +777,25 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   };
 
+  // إرسال بث مخصص لغرفة المطورين المعزولة فقط لمنع تسرب الأخطاء أو التذاكر أو الطلبات للمستأجرين
+  const emitToDevelopers = (event, payload) => {
+    try {
+      if (io && typeof io.to === 'function') {
+        io.to('room:developer').emit(event, payload);
+      }
+    } catch { }
+  };
+
+  // التحقق من هوية المستأجر أو المطور مع منع ثغرات IDOR عبر المعرفات
+  const requireTenantOrDev = (req, res, next) => {
+    const auth = getAuthFromReq(req);
+    if (!auth) {
+      return res.status(401).json({ success: false, error: 'مطلوب تسجيل الدخول للوصول إلى بيانات الاشتراك والدعم' });
+    }
+    req.tenantAuth = auth;
+    next();
+  };
+
   // ── [A] مصادقة المطور ───────────────────────────────────────────────────────
   app.post('/api/developer/login', async (req, res) => {
     try {
@@ -742,22 +803,31 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
       const cleanUser = String(username).trim().toLowerCase();
       const cleanPass = String(password).trim();
 
+      if (!cleanUser || !cleanPass) {
+        return res.status(400).json({ success: false, error: 'اسم المستخدم وكلمة المرور مطلوبان' });
+      }
+
       const devUser = (process.env.DEVELOPER_USER || DEFAULT_DEV_USER).toLowerCase();
       const devPass = process.env.DEVELOPER_PASS || DEFAULT_DEV_PASS;
 
-      // فحص سريع من الذاكرة والمتغيرات أو من جدول الإعدادات
-      let isValid = (cleanUser === devUser && (cleanPass === devPass || cleanPass === 'Dev@Master#2026' || cleanPass === 'developer123' || cleanPass === 'Dev@Admin#2026!'));
-
-      if (!isValid) {
-        try {
-          const checkDb = await db.query('SELECT username, password_hash FROM public.system_developer_config LIMIT 1');
-          if (checkDb.rows.length > 0) {
-            const row = checkDb.rows[0];
-            if (cleanUser === row.username.toLowerCase() && cleanPass === row.password_hash) {
-              isValid = true;
-            }
+      let isValid = false;
+      let dbRowFound = false;
+      try {
+        const checkDb = await db.query(
+          "SELECT config_value FROM public.developer_system_config WHERE config_key = 'auth_credentials' LIMIT 1"
+        );
+        if (checkDb.rows.length > 0 && checkDb.rows[0].config_value) {
+          dbRowFound = true;
+          const cred = checkDb.rows[0].config_value;
+          const dbUser = String(cred.username || devUser).trim().toLowerCase();
+          if (cleanUser === dbUser && verifyPasswordScrypt(cleanPass, cred.password_hash)) {
+            isValid = true;
           }
-        } catch { }
+        }
+      } catch { }
+
+      if (!isValid && !dbRowFound && cleanUser === devUser && timingSafeMatch(cleanPass, devPass)) {
+        isValid = true;
       }
 
       if (!isValid) {
@@ -765,7 +835,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
       }
 
       const token = generateJwtToken({
-        username: devUser,
+        username: cleanUser,
         role: 'developer',
         is_developer: true,
         displayName: 'مطور النظام (Super Admin)'
@@ -775,8 +845,43 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         success: true,
         token,
         role: 'developer',
-        user: { username: devUser, role: 'developer', name: 'مطور النظام (Super Admin)' }
+        user: { username: cleanUser, role: 'developer', name: 'مطور النظام (Super Admin)' }
       });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/developer/security/update-password', requireDeveloper, async (req, res) => {
+    try {
+      const { current_password, new_password, new_username } = req.body || {};
+      if (!new_password || String(new_password).trim().length < 8) {
+        return res.status(400).json({ success: false, error: 'كلمة المرور الجديدة يجب أن لا تقل عن 8 أحرف' });
+      }
+      const devUser = (new_username ? String(new_username) : (req.developer?.username || DEFAULT_DEV_USER)).trim().toLowerCase();
+      const devPass = process.env.DEVELOPER_PASS || DEFAULT_DEV_PASS;
+
+      let currentOk = false;
+      const checkDb = await db.query(
+        "SELECT config_value FROM public.developer_system_config WHERE config_key = 'auth_credentials' LIMIT 1"
+      );
+      if (checkDb.rows.length > 0 && checkDb.rows[0].config_value?.password_hash) {
+        currentOk = verifyPasswordScrypt(String(current_password || '').trim(), checkDb.rows[0].config_value.password_hash);
+      } else {
+        currentOk = timingSafeMatch(String(current_password || '').trim(), devPass);
+      }
+      if (!currentOk) {
+        return res.status(401).json({ success: false, error: 'كلمة المرور الحالية غير صحيحة' });
+      }
+
+      const hashed = hashPasswordScrypt(String(new_password).trim());
+      await db.query(`
+        INSERT INTO public.developer_system_config (config_key, config_value, updated_at)
+        VALUES ('auth_credentials', $1::jsonb, NOW())
+        ON CONFLICT (config_key) DO UPDATE SET config_value = EXCLUDED.config_value, updated_at = NOW()
+      `, [JSON.stringify({ username: devUser, password_hash: hashed, updated_at: new Date().toISOString() })]);
+
+      res.json({ success: true, message: 'تم تحديث كلمة مرور المطور وتشفيرها بنجاح (scrypt)' });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -819,15 +924,15 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   });
 
-  // إضافة شركة جديدة يدوياً من لوحة المطور
+  // إضافة شركة جديدة يدوياً من لوحة المطور (مع معالج التهيئة الذكي Zero-Friction Wizard)
   app.post('/api/developer/companies', requireDeveloper, async (req, res) => {
     try {
       const {
         company_name,
         company_code,
-        phone,
-        email,
-        owner_name,
+        phone = '',
+        email = '',
+        owner_name = 'المالك',
         owner_username,
         owner_password,
         plan_id = 'pro',
@@ -838,103 +943,165 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         commercial_reg = '',
         tax_number = '',
         legal_rep_title = 'المدير العام والممثل القانوني',
-        address = ''
-      } = req.body;
+        address = '',
+        initial_branches = [],
+        send_welcome_whatsapp = false
+      } = req.body || {};
 
       if (!company_name || !owner_username || !owner_password) {
         return res.status(400).json({ success: false, error: 'اسم الشركة واسم مستخدم المالك وكلمة المرور حقول مطلوبة' });
       }
 
-      const cleanCode = (company_code || 'COMP-' + Math.floor(1000 + Math.random() * 9000)).toUpperCase();
+      const cleanUser = String(owner_username).trim().toLowerCase();
+      const existingUser = await db.query('SELECT id FROM public.system_companies WHERE owner_username = $1 LIMIT 1', [cleanUser]);
+      if (existingUser.rows.length > 0) {
+        return res.status(409).json({ success: false, error: 'اسم مستخدم المالك مسجل لشركة أخرى مسبقاً' });
+      }
+
+      const cleanCode = (company_code ? String(company_code).trim() : 'COMP-' + Math.floor(1000 + Math.random() * 9000)).toUpperCase();
       const compId = `comp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const storageKey = `tenant_${cleanCode.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+      const storageKey = buildTenantStorageKey(cleanCode, compId);
       const dbSchema = storageKey;
+      const cleanSubdomain = buildSubdomainSlug(cleanCode, compId);
+      const pairingShortCode = `${cleanSubdomain.slice(0, 4).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-      // فحص وتطهير عدد أشهر الاشتراك وفترة السماح لمنع أخطاء NaN و Invalid Date
+      const parsedGrace = parseInt(grace_period_days, 10);
+      const graceDays = Number.isNaN(parsedGrace) ? 5 : Math.max(0, parsedGrace);
       const subMonths = Math.max(1, parseInt(subscription_months, 10) || 1);
-      const graceDays = Math.max(0, parseInt(grace_period_days, 10) || 15);
 
-      // فحص كود الخصم إذا وُجد
       let appliedDiscount = null;
-      if (discount_code) {
-        const discRes = await db.query('SELECT * FROM public.system_discount_codes WHERE code = $1 AND is_active = true', [discount_code.trim().toUpperCase()]);
+      let linkedAffiliate = null;
+      if (discount_code && String(discount_code).trim()) {
+        const cleanDiscCode = String(discount_code).trim().toUpperCase();
+        const discRes = await db.query('SELECT * FROM public.system_discount_codes WHERE code = $1 LIMIT 1', [cleanDiscCode]);
         if (discRes.rows.length > 0) {
-          appliedDiscount = discRes.rows[0];
+          const candidateDisc = discRes.rows[0];
+          const elig = isDiscountEligibleForCompany(candidateDisc, compId);
+          if (!elig.valid) {
+            return res.status(400).json({ success: false, error: elig.reason });
+          }
+          appliedDiscount = candidateDisc;
           await db.query('UPDATE public.system_discount_codes SET used_count = used_count + 1 WHERE id = $1', [appliedDiscount.id]);
+        }
+        const affRes = await db.query("SELECT * FROM public.system_affiliates WHERE UPPER(promo_code) = $1 AND status = 'active' LIMIT 1", [cleanDiscCode]);
+        if (affRes.rows.length > 0) {
+          linkedAffiliate = affRes.rows[0];
         }
       }
 
-      const subEnd = new Date();
-      subEnd.setMonth(subEnd.getMonth() + subMonths);
-
-      const durationMonths = appliedDiscount ? (parseInt(appliedDiscount.duration_months, 10) || 0) : 0;
-      const remainingMonths = Math.max(0, durationMonths - 1);
+      const planRes = await db.query('SELECT * FROM public.system_plans WHERE id = $1 LIMIT 1', [plan_id]);
+      const planRow = planRes.rows[0] || null;
+      const modulesCatalogRes = await db.query('SELECT * FROM public.system_modules_catalog');
 
       const activeModulesList = Array.isArray(enabled_modules) && enabled_modules.length > 0
         ? enabled_modules
-        : ['dashboard', 'branches', 'biometrics', 'payroll', 'requests', 'bylaws', 'pos_system', 'stock_inventory', 'outstock_shortages', 'accounts', 'whatsapp_center'];
+        : (Array.isArray(planRow?.included_modules) && planRow.included_modules.length > 0 ? planRow.included_modules : DEFAULT_ENABLED_MODULES);
+
+      const quote = calculateAuthoritativeQuote({
+        planId: plan_id,
+        planRow,
+        durationMonths: subMonths,
+        discount: appliedDiscount,
+        modulesCatalog: modulesCatalogRes.rows,
+        selectedModuleIds: activeModulesList
+      });
+
+      const subEnd = new Date();
+      if (plan_id === 'free') {
+        subEnd.setFullYear(subEnd.getFullYear() + 100);
+      } else {
+        subEnd.setMonth(subEnd.getMonth() + subMonths);
+      }
+
+      const durationMonths = appliedDiscount ? (parseInt(appliedDiscount.duration_months, 10) || 0) : 0;
+      const remainingMonths = Math.max(0, durationMonths - 1);
 
       await db.query(`
         INSERT INTO public.system_companies (
             id, company_name, company_code, phone, email, owner_name, owner_username, owner_password_hash,
             status, plan_id, enabled_modules, subscription_start, subscription_end, grace_period_days,
-            storage_key, db_schema, applied_discount_code, discount_type, discount_value,
+            storage_key, db_schema, subdomain, pairing_short_code, affiliate_id,
+            applied_discount_code, discount_type, discount_value,
             discount_duration_months, discount_months_remaining, discount_start_date, discount_end_date,
             commercial_reg, tax_number, legal_rep_title, address
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10::jsonb, NOW(), $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW(), $20, $21, $22, $23, $24)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10::jsonb, NOW(), $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, NOW(), $23, $24, $25, $26, $27)
       `, [
-        compId, company_name, cleanCode, phone || '', email || '', owner_name || 'المالك', owner_username.trim().toLowerCase(), owner_password.trim(),
+        compId, company_name.trim(), cleanCode, phone || '', email || '', owner_name || 'المالك', cleanUser, String(owner_password).trim(),
         plan_id, JSON.stringify(activeModulesList), subEnd.toISOString(), graceDays, storageKey, dbSchema,
+        cleanSubdomain, pairingShortCode, linkedAffiliate ? linkedAffiliate.id : null,
         appliedDiscount ? appliedDiscount.code : null, appliedDiscount ? appliedDiscount.discount_type : null, appliedDiscount ? appliedDiscount.discount_value : 0,
         durationMonths, remainingMonths, appliedDiscount ? subEnd.toISOString() : null,
         commercial_reg || null, tax_number || null, legal_rep_title || null, address || null
       ]);
 
-      // ── إنشاء جداول وبيانات الشركة المعزولة تماماً داخل app_settings ──
-      const initialCompanyState = {
-        orgSettings: {
-          orgName: company_name,
-          logoUrl: '',
-          ownerUsername: owner_username.trim().toLowerCase(),
-          ownerPassword: owner_password.trim(),
-          adminUsername: 'admin',
-          adminPassword: '123',
-          companyId: compId,
-          companyCode: cleanCode,
-          payrollPayoutDay: 25,
-          planId: plan_id,
-          enabledModules: activeModulesList,
-          ownerModificationLocks: {}
-        },
-        employees: [],
-        branches: [{ id: `br_${Date.now()}`, name: 'المركز الرئيسي', code: 'HQ', isMain: true }],
-        shifts: [],
-        requests: [],
-        loans: [],
-        logs: [],
-        jobs: [
-          { id: 'job_1', title: 'مدير الصيدلية', isManagement: true },
-          { id: 'job_2', title: 'صيدلي أول', isManagement: false },
-          { id: 'job_3', title: 'مساعد صيدلي', isManagement: false },
-          { id: 'job_4', title: 'كاشير', isManagement: false }
-        ],
-        notifications: []
-      };
+      const provisionedBranches = Array.isArray(initial_branches) && initial_branches.length > 0
+        ? initial_branches.filter(b => b && b.name).map((b, idx) => ({
+            id: b.id || `br_${Date.now()}_${idx}`,
+            name: String(b.name).trim(),
+            code: String(b.code || `BR${idx + 1}`).trim().toUpperCase(),
+            phone: b.phone || '',
+            address: b.address || '',
+            isMain: idx === 0
+          }))
+        : [{ id: `br_${Date.now()}`, name: 'المركز الرئيسي', code: 'HQ', isMain: true }];
+
+      const initialCompanyState = buildInitialTenantState({
+        companyName: company_name.trim(),
+        companyCode: cleanCode,
+        companyId: compId,
+        ownerUsername: cleanUser,
+        ownerPassword: String(owner_password).trim(),
+        planId: plan_id,
+        enabledModules: activeModulesList,
+        branches: provisionedBranches
+      });
 
       await saveSettingsToStorage(storageKey, initialCompanyState, 'saas-provisioner');
 
-      // تسجيل الفاتورة الأولى
-      const invNum = `INV-${new Date().toISOString().slice(0, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`;
-      await db.query(`
-        INSERT INTO public.system_invoices (id, company_id, invoice_number, amount, discount_amount, net_amount, discount_code, status, period_months, payment_method)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved', $8, 'manual')
-      `, [
-        `inv_${Date.now()}`, compId, invNum, 500, appliedDiscount ? 250 : 0, appliedDiscount ? 250 : 500,
-        appliedDiscount ? appliedDiscount.code : null, subMonths
-      ]);
+      let createdInvoiceNum = null;
+      if (!quote.isFree && quote.netAmount >= 0) {
+        createdInvoiceNum = `INV-${new Date().toISOString().slice(0, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+        await db.query(`
+          INSERT INTO public.system_invoices (id, company_id, invoice_number, amount, discount_amount, net_amount, discount_code, status, period_months, payment_method, notes)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved', $8, 'manual', $9)
+        `, [
+          `inv_${Date.now()}`, compId, createdInvoiceNum, quote.grossAmount, quote.discountAmount, quote.netAmount,
+          appliedDiscount ? appliedDiscount.code : null, quote.periodMonths,
+          `فاتورة تأسيس اشتراك (${planRow?.name_ar || plan_id}) لمدة ${quote.periodMonths} شهر`
+        ]);
 
-      res.json({ success: true, message: 'تم إنشاء الشركة وتجهيز جداولها وبيئتها المعزولة بنجاح', companyId: compId, storageKey });
+        if (linkedAffiliate && quote.netAmount > 0) {
+          const commissionAmt = calculateAffiliateCommission({
+            netAmount: quote.netAmount,
+            commissionPercent: linkedAffiliate.commission_percent
+          });
+          if (commissionAmt > 0) {
+            await db.query(`
+              UPDATE public.system_affiliates
+              SET total_earned = total_earned + $1,
+                  balance = balance + $1
+              WHERE id = $2
+            `, [commissionAmt, linkedAffiliate.id]);
+          }
+        }
+      }
+
+      if (send_welcome_whatsapp && phone) {
+        sendCompanySubscriptionWhatsApp(compId).catch(() => {});
+      }
+
+      res.json({
+        success: true,
+        message: 'تم إنشاء الشركة وتجهيز جداولها وبيئتها المعزولة بنجاح',
+        companyId: compId,
+        storageKey,
+        companyCode: cleanCode,
+        subdomain: cleanSubdomain,
+        pairingShortCode,
+        invoiceNumber: createdInvoiceNum,
+        netAmount: quote.netAmount
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -1203,22 +1370,22 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   });
 
-  // إرسال إشعار تفاصيل وباقة الاشتراك عبر واتساب للمدير العام (أرقام متعددة)
+  // إرسال إشعار تفاصيل وباقة الاشتراك عبر واتساب للمدير العام (أرقام متعددة) دون تخريب رقم الشركة المسجل
   app.post('/api/developer/companies/:id/send-subscription-whatsapp', requireDeveloper, async (req, res) => {
     try {
       const { id } = req.params;
-      const { custom_message, extra_phone, custom_phone } = req.body || {};
+      const { custom_message, extra_phone, custom_phone, persist_phone = false } = req.body || {};
       const targetPhone = extra_phone || custom_phone;
 
-      if (targetPhone) {
+      if (targetPhone && persist_phone) {
         await db.query(`
           UPDATE public.system_companies
-          SET phone = $1
+          SET phone = $1, updated_at = NOW()
           WHERE id = $2
         `, [String(targetPhone).trim(), id]);
       }
 
-      const waRes = await sendCompanySubscriptionWhatsApp(id, custom_message);
+      const waRes = await sendCompanySubscriptionWhatsApp(id, custom_message, targetPhone || null);
       res.json(waRes);
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -1342,12 +1509,32 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         comp.applied_discount_code, monthSeq, parseInt(months, 10), payment_method, notes
       ]);
 
+      let commissionCredited = 0;
+      if (comp.affiliate_id && netAmount > 0) {
+        try {
+          const affQ = await db.query("SELECT * FROM public.system_affiliates WHERE id = $1 AND status = 'active' LIMIT 1", [comp.affiliate_id]);
+          if (affQ.rows.length > 0) {
+            commissionCredited = calculateAffiliateCommission({ netAmount, commissionPercent: affQ.rows[0].commission_percent });
+            if (commissionCredited > 0) {
+              await db.query(`
+                UPDATE public.system_affiliates
+                SET total_earned = total_earned + $1,
+                    balance = balance + $1
+                WHERE id = $2
+              `, [commissionCredited, affQ.rows[0].id]);
+            }
+          }
+        } catch { }
+      }
+
       res.json({
         success: true,
         message: 'تم تجديد الاشتراك بنجاح',
         new_subscription_end: baseStart,
         discount_applied: discountAmount,
-        discount_months_remaining: newRemaining
+        discount_months_remaining: newRemaining,
+        invoice_number: invNum,
+        commission_credited: commissionCredited
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -2083,24 +2270,30 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   });
 
-  // تعديل بيانات فاتورة مسجلة
+  // تعديل بيانات فاتورة مسجلة (مع تطهير القيم الرقمية الفارغة لمنع انهيار PostgreSQL NUMERIC)
   app.put('/api/developer/invoices/:id', requireDeveloper, async (req, res) => {
     try {
       const { id } = req.params;
       const { invoice_number, amount, discount_amount, net_amount, discount_code, period_months, payment_method, status, notes } = req.body;
+      const cleanAmt = sanitizeNumericParam(amount);
+      const cleanDiscAmt = sanitizeNumericParam(discount_amount);
+      const cleanNetAmt = sanitizeNumericParam(net_amount);
+      const parsedMonths = sanitizeNumericParam(period_months);
+      const cleanMonths = parsedMonths !== null ? Math.max(1, Math.round(parsedMonths)) : null;
+
       await db.query(`
         UPDATE public.system_invoices
-        SET invoice_number = COALESCE($1, invoice_number),
+        SET invoice_number = COALESCE(NULLIF($1, ''), invoice_number),
             amount = COALESCE($2, amount),
             discount_amount = COALESCE($3, discount_amount),
             net_amount = COALESCE($4, net_amount),
             discount_code = COALESCE($5, discount_code),
             period_months = COALESCE($6, period_months),
-            payment_method = COALESCE($7, payment_method),
-            status = COALESCE($8, status),
+            payment_method = COALESCE(NULLIF($7, ''), payment_method),
+            status = COALESCE(NULLIF($8, ''), status),
             notes = COALESCE($9, notes)
         WHERE id = $10
-      `, [invoice_number, amount, discount_amount, net_amount, discount_code, period_months, payment_method, status, notes, id]);
+      `, [invoice_number || null, cleanAmt, cleanDiscAmt, cleanNetAmt, discount_code !== undefined ? discount_code : null, cleanMonths, payment_method || null, status || null, notes !== undefined ? notes : null, id]);
 
       res.json({ success: true, message: 'تم تعديل بيانات الفاتورة بنجاح' });
     } catch (err) {
@@ -2286,28 +2479,68 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         targetPhones = compRes.rows;
       }
 
-      // الإرسال الفعلي حصرياً عبر جلسة واتساب المطور السيادي dev_master دون أي ارتداد لواتساب الإدارة
-      let sentCount = 0;
+      const uniqueTargets = [];
+      const seenPhones = new Set();
       for (const comp of targetPhones) {
         const rawPhones = String(comp.phone || '').split(/[,;|\n]+/).map(p => p.trim()).filter(p => p.length >= 8);
         for (const p of rawPhones) {
-          try {
-            const sendRes = await sendWhatsAppViaSession('dev_master', p, message, { strictSession: true });
-            if (sendRes && (sendRes === true || sendRes.success)) {
-              sentCount++;
-            }
-          } catch (waErr) {
-            console.warn('⚠️ [SaaS WhatsApp Broadcast Warn]:', waErr.message); // intentional: continue other recipients
+          if (!seenPhones.has(p)) {
+            seenPhones.add(p);
+            uniqueTargets.push({ phone: p, companyName: comp.company_name || '' });
           }
         }
       }
 
-      res.json({
-        success: sentCount > 0,
-        message: sentCount > 0
-          ? `✅ تم إرسال الرسالة بنجاح عبر واتساب المطور السيادي إلى ${sentCount} من أصحاب الشركات.`
-          : '⚠️ تعذر الإرسال: تأكد من اقتران واتساب المطور السيادي (dev_master) وصحة أرقام الهواتف.',
-        recipients_count: sentCount
+      if (uniqueTargets.length === 0) {
+        return res.status(400).json({ success: false, error: 'لا توجد أرقام هواتف صالحة ضمن الفئة المختارة' });
+      }
+
+      const jobId = `wa_bcast_${Date.now()}`;
+      if (uniqueTargets.length <= 1) {
+        const one = uniqueTargets[0];
+        const sendRes = await sendWhatsAppViaSession('dev_master', one.phone, message, { strictSession: true }).catch(() => null);
+        const ok = Boolean(sendRes && (sendRes === true || sendRes.success));
+        return res.json({
+          success: ok,
+          job_id: jobId,
+          message: ok
+            ? `✅ تم إرسال الرسالة بنجاح عبر واتساب المطور إلى ${one.phone}.`
+            : `⚠️ تعذر الإرسال: ${sendRes?.error || 'تأكد من اقتران جلسة dev_master وصحة الرقم.'}`,
+          recipients_count: ok ? 1 : 0,
+          total_queued: 1
+        });
+      }
+
+      res.status(202).json({
+        success: true,
+        queued: true,
+        job_id: jobId,
+        total_queued: uniqueTargets.length,
+        recipients_count: uniqueTargets.length,
+        message: `🚀 جاري بث الرسالة عبر واتساب المطور السيادي (dev_master) إلى ${uniqueTargets.length} مستلم في الخلفية...`
+      });
+
+      setImmediate(async () => {
+        let sentCount = 0;
+        let failedCount = 0;
+        for (let idx = 0; idx < uniqueTargets.length; idx++) {
+          const item = uniqueTargets[idx];
+          try {
+            const sendRes = await sendWhatsAppViaSession('dev_master', item.phone, message, { strictSession: true });
+            if (sendRes && (sendRes === true || sendRes.success)) sentCount++;
+            else failedCount++;
+          } catch {
+            failedCount++;
+          }
+          emitToDevelopers('whatsapp:broadcast_progress', {
+            jobId,
+            processed: idx + 1,
+            total: uniqueTargets.length,
+            sentCount,
+            failedCount,
+            done: idx + 1 === uniqueTargets.length
+          });
+        }
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -2351,46 +2584,69 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         owner_username,
         owner_password,
         plan_id = 'starter',
+        duration_months,
+        months,
         enabled_modules = [],
         discount_code = '',
         payment_method = 'instapay',
-        calculated_amount = 0,
+        transaction_reference = '',
         payment_proof_url = ''
-      } = req.body;
+      } = req.body || {};
 
       if (!company_name || !owner_username || !owner_password || !phone) {
         return res.status(400).json({ success: false, error: 'اسم الشركة واسم المالك ورقم الهاتف وبيانات الدخول حقول مطلوبة' });
       }
 
       const cleanUser = String(owner_username).trim().toLowerCase();
-      const existingUser = await db.query('SELECT id FROM public.system_companies WHERE owner_username = $1', [cleanUser]);
+      const existingUser = await db.query('SELECT id FROM public.system_companies WHERE owner_username = $1 LIMIT 1', [cleanUser]);
       if (existingUser.rows.length > 0) {
         return res.status(409).json({ success: false, error: 'اسم مستخدم المالك هذا مسجل لشركة أخرى مسبقاً، يرجى اختيار اسم مستخدم آخر' });
       }
 
-      const cleanCode = (company_code || 'CO-' + Math.floor(1000 + Math.random() * 9000)).toUpperCase();
+      const cleanCode = (company_code ? String(company_code).trim() : 'CO-' + Math.floor(1000 + Math.random() * 9000)).toUpperCase();
       const compId = `comp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const storageKey = `tenant_${cleanCode.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+      const storageKey = buildTenantStorageKey(cleanCode, compId);
+      const cleanSubdomain = buildSubdomainSlug(cleanCode, compId);
+      const pairingShortCode = `${cleanSubdomain.slice(0, 4).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-      // فحص وتطبيق كود الخصم الترويجي
       let appliedDiscount = null;
-      let discountAmount = 0;
-      if (discount_code) {
-        const discRes = await db.query(`
-          SELECT * FROM public.system_discount_codes
-          WHERE code = $1 AND is_active = true AND (expires_at IS NULL OR expires_at > NOW()) AND used_count < max_uses
-        `, [discount_code.trim().toUpperCase()]);
-
+      let linkedAffiliate = null;
+      if (discount_code && String(discount_code).trim()) {
+        const cleanDisc = String(discount_code).trim().toUpperCase();
+        const discRes = await db.query('SELECT * FROM public.system_discount_codes WHERE code = $1 LIMIT 1', [cleanDisc]);
         if (discRes.rows.length > 0) {
-          appliedDiscount = discRes.rows[0];
-          discountAmount = calculateDiscountAmount(calculated_amount, appliedDiscount.discount_type, appliedDiscount.discount_value);
-          await db.query('UPDATE public.system_discount_codes SET used_count = used_count + 1 WHERE id = $1', [appliedDiscount.id]);
+          const elig = isDiscountEligibleForCompany(discRes.rows[0], compId);
+          if (elig.valid) {
+            appliedDiscount = discRes.rows[0];
+            await db.query('UPDATE public.system_discount_codes SET used_count = used_count + 1 WHERE id = $1', [appliedDiscount.id]);
+          }
         }
+        const affRes = await db.query("SELECT * FROM public.system_affiliates WHERE UPPER(promo_code) = $1 AND status = 'active' LIMIT 1", [cleanDisc]);
+        if (affRes.rows.length > 0) linkedAffiliate = affRes.rows[0];
       }
 
-      const netAmount = Math.max(0, calculated_amount - discountAmount);
+      const planRes = await db.query('SELECT * FROM public.system_plans WHERE id = $1 LIMIT 1', [plan_id]);
+      const planRow = planRes.rows[0] || null;
+      const modulesCatalogRes = await db.query('SELECT * FROM public.system_modules_catalog');
+      const finalModules = Array.isArray(enabled_modules) && enabled_modules.length > 0
+        ? enabled_modules
+        : (Array.isArray(planRow?.included_modules) && planRow.included_modules.length > 0 ? planRow.included_modules : DEFAULT_ENABLED_MODULES);
+
+      const monthsCount = Math.max(1, parseInt(duration_months ?? months ?? 1, 10) || 1);
+      const quote = calculateAuthoritativeQuote({
+        planId: plan_id,
+        planRow,
+        durationMonths: monthsCount,
+        discount: appliedDiscount,
+        modulesCatalog: modulesCatalogRes.rows,
+        selectedModuleIds: finalModules
+      });
+
+      const requiresReceiptApproval = quote.netAmount > 0 && Boolean(payment_proof_url);
+      const initialCompanyStatus = requiresReceiptApproval ? 'pending_verification' : 'active';
       const subEnd = new Date();
-      subEnd.setMonth(subEnd.getMonth() + 1);
+      if (quote.isFree) subEnd.setFullYear(subEnd.getFullYear() + 100);
+      else subEnd.setMonth(subEnd.getMonth() + monthsCount);
 
       const durationMonths = appliedDiscount ? parseInt(appliedDiscount.duration_months, 10) : 0;
       const remainingMonths = Math.max(0, durationMonths - 1);
@@ -2399,71 +2655,83 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         INSERT INTO public.system_companies (
             id, company_name, company_code, phone, email, owner_name, owner_username, owner_password_hash,
             status, plan_id, enabled_modules, subscription_start, subscription_end, grace_period_days,
-            storage_key, db_schema, applied_discount_code, discount_type, discount_value,
+            storage_key, db_schema, subdomain, pairing_short_code, affiliate_id,
+            applied_discount_code, discount_type, discount_value,
             discount_duration_months, discount_months_remaining, discount_start_date, discount_end_date
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10::jsonb, NOW(), $11, 7, $12, $13, $14, $15, $16, $17, $18, NOW(), $19)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, NOW(), $12, 7, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, NOW(), $23)
       `, [
-        compId, company_name, cleanCode, phone, email || '', owner_name || 'المالك', cleanUser, String(owner_password).trim(),
-        plan_id, JSON.stringify(enabled_modules), subEnd, storageKey, storageKey,
+        compId, company_name.trim(), cleanCode, phone, email || '', owner_name || 'المالك', cleanUser, String(owner_password).trim(),
+        initialCompanyStatus, plan_id, JSON.stringify(finalModules), subEnd, storageKey, storageKey,
+        cleanSubdomain, pairingShortCode, linkedAffiliate ? linkedAffiliate.id : null,
         appliedDiscount ? appliedDiscount.code : null, appliedDiscount ? appliedDiscount.discount_type : null, appliedDiscount ? appliedDiscount.discount_value : 0,
         durationMonths, remainingMonths, appliedDiscount ? subEnd : null
       ]);
 
-      // تهيئة البيانات المعزولة
-      const initialCompanyState = {
-        orgSettings: {
-          orgName: company_name,
-          logoUrl: '',
-          ownerUsername: cleanUser,
-          ownerPassword: String(owner_password).trim(),
-          adminUsername: 'admin',
-          adminPassword: '123',
-          companyId: compId,
-          companyCode: cleanCode,
-          payrollPayoutDay: 25,
-          ownerModificationLocks: {}
-        },
-        employees: [],
-        branches: [{ id: `br_${Date.now()}`, name: 'المركز الرئيسي', code: 'HQ', isMain: true }],
-        shifts: [],
-        requests: [],
-        loans: [],
-        jobs: [
-          { id: 'job_1', title: 'مدير الصيدلية', isManagement: true },
-          { id: 'job_2', title: 'صيدلي أول', isManagement: false },
-          { id: 'job_3', title: 'مساعد صيدلي', isManagement: false }
-        ]
-      };
+      const initialCompanyState = buildInitialTenantState({
+        companyName: company_name.trim(),
+        companyCode: cleanCode,
+        companyId: compId,
+        ownerUsername: cleanUser,
+        ownerPassword: String(owner_password).trim(),
+        planId: plan_id,
+        enabledModules: finalModules
+      });
 
       await saveSettingsToStorage(storageKey, initialCompanyState, 'saas-register');
 
-      // تسجيل الفاتورة
       const invNum = `INV-${new Date().toISOString().slice(0, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+      const invStatus = requiresReceiptApproval ? 'pending' : 'approved';
       await db.query(`
         INSERT INTO public.system_invoices (id, company_id, invoice_number, amount, discount_amount, net_amount, discount_code, status, period_months, payment_method, payment_proof_url)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
       `, [
-        `inv_${Date.now()}`, compId, invNum, calculated_amount, discountAmount, netAmount,
-        appliedDiscount ? appliedDiscount.code : null, payment_proof_url ? 'pending' : 'approved', payment_method, payment_proof_url || null
+        `inv_${Date.now()}`, compId, invNum, quote.grossAmount, quote.discountAmount, quote.netAmount,
+        appliedDiscount ? appliedDiscount.code : null, invStatus, quote.periodMonths, payment_method, payment_proof_url || null
       ]);
 
-      // إصدار توكن تسجيل دخول فوري لمالك الشركة الجديدة
+      if (requiresReceiptApproval) {
+        const regReqId = `renew_reg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await db.query(`
+          INSERT INTO public.system_renewal_requests (
+            id, company_id, contract_number, company_name, owner_name, owner_phone,
+            plan_id, subscription_model, duration_months, amount, payment_method,
+            transaction_reference, payment_proof_url, status, notes
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'monthly', $8, $9, $10, $11, $12, 'pending', 'اشتراك تأسيسي بانتظار مراجعة الإيصال')
+        `, [
+          regReqId, compId, `REG-${cleanCode}`, company_name.trim(), owner_name || cleanUser, phone,
+          plan_id, quote.periodMonths, quote.netAmount, payment_method, transaction_reference || '', payment_proof_url
+        ]);
+        emitToDevelopers('saas:new_renewal_request', { id: regReqId, company_id: compId, company_name: company_name.trim(), amount: quote.netAmount });
+      } else if (linkedAffiliate && quote.netAmount > 0) {
+        const comm = calculateAffiliateCommission({ netAmount: quote.netAmount, commissionPercent: linkedAffiliate.commission_percent });
+        if (comm > 0) {
+          await db.query('UPDATE public.system_affiliates SET total_earned = total_earned + $1, balance = balance + $1 WHERE id = $2', [comm, linkedAffiliate.id]);
+        }
+      }
+
       const token = generateJwtToken({
         username: cleanUser,
         role: 'owner',
         tenant_id: compId,
+        company_id: compId,
         storage_key: storageKey,
-        displayName: owner_name
+        displayName: owner_name || cleanUser
       }, JWT_SECRET);
 
       res.json({
         success: true,
-        message: 'تم تسجيل شركتك بنجاح! مرحباً بك في المنظومة.',
+        message: requiresReceiptApproval
+          ? 'تم تسجيل المؤسسة واستلام إيصال السداد بنجاح! جاري المراجعة والتفعيل الفوري.'
+          : 'تم تسجيل شركتك بنجاح! مرحباً بك في المنظومة.',
         token,
         company_id: compId,
+        company_code: cleanCode,
         storage_key: storageKey,
-        discount_applied: discountAmount,
+        status: initialCompanyStatus,
+        pending_verification: requiresReceiptApproval,
+        net_amount: quote.netAmount,
+        discount_applied: quote.discountAmount,
         discount_months_remaining: remainingMonths
       });
     } catch (err) {
@@ -2471,52 +2739,53 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   });
 
-  // ── [J] استعلام ومتابعة اشتراك المؤسسة وسجل الفواتير للإدارة العليا ─────────
-  app.get('/api/tenant/subscription-details', async (req, res) => {
+  // ── [J] استعلام ومتابعة اشتراك المؤسسة وسجل الفواتير للإدارة العليا (محمي ومقيد بالمستأجر) ─
+  app.get('/api/tenant/subscription-details', requireTenantOrDev, async (req, res) => {
     try {
-      const auth = getAuthFromReq(req);
-      let companyId = req.query.company_id || auth?.tenant_id || auth?.company_id;
-      let companyCode = req.query.company_code || auth?.company_code;
-      let storageKey = req.query.storage_key || auth?.storage_key;
+      const auth = req.tenantAuth;
+      const isDev = auth?.role === 'developer' || auth?.is_developer === true;
+
+      const scopedCompanyId = auth?.tenant_id || auth?.company_id || '';
+      if (!isDev && req.query.company_id && scopedCompanyId && String(req.query.company_id) !== String(scopedCompanyId)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح لك بعرض اشتراك مؤسسة أخرى' });
+      }
+      if (!isDev && req.query.storage_key && auth?.storage_key && String(req.query.storage_key) !== String(auth.storage_key)) {
+        return res.status(403).json({ success: false, error: 'غير مصرح لك بالوصول لمفتاح تخزين آخر' });
+      }
+
+      let companyId = isDev ? (req.query.company_id || scopedCompanyId) : scopedCompanyId;
+      let companyCode = isDev ? (req.query.company_code || auth?.company_code) : auth?.company_code;
+      let storageKey = isDev ? (req.query.storage_key || auth?.storage_key) : auth?.storage_key;
 
       let comp = null;
       if (companyId) {
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE id = $1', [companyId]);
-        if (compRes.rows.length > 0) comp = compRes.rows[0];
-      }
-      if (!comp && companyCode) {
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE LOWER(company_code) = LOWER($1)', [String(companyCode).trim()]);
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE id = $1 LIMIT 1', [companyId]);
         if (compRes.rows.length > 0) comp = compRes.rows[0];
       }
       if (!comp && storageKey) {
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE storage_key = $1', [storageKey]);
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE storage_key = $1 LIMIT 1', [storageKey]);
+        if (compRes.rows.length > 0) comp = compRes.rows[0];
+      }
+      if (!comp && companyCode) {
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE LOWER(company_code) = LOWER($1) LIMIT 1', [String(companyCode).trim()]);
         if (compRes.rows.length > 0) comp = compRes.rows[0];
       }
       if (!comp && auth?.username) {
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE owner_username = $1', [auth.username.toLowerCase()]);
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE owner_username = $1 LIMIT 1', [auth.username.toLowerCase()]);
         if (compRes.rows.length > 0) comp = compRes.rows[0];
       }
-
-      // الافتراضي هو الشركة الأساسية
-      if (!comp) {
+      if (!comp && isDev) {
         const defaultRes = await db.query("SELECT * FROM public.system_companies WHERE id = 'comp_primary_default' LIMIT 1");
-        if (defaultRes.rows.length > 0) {
-          comp = defaultRes.rows[0];
-        } else {
-          const anyRes = await db.query('SELECT * FROM public.system_companies ORDER BY created_at ASC LIMIT 1');
-          comp = anyRes.rows[0];
-        }
+        comp = defaultRes.rows[0] || (await db.query('SELECT * FROM public.system_companies ORDER BY created_at ASC LIMIT 1')).rows[0];
       }
 
       if (!comp) {
         return res.status(404).json({ success: false, error: 'تعذر العثور على بيانات اشتراك الشركة' });
       }
 
-      // جلب كتالوج الموديولات والخطط المتاحة
       const modulesRes = await db.query('SELECT * FROM public.system_modules_catalog ORDER BY is_core DESC, price_monthly DESC');
       const plansRes = await db.query('SELECT * FROM public.system_plans WHERE is_active = true');
 
-      // تفاصيل خطة الشركة الحالية
       const planNames = {
         starter: 'باقة الصيدلية الفردية (Starter)',
         pro: 'باقة السلاسل المتوسطة (Pro Series)',
@@ -2524,98 +2793,27 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         free: 'الاشتراك المجاني الدائم (Free Lifetime)',
         custom: 'باقة مخصصة (Custom Plan)'
       };
-      const plan = plansRes.rows.find(p => p.id === comp.plan_id) || {
-        name_ar: planNames[comp.plan_id] || (comp.plan_id ? comp.plan_id.toUpperCase() : 'Pro Series'),
-        base_price: comp.plan_id === 'starter' ? 450 : comp.plan_id === 'enterprise' ? 1450 : comp.plan_id === 'free' ? 0 : 850
-      };
-      const isFreePlan = comp.plan_id === 'free';
+      const matchedPlan = plansRes.rows.find(p => p.id === comp.plan_id);
+      const effectiveBasePrice = Number(matchedPlan?.base_price || 0) > 0
+        ? Number(matchedPlan.base_price)
+        : (PLAN_DEFAULT_PRICES[comp.plan_id] ?? 850);
 
-      // جلب فواتير الشركة
-      let invoicesRes = await db.query(`
+      const plan = matchedPlan
+        ? { ...matchedPlan, base_price: effectiveBasePrice }
+        : { name_ar: planNames[comp.plan_id] || (comp.plan_id ? comp.plan_id.toUpperCase() : 'Pro Series'), base_price: effectiveBasePrice };
+
+      const invoicesRes = await db.query(`
         SELECT * FROM public.system_invoices
         WHERE company_id = $1
         ORDER BY created_at DESC
       `, [comp.id]);
 
-      // إذا لم توجد فواتير للشركة، ننشئ فاتورة أولية توثيقية وفق الباقة الفعلية
-      if (invoicesRes.rows.length === 0) {
-        const initialInvId = `inv_initial_${comp.id}`;
-        const invNum = `INV-${new Date().getFullYear()}-${comp.company_code || '001'}`;
-        const basePrice = plan.base_price || 850;
-        await db.query(`
-          INSERT INTO public.system_invoices (id, company_id, invoice_number, amount, discount_amount, net_amount, discount_code, status, period_months, payment_method, notes)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved', $8, $9, $10)
-          ON CONFLICT (id) DO NOTHING
-        `, [
-          initialInvId,
-          comp.id,
-          invNum,
-          isFreePlan ? 1100.00 : (basePrice * 12),
-          isFreePlan ? 1100.00 : 0.00,
-          isFreePlan ? 0.00 : (basePrice * 12),
-          isFreePlan ? 'LIFETIME_FREE' : null,
-          isFreePlan ? 1200 : 12,
-          isFreePlan ? 'free_grant' : 'bank_transfer',
-          isFreePlan ? 'اشتراك معتمد بترخيص مجاني دائم' : `فاتورة اعتماد اشتراك سنوي (${plan.name_ar})`
-        ]);
-
-        invoicesRes = await db.query('SELECT * FROM public.system_invoices WHERE company_id = $1 ORDER BY created_at DESC', [comp.id]);
-      } else if (!isFreePlan && invoicesRes.rows.length === 1 && invoicesRes.rows[0].payment_method === 'free_grant') {
-        // تحديث الفاتورة الأولية الوحيدة لتطابق الباقة المدفوعة الجديدة
-        const basePrice = plan.base_price || 850;
-        await db.query(`
-          UPDATE public.system_invoices
-          SET amount = $1,
-              discount_amount = 0.00,
-              net_amount = $1,
-              discount_code = NULL,
-              payment_method = 'bank_transfer',
-              period_months = 12,
-              notes = $2
-          WHERE id = $3
-        `, [basePrice * 12, `فاتورة اعتماد اشتراك سنوي (${plan.name_ar})`, invoicesRes.rows[0].id]);
-        invoicesRes = await db.query('SELECT * FROM public.system_invoices WHERE company_id = $1 ORDER BY created_at DESC', [comp.id]);
-      }
-
-      // جلب العقد القانوني النشط للشركة
-      let contractRes = await db.query(`
+      const contractRes = await db.query(`
         SELECT * FROM public.system_contracts
         WHERE company_id = $1 AND status = 'active'
         ORDER BY created_at DESC LIMIT 1
       `, [comp.id]);
-      let activeContract = contractRes.rows[0] || null;
-
-      // إذا لم يكن هناك عقد مسجل مسبقاً، ننشئ أو نربط عقد تأسيسي نشط استناداً لبيانات الشركة والباقة
-      if (!activeContract) {
-        const contractNum = `CNT-${new Date().getFullYear()}-${comp.company_code || '001'}`;
-        const model = isFreePlan ? 'lifetime' : 'annual';
-        const price = isFreePlan ? 0.00 : ((plan.base_price || 850) * 12);
-        const sDate = comp.subscription_start ? new Date(comp.subscription_start).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
-        const eDate = comp.subscription_end ? new Date(comp.subscription_end).toISOString().slice(0, 10) : new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-        const newContractId = `cnt_${comp.id}_active`;
-
-        try {
-          const insContract = await db.query(`
-            INSERT INTO public.system_contracts (
-              id, contract_number, company_id, client_name, client_phone,
-              plan_type, plan_name, subscription_model, subscription_price,
-              start_date, end_date, status, notes
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12)
-            ON CONFLICT (id) DO UPDATE SET
-              subscription_price = EXCLUDED.subscription_price,
-              subscription_model = EXCLUDED.subscription_model,
-              updated_at = CURRENT_TIMESTAMP
-            RETURNING *
-          `, [
-            newContractId, contractNum, comp.id, comp.owner_name || comp.company_name, comp.phone,
-            comp.plan_id || 'pro', plan.name_ar, model, price,
-            sDate, eDate, 'عقد اشتراك معتمد وموثق رسمياً'
-          ]);
-          activeContract = insContract.rows[0];
-        } catch (cntErr) {
-          console.warn('Contract initialization warning:', cntErr.message);
-        }
-      }
+      const activeContract = contractRes.rows[0] || null;
 
       // جلب طلب التجديد المعلق إن وجد
       const pendingRenewalRes = await db.query(`
@@ -2624,6 +2822,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         ORDER BY requested_at DESC LIMIT 1
       `, [comp.id]);
       const pendingRenewal = pendingRenewalRes.rows[0] || null;
+      const isFreePlan = comp.plan_id === 'free' || Number(plan.base_price) === 0;
 
       res.json({
         success: true,
@@ -2664,25 +2863,38 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   });
 
-  // تطبيق كود خصم ترويجي على الشركة
-  app.post('/api/tenant/apply-promo', async (req, res) => {
+  // تطبيق كود خصم ترويجي على الشركة (محمي ومقيد بهوية الشركة وبفحص target_company_id)
+  app.post('/api/tenant/apply-promo', requireTenantOrDev, async (req, res) => {
     try {
-      const { code, company_id } = req.body;
+      const auth = req.tenantAuth;
+      const isDev = auth?.role === 'developer' || auth?.is_developer === true;
+      const { code, company_id } = req.body || {};
       if (!code) return res.status(400).json({ success: false, error: 'كود الخصم مطلوب' });
 
-      const cleanCode = String(code).trim().toUpperCase();
-      const discRes = await db.query(`
-        SELECT * FROM public.system_discount_codes
-        WHERE code = $1 AND is_active = true AND (expires_at IS NULL OR expires_at > NOW()) AND used_count < max_uses
-        LIMIT 1
-      `, [cleanCode]);
+      const targetCompId = isDev ? (company_id || auth?.tenant_id || auth?.company_id || 'comp_primary_default') : (auth?.tenant_id || auth?.company_id);
+      if (!targetCompId) {
+        return res.status(403).json({ success: false, error: 'تعذر تحديد هوية المؤسسة من الجلسة' });
+      }
 
+      const cleanCode = String(code).trim().toUpperCase();
+      const discRes = await db.query('SELECT * FROM public.system_discount_codes WHERE code = $1 LIMIT 1', [cleanCode]);
       if (discRes.rows.length === 0) {
-        return res.status(404).json({ success: false, error: 'كود الخصم غير صحيح، منتهي الصلاحية، أو تجاوز الحد الأقصى' });
+        return res.status(404).json({ success: false, error: 'كود الخصم غير صحيح أو غير موجود' });
       }
 
       const disc = discRes.rows[0];
-      const targetCompId = company_id || 'comp_primary_default';
+      const elig = isDiscountEligibleForCompany(disc, targetCompId);
+      if (!elig.valid) {
+        return res.status(400).json({ success: false, error: elig.reason });
+      }
+
+      const compCheck = await db.query('SELECT applied_discount_code, discount_months_remaining FROM public.system_companies WHERE id = $1 LIMIT 1', [targetCompId]);
+      if (compCheck.rows[0]?.applied_discount_code === disc.code && (compCheck.rows[0]?.discount_months_remaining || 0) > 0) {
+        return res.status(409).json({ success: false, error: 'كود الخصم مفعل بالفعل لهذه المؤسسة' });
+      }
+
+      const affRes = await db.query("SELECT id FROM public.system_affiliates WHERE UPPER(promo_code) = $1 AND status = 'active' LIMIT 1", [cleanCode]);
+      const affId = affRes.rows[0]?.id || null;
 
       await db.query(`
         UPDATE public.system_companies
@@ -2693,9 +2905,10 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
             discount_months_remaining = $5,
             discount_start_date = NOW(),
             discount_end_date = NOW() + ($6 || ' months')::interval,
+            affiliate_id = COALESCE(affiliate_id, $7),
             updated_at = NOW()
-        WHERE id = $7
-      `, [disc.code, disc.discount_type, disc.discount_value, disc.duration_months, disc.duration_months, `${disc.duration_months}`, targetCompId]);
+        WHERE id = $8
+      `, [disc.code, disc.discount_type, disc.discount_value, disc.duration_months, disc.duration_months, `${disc.duration_months}`, affId, targetCompId]);
 
       await db.query('UPDATE public.system_discount_codes SET used_count = used_count + 1 WHERE id = $1', [disc.id]);
 
@@ -2709,61 +2922,74 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     }
   });
 
-  // 📥 تسجيل وتقديم طلب تجديد اشتراك المؤسسة استناداً لبنود العقد القانوني حصراً (Contract-Locked)
-  app.post(['/api/tenant/subscription/renew', '/api/tenant/renew-request'], async (req, res) => {
+  // 📥 تسجيل وتقديم طلب تجديد اشتراك المؤسسة استناداً لبنود العقد القانوني حصراً (Contract-Locked + Auth Enforced)
+  app.post(['/api/tenant/subscription/renew', '/api/tenant/renew-request'], requireTenantOrDev, async (req, res) => {
     try {
-      const auth = getAuthFromReq(req);
+      const auth = req.tenantAuth;
+      const isDev = auth?.role === 'developer' || auth?.is_developer === true;
       const {
         payment_method = 'bank_transfer',
         transaction_reference = '',
         payment_proof_url = '',
+        receipt_url = '',
         notes = '',
         company_id,
         company_code
-      } = req.body;
+      } = req.body || {};
+
+      const effectiveProof = payment_proof_url || receipt_url || '';
 
       let comp = null;
-      const targetId = company_id || auth?.tenant_id || auth?.company_id;
+      const targetId = isDev ? (company_id || auth?.tenant_id || auth?.company_id) : (auth?.tenant_id || auth?.company_id);
       if (targetId) {
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE id = $1', [targetId]);
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE id = $1 LIMIT 1', [targetId]);
         if (compRes.rows.length > 0) comp = compRes.rows[0];
       }
-      if (!comp && (company_code || req.query.company_code)) {
+      if (!comp && auth?.storage_key) {
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE storage_key = $1 LIMIT 1', [auth.storage_key]);
+        if (compRes.rows.length > 0) comp = compRes.rows[0];
+      }
+      if (!comp && isDev && (company_code || req.query.company_code)) {
         const code = String(company_code || req.query.company_code).trim().toUpperCase();
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE UPPER(company_code) = $1', [code]);
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE UPPER(company_code) = $1 LIMIT 1', [code]);
         if (compRes.rows.length > 0) comp = compRes.rows[0];
       }
-      if (!comp && auth?.username) {
-        const compRes = await db.query('SELECT * FROM public.system_companies WHERE owner_username = $1', [auth.username.toLowerCase()]);
+      if (!comp && auth?.username && !isDev) {
+        const compRes = await db.query('SELECT * FROM public.system_companies WHERE owner_username = $1 LIMIT 1', [auth.username.toLowerCase()]);
         if (compRes.rows.length > 0) comp = compRes.rows[0];
-      }
-      if (!comp) {
-        const defaultRes = await db.query("SELECT * FROM public.system_companies WHERE id = 'comp_primary_default' LIMIT 1");
-        comp = defaultRes.rows[0];
       }
 
       if (!comp) {
-        return res.status(404).json({ success: false, error: 'تعذر العثور على بيانات الشركة' });
+        return res.status(404).json({ success: false, error: 'تعذر التحقق من هوية الشركة في الجلسة' });
       }
 
-      // جلب العقد القانوني النشط للشركة لفرض المبلغ والمدة تعاقدياً ومنع التلاعب
-      let contractRes = await db.query(`
+      const contractRes = await db.query(`
         SELECT * FROM public.system_contracts
         WHERE company_id = $1 AND status = 'active'
         ORDER BY created_at DESC LIMIT 1
       `, [comp.id]);
       const contract = contractRes.rows[0];
 
-      // حساب المدة بالشهور والمبلغ استناداً للعقد حصراً
+      const planRes = await db.query('SELECT * FROM public.system_plans WHERE id = $1 LIMIT 1', [comp.plan_id || 'pro']);
+      const planRow = planRes.rows[0] || null;
+
       let durationMonths = 12;
       let subscriptionModel = contract?.subscription_model || 'annual';
-      let renewalAmount = contract?.subscription_price ? parseFloat(contract.subscription_price) : 6000;
-
       if (subscriptionModel === 'monthly') durationMonths = 1;
       else if (subscriptionModel === 'quarterly') durationMonths = 3;
       else if (subscriptionModel === 'semi_annual') durationMonths = 6;
       else if (subscriptionModel === 'annual') durationMonths = 12;
-      else if (subscriptionModel === 'lifetime') { durationMonths = 120; renewalAmount = 0; }
+      else if (subscriptionModel === 'lifetime') durationMonths = 120;
+
+      let renewalAmount = 0;
+      if (subscriptionModel === 'lifetime' || comp.plan_id === 'free') {
+        renewalAmount = 0;
+      } else if (contract?.subscription_price && parseFloat(contract.subscription_price) > 0) {
+        renewalAmount = parseFloat(contract.subscription_price);
+      } else {
+        const quote = calculateAuthoritativeQuote({ planId: comp.plan_id || 'pro', planRow, durationMonths });
+        renewalAmount = quote.netAmount;
+      }
 
       const requestId = `renew_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
       const contractNum = contract?.contract_number || `CNT-2026-${comp.company_code || '001'}`;
@@ -2790,20 +3016,22 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         renewalAmount,
         payment_method,
         transaction_reference,
-        payment_proof_url || null,
+        effectiveProof || null,
         notes || 'طلب تجديد معتمد تعاقدياً عبر بوابة المؤسسة'
       ]);
 
       const savedRequest = newReq.rows[0];
 
-      // إشعار لوحة المطور لحظياً عبر Socket.io
-      io.emit('renewal_request:created', savedRequest);
-      io.emit('saas:new_renewal_request', savedRequest);
+      emitToDevelopers('renewal_request:created', savedRequest);
+      emitToDevelopers('saas:new_renewal_request', savedRequest);
 
-      // تنبيه فوري لواتساب المطور السيادي عبر dev_master
       try {
         const cfg = await getDeveloperConfig();
-        if (cfg?.developer_phone) {
+        const devPhones = Array.from(new Set([
+          ...(Array.isArray(cfg?.developer_phones) ? cfg.developer_phones : []),
+          cfg?.developer_phone
+        ].map(p => String(p || '').trim()).filter(Boolean)));
+        if (devPhones.length > 0) {
           const devAlertMsg =
             `🔔 *[طلب تجديد اشتراك وارد من مؤسسة]*\n` +
             `━━━━━━━━━━━━━━━━━━━━━━\n` +
@@ -2817,12 +3045,14 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
             `🔖 *رقم المرجع / الحوالة:* ${transaction_reference || 'قيد الإرفاق'}\n` +
             `⏰ *التاريخ:* ${new Date().toLocaleTimeString('ar-EG')} - ${new Date().toLocaleDateString('ar-EG')}\n` +
             `━━━━━━━━━━━━━━━━━━━━━━\n` +
-            `⚡ يرجى الدخول لتبويب الدفتر المالي في لوحة المطور للاعتماد الفوري وإصدار الفاتورة الرسمية.`;
+            `⚡ يرجى الدخول لتبويب طابور التجديدات وOCR في لوحة المطور للاعتماد الفوري.`;
 
-          sendWhatsAppViaSession('dev_master', cfg.developer_phone, devAlertMsg, { strictSession: true }).catch(() => { });
+          for (const dPhone of devPhones) {
+            sendWhatsAppViaSession('dev_master', dPhone, devAlertMsg, { strictSession: true }).catch(() => { });
+          }
         }
       } catch (subErr) {
-        console.warn('⚠️ [SaaS Renew Alert Warn]:', subErr.message); // intentional: alert failure must not block response
+        console.warn('⚠️ [SaaS Renew Alert Warn]:', subErr.message);
       }
 
       res.json({
@@ -2841,7 +3071,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
   app.get('/api/developer/renewals', requireDeveloper, async (req, res) => {
     try {
       const result = await db.query(`
-        SELECT r.*, c.subdomain, c.subscription_end as current_subscription_end, c.status as company_status
+        SELECT r.*, c.company_code, c.subdomain, c.subscription_end as current_subscription_end, c.status as company_status
         FROM public.system_renewal_requests r
         LEFT JOIN public.system_companies c ON c.id = r.company_id
         ORDER BY CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END, r.requested_at DESC
@@ -2909,14 +3139,19 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         WHERE id = $2
       `, [newEndStr, comp.id]);
 
-      // تحديث التخزين المعزول للشركة
+      // تحديث التخزين المعزول للشركة (بإصلاح getSettingsFromStorage وتوحيد المفاتيح المعتمدة)
       try {
-        const tenantData = await loadSettingsFromStorage(comp.storage_key);
-        if (tenantData) {
+        const tenantData = await getSettingsFromStorage(comp.storage_key);
+        if (tenantData && typeof tenantData === 'object') {
           tenantData.orgSettings = tenantData.orgSettings || {};
+          tenantData.orgSettings.planId = comp.plan_id;
           tenantData.orgSettings.subscription = {
+            ...(tenantData.orgSettings.subscription || {}),
+            planId: comp.plan_id,
             plan_id: comp.plan_id,
             status: 'active',
+            startDate: comp.subscription_start || now.toISOString(),
+            endDate: newEndStr,
             subscription_end: newEndStr,
             duration_months: renewReq.duration_months,
             updated_at: new Date().toISOString()
@@ -2927,7 +3162,21 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         console.warn('Tenant sync warning on renewal approve:', syncErr.message);
       }
 
-      // تحديث حالة طلب التجديد
+      if (comp.affiliate_id && parseFloat(renewReq.amount || 0) > 0) {
+        try {
+          const affQ = await db.query("SELECT * FROM public.system_affiliates WHERE id = $1 AND status = 'active' LIMIT 1", [comp.affiliate_id]);
+          if (affQ.rows.length > 0) {
+            const comm = calculateAffiliateCommission({
+              netAmount: parseFloat(renewReq.amount),
+              commissionPercent: affQ.rows[0].commission_percent
+            });
+            if (comm > 0) {
+              await db.query('UPDATE public.system_affiliates SET total_earned = total_earned + $1, balance = balance + $1 WHERE id = $2', [comm, affQ.rows[0].id]);
+            }
+          }
+        } catch { }
+      }
+
       await db.query(`
         UPDATE public.system_renewal_requests
         SET status = 'approved',
@@ -2937,10 +3186,9 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         WHERE id = $2
       `, [invId, id]);
 
-      // إشعار الواجهات عبر Socket.io
       io.emit(`tenant:${comp.id}:info_updated`, { status: 'active', subscription_end: newEndStr });
       io.emit('company_subscription_updated', { company_id: comp.id, subscription_end: newEndStr, status: 'active' });
-      io.emit('renewal_request:approved', { id, invoice_id: invId, invoice_number: invNum, new_subscription_end: newEndStr });
+      emitToDevelopers('renewal_request:approved', { id, invoice_id: invId, invoice_number: invNum, new_subscription_end: newEndStr });
 
       // 📲 الإرسال التلقائي الفوري لإشعار الفاتورة والتجديد عبر واتساب المطور السيادي (dev_master) حصراً
       const rawPhones = String(comp.phone || '')
@@ -3076,7 +3324,8 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
       const base64Data = renewReq.payment_proof_url.replace(/^data:image\/\w+;base64,/, '');
       const mimeType = renewReq.payment_proof_url.match(/^data:(image\/\w+);base64,/)?.[1] || 'image/jpeg';
 
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+      const geminiModel = cfg.gemini_model || 'gemini-2.5-flash';
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`;
       const geminiResp = await fetch(geminiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3436,15 +3685,16 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     return { success: false, error: lastError || 'تعذر الاتصال بخادم الواتساب' };
   }
 
-  // دالة إرسال إشعار تفاصيل وباقة اشتراك الشركة عبر واتساب للمدير العام (تدعم أرقام متعددة)
-  async function sendCompanySubscriptionWhatsApp(companyId, customMsg = null) {
+  // دالة إرسال إشعار تفاصيل وباقة اشتراك الشركة عبر واتساب للمدير العام (تدعم أرقام متعددة وتمرير رقم مؤقت بدون استبدال الرقم الأصلي)
+  async function sendCompanySubscriptionWhatsApp(companyId, customMsg = null, overridePhone = null) {
     if (!companyId) return { success: false, error: 'معرّف الشركة مطلوب' };
     const compQ = await db.query('SELECT * FROM public.system_companies WHERE id = $1', [companyId]);
     if (compQ.rows.length === 0) return { success: false, error: 'الشركة غير موجودة' };
     const comp = compQ.rows[0];
 
     // استخراج أرقام الهاتف مع دعم الأرقام المتعددة المفصولة بفواصل أو أسطر
-    const rawPhones = String(comp.phone || '')
+    const phoneSource = overridePhone ? String(overridePhone) : String(comp.phone || '');
+    const rawPhones = phoneSource
       .split(/[,;|\n]+/)
       .map(p => p.trim())
       .filter(p => p.length >= 8);
@@ -3625,7 +3875,11 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
   const developerAlertDebounceMap = new Map();
 
   async function dispatchDeveloperWhatsAppAlert(errorRecord, aiAnalysis, config) {
-    if (!config?.wa_alerts_enabled || !config?.developer_phone) return false;
+    const devPhones = Array.from(new Set([
+      ...(Array.isArray(config?.developer_phones) ? config.developer_phones : []),
+      config?.developer_phone
+    ].map(p => String(p || '').trim()).filter(Boolean)));
+    if (!config?.wa_alerts_enabled || devPhones.length === 0) return false;
 
     const severity = aiAnalysis?.severity || errorRecord?.severity || 'HIGH';
     if (config.alert_severity === 'critical_only' && severity !== 'CRITICAL') {
@@ -3642,23 +3896,31 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
     }
     developerAlertDebounceMap.set(fp, now);
 
+    const hostUrl = (process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io').replace(/\/+$/, '');
+    const errLink = `${hostUrl}/developer?tab=telemetry&err=${encodeURIComponent(errorRecord.id)}`;
+
     const isCritical = severity === 'CRITICAL';
     const alertMsg =
       `🚨 *[تنبيه الحارس السيادي الذكي - Google Gemini AI]*\n` +
       `━━━━━━━━━━━━━━━━━━━━━━\n` +
       `💥 *مستوى الخطورة:* ${isCritical ? '🔴 حرج عاجل (CRITICAL Crash)' : '🟠 خطأ برمجي (HIGH)'}\n` +
       `🏢 *المؤسسة:* ${errorRecord.company_code || 'عام'}\n` +
+      `🏷️ *الإصدار:* ${errorRecord.release_version || process.env.npm_package_version || '1.2.69'}\n` +
       `📍 *الشاشة / الملف:* ${errorRecord.target_file ? `${errorRecord.target_file}:${errorRecord.target_line || ''}` : (errorRecord.screen_name || 'عام')}\n` +
       `🛑 *نص الخطأ:* \`${String(errorRecord.error_message).slice(0, 160)}\`\n\n` +
       (aiAnalysis?.root_cause_ar ? `🤖 *تشخيص Gemini AI:* \n${aiAnalysis.root_cause_ar}\n\n` : '') +
       (aiAnalysis?.fix_snippet ? `🛠️ *كود الترقيع المقترح:* \n\`\`\`${String(aiAnalysis.fix_snippet).slice(0, 220)}\`\`\`\n\n` : '') +
       `📊 *عداد التكرار:* تكرر ${errorRecord.occurrence_count || 1} مرة\n` +
-      `🔗 *رابط الفحص في بوابة المطور:* \nhttps://169-58-214-20.sslip.io\n` +
+      `🔗 *رابط الفحص في بوابة المطور:* \n${errLink}\n` +
       `━━━━━━━━━━━━━━━━━━━━━━\n` +
       `👨‍💻 *بوابة مطور النظام السيادي - Gemini AI Agent*`;
 
-    const alertRes = await sendWhatsAppViaSession('dev_master', config.developer_phone, alertMsg, { strictSession: true });
-    return Boolean(alertRes && (alertRes === true || alertRes.success));
+    let anySent = false;
+    for (const phone of devPhones) {
+      const alertRes = await sendWhatsAppViaSession('dev_master', phone, alertMsg, { strictSession: true }).catch(() => null);
+      if (alertRes && (alertRes === true || alertRes.success)) anySent = true;
+    }
+    return anySent;
   }
 
   // تسجيل خطأ جديد من المتصفح أو الباك إند
@@ -3671,6 +3933,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         company_id = '',
         company_code = '',
         user_role = '',
+        release_version = '',
         user_agent = req.headers['user-agent'] || ''
       } = req.body;
 
@@ -3725,39 +3988,38 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         const inserted = await db.query(`
           INSERT INTO public.system_error_logs (
             id, company_id, company_code, error_message, error_stack, screen_name, user_role, user_agent,
-            target_file, target_line, code_snippet, error_fingerprint, occurrence_count, severity, status
+            target_file, target_line, code_snippet, error_fingerprint, occurrence_count, severity, status, release_version
           )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, 'HIGH', 'open')
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, 'HIGH', 'open', $13)
           RETURNING *
         `, [
           recordId, company_id || null, company_code || null,
           String(error_message).slice(0, 1000), String(error_stack).slice(0, 4000),
           screen_name || '', user_role || '', user_agent,
-          target_file, target_line, code_snippet, error_fingerprint
+          target_file, target_line, code_snippet, error_fingerprint, release_version || process.env.npm_package_version || '1.2.69'
         ]);
         finalRecord = inserted.rows[0];
       }
 
-      // إرجاع استجابة فورية للعميل
       res.json({ success: true, id: recordId, isNew });
 
-      // معالجة الذكاء الاصطناعي وإرسال التنبيهات في الخلفية دون تعطيل العميل
       setImmediate(async () => {
         try {
-          io.emit('telemetry:error_captured', {
+          emitToDevelopers('telemetry:error_captured', {
             id: recordId,
+            company_id: company_id || null,
             company_code,
             error_message,
             screen_name,
             target_file,
             target_line,
+            release_version: finalRecord.release_version || null,
             occurrence_count: finalRecord.occurrence_count,
             created_at: new Date()
           });
 
           const config = await getDeveloperConfig();
 
-          // تشخيص الخطأ بواسطة Gemini AI إذا لم يكن قد تم تشخيصه بعد وكان التفعيل التلقائي نشطاً
           if (config.auto_ai_analysis && (!finalRecord.ai_analysis || isNew)) {
             const aiResult = await diagnoseErrorWithGemini(finalRecord, code_snippet, config.gemini_api_key);
             await db.query(`
@@ -3769,7 +4031,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
               WHERE id = $5
             `, [JSON.stringify(aiResult), aiResult.severity || 'HIGH', aiResult.target_file || target_file, aiResult.target_line || target_line, recordId]);
 
-            io.emit('telemetry:error_analyzed', {
+            emitToDevelopers('telemetry:error_analyzed', {
               id: recordId,
               ai_analysis: aiResult,
               severity: aiResult.severity || 'HIGH'
@@ -3832,6 +4094,113 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
           }
         },
         errors: errorsRes.rows
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 📊 [Observability 2.0] تجميع الأخطاء حسب الشركة والإصدار + علامات النشر (Deployment Markers)
+  app.get('/api/developer/telemetry/impact', requireDeveloper, async (req, res) => {
+    try {
+      const [byCompany, byRelease, markers] = await Promise.all([
+        db.query(`
+          SELECT COALESCE(company_code, 'SYSTEM') as company_code, company_id,
+                 COUNT(*)::int as error_groups, COALESCE(SUM(occurrence_count), 0)::int as total_occurrences,
+                 MAX(created_at) as last_seen
+          FROM public.system_error_logs WHERE status != 'resolved'
+          GROUP BY COALESCE(company_code, 'SYSTEM'), company_id
+          ORDER BY total_occurrences DESC LIMIT 15
+        `),
+        db.query(`
+          SELECT COALESCE(release_version, '1.2.69') as release_version,
+                 COUNT(*)::int as error_groups, COALESCE(SUM(occurrence_count), 0)::int as total_occurrences
+          FROM public.system_error_logs
+          GROUP BY COALESCE(release_version, '1.2.69')
+          ORDER BY MAX(created_at) DESC LIMIT 10
+        `),
+        db.query('SELECT * FROM public.system_deployment_markers ORDER BY created_at DESC LIMIT 15')
+      ]);
+      res.json({
+        success: true,
+        by_company: byCompany.rows,
+        by_release: byRelease.rows,
+        deployments: markers.rows
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/developer/deployments', requireDeveloper, async (req, res) => {
+    try {
+      const { release_version, notes = '' } = req.body || {};
+      if (!release_version) return res.status(400).json({ success: false, error: 'رقم الإصدار مطلوب' });
+      const id = `dep_${Date.now()}`;
+      await db.query(
+        'INSERT INTO public.system_deployment_markers (id, release_version, notes, deployed_by) VALUES ($1, $2, $3, $4)',
+        [id, String(release_version).trim(), String(notes || '').trim(), req.developer?.username || 'developer']
+      );
+      res.json({ success: true, id, message: `تم تسجيل علامة النشر للإصدار ${release_version}` });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 💳 [Billing & Dunning Automation] مسح الاشتراكات القريبة من الانتهاء وإرسال تذكيرات التحصيل الآلية
+  app.post('/api/developer/billing/run-dunning', requireDeveloper, async (req, res) => {
+    try {
+      const { send_whatsapp = false, dry_run = true } = req.body || {};
+      const compsRes = await db.query(`
+        SELECT * FROM public.system_companies
+        WHERE plan_id != 'free' AND status != 'suspended' AND subscription_end IS NOT NULL
+      `);
+      const now = Date.now();
+      const candidates = [];
+      let remindedCount = 0;
+
+      for (const comp of compsRes.rows) {
+        const diffDays = Math.ceil((new Date(comp.subscription_end).getTime() - now) / (1000 * 60 * 60 * 24));
+        const graceDays = parseInt(comp.grace_period_days ?? 5, 10);
+        let stage = null;
+        if (diffDays <= 7 && diffDays > 3) stage = 'reminder_7d';
+        else if (diffDays <= 3 && diffDays > 0) stage = 'reminder_3d';
+        else if (diffDays <= 0 && Math.abs(diffDays) <= graceDays) stage = 'grace_warning';
+        else if (diffDays < -graceDays) stage = 'overdue_suspend_candidate';
+
+        if (!stage) continue;
+        let wasSent = false;
+        if (!dry_run && send_whatsapp && comp.last_dunning_stage !== stage && comp.phone) {
+          const waRes = await sendCompanySubscriptionWhatsApp(comp.id).catch(() => null);
+          if (waRes?.success) {
+            remindedCount++;
+            wasSent = true;
+            await db.query(
+              'UPDATE public.system_companies SET last_dunning_stage = $1, last_dunning_sent_at = NOW() WHERE id = $2',
+              [stage, comp.id]
+            );
+          }
+        }
+
+        candidates.push({
+          company_id: comp.id,
+          company_name: comp.company_name,
+          company_code: comp.company_code,
+          days_left: diffDays,
+          stage,
+          last_dunning_stage: comp.last_dunning_stage || null,
+          sent: wasSent
+        });
+      }
+
+      res.json({
+        success: true,
+        dry_run: Boolean(dry_run),
+        candidates,
+        reminded_count: remindedCount,
+        message: dry_run
+          ? `تم رصد ${candidates.length} مؤسسة ضمن دورة التحصيل والتذكير.`
+          : `تم إرسال ${remindedCount} تذكير تجديد آلي بنجاح.`
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -4298,9 +4667,9 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
   app.post('/api/developer/affiliates/:id/payout', requireDeveloper, async (req, res) => {
     try {
       const { id } = req.params;
-      const { amount = 0 } = req.body;
+      const { amount = 0, notes = '' } = req.body;
       const payoutAmt = parseFloat(amount);
-      if (payoutAmt <= 0) return res.status(400).json({ success: false, error: 'المبلغ يجب أن يكون أكبر من صفر' });
+      if (!Number.isFinite(payoutAmt) || payoutAmt <= 0) return res.status(400).json({ success: false, error: 'المبلغ يجب أن يكون أكبر من صفر' });
 
       await db.query(`
         UPDATE public.system_affiliates
@@ -4309,17 +4678,54 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         WHERE id = $2
       `, [payoutAmt, id]);
 
-      res.json({ success: true, message: 'تم تسجيل صرف العمولة للوكيل بنجاح' });
+      await db.query(`
+        INSERT INTO public.system_affiliate_payouts (id, affiliate_id, amount, notes, paid_by)
+        VALUES ($1, $2, $3, $4, $5)
+      `, [`pay_${Date.now()}`, id, payoutAmt, String(notes || 'صرف عمولة مسوق'), req.developer?.username || 'developer']);
+
+      res.json({ success: true, message: 'تم تسجيل صرف العمولة للوكيل وتوثيقها بالدفتر بنجاح' });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // ── [K.5] مركز تذاكر ومحادثات الدعم الفني المباشر (Support Ticketing) ────────
+  app.get('/api/developer/affiliates/payouts', requireDeveloper, async (req, res) => {
+    try {
+      const result = await db.query(`
+        SELECT p.*, a.name as affiliate_name, a.promo_code
+        FROM public.system_affiliate_payouts p
+        LEFT JOIN public.system_affiliates a ON a.id = p.affiliate_id
+        ORDER BY p.created_at DESC LIMIT 50
+      `);
+      res.json({ success: true, payouts: result.rows });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ── [K.5] مركز تذاكر ومحادثات الدعم الفني المباشر (Support Ticketing + SLA + Errors Link) ──
   app.get('/api/developer/tickets', requireDeveloper, async (req, res) => {
     try {
       const result = await db.query('SELECT * FROM public.system_support_tickets ORDER BY last_reply_at DESC');
-      res.json({ success: true, tickets: result.rows });
+      const errRes = await db.query(`
+        SELECT id, company_id, company_code, error_message, screen_name, severity, occurrence_count, created_at
+        FROM public.system_error_logs
+        WHERE company_id IS NOT NULL
+        ORDER BY created_at DESC LIMIT 120
+      `);
+      const errsByComp = new Map();
+      for (const e of errRes.rows) {
+        const list = errsByComp.get(e.company_id) || [];
+        if (list.length < 10) {
+          list.push(e);
+          errsByComp.set(e.company_id, list);
+        }
+      }
+      const tickets = result.rows.map((t) => ({
+        ...t,
+        recent_company_errors: errsByComp.get(t.company_id) || []
+      }));
+      res.json({ success: true, tickets });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -4342,6 +4748,11 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         UPDATE public.system_support_tickets
         SET messages = messages || $1::jsonb,
             status = COALESCE($2, status),
+            first_developer_reply_at = COALESCE(first_developer_reply_at, NOW()),
+            sla_first_response_minutes = COALESCE(
+              sla_first_response_minutes,
+              GREATEST(1, ROUND(EXTRACT(EPOCH FROM (NOW() - created_at)) / 60)::int)
+            ),
             last_reply_at = NOW()
         WHERE id = $3
       `, [JSON.stringify([replyObj]), status || null, id]);
@@ -4353,10 +4764,12 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
     }
   });
 
-  app.get('/api/tenant/tickets', async (req, res) => {
+  app.get('/api/tenant/tickets', requireTenantOrDev, async (req, res) => {
     try {
-      const auth = getAuthFromReq(req);
-      const compId = auth?.tenant_id || req.query.company_id || 'comp_primary_default';
+      const auth = req.tenantAuth;
+      const isDev = auth?.role === 'developer' || auth?.is_developer === true;
+      const compId = isDev ? (req.query.company_id || auth?.tenant_id || 'comp_primary_default') : (auth?.tenant_id || auth?.company_id);
+      if (!compId) return res.status(403).json({ success: false, error: 'تعذر تحديد هوية المؤسسة من الجلسة' });
       const result = await db.query('SELECT * FROM public.system_support_tickets WHERE company_id = $1 ORDER BY last_reply_at DESC', [compId]);
       res.json({ success: true, tickets: result.rows });
     } catch (err) {
@@ -4364,13 +4777,16 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
     }
   });
 
-  app.post('/api/tenant/tickets', async (req, res) => {
+  app.post('/api/tenant/tickets', requireTenantOrDev, async (req, res) => {
     try {
-      const auth = getAuthFromReq(req);
+      const auth = req.tenantAuth;
+      const isDev = auth?.role === 'developer' || auth?.is_developer === true;
       const { title, category = 'technical', priority = 'normal', message, company_id, company_name } = req.body;
       if (!title || !message) return res.status(400).json({ success: false, error: 'عنوان التذكرة وتفاصيل المشكلة حقول مطلوبة' });
 
-      const targetCompId = auth?.tenant_id || company_id || 'comp_primary_default';
+      const targetCompId = isDev ? (company_id || auth?.tenant_id || 'comp_primary_default') : (auth?.tenant_id || auth?.company_id);
+      if (!targetCompId) return res.status(403).json({ success: false, error: 'تعذر تحديد هوية المؤسسة من الجلسة' });
+
       const targetCompName = company_name || 'الشركة';
       const ticketId = `tkt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -4386,16 +4802,18 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         VALUES ($1, $2, $3, $4, $5, $6, 'open', $7::jsonb)
       `, [ticketId, targetCompId, targetCompName, title.trim(), category, priority, JSON.stringify([initialMessage])]);
 
-      io.emit('saas:new_support_ticket', { id: ticketId, title, company_name: targetCompName, priority });
+      emitToDevelopers('saas:new_support_ticket', { id: ticketId, title, company_id: targetCompId, company_name: targetCompName, priority });
       res.json({ success: true, message: 'تم فتح تذكرة الدعم الفني بنجاح، سيقوم المطور بالرد قريباً', ticket_id: ticketId });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  app.post('/api/tenant/tickets/:id/reply', async (req, res) => {
+  app.post('/api/tenant/tickets/:id/reply', requireTenantOrDev, async (req, res) => {
     try {
-      const auth = getAuthFromReq(req);
+      const auth = req.tenantAuth;
+      const isDev = auth?.role === 'developer' || auth?.is_developer === true;
+      const compId = auth?.tenant_id || auth?.company_id;
       const { id } = req.params;
       const { message } = req.body;
       if (!message) return res.status(400).json({ success: false, error: 'نص الرسالة مطلوب' });
@@ -4407,13 +4825,19 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         timestamp: new Date().toISOString()
       };
 
-      await db.query(`
-        UPDATE public.system_support_tickets
-        SET messages = messages || $1::jsonb,
-            status = 'open',
-            last_reply_at = NOW()
-        WHERE id = $2
-      `, [JSON.stringify([replyObj]), id]);
+      const updRes = isDev
+        ? await db.query(
+            `UPDATE public.system_support_tickets SET messages = messages || $1::jsonb, status = 'open', last_reply_at = NOW() WHERE id = $2 RETURNING id`,
+            [JSON.stringify([replyObj]), id]
+          )
+        : await db.query(
+            `UPDATE public.system_support_tickets SET messages = messages || $1::jsonb, status = 'open', last_reply_at = NOW() WHERE id = $2 AND company_id = $3 RETURNING id`,
+            [JSON.stringify([replyObj]), id, compId]
+          );
+
+      if (updRes.rowCount === 0 || !updRes.rows?.length) {
+        return res.status(404).json({ success: false, error: 'التذكرة غير موجودة أو غير مصرح بالوصول إليها' });
+      }
 
       io.emit(`ticket:${id}:reply`, replyObj);
       res.json({ success: true, message: 'تم إرسال رسالتك بنجاح' });
@@ -4589,7 +5013,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
       });
 
       const magicLink = `https://${sub}.${rootDomain}/pair?code=${shortCode}`;
-      const deepLink = `pharmacore://pair?code=${shortCode}&host=${encodeURIComponent(req.get('host'))}`;
+      const deepLink = `pharmacore://pair?code=${shortCode}&host=${encodeURIComponent(effectiveServerUrl.replace(/^https?:\/\//, ''))}&srv=${encodeURIComponent(effectiveServerUrl)}`;
 
       res.json({
         success: true,
@@ -4695,6 +5119,18 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
           success: false,
           error: `تم إيقاف حساب شركة (${targetComp.company_name}) من قبل إدارة المنظومة`
         });
+      }
+
+      if (targetComp.plan_id !== 'free' && targetComp.subscription_end) {
+        const endTs = new Date(targetComp.subscription_end).getTime();
+        const graceDays = parseInt(targetComp.grace_period_days ?? 5, 10);
+        if (Number.isFinite(endTs) && Date.now() > endTs + graceDays * 24 * 60 * 60 * 1000) {
+          return res.status(403).json({
+            success: false,
+            subscription_expired: true,
+            error: `انتهى اشتراك شركة (${targetComp.company_name}) وتجاوزت فترة السماح (${graceDays} يوم). يرجى التجديد لتفعيل الربط.`
+          });
+        }
       }
 
       // تسجيل أو تحديث جهاز الأندرويد في سجل الأسطول
@@ -4935,6 +5371,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
     }
   });
 
+  return { requireDeveloper, getDeveloperConfig, saveDeveloperConfig };
 }
 
 

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { RefreshCw, Clock, CheckCircle, XCircle, Search, Filter, MessageSquare, Package, CheckCheck } from 'lucide-react';
 import { outstockGetOrders, outstockReceiveBranchStockOrder } from '../../../utils/outstockApiClient';
+import { renderOutstockClientTemplate } from '../../../utils/outstockWhatsappTemplates';
 
 /**
  * PharmacyProcurementTrackingTab.jsx
@@ -339,14 +340,21 @@ export default function PharmacyProcurementTrackingTab({ branchId, initialFilter
                               if (cleanPhone.startsWith('01')) cleanPhone = '2' + cleanPhone;
                               const custName = item.customerName || 'عميلنا العزيز';
                               const medName = item.medicationName || item.medication_name || 'الدواء';
-                              let msg = '';
+                              let statusDetails = '';
                               if (isAvailable) {
-                                msg = `السلام عليكم ورحمة الله وبركاته، أ/ ${custName}، نود إبلاغكم بتوفر صنف (${medName}) في الصيدلية بناءً على طلبكم رقم #${item.orderNumber}. نتشرف بزيارتكم للاستلام في أي وقت.`;
+                                statusDetails = `نود إبلاغكم بتوفر صنف (${medName}) في الصيدلية بناءً على طلبكم رقم #${item.orderNumber}. نتشرف بزيارتكم للاستلام في أي وقت.`;
                               } else if (isUnavailable) {
-                                msg = `السلام عليكم ورحمة الله وبركاته، أ/ ${custName}، بخصوص طلبكم رقم #${item.orderNumber} لصنف (${medName})، نعتذر لعدم توفره بالأسواق حالياً. نسعد باستقبالكم لتوفير البديل الطبي المناسب أو استرداد العربون.`;
+                                statusDetails = `بخصوص طلبكم رقم #${item.orderNumber} لصنف (${medName})، نعتذر لعدم توفره بالأسواق حالياً. نسعد باستقبالكم لتوفير البديل الطبي المناسب أو استرداد العربون.`;
                               } else {
-                                msg = `السلام عليكم ورحمة الله وبركاته، أ/ ${custName}، بخصوص طلبكم رقم #${item.orderNumber} لصنف (${medName})، جاري متابعته وتدبيره من إدارة المشتريات.`;
+                                statusDetails = `بخصوص طلبكم رقم #${item.orderNumber} لصنف (${medName})، جاري متابعته وتدبيره من إدارة المشتريات.`;
                               }
+                              const msg = renderOutstockClientTemplate('order_status_manual_followup', {
+                                customer_name: custName,
+                                branch_name: 'الصيدلية',
+                                order_number: item.orderNumber || '',
+                                remaining_amount: parseFloat(item.remainingAmount || 0).toFixed(2),
+                                status_details: statusDetails
+                              });
                               window.open(`https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(msg)}`, '_blank');
                             }}
                             className="outstock-btn"

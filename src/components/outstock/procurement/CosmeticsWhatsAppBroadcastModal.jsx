@@ -13,7 +13,8 @@ import {
   Check,
   RefreshCw
 } from 'lucide-react';
-import { outstockSendCosmeticsPromoWhatsapp } from '../../../utils/outstockApiClient';
+import { outstockSendCosmeticsPromoWhatsapp, outstockGetWhatsappTemplates } from '../../../utils/outstockApiClient';
+import { renderOutstockClientTemplate, setCachedOutstockTemplates } from '../../../utils/outstockWhatsappTemplates';
 
 const PRESET_TEMPLATES = [
   {
@@ -53,8 +54,32 @@ export default function CosmeticsWhatsAppBroadcastModal({
   showToast
 }) {
   const [selectedTemplateId, setSelectedTemplateId] = useState('new_arrivals');
-  const [messageText, setMessageText] = useState(PRESET_TEMPLATES[0].text);
+  const [messageText, setMessageText] = useState(() => {
+    const customDefault = renderOutstockClientTemplate('cosmetics_promo_default', {
+      customer_name: '{اسم_العميل}',
+      customer_code: '{كود_العميل}'
+    });
+    return customDefault || PRESET_TEMPLATES[0].text;
+  });
   const [isSending, setIsSending] = useState(false);
+
+  React.useEffect(() => {
+    if (isOpen) {
+      outstockGetWhatsappTemplates()
+        .then((res) => {
+          if (res?.success && res.config) {
+            setCachedOutstockTemplates(res.config);
+            if (res.config?.templates?.cosmetics_promo_default?.isCustomized) {
+              setMessageText(renderOutstockClientTemplate('cosmetics_promo_default', {
+                customer_name: '{اسم_العميل}',
+                customer_code: '{كود_العميل}'
+              }, res.config));
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isOpen]);
   const [sendResult, setSendResult] = useState(null);
   const [copiedCustomerPhone, setCopiedCustomerPhone] = useState(null);
 

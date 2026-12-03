@@ -1,8 +1,8 @@
-import { arabicWeekday } from './formatters.js';
+import { arabicWeekday, isEmployeeActive } from './formatters.js';
 export { arabicWeekday };
 import { getRealTodayStr } from './timeEngine.js';
 import { getActivePayrollMonth, getCycleDateRange, extractPayrollSettings } from './periodEngine.js';
-import { getActiveSecondment, isDateOrPeriodCovered } from './secondmentEngine.js';
+import { getActiveSecondment, isDateOrPeriodCovered, isEmployeeInBranchWithSecondment } from './secondmentEngine.js';
 
 export const AR_WEEKDAYS_MAP = {
   0: ['sunday', ' الأحد', 'الأحد', 'الاحد'],
@@ -15,14 +15,68 @@ export const AR_WEEKDAYS_MAP = {
 };
 
 export const DEFAULT_WEEKLY_SCHEDULE = {
-  'السبت': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الأحد': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الاثنين': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الثلاثاء': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الأربعاء': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الخميس': { type: 'shift', start: '08:00', end: '16:00', hours: 8 },
-  'الجمعة': { type: 'off', isOff: true, start: '', end: '', hours: 0 }
+  'السبت': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 },
+  'الأحد': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 },
+  'الاثنين': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 },
+  'الثلاثاء': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 },
+  'الأربعاء': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 },
+  'الخميس': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 },
+  'الجمعة': { type: 'no_shift', isOff: false, isNoShift: true, start: '', end: '', hours: 0 }
 };
+
+export const ROSTER_DAY_TYPES = Object.freeze({
+  SHIFT: 'shift',
+  OFF: 'off',
+  NO_SHIFT: 'no_shift'
+});
+
+/**
+ * فحص ما إذا كان اليوم مصنفاً كـ "ليس له وردية" (بدون ساعات مدفوعة وبدون غياب)
+ */
+export function isNoShiftDayItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  const t = String(item.type || '').trim();
+  return t === 'no_shift' || t === 'ليس له وردية' || item.isNoShift === true;
+}
+
+/**
+ * فحص ما إذا كان اليوم راحة أسبوعية مجدولة (وليس "ليس له وردية")
+ */
+export function isOffDayItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (isNoShiftDayItem(item)) return false;
+  const t = String(item.type || '').trim();
+  return t === 'off' || t === 'راحة' || item.isOff === true;
+}
+
+/**
+ * تحديد التصنيف المعياري لليوم ('shift' | 'off' | 'no_shift')
+ */
+export function resolveDayItemType(item) {
+  if (isNoShiftDayItem(item)) return ROSTER_DAY_TYPES.NO_SHIFT;
+  if (isOffDayItem(item)) return ROSTER_DAY_TYPES.OFF;
+  return ROSTER_DAY_TYPES.SHIFT;
+}
+
+/**
+ * بناء كائن معياري ليوم غير عامل (راحة أسبوعية أو ليس له وردية)
+ */
+export function buildNonWorkingDayItem(dayType, baseMeta = {}) {
+  const isNoShift = dayType === ROSTER_DAY_TYPES.NO_SHIFT;
+  return {
+    ...baseMeta,
+    type: isNoShift ? ROSTER_DAY_TYPES.NO_SHIFT : ROSTER_DAY_TYPES.OFF,
+    isOff: !isNoShift,
+    isNoShift,
+    start: '',
+    end: '',
+    hours: 0,
+    shifts: [],
+    hasSecondShift: false,
+    secondShift: null,
+    label: isNoShift ? 'ليس له وردية' : (baseMeta.label || 'راحة أسبوعية')
+  };
+}
 
 export function normalizeDateStr(d) {
   if (!d) return '';
@@ -112,11 +166,16 @@ export function getDayShiftsList(item, defaultBranchId = null) {
 
   const fallbackBId = String(item.branchId || defaultBranchId || '').trim();
 
+  // إذا كان اليوم مصنفاً كـ "ليس له وردية" فلا توجد به أي ورديات أو تكليفات
+  if (isNoShiftDayItem(item)) {
+    return [];
+  }
+
   // إذا كان اليوم راحة أسبوعية أو مؤشراً كراحة بسبب جدولته في فرع آخر
-  if (item.type === 'off' || item.isOff) {
+  if (isOffDayItem(item)) {
     if (Array.isArray(item.otherBranchShifts) && item.otherBranchShifts.length > 0) {
       return item.otherBranchShifts
-        .filter(s => s && typeof s === 'object' && !s.isOff && s.type !== 'off' && s.start && s.end)
+        .filter(s => s && typeof s === 'object' && !isOffDayItem(s) && !isNoShiftDayItem(s) && s.start && s.end)
         .map((s, idx) => ({
           id: s.id || `shift_other_${idx + 1}`,
           shiftIndex: idx + 1,
@@ -136,7 +195,7 @@ export function getDayShiftsList(item, defaultBranchId = null) {
   let rawShifts = [];
   if (Array.isArray(item.shifts) && item.shifts.length > 0) {
     rawShifts = item.shifts
-      .filter(s => s && typeof s === 'object' && !s.isOff && s.type !== 'off' && s.start && s.end)
+      .filter(s => s && typeof s === 'object' && !isOffDayItem(s) && !isNoShiftDayItem(s) && s.start && s.end)
       .map((s, idx) => ({
         id: s.id || `shift_${idx + 1}`,
         shiftIndex: idx + 1,
@@ -149,7 +208,7 @@ export function getDayShiftsList(item, defaultBranchId = null) {
         isOff: false
       }));
   } else {
-    if (item.start && item.end && !item.isOff && item.type !== 'off') {
+    if (item.start && item.end && !isOffDayItem(item) && !isNoShiftDayItem(item)) {
       rawShifts.push({
         id: 'shift_1',
         shiftIndex: 1,
@@ -263,7 +322,16 @@ function normalizeScheduleItem(item, jsDayIndex) {
   if (!item) {
     return null;
   }
-  const isOff = item.type === 'off' || item.isOff === true;
+  const dayType = resolveDayItemType(item);
+  const isNoShift = dayType === ROSTER_DAY_TYPES.NO_SHIFT;
+  const isOff = dayType === ROSTER_DAY_TYPES.OFF;
+  if (isNoShift) {
+    return buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+      ...item,
+      branchId: item.branchId || null,
+      branchName: item.branchName || null
+    });
+  }
   const shifts = isOff ? [] : getDayShiftsList(item);
   const primaryShift = shifts[0] || null;
   const start = isOff ? '' : (primaryShift ? primaryShift.start : (item.start || ''));
@@ -285,12 +353,14 @@ function normalizeScheduleItem(item, jsDayIndex) {
     ...shifts[1],
     type: shifts[1].type || 'shift',
     isOff: false,
+    isNoShift: false,
     branchId: shifts[1].branchId || null,
     branchName: shifts[1].branchName || null
   } : (hasSecondShift && item.secondShift ? {
     ...item.secondShift,
     type: item.secondShift.type || 'shift',
     isOff: item.secondShift.isOff || false,
+    isNoShift: false,
     start: item.secondShift.start || '',
     end: item.secondShift.end || '',
     hours: (item.secondShift.start && item.secondShift.end) ? calcShiftDurationHours(item.secondShift.start, item.secondShift.end) : (item.secondShift.hours !== undefined ? Number(item.secondShift.hours) : 0),
@@ -302,6 +372,7 @@ function normalizeScheduleItem(item, jsDayIndex) {
     ...item,
     type: isOff ? 'off' : (item.type || 'shift'),
     isOff,
+    isNoShift: false,
     start,
     end,
     hours: computedHours,
@@ -344,7 +415,10 @@ export function findEmployeeRoster(empId, monthOrDate, state, targetBranchId = n
  */
 export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId = null) {
   const empIdStr = String(empId);
-  const emp = (state?.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state?.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
 
   // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف
   const rawHireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
@@ -358,7 +432,7 @@ export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId
       hours: 0,
       start: '',
       end: '',
-      label: `خارج العمل (تاريخ التعيين: ${hireDate})`,
+      label: `خارج نطاق التعاقد (تاريخ التعيين: ${hireDate})`,
       disabled: true
     };
   }
@@ -404,11 +478,23 @@ export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId
       const jsDay = new Date(dateStr + 'T00:00:00').getDay();
       const secItem = activeSecBase.schedule[dateStr] || getDayScheduleFromMap(activeSecBase.schedule, jsDay, dateStr) || getDayScheduleFromMap(activeSecBase.schedule, jsDay, null);
       if (secItem) {
-        const isOff = secItem.type === 'off' || secItem.isOff === true;
+        const secType = resolveDayItemType(secItem);
+        if (secType === ROSTER_DAY_TYPES.NO_SHIFT) {
+          return buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+            ...secItem,
+            branchId: activeSecBase.targetBranchId,
+            branchName: activeSecBase.targetBranchName,
+            isSecondment: true,
+            secondmentId: activeSecBase.id,
+            label: 'ليس له وردية (انتداب)'
+          });
+        }
+        const isOff = secType === ROSTER_DAY_TYPES.OFF;
         return {
           ...secItem,
           type: isOff ? 'off' : 'shift',
           isOff,
+          isNoShift: false,
           start: isOff ? '' : (secItem.start || '08:00'),
           end: isOff ? '' : (secItem.end || '16:00'),
           hours: isOff ? 0 : (secItem.hours !== undefined ? secItem.hours : 8),
@@ -501,14 +587,28 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
   }
 
   const empIdStr = String(empId);
-  const emp = (state?.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
+  const memoKey = partition ? `${empIdStr}|${dateStr}|${targetBranchId || ''}` : '';
+  if (partition && partition.dayScheduleMemo?.has(memoKey)) {
+    return partition.dayScheduleMemo.get(memoKey);
+  }
+  const cacheAndReturn = (res) => {
+    if (partition && partition.dayScheduleMemo) {
+      partition.dayScheduleMemo.set(memoKey, res);
+    }
+    return res;
+  };
+
+  const emp = partition
+    ? partition.empByKey.get(empIdStr)
+    : (state?.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   const empCodeStr = emp?.code ? String(emp.code) : '';
 
   // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف
   const rawHireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
   const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
   if (hireDate && dateStr && dateStr < hireDate) {
-    return {
+    return cacheAndReturn({
       type: 'off',
       isOff: true,
       isPreHire: true,
@@ -516,9 +616,9 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
       hours: 0,
       start: '',
       end: '',
-      label: `خارج العمل (تاريخ التعيين: ${hireDate})`,
+      label: `خارج نطاق التعاقد (تاريخ التعيين: ${hireDate})`,
       disabled: true
-    };
+    });
   }
 
   // 🔀 فحص الانتداب النشط للموظف في هذا التاريخ
@@ -528,7 +628,7 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
     const queryBId = targetBranchId ? String(targetBranchId).trim() : null;
 
     if (queryBId && queryBId !== secTargetBId) {
-      return {
+      return cacheAndReturn({
         type: 'off',
         isOff: true,
         hours: 0,
@@ -538,11 +638,11 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
         isSecondedAway: true,
         label: `منتدب إلى ${activeSecDay.targetBranchName || 'فرع آخر'}`,
         secondmentId: activeSecDay.id
-      };
+      });
     }
 
     if (activeSecDay.scheduleType === 'variable') {
-      return {
+      return cacheAndReturn({
         type: 'shift',
         isOff: false,
         hours: parseFloat(activeSecDay.dailyHours || 8),
@@ -555,18 +655,30 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
         label: `دوام حر بالساعات (انتداب ${activeSecDay.targetBranchName || ''})`,
         isSecondment: true,
         secondmentId: activeSecDay.id
-      };
+      });
     }
 
     if (activeSecDay.scheduleType === 'fixed' && activeSecDay.schedule) {
       const jsDay = new Date(dateStr + 'T00:00:00').getDay();
       const secItem = activeSecDay.schedule[dateStr] || getDayScheduleFromMap(activeSecDay.schedule, jsDay, dateStr) || getDayScheduleFromMap(activeSecDay.schedule, jsDay, null);
       if (secItem) {
-        const isOff = secItem.type === 'off' || secItem.isOff === true;
-        return {
+        const secType = resolveDayItemType(secItem);
+        if (secType === ROSTER_DAY_TYPES.NO_SHIFT) {
+          return cacheAndReturn(buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+            ...secItem,
+            branchId: activeSecDay.targetBranchId,
+            branchName: activeSecDay.targetBranchName,
+            isSecondment: true,
+            secondmentId: activeSecDay.id,
+            label: 'ليس له وردية (انتداب)'
+          }));
+        }
+        const isOff = secType === ROSTER_DAY_TYPES.OFF;
+        return cacheAndReturn({
           ...secItem,
           type: isOff ? 'off' : 'shift',
           isOff,
+          isNoShift: false,
           start: isOff ? '' : (secItem.start || '08:00'),
           end: isOff ? '' : (secItem.end || '16:00'),
           hours: isOff ? 0 : (secItem.hours !== undefined ? secItem.hours : 8),
@@ -575,7 +687,7 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
           isSecondment: true,
           secondmentId: activeSecDay.id,
           label: isOff ? 'راحة أسبوعية (انتداب)' : (secItem.label || 'وردية عمل (انتداب)')
-        };
+        });
       }
     }
   }
@@ -586,9 +698,9 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
     const restDays = Array.isArray(emp.weeklyRestDays) && emp.weeklyRestDays.length > 0 ? emp.weeklyRestDays : ['الجمعة'];
     const isRest = restDays.some(d => String(d).trim().replace(/[إأآ]/g, 'ا') === arDay.replace(/[إأآ]/g, 'ا'));
     if (isRest) {
-      return { type: 'off', isOff: true, hours: 0, start: '', end: '', label: 'راحة أسبوعية' };
+      return cacheAndReturn({ type: 'off', isOff: true, hours: 0, start: '', end: '', label: 'راحة أسبوعية' });
     }
-    return { type: 'shift', isOff: false, hours: parseFloat(emp.workHoursPerDay || emp.workHours) || 8, start: '', end: '', variable: true, label: 'دوام حر بالساعات' };
+    return cacheAndReturn({ type: 'shift', isOff: false, hours: parseFloat(emp.workHoursPerDay || emp.workHours) || 8, start: '', end: '', variable: true, label: 'دوام حر بالساعات' });
   }
 
   // 0. فحص طلبات تعديل الشيفت أو الجداول الشهرية المعتمدة لهذا الموظف والتاريخ
@@ -596,7 +708,10 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
   const rosterTimeForAdj = activeRosterForAdj ? new Date(activeRosterForAdj.approvedAt || activeRosterForAdj.updatedAt || activeRosterForAdj.createdAt || 0).getTime() : 0;
   const hasExplicitDateInRoster = Boolean(activeRosterForAdj && activeRosterForAdj.schedule && activeRosterForAdj.schedule[dateStr]);
 
-  const approvedShiftAdj = (state?.requests || []).find(r => {
+  const empBucket = partition ? (partition.reqBucketsByEmp.get(emp?.id ? String(emp.id) : empIdStr) || (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr) : null)) : null;
+  const adjRequestsSource = partition ? (empBucket?.shiftAdj || []) : (state?.requests || []);
+
+  const approvedShiftAdj = adjRequestsSource.find(r => {
     if (!r) return false;
     // 🛡️ استبعاد أي طلب تم إلغاؤه أو تجاوزه إدارياً (Superseded) أو رفضه
     if (r.supersededByAdmin || r.status === 'superseded' || r.status === 'cancelled' || r.status === 'rejected') return false;
@@ -635,27 +750,45 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
       // الروستر الأحدث المعتمد يلغي الطلب القديم
     } else {
       const schedItem = (approvedShiftAdj.schedule && approvedShiftAdj.schedule[dateStr]) ||
-                        (approvedShiftAdj.newSchedule && approvedShiftAdj.newSchedule[dateStr]);
+        (approvedShiftAdj.newSchedule && approvedShiftAdj.newSchedule[dateStr]);
       if (schedItem) {
-        const isOff = schedItem.type === 'off' || schedItem.isOff === true;
+        const adjType = resolveDayItemType(schedItem);
+        if (adjType === ROSTER_DAY_TYPES.NO_SHIFT) {
+          return cacheAndReturn(buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+            ...schedItem,
+            isAdjusted: true,
+            adjustmentRequestId: approvedShiftAdj.id,
+            adjustmentLabel: '⏸️ يوم بدون وردية معتمد بطلب رسمي'
+          }));
+        }
+        const isOff = adjType === ROSTER_DAY_TYPES.OFF;
         const adjStart = isOff ? '' : (schedItem.start || '08:00');
         const adjEnd = isOff ? '' : (schedItem.end || '16:00');
         const adjHours = isOff ? 0 : (calcShiftDurationHours(adjStart, adjEnd) || (schedItem.hours !== undefined ? Number(schedItem.hours) : 8));
-        return {
+        return cacheAndReturn({
           ...schedItem,
           type: isOff ? 'off' : 'shift',
           isOff,
+          isNoShift: false,
           start: adjStart,
           end: adjEnd,
           hours: adjHours,
           isAdjusted: true,
           adjustmentRequestId: approvedShiftAdj.id,
           adjustmentLabel: isOff ? '🛋️ راحة معتمدة بطلب رسمي' : '🔄 وردية معتمدة بطلب رسمي'
-        };
+        });
+      }
+
+      if (approvedShiftAdj.actionType === 'set_no_shift') {
+        return cacheAndReturn(buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+          isAdjusted: true,
+          adjustmentRequestId: approvedShiftAdj.id,
+          adjustmentLabel: '⏸️ يوم بدون وردية معتمد بطلب تعديل شيفت'
+        }));
       }
 
       if (approvedShiftAdj.actionType === 'set_rest_day' || approvedShiftAdj.replacementRestDate === dateStr) {
-        return {
+        return cacheAndReturn({
           type: 'off',
           isOff: true,
           hours: 0,
@@ -664,12 +797,12 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
           isAdjusted: true,
           adjustmentRequestId: approvedShiftAdj.id,
           adjustmentLabel: '🛋️ راحة معتمدة بطلب تعديل شيفت'
-        };
+        });
       }
 
       if (approvedShiftAdj.newStartTime && approvedShiftAdj.newEndTime) {
         const adjHours = calcShiftDurationHours(approvedShiftAdj.newStartTime, approvedShiftAdj.newEndTime) || 8;
-        return {
+        return cacheAndReturn({
           type: 'shift',
           isOff: false,
           start: approvedShiftAdj.newStartTime,
@@ -678,16 +811,18 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
           isAdjusted: true,
           adjustmentRequestId: approvedShiftAdj.id,
           adjustmentLabel: '🔄 شيفت معدل بطلب رسمي'
-        };
+        });
       }
     }
   }
 
   // 1. فحص طلبات تبديل الشيفت المعتمدة التي يكون هذا الموظف طرفاً فيها وتخص هذا التاريخ
-  const allSwapRequests = [
-    ...(state?.requests || []),
-    ...(state?.shiftSwaps || [])
-  ];
+  const allSwapRequests = partition
+    ? (empBucket?.swaps || [])
+    : [
+      ...(state?.requests || []),
+      ...(state?.shiftSwaps || [])
+    ];
 
   const approvedSwap = allSwapRequests.find(r => {
     if (!r) return false;
@@ -721,58 +856,65 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
     if (rosterTime > swapTime && hasExplicitDateInRoster) {
       // تم إلغاء/تجاوز التبديل القديم بواسطة الجدول المعتمد الأحدث
     } else {
-    const reqEmpId = approvedSwap.requesterEmpId || approvedSwap.employeeId;
-    const tgtEmpId = approvedSwap.targetEmpId || approvedSwap.targetEmployeeId || approvedSwap.peerEmployeeId;
-    const reqDate = approvedSwap.requesterDate || approvedSwap.date || approvedSwap.startDate;
-    const tgtDate = approvedSwap.targetDate || approvedSwap.targetSwapDate || reqDate;
+      const reqEmpId = approvedSwap.requesterEmpId || approvedSwap.employeeId;
+      const tgtEmpId = approvedSwap.targetEmpId || approvedSwap.targetEmployeeId || approvedSwap.peerEmployeeId;
+      const reqDate = approvedSwap.requesterDate || approvedSwap.date || approvedSwap.startDate;
+      const tgtDate = approvedSwap.targetDate || approvedSwap.targetSwapDate || reqDate;
 
-    const isRequester = String(reqEmpId) === empIdStr || (empCodeStr && String(approvedSwap.employeeCode) === empCodeStr);
-    const otherEmpId = isRequester ? tgtEmpId : reqEmpId;
-    const otherEmp = (state?.employees || []).find(e => e && (String(e.id) === String(otherEmpId) || (e.code && String(e.code) === String(otherEmpId))));
-    const otherEmpName = otherEmp?.name || (isRequester ? approvedSwap.targetEmpName : approvedSwap.requesterEmpName) || 'الزميل';
+      const isRequester = String(reqEmpId) === empIdStr || (empCodeStr && String(approvedSwap.employeeCode) === empCodeStr);
+      const otherEmpId = isRequester ? tgtEmpId : reqEmpId;
+      const otherEmp = partition
+        ? partition.empByKey.get(String(otherEmpId))
+        : (state?.employees || []).find(e => e && (String(e.id) === String(otherEmpId) || (e.code && String(e.code) === String(otherEmpId))));
+      const otherEmpName = otherEmp?.name || (isRequester ? approvedSwap.targetEmpName : approvedSwap.requesterEmpName) || 'الزميل';
 
-    // استخراج جدول كل طرف الأصلي في هذا التاريخ dateStr مع مراعاة الفرع المستهدف
-    const myBaseSched = getEmployeeBaseDaySchedule(empIdStr, dateStr, state, targetBranchId);
-    const otherBaseSched = getEmployeeBaseDaySchedule(otherEmpId, dateStr, state);
+      // استخراج جدول كل طرف الأصلي في هذا التاريخ dateStr مع مراعاة الفرع المستهدف
+      const myBaseSched = getEmployeeBaseDaySchedule(empIdStr, dateStr, state, targetBranchId);
+      const otherBaseSched = getEmployeeBaseDaySchedule(otherEmpId, dateStr, state);
 
-    const isOtherOff = !otherBaseSched || otherBaseSched.type === 'off' || otherBaseSched.isOff === true;
-    const isMyOff = !myBaseSched || myBaseSched.type === 'off' || myBaseSched.isOff === true;
+      const otherType = otherBaseSched ? resolveDayItemType(otherBaseSched) : ROSTER_DAY_TYPES.OFF;
+      const myType = myBaseSched ? resolveDayItemType(myBaseSched) : ROSTER_DAY_TYPES.OFF;
+      const isOtherNonWork = otherType !== ROSTER_DAY_TYPES.SHIFT;
+      const isMyNonWork = myType !== ROSTER_DAY_TYPES.SHIFT;
 
-    const prevStart = myBaseSched?.start || '';
-    const prevEnd = myBaseSched?.end || '';
-    const prevHours = isMyOff ? 0 : (myBaseSched?.hours !== undefined ? myBaseSched.hours : 8);
-    const prevType = isMyOff ? 'off' : 'shift';
+      const prevStart = myBaseSched?.start || '';
+      const prevEnd = myBaseSched?.end || '';
+      const prevHours = isMyNonWork ? 0 : (myBaseSched?.hours !== undefined ? myBaseSched.hours : 8);
+      const prevType = myType;
 
-    const newStart = isOtherOff ? '' : (otherBaseSched?.start || '08:00');
-    const newEnd = isOtherOff ? '' : (otherBaseSched?.end || '16:00');
-    const newHours = isOtherOff ? 0 : (otherBaseSched?.hours !== undefined ? otherBaseSched.hours : 8);
+      const newStart = isOtherNonWork ? '' : (otherBaseSched?.start || '08:00');
+      const newEnd = isOtherNonWork ? '' : (otherBaseSched?.end || '16:00');
+      const newHours = isOtherNonWork ? 0 : (otherBaseSched?.hours !== undefined ? otherBaseSched.hours : 8);
 
-    const swapNote = isOtherOff
-      ? `🛋️ راحة متبدلة مع ${otherEmpName}${!isMyOff && prevStart ? ` (سابقاً وردية: ${prevStart} – ${prevEnd})` : ''}`
-      : `🔄 وردية متبدلة (${newStart} – ${newEnd}) مع ${otherEmpName}${isMyOff ? ' (سابقاً: راحة أسبوعية)' : ` (سابقاً: ${prevStart} – ${prevEnd})`}`;
+      const swapNote = otherType === ROSTER_DAY_TYPES.NO_SHIFT
+        ? `⏸️ بدون وردية متبدل مع ${otherEmpName}${!isMyNonWork && prevStart ? ` (سابقاً وردية: ${prevStart} – ${prevEnd})` : ''}`
+        : isOtherNonWork
+          ? `🛋️ راحة متبدلة مع ${otherEmpName}${!isMyNonWork && prevStart ? ` (سابقاً وردية: ${prevStart} – ${prevEnd})` : ''}`
+          : `🔄 وردية متبدلة (${newStart} – ${newEnd}) مع ${otherEmpName}${myType === ROSTER_DAY_TYPES.OFF ? ' (سابقاً: راحة أسبوعية)' : myType === ROSTER_DAY_TYPES.NO_SHIFT ? ' (سابقاً: بدون وردية)' : ` (سابقاً: ${prevStart} – ${prevEnd})`}`;
 
-    return {
-      type: isOtherOff ? 'off' : 'shift',
-      isOff: isOtherOff,
-      start: newStart,
-      end: newEnd,
-      hours: newHours,
-      isSwapped: true,
-      swapRequestId: approvedSwap.id,
-      swappedWithId: otherEmpId,
-      swappedWithName: otherEmpName,
-      swapDate: dateStr,
-      prevType,
-      prevStart,
-      prevEnd,
-      prevHours,
-      swapNote
-    };
+      return cacheAndReturn({
+        type: otherType,
+        isOff: otherType === ROSTER_DAY_TYPES.OFF,
+        isNoShift: otherType === ROSTER_DAY_TYPES.NO_SHIFT,
+        start: newStart,
+        end: newEnd,
+        hours: newHours,
+        isSwapped: true,
+        swapRequestId: approvedSwap.id,
+        swappedWithId: otherEmpId,
+        swappedWithName: otherEmpName,
+        swapDate: dateStr,
+        prevType,
+        prevStart,
+        prevEnd,
+        prevHours,
+        swapNote
+      });
     }
   }
 
   // 2. في حال عدم وجود تبديل معتمد، استخراج الجدول الطبيعي للموظف
-  return getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId);
+  return cacheAndReturn(getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId));
 }
 
 /**
@@ -821,12 +963,16 @@ export function applyShiftSwapToRosters(targetReq, currentRosters = [], employee
   if (targetReq.type === 'shift_edit') {
     const ros = ensureRoster(empAId, monthKeyA, dateA);
     const newSchedule = { ...(ros.schedule || {}) };
+    const nextType = targetReq.newDayType || (targetReq.isNoShift ? 'no_shift' : (targetReq.isOff ? 'off' : 'shift'));
+    const isOffNext = nextType === 'off';
+    const isNoShiftNext = nextType === 'no_shift';
     const updatedDayItem = {
-      type: targetReq.newDayType || (targetReq.isOff ? 'off' : 'shift'),
-      start: targetReq.newStart || '08:00',
-      end: targetReq.newEnd || '16:00',
-      hours: targetReq.newHours || 8,
-      isOff: targetReq.newDayType === 'off' || targetReq.isOff === true
+      type: nextType,
+      start: (isOffNext || isNoShiftNext) ? '' : (targetReq.newStart || '08:00'),
+      end: (isOffNext || isNoShiftNext) ? '' : (targetReq.newEnd || '16:00'),
+      hours: (isOffNext || isNoShiftNext) ? 0 : (targetReq.newHours || 8),
+      isOff: isOffNext,
+      isNoShift: isNoShiftNext
     };
     newSchedule[dateA] = updatedDayItem;
 
@@ -849,101 +995,57 @@ export function applyShiftSwapToRosters(targetReq, currentRosters = [], employee
     const jsDayA = new Date(dateA + 'T00:00:00').getDay();
     const jsDayB = new Date(dateB + 'T00:00:00').getDay();
 
-    // استخراج الجدول الأساسي لكل طرف قبل التبديل في التاريخين dateA و dateB
     const getBase = (sched, jsDay, dStr) => {
       if (sched[dStr] && sched[dStr].prevType) {
-        const isOffPrev = sched[dStr].prevType === 'off';
+        const prevType = sched[dStr].prevType;
+        if (prevType === 'no_shift') {
+          return buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT);
+        }
+        const isOffPrev = prevType === 'off';
         return {
           type: isOffPrev ? 'off' : 'shift',
           isOff: isOffPrev,
+          isNoShift: false,
           start: isOffPrev ? '' : (sched[dStr].prevStart || '08:00'),
           end: isOffPrev ? '' : (sched[dStr].prevEnd || '16:00'),
           hours: isOffPrev ? 0 : (sched[dStr].prevHours || 8)
         };
       }
-      return getDayScheduleFromMap(sched, jsDay, null) || { type: 'shift', isOff: false, start: '08:00', end: '16:00', hours: 8 };
+      return getDayScheduleFromMap(sched, jsDay, null) || { type: 'shift', isOff: false, isNoShift: false, start: '08:00', end: '16:00', hours: 8 };
+    };
+
+    const buildSwappedDay = (taken, prev, peerId, peerName) => {
+      const takenType = resolveDayItemType(taken);
+      const prevType = resolveDayItemType(prev);
+      const isNonWork = takenType !== ROSTER_DAY_TYPES.SHIFT;
+      return {
+        type: takenType,
+        isOff: takenType === ROSTER_DAY_TYPES.OFF,
+        isNoShift: takenType === ROSTER_DAY_TYPES.NO_SHIFT,
+        start: isNonWork ? '' : (taken.start || '08:00'),
+        end: isNonWork ? '' : (taken.end || '16:00'),
+        hours: isNonWork ? 0 : (taken.hours !== undefined ? taken.hours : 8),
+        isSwapped: true,
+        swappedWith: peerId,
+        swappedWithName: peerName,
+        swapRequestId: targetReq.id,
+        prevType,
+        prevStart: prev.start || '',
+        prevEnd: prev.end || '',
+        prevHours: prev.hours || 0
+      };
     };
 
     const origA_on_dateA = getBase(schedA, jsDayA, dateA);
     const origB_on_dateA = getBase(schedB, jsDayA, dateA);
+    schedA[dateA] = buildSwappedDay(origB_on_dateA, origA_on_dateA, empBId, empBName);
+    schedB[dateA] = buildSwappedDay(origA_on_dateA, origB_on_dateA, empAId, empAName);
 
-    // 1. في تاريخ dateA:
-    // الموظف A يأخذ ما كان مقرراً للموظف B في dateA
-    const isOffB_dateA = origB_on_dateA.type === 'off' || origB_on_dateA.isOff === true;
-    schedA[dateA] = {
-      type: isOffB_dateA ? 'off' : 'shift',
-      isOff: isOffB_dateA,
-      start: isOffB_dateA ? '' : (origB_on_dateA.start || '08:00'),
-      end: isOffB_dateA ? '' : (origB_on_dateA.end || '16:00'),
-      hours: isOffB_dateA ? 0 : (origB_on_dateA.hours !== undefined ? origB_on_dateA.hours : 8),
-      isSwapped: true,
-      swappedWith: empBId,
-      swappedWithName: empBName,
-      swapRequestId: targetReq.id,
-      prevType: origA_on_dateA.type === 'off' || origA_on_dateA.isOff ? 'off' : 'shift',
-      prevStart: origA_on_dateA.start || '',
-      prevEnd: origA_on_dateA.end || '',
-      prevHours: origA_on_dateA.hours || 0
-    };
-
-    // الموظف B يأخذ ما كان مقرراً للموظف A في dateA
-    const isOffA_dateA = origA_on_dateA.type === 'off' || origA_on_dateA.isOff === true;
-    schedB[dateA] = {
-      type: isOffA_dateA ? 'off' : 'shift',
-      isOff: isOffA_dateA,
-      start: isOffA_dateA ? '' : (origA_on_dateA.start || '08:00'),
-      end: isOffA_dateA ? '' : (origA_on_dateA.end || '16:00'),
-      hours: isOffA_dateA ? 0 : (origA_on_dateA.hours !== undefined ? origA_on_dateA.hours : 8),
-      isSwapped: true,
-      swappedWith: empAId,
-      swappedWithName: empAName,
-      swapRequestId: targetReq.id,
-      prevType: origB_on_dateA.type === 'off' || origB_on_dateA.isOff ? 'off' : 'shift',
-      prevStart: origB_on_dateA.start || '',
-      prevEnd: origB_on_dateA.end || '',
-      prevHours: origB_on_dateA.hours || 0
-    };
-
-    // 2. في تاريخ dateB (إذا كان مختلفاً عن dateA):
     if (dateA !== dateB) {
       const origA_on_dateB = getBase(schedA, jsDayB, dateB);
       const origB_on_dateB = getBase(schedB, jsDayB, dateB);
-
-      // الموظف A يأخذ ما كان مقرراً للموظف B في dateB
-      const isOffB_dateB = origB_on_dateB.type === 'off' || origB_on_dateB.isOff === true;
-      schedA[dateB] = {
-        type: isOffB_dateB ? 'off' : 'shift',
-        isOff: isOffB_dateB,
-        start: isOffB_dateB ? '' : (origB_on_dateB.start || '08:00'),
-        end: isOffB_dateB ? '' : (origB_on_dateB.end || '16:00'),
-        hours: isOffB_dateB ? 0 : (origB_on_dateB.hours !== undefined ? origB_on_dateB.hours : 8),
-        isSwapped: true,
-        swappedWith: empBId,
-        swappedWithName: empBName,
-        swapRequestId: targetReq.id,
-        prevType: origA_on_dateB.type === 'off' || origA_on_dateB.isOff ? 'off' : 'shift',
-        prevStart: origA_on_dateB.start || '',
-        prevEnd: origA_on_dateB.end || '',
-        prevHours: origA_on_dateB.hours || 0
-      };
-
-      // الموظف B يأخذ ما كان مقرراً للموظف A في dateB
-      const isOffA_dateB = origA_on_dateB.type === 'off' || origA_on_dateB.isOff === true;
-      schedB[dateB] = {
-        type: isOffA_dateB ? 'off' : 'shift',
-        isOff: isOffA_dateB,
-        start: isOffA_dateB ? '' : (origA_on_dateB.start || '08:00'),
-        end: isOffA_dateB ? '' : (origA_on_dateB.end || '16:00'),
-        hours: isOffA_dateB ? 0 : (origA_on_dateB.hours !== undefined ? origA_on_dateB.hours : 8),
-        isSwapped: true,
-        swappedWith: empAId,
-        swappedWithName: empAName,
-        swapRequestId: targetReq.id,
-        prevType: origB_on_dateB.type === 'off' || origB_on_dateB.isOff ? 'off' : 'shift',
-        prevStart: origB_on_dateB.start || '',
-        prevEnd: origB_on_dateB.end || '',
-        prevHours: origB_on_dateB.hours || 0
-      };
+      schedA[dateB] = buildSwappedDay(origB_on_dateB, origA_on_dateB, empBId, empBName);
+      schedB[dateB] = buildSwappedDay(origA_on_dateB, origB_on_dateB, empAId, empAName);
     }
 
     updatedRosters = updatedRosters.map((r) => {
@@ -1094,15 +1196,20 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
     const targetKey = mappedDay || (isIso ? rawKey : null);
 
     if (targetKey && val && typeof val === 'object') {
-      const isOff = val.type === 'off' || val.isOff === true || val.type === 'راحة';
-      const item = {
-        ...val,
-        type: isOff ? 'off' : 'shift',
-        isOff,
-        start: isOff ? '' : (val.start || val.checkIn || ''),
-        end: isOff ? '' : (val.end || val.checkOut || ''),
-        hours: val.hours !== undefined ? val.hours : (isOff ? 0 : 8)
-      };
+      const dayType = resolveDayItemType(val);
+      const isNoShift = dayType === ROSTER_DAY_TYPES.NO_SHIFT;
+      const isOff = dayType === ROSTER_DAY_TYPES.OFF;
+      const item = isNoShift
+        ? buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, val)
+        : {
+          ...val,
+          type: isOff ? 'off' : 'shift',
+          isOff,
+          isNoShift: false,
+          start: isOff ? '' : (val.start || val.checkIn || ''),
+          end: isOff ? '' : (val.end || val.checkOut || ''),
+          hours: val.hours !== undefined ? val.hours : (isOff ? 0 : 8)
+        };
       normalized[targetKey] = item;
 
       if (isIso) {
@@ -1127,17 +1234,21 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
         if (arDay) {
           weekdayBuckets[arDay].push(item);
         }
-      } catch {}
+      } catch { }
     });
 
     Object.entries(weekdayBuckets).forEach(([arDay, items]) => {
       if (items.length > 0) {
         let offCount = 0;
+        let noShiftCount = 0;
         let shiftCount = 0;
         let sampleShift = null;
 
         items.forEach((it) => {
-          if (it.type === 'off' || it.isOff) {
+          const itType = resolveDayItemType(it);
+          if (itType === ROSTER_DAY_TYPES.NO_SHIFT) {
+            noShiftCount++;
+          } else if (itType === ROSTER_DAY_TYPES.OFF) {
             offCount++;
           } else {
             shiftCount++;
@@ -1148,19 +1259,23 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
         });
 
         // إذا كان هناك إجماع أو أغلبية واضحة للأيام في الشهر
-        if (offCount > shiftCount) {
+        if (noShiftCount > shiftCount && noShiftCount >= offCount) {
+          normalized[arDay] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT);
+        } else if (offCount > shiftCount) {
           normalized[arDay] = {
             type: 'off',
             isOff: true,
+            isNoShift: false,
             start: '',
             end: '',
             hours: 0
           };
-        } else if (shiftCount >= offCount && sampleShift) {
+        } else if (shiftCount >= (offCount + noShiftCount) && sampleShift) {
           normalized[arDay] = {
             ...sampleShift,
             type: 'shift',
             isOff: false,
+            isNoShift: false,
             start: sampleShift.start || '08:00',
             end: sampleShift.end || '16:00',
             hours: sampleShift.hours !== undefined ? sampleShift.hours : 8
@@ -1204,15 +1319,21 @@ export function projectRosterToMonth(rawSchedule, cycleRangeOrMonth, options = {
     const isIso = /^\d{4}-\d{2}-\d{2}$/.test(String(k).trim());
     const targetKey = mapped || (isIso ? String(k).trim() : null);
     if (targetKey) {
-      const isOff = v.type === 'off' || v.isOff === true || v.type === 'راحة';
-      normalized[targetKey] = {
-        ...v,
-        type: isOff ? 'off' : 'shift',
-        isOff,
-        start: isOff ? '' : (v.start || v.checkIn || ''),
-        end: isOff ? '' : (v.end || v.checkOut || ''),
-        hours: v.hours !== undefined ? v.hours : (isOff ? 0 : 8)
-      };
+      const dayType = resolveDayItemType(v);
+      if (dayType === ROSTER_DAY_TYPES.NO_SHIFT) {
+        normalized[targetKey] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, v);
+      } else {
+        const isOff = dayType === ROSTER_DAY_TYPES.OFF;
+        normalized[targetKey] = {
+          ...v,
+          type: isOff ? 'off' : 'shift',
+          isOff,
+          isNoShift: false,
+          start: isOff ? '' : (v.start || v.checkIn || ''),
+          end: isOff ? '' : (v.end || v.checkOut || ''),
+          hours: v.hours !== undefined ? v.hours : (isOff ? 0 : 8)
+        };
+      }
     }
   });
 
@@ -1369,13 +1490,16 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
   }
 
   // Look up in state.employees if empObj is missing or has missing branches
+  const partition = state?._payrollPartition?._isPayrollPartition ? state._payrollPartition : null;
   if (!empObj || !empObj.branchesDetails) {
-    const found = (state.employees || []).find(e => e && (
-      (empIdStr && String(e.id).trim() === empIdStr) ||
-      (empIdStr && e.code && String(e.code).trim() === empIdStr) ||
-      (empCodeStr && String(e.code).trim() === empCodeStr) ||
-      (empCodeStr && String(e.id).trim() === empCodeStr)
-    ));
+    const found = partition
+      ? (partition.empByKey.get(empIdStr) || (empCodeStr ? partition.empByKey.get(empCodeStr) : null))
+      : (state.employees || []).find(e => e && (
+        (empIdStr && String(e.id).trim() === empIdStr) ||
+        (empIdStr && e.code && String(e.code).trim() === empIdStr) ||
+        (empCodeStr && String(e.code).trim() === empCodeStr) ||
+        (empCodeStr && String(e.id).trim() === empCodeStr)
+      ));
     if (found) {
       empObj = { ...found, ...(typeof employee === 'object' ? employee : {}) };
       empIdStr = String(found.id).trim();
@@ -1390,18 +1514,40 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     return null;
   }
 
-  const rosters = state.rosters || [];
-  const requests = state.requests || [];
   const targetBIdStr = explicitBranchId ? String(explicitBranchId).trim() : null;
+  const resolvedMemoKey = partition ? `${empIdStr || empCodeStr}|${targetBIdStr || ''}|${selectedMonth ? String(selectedMonth).trim() : ''}` : '';
+  if (partition && partition.resolvedRosterMemo?.has(resolvedMemoKey)) {
+    return partition.resolvedRosterMemo.get(resolvedMemoKey);
+  }
+  const cacheRosterRes = (res) => {
+    if (partition && partition.resolvedRosterMemo) {
+      partition.resolvedRosterMemo.set(resolvedMemoKey, res);
+    }
+    return res;
+  };
+
+  const rosters = partition
+    ? ((partition.rostersByEmp.get(empIdStr) || []).concat(empCodeStr && empCodeStr !== empIdStr ? (partition.rostersByEmp.get(empCodeStr) || []) : []))
+    : (state.rosters || []);
+  const empBucketForRoster = partition
+    ? (partition.reqBucketsByEmp.get(empIdStr) || (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr) : null))
+    : null;
+  const requests = partition
+    ? (empBucketForRoster?.shiftAdj?.length ? empBucketForRoster.shiftAdj : (empBucketForRoster?.all || []))
+    : (state.requests || []);
 
   // Find target branch object in state.branches if available
-  const targetBObj = targetBIdStr ? (state.branches || []).find(b => 
-    b && (
-      String(b.id) === targetBIdStr || 
-      String(b.branchCode || '') === targetBIdStr || 
-      (b.name && String(b.name).trim().toLowerCase() === targetBIdStr.toLowerCase())
-    )
-  ) : null;
+  const targetBObj = targetBIdStr
+    ? (partition?.branchLookup
+      ? (partition.branchLookup.exactMap.get(targetBIdStr) || partition.branchLookup.exactMap.get(targetBIdStr.toLowerCase()) || null)
+      : (state.branches || []).find(b =>
+        b && (
+          String(b.id) === targetBIdStr ||
+          String(b.branchCode || '') === targetBIdStr ||
+          (b.name && String(b.name).trim().toLowerCase() === targetBIdStr.toLowerCase())
+        )
+      ))
+    : null;
 
   const isMultiBranch = Array.isArray(effectiveEmp?.branchesDetails) && effectiveEmp.branchesDetails.length > 1;
 
@@ -1454,9 +1600,9 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     if (itemBStr.toLowerCase() === targetBIdStr.toLowerCase()) return true;
 
     if (targetBObj) {
-      if (itemBStr === String(targetBObj.id) || 
-          (targetBObj.branchCode && itemBStr.toLowerCase() === String(targetBObj.branchCode).toLowerCase()) || 
-          (targetBObj.name && itemBStr.toLowerCase() === String(targetBObj.name).trim().toLowerCase())) {
+      if (itemBStr === String(targetBObj.id) ||
+        (targetBObj.branchCode && itemBStr.toLowerCase() === String(targetBObj.branchCode).toLowerCase()) ||
+        (targetBObj.name && itemBStr.toLowerCase() === String(targetBObj.name).trim().toLowerCase())) {
         return true;
       }
     }
@@ -1583,27 +1729,30 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     return score;
   };
 
+  const isUnifiedMultiBranchRecord = (item) =>
+    Boolean(item && (item.isUnifiedMaster || String(item.id || '').includes('unified') || (item.isMultiBranch && !String(item.id || '').includes('_b_'))));
+
   const candidates = [];
 
   // 1. Gather all matching approved records from state.rosters
   rosters.forEach((r) => {
     if (!matchesEmployee(r)) return;
-    if (r.status === 'rejected' || r.status === 'draft') return;
+    if (r.status === 'rejected' || r.status === 'draft' || r.isFallback) return;
 
     const rawSch = r.schedule || r.shifts || r.workSchedule || r.newSchedule;
     const hasValidSch = Boolean(rawSch && typeof rawSch === 'object' && Object.keys(rawSch).length > 0);
 
-    const isApproved = 
-      r.status === 'approved' || 
-      r.status === 'active' || 
-      r.status === 'معتمد' || 
-      r.adminApproved === true || 
-      r.branchApproved === true || 
-      r.isApproved === true || 
+    const isApproved =
+      r.status === 'approved' ||
+      r.status === 'active' ||
+      r.status === 'معتمد' ||
+      r.adminApproved === true ||
+      r.branchApproved === true ||
+      r.isApproved === true ||
       (!r.status && hasValidSch);
 
     if (!isApproved) return;
-    if (!branchMatches(r.branchId)) return;
+    if (!branchMatches(r.branchId) && !isUnifiedMultiBranchRecord(r)) return;
 
     const score = getCandidateScore({ ...r, schedule: rawSch });
     candidates.push({
@@ -1618,31 +1767,41 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
   // 2. Gather all matching approved records from state.requests
   requests.forEach((req) => {
     if (!matchesEmployee(req)) return;
-    if (req.status === 'rejected' || req.status === 'cancelled') return;
+    if (req.supersededByAdmin || req.status === 'superseded' || req.status === 'rejected' || req.status === 'cancelled' || req.isCancelled) return;
 
     const rawSch = req.schedule || req.newSchedule || req.details?.schedule || req.roster?.schedule || req.workSchedule;
     const hasValidSch = Boolean(rawSch && typeof rawSch === 'object' && Object.keys(rawSch).length > 0);
     if (!hasValidSch) return;
 
     const reqType = String(req.type || '').toLowerCase();
-    const isRosterType = 
-      !req.type || 
-      reqType.includes('roster') || 
-      reqType.includes('schedule') || 
-      reqType.includes('shift') || 
+    // استبعاد طلبات تعديل اليوم الواحد أو التبديل من منافسة الجدول الشهري الكامل؛
+    // لأنها تُطبَّق على مستوى اليوم المحدد داخل getEmployeeDaySchedule ولا يجوز أن تستبدل جدول الشهر كله.
+    if (
+      reqType === 'shift_adjustment' ||
+      reqType === 'shift_edit' ||
+      reqType === 'shift_swap' ||
+      reqType === 'swap' ||
+      (req.date && !reqType.includes('roster') && Object.keys(rawSch).length <= 2)
+    ) {
+      return;
+    }
+    const isRosterType =
+      !req.type ||
+      reqType.includes('roster') ||
+      reqType.includes('schedule') ||
       Boolean(req.schedule || req.newSchedule);
 
     if (!isRosterType) return;
 
-    const isApproved = 
-      req.status === 'approved' || 
-      req.status === 'active' || 
-      req.status === 'معتمد' || 
-      req.adminApproved === true || 
+    const isApproved =
+      req.status === 'approved' ||
+      req.status === 'active' ||
+      req.status === 'معتمد' ||
+      req.adminApproved === true ||
       req.isApproved === true;
 
     if (!isApproved) return;
-    if (!branchMatches(req.branchId)) return;
+    if (!branchMatches(req.branchId) && !isUnifiedMultiBranchRecord(req)) return;
 
     const reqItem = {
       id: req.id,
@@ -1665,11 +1824,14 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
   });
 
   // 2.5. Direct Secondment Schedule Integration (state.secondments)
-  if (Array.isArray(state?.secondments)) {
-    const activeSecs = (state.secondments || []).filter(sec => {
+  const secondmentsSourceForRoster = partition
+    ? ((partition.secondmentsByEmp.get(empIdStr) || []).concat(empCodeStr && empCodeStr !== empIdStr ? (partition.secondmentsByEmp.get(empCodeStr) || []) : []))
+    : (state?.secondments || []);
+  if (Array.isArray(secondmentsSourceForRoster) && secondmentsSourceForRoster.length > 0) {
+    const activeSecs = secondmentsSourceForRoster.filter(sec => {
       if (!sec || sec.status !== 'ACTIVE') return false;
-      const matchEmp = 
-        (empIdStr && String(sec.employeeId).trim() === empIdStr) || 
+      const matchEmp =
+        (empIdStr && String(sec.employeeId).trim() === empIdStr) ||
         (empCodeStr && String(sec.employeeCode).trim() === empCodeStr) ||
         (empCodeStr && String(sec.employeeId).trim() === empCodeStr) ||
         (empIdStr && String(sec.employeeCode).trim() === empIdStr);
@@ -1743,8 +1905,8 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
 
   // 3. Fallback: Employee profile branch assignment schedule (employee.branchesDetails)
   if (Array.isArray(employee.branchesDetails)) {
-    const bd = employee.branchesDetails.find(b => 
-      String(b.branchId) === targetBIdStr || 
+    const bd = employee.branchesDetails.find(b =>
+      String(b.branchId) === targetBIdStr ||
       (targetBObj && String(b.branchId) === String(targetBObj.id))
     );
     if (bd && bd.schedule && typeof bd.schedule === 'object' && Object.keys(bd.schedule).length > 0) {
@@ -1780,59 +1942,10 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
   }
 
   if (candidates.length === 0) {
-    // 🌟 صمام أمان حاسم: إذا كان البحث لفرع محدد ولم نجد له جدولاً منفصلاً،
-    // نتحقق أولاً مما إذا كان للموظف جدول شهري معتمد أساسي (في فرعه الأصلي أو جدول عام)
-    // لتفادي فرض جدول افتراضي وهمي 09:00 صباحاً والتسبب في تسجيل مئات دقائق التأخير بالخطأ
-    if (targetBIdStr) {
-      const primaryRoster = getResolvedEmployeeRoster(employee, null, arg3, arg4);
-      if (primaryRoster && !primaryRoster.isFallback && primaryRoster.schedule && Object.keys(primaryRoster.schedule).length > 0) {
-        return primaryRoster;
-      }
-    }
-
-    // 5. صمام الأمان النهائي: توليد جدول افتراضي يستند إلى ساعات العمل المقررة في ملف الموظف وفرعه
-    const rawHrs = parseFloat(employee.workHoursPerDay || employee.workHours || 8) || 8;
-    const hours = Math.min(16, Math.max(4, rawHrs));
-    
-    // حساب مواعيد الوردية القياسية بناءً على الساعات (افتراضياً تبدأ 09:00 صباحاً)
-    const startHour = 9;
-    const endTotal = (startHour + Math.round(hours)) % 24;
-    const startTimeStr = `${String(startHour).padStart(2, '0')}:00`;
-    const endTimeStr = `${String(endTotal).padStart(2, '0')}:00`;
-    
-    const dayNames = ['السبت', 'الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
-    const dayNamesEn = ['Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
-    const empOffs = Array.isArray(effectiveEmp?.weekly_off_days) ? effectiveEmp.weekly_off_days
-      : Array.isArray(effectiveEmp?.weeklyRestDays) ? effectiveEmp.weeklyRestDays
-      : Array.isArray(effectiveEmp?.offDays) ? effectiveEmp.offDays
-      : ['الجمعة'];
-
-    const defaultTemplate = {};
-    dayNames.forEach((arName, idx) => {
-      const enName = dayNamesEn[idx].toLowerCase();
-      const arClean = arName.replace(/[إأآ]/g, 'ا');
-      const isOff = empOffs.some(d => {
-        const str = String(d || '').trim().toLowerCase();
-        const strClean = str.replace(/[إأآ]/g, 'ا');
-        return str === enName || str === arName.toLowerCase() || strClean === arClean;
-      });
-      if (isOff) {
-        defaultTemplate[arName] = { type: 'off', isOff: true, start: '', end: '', hours: 0 };
-      } else {
-        defaultTemplate[arName] = { type: 'shift', start: startTimeStr, end: endTimeStr, hours, isOff: false };
-      }
-    });
-
-    return {
-      id: `default_roster_${effectiveEmp?.id || empIdStr}_${selectedMonth || 'active'}`,
-      employeeId: effectiveEmp?.id || empIdStr,
-      branchId: targetBIdStr || effectiveEmp?.branchId || null,
-      month: selectedMonth || null,
-      schedule: defaultTemplate,
-      status: 'approved',
-      source: 'profile_default_fallback',
-      isFallback: true
-    };
+    // إزالة الجدول الافتراضي الوهمي ومنع تسرب جدول فرع آخر:
+    // عندما لا يمتلك الموظف جدولاً شهرياً معتمداً لهذا الفرع، تُرجع الدالة null
+    // بحيث تُعامل جميع أيامه كـ "ليس له وردية" حتى يتم إعداد واعتماد جدوله الشهري.
+    return cacheRosterRes(null);
   }
 
   // Sort candidates by score descending, then by approval timestamp descending
@@ -1847,6 +1960,122 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
 
   const winner = candidates[0];
   let resolvedSchedule = normalizeSchedule(winner.schedule, normSelectedMonth);
+
+  // 🌟 دمج آمن لجداول الفروع المتعددة عند طلب الجدول الشامل (targetBIdStr === null)
+  // في حال كانت بيانات الموظف مخزنة كجداول فرعية منفصلة لكل فرع بدون سجل isUnifiedMaster موحد
+  const isWinnerUnified = Boolean(
+    winner.isUnifiedMaster ||
+    String(winner.id || '').includes('unified') ||
+    winner.isSecondmentRoster
+  );
+  if (!targetBIdStr && isMultiBranch && !isWinnerUnified) {
+    const sameTierCandidates = candidates.filter((c) => {
+      if (!c || !c.schedule || c.isSecondmentRoster) return false;
+      if (winner.source === 'rosters' || winner.source === 'requests') {
+        return (c.source === 'rosters' || c.source === 'requests') && Math.abs(c.score - winner.score) <= 260;
+      }
+      return c.source === winner.source;
+    });
+
+    const mergeSources = sameTierCandidates.length > 1 ? sameTierCandidates : [winner];
+    const hasSplitArtifacts = mergeSources.length > 1 || Object.values(resolvedSchedule || {}).some(
+      (item) => item && typeof item === 'object' && item.isOtherBranchShift && Array.isArray(item.otherBranchShifts) && item.otherBranchShifts.length > 0
+    );
+
+    if (hasSplitArtifacts) {
+      const normalizedSources = mergeSources.map((c) => ({
+        branchId: c.branchId || null,
+        schedule: c === winner ? resolvedSchedule : (normalizeSchedule(c.schedule, normSelectedMonth) || c.schedule)
+      }));
+
+      const allKeys = new Set();
+      normalizedSources.forEach((src) => {
+        if (src.schedule && typeof src.schedule === 'object') {
+          Object.keys(src.schedule).forEach((k) => allKeys.add(k));
+        }
+      });
+
+      const mergedSchedule = {};
+      allKeys.forEach((key) => {
+        const collectedShifts = [];
+        const seenShiftSig = new Set();
+        let preHireEntry = null;
+        let sampleShiftMeta = null;
+
+        normalizedSources.forEach((src) => {
+          const item = src.schedule?.[key];
+          if (!item || typeof item !== 'object') return;
+          if (item.isPreHire && !preHireEntry) {
+            preHireEntry = item;
+          }
+          const dayShifts = getDayShiftsList(item, src.branchId);
+          dayShifts.forEach((sh) => {
+            if (!sh) return;
+            const sBId = String(sh.branchId || src.branchId || '').trim();
+            const sig = `${sBId}|${sh.start || ''}|${sh.end || ''}`;
+            if (!seenShiftSig.has(sig)) {
+              seenShiftSig.add(sig);
+              collectedShifts.push({
+                ...sh,
+                branchId: sBId || sh.branchId || null
+              });
+              if (!sampleShiftMeta) sampleShiftMeta = item;
+            }
+          });
+        });
+
+        if (collectedShifts.length > 0) {
+          const prim = collectedShifts[0];
+          const sec = collectedShifts[1] || null;
+          const totalHrs = Math.round(collectedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0) * 10) / 10;
+          mergedSchedule[key] = {
+            ...(sampleShiftMeta || {}),
+            type: 'shift',
+            isOff: false,
+            isOtherBranchShift: false,
+            start: prim.start || '08:00',
+            end: prim.end || '16:00',
+            hours: totalHrs || prim.hours || 8,
+            branchId: prim.branchId || null,
+            branchName: prim.branchName || sampleShiftMeta?.branchName || null,
+            shifts: collectedShifts,
+            hasSecondShift: Boolean(sec),
+            secondShift: sec ? { ...sec } : null,
+            otherBranchShifts: collectedShifts.slice(1)
+          };
+        } else if (preHireEntry) {
+          mergedSchedule[key] = preHireEntry;
+        } else {
+          const dayItems = normalizedSources.map((src) => src.schedule?.[key]).filter((it) => it && typeof it === 'object');
+          const noShiftItem = dayItems.find((it) => isNoShiftDayItem(it));
+          const hasExplicitOff = dayItems.some((it) => !it.isPreHire && !it.isOtherBranchShift && isOffDayItem(it));
+          const firstItem = dayItems[0];
+          if (noShiftItem && !hasExplicitOff) {
+            mergedSchedule[key] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+              ...noShiftItem,
+              isOtherBranchShift: false
+            });
+          } else {
+            mergedSchedule[key] = {
+              ...(firstItem || {}),
+              type: 'off',
+              isOff: true,
+              isNoShift: false,
+              isOtherBranchShift: false,
+              start: '',
+              end: '',
+              hours: 0,
+              shifts: []
+            };
+          }
+        }
+      });
+
+      if (Object.keys(mergedSchedule).length > 0) {
+        resolvedSchedule = mergedSchedule;
+      }
+    }
+  }
 
   // 🌟 حماية وتخصيص الموظف متعدد الفروع:
   // إذا تم طلب جدول لفرع محدد وكان الجدول يحتوي على ورديات مخصصة لفرع آخر،
@@ -1901,11 +2130,18 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
         const otherNames = otherShifts.map(s => s.branchName || `فرع ${s.branchId}`).filter(Boolean).join(' و ');
         customizedSchedule[key] = {
           ...dayItem,
+          branchId: targetBIdStr,
+          branchName: targetBObj ? targetBObj.name : (dayItem.branchName || ''),
           isOtherBranchShift: true,
           otherBranchShifts: otherShifts,
           type: 'off',
           isOff: true,
+          start: '',
+          end: '',
           hours: 0,
+          shifts: [],
+          hasSecondShift: false,
+          secondShift: null,
           label: `مجدول بـ ${otherNames || 'فرع آخر'} (${otherShifts.map(s => `${s.start || '—'} إلى ${s.end || '—'}`).join('، ')})`
         };
       }
@@ -1913,11 +2149,11 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     resolvedSchedule = customizedSchedule;
   }
 
-  return {
+  return cacheRosterRes({
     ...winner,
     status: 'approved',
     schedule: resolvedSchedule
-  };
+  });
 }
 
 /**
@@ -1955,13 +2191,22 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
         branchSchedule[key] = dayItem;
         return;
       }
-      if (dayItem.type === 'off' || dayItem.isOff) {
+      if (isNoShiftDayItem(dayItem)) {
+        branchSchedule[key] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+          ...dayItem,
+          branchId: bId,
+          branchName: bName
+        });
+        return;
+      }
+      if (isOffDayItem(dayItem)) {
         branchSchedule[key] = {
           ...dayItem,
           branchId: bId,
           branchName: bName,
           type: 'off',
           isOff: true,
+          isNoShift: false,
           hours: 0,
           shifts: []
         };
@@ -1977,6 +2222,7 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
           branchName: bName,
           type: 'off',
           isOff: true,
+          isNoShift: false,
           hours: 0,
           shifts: []
         };
@@ -2034,6 +2280,8 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
           otherBranchShifts: otherShifts,
           type: 'off',
           isOff: true,
+          start: '',
+          end: '',
           hours: 0,
           shifts: [],
           hasSecondShift: false,
@@ -2089,6 +2337,224 @@ export function checkShiftsOverlap(start1, end1, start2, end2) {
     return false;
   }
 }
+
+/**
+ * فحص ما إذا كان ملف الموظف مسجلاً بنظام المواعيد المتغيرة / بدون جدول شهري ملزم.
+ */
+export function isVariableScheduleProfile(emp) {
+  if (!emp || typeof emp !== 'object') return false;
+  const rawFlag = emp.noMonthlySchedule;
+  return (
+    rawFlag === true ||
+    rawFlag === 'true' ||
+    rawFlag === 1 ||
+    rawFlag === '1' ||
+    rawFlag === 'yes' ||
+    emp.isVariableHours === true ||
+    emp.variableHours === true ||
+    emp.hasNoRoster === true ||
+    emp.scheduleType === 'flexible' ||
+    emp.scheduleType === 'variable'
+  );
+}
+
+const PENDING_ROSTER_REQUEST_TYPES = new Set([
+  'roster_update',
+  'roster_edit',
+  'roster_edit_request',
+  'schedule_edit'
+]);
+
+const PENDING_ROSTER_STATUSES = new Set([
+  'pending',
+  'pending_admin',
+  'pending_branch'
+]);
+
+/**
+ * تصنيف حالة الجدول الشهري لموظف واحد بدقة، مع فصل المواعيد المتغيرة والمنتدبين
+ * تماماً عن فئة عدم وجود جدول معتمد.
+ */
+export function classifyEmployeeRosterStatus(emp, targetBranch = '', selectedMonth = '', state = {}) {
+  if (!emp) {
+    return {
+      key: 'none',
+      source: 'missing',
+      empRoster: null,
+      pendingReq: null,
+      secondment: null,
+      restDaysList: 'الجمعة'
+    };
+  }
+
+  const sec = getActiveSecondment(emp.id, selectedMonth, state);
+  if (sec) {
+    if (targetBranch && String(sec.targetBranchId) !== String(targetBranch)) {
+      return {
+        key: 'seconded_away',
+        source: 'secondment',
+        empRoster: null,
+        pendingReq: null,
+        secondment: sec,
+        restDaysList: 'الجمعة'
+      };
+    }
+    if (sec.scheduleType === 'variable') {
+      return {
+        key: 'no_schedule_variable',
+        source: 'secondment_variable',
+        empRoster: null,
+        pendingReq: null,
+        secondment: sec,
+        restDaysList: 'الجمعة'
+      };
+    }
+    if (sec.scheduleType === 'fixed' && sec.schedule) {
+      const empRoster = getResolvedEmployeeRoster(emp, sec.targetBranchId, state, selectedMonth);
+      return {
+        key: 'approved',
+        source: 'secondment_fixed',
+        empRoster,
+        pendingReq: null,
+        secondment: sec,
+        restDaysList: 'الجمعة'
+      };
+    }
+  }
+
+  if (isVariableScheduleProfile(emp)) {
+    const restDaysList = Array.isArray(emp.weeklyRestDays) && emp.weeklyRestDays.length > 0
+      ? emp.weeklyRestDays.join('، ')
+      : 'الجمعة';
+    return {
+      key: 'no_schedule_variable',
+      source: 'profile_variable',
+      empRoster: null,
+      pendingReq: null,
+      secondment: null,
+      restDaysList
+    };
+  }
+
+  const bId = targetBranch || emp.branchId || emp.branchesDetails?.[0]?.branchId;
+  const empRoster = getResolvedEmployeeRoster(emp, bId, state, selectedMonth);
+  const hasApproved = Boolean(
+    empRoster &&
+    !empRoster.isFallback &&
+    empRoster.status === 'approved' &&
+    empRoster.schedule &&
+    Object.keys(empRoster.schedule).length > 0
+  );
+
+  if (hasApproved) {
+    return {
+      key: 'approved',
+      source: 'roster',
+      empRoster,
+      pendingReq: null,
+      secondment: null,
+      restDaysList: 'الجمعة'
+    };
+  }
+
+  if (empRoster && !empRoster.isFallback && empRoster.status === 'approved') {
+    return {
+      key: 'approved_empty',
+      source: 'roster_empty',
+      empRoster,
+      pendingReq: null,
+      secondment: null,
+      restDaysList: 'الجمعة'
+    };
+  }
+
+  const targetCycleRange = getCycleDateRange(selectedMonth, state?.orgSettings || {});
+  const pendingReq = (state?.requests || []).find(
+    (req) =>
+      (String(req.employeeId) === String(emp.id) || (emp.code && String(req.employeeCode) === String(emp.code))) &&
+      PENDING_ROSTER_REQUEST_TYPES.has(req.type) &&
+      PENDING_ROSTER_STATUSES.has(req.status) &&
+      (!targetBranch || String(req.branchId || '') === String(targetBranch)) &&
+      (!req.month || req.month === selectedMonth || (req.fromDate && req.fromDate <= targetCycleRange.endDate && req.toDate >= targetCycleRange.startDate))
+  ) || null;
+
+  if (pendingReq) {
+    return {
+      key: 'pending',
+      source: 'request',
+      empRoster: null,
+      pendingReq,
+      secondment: null,
+      restDaysList: 'الجمعة'
+    };
+  }
+
+  return {
+    key: 'none',
+    source: 'missing',
+    empRoster: null,
+    pendingReq: null,
+    secondment: null,
+    restDaysList: 'الجمعة'
+  };
+}
+
+/**
+ * فحص انتماء الموظف النشط لنطاق الفرع المختار (فرع أساسي أو تفاصيل فروع أو انتداب نشط).
+ */
+export function doesEmployeeMatchRosterBranch(emp, selectedBranch, selectedMonth, state) {
+  if (!selectedBranch) return true;
+  const targetStr = String(selectedBranch);
+  if (String(emp?.branchId || '') === targetStr) return true;
+  if (Array.isArray(emp?.branchesDetails) && emp.branchesDetails.some((bd) => String(bd.branchId) === targetStr)) {
+    return true;
+  }
+  return Boolean(isEmployeeInBranchWithSecondment(emp, selectedBranch, selectedMonth, state));
+}
+
+/**
+ * احتساب إحصائيات حالات الجداول الشهرية للموظفين النشطين مع فصل ذوي المواعيد المتغيرة
+ * عن فئة عدم وجود جدول معتمد.
+ */
+export function computeRosterStatusStats(employees = [], { selectedBranch = '', selectedMonth = '', state = {} } = {}) {
+  let activeTotal = 0;
+  let approved = 0;
+  let pending = 0;
+  let none = 0;
+  let variableSchedule = 0;
+  let secondedAway = 0;
+
+  (employees || []).forEach((emp) => {
+    if (!isEmployeeActive(emp)) return;
+    if (selectedBranch && !doesEmployeeMatchRosterBranch(emp, selectedBranch, selectedMonth, state)) return;
+
+    activeTotal++;
+    const info = classifyEmployeeRosterStatus(emp, selectedBranch, selectedMonth, state);
+    if (info.key === 'approved' || info.key === 'approved_empty') {
+      approved++;
+    } else if (info.key === 'pending') {
+      pending++;
+    } else if (info.key === 'no_schedule_variable') {
+      variableSchedule++;
+    } else if (info.key === 'seconded_away') {
+      secondedAway++;
+    } else {
+      none++;
+    }
+  });
+
+  const requiredRosterTotal = Math.max(0, activeTotal - variableSchedule - secondedAway);
+  return {
+    activeTotal,
+    requiredRosterTotal,
+    approved,
+    pending,
+    none,
+    variableSchedule,
+    secondedAway
+  };
+}
+
 
 
 

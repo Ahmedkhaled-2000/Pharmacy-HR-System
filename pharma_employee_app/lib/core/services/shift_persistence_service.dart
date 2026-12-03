@@ -288,6 +288,13 @@ class ShiftPersistenceService {
     return getCachedEmployeeSnapshotSync(employeeCode);
   }
 
+  /// 🧹 مسح كاش الموظف النشط عند تسجيل الخروج التام
+  Future<void> clearUserCache() async {
+    try {
+      await _cacheBox?.delete('snapshot_last_active');
+    } catch (_) {}
+  }
+
   /// ⚡ قراءة فورية متزامنة (0ms Synchronous) لكاش بيانات الموظف لتسريع الإقلاع الأولي
   Map<String, dynamic>? getCachedEmployeeSnapshotSync(String employeeCode) {
     String? jsonStr;
@@ -322,6 +329,23 @@ class ShiftPersistenceService {
       debugPrint('⚠️ [ShiftPersistenceService] خطأ في قراءة كاش الموظف: $e');
     }
     return null;
+  }
+
+  /// ⚡ تحديث فوري لكاش إعدادات المنظومة وصلاحيات الموبايل في الذاكرة المشفرة
+  void updateCachedOrgSettingsSync(String employeeCode, Map<String, dynamic> newOrgSettings) {
+    try {
+      final snap = getCachedEmployeeSnapshotSync(employeeCode);
+      if (snap != null) {
+        snap['orgSettings'] = newOrgSettings;
+        final jsonStr = jsonEncode(snap);
+        if (employeeCode.isNotEmpty) {
+          _cacheBox?.put('snapshot_$employeeCode', jsonStr);
+        }
+        _cacheBox?.put('snapshot_last_active', jsonStr);
+      }
+    } catch (e) {
+      debugPrint('⚠️ [ShiftPersistenceService] Error updating cached orgSettings: $e');
+    }
   }
 }
 

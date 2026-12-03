@@ -1,5 +1,5 @@
 import React from 'react';
-import { arabicMonthLabel, isEmployeeActive } from '../../utils/formatters';
+import { arabicMonthLabel, isEmployeeActive, isEmployeeInPayrollCycle } from '../../utils/formatters';
 
 export default function ExportPayrollModal({
   isExportModalOpen,
@@ -58,7 +58,7 @@ export default function ExportPayrollModal({
             <div className="field" style={{ marginBottom: '14px' }}>
               <label>اختر الموظف</label>
               <select value={exportEmpId} onChange={(e) => setExportEmpId(e.target.value)}>
-                {(state.employees || []).filter(isEmployeeActive).map((e) => (
+                {(state.employees || []).filter(e => isEmployeeActive(e) || isEmployeeInPayrollCycle(e, monthPicker)).map((e) => (
                   <option key={e.id} value={e.id}>
                     {e.name} ({e.jobTitle})
                   </option>

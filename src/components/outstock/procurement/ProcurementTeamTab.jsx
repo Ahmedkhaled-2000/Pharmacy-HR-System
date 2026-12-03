@@ -80,6 +80,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
     can_access_medications_catalog: true,
     can_access_complaints: true,
     can_access_cosmetics_customers: false,
+    can_view_medical_supplies: false,
+    can_view_paperwork: false,
     can_manage_team: false
   });
 
@@ -135,6 +137,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
               can_access_medications_catalog: p.can_access_medications_catalog === true || m.can_access_medications_catalog === true,
               can_access_complaints: p.can_access_complaints !== false && m.can_access_complaints !== false,
               can_access_cosmetics_customers: p.can_access_cosmetics_customers === true || m.can_access_cosmetics_customers === true,
+              can_view_medical_supplies: isCosmetics ? false : (p.can_view_medical_supplies === true || m.can_view_medical_supplies === true),
+              can_view_paperwork: isCosmetics ? false : (p.can_view_paperwork === true || m.can_view_paperwork === true),
               can_manage_team: p.can_manage_team === true || m.can_manage_team === true
             };
           });
@@ -213,6 +217,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
       can_access_medications_catalog: true,
       can_access_complaints: true,
       can_access_cosmetics_customers: false,
+      can_view_medical_supplies: false,
+      can_view_paperwork: false,
       can_manage_team: false
     });
     setIsMemberModalOpen(true);
@@ -267,6 +273,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
       can_access_medications_catalog: member.can_access_medications_catalog === true || p.can_access_medications_catalog === true,
       can_access_complaints: member.can_access_complaints !== false && p.can_access_complaints !== false,
       can_access_cosmetics_customers: member.can_access_cosmetics_customers === true || p.can_access_cosmetics_customers === true,
+      can_view_medical_supplies: isCosmetics ? false : (member.can_view_medical_supplies === true || p.can_view_medical_supplies === true),
+      can_view_paperwork: isCosmetics ? false : (member.can_view_paperwork === true || p.can_view_paperwork === true),
       can_manage_team: member.can_manage_team === true || p.can_manage_team === true
     });
     setIsMemberModalOpen(true);
@@ -292,6 +300,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
       can_access_medications_catalog: true,
       can_access_complaints: true,
       can_access_cosmetics_customers: true,
+      can_view_medical_supplies: prev.role !== 'cosmetics_officer',
+      can_view_paperwork: prev.role !== 'cosmetics_officer',
       can_manage_team: true
     }));
   };
@@ -316,6 +326,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
       can_access_medications_catalog: false,
       can_access_complaints: false,
       can_access_cosmetics_customers: false,
+      can_view_medical_supplies: false,
+      can_view_paperwork: false,
       can_manage_team: false
     }));
   };
@@ -362,6 +374,8 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
       can_access_medications_catalog: Boolean(memberForm.can_access_medications_catalog),
       can_access_complaints: Boolean(memberForm.can_access_complaints),
       can_access_cosmetics_customers: Boolean(memberForm.can_access_cosmetics_customers),
+      can_view_medical_supplies: isCosmetics ? false : Boolean(memberForm.can_view_medical_supplies),
+      can_view_paperwork: isCosmetics ? false : Boolean(memberForm.can_view_paperwork),
       can_manage_team: Boolean(memberForm.can_manage_team),
       category_scope: isCosmetics ? 'cosmetics' : 'all'
     };
@@ -830,6 +844,16 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
                             {m.can_unavailable_items !== false && (
                               <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', padding: '1px 5px', borderRadius: '4px', fontSize: '10px', fontWeight: 'bold' }}>
                                 غير المتوفر ⚠️
+                              </span>
+                            )}
+                            {m.can_view_medical_supplies === true && m.role !== 'cosmetics_officer' && (
+                              <span style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #7dd3fc', padding: '1px 5px', borderRadius: '4px', fontSize: '10px', fontWeight: '800' }}>
+                                مستلزمات طبية 🩺
+                              </span>
+                            )}
+                            {m.can_view_paperwork === true && m.role !== 'cosmetics_officer' && (
+                              <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', padding: '1px 5px', borderRadius: '4px', fontSize: '10px', fontWeight: '800' }}>
+                                ورقيات 📄
                               </span>
                             )}
                             {(m.role === 'cosmetics_officer' || m.category_scope === 'cosmetics') ? (
@@ -1541,6 +1565,58 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
                         إدارة واستعراض مرتجعات العملاء ↩️
                       </span>
                     </label>
+
+                    {memberForm.role !== 'cosmetics_officer' && (
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          fontSize: '12px',
+                          cursor: 'pointer',
+                          padding: '6px 8px',
+                          background: memberForm.can_view_medical_supplies ? '#e0f2fe' : '#f8fafc',
+                          borderRadius: '8px',
+                          border: memberForm.can_view_medical_supplies ? '1px solid #7dd3fc' : '1px dashed #cbd5e1'
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(memberForm.can_view_medical_supplies)}
+                          onChange={(e) => setMemberForm({ ...memberForm, can_view_medical_supplies: e.target.checked })}
+                          style={{ accentColor: '#0284c7' }}
+                        />
+                        <span style={{ fontWeight: 'bold', color: memberForm.can_view_medical_supplies ? '#0369a1' : '#475569' }}>
+                          صلاحية ظهور أصناف المستلزمات الطبية 🩺
+                        </span>
+                      </label>
+                    )}
+
+                    {memberForm.role !== 'cosmetics_officer' && (
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          fontSize: '12px',
+                          cursor: 'pointer',
+                          padding: '6px 8px',
+                          background: memberForm.can_view_paperwork ? '#fffbeb' : '#f8fafc',
+                          borderRadius: '8px',
+                          border: memberForm.can_view_paperwork ? '1px solid #fde68a' : '1px dashed #cbd5e1'
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(memberForm.can_view_paperwork)}
+                          onChange={(e) => setMemberForm({ ...memberForm, can_view_paperwork: e.target.checked })}
+                          style={{ accentColor: '#d97706' }}
+                        />
+                        <span style={{ fontWeight: 'bold', color: memberForm.can_view_paperwork ? '#b45309' : '#475569' }}>
+                          صلاحية ظهور أصناف الورقيات والمطبوعات 📄
+                        </span>
+                      </label>
+                    )}
                   </div>
                 </div>
 
