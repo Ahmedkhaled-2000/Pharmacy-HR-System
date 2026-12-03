@@ -112,7 +112,13 @@ function buildPolicyResult(source = {}, fallbackEmp = {}, overrides = {}, fromHi
   let salaryInput = 0;
   let monthlyBaseSalary = 0;
   if (wageMode === 'fixed_salary') {
-    monthlyBaseSalary = cfgFixedSal > 0 ? cfgFixedSal : (sourceSalRaw > 0 ? sourceSalRaw : fallbackSalRaw);
+    if (explicitZero) {
+      monthlyBaseSalary = 0;
+    } else if (!hasExplicitBranchPolicy && source !== fallbackEmp && sourceSalRaw > 0) {
+      monthlyBaseSalary = sourceSalRaw;
+    } else {
+      monthlyBaseSalary = cfgFixedSal > 0 ? cfgFixedSal : (sourceSalRaw > 0 ? sourceSalRaw : fallbackSalRaw);
+    }
     salaryInput = monthlyBaseSalary;
   } else {
     salaryInput = sourceSalRaw > 0 ? sourceSalRaw : fallbackSalRaw;
@@ -199,7 +205,7 @@ export function resolveEffectiveWagePolicy(emp, branchDetail = null, monthStr = 
         {
           wageMode: chosen.wageMode,
           salary: chosen.salary ?? chosen.baseSalary,
-          fixedSalaryConfig: chosen.fixedSalaryConfig,
+          fixedSalaryConfig: chosen.fixedSalaryConfig || {},
           effectiveFromCycle: chosen.effectiveFromCycle
         },
         true
