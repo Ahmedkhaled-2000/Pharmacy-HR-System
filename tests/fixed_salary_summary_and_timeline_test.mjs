@@ -6,7 +6,7 @@ import {
 } from '../src/utils/payrollSummaryEngine.js';
 import { computeFixedSalaryBranchCycle, FIXED_HOURS_DEFICIT_REJECTION_REASON } from '../src/utils/fixedSalaryEngine.js';
 import { buildEmployeeMonthTimeline } from '../src/utils/payrollTimelineHelper.js';
-import { buildCycleDataPartition, computeEmployeeDataHash } from '../src/utils/payrollPartitionEngine.js';
+import { buildCycleDataPartition, computeEmployeeDataHash, computePayrollStabilitySignatures } from '../src/utils/payrollPartitionEngine.js';
 import {
   calculateAuthoritativeCycleSummary,
   generateAuthoritativeAuditDossier
@@ -771,4 +771,346 @@ test('Test 5: auditEmployeePayrollDeterminism and calculateAuthoritativeCycleSum
   assert.equal(authSum.netSalary, pureSum.netSalary);
   assert.equal(audit.summary.netSalary, pureSum.netSalary);
   assert.equal(dossier.audit.isReconciled, true);
+});
+
+test('Test 6 (Finding 1): All-Branches summary (targetBranchId=null) avoids 2x baseSalary and spurious absence on rate-inheriting secondment and roaming shifts', () => {
+  const monthStr = '2026-11';
+  const cycleDates = buildDateRange('2026-11-01', '2026-11-30');
+  const workDates = cycleDates.filter((d) => new Date(d + 'T00:00:00').getDay() !== 5);
+  const branches = [
+    { id: 'br_home', name: 'الفرع الأصلي' },
+    { id: 'br_sec', name: 'فرع الانتداب' },
+    { id: 'br_roam', name: 'فرع طوارئ' }
+  ];
+
+  // A. Rate-inheriting secondment (no explicit hourlyRate) with targetBranchId = null
+  const empSec = makeFixedEmp({
+    id: 'emp_sec_all',
+    code: 'SA1',
+    branchId: 'br_home',
+    branchesDetails: [
+      {
+        branchId: 'br_home',
+        wageMode: 'fixed_salary',
+        salary: 5200,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          logicType: 'fixed_punch_day'
+        }
+      }
+    ]
+  });
+
+  // Worked 25 days at br_home + 1 day (2026-11-10) at br_sec under secondment
+  const secShifts = workDates.map((d, i) => ({
+    id: `sa_sh_${i}`,
+    employeeId: empSec.id,
+    branchId: d === '2026-11-10' ? 'br_sec' : 'br_home',
+    date: d,
+    timeIn: '09:00',
+    timeOut: '17:00'
+  }));
+  const secState = {
+    employees: [empSec],
+    branches,
+    orgSettings: CALENDAR_ORG,
+    rosters: [],
+    shifts: secShifts,
+    secondments: [
+      {
+        id: 'sec_all_1',
+        employeeId: empSec.id,
+        targetBranchId: 'br_sec',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        status: 'ACTIVE',
+        secondmentAllowance: 300
+      }
+    ],
+    requests: [],
+    adjustments: [],
+    loans: [],
+    lateIncidents: []
+  };
+
+  const secAllSum = computeEmployeeSummaryPure(empSec.id, secState, { monthStr, targetBranchId: null });
+  assert.equal(secAllSum.baseEarnings, 5200, 'Must NOT double baseEarnings (2x monthlySalary) on rate-inheriting secondment');
+  assert.equal(secAllSum.contractualMonthlySalary, 5200);
+  assert.equal(secAllSum.absenceDaysCount, 0);
+  assert.equal(secAllSum.absenceDeduction, 0);
+  assert.equal(secAllSum.secondmentAllowance, 300);
+  assert.equal(secAllSum.netSalary, 5500);
+
+  // B. Roaming shift (no secondment, branch not in branchesDetails) with targetBranchId = null
+  const roamShifts = workDates.map((d, i) => ({
+    id: `rm_sh_${i}`,
+    employeeId: empSec.id,
+    branchId: d === '2026-11-12' ? 'br_roam' : 'br_home',
+    date: d,
+    timeIn: '09:00',
+    timeOut: '17:00'
+  }));
+  const roamState = {
+    ...secState,
+    shifts: roamShifts,
+    secondments: []
+  };
+  const roamAllSum = computeEmployeeSummaryPure(empSec.id, roamState, { monthStr, targetBranchId: null });
+  assert.equal(roamAllSum.baseEarnings, 5200, 'Must NOT double baseEarnings on roaming shift');
+  assert.equal(roamAllSum.contractualMonthlySalary, 5200);
+  assert.equal(roamAllSum.absenceDaysCount, 0, 'Must NOT mark spurious absences on roaming branch');
+  assert.equal(roamAllSum.absenceDeduction, 0);
+  assert.equal(roamAllSum.netSalary, 5200);
+});
+
+test('Test 7 (Finding 2): Mixed multi-branch timeline (selectedBranchId=null) resolves unworked fixed_salary days to fixed cycle', () => {
+  const month = '2026-11';
+  const branches = [
+    { id: 'br_a', name: 'فرع ساعات' },
+    { id: 'br_b', name: 'فرع ثابت' }
+  ];
+  const emp = {
+    id: 'emp_mix_tl',
+    code: 'MX1',
+    branchId: 'br_a',
+    salary: 5200,
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    weeklyRestDays: ['الجمعة'],
+    branchesDetails: [
+      { branchId: 'br_a', wageMode: 'monthly_hourly', salary: 5200, workHoursPerDay: 8, workDaysPerMonth: 26 },
+      {
+        branchId: 'br_b',
+        wageMode: 'fixed_salary',
+        salary: 2600,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 2600,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          logicType: 'fixed_punch_day'
+        }
+      }
+    ]
+  };
+
+  // Explicit rosters: Nov 1-2 on br_a, Nov 3-4 on br_b (Nov 4 unworked -> absence on br_b!)
+  const rosters = [
+    {
+      id: 'ros_a',
+      employeeId: emp.id,
+      branchId: 'br_a',
+      month,
+      status: 'approved',
+      schedule: {
+        '2026-11-01': { type: 'shift', start: '09:00', end: '17:00', hours: 8, branchId: 'br_a' },
+        '2026-11-02': { type: 'shift', start: '09:00', end: '17:00', hours: 8, branchId: 'br_a' },
+        '2026-11-03': { type: 'other_branch', isOtherBranchShift: true, isOff: false },
+        '2026-11-04': { type: 'other_branch', isOtherBranchShift: true, isOff: false }
+      }
+    },
+    {
+      id: 'ros_b',
+      employeeId: emp.id,
+      branchId: 'br_b',
+      month,
+      status: 'approved',
+      schedule: {
+        '2026-11-01': { type: 'other_branch', isOtherBranchShift: true, isOff: false },
+        '2026-11-02': { type: 'other_branch', isOtherBranchShift: true, isOff: false },
+        '2026-11-03': { type: 'shift', start: '09:00', end: '17:00', hours: 8, branchId: 'br_b' },
+        '2026-11-04': { type: 'shift', start: '09:00', end: '17:00', hours: 8, branchId: 'br_b' }
+      }
+    }
+  ];
+
+  const stateWithRoster = {
+    employees: [emp],
+    branches,
+    orgSettings: CALENDAR_ORG,
+    rosters,
+    shifts: [
+      { id: 'm1', employeeId: emp.id, branchId: 'br_a', date: '2026-11-01', timeIn: '09:00', timeOut: '17:00' },
+      { id: 'm2', employeeId: emp.id, branchId: 'br_a', date: '2026-11-02', timeIn: '09:00', timeOut: '17:00' },
+      { id: 'm3', employeeId: emp.id, branchId: 'br_b', date: '2026-11-03', timeIn: '09:00', timeOut: '17:00' }
+    ],
+    requests: [],
+    lateIncidents: []
+  };
+
+  const tl = buildEmployeeMonthTimeline({
+    emp,
+    month,
+    startCutoff: '2026-11-01',
+    endCutoff: '2026-11-04',
+    selectedBranchId: null,
+    state: stateWithRoster
+  });
+
+  const nov4Row = tl.rows.find((r) => r.date === '2026-11-04');
+  assert.ok(nov4Row);
+  assert.equal(nov4Row.type, 'absence', 'Unworked fixed_salary day must resolve to absence, not no_shift');
+  assert.equal(nov4Row.wageMode, 'fixed_salary');
+  assert.equal(nov4Row.fixedLogicType, 'fixed_punch_day');
+  assert.equal(nov4Row.absenceDeduction, 100);
+  assert.equal(nov4Row.dailyDeduction, 100);
+});
+
+test('Test 8 (Finding 3): Post-termination fixed_salary days render as out_of_contract (0 earnings, 0 absence)', () => {
+  const month = '2026-11';
+  const emp = makeFixedEmp({
+    id: 'emp_term_tl',
+    code: 'TM1',
+    terminationDate: '2026-11-03',
+    fixedSalaryConfig: {
+      monthlyBaseSalary: 5200,
+      workDaysPerMonth: 26,
+      workHoursPerDay: 8,
+      logicType: 'fixed_punch_day'
+    }
+  });
+  const state = {
+    employees: [emp],
+    branches: [{ id: 'b1', name: 'Main' }],
+    orgSettings: CALENDAR_ORG,
+    rosters: [],
+    shifts: [
+      { id: 't1', employeeId: emp.id, branchId: 'b1', date: '2026-11-01', timeIn: '09:00', timeOut: '17:00' },
+      { id: 't2', employeeId: emp.id, branchId: 'b1', date: '2026-11-02', timeIn: '09:00', timeOut: '17:00' },
+      { id: 't3', employeeId: emp.id, branchId: 'b1', date: '2026-11-03', timeIn: '09:00', timeOut: '17:00' }
+    ],
+    requests: [],
+    lateIncidents: []
+  };
+
+  const tl = buildEmployeeMonthTimeline({
+    emp,
+    month,
+    startCutoff: '2026-11-01',
+    endCutoff: '2026-11-05',
+    state
+  });
+
+  const nov4 = tl.rows.find((r) => r.date === '2026-11-04');
+  const nov5 = tl.rows.find((r) => r.date === '2026-11-05');
+  assert.equal(nov4.type, 'out_of_contract');
+  assert.equal(nov4.earnings, 0);
+  assert.equal(nov4.dailyDeduction, 0);
+  assert.equal(nov5.type, 'out_of_contract');
+  assert.equal(nov5.earnings, 0);
+  assert.equal(tl.stats.absenceDaysCount, 0);
+});
+
+test('Test 9 (Finding 4): fastCacheKey and computePayrollStabilitySignatures react to branch fixedSalaryConfig and in-place wageHistory edits', () => {
+  const monthStr = '2026-11';
+  const makeBranchEmp = (branchCfgPatch = {}, wageHistory = undefined) => ({
+    id: 'emp_cache_1',
+    code: 'CH1',
+    branchId: 'b1',
+    salary: 5200,
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    branchesDetails: [
+      {
+        branchId: 'b1',
+        wageMode: 'fixed_salary',
+        salary: 5200,
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          breakHoursPerDay: 0,
+          logicType: 'fixed_punch_day',
+          enableLatePenaltyPolicy: false,
+          requireMinHoursThreshold: false,
+          thresholdMode: 'percentage',
+          thresholdValue: 75,
+          graceMinutes: 15,
+          effectiveFromCycle: '2026-10',
+          ...branchCfgPatch
+        },
+        ...(wageHistory ? { wageHistory } : {})
+      }
+    ]
+  });
+
+  const baseState = {
+    employees: [makeBranchEmp()],
+    branches: [{ id: 'b1', name: 'Main' }],
+    orgSettings: CALENDAR_ORG,
+    rosters: [],
+    shifts: [{ id: 'c1', employeeId: 'emp_cache_1', branchId: 'b1', date: '2026-11-02', timeIn: '09:00', timeOut: '13:00' }],
+    requests: [],
+    adjustments: [],
+    loans: [],
+    lateIncidents: [],
+    secondments: []
+  };
+
+  const cacheMap = new Map();
+  const sBase = computeEmployeeSummaryPure('emp_cache_1', baseState, { monthStr, cacheMap });
+  assert.equal(sBase.fixedHoursDeficitDeduction, 0);
+
+  // Mutate branch-level threshold (same branchesDetails length, same logicType, same graceMinutes!)
+  const threshState = {
+    ...baseState,
+    employees: [makeBranchEmp({ requireMinHoursThreshold: true, thresholdMode: 'fixed_hours', thresholdValue: 7 })]
+  };
+  const sThresh = computeEmployeeSummaryPure('emp_cache_1', threshState, { monthStr, cacheMap });
+  assert.equal(sThresh.fixedHoursDeficitDeduction, 200, 'fastCacheKey must invalidate on branch-level requireMinHoursThreshold/thresholdValue change');
+
+  // Mutate in-place wageHistory entry (same wageHistory.length!)
+  const histStateA = {
+    ...baseState,
+    employees: [
+      makeBranchEmp({}, [
+        {
+          effectiveFromCycle: '2026-10',
+          wageMode: 'fixed_salary',
+          salary: 5200,
+          fixedSalaryConfig: {
+            monthlyBaseSalary: 5200,
+            logicType: 'fixed_punch_day',
+            requireMinHoursThreshold: false
+          }
+        }
+      ])
+    ]
+  };
+  const histStateB = {
+    ...baseState,
+    employees: [
+      makeBranchEmp({}, [
+        {
+          effectiveFromCycle: '2026-10',
+          wageMode: 'fixed_salary',
+          salary: 5200,
+          fixedSalaryConfig: {
+            monthlyBaseSalary: 5200,
+            logicType: 'fixed_punch_day',
+            requireMinHoursThreshold: true,
+            thresholdMode: 'fixed_hours',
+            thresholdValue: 7
+          }
+        }
+      ])
+    ]
+  };
+  const sHistA = computeEmployeeSummaryPure('emp_cache_1', histStateA, { monthStr, cacheMap });
+  const sHistB = computeEmployeeSummaryPure('emp_cache_1', histStateB, { monthStr, cacheMap });
+  assert.equal(sHistA.fixedHoursDeficitDeduction, 0);
+  assert.equal(sHistB.fixedHoursDeficitDeduction, 200, 'fastCacheKey must invalidate on in-place wageHistory edits');
+
+  const sigBase = computePayrollStabilitySignatures(histStateA, monthStr);
+  const sigEditedHistory = computePayrollStabilitySignatures(histStateB, monthStr);
+  assert.notEqual(sigEditedHistory.employeesSig, sigBase.employeesSig, 'employeesSig must react to in-place wageHistory edits');
+
+  const sigBranchBase = computePayrollStabilitySignatures(baseState, monthStr);
+  const sigEditedBranchThresh = computePayrollStabilitySignatures(threshState, monthStr);
+  assert.notEqual(sigEditedBranchThresh.employeesSig, sigBranchBase.employeesSig, 'employeesSig must react to branch-level fixedSalaryConfig edits');
 });

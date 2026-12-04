@@ -662,6 +662,30 @@ export function pruneStateForPayrollCycle(state, monthStr = null) {
   };
 }
 
+function serializeFixedCfg(cfg) {
+  if (!cfg || typeof cfg !== 'object') return '';
+  return [
+    cfg.logicType || '',
+    cfg.monthlyBaseSalary ?? '',
+    cfg.workDaysPerMonth ?? '',
+    cfg.workHoursPerDay ?? '',
+    cfg.breakHoursPerDay ?? cfg.breakHours ?? '',
+    cfg.enableLatePenaltyPolicy ? '1' : '0',
+    cfg.requireMinHoursThreshold ? '1' : '0',
+    cfg.thresholdMode || '',
+    cfg.thresholdValue ?? '',
+    cfg.graceMinutes ?? '',
+    cfg.effectiveFromCycle || ''
+  ].join(':');
+}
+
+function serializeWageHistory(list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  return list
+    .map((wh) => `${wh?.effectiveFromCycle || ''}:${wh?.wageMode || ''}:${wh?.salary ?? wh?.baseSalary ?? ''}:${wh?.workDaysPerMonth ?? ''}:${wh?.workHoursPerDay ?? ''}:${wh?.breakHours ?? ''}:${serializeFixedCfg(wh?.fixedSalaryConfig)}:${wh?.updatedAt || ''}`)
+    .join(';');
+}
+
 /**
  * ⚡ بصمات محتوى مستقرة (Content-Based Signatures) لمنع إلغاء الـ Worker على تغييرات المراجع الوهمية
  */
@@ -715,7 +739,13 @@ export function computePayrollStabilitySignatures(state, monthStr = null) {
     const e = emps[i];
     if (!e) continue;
     empSalaryAcc += (parseFloat(e.salary) || 0) + (parseFloat(e.dailyAllowanceAmount) || 0) + (parseFloat(e.managementAllowance) || 0) + (parseFloat(e.transportAllowance) || 0) + (parseFloat(e.fixedSalaryConfig?.monthlyBaseSalary) || 0);
-    const pStr = `${e.wageMode || ''}:${e.fixedSalaryConfig?.logicType || ''}:${e.fixedSalaryConfig?.graceMinutes ?? ''}:${e.fixedSalaryConfig?.requireMinHoursThreshold ? 1 : 0}:${e.hireDate || ''}:${e.terminationDate || ''}`;
+    const branchesSig = Array.isArray(e.branchesDetails)
+      ? e.branchesDetails.map((b) => `${b?.branchId || ''}:${b?.wageMode || ''}:${b?.salary ?? ''}:${b?.workDaysPerMonth ?? ''}:${b?.workHoursPerDay ?? ''}:${b?.breakHours ?? ''}:${b?.hireDate || ''}:${b?.terminationDate || ''}:${b?.explicitZeroSalary ? 1 : 0}:${serializeFixedCfg(b?.fixedSalaryConfig)}:${serializeWageHistory(b?.wageHistory)}`).join(',')
+      : '';
+    const archivedSig = Array.isArray(e.archivedBranchesDetails)
+      ? e.archivedBranchesDetails.map((ad) => `${ad?.branchId || ''}:${ad?.wageMode || ''}:${ad?.salary ?? ''}:${ad?.terminationDate || ''}:${serializeFixedCfg(ad?.fixedSalaryConfig)}:${serializeWageHistory(ad?.wageHistory)}`).join(',')
+      : '';
+    const pStr = `${e.wageMode || ''}|${serializeFixedCfg(e.fixedSalaryConfig)}|${serializeWageHistory(e.wageHistory)}|${e.hireDate || e.hiring_date || e.contractStartDate || ''}|${e.terminationDate || e.resignationDate || ''}|${branchesSig}|${archivedSig}`;
     for (let c = 0; c < pStr.length; c++) empPolicyHash = ((empPolicyHash << 5) - empPolicyHash + pStr.charCodeAt(c)) | 0;
   }
   const employeesSig = `${emps.length}_${empSalaryAcc.toFixed(1)}_${empPolicyHash}`;
@@ -752,28 +782,6 @@ export function computeEmployeeDataHash(empId, state, partition = null, monthStr
       h = Math.imul(h, 16777619);
     }
   };
-
-  const serializeFixedCfg = (cfg) => {
-    if (!cfg || typeof cfg !== 'object') return '';
-    return [
-      cfg.logicType || '',
-      cfg.monthlyBaseSalary ?? '',
-      cfg.workDaysPerMonth ?? '',
-      cfg.workHoursPerDay ?? '',
-      cfg.breakHoursPerDay ?? cfg.breakHours ?? '',
-      cfg.enableLatePenaltyPolicy ? '1' : '0',
-      cfg.requireMinHoursThreshold ? '1' : '0',
-      cfg.thresholdMode || '',
-      cfg.thresholdValue ?? '',
-      cfg.graceMinutes ?? '',
-      cfg.effectiveFromCycle || ''
-    ].join(':');
-  };
-  const serializeWageHistory = (list) => (
-    Array.isArray(list)
-      ? list.map((wh) => `${wh?.effectiveFromCycle || ''}:${wh?.wageMode || ''}:${wh?.salary ?? wh?.baseSalary ?? ''}:${serializeFixedCfg(wh?.fixedSalaryConfig)}:${wh?.updatedAt || ''}`).join(';')
-      : ''
-  );
 
   mix(`${emp.id}|${emp.code}|${emp.salary}|${emp.rate}|${emp.branchId}|${emp.workDaysPerMonth}|${emp.workHoursPerDay}|${emp.breakHours}|${emp.noMonthlySchedule}|${emp.dailyAllowanceAmount}|${emp.managementAllowance}|${emp.transportAllowance}|${emp.extraAllowance}|${emp.wageMode || ''}|${emp.hireDate || emp.hiring_date || emp.contractStartDate || ''}|${emp.terminationDate || emp.resignationDate || ''}|${serializeFixedCfg(emp.fixedSalaryConfig)}|${serializeWageHistory(emp.wageHistory)}|${monthStr || ''}|${targetBranchId || 'all'}`);
   if (Array.isArray(emp.branchesDetails)) {

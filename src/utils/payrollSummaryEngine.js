@@ -481,13 +481,43 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
   }
   const adjsVersion = `${empAdjsPool.length}_${adjsSum.toFixed(2)}`;
 
-  const fixedCfgKey = emp.fixedSalaryConfig
-    ? `${emp.fixedSalaryConfig.logicType || ''}:${emp.fixedSalaryConfig.monthlyBaseSalary ?? ''}:${emp.fixedSalaryConfig.workDaysPerMonth ?? ''}:${emp.fixedSalaryConfig.workHoursPerDay ?? ''}:${emp.fixedSalaryConfig.breakHoursPerDay ?? emp.fixedSalaryConfig.breakHours ?? ''}:${emp.fixedSalaryConfig.enableLatePenaltyPolicy ? 1 : 0}:${emp.fixedSalaryConfig.requireMinHoursThreshold ? 1 : 0}:${emp.fixedSalaryConfig.thresholdMode || ''}:${emp.fixedSalaryConfig.thresholdValue ?? ''}:${emp.fixedSalaryConfig.graceMinutes ?? ''}:${emp.fixedSalaryConfig.effectiveFromCycle || ''}`
-    : '';
+  const serializeFixedConfigKey = (cfg) => {
+    if (!cfg || typeof cfg !== 'object') return '';
+    return [
+      cfg.logicType || '',
+      cfg.monthlyBaseSalary ?? '',
+      cfg.workDaysPerMonth ?? '',
+      cfg.workHoursPerDay ?? '',
+      cfg.breakHoursPerDay ?? cfg.breakHours ?? '',
+      cfg.enableLatePenaltyPolicy ? 1 : 0,
+      cfg.requireMinHoursThreshold ? 1 : 0,
+      cfg.thresholdMode || '',
+      cfg.thresholdValue ?? '',
+      cfg.graceMinutes ?? '',
+      cfg.effectiveFromCycle || ''
+    ].join(':');
+  };
+  const serializeWageHistoryKey = (list) => (
+    Array.isArray(list)
+      ? list
+        .map((wh) => `${wh?.effectiveFromCycle || ''}:${wh?.wageMode || ''}:${wh?.salary ?? wh?.baseSalary ?? ''}:${wh?.workDaysPerMonth ?? ''}:${wh?.workHoursPerDay ?? ''}:${wh?.breakHours ?? ''}:${serializeFixedConfigKey(wh?.fixedSalaryConfig)}:${wh?.updatedAt || ''}`)
+        .join(';')
+      : ''
+  );
+
+  const fixedCfgKey = serializeFixedConfigKey(emp.fixedSalaryConfig);
+  const empHistoryKey = serializeWageHistoryKey(emp.wageHistory);
   const branchesWageKey = Array.isArray(emp.branchesDetails)
-    ? emp.branchesDetails.map((b) => `${b?.branchId || ''}:${b?.wageMode || ''}:${b?.salary ?? ''}:${b?.fixedSalaryConfig?.logicType || ''}:${b?.fixedSalaryConfig?.graceMinutes ?? ''}`).join(',')
+    ? emp.branchesDetails
+      .map((b) => `${b?.branchId || ''}:${b?.wageMode || ''}:${b?.salary ?? ''}:${b?.workDaysPerMonth ?? ''}:${b?.workHoursPerDay ?? ''}:${b?.breakHours ?? ''}:${b?.hireDate || ''}:${b?.terminationDate || ''}:${b?.explicitZeroSalary ? 1 : 0}:${serializeFixedConfigKey(b?.fixedSalaryConfig)}:${serializeWageHistoryKey(b?.wageHistory)}`)
+      .join(',')
     : '';
-  const empWageKey = `${emp.wageMode || ''}|${fixedCfgKey}|${emp.wageHistory?.length || 0}|${emp.hireDate || emp.hiring_date || emp.contractStartDate || ''}|${emp.terminationDate || emp.resignationDate || ''}|${branchesWageKey}|${options.todayStr || ''}`;
+  const archivedBranchesWageKey = Array.isArray(emp.archivedBranchesDetails)
+    ? emp.archivedBranchesDetails
+      .map((ad) => `${ad?.branchId || ''}:${ad?.wageMode || ''}:${ad?.salary ?? ''}:${ad?.terminationDate || ''}:${serializeFixedConfigKey(ad?.fixedSalaryConfig)}:${serializeWageHistoryKey(ad?.wageHistory)}`)
+      .join(',')
+    : '';
+  const empWageKey = `${emp.wageMode || ''}|${fixedCfgKey}|${empHistoryKey}|${emp.hireDate || emp.hiring_date || emp.contractStartDate || ''}|${emp.terminationDate || emp.resignationDate || ''}|${branchesWageKey}|${archivedBranchesWageKey}|${options.todayStr || ''}`;
 
   const fastCacheKey = `${empId}|${monthStr || 'auto'}|${targetBranchId || 'all'}|${shiftsVersionKey}|${lateVersionKey}|${reqsVersionKey}|${loansVersionKey}|${adjsVersion}|${(state.rosters || []).length}|${(state.secondments || []).length}|${emp.salary}|${emp.rate}|${emp.workDaysPerMonth || 26}|${emp.workHoursPerDay || 8}|${empWageKey}|${state.orgSettings?.payrollPeriodType || 'custom'}|${state.orgSettings?.payrollCustomFrom || ''}|${state.orgSettings?.payrollCustomTo || ''}|${state.orgSettings?.payrollPayoutStartDay || 21}|${state.orgSettings?.payrollPayoutEndDay || 20}`;
 
@@ -543,14 +573,15 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
 
   let branches = [];
   if (emp.branchesDetails && emp.branchesDetails.length > 0) {
-    branches = [...emp.branchesDetails];
+    branches = emp.branchesDetails.map((b) => (b ? { ...b, _isContractedBranch: true } : b));
   } else {
     branches = [{
       branchId: emp.branchId || 'main',
       salary: emp.salary || 0,
       workHoursPerDay: emp.workHoursPerDay || emp.workHours || WORK_HOURS_PER_DAY,
       workDaysPerMonth: emp.workDaysPerMonth || emp.workDays || WORK_DAYS_PER_MONTH,
-      breakHours: emp.breakHours || emp.defaultBreakHours || 0
+      breakHours: emp.breakHours || emp.defaultBreakHours || 0,
+      _isContractedBranch: true
     }];
   }
 
@@ -770,12 +801,22 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
       if (existingIndex >= 0) {
         branches[existingIndex] = {
           ...branches[existingIndex],
+          isRoaming: false,
           isSecondment: true,
           secondmentId: sec.id,
           secondmentScheduleType: sec.scheduleType || 'variable',
           salary: secSalary || branches[existingIndex].salary,
           hourlyRateOverride: hourlyRateOverride || branches[existingIndex].hourlyRateOverride,
-          ...(hourlyRateOverride ? { wageMode: 'monthly_hourly', fixedSalaryConfig: null } : {}),
+          ...(hourlyRateOverride
+            ? { wageMode: 'monthly_hourly', fixedSalaryConfig: null }
+            : (branches[existingIndex]._isContractedBranch
+              ? {}
+              : {
+                  ...(defaultDetail.wageMode ? { wageMode: defaultDetail.wageMode } : {}),
+                  ...(defaultDetail.fixedSalaryConfig ? { fixedSalaryConfig: defaultDetail.fixedSalaryConfig } : {}),
+                  ...(defaultDetail.wageHistory ? { wageHistory: defaultDetail.wageHistory } : {}),
+                  ...(defaultDetail.weeklyRestDays ? { weeklyRestDays: defaultDetail.weeklyRestDays } : {})
+                })),
           secondmentAllowance: secAllowance + (branches[existingIndex].secondmentAllowance || 0)
         };
       } else {
@@ -874,7 +915,27 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
     return otherDates;
   };
 
-  branches.forEach((b) => {
+  const hasPrimaryFixedBranchInList = !isTargetFilterActive && branches.some((br) => {
+    if (!br || br.isRoaming || br.hourlyRateOverride) return false;
+    if (br.isSecondment && !br._isContractedBranch) return false;
+    return resolveEffectiveWagePolicy(emp, br, monthStr).wageMode === 'fixed_salary';
+  });
+
+  const isSecondaryFixedOverlayBranch = (br) => Boolean(
+    !isTargetFilterActive &&
+    hasPrimaryFixedBranchInList &&
+    br &&
+    !br.hourlyRateOverride &&
+    (br.isRoaming || (br.isSecondment && !br._isContractedBranch))
+  );
+
+  const orderedBranches = hasPrimaryFixedBranchInList
+    ? [...branches.filter((br) => !isSecondaryFixedOverlayBranch(br)), ...branches.filter((br) => isSecondaryFixedOverlayBranch(br))]
+    : branches;
+
+  let primaryFixedRemainingCap = 0;
+
+  orderedBranches.forEach((b) => {
     const bId = b.branchId;
     const bObj = (partition?.branchLookup && resolveBranchFast(bId, partition.branchLookup)) ||
       allBranchesList.find((br) => isBranchMatch(bId, br)) ||
@@ -889,6 +950,7 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
       hasFixedSalaryBranch = true;
       fixedBranchObjs.push(bObj);
 
+      const isSecOverlay = isSecondaryFixedOverlayBranch(b);
       const otherBranchActiveDates = buildOtherBranchActiveDates(bObj, isPrimaryBranch);
       const fixedRes = computeFixedSalaryBranchCycle({
         emp,
@@ -900,12 +962,22 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
         requests: empRequestsPool,
         lateIncidents: empLateIncidentsPool,
         state: pState,
-        otherBranchActiveDates
+        otherBranchActiveDates,
+        isSecondaryOverlay: isSecOverlay,
+        remainingFixedCap: isSecOverlay ? primaryFixedRemainingCap : null
       });
+
+      if (!isSecOverlay) {
+        primaryFixedRemainingCap = round2(
+          primaryFixedRemainingCap + Math.max(0, round2(fixedRes.monthlySalary - fixedRes.baseEarnings))
+        );
+      } else {
+        primaryFixedRemainingCap = Math.max(0, round2(primaryFixedRemainingCap - fixedRes.baseEarnings));
+      }
 
       if (!firstFixedLogicType) firstFixedLogicType = fixedRes.logicType;
       if (fixedRes.enableLatePenaltyPolicy) anyFixedLatePolicyEnabled = true;
-      if (!fixedRes.completedCycle) allFixedCompleted = false;
+      if (!isSecOverlay && !fixedRes.completedCycle) allFixedCompleted = false;
 
       let bActualWorkedHours = 0;
       let bNoShiftDaysCount = 0;
@@ -941,8 +1013,8 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
         hourlyRate: fixedRes.hourlyRate,
         minuteRate: fixedRes.minuteRate,
         effectiveSalary: fixedRes.monthlySalary,
-        monthlySalary: b.isRoaming ? 0 : fixedRes.monthlySalary,
-        contractualMonthlySalary: b.isRoaming ? 0 : fixedRes.monthlySalary,
+        monthlySalary: (b.isRoaming || isSecOverlay) ? 0 : fixedRes.monthlySalary,
+        contractualMonthlySalary: (b.isRoaming || isSecOverlay) ? 0 : fixedRes.monthlySalary,
         absenceDaysCount: fixedRes.absenceDaysCount,
         noShiftDaysCount: bNoShiftDaysCount,
         absenceDeduction: fixedRes.absenceDeduction,

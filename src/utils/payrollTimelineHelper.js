@@ -92,6 +92,8 @@ export function buildEmployeeMonthTimeline({
   const today = passedTodayStr ? String(passedTodayStr).slice(0, 10) : getRealTodayStr();
   const rawHireDate = emp.hireDate || emp.hiring_date || emp.contractStartDate;
   const hireDate = rawHireDate ? String(rawHireDate).slice(0, 10) : '';
+  const rawEmpTermDate = emp.terminationDate || emp.resignationDate;
+  const empTermDate = rawEmpTermDate ? String(rawEmpTermDate).slice(0, 10) : '';
 
   // ⚡ تهيئة مخزن الدورة المفهرس O(1) مرة واحدة ومشاركته مع كل دوال الخط الزمني
   const partition = state?._payrollPartition?._isPayrollPartition
@@ -239,10 +241,15 @@ export function buildEmployeeMonthTimeline({
     }
     rawEmpShifts.forEach((s) => {
       if (s?.branchId && !timelineBranches.some((b) => isBranchMatch(b.branchId, { id: s.branchId, branchName: s.branchName }))) {
-        timelineBranches.push({ branchId: s.branchId });
+        timelineBranches.push({ branchId: s.branchId, _isRoamingTimeline: true });
       }
     });
   }
+
+  const branchTermDate = selectedBranchId
+    ? (timelineBranches.find((b) => isBranchMatch(b.branchId, { id: selectedBranchId, branchId: selectedBranchId }))?.terminationDate || '')
+    : '';
+  const termDate = branchTermDate ? String(branchTermDate).slice(0, 10) : empTermDate;
 
   const empRostersForTimeline = partition
     ? getPartitionedEmpItems(partition.rostersByEmp, emp, empIdStr)
@@ -253,7 +260,13 @@ export function buildEmployeeMonthTimeline({
   let hasMonthlyBranch = false;
   let primaryFixedCycle = null;
 
-  timelineBranches.forEach((b) => {
+  const orderedTimelineBranches = [
+    ...timelineBranches.filter((b) => !b._isRoamingTimeline),
+    ...timelineBranches.filter((b) => b._isRoamingTimeline)
+  ];
+  let timelinePrimaryRemainingCap = 0;
+
+  orderedTimelineBranches.forEach((b) => {
     const bId = b.branchId || emp.branchId || 'main';
     const bObj = { id: bId, branchId: bId, branchName: b.branchName };
     const bPolicy = b.hourlyRateOverride
@@ -261,6 +274,7 @@ export function buildEmployeeMonthTimeline({
       : resolveEffectiveWagePolicy(emp, b, month);
 
     if (bPolicy.wageMode === 'fixed_salary') {
+      const isSecOverlay = Boolean(!selectedBranchId && hasFixedBranch && b._isRoamingTimeline);
       hasFixedBranch = true;
       const isPrim = isBranchMatch(emp.branchId || timelineBranches[0]?.branchId, bObj);
       const otherDates = new Set();
@@ -294,10 +308,19 @@ export function buildEmployeeMonthTimeline({
         requests: pState.requests,
         lateIncidents: pState.lateIncidents,
         state: pState,
-        otherBranchActiveDates: otherDates
+        otherBranchActiveDates: otherDates,
+        isSecondaryOverlay: isSecOverlay,
+        remainingFixedCap: isSecOverlay ? timelinePrimaryRemainingCap : null
       });
+      if (!isSecOverlay) {
+        timelinePrimaryRemainingCap = round2(
+          timelinePrimaryRemainingCap + Math.max(0, round2(fixedRes.monthlySalary - fixedRes.baseEarnings))
+        );
+      } else {
+        timelinePrimaryRemainingCap = Math.max(0, round2(timelinePrimaryRemainingCap - fixedRes.baseEarnings));
+      }
       fixedCycleByBranchId.set(String(bId), fixedRes);
-      if (!primaryFixedCycle || isPrim) primaryFixedCycle = fixedRes;
+      if ((!primaryFixedCycle && !isSecOverlay) || (isPrim && !isSecOverlay)) primaryFixedCycle = fixedRes;
     } else {
       hasMonthlyBranch = true;
     }
@@ -318,6 +341,56 @@ export function buildEmployeeMonthTimeline({
       return null;
     }
     return !hasMonthlyBranch ? primaryFixedCycle : null;
+  };
+
+  const resolveFixedCycleForUnworkedDay = (dateStr, daySched, dayLeave) => {
+    if (!hasFixedBranch) return null;
+    if (selectedBranchId) return resolveFixedCycleForBranch(selectedBranchId);
+
+    if (daySched?.branchId && !daySched.isOtherBranchShift && !daySched.isFallback) {
+      const bySchedBranch = resolveFixedCycleForBranch(daySched.branchId);
+      if (bySchedBranch) return bySchedBranch;
+      // Scheduled on a monthly_hourly branch -> let monthly_hourly handle it
+      return null;
+    }
+
+    let scheduledMonthlyBranch = false;
+    for (let i = 0; i < empRostersForTimeline.length; i++) {
+      const r = empRostersForTimeline[i];
+      if (!r || (r.status && r.status !== 'approved' && !r.adminApproved)) continue;
+      if (month && r.month && String(r.month).slice(0, 7) !== String(month).slice(0, 7)) continue;
+      const schedMap = r.schedule || r.dailySchedule || r.days;
+      if (!schedMap || typeof schedMap !== 'object') continue;
+      const item = schedMap[dateStr] || schedMap[arabicWeekday(dateStr)];
+      if (!item || isOffDayItem(item) || isNoShiftDayItem(item) || item.isOtherBranchShift) continue;
+      const itemBranch = item.branchId || r.branchId;
+      if (itemBranch) {
+        const matchedFixed = resolveFixedCycleForBranch(itemBranch);
+        if (matchedFixed) return matchedFixed;
+        scheduledMonthlyBranch = true;
+      }
+    }
+    if (scheduledMonthlyBranch) return null;
+
+    if (dayLeave?.branchId && dayLeave.branchId !== 'all') {
+      const byLeaveBranch = resolveFixedCycleForBranch(dayLeave.branchId);
+      if (byLeaveBranch) return byLeaveBranch;
+    }
+
+    const candidates = [];
+    if (primaryFixedCycle) candidates.push(primaryFixedCycle);
+    for (const val of fixedCycleByBranchId.values()) {
+      if (val && val !== primaryFixedCycle) candidates.push(val);
+    }
+
+    for (const fCycle of candidates) {
+      const row = fCycle?.dailyBreakdownByDate?.[dateStr];
+      if (row && !row.isOtherBranch && !row.isNoShift) {
+        return fCycle;
+      }
+    }
+
+    return !hasMonthlyBranch ? (primaryFixedCycle || candidates[0] || null) : null;
   };
 
   let fixedBaseEarningsTotal = 0;
@@ -423,7 +496,7 @@ export function buildEmployeeMonthTimeline({
     const dayShifts = shiftsByDate.get(dateStr);
     const dayLeave = leavesByDate.get(dateStr);
 
-    const dayFixedCycle = resolveFixedCycleForBranch(selectedBranchId || null);
+    const dayFixedCycle = resolveFixedCycleForUnworkedDay(dateStr, daySched, dayLeave);
     const dayFixedRow = dayFixedCycle?.dailyBreakdownByDate?.[dateStr] || null;
 
     if (dayFixedRow) {
@@ -655,6 +728,48 @@ export function buildEmployeeMonthTimeline({
           shiftObj: s,
           daySched
         });
+      });
+      return;
+    }
+
+    // حالة 1.5: أيام خارج التعاقد بعد تاريخ انتهاء الخدمة/الاستقالة (للراتب الثابت)
+    if (
+      dayFixedCycle &&
+      !(hireDate && dateStr < hireDate) &&
+      !daySched?.isPreHire &&
+      (dayFixedRow?.status === 'out_of_contract' || (termDate && dateStr > termDate))
+    ) {
+      timelineRows.push({
+        id: `out_of_contract_${dateStr}`,
+        seq,
+        date: dateStr,
+        dayName,
+        type: 'out_of_contract',
+        wageMode: 'fixed_salary',
+        fixedLogicType: dayFixedCycle.logicType,
+        timeIn: '—',
+        timeOut: '—',
+        breakHours: 0,
+        regularHours: 0,
+        effHours: 0,
+        overtimeHours: 0,
+        otHours: 0,
+        isOtApproved: false,
+        otStatus: 'none',
+        totalHours: 0,
+        totalShiftHours: 0,
+        earnings: 0,
+        earnedBase: 0,
+        dailyDeduction: 0,
+        typeLabel: 'خارج الخدمة (بعد تاريخ انتهاء التعاقد)',
+        statusLabel: 'خارج الخدمة (بعد تاريخ انتهاء التعاقد)',
+        financialStatus: 'غير مدفوعة (خارج نطاق التعاقد)',
+        effectLabel: 'غير مدفوعة (خارج نطاق التعاقد)',
+        effectColor: '#64748b',
+        reason: termDate
+          ? `يوم يقع بعد تاريخ انتهاء التعاقد/الاستقالة (${termDate})`
+          : 'يوم خارج نطاق التعاقد الفعلي في الدورة',
+        daySched
       });
       return;
     }

@@ -1017,7 +1017,9 @@ export function computeFixedSalaryBranchCycle({
   requests = null,
   lateIncidents = null,
   state = {},
-  otherBranchActiveDates = null
+  otherBranchActiveDates = null,
+  isSecondaryOverlay = false,
+  remainingFixedCap = null
 }) {
   const safeEmp = emp || {};
   const empIdStr = String(safeEmp.id ?? '').trim();
@@ -1306,6 +1308,14 @@ export function computeFixedSalaryBranchCycle({
       continue;
     }
 
+    // Secondary roaming / rate-inheriting-secondment overlays never accrue unworked days, leaves, or absences
+    if (isSecondaryOverlay && !hasWorkedHere) {
+      baseRow.status = dateStr > span.effectiveToday ? 'future' : 'other_branch';
+      baseRow.isOtherBranch = true;
+      dailyBreakdownByDate[dateStr] = baseRow;
+      continue;
+    }
+
     // ── Logic 1 (fixed_full) ──
     if (logicType === 'fixed_full') {
       accomplishedWorkDaysCount += 1;
@@ -1417,9 +1427,15 @@ export function computeFixedSalaryBranchCycle({
     dailyBreakdownByDate[dateStr] = baseRow;
   }
 
-  const baseEarnings = span.completedCycle
-    ? rates.monthlySalary
-    : Math.min(rates.monthlySalary, round2(accomplishedWorkDaysCount * rates.dailyRate));
+  let baseEarnings;
+  if (isSecondaryOverlay) {
+    const cap = Number.isFinite(Number(remainingFixedCap)) ? Math.max(0, Number(remainingFixedCap)) : 0;
+    baseEarnings = Math.min(cap, round2(accomplishedWorkDaysCount * rates.dailyRate));
+  } else {
+    baseEarnings = span.completedCycle
+      ? rates.monthlySalary
+      : Math.min(rates.monthlySalary, round2(accomplishedWorkDaysCount * rates.dailyRate));
+  }
 
   const roundedAbsenceDeduction = round2(absenceDeduction);
   const roundedUnpaidLeaveDeduction = round2(unpaidLeaveDeduction);
