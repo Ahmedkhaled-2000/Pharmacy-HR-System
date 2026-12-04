@@ -69,6 +69,8 @@ import {
 
 import { isBranchMatch } from './branchMatcher.js';
 import { getEmployeeApprovedLeaves } from './formatters.js';
+import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from './wagePolicyHelper.js';
+import { computeFixedSalaryBranchCycle } from './fixedSalaryEngine.js';
 
 // =========================================================================
 // 1. RE-EXPORTS: المرجع الشامل لكافة المحركات
@@ -81,6 +83,9 @@ export {
   generateAuthoritativeAuditDossier,
   STANDARD_WORK_DAYS,
   STANDARD_WORK_HOURS,
+  resolveEffectiveWagePolicy,
+  calculateFixedSalaryRates,
+  computeFixedSalaryBranchCycle,
   calcRawDurationMinutes,
   calculateShiftMetrics,
   getAuthoritativeShiftHours,
@@ -211,32 +216,62 @@ export function auditEmployeePayrollDeterminism(emp, shifts, activeMonth, state,
     return { isHealthy: false, issues: ['كائن الموظف مفقود أو غير معرف'], summary: null };
   }
 
+  const baseState = state || {};
+  const existingEmps = Array.isArray(baseState.employees) ? baseState.employees : [];
+  const hasEmp = existingEmps.some(
+    (e) => e && (String(e.id) === String(emp.id) || (emp.code && String(e.code) === String(emp.code)))
+  );
+  const effectiveEmployees = hasEmp ? existingEmps : [...existingEmps, emp];
+  const effectiveShifts = Array.isArray(shifts) && shifts.length > 0
+    ? shifts
+    : (Array.isArray(baseState.shifts) ? baseState.shifts : []);
+  const auditState = {
+    ...baseState,
+    employees: effectiveEmployees,
+    shifts: effectiveShifts
+  };
+
   let summary;
   try {
-    summary = calculateAuthoritativeCycleSummary(emp, shifts || [], activeMonth, state || {}, branchId);
+    summary = calculateAuthoritativeCycleSummary({
+      employeeId: emp.id,
+      monthStr: activeMonth,
+      targetBranchId: branchId,
+      state: auditState
+    });
   } catch (err) {
     return { isHealthy: false, issues: [`فشل استدعاء محرك الرواتب: ${err.message}`], summary: null };
   }
 
+  if (!summary) {
+    return { isHealthy: false, issues: ['لم يرجع محرك الرواتب أي ملخص للموظف'], summary: null };
+  }
+
   // فحص عدم وجود أي قيم NaN
   const numericFields = [
-    'regularHours', 'overtimeHours', 'totalHours', 'netPayableHours',
-    'baseSalary', 'netSalary', 'dailyAllowanceTotal', 'totalAllowances',
-    'totalDeductions', 'hourlyRate', 'dailyRate'
+    'regularHours', 'overtimeHours', 'approvedOvertimeHours', 'pendingOvertimeHours',
+    'totalHours', 'netPayableHours',
+    'baseSalary', 'monthlySalary', 'baseEarnings', 'overtimeEarnings',
+    'netSalary', 'dailyAllowanceTotal', 'totalAllowances',
+    'totalDeductions', 'hourlyRate', 'dailyRate',
+    'absenceDeduction', 'unpaidLeaveDeduction', 'fixedHoursDeficitDeduction',
+    'fixedStrictTimeDeduction', 'tieredLateDeduction', 'latePenaltyDeduction',
+    'accomplishedWorkDaysCount', 'hoursDeficitDaysCount', 'pendingHoursApprovalDaysCount',
+    'fixedStrictLateMinutes', 'fixedStrictEarlyMinutes'
   ];
 
   for (const field of numericFields) {
-    if (typeof summary[field] === 'number' && isNaN(summary[field])) {
+    if (typeof summary[field] === 'number' && Number.isNaN(summary[field])) {
       issues.push(`الحقل ${field} يحتوي على قيمة غير صالحة (NaN)`);
     }
   }
 
   // فحص توازن الراتب
-  if (summary.netSalary != null && summary.baseSalary != null) {
-    // التأكد من أن الراتب الصافي محسوب
-    if (typeof summary.netSalary !== 'number' || isNaN(summary.netSalary)) {
-      issues.push('صافي الراتب غير صالح');
-    }
+  if (typeof summary.netSalary !== 'number' || Number.isNaN(summary.netSalary)) {
+    issues.push('صافي الراتب غير صالح');
+  }
+  if (summary.isAuditBalanced === false) {
+    issues.push(`عدم توازن مالي بمقدار ${summary.auditBalanceDiff}`);
   }
 
   return {
@@ -257,6 +292,9 @@ export const UniversalCalculationKernel = {
   getAuthoritativeScheduledShift,
   generateAuthoritativeAuditDossier,
   auditEmployeePayrollDeterminism,
+  resolveEffectiveWagePolicy,
+  calculateFixedSalaryRates,
+  computeFixedSalaryBranchCycle,
 
   // Shifts & Work Hours
   calcRawDurationMinutes,

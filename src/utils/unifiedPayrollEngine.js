@@ -18,6 +18,7 @@ import { getCycleDateRange } from './periodEngine.js';
 import { arabicWeekday, getEmployeeApprovedLeaves } from './formatters.js';
 import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
 import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from './wagePolicyHelper.js';
+import { computeEmployeeSummaryPure } from './payrollSummaryEngine.js';
 
 // الثوابت القياسية الافتراضية
 export const STANDARD_WORK_DAYS = 26;
@@ -362,8 +363,9 @@ export function getAuthoritativeShiftMetrics(shift, state, branchId = null) {
   );
 
   const rates = getAuthoritativeEmployeeRates(emp, effectiveBId, state, shift?.date);
+  const isFixedFull = rates.wageMode === 'fixed_salary' && rates.fixedPolicy?.logicType === 'fixed_full';
   const payableAmount = Math.round(metrics.payableHours * rates.hourlyRate * 100) / 100;
-  const overtimeAmount = metrics.isOvertimeApproved
+  const overtimeAmount = !isFixedFull && metrics.isOvertimeApproved
     ? Math.round(metrics.overtimeHours * rates.hourlyRate * 100) / 100
     : 0;
 
@@ -413,6 +415,92 @@ export function calculateAuthoritativeCycleSummary({
   const empIdStr = String(employeeId);
   const emp = (state.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   if (!emp) return null;
+
+  const isFixedSalaryEmp = (() => {
+    if (targetBranchId) {
+      const bd = (emp.branchesDetails || []).find((b) => b && isBranchMatch(b.branchId, { id: targetBranchId }))
+        || (emp.archivedBranchesDetails || []).find((b) => b && isBranchMatch(b.branchId, { id: targetBranchId }))
+        || null;
+      return resolveEffectiveWagePolicy(emp, bd, monthStr).wageMode === 'fixed_salary';
+    }
+    if (resolveEffectiveWagePolicy(emp, null, monthStr).wageMode === 'fixed_salary') return true;
+    return Array.isArray(emp.branchesDetails) && emp.branchesDetails.some(
+      (bd) => bd && resolveEffectiveWagePolicy(emp, bd, monthStr).wageMode === 'fixed_salary'
+    );
+  })();
+
+  if (isFixedSalaryEmp) {
+    const pureSum = computeEmployeeSummaryPure(emp.id, state, {
+      filterFn: dateFilterFn || null,
+      monthStr,
+      targetBranchId
+    });
+    const totalEntitlements = Math.round(
+      (pureSum.baseEarnings + pureSum.overtimeEarnings + pureSum.totalBonus + pureSum.totalAllowances) * 100
+    ) / 100;
+    const totalDeductions = pureSum.totalDeduction;
+    const calcNet = Math.round((totalEntitlements - totalDeductions) * 100) / 100;
+    const auditBalanceDiff = Math.round((calcNet - pureSum.netSalary) * 100) / 100;
+
+    return {
+      employeeId: emp.id,
+      employeeCode: emp.code,
+      employeeName: emp.name,
+      wageMode: pureSum.wageMode,
+      fixedLogicType: pureSum.fixedLogicType,
+      enableLatePenaltyPolicy: pureSum.enableLatePenaltyPolicy,
+      accomplishedWorkDaysCount: pureSum.accomplishedWorkDaysCount,
+      completedCycle: pureSum.completedCycle,
+      totalHours: pureSum.totalHours,
+      regularHours: pureSum.regularHours,
+      overtimeHours: pureSum.overtimeHours,
+      approvedOvertimeHours: pureSum.approvedOvertimeHours,
+      pendingOvertimeHours: pureSum.pendingOvertimeHours,
+      baseSalary: pureSum.monthlySalary,
+      monthlySalary: pureSum.monthlySalary,
+      dailyRate: pureSum.dailyRate,
+      hourlyRate: pureSum.hourlyRate,
+      baseEarnings: pureSum.baseEarnings,
+      overtimeEarnings: pureSum.overtimeEarnings,
+      bonusTotal: pureSum.totalBonus,
+      totalBonus: pureSum.totalBonus,
+      allowancesTotal: pureSum.totalAllowances,
+      totalAllowances: pureSum.totalAllowances,
+      dailyAllowanceTotal: pureSum.dailyAllowanceTotal,
+      dailyAllowanceAmount: pureSum.dailyAllowanceAmount,
+      attendedDaysCount: pureSum.attendedDaysCount,
+      managementAllowance: pureSum.managementAllowance,
+      transportAllowance: pureSum.transportAllowance,
+      extraAllowance: pureSum.extraAllowance,
+      totalSecondmentAllowance: pureSum.secondmentAllowance,
+      manualDeductionTotal: pureSum.manualDeduction,
+      latePenaltyDeduction: pureSum.lateDeduction,
+      lateDeduction: pureSum.lateDeduction,
+      absenceDaysCount: pureSum.absenceDaysCount,
+      absenceDeduction: pureSum.absenceDeduction,
+      unpaidLeaveDaysCount: pureSum.unpaidLeaveDaysCount,
+      unpaidLeaveDeduction: pureSum.unpaidLeaveDeduction,
+      hoursDeficitDaysCount: pureSum.hoursDeficitDaysCount,
+      fixedHoursDeficitDeduction: pureSum.fixedHoursDeficitDeduction,
+      pendingHoursApprovalDaysCount: pureSum.pendingHoursApprovalDaysCount,
+      fixedStrictLateMinutes: pureSum.fixedStrictLateMinutes,
+      fixedStrictEarlyMinutes: pureSum.fixedStrictEarlyMinutes,
+      fixedStrictTimeDeduction: pureSum.fixedStrictTimeDeduction,
+      tieredLateDeduction: pureSum.tieredLateDeduction,
+      fixedDailyBreakdown: pureSum.fixedDailyBreakdown,
+      loanDeduction: pureSum.loanDeduction,
+      loansDeduction: pureSum.loanDeduction,
+      loansBreakdown: pureSum.loansBreakdown,
+      deferredLoansBreakdown: pureSum.deferredLoansBreakdown,
+      totalEntitlements,
+      totalDeductions,
+      totalDeduction: totalDeductions,
+      netSalary: pureSum.netSalary,
+      perBranch: pureSum.perBranch,
+      isAuditBalanced: Math.abs(auditBalanceDiff) < 0.02,
+      auditBalanceDiff
+    };
+  }
 
   // تحديد دالة الفلترة الزمنية للدورة (من 21 إلى 20 أو حسب إعدادات المؤسسة)
   let effectiveFilterFn = dateFilterFn;
@@ -800,7 +888,12 @@ export function generateAuthoritativeAuditDossier(employeeId, monthStr, state) {
     state
   });
 
-  const rates = getAuthoritativeEmployeeRates(emp, null, state);
+  const rates = getAuthoritativeEmployeeRates(
+    emp,
+    null,
+    state,
+    monthStr ? `${String(monthStr).slice(0, 7)}-01` : null
+  );
 
   // جمع كافة الورديات المرتبطة بالدورة
   let effectiveFilterFn = null;

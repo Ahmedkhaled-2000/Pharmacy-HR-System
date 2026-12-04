@@ -710,12 +710,15 @@ export function computePayrollStabilitySignatures(state, monthStr = null) {
 
   const emps = state?.employees || [];
   let empSalaryAcc = 0;
+  let empPolicyHash = 0;
   for (let i = 0; i < emps.length; i++) {
     const e = emps[i];
     if (!e) continue;
-    empSalaryAcc += (parseFloat(e.salary) || 0) + (parseFloat(e.dailyAllowanceAmount) || 0) + (parseFloat(e.managementAllowance) || 0) + (parseFloat(e.transportAllowance) || 0);
+    empSalaryAcc += (parseFloat(e.salary) || 0) + (parseFloat(e.dailyAllowanceAmount) || 0) + (parseFloat(e.managementAllowance) || 0) + (parseFloat(e.transportAllowance) || 0) + (parseFloat(e.fixedSalaryConfig?.monthlyBaseSalary) || 0);
+    const pStr = `${e.wageMode || ''}:${e.fixedSalaryConfig?.logicType || ''}:${e.fixedSalaryConfig?.graceMinutes ?? ''}:${e.fixedSalaryConfig?.requireMinHoursThreshold ? 1 : 0}:${e.hireDate || ''}:${e.terminationDate || ''}`;
+    for (let c = 0; c < pStr.length; c++) empPolicyHash = ((empPolicyHash << 5) - empPolicyHash + pStr.charCodeAt(c)) | 0;
   }
-  const employeesSig = `${emps.length}_${empSalaryAcc.toFixed(1)}`;
+  const employeesSig = `${emps.length}_${empSalaryAcc.toFixed(1)}_${empPolicyHash}`;
 
   return { rostersSig, secondmentsSig, orgPayrollSig, employeesSig };
 }
@@ -750,20 +753,44 @@ export function computeEmployeeDataHash(empId, state, partition = null, monthStr
     }
   };
 
-  mix(`${emp.id}|${emp.code}|${emp.salary}|${emp.rate}|${emp.branchId}|${emp.workDaysPerMonth}|${emp.workHoursPerDay}|${emp.breakHours}|${emp.noMonthlySchedule}|${emp.dailyAllowanceAmount}|${emp.managementAllowance}|${emp.transportAllowance}|${emp.extraAllowance}|${monthStr || ''}|${targetBranchId || 'all'}`);
+  const serializeFixedCfg = (cfg) => {
+    if (!cfg || typeof cfg !== 'object') return '';
+    return [
+      cfg.logicType || '',
+      cfg.monthlyBaseSalary ?? '',
+      cfg.workDaysPerMonth ?? '',
+      cfg.workHoursPerDay ?? '',
+      cfg.breakHoursPerDay ?? cfg.breakHours ?? '',
+      cfg.enableLatePenaltyPolicy ? '1' : '0',
+      cfg.requireMinHoursThreshold ? '1' : '0',
+      cfg.thresholdMode || '',
+      cfg.thresholdValue ?? '',
+      cfg.graceMinutes ?? '',
+      cfg.effectiveFromCycle || ''
+    ].join(':');
+  };
+  const serializeWageHistory = (list) => (
+    Array.isArray(list)
+      ? list.map((wh) => `${wh?.effectiveFromCycle || ''}:${wh?.wageMode || ''}:${wh?.salary ?? wh?.baseSalary ?? ''}:${serializeFixedCfg(wh?.fixedSalaryConfig)}:${wh?.updatedAt || ''}`).join(';')
+      : ''
+  );
+
+  mix(`${emp.id}|${emp.code}|${emp.salary}|${emp.rate}|${emp.branchId}|${emp.workDaysPerMonth}|${emp.workHoursPerDay}|${emp.breakHours}|${emp.noMonthlySchedule}|${emp.dailyAllowanceAmount}|${emp.managementAllowance}|${emp.transportAllowance}|${emp.extraAllowance}|${emp.wageMode || ''}|${emp.hireDate || emp.hiring_date || emp.contractStartDate || ''}|${emp.terminationDate || emp.resignationDate || ''}|${serializeFixedCfg(emp.fixedSalaryConfig)}|${serializeWageHistory(emp.wageHistory)}|${monthStr || ''}|${targetBranchId || 'all'}`);
   if (Array.isArray(emp.branchesDetails)) {
     for (const bd of emp.branchesDetails) {
-      if (bd) mix(`${bd.branchId}:${bd.salary}:${bd.workHoursPerDay}:${bd.workDaysPerMonth}:${bd.breakHours}:${bd.isResigned}:${bd.status}`);
+      if (bd) {
+        mix(`${bd.branchId}:${bd.salary}:${bd.workHoursPerDay}:${bd.workDaysPerMonth}:${bd.breakHours}:${bd.isResigned}:${bd.status}:${bd.wageMode || ''}:${bd.hireDate || ''}:${bd.terminationDate || ''}:${serializeFixedCfg(bd.fixedSalaryConfig)}:${serializeWageHistory(bd.wageHistory)}`);
+      }
     }
   }
   if (Array.isArray(emp.archivedBranchesDetails)) {
     for (const ad of emp.archivedBranchesDetails) {
-      if (ad) mix(`${ad.branchId}:${ad.salary}:${ad.terminationDate}:${ad.payrollGraceCycle}`);
+      if (ad) mix(`${ad.branchId}:${ad.salary}:${ad.terminationDate}:${ad.payrollGraceCycle}:${ad.wageMode || ''}:${serializeFixedCfg(ad.fixedSalaryConfig)}`);
     }
   }
 
   for (const s of shifts) {
-    mix(`${s.id}|${s.date}|${s.timeIn}|${s.timeOut}|${s.breakHours}|${s.status}|${s.overtimeStatus}|${s.latePenaltyExempt}|${s.latePenaltyWaived}|${s.penaltyAmount}|${s.updatedAt}`);
+    mix(`${s.id}|${s.date}|${s.timeIn}|${s.timeOut}|${s.breakHours}|${s.status}|${s.overtimeStatus}|${s.latePenaltyExempt}|${s.latePenaltyWaived}|${s.penaltyAmount}|${s.fixedHoursApprovalStatus || ''}|${s.fixedHoursDeficitReason || ''}|${s.fixedStrictLateMinutes ?? ''}|${s.fixedStrictEarlyMinutes ?? ''}|${s.updatedAt}`);
   }
   for (const inc of incs) {
     mix(`${inc.id}|${inc.date}|${inc.status}|${inc.waived}|${inc.isCancelled}|${inc.isReactivated}|${inc.deductionMinutes}|${inc.penaltyAmount}|${inc.decisionRevision}`);
@@ -779,7 +806,7 @@ export function computeEmployeeDataHash(empId, state, partition = null, monthStr
     const reqSchedSig = Array.isArray(r.installmentSchedule)
       ? r.installmentSchedule.map((e) => `${e?.dueMonth || ''}:${e?.status || ''}:${e?.paidAmount || 0}`).join(',')
       : '';
-    mix(`${r.id}|${r.type}|${r.status}|${r.adminApproved}|${r.isCancelled}|${r.amount}|${r.paidAmount}|${r.decisionRevision}|${r.dueMonth || ''}|${r.firstInstallmentMonth || ''}|${r.startMonth || ''}|${r.scheduleUpdatedAt || ''}|${r.deferralsLog?.length || 0}|${reqSchedSig}`);
+    mix(`${r.id}|${r.type}|${r.status}|${r.adminApproved}|${r.adminRejected ? '1' : '0'}|${r.isCancelled}|${r.date || r.targetDate || ''}|${r.shiftId || ''}|${r.amount}|${r.paidAmount}|${r.decisionRevision}|${r.dueMonth || ''}|${r.firstInstallmentMonth || ''}|${r.startMonth || ''}|${r.scheduleUpdatedAt || ''}|${r.deferralsLog?.length || 0}|${reqSchedSig}`);
   }
   for (const lv of leaves) mix(`${lv.id}|${lv.startDate}|${lv.endDate}|${lv.status}|${lv.isCancelled}|${lv.leaveType}`);
   for (const sec of secs) mix(`${sec.id}|${sec.status}|${sec.startDate}|${sec.endDate}|${sec.secondmentAllowance}|${sec.hourlyRate}`);

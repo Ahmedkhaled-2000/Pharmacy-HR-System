@@ -22,7 +22,16 @@ import {
   resolveEffectiveBranchSalary
 } from './branchMatcher.js';
 import { getAuthoritativeEmployeeRates } from './unifiedPayrollEngine.js';
-import { buildCycleDataPartition } from './payrollPartitionEngine.js';
+import { buildCycleDataPartition, getPartitionedEmpItems } from './payrollPartitionEngine.js';
+import { resolveEffectiveWagePolicy } from './wagePolicyHelper.js';
+import {
+  computeFixedSalaryBranchCycle,
+  FIXED_HOURS_DEFICIT_REJECTION_REASON
+} from './fixedSalaryEngine.js';
+
+function round2(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
 
 export function buildEmployeeMonthTimeline({
   emp,
@@ -32,7 +41,8 @@ export function buildEmployeeMonthTimeline({
   endCutoff = '',
   selectedBranchId = null,
   hourlyRate: passedHourlyRate = null,
-  dailyRate: passedDailyRate = null
+  dailyRate: passedDailyRate = null,
+  todayStr: passedTodayStr = null
 }) {
   if (!emp) {
     return {
@@ -79,7 +89,7 @@ export function buildEmployeeMonthTimeline({
     }
   }
 
-  const today = getRealTodayStr();
+  const today = passedTodayStr ? String(passedTodayStr).slice(0, 10) : getRealTodayStr();
   const rawHireDate = emp.hireDate || emp.hiring_date || emp.contractStartDate;
   const hireDate = rawHireDate ? String(rawHireDate).slice(0, 10) : '';
 
@@ -197,8 +207,151 @@ export function buildEmployeeMonthTimeline({
     ? parseFloat(passedDailyRate)
     : (rates.dailyRate || (hourlyRate * workHoursPerDay));
 
+  // تحضير بيانات الراتب الثابت الأساسي لكل فرع (إن وجد)
+  const timelineBranches = [];
+  if (selectedBranchId) {
+    const bd = emp.branchesDetails?.find((b) => isBranchMatch(b.branchId, { id: selectedBranchId, branchId: selectedBranchId }))
+      || emp.archivedBranchesDetails?.find((b) => isBranchMatch(b.branchId, { id: selectedBranchId, branchId: selectedBranchId }))
+      || null;
+    const matchingSec = (pState?.secondments || []).find((sec) => {
+      if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
+      const matchEmp = String(sec.employeeId) === empIdStr || (empCodeStr && String(sec.employeeCode) === empCodeStr);
+      if (!matchEmp) return false;
+      if (!isBranchMatch(sec.targetBranchId, { id: selectedBranchId, branchId: selectedBranchId })) return false;
+      return sec.status === 'ACTIVE' || sec.status === 'RECALLED' || sec.status === 'EXPIRED';
+    });
+    const secHasExplicitRate = Boolean(matchingSec && ((parseFloat(matchingSec.monthlyHourlyRate) || 0) > 0 || (parseFloat(matchingSec.hourlyRate) || 0) > 0));
+    const homeBd = (Array.isArray(emp.branchesDetails) && emp.branchesDetails[0]) || null;
+    if (secHasExplicitRate) {
+      timelineBranches.push({ branchId: selectedBranchId, wageMode: 'monthly_hourly', fixedSalaryConfig: null, hourlyRateOverride: parseFloat(matchingSec.monthlyHourlyRate) || parseFloat(matchingSec.hourlyRate) });
+    } else if (bd) {
+      timelineBranches.push(bd);
+    } else if (matchingSec && homeBd) {
+      timelineBranches.push({ ...homeBd, branchId: selectedBranchId });
+    } else {
+      timelineBranches.push({ branchId: selectedBranchId });
+    }
+  } else {
+    if (Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 0) {
+      timelineBranches.push(...emp.branchesDetails);
+    } else {
+      timelineBranches.push({ branchId: emp.branchId || 'main' });
+    }
+    rawEmpShifts.forEach((s) => {
+      if (s?.branchId && !timelineBranches.some((b) => isBranchMatch(b.branchId, { id: s.branchId, branchName: s.branchName }))) {
+        timelineBranches.push({ branchId: s.branchId });
+      }
+    });
+  }
+
+  const empRostersForTimeline = partition
+    ? getPartitionedEmpItems(partition.rostersByEmp, emp, empIdStr)
+    : (pState.rosters || []).filter((r) => r && (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)));
+
+  const fixedCycleByBranchId = new Map();
+  let hasFixedBranch = false;
+  let hasMonthlyBranch = false;
+  let primaryFixedCycle = null;
+
+  timelineBranches.forEach((b) => {
+    const bId = b.branchId || emp.branchId || 'main';
+    const bObj = { id: bId, branchId: bId, branchName: b.branchName };
+    const bPolicy = b.hourlyRateOverride
+      ? { wageMode: 'monthly_hourly' }
+      : resolveEffectiveWagePolicy(emp, b, month);
+
+    if (bPolicy.wageMode === 'fixed_salary') {
+      hasFixedBranch = true;
+      const isPrim = isBranchMatch(emp.branchId || timelineBranches[0]?.branchId, bObj);
+      const otherDates = new Set();
+      allShifts.forEach((s) => {
+        if (!s || !s.date || isCancelledOrRejectedShift(s, { keepRejectedPhoto: true })) return;
+        const matchEmp = String(s.employeeId) === empIdStr || (empCodeStr && (String(s.employeeId) === empCodeStr || String(s.employeeCode) === empCodeStr));
+        if (!matchEmp || !cycleFilterFn(s.date)) return;
+        const belongsHere = s.branchId ? isBranchMatch(s.branchId, bObj) : isPrim;
+        if (!belongsHere) otherDates.add(String(s.date).slice(0, 10));
+      });
+      empRostersForTimeline.forEach((r) => {
+        if (!r || (r.status && r.status !== 'approved' && !r.adminApproved)) return;
+        if (month && r.month && String(r.month).slice(0, 7) !== String(month).slice(0, 7)) return;
+        const schedMap = r.schedule || r.dailySchedule || r.days;
+        if (!schedMap || typeof schedMap !== 'object') return;
+        cycleDates.forEach((d) => {
+          const item = schedMap[d] || schedMap[arabicWeekday(d)];
+          if (!item || isOffDayItem(item) || isNoShiftDayItem(item) || item.isOtherBranchShift) return;
+          const itemBranch = item.branchId || r.branchId;
+          if (itemBranch && !isBranchMatch(itemBranch, bObj)) otherDates.add(d);
+        });
+      });
+
+      const fixedRes = computeFixedSalaryBranchCycle({
+        emp,
+        branchDetail: b,
+        monthStr: month,
+        cycleDates,
+        todayStr: today,
+        shifts: allShifts,
+        requests: pState.requests,
+        lateIncidents: pState.lateIncidents,
+        state: pState,
+        otherBranchActiveDates: otherDates
+      });
+      fixedCycleByBranchId.set(String(bId), fixedRes);
+      if (!primaryFixedCycle || isPrim) primaryFixedCycle = fixedRes;
+    } else {
+      hasMonthlyBranch = true;
+    }
+  });
+
+  const resolveFixedCycleForBranch = (bIdCandidate) => {
+    if (!hasFixedBranch) return null;
+    if (bIdCandidate) {
+      for (const [key, val] of fixedCycleByBranchId.entries()) {
+        if (isBranchMatch(bIdCandidate, { id: key, branchId: key })) return val;
+      }
+      return null;
+    }
+    if (selectedBranchId) {
+      for (const [key, val] of fixedCycleByBranchId.entries()) {
+        if (isBranchMatch(selectedBranchId, { id: key, branchId: key })) return val;
+      }
+      return null;
+    }
+    return !hasMonthlyBranch ? primaryFixedCycle : null;
+  };
+
+  let fixedBaseEarningsTotal = 0;
+  let fixedAccomplishedWorkDaysCount = 0;
+  let fixedAbsenceDeductionTotal = 0;
+  let fixedUnpaidLeaveDeductionTotal = 0;
+  let fixedHoursDeficitDaysCount = 0;
+  let fixedHoursDeficitDeductionTotal = 0;
+  let fixedPendingHoursApprovalDaysCount = 0;
+  let fixedStrictLateMinutesTotal = 0;
+  let fixedStrictEarlyMinutesTotal = 0;
+  let fixedStrictTimeDeductionTotal = 0;
+  let fixedTieredLateDeductionTotal = 0;
+  let fixedLateDeductionTotal = 0;
+
+  fixedCycleByBranchId.forEach((fRes) => {
+    fixedBaseEarningsTotal = round2(fixedBaseEarningsTotal + fRes.baseEarnings);
+    fixedAccomplishedWorkDaysCount += fRes.accomplishedWorkDaysCount;
+    fixedAbsenceDeductionTotal = round2(fixedAbsenceDeductionTotal + fRes.absenceDeduction);
+    fixedUnpaidLeaveDeductionTotal = round2(fixedUnpaidLeaveDeductionTotal + fRes.unpaidLeaveDeduction);
+    fixedHoursDeficitDaysCount += fRes.hoursDeficitDaysCount;
+    fixedHoursDeficitDeductionTotal = round2(fixedHoursDeficitDeductionTotal + fRes.fixedHoursDeficitDeduction);
+    fixedPendingHoursApprovalDaysCount += fRes.pendingHoursApprovalDaysCount;
+    fixedStrictLateMinutesTotal += fRes.fixedStrictLateMinutes;
+    fixedStrictEarlyMinutesTotal += fRes.fixedStrictEarlyMinutes;
+    fixedStrictTimeDeductionTotal = round2(fixedStrictTimeDeductionTotal + fRes.fixedStrictTimeDeduction);
+    fixedTieredLateDeductionTotal = round2(fixedTieredLateDeductionTotal + fRes.tieredLateDeduction);
+    fixedLateDeductionTotal = round2(fixedLateDeductionTotal + fRes.lateDeduction);
+  });
+
   // إحصائيات الدورة
   const stats = {
+    wageMode: hasFixedBranch && hasMonthlyBranch ? 'mixed' : (hasFixedBranch ? 'fixed_salary' : 'monthly_hourly'),
+    fixedLogicType: hasFixedBranch && primaryFixedCycle ? primaryFixedCycle.logicType : null,
     totalDays: cycleDates.length,
     workedShiftsCount: 0,
     restDaysCount: 0,
@@ -217,7 +370,19 @@ export function buildEmployeeMonthTimeline({
     secondmentRegularHours: 0,
     secondmentOvertimeHours: 0,
     secondmentShiftsCount: 0,
-    totalSecondmentAllowance: 0
+    totalSecondmentAllowance: 0,
+    accomplishedWorkDaysCount: fixedAccomplishedWorkDaysCount,
+    baseEarnings: fixedBaseEarningsTotal,
+    absenceDeduction: fixedAbsenceDeductionTotal,
+    unpaidLeaveDeduction: fixedUnpaidLeaveDeductionTotal,
+    hoursDeficitDaysCount: fixedHoursDeficitDaysCount,
+    fixedHoursDeficitDeduction: fixedHoursDeficitDeductionTotal,
+    pendingHoursApprovalDaysCount: fixedPendingHoursApprovalDaysCount,
+    fixedStrictLateMinutes: fixedStrictLateMinutesTotal,
+    fixedStrictEarlyMinutes: fixedStrictEarlyMinutesTotal,
+    fixedStrictTimeDeduction: fixedStrictTimeDeductionTotal,
+    tieredLateDeduction: fixedTieredLateDeductionTotal,
+    lateDeduction: fixedLateDeductionTotal
   };
 
   const timelineRows = [];
@@ -238,9 +403,9 @@ export function buildEmployeeMonthTimeline({
       emp.hasNoRoster || emp.scheduleType === 'flexible' || emp.scheduleType === 'variable'
     );
     const hasApprovedMonthlyRoster = Boolean(preResolvedRoster && !preResolvedRoster.isFallback);
-    const isOtherBranchSched = Boolean(daySched?.isOtherBranchShift);
+    let isOtherBranchSched = Boolean(daySched?.isOtherBranchShift);
     const isUnscheduledDefaultNoShift = Boolean(!daySched && !isFlexEmpTimeline && !hasApprovedMonthlyRoster);
-    const isScheduledNoShift = Boolean(
+    let isScheduledNoShift = Boolean(
       (daySched && isNoShiftDayItem(daySched) && !daySched.isPreHire) ||
       isUnscheduledDefaultNoShift
     );
@@ -258,6 +423,14 @@ export function buildEmployeeMonthTimeline({
     const dayShifts = shiftsByDate.get(dateStr);
     const dayLeave = leavesByDate.get(dateStr);
 
+    const dayFixedCycle = resolveFixedCycleForBranch(selectedBranchId || null);
+    const dayFixedRow = dayFixedCycle?.dailyBreakdownByDate?.[dateStr] || null;
+
+    if (dayFixedRow) {
+      isScheduledOff = Boolean(dayFixedRow.isScheduledOff);
+      isScheduledNoShift = Boolean(dayFixedRow.isNoShift);
+    }
+
     // حالة 1: وجود وردية عمل فعلية مسجلة
     if (dayShifts && dayShifts.length > 0) {
       // نأخذ الوردية الأساسية أو ندمج
@@ -266,13 +439,38 @@ export function buildEmployeeMonthTimeline({
         const hasPerm = isApprovedPermissionForDate(emp.id, s.date, pState);
         const shiftMetrics = getShiftHoursMetrics(s, pState);
         const effHours = isRejectedPhoto ? 0 : Math.round(((shiftMetrics.regularHours || 0) + (shiftMetrics.permissionHours || 0)) * 100) / 100;
-        const otHours = shiftMetrics.overtimeHours;
-        const isOtApproved = shiftMetrics.isOvertimeApproved;
-        const otStatus = shiftMetrics.overtimeStatus;
-        const totalShiftHours = isRejectedPhoto ? 0 : shiftMetrics.payableHours;
 
         // 🛡️ احتساب سعر الساعة الفعلي الدقيق للوردية وفق فرعها الفعلي وتاريخها
         const bId = s.branchId || selectedBranchId || emp.branchId;
+        const shiftFixedCycle = resolveFixedCycleForBranch(bId);
+        const shiftFixedRow = shiftFixedCycle?.dailyBreakdownByDate?.[dateStr] || null;
+        const isFixedLogic1 = shiftFixedCycle?.logicType === 'fixed_full';
+
+        let otHours = isFixedLogic1 ? 0 : shiftMetrics.overtimeHours;
+        let isOtApproved = isFixedLogic1 ? false : shiftMetrics.isOvertimeApproved;
+        let otStatus = isFixedLogic1 ? 'none' : shiftMetrics.overtimeStatus;
+        if (
+          !isFixedLogic1 &&
+          shiftFixedCycle &&
+          shiftFixedRow &&
+          dayShifts.length === 1 &&
+          otHours === 0 &&
+          (shiftFixedRow.approvedOtHours > 0 || shiftFixedRow.pendingOtHours > 0)
+        ) {
+          if (shiftFixedRow.approvedOtHours > 0) {
+            otHours = shiftFixedRow.approvedOtHours;
+            isOtApproved = true;
+            otStatus = 'approved';
+          } else {
+            otHours = shiftFixedRow.pendingOtHours;
+            isOtApproved = false;
+            otStatus = 'pending';
+          }
+        }
+        const totalShiftHours = isRejectedPhoto
+          ? 0
+          : (isFixedLogic1 ? effHours : (isOtApproved ? Math.round((effHours + otHours) * 100) / 100 : effHours));
+
         const bRates = getAuthoritativeEmployeeRates(emp, bId, pState, s.date);
 
         // فحص ما إذا كانت الوردية تمت خلال فترة انتداب
@@ -290,8 +488,18 @@ export function buildEmployeeMonthTimeline({
 
         const isSecondment = Boolean(bRates.isSecondment || matchingSec);
         const secondmentBranchName = matchingSec?.targetBranchName || (isSecondment ? bRates.branchName : '');
-        const shiftRate = bRates.hourlyRate > 0 ? bRates.hourlyRate : hourlyRate;
-        const shiftEarnings = Math.round(totalShiftHours * shiftRate * 100) / 100;
+        const shiftRate = shiftFixedCycle
+          ? (shiftFixedCycle.hourlyRate || bRates.hourlyRate || hourlyRate)
+          : (bRates.hourlyRate > 0 ? bRates.hourlyRate : hourlyRate);
+        const dailyEarnedBase = shiftFixedCycle && shiftIdx === 0 && !isRejectedPhoto
+          ? (shiftFixedRow?.earnedBase ?? shiftFixedCycle.dailyRate ?? 0)
+          : 0;
+        const shiftOtEarnings = (!isRejectedPhoto && isOtApproved && !isFixedLogic1)
+          ? round2(otHours * shiftRate)
+          : 0;
+        const shiftEarnings = shiftFixedCycle
+          ? round2(dailyEarnedBase + shiftOtEarnings)
+          : Math.round(totalShiftHours * shiftRate * 100) / 100;
         const isSwapped = Boolean(daySched && daySched.isSwapped);
         const isNoShiftDayWork = Boolean(!isScheduledOff && (shiftMetrics.isNoShiftDayWork || isScheduledNoShift) && !isRejectedPhoto);
 
@@ -300,7 +508,7 @@ export function buildEmployeeMonthTimeline({
           stats.restDaysWorkCount += 1;
         }
         stats.totalRegularHours += effHours;
-        if (isOtApproved) {
+        if (isOtApproved && !isFixedLogic1) {
           stats.totalOvertimeHours += otHours;
         }
         stats.totalPayableHours += totalShiftHours;
@@ -308,10 +516,10 @@ export function buildEmployeeMonthTimeline({
         if (isSecondment) {
           stats.secondmentShiftsCount += 1;
           stats.secondmentRegularHours += effHours;
-          if (isOtApproved) stats.secondmentOvertimeHours += otHours;
+          if (isOtApproved && !isFixedLogic1) stats.secondmentOvertimeHours += otHours;
         } else {
           stats.homeBranchRegularHours += effHours;
-          if (isOtApproved) stats.homeBranchOvertimeHours += otHours;
+          if (isOtApproved && !isFixedLogic1) stats.homeBranchOvertimeHours += otHours;
         }
 
         let typeLabel = 'وردية عمل عادية';
@@ -323,11 +531,85 @@ export function buildEmployeeMonthTimeline({
               ? `🔄 وردية انتداب — حضور في يوم بدون وردية (فرع ${bName})`
               : `🔄 وردية انتداب (فرع ${bName})`;
         } else if (isScheduledOff) {
-          typeLabel = 'وردية في يوم راحة أسبوعية (إضافي معتمد)';
+          typeLabel = isFixedLogic1
+            ? 'وردية في يوم راحة أسبوعية (راتب ثابت كامل)'
+            : 'وردية في يوم راحة أسبوعية (إضافي معتمد)';
         } else if (isNoShiftDayWork) {
           typeLabel = '⚠️ حضور في يوم بدون وردية';
         } else if (isSwapped) {
           typeLabel = `وردية متبدلة ${daySched?.swappedWithName ? `(مع ${daySched.swappedWithName})` : ''}`;
+        }
+
+        let statusLabel = typeLabel;
+        let financialStatus = isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`;
+        let effectLabel = financialStatus;
+        let effectColor = isRejectedPhoto ? '#dc2626' : (isSecondment ? '#1d4ed8' : (isNoShiftDayWork ? '#b45309' : '#0f766e'));
+        let reasonText = isScheduledOff
+          ? (isFixedLogic1 ? 'نظام الراتب الثابت الكامل — لا يُحتسب إضافي' : 'عمل خلال يوم راحة أسبوعية مجدولة - احتساب الساعات كإضافي معتمد')
+          : isNoShiftDayWork
+            ? '⚠️ حضور في يوم بدون وردية — احتساب ساعات العمل الفعلي كساعات عمل عادية أساسية بسعر الساعة المعتاد'
+            : (s.notes || s.details || '');
+
+        let fixedRowMeta = {};
+        if (shiftFixedCycle) {
+          const rEarnedBase = shiftIdx === 0 ? dailyEarnedBase : 0;
+          const rDeficitDed = shiftIdx === 0 ? (shiftFixedRow?.hoursDeficitDeduction || 0) : 0;
+          const rStrictLate = shiftIdx === 0 ? (shiftFixedRow?.strictLateMinutes || 0) : 0;
+          const rStrictEarly = shiftIdx === 0 ? (shiftFixedRow?.strictEarlyMinutes || 0) : 0;
+          const rStrictDed = shiftIdx === 0 ? (shiftFixedRow?.strictTimeDeduction || 0) : 0;
+          const rTieredDed = shiftIdx === 0 ? (shiftFixedRow?.tieredLateDeduction || 0) : 0;
+          const rTieredMins = shiftIdx === 0 ? (shiftFixedRow?.tieredLateMinutes || 0) : 0;
+          const rDailyDed = shiftIdx === 0 ? (shiftFixedRow?.totalDayDeduction || 0) : 0;
+
+          fixedRowMeta = {
+            wageMode: 'fixed_salary',
+            fixedLogicType: shiftFixedCycle.logicType,
+            earnedBase: rEarnedBase,
+            requiredHours: shiftFixedRow?.requiredHours || 0,
+            actualWorkedHours: shiftFixedRow?.actualWorkedHours ?? effHours,
+            hoursDeficitStatus: shiftFixedRow?.hoursDeficitStatus || 'none',
+            hoursDeficitReason: shiftFixedRow?.hoursDeficitReason || null,
+            hoursDeficitDeduction: rDeficitDed,
+            strictLateMinutes: rStrictLate,
+            strictEarlyMinutes: rStrictEarly,
+            strictTimeDeduction: rStrictDed,
+            tieredLateDeduction: rTieredDed,
+            tieredLateMinutes: rTieredMins,
+            permissionStatus: shiftFixedRow?.permissionStatus || 'none',
+            dailyDeduction: rDailyDed
+          };
+
+          if (shiftFixedCycle.logicType === 'fixed_punch_day' && shiftIdx === 0 && shiftFixedRow) {
+            if (shiftFixedRow.hoursDeficitStatus === 'rejected') {
+              statusLabel = `⚠️ ${FIXED_HOURS_DEFICIT_REJECTION_REASON}`;
+              typeLabel = statusLabel;
+              financialStatus = `-${fmt(rDeficitDed)} ج.م — ${FIXED_HOURS_DEFICIT_REJECTION_REASON}`;
+              effectLabel = `-${fmt(rDeficitDed)} ج.م (${FIXED_HOURS_DEFICIT_REJECTION_REASON})`;
+              effectColor = '#dc2626';
+              reasonText = FIXED_HOURS_DEFICIT_REJECTION_REASON;
+            } else if (shiftFixedRow.hoursDeficitStatus === 'pending') {
+              statusLabel = `⏳ ${shiftFixedRow.hoursDeficitReason}`;
+              typeLabel = statusLabel;
+              financialStatus = `موقوف مؤقتاً (-${fmt(rDeficitDed)} ج.م) — ${shiftFixedRow.hoursDeficitReason}`;
+              effectLabel = `⏳ -${fmt(rDeficitDed)} ج.م`;
+              effectColor = '#d97706';
+              reasonText = shiftFixedRow.hoursDeficitReason;
+            } else if (shiftFixedRow.hoursDeficitStatus === 'approved') {
+              statusLabel = '✅ حضور معتمد (تجاوز نقص الساعات)';
+              reasonText = 'تمت الموافقة الإدارية على استحقاق أجر اليوم رغم نقص الساعات';
+            }
+          } else if (shiftFixedCycle.logicType === 'fixed_actual_strict' && shiftIdx === 0 && shiftFixedRow && (rStrictDed > 0 || rTieredDed > 0)) {
+            const parts = [];
+            if (rStrictLate > 0) parts.push(`تأخير ${rStrictLate} د`);
+            if (rStrictEarly > 0) parts.push(`خروج مبكر ${rStrictEarly} د`);
+            if (rStrictDed > 0) parts.push(`خصم التزام -${fmt(rStrictDed)} ج.م`);
+            if (rTieredDed > 0) parts.push(`لائحة تأخير -${fmt(rTieredDed)} ج.م`);
+            const detailStr = parts.join(' • ');
+            financialStatus = `+${fmt(shiftEarnings)} ج.م | خصم: -${fmt(rDailyDed)} ج.م (${detailStr})`;
+            effectLabel = `+${fmt(shiftEarnings)} ج.م (-${fmt(rDailyDed)} ج.م)`;
+            effectColor = '#b45309';
+            reasonText = detailStr || reasonText;
+          }
         }
 
         timelineRows.push({
@@ -359,20 +641,17 @@ export function buildEmployeeMonthTimeline({
           otHours: otHours,
           isOtApproved,
           otStatus,
-          rejectedOtHours: parseFloat(s.rejectedOvertimeHours || 0) || 0,
+          rejectedOtHours: isFixedLogic1 ? 0 : (parseFloat(s.rejectedOvertimeHours || 0) || 0),
           totalHours: totalShiftHours,
           totalShiftHours: totalShiftHours,
           earnings: isRejectedPhoto ? 0 : shiftEarnings,
           typeLabel,
-          statusLabel: typeLabel,
-          financialStatus: isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`,
-          effectLabel: isRejectedPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarnings)} ج.م`,
-          effectColor: isRejectedPhoto ? '#dc2626' : (isSecondment ? '#1d4ed8' : (isNoShiftDayWork ? '#b45309' : '#0f766e')),
-          reason: isScheduledOff
-            ? 'عمل خلال يوم راحة أسبوعية مجدولة - احتساب الساعات كإضافي معتمد'
-            : isNoShiftDayWork
-              ? '⚠️ حضور في يوم بدون وردية — احتساب ساعات العمل الفعلي كساعات عمل عادية أساسية بسعر الساعة المعتاد'
-              : (s.notes || s.details || ''),
+          statusLabel,
+          financialStatus,
+          effectLabel,
+          effectColor,
+          reason: reasonText,
+          ...fixedRowMeta,
           shiftObj: s,
           daySched
         });
@@ -395,7 +674,9 @@ export function buildEmployeeMonthTimeline({
       }
 
       const dayHours = isUnpaid ? 0 : (parseFloat(workHoursPerDay || daySched?.hours || daySched?.netHours) || 8);
-      const dayEarnings = isUnpaid ? 0 : (dailyRate > 0 ? dailyRate : Math.round(dayHours * hourlyRate * 100) / 100);
+      const dayEarnings = isUnpaid
+        ? 0
+        : (dayFixedRow ? dayFixedRow.earnedBase : (dailyRate > 0 ? dailyRate : Math.round(dayHours * hourlyRate * 100) / 100));
 
       if (!isUnpaid) {
         stats.totalRegularHours += dayHours;
@@ -404,10 +685,15 @@ export function buildEmployeeMonthTimeline({
         stats.paidLeavesEarnings = Math.round(((stats.paidLeavesEarnings || 0) + dayEarnings) * 100) / 100;
       }
 
+      const unpaidFixedDed = (isUnpaid && dayFixedRow) ? dayFixedRow.unpaidLeaveDeduction : 0;
       let typeLabel = isUnpaid ? 'إجازة بدون أجر' : (isSick ? 'إجازة مرضية معتمدة' : (isWeeklyRest ? 'راحة أسبوعية معتمدة' : 'إجازة سنوية اعتيادية'));
-      let financialStatus = isUnpaid ? 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)' : `مدفوعة الأجر بالكامل (+${fmt(dayEarnings)} ج.م)`;
+      let financialStatus = isUnpaid
+        ? (unpaidFixedDed > 0 ? `غير مدفوعة (خصم يوم: -${fmt(unpaidFixedDed)} ج.م)` : 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)')
+        : `مدفوعة الأجر بالكامل (+${fmt(dayEarnings)} ج.م)`;
       let effectColor = isUnpaid ? '#64748b' : (isSick ? '#b45309' : (isWeeklyRest ? '#0284c7' : '#15803d'));
-      let effectLabel = isUnpaid ? 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)' : `+${fmt(dayEarnings)} ج.م (مدفوعة)`;
+      let effectLabel = isUnpaid
+        ? (unpaidFixedDed > 0 ? `-${fmt(unpaidFixedDed)} ج.م (إجازة بدون أجر)` : 'غير مدفوعة (لا يُحتسب أجر أو ساعات اليوم)')
+        : `+${fmt(dayEarnings)} ج.م (مدفوعة)`;
       let reasonText = dayLeave.reason || dayLeave.details || dayLeave.notes || (isAnnual ? 'إجازة سنوية اعتيادية معتمدة' : (isUnpaid ? 'إجازة بدون أجر معتمدة' : 'إجازة مرضية'));
 
       timelineRows.push({
@@ -436,6 +722,13 @@ export function buildEmployeeMonthTimeline({
         effectLabel,
         effectColor,
         reason: reasonText,
+        ...(dayFixedCycle ? {
+          wageMode: 'fixed_salary',
+          fixedLogicType: dayFixedCycle.logicType,
+          earnedBase: dayFixedRow?.earnedBase || 0,
+          unpaidLeaveDeduction: unpaidFixedDed,
+          dailyDeduction: dayFixedRow?.totalDayDeduction || 0
+        } : {}),
         leaveObj: dayLeave,
         daySched
       });
@@ -468,6 +761,7 @@ export function buildEmployeeMonthTimeline({
         effectLabel: 'غير مدفوعة (قبل مباشرة العمل)',
         effectColor: '#64748b',
         reason: `يوم يسبق تاريخ التعيين الرسمي ومباشرة العمل (${hireDate || daySched?.hireDate || '—'})`,
+        ...(dayFixedCycle ? { wageMode: 'fixed_salary', fixedLogicType: dayFixedCycle.logicType, earnedBase: 0, dailyDeduction: 0 } : {}),
         daySched
       });
       return;
@@ -505,6 +799,7 @@ export function buildEmployeeMonthTimeline({
         effectLabel: 'مدفوعة (ضمن الراتب الأساسي)',
         effectColor: isSwapRest ? '#d97706' : '#0284c7',
         reason: daySched?.swapNote || (emp.noMonthlySchedule ? 'يوم راحة أسبوعية محدد للموظف' : 'يوم راحة أسبوعية مجدولة بالجدول الشهري'),
+        ...(dayFixedCycle ? { wageMode: 'fixed_salary', fixedLogicType: dayFixedCycle.logicType, earnedBase: 0, dailyDeduction: 0 } : {}),
         daySched
       });
       return;
@@ -545,13 +840,14 @@ export function buildEmployeeMonthTimeline({
         reason: daySched?.swapNote || (isUnscheduledDefaultNoShift
           ? 'لم يُعتمد جدول شهري لهذا الموظف بعد — يُعامل اليوم افتراضياً كـ (ليس له وردية) بدون ساعات مدفوعة أو غياب'
           : 'يوم مسجل بالجدول الشهري كـ (ليس له وردية) — لا تُحتسب ساعات مدفوعة ولا يُحتسب غياب'),
+        ...(dayFixedCycle ? { wageMode: 'fixed_salary', fixedLogicType: dayFixedCycle.logicType, earnedBase: 0, dailyDeduction: 0 } : {}),
         daySched
       });
       return;
     }
 
     // حالة 4.5: يوم مجدول بفرع آخر عند تصفية فرع محدد (لا يُحسب راحة أسبوعية ولا غياباً عن هذا الفرع)
-    if (selectedBranchId && isOtherBranchSched) {
+    if ((selectedBranchId && isOtherBranchSched) || dayFixedRow?.isOtherBranch) {
       const otherLabel = daySched?.label || 'مجدول بفرع آخر';
       timelineRows.push({
         id: `other_branch_${dateStr}`,
@@ -579,17 +875,53 @@ export function buildEmployeeMonthTimeline({
         effectLabel: 'مجدول بفرع آخر',
         effectColor: '#b45309',
         reason: otherLabel,
+        ...(dayFixedCycle ? { wageMode: 'fixed_salary', fixedLogicType: dayFixedCycle.logicType, earnedBase: 0, dailyDeduction: 0 } : {}),
         daySched
       });
       return;
     }
 
     // حالة 5: يوم عمل مجدول ولكن بدون حضور أو إجازة
-    if (dateStr < today) {
+    if (dateStr < today || (dayFixedCycle?.logicType === 'fixed_full' && dateStr <= today)) {
+      if (dayFixedCycle?.logicType === 'fixed_full' && dayFixedRow?.status === 'full_salary_day') {
+        timelineRows.push({
+          id: `fixed_full_${dateStr}`,
+          seq,
+          date: dateStr,
+          dayName,
+          type: 'full_salary_day',
+          wageMode: 'fixed_salary',
+          fixedLogicType: 'fixed_full',
+          timeIn: '—',
+          timeOut: '—',
+          breakHours: 0,
+          regularHours: 0,
+          effHours: 0,
+          overtimeHours: 0,
+          otHours: 0,
+          isOtApproved: false,
+          otStatus: 'none',
+          totalHours: 0,
+          totalShiftHours: 0,
+          earnings: dayFixedRow.earnedBase,
+          earnedBase: dayFixedRow.earnedBase,
+          dailyDeduction: 0,
+          typeLabel: '✅ يوم محسوب بالراتب الثابت الكامل',
+          statusLabel: '✅ يوم محسوب بالراتب الثابت الكامل',
+          financialStatus: `+${fmt(dayFixedRow.earnedBase)} ج.م (راتب ثابت كامل)`,
+          effectLabel: `+${fmt(dayFixedRow.earnedBase)} ج.م`,
+          effectColor: '#15803d',
+          reason: 'نظام الراتب الثابت الكامل — يُصرف أجر اليوم دون اشتراط بصمة',
+          daySched
+        });
+        return;
+      }
+
       // منقضي = غياب بدون إذن
       stats.absenceDaysCount += 1;
       const shiftBranch = daySched?.branchId ? (daySched.branchName || `فرع ${daySched.branchId}`) : '';
       const shiftTime = (daySched?.start && daySched?.end) ? `${daySched.start} - ${daySched.end}` : 'وردية كاملة';
+      const fixedAbsDed = dayFixedRow ? dayFixedRow.absenceDeduction : 0;
 
       timelineRows.push({
         id: `abs_${dateStr}`,
@@ -611,12 +943,19 @@ export function buildEmployeeMonthTimeline({
         earnings: 0,
         typeLabel: '🚫 غياب بدون إذن رسمي',
         statusLabel: '🚫 غياب بدون إذن رسمي',
-        financialStatus: 'غير مدفوع (0 س / 0.00 ج.م)',
-        effectLabel: 'غير مدفوع (0 س / 0.00 ج.م)',
+        financialStatus: fixedAbsDed > 0 ? `غياب (خصم يوم: -${fmt(fixedAbsDed)} ج.م)` : 'غير مدفوع (0 س / 0.00 ج.م)',
+        effectLabel: fixedAbsDed > 0 ? `-${fmt(fixedAbsDed)} ج.م (غياب)` : 'غير مدفوع (0 س / 0.00 ج.م)',
         effectColor: '#dc2626',
         reason: daySched?.isSwapped
           ? `غياب عن وردية متبدلة معتمدة (${shiftTime}) لتغطية ${daySched.swappedWithName || 'الزميل'}`
           : `غياب عن وردية عمل مجدولة (${shiftTime}${shiftBranch ? ` - ${shiftBranch}` : ''}) لعدم تسجيل بصمة أو تقديم إجازة`,
+        ...(dayFixedCycle ? {
+          wageMode: 'fixed_salary',
+          fixedLogicType: dayFixedCycle.logicType,
+          earnedBase: dayFixedRow?.earnedBase || 0,
+          absenceDeduction: fixedAbsDed,
+          dailyDeduction: fixedAbsDed
+        } : {}),
         daySched
       });
       return;
@@ -648,6 +987,12 @@ export function buildEmployeeMonthTimeline({
       effectLabel: '— (في انتظار التسجيل)',
       effectColor: '#64748b',
       reason: (daySched?.start && daySched?.end) ? `وردية مجدولة: ${daySched.start} – ${daySched.end}` : 'يوم عمل متبقي في الدورة',
+      ...(dayFixedCycle ? {
+        wageMode: 'fixed_salary',
+        fixedLogicType: dayFixedCycle.logicType,
+        earnedBase: dayFixedRow?.earnedBase || 0,
+        dailyDeduction: dayFixedRow?.totalDayDeduction || 0
+      } : {}),
       daySched
     });
   });
