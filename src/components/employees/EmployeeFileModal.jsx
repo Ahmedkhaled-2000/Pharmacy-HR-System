@@ -8,6 +8,15 @@ import { useUI } from '../../context/UIContext';
 import { useAuth } from '../../context/AuthContext';
 import { emitRevokeSession } from '../../utils/socketClient';
 import SalaryIncreaseCertificateModal from './SalaryIncreaseCertificateModal';
+import BranchWageModePanel, { WhatIfSalarySimulatorModal } from './BranchWageModePanel';
+import {
+  buildBranchWageSavePayload,
+  buildSimulatedEmployeeForWhatIf,
+  computeBranchPreviewRates,
+  getFixedLogicBadgeLabel,
+  normalizeBranchWageFormState,
+  resolveActiveCycleMonth
+} from '../../utils/wageFormHelper';
 
 export default function EmployeeFileModal({
   isOpen,
@@ -140,12 +149,14 @@ export default function EmployeeFileModal({
   const [department, setDepartment] = useState('الصيدلية');
   
   // 3. Financial & Branches & Schedule (Multi-Branch Support)
+  const activePayrollCycle = resolveActiveCycleMonth(state?.orgSettings);
   const [isFloatingStaff, setIsFloatingStaff] = useState(false); // موظف حر / بدون فرع أساسي (Floating Pool Staff)
   const [branchesDetails, setBranchesDetails] = useState([
-    { id: Date.now().toString(), branchId: '', salary: '', workHours: '', workDays: '', breakHours: '' }
+    normalizeBranchWageFormState({ id: Date.now().toString(), branchId: '', salary: '', workHours: '', workDays: '', breakHours: '' }, null, activePayrollCycle)
   ]);
   // Preserved/Archived financial data for branches the employee was unassigned from
   const [archivedBranchesDetails, setArchivedBranchesDetails] = useState([]);
+  const [isWhatIfOpen, setIsWhatIfOpen] = useState(false);
 
   // Financial Allowances States
   const [managementAllowance, setManagementAllowance] = useState('0');
@@ -284,6 +295,10 @@ export default function EmployeeFileModal({
     }
   };
 
+  const handleBranchRowChange = (idx, patch) => {
+    setBranchesDetails((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+  };
+
   // Branch Selection & Re-activation Handler
   const handleBranchSelectChange = (idx, selectedBranchId) => {
     const newBd = [...branchesDetails];
@@ -292,15 +307,17 @@ export default function EmployeeFileModal({
     const foundArchived = archivedBranchesDetails.find(ab => String(ab.branchId) === String(selectedBranchId));
     
     if (foundArchived) {
-      // Re-activate previously saved financial configuration!
-      newBd[idx] = {
-        ...newBd[idx],
-        branchId: selectedBranchId,
-        salary: String(foundArchived.salary !== undefined ? foundArchived.salary : ''),
-        workHours: String(foundArchived.workHours || foundArchived.workHoursPerDay || ''),
-        workDays: String(foundArchived.workDays || foundArchived.workDaysPerMonth || ''),
-        breakHours: String(foundArchived.breakHours || foundArchived.defaultBreakHours || '')
-      };
+      // Re-activate previously saved financial configuration (including wageMode, fixedSalaryConfig, wageHistory)!
+      const restored = normalizeBranchWageFormState(
+        {
+          ...foundArchived,
+          id: newBd[idx]?.id || foundArchived.id,
+          branchId: selectedBranchId
+        },
+        null,
+        activePayrollCycle
+      );
+      newBd[idx] = restored;
       // Remove from archived list since it is now active
       setArchivedBranchesDetails(prev => prev.filter(ab => String(ab.branchId) !== String(selectedBranchId)));
     } else {
@@ -319,28 +336,27 @@ export default function EmployeeFileModal({
       const bId = targetBranch.branchId.trim();
       const branchObj = branches.find(b => String(b.id) === String(bId));
       
-      // Preserve financial data in archivedBranchesDetails
+      // Preserve financial data (including wageMode, fixedSalaryConfig, wageHistory) in archivedBranchesDetails
       setArchivedBranchesDetails(prev => {
         const filtered = prev.filter(ab => String(ab.branchId) !== String(bId));
-        return [
-          ...filtered,
+        const normalizedArchived = normalizeBranchWageFormState(
           {
+            ...targetBranch,
             id: Date.now().toString() + '_' + Math.random().toString(36).substr(2, 4),
             branchId: bId,
             branchName: branchObj ? branchObj.name : (targetBranch.branchName || 'فرع غير معروف'),
             branchCode: branchObj ? branchObj.branchCode : '',
-            salary: String(targetBranch.salary !== undefined ? targetBranch.salary : ''),
-            workHours: String(targetBranch.workHours || targetBranch.workHoursPerDay || ''),
-            workDays: String(targetBranch.workDays || targetBranch.workDaysPerMonth || ''),
-            breakHours: String(targetBranch.breakHours || targetBranch.defaultBreakHours || ''),
             archivedAt: new Date().toISOString()
-          }
-        ];
+          },
+          null,
+          activePayrollCycle
+        );
+        return [...filtered, normalizedArchived];
       });
     }
 
     if (branchesDetails.length <= 1) {
-      setBranchesDetails([{ id: Math.random().toString(), branchId: '', salary: '', workHours: '', workDays: '', breakHours: '' }]);
+      setBranchesDetails([normalizeBranchWageFormState({ id: Math.random().toString(), branchId: '', salary: '', workHours: '', workDays: '', breakHours: '' }, null, activePayrollCycle)]);
     } else {
       setBranchesDetails(branchesDetails.filter((_, i) => i !== idx));
     }
@@ -473,46 +489,55 @@ export default function EmployeeFileModal({
       // Load branchesDetails if they exist, otherwise fallback to legacy fields
       let loadedActiveBranches = [];
       if (editingEmp.branchesDetails && editingEmp.branchesDetails.length > 0) {
-        loadedActiveBranches = editingEmp.branchesDetails.map(bd => ({
-          id: Math.random().toString(),
-          branchId: bd.branchId || '',
-          salary: String(bd.salary !== undefined ? bd.salary : ''),
-          workHours: String(bd.workHoursPerDay !== undefined ? bd.workHoursPerDay : (bd.workHours !== undefined ? bd.workHours : '')),
-          workDays: String(bd.workDaysPerMonth !== undefined ? bd.workDaysPerMonth : (bd.workDays !== undefined ? bd.workDays : '')),
-          breakHours: String(bd.breakHours !== undefined ? bd.breakHours : (bd.defaultBreakHours !== undefined ? bd.defaultBreakHours : ''))
-        }));
+        loadedActiveBranches = editingEmp.branchesDetails.map((bd, idx) =>
+          normalizeBranchWageFormState(
+            { ...bd, id: bd.id || Math.random().toString() },
+            idx === 0 ? editingEmp : null,
+            activePayrollCycle
+          )
+        );
       } else {
         loadedActiveBranches = [
-          { 
-            id: Math.random().toString(),
-            branchId: editingEmp.branchId || (branches[0]?.id || ''),
-            salary: String(editingEmp.salary !== undefined ? editingEmp.salary : ''),
-            workHours: String(editingEmp.workHoursPerDay !== undefined ? editingEmp.workHoursPerDay : (editingEmp.workHours !== undefined ? editingEmp.workHours : '')),
-            workDays: String(editingEmp.workDaysPerMonth !== undefined ? editingEmp.workDaysPerMonth : (editingEmp.workDays !== undefined ? editingEmp.workDays : '')),
-            breakHours: String(editingEmp.breakHours !== undefined ? editingEmp.breakHours : (editingEmp.defaultBreakHours !== undefined ? editingEmp.defaultBreakHours : ''))
-          }
+          normalizeBranchWageFormState(
+            {
+              id: Math.random().toString(),
+              branchId: editingEmp.branchId || (branches[0]?.id || ''),
+              salary: editingEmp.salary,
+              workHoursPerDay: editingEmp.workHoursPerDay,
+              workHours: editingEmp.workHours,
+              workDaysPerMonth: editingEmp.workDaysPerMonth,
+              workDays: editingEmp.workDays,
+              breakHours: editingEmp.breakHours,
+              defaultBreakHours: editingEmp.defaultBreakHours,
+              wageMode: editingEmp.wageMode,
+              fixedSalaryConfig: editingEmp.fixedSalaryConfig,
+              wageHistory: editingEmp.wageHistory
+            },
+            editingEmp,
+            activePayrollCycle
+          )
         ];
       }
       setBranchesDetails(loadedActiveBranches);
 
-      // Load preserved / archived branch salaries
+      // Load preserved / archived branch salaries (retaining wageMode, fixedSalaryConfig, wageHistory)
       const activeIdsSet = new Set(loadedActiveBranches.map(b => String(b.branchId)).filter(Boolean));
       const rawArchived = editingEmp.archivedBranchesDetails || editingEmp.inactiveBranchesDetails || [];
       const cleanArchived = rawArchived
         .filter(ab => ab.branchId && !activeIdsSet.has(String(ab.branchId)))
         .map(ab => {
           const bObj = branches.find(b => String(b.id) === String(ab.branchId));
-          return {
-            id: ab.id || Math.random().toString(),
-            branchId: ab.branchId,
-            branchName: ab.branchName || (bObj ? bObj.name : 'فرع غير معروف'),
-            branchCode: ab.branchCode || (bObj ? bObj.branchCode : ''),
-            salary: String(ab.salary !== undefined ? ab.salary : ''),
-            workHours: String(ab.workHoursPerDay !== undefined ? ab.workHoursPerDay : (ab.workHours !== undefined ? ab.workHours : '')),
-            workDays: String(ab.workDaysPerMonth !== undefined ? ab.workDaysPerMonth : (ab.workDays !== undefined ? ab.workDays : '')),
-            breakHours: String(ab.breakHours !== undefined ? ab.breakHours : (ab.defaultBreakHours !== undefined ? ab.defaultBreakHours : '')),
-            archivedAt: ab.archivedAt || new Date().toISOString()
-          };
+          return normalizeBranchWageFormState(
+            {
+              ...ab,
+              id: ab.id || Math.random().toString(),
+              branchName: ab.branchName || (bObj ? bObj.name : 'فرع غير معروف'),
+              branchCode: ab.branchCode || (bObj ? bObj.branchCode : ''),
+              archivedAt: ab.archivedAt || new Date().toISOString()
+            },
+            null,
+            activePayrollCycle
+          );
         });
       setArchivedBranchesDetails(cleanArchived);
       setIsFloatingStaff(Boolean(editingEmp.isFloatingStaff || editingEmp.isFloating || editingEmp.isRoaming || (editingEmp.isMultiBranch && editingEmp.primaryBranchId === null)));
@@ -579,7 +604,11 @@ export default function EmployeeFileModal({
       setDailyAllowances([]);
 
       setBranchesDetails([
-        { id: Math.random().toString(), branchId: branches[0]?.id || '', salary: '', workHours: '', workDays: '', breakHours: '' }
+        normalizeBranchWageFormState(
+          { id: Math.random().toString(), branchId: branches[0]?.id || '', salary: '', workHours: '', workDays: '', breakHours: '' },
+          null,
+          activePayrollCycle
+        )
       ]);
       setArchivedBranchesDetails([]);
       setIsFloatingStaff(false);
@@ -791,88 +820,18 @@ export default function EmployeeFileModal({
       return;
     }
 
-    // استخراج وتأمين المدخلات المالية الفعلية من البطاقة الأولى دائماً
+    // بناء حزمة الفروع والأجور مع حفظ wageMode و fixedSalaryConfig و wageHistory المؤرخ بالدورة
     const firstBd = branchesDetails[0] || {};
-    const enteredSalary = (firstBd.salary !== undefined && firstBd.salary !== '')
-      ? String(parseFloat(firstBd.salary) || 0)
-      : (editingEmp?.salary !== undefined ? String(editingEmp.salary) : '0');
-    const enteredWorkHours = (firstBd.workHours !== undefined && firstBd.workHours !== '')
-      ? String(parseFloat(firstBd.workHours) || 8)
-      : (editingEmp?.workHoursPerDay !== undefined ? String(editingEmp.workHoursPerDay) : '8');
-    const enteredWorkDays = (firstBd.workDays !== undefined && firstBd.workDays !== '')
-      ? String(parseFloat(firstBd.workDays) || 26)
-      : (editingEmp?.workDaysPerMonth !== undefined ? String(editingEmp.workDaysPerMonth) : '26');
-    const enteredBreakHours = (firstBd.breakHours !== undefined && firstBd.breakHours !== '')
-      ? String(parseFloat(firstBd.breakHours) || 0)
-      : (editingEmp?.breakHours !== undefined ? String(editingEmp.breakHours) : '0');
-
-    // Clean valid branches details and deduplicate by branchId
-    const rawBranchesDetails = branchesDetails.filter(bd => bd.branchId && String(bd.branchId).trim()).map(bd => {
-      const branchObj = branches.find(b => String(b.id) === String(bd.branchId));
-      const salary = parseFloat(bd.salary) || 0;
-      const workHours = parseFloat(bd.workHours) || 8;
-      const workDays = parseFloat(bd.workDays) || 26;
-      const breakHours = parseFloat(bd.breakHours) || 0;
-      return {
-        branchId: bd.branchId,
-        branchName: branchObj ? branchObj.name : 'فرع غير معروف',
-        branchCode: branchObj ? branchObj.branchCode : '',
-        salary: String(salary),
-        workHoursPerDay: String(workHours),
-        workDaysPerMonth: String(workDays),
-        breakHours: String(breakHours),
-        defaultBreakHours: breakHours
-      };
-    });
-
-    const seenBIds = new Set();
-    const validBranchesDetails = rawBranchesDetails.filter(bd => {
-      if (seenBIds.has(String(bd.branchId))) return false;
-      seenBIds.add(String(bd.branchId));
-      return true;
-    });
-
-    const activeBranchIdsSet = new Set(validBranchesDetails.map(b => String(b.branchId)));
-
-    const finalSalary = validBranchesDetails[0]?.salary !== undefined ? validBranchesDetails[0].salary : enteredSalary;
-    const finalWorkHours = validBranchesDetails[0]?.workHoursPerDay || enteredWorkHours;
-    const finalWorkDays = validBranchesDetails[0]?.workDaysPerMonth || enteredWorkDays;
-    const finalBreakHours = validBranchesDetails[0]?.breakHours !== undefined ? validBranchesDetails[0].breakHours : enteredBreakHours;
-    const finalDefaultBreak = validBranchesDetails[0]?.defaultBreakHours !== undefined ? validBranchesDetails[0].defaultBreakHours : (parseFloat(finalBreakHours) || 0);
-
     const defaultBranchAssignmentId = firstBd.branchId || editingEmp?.branchId || branches[0]?.id || '';
-    const defaultBranchObj = branches.find(b => String(b.id) === String(defaultBranchAssignmentId));
-
-    const finalBranchesDetails = validBranchesDetails.length > 0
-      ? validBranchesDetails
-      : [{
-          branchId: defaultBranchAssignmentId,
-          branchName: defaultBranchObj ? defaultBranchObj.name : 'الفرع الرئيسي',
-          branchCode: defaultBranchObj ? defaultBranchObj.branchCode : '',
-          salary: finalSalary,
-          workHoursPerDay: finalWorkHours,
-          workDaysPerMonth: finalWorkDays,
-          breakHours: finalBreakHours,
-          defaultBreakHours: finalDefaultBreak
-        }];
-
-    // Clean valid archived branch details (excluding any currently active branch)
-    const validArchivedBranchesDetails = archivedBranchesDetails
-      .filter(ab => ab.branchId && !activeBranchIdsSet.has(String(ab.branchId)))
-      .map(ab => {
-        const branchObj = branches.find(b => String(b.id) === String(ab.branchId));
-        return {
-          branchId: ab.branchId,
-          branchName: branchObj ? branchObj.name : (ab.branchName || 'فرع غير معروف'),
-          branchCode: branchObj ? branchObj.branchCode : (ab.branchCode || ''),
-          salary: String(ab.salary !== undefined && ab.salary !== null ? ab.salary : ''),
-          workHoursPerDay: String(ab.workHours || ab.workHoursPerDay || '8'),
-          workDaysPerMonth: String(ab.workDays || ab.workDaysPerMonth || '26'),
-          breakHours: String(ab.breakHours || ab.defaultBreakHours || '0'),
-          defaultBreakHours: parseFloat(ab.breakHours || ab.defaultBreakHours) || 0,
-          archivedAt: ab.archivedAt || new Date().toISOString()
-        };
-      });
+    const wagePayload = buildBranchWageSavePayload({
+      branchesDetails,
+      archivedBranchesDetails,
+      editingEmp,
+      branches,
+      orgSettings: state?.orgSettings || {}
+    });
+    const finalBranchesDetails = wagePayload.branchesDetails;
+    const validArchivedBranchesDetails = wagePayload.archivedBranchesDetails;
 
     const isTerminated = status === 'تم الاستقالة';
     if (isTerminated && !terminationReason.trim()) {
@@ -956,16 +915,12 @@ export default function EmployeeFileModal({
           title: a.title?.trim() || 'بدل يومي',
           amount: parseFloat(a.amount) || 0
         })),
-      // For backwards compatibility and main branch logic, use the first branch's details with safe fallbacks
+      // For backwards compatibility and main branch logic, sync branchesDetails[0] wageMode/fixedSalaryConfig/wageHistory onto root
       isFloatingStaff: Boolean(isFloatingStaff),
       primaryBranchId: isFloatingStaff ? null : (finalBranchesDetails[0]?.branchId || defaultBranchAssignmentId || ''),
       branchId: finalBranchesDetails[0]?.branchId || editingEmp?.branchId || defaultBranchAssignmentId || '',
       isMultiBranch: finalBranchesDetails.length > 1 || Boolean(isFloatingStaff),
-      salary: finalSalary,
-      workHoursPerDay: finalWorkHours,
-      workDaysPerMonth: finalWorkDays,
-      breakHours: finalBreakHours,
-      defaultBreakHours: finalDefaultBreak,
+      ...wagePayload.rootWageFields,
       // Store all active branches details here
       branchesDetails: finalBranchesDetails,
       // Store preserved/archived branch salaries here
@@ -1883,7 +1838,10 @@ export default function EmployeeFileModal({
                     className="btn btn-ghost" 
                     style={{ fontSize: '12px', background: '#f1f5f9', fontWeight: 700 }}
                     onClick={() => {
-                      setBranchesDetails([...branchesDetails, { id: Math.random().toString(), branchId: '', salary: '', workHours: '', workDays: '', breakHours: '' }]);
+                      setBranchesDetails([
+                        ...branchesDetails,
+                        normalizeBranchWageFormState({ id: Math.random().toString(), branchId: '', salary: '', workHours: '', workDays: '', breakHours: '' }, null, activePayrollCycle)
+                      ]);
                     }}
                   >
                     ➕ إضافة فرع آخر
@@ -2299,164 +2257,44 @@ export default function EmployeeFileModal({
 
               {/* Active Branches Financial Cards */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontFamily: 'Cairo', fontSize: '15px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  🟢 بيانات وأجور الفروع المعين بها الموظف حالياً ({branchesDetails.filter(bd => bd.branchId).length})
-                </h4>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontFamily: 'Cairo', fontSize: '15px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    🟢 بيانات وأجور الفروع المعين بها الموظف حالياً ({branchesDetails.filter(bd => bd.branchId).length})
+                  </h4>
+                  {state && (
+                    <button
+                      type="button"
+                      onClick={() => setIsWhatIfOpen(true)}
+                      style={{
+                        background: '#f0fdfa',
+                        color: '#0f766e',
+                        border: '1.5px solid #0d9488',
+                        borderRadius: '8px',
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      🧪 محاكي الأثر على الدورة الحالية
+                    </button>
+                  )}
+                </div>
 
                 {branchesDetails.map((bd, idx) => {
                   const branchName = branches.find(b => b.id === bd.branchId)?.name || `فرع غير محدد (${idx + 1})`;
-                  const rateVal = parseFloat(bd.salary) || 0;
-                  const hoursVal = parseFloat(bd.workHours) || 0;
-                  const daysVal = parseFloat(bd.workDays) || 0;
-                  const breakVal = parseFloat(bd.breakHours) || 0;
-                  const netHoursVal = Math.max(0, hoursVal - breakVal);
-
-                  let calcDailyRate = 0;
-                  let calcDailyHourlyRate = 0;
-                  let calcMonthlySalary = 0;
-
-                  if (rateVal > 0 && daysVal > 0 && hoursVal > 0) {
-                    // 1. سعر اليوم = (سعر الساعة الشهري * ساعات العمل) / أيام العمل
-                    calcDailyRate = Math.round(((rateVal * hoursVal) / daysVal) * 100) / 100;
-                    // 2. سعر الساعة اليومي الصافي = سعر اليوم / صافي ساعات العمل الفعلية
-                    const effectiveHours = netHoursVal > 0 ? netHoursVal : hoursVal;
-                    calcDailyHourlyRate = Math.round((calcDailyRate / effectiveHours) * 100) / 100;
-                    // 3. الراتب الأساسي الشهري = سعر الساعة الشهري * ساعات العمل
-                    calcMonthlySalary = Math.round(rateVal * hoursVal * 100) / 100;
-                  }
-
                   return (
-                    <div key={bd.id} style={{ background: 'var(--primary-tint)', padding: '16px', borderRadius: '12px', border: '1.5px solid var(--primary-light, #bfdbfe)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                        <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontFamily: 'Cairo', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          💰 بيانات وأجور: {branchName}
-                        </h4>
-                        <span className="badge badge-success" style={{ fontSize: '11.5px' }}>🟢 فرع نشط ومعين</span>
-                      </div>
-
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '12px' }}>
-                        <div className="field">
-                          <label style={{ fontWeight: 700, fontSize: '12.5px', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '6px' }}>
-                            <span>💰</span>
-                            <span>سعر الساعة الشهري (الراتب الأساسي)</span>
-                          </label>
-                          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                            <input
-                              type="number"
-                              value={bd.salary !== undefined ? bd.salary : ''}
-                              onChange={(e) => {
-                                const newBd = [...branchesDetails];
-                                newBd[idx].salary = e.target.value;
-                                setBranchesDetails(newBd);
-                              }}
-                              placeholder="650"
-                              required
-                              style={{ paddingLeft: '42px', fontWeight: 'bold', fontSize: '14.5px', height: '42px', borderRadius: '8px', border: '1.5px solid #cbd5e1' }}
-                            />
-                            <span style={{ position: 'absolute', left: '10px', fontSize: '11px', color: '#64748b', fontWeight: 600, pointerEvents: 'none' }}>ج.م</span>
-                          </div>
-                        </div>
-
-                        <div className="field">
-                          <label style={{ fontWeight: 700, fontSize: '12.5px', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '6px' }}>
-                            <span>⏱️</span>
-                            <span>ساعات العمل اليومية</span>
-                          </label>
-                          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                            <input
-                              type="number"
-                              value={bd.workHours !== undefined ? bd.workHours : ''}
-                              onChange={(e) => {
-                                const newBd = [...branchesDetails];
-                                newBd[idx].workHours = e.target.value;
-                                setBranchesDetails(newBd);
-                              }}
-                              placeholder="8"
-                              required
-                              style={{ paddingLeft: '40px', fontWeight: 'bold', fontSize: '14.5px', height: '42px', borderRadius: '8px', border: '1.5px solid #cbd5e1' }}
-                            />
-                            <span style={{ position: 'absolute', left: '10px', fontSize: '11px', color: '#64748b', fontWeight: 600, pointerEvents: 'none' }}>ساعة</span>
-                          </div>
-                        </div>
-
-                        <div className="field">
-                          <label style={{ fontWeight: 700, fontSize: '12.5px', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '6px' }}>
-                            <span>📅</span>
-                            <span>أيام العمل الشهرية</span>
-                          </label>
-                          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                            <input
-                              type="number"
-                              value={bd.workDays !== undefined ? bd.workDays : ''}
-                              onChange={(e) => {
-                                const newBd = [...branchesDetails];
-                                newBd[idx].workDays = e.target.value;
-                                setBranchesDetails(newBd);
-                              }}
-                              placeholder="26"
-                              required
-                              style={{ paddingLeft: '38px', fontWeight: 'bold', fontSize: '14.5px', height: '42px', borderRadius: '8px', border: '1.5px solid #cbd5e1' }}
-                            />
-                            <span style={{ position: 'absolute', left: '10px', fontSize: '11px', color: '#64748b', fontWeight: 600, pointerEvents: 'none' }}>يوم</span>
-                          </div>
-                        </div>
-
-                        <div className="field">
-                          <label style={{ fontWeight: 700, fontSize: '12.5px', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '6px' }}>
-                            <span>☕</span>
-                            <span>ساعات البريك اليومية</span>
-                          </label>
-                          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                            <input
-                              type="number"
-                              step="0.25"
-                              min="0"
-                              max="12"
-                              value={bd.breakHours !== undefined ? bd.breakHours : ''}
-                              onChange={(e) => {
-                                const newBd = [...branchesDetails];
-                                newBd[idx].breakHours = e.target.value;
-                                setBranchesDetails(newBd);
-                              }}
-                              placeholder="0"
-                              style={{ paddingLeft: '38px', fontWeight: 'bold', fontSize: '14.5px', height: '42px', borderRadius: '8px', border: '1.5px solid #cbd5e1' }}
-                            />
-                            <span style={{ position: 'absolute', left: '10px', fontSize: '11px', color: '#64748b', fontWeight: 600, pointerEvents: 'none' }}>ساعة</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* KPI Summary Cards */}
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '8px', marginTop: '12px' }}>
-                        <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '10px', padding: '8px 12px', textAlign: 'center' }}>
-                          <div style={{ fontSize: '11.5px', color: '#1e40af', fontWeight: 600 }}>الراتب الأساسي الشهري</div>
-                          <div style={{ fontSize: '15px', fontWeight: 800, color: '#1d4ed8', marginTop: '2px' }}>
-                            {calcMonthlySalary > 0 ? `${calcMonthlySalary.toLocaleString()} ج.م` : '0 ج.م'}
-                          </div>
-                        </div>
-
-                        <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '8px 12px', textAlign: 'center' }}>
-                          <div style={{ fontSize: '11.5px', color: '#166534', fontWeight: 600 }}>سعر اليوم المعتمد</div>
-                          <div style={{ fontSize: '15px', fontWeight: 800, color: '#15803d', marginTop: '2px' }}>
-                            {calcDailyRate > 0 ? `${calcDailyRate.toLocaleString()} ج.م / يوم` : '0 ج.م'}
-                          </div>
-                        </div>
-
-                        <div style={{ background: '#ecfeff', border: '1px solid #a5f3fc', borderRadius: '10px', padding: '8px 12px', textAlign: 'center' }}>
-                          <div style={{ fontSize: '11.5px', color: '#155e75', fontWeight: 600 }}>سعر الساعة الصافي</div>
-                          <div style={{ fontSize: '15px', fontWeight: 800, color: '#0e7490', marginTop: '2px' }}>
-                            {calcDailyHourlyRate > 0 ? `${calcDailyHourlyRate.toLocaleString()} ج.م / س` : '0 ج.م'}
-                          </div>
-                        </div>
-
-                        <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '8px 12px', textAlign: 'center' }}>
-                          <div style={{ fontSize: '11.5px', color: '#92400e', fontWeight: 600 }}>ساعات البريك</div>
-                          <div style={{ fontSize: '15px', fontWeight: 800, color: '#b45309', marginTop: '2px' }}>
-                            {breakVal > 0 ? `${breakVal} ساعة` : '0 س (بدون)'}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
+                    <BranchWageModePanel
+                      key={bd.id || idx}
+                      bd={bd}
+                      idx={idx}
+                      branchName={branchName}
+                      isPrimary={idx === 0}
+                      isFloatingStaff={isFloatingStaff}
+                      activeCycle={activePayrollCycle}
+                      onChangeBranch={handleBranchRowChange}
+                      onOpenWhatIf={state ? () => setIsWhatIfOpen(true) : null}
+                    />
                   );
                 })}
               </div>
@@ -2475,22 +2313,11 @@ export default function EmployeeFileModal({
 
                   {archivedBranchesDetails.map((ab) => {
                     const branchName = ab.branchName || branches.find(b => String(b.id) === String(ab.branchId))?.name || 'فرع غير معروف';
-                    const rateVal = parseFloat(ab.salary) || 0;
-                    const hoursVal = parseFloat(ab.workHours || ab.workHoursPerDay) || 0;
-                    const daysVal = parseFloat(ab.workDays || ab.workDaysPerMonth) || 0;
-                    const breakVal = parseFloat(ab.breakHours || ab.defaultBreakHours) || 0;
-                    const netHoursVal = Math.max(0, hoursVal - breakVal);
-
-                    let calcDailyRate = 0;
-                    let calcDailyHourlyRate = 0;
-                    let calcMonthlySalary = 0;
-
-                    if (rateVal > 0 && daysVal > 0 && hoursVal > 0) {
-                      calcDailyRate = Math.round(((rateVal * hoursVal) / daysVal) * 100) / 100;
-                      const effectiveHours = netHoursVal > 0 ? netHoursVal : hoursVal;
-                      calcDailyHourlyRate = Math.round((calcDailyRate / effectiveHours) * 100) / 100;
-                      calcMonthlySalary = Math.round(rateVal * hoursVal * 100) / 100;
-                    }
+                    const abPreview = computeBranchPreviewRates(ab);
+                    const abIsFixed = ab.wageMode === 'fixed_salary';
+                    const calcDailyRate = abPreview.dailyRate;
+                    const calcDailyHourlyRate = abPreview.hourlyRate;
+                    const calcMonthlySalary = abPreview.monthlySalary;
 
                     return (
                       <div
@@ -2504,13 +2331,28 @@ export default function EmployeeFileModal({
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <span style={{ fontSize: '16px' }}>🏢</span>
                             <h4 style={{ margin: 0, color: '#475569', fontFamily: 'Cairo', fontSize: '14px' }}>
                               {branchName}
                             </h4>
                             <span style={{ background: '#f1f5f9', color: '#64748b', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', border: '1px solid #e2e8f0' }}>
                               🔒 غير نشط - للقراءة فقط
+                            </span>
+                            <span
+                              style={{
+                                background: abIsFixed ? '#ccfbf1' : '#e0f2fe',
+                                color: abIsFixed ? '#0f766e' : '#0369a1',
+                                padding: '3px 8px',
+                                borderRadius: '6px',
+                                fontSize: '11px',
+                                fontWeight: 800,
+                                border: `1px solid ${abIsFixed ? '#99f6e4' : '#bae6fd'}`
+                              }}
+                            >
+                              {abIsFixed
+                                ? `💼 راتب ثابت (${getFixedLogicBadgeLabel(ab.fixedSalaryConfig?.logicType)})`
+                                : '⏱️ نظام الساعات'}
                             </span>
                           </div>
 
@@ -2539,7 +2381,9 @@ export default function EmployeeFileModal({
 
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '14px' }}>
                           <div className="field">
-                            <label style={{ color: '#64748b', fontSize: '12px' }}>سعر الساعة الشهري (محفوظ)</label>
+                            <label style={{ color: '#64748b', fontSize: '12px' }}>
+                              {abIsFixed ? 'الراتب الثابت الأساسي (محفوظ)' : 'سعر الساعة الشهري (محفوظ)'}
+                            </label>
                             <input
                               type="number"
                               value={ab.salary !== undefined ? ab.salary : ''}
@@ -2623,9 +2467,8 @@ export default function EmployeeFileModal({
               {(() => {
                 const isMgmt = isManagementJob(jobTitle, jobs);
                 const baseMonthly = branchesDetails.reduce((acc, bd) => {
-                  const rateVal = parseFloat(bd.salary) || 0;
-                  const hoursVal = parseFloat(bd.workHours) || 8;
-                  return acc + Math.round(rateVal * hoursVal * 100) / 100;
+                  const previewRates = computeBranchPreviewRates(bd);
+                  return acc + (previewRates.monthlySalary || 0);
                 }, 0);
 
                 const mgmtVal = isMgmt ? (parseFloat(managementAllowance) || 0) : 0;
@@ -3464,6 +3307,45 @@ export default function EmployeeFileModal({
             orgSettings={state?.orgSettings || {}}
             state={state}
             showToast={showToast}
+          />
+        )}
+
+        {/* ── محاكي الأثر المالي للدورة الحالية (What-If Simulator) ── */}
+        {isWhatIfOpen && state && (
+          <WhatIfSalarySimulatorModal
+            isOpen={isWhatIfOpen}
+            onClose={() => setIsWhatIfOpen(false)}
+            state={state}
+            editingEmp={currentEmp}
+            initialMonthStr={activePayrollCycle}
+            simulatedEmployee={buildSimulatedEmployeeForWhatIf({
+              editingEmp: currentEmp,
+              branchesDetails,
+              archivedBranchesDetails,
+              branches,
+              orgSettings: state?.orgSettings || {},
+              overrides: {
+                jobTitle: jobTitle.trim(),
+                isFloatingStaff: Boolean(isFloatingStaff),
+                managementAllowance: isManagementJob(jobTitle, jobs) ? (parseFloat(managementAllowance) || 0) : 0,
+                transportAllowance: parseFloat(transportAllowance) || 0,
+                extraAllowances: extraAllowances
+                  .filter(a => (parseFloat(a.amount) > 0) || (a.title && a.title.trim()))
+                  .map(a => ({ id: a.id, title: a.title?.trim() || 'أجر إضافي', amount: parseFloat(a.amount) || 0 })),
+                extraAllowance: extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0),
+                dailyAllowanceAmount: (dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).length > 0)
+                  ? dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).reduce((s, a) => s + (parseFloat(a.amount) || 0), 0)
+                  : (parseFloat(dailyAllowanceAmount) || 0),
+                dailyAllowanceTitle: dailyAllowanceTitle.trim() || 'بدل يومي',
+                dailyAllowances: dailyAllowances
+                  .filter(a => (parseFloat(a.amount) > 0) || (a.title && a.title.trim()))
+                  .map(a => ({ id: a.id, title: a.title?.trim() || 'بدل يومي', amount: parseFloat(a.amount) || 0 })),
+                noMonthlySchedule: Boolean(noMonthlySchedule),
+                weeklyRestDays: Array.isArray(weeklyRestDays) && weeklyRestDays.length > 0 ? weeklyRestDays : ['الجمعة'],
+                hireDate,
+                status
+              }
+            })}
           />
         )}
       </div>

@@ -48,6 +48,8 @@ import { apiSaveSettingsSlice } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
 import { checkShiftConflicts } from '../../utils/workHoursEngine';
 import { isBranchMatch } from '../../utils/branchMatcher';
+import { getAuthoritativeEmployeeRates } from '../../utils/unifiedPayrollEngine';
+import { getFixedLogicBadgeLabel } from '../../utils/wageFormHelper';
 
 export default function EmployeeComprehensiveDossierModal(props) {
   if (!props.emp) return null;
@@ -188,12 +190,16 @@ function EmployeeComprehensiveDossierModalContent({
   const isTerminated = emp.status === 'تم الاستقالة' || emp.is_active === false;
   const isFlexibleSchedule = Boolean(emp.noMonthlySchedule);
 
-  // حساب أجر اليوم والساعة التقريبي للموظف
-  const empSalary = parseFloat(emp.salary) || 0;
-  const empWorkHours = parseFloat(emp.workHoursPerDay) || 8;
-  const empWorkDays = parseFloat(emp.workDaysPerMonth) || 26;
-  const empDailyRate = empWorkDays > 0 ? (empSalary * empWorkHours) / empWorkDays : (empSalary * empWorkHours);
-  const empHourlyRate = empWorkHours > 0 ? empDailyRate / empWorkHours : (empSalary / empWorkDays);
+  // حساب أجر اليوم والساعة والدقيقة المعتمد للموظف (يدعم الراتب الثابت الأساسي ونظام الساعات)
+  const authRates = getAuthoritativeEmployeeRates(emp, emp.branchId || null, state, selectedMonth);
+  const empWageMode = authRates.wageMode || 'monthly_hourly';
+  const empFixedLogic = authRates.fixedPolicy?.logicType || null;
+  const empSalary = parseFloat(authRates.baseSalary ?? emp.salary) || 0;
+  const empWorkHours = parseFloat(authRates.workHoursPerDay ?? emp.workHoursPerDay) || 8;
+  const empWorkDays = parseFloat(authRates.workDaysPerMonth ?? emp.workDaysPerMonth) || 26;
+  const empDailyRate = parseFloat(authRates.dailyRate) || 0;
+  const empHourlyRate = parseFloat(authRates.hourlyRate) || 0;
+  const empMinuteRate = parseFloat(authRates.minuteRate) || (empHourlyRate > 0 ? empHourlyRate / 60 : 0);
 
   // 1. الورديات والبصمات (Shifts)
   const allEmpShifts = (state?.shifts || [])
@@ -2484,16 +2490,39 @@ function EmployeeComprehensiveDossierModalContent({
 
                 {/* 3. Financial Structure & Hourly Rate */}
                 <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '14px', padding: '16px' }}>
-                  <h4 style={{ margin: '0 0 12px', fontSize: '14px', color: '#0f766e', borderBottom: '1px solid #f1f5f9', paddingBottom: '8px' }}>
-                    💵 الهيكل المالي وأجر الساعة:
-                  </h4>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '8px', marginBottom: '12px', gap: '8px', flexWrap: 'wrap' }}>
+                    <h4 style={{ margin: 0, fontSize: '14px', color: '#0f766e' }}>
+                      💵 الهيكل المالي وأجر الساعة:
+                    </h4>
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        padding: '2px 8px',
+                        borderRadius: '12px',
+                        fontWeight: 800,
+                        background: empWageMode === 'fixed_salary' ? '#ccfbf1' : '#e0f2fe',
+                        color: empWageMode === 'fixed_salary' ? '#0f766e' : '#0369a1'
+                      }}
+                    >
+                      {empWageMode === 'fixed_salary'
+                        ? `💼 راتب ثابت (${getFixedLogicBadgeLabel(empFixedLogic)})`
+                        : '⏱️ نظام الساعات / الشهري'}
+                    </span>
+                  </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '12.5px' }}>
-                    <div>الراتب الأساسي / أجر الساعة: <strong style={{ color: '#0f766e' }}>{fmt(emp.salary)} ج.م</strong></div>
-                    <div>أجر الساعة الفعلي: <strong>{fmt(empHourlyRate)} ج.م/ساعة</strong></div>
+                    <div>
+                      {empWageMode === 'fixed_salary' ? 'الراتب الثابت الأساسي:' : 'الراتب الأساسي الشهري:'}{' '}
+                      <strong style={{ color: '#0f766e' }}>{fmt(empSalary)} ج.م</strong>
+                    </div>
+                    <div>
+                      {empWageMode === 'fixed_salary' ? 'أجر الساعة الإجمالي:' : 'أجر الساعة الفعلي:'}{' '}
+                      <strong>{fmt(empHourlyRate)} ج.م/ساعة</strong>
+                    </div>
                     <div>ساعات العمل اليومية: <strong>{empWorkHours} ساعات</strong></div>
                     <div>أيام العمل الشهرية: <strong>{empWorkDays} يوماً</strong></div>
                     <div>ساعات البريك اليومية: <strong>{emp.breakHours || 0} ساعات</strong></div>
-                    <div>أجر اليوم التقديري: <strong>{fmt(empDailyRate)} ج.م</strong></div>
+                    <div>أجر اليوم المعتمد: <strong>{fmt(empDailyRate)} ج.م</strong></div>
+                    <div>أجر الدقيقة: <strong>{empMinuteRate > 0 ? empMinuteRate.toFixed(3) : '0'} ج.م</strong></div>
                   </div>
                 </div>
 

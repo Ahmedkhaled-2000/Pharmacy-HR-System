@@ -1,4 +1,7 @@
 import React from 'react';
+import { calculateFixedSalaryRates } from '../../utils/wagePolicyHelper';
+import { FIXED_SALARY_LOGIC_OPTIONS } from '../../utils/wageFormHelper';
+import { fmt } from '../../utils/formatters';
 
 export default function EmployeeModal({
   isEmpModalOpen,
@@ -30,11 +33,31 @@ export default function EmployeeModal({
   setEmpAnnualLeaveBalance,
   empPassword,
   setEmpPassword,
+  empWageMode = 'monthly_hourly',
+  setEmpWageMode,
+  empFixedLogicType = 'fixed_full',
+  setEmpFixedLogicType,
   handleFileUpload,
   handleSaveEmp,
   handleAdminDeviceStatus
 }) {
   if (!isEmpModalOpen) return null;
+
+  const activeWageMode = typeof setEmpWageMode === 'function'
+    ? (empWageMode === 'fixed_salary' ? 'fixed_salary' : 'monthly_hourly')
+    : (editingEmp?.wageMode === 'fixed_salary' ? 'fixed_salary' : 'monthly_hourly');
+  const activeLogicType = typeof setEmpFixedLogicType === 'function'
+    ? (empFixedLogicType || 'fixed_full')
+    : (editingEmp?.fixedSalaryConfig?.logicType || 'fixed_full');
+  const isFixedMode = activeWageMode === 'fixed_salary';
+  const fixedPreview = isFixedMode
+    ? calculateFixedSalaryRates({
+        monthlyBaseSalary: parseFloat(empSalary) || 0,
+        workHoursPerDay: parseFloat(empWorkHours) || 8,
+        workDaysPerMonth: parseFloat(empWorkDays) || 26,
+        breakHours: parseFloat(editingEmp?.breakHours || editingEmp?.defaultBreakHours) || 0
+      })
+    : null;
 
   return (
     <div className="modal-overlay">
@@ -127,10 +150,74 @@ export default function EmployeeModal({
               <label>المسمى الوظيفي</label>
               <input type="text" value={empJobTitle} onChange={(e) => setEmpJobTitle(e.target.value)} placeholder="المسمى الوظيفي" />
             </div>
+            {(typeof setEmpWageMode === 'function' || isFixedMode) && (
+              <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '10px 12px' }}>
+                <label style={{ fontSize: '12.5px', fontWeight: 800, color: '#0f766e', display: 'block', marginBottom: '6px' }}>
+                  💼 نظام احتساب الأجر
+                </label>
+                {typeof setEmpWageMode === 'function' ? (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setEmpWageMode('monthly_hourly')}
+                      style={{
+                        padding: '7px 10px',
+                        borderRadius: '8px',
+                        border: !isFixedMode ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
+                        background: !isFixedMode ? '#ffffff' : '#f1f5f9',
+                        color: !isFixedMode ? '#0369a1' : '#64748b',
+                        fontWeight: 800,
+                        fontSize: '12px',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      ⏱️ نظام الساعات / الشهري
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEmpWageMode('fixed_salary')}
+                      style={{
+                        padding: '7px 10px',
+                        borderRadius: '8px',
+                        border: isFixedMode ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                        background: isFixedMode ? '#ffffff' : '#f1f5f9',
+                        color: isFixedMode ? '#0f766e' : '#64748b',
+                        fontWeight: 800,
+                        fontSize: '12px',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      💼 راتب ثابت أساسي
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: '12px', fontWeight: 700, color: '#0f766e' }}>
+                    💼 نظام الراتب الثابت الأساسي ({FIXED_SALARY_LOGIC_OPTIONS.find((o) => o.value === activeLogicType)?.badge || 'راتب كامل'})
+                  </div>
+                )}
+              </div>
+            )}
             <div className="field">
-              <label>سعر الساعة الشهري (الراتب الأساسي)</label>
-              <input type="text" inputMode="decimal" value={empSalary} onChange={(e) => setEmpSalary(e.target.value)} placeholder="الراتب الأساسي" />
+              <label>{isFixedMode ? 'الراتب الثابت الأساسي الشهري (ج.م)' : 'سعر الساعة الشهري (الراتب الأساسي)'}</label>
+              <input type="text" inputMode="decimal" value={empSalary} onChange={(e) => setEmpSalary(e.target.value)} placeholder={isFixedMode ? '6000' : 'الراتب الأساسي'} />
             </div>
+            {isFixedMode && typeof setEmpFixedLogicType === 'function' && (
+              <div className="field">
+                <label>منطق الراتب الثابت</label>
+                <select value={activeLogicType} onChange={(e) => setEmpFixedLogicType(e.target.value)}>
+                  {FIXED_SALARY_LOGIC_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.title}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {isFixedMode && fixedPreview && (
+              <div style={{ background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '8px', padding: '8px 10px', fontSize: '11.5px', color: '#0f766e', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                <span>اليوم: <strong>{fmt(fixedPreview.dailyRate)} ج.م</strong></span>
+                <span>الساعة (إجمالي): <strong>{fmt(fixedPreview.hourlyRate)} ج.م</strong></span>
+                <span>الدقيقة: <strong>{fixedPreview.minuteRate > 0 ? fixedPreview.minuteRate.toFixed(3) : '0'} ج.م</strong></span>
+              </div>
+            )}
             <div className="field">
               <label>عدد ساعات العمل اليومية المدخلة (ساعة)</label>
               <input type="text" inputMode="decimal" value={empWorkHours} onChange={(e) => setEmpWorkHours(e.target.value)} placeholder="8" />

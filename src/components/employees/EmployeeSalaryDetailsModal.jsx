@@ -1,6 +1,10 @@
 import React from 'react';
 import { fmt, getEmpDisplayName } from '../../utils/formatters';
 import { isManagementJob } from '../../utils/jobsHelper';
+import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from '../../utils/wagePolicyHelper';
+import { calculateRatesAndSalaries } from '../../utils/branchMatcher';
+import { getActivePayrollMonth } from '../../utils/periodEngine';
+import { getFixedLogicBadgeLabel } from '../../utils/wageFormHelper';
 
 export default function EmployeeSalaryDetailsModal({
   emp,
@@ -27,37 +31,62 @@ export default function EmployeeSalaryDetailsModal({
         }
       ];
 
+  const activeCycle = getActivePayrollMonth();
+
   // Calculations per branch
   const computedBranches = branchesList.map((bd, idx) => {
     const bObj = branches.find((b) => String(b.id) === String(bd.branchId));
     const bName = bObj ? bObj.name : (bd.branchName || (idx === 0 && mainBranch ? mainBranch.name : `فرع ${idx + 1}`));
-    const hourlyRateInput = parseFloat(bd.salary) || 0; // سعر الساعة الشهري المدخل
-    const workHours = parseFloat(bd.workHours) || 8;
-    const workDays = parseFloat(bd.workDays) || 26;
-    const breakHours = parseFloat(bd.breakHours) || 0;
-    const netHours = Math.max(0, workHours - breakHours);
-    const effectiveHours = netHours > 0 ? netHours : workHours;
+    const policy = resolveEffectiveWagePolicy(emp, bd, activeCycle);
 
-    // تطبيق نفس معادلة البيانات المالية للموظف:
-    // 1. سعر اليوم = (سعر الساعة الشهري * ساعات العمل) / أيام العمل
-    const dayRate = workDays > 0 ? Math.round(((hourlyRateInput * workHours) / workDays) * 100) / 100 : 0;
-    // 2. سعر الساعة اليومي الصافي = سعر اليوم / صافي ساعات العمل الفعلية
-    const hourRate = effectiveHours > 0 ? Math.round((dayRate / effectiveHours) * 100) / 100 : 0;
-    // 3. الراتب الأساسي الشهري = سعر الساعة الشهري * ساعات العمل
-    const basicSalary = Math.round(hourlyRateInput * workHours * 100) / 100;
+    if (policy.wageMode === 'fixed_salary') {
+      const fixedRates = calculateFixedSalaryRates({
+        monthlyBaseSalary: policy.monthlyBaseSalary,
+        workDaysPerMonth: policy.workDaysPerMonth,
+        workHoursPerDay: policy.workHoursPerDay,
+        breakHours: policy.breakHours
+      });
+      return {
+        branchId: bd.branchId,
+        branchName: bName,
+        branchCode: bObj?.branchCode || bd.branchCode || '',
+        wageMode: 'fixed_salary',
+        logicType: policy.logicType,
+        hourlyRateInput: fixedRates.monthlySalary,
+        basicSalary: fixedRates.monthlySalary,
+        workHours: fixedRates.workHoursPerDay,
+        workDays: fixedRates.workDaysPerMonth,
+        breakHours: fixedRates.breakHours,
+        netHours: fixedRates.netHours,
+        dayRate: fixedRates.dailyRate,
+        hourRate: fixedRates.hourlyRate,
+        minuteRate: fixedRates.minuteRate
+      };
+    }
+
+    const legacyRates = calculateRatesAndSalaries({
+      salaryInput: policy.salaryInput,
+      workHoursPerDay: policy.workHoursPerDay,
+      workDaysPerMonth: policy.workDaysPerMonth,
+      breakHours: policy.breakHours
+    });
+    const minuteRate = legacyRates.hourlyRate > 0 ? legacyRates.hourlyRate / 60 : 0;
 
     return {
       branchId: bd.branchId,
       branchName: bName,
       branchCode: bObj?.branchCode || bd.branchCode || '',
-      hourlyRateInput,
-      basicSalary,
-      workHours,
-      workDays,
-      breakHours,
-      netHours,
-      dayRate,
-      hourRate
+      wageMode: 'monthly_hourly',
+      logicType: null,
+      hourlyRateInput: policy.salaryInput,
+      basicSalary: legacyRates.monthlySalary,
+      workHours: policy.workHoursPerDay,
+      workDays: policy.workDaysPerMonth,
+      breakHours: policy.breakHours,
+      netHours: legacyRates.netHours,
+      dayRate: legacyRates.dailyRate,
+      hourRate: legacyRates.hourlyRate,
+      minuteRate
     };
   });
 
@@ -237,24 +266,45 @@ export default function EmployeeSalaryDetailsModal({
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'right', fontSize: '12px' }}>
               <thead>
                 <tr style={{ background: '#f8fafc', borderBottom: '1.5px solid #cbd5e1' }}>
-                  <th style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>الفرع</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر الساعة الشهري</th>
+                  <th style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>الفرع والنظام</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>المدخل الأساسي</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>الراتب الأساسي</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>ساعات / يوم</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>أيام / شهر</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر اليوم</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر الساعة الصافي</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر الساعة والدقيقة</th>
                 </tr>
               </thead>
               <tbody>
                 {computedBranches.map((b, idx) => (
                   <tr key={b.branchId || idx} style={{ borderBottom: '1px solid #e2e8f0', background: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
                     <td style={{ padding: '9px 10px', fontWeight: 700, color: '#0f766e', whiteSpace: 'nowrap' }}>
-                      📍 {b.branchName}
-                      {b.branchCode && <span style={{ fontSize: '11px', color: '#64748b', marginRight: '4px' }}>({b.branchCode})</span>}
+                      <div>
+                        📍 {b.branchName}
+                        {b.branchCode && <span style={{ fontSize: '11px', color: '#64748b', marginRight: '4px' }}>({b.branchCode})</span>}
+                      </div>
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          marginTop: '3px',
+                          fontSize: '10.5px',
+                          padding: '1px 7px',
+                          borderRadius: '10px',
+                          background: b.wageMode === 'fixed_salary' ? '#ccfbf1' : '#e0f2fe',
+                          color: b.wageMode === 'fixed_salary' ? '#0f766e' : '#0369a1',
+                          fontWeight: 800
+                        }}
+                      >
+                        {b.wageMode === 'fixed_salary'
+                          ? `💼 راتب ثابت • ${getFixedLogicBadgeLabel(b.logicType)}`
+                          : '⏱️ نظام الساعات'}
+                      </span>
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 700, color: '#4f46e5', whiteSpace: 'nowrap' }}>
                       {fmt(b.hourlyRateInput)} ج.م
+                      <span style={{ display: 'block', fontSize: '10px', color: '#64748b', fontWeight: 600 }}>
+                        {b.wageMode === 'fixed_salary' ? 'الراتب الثابت الأساسي' : 'أجر / مدخل شهري'}
+                      </span>
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 800, color: '#047857', whiteSpace: 'nowrap' }}>
                       {fmt(b.basicSalary)} ج.م
@@ -270,7 +320,10 @@ export default function EmployeeSalaryDetailsModal({
                       {fmt(b.dayRate)} ج.م
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 800, color: '#b45309', whiteSpace: 'nowrap' }}>
-                      {fmt(b.hourRate)} ج.م
+                      <div>{fmt(b.hourRate)} ج.م / س</div>
+                      <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>
+                        {b.wageMode === 'fixed_salary' ? 'إجمالي (بدون خصم بريك)' : 'صافي'} • د: {b.minuteRate > 0 ? b.minuteRate.toFixed(3) : '0'}
+                      </div>
                     </td>
                   </tr>
                 ))}
