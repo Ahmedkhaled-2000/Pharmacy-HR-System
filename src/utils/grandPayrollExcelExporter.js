@@ -3,9 +3,10 @@ import { fmt, arabicMonthLabel, isEmployeeActive, isEmployeeInPayrollCycle } fro
 import { getEffectiveShiftHours, computeLatenessFinancialAmount, isApprovedPermissionForDate } from './latePenaltyEngine.js';
 import { getEmployeeUnifiedLoans, computeEmployeeLoanDeductionsForPeriod } from './loansEngine.js';
 import { buildCycleDataPartition } from './payrollPartitionEngine.js';
-import { calculateRatesAndSalaries, resolveEffectiveBranchSalary, isBranchMatch } from './branchMatcher.js';
+import { calculateRatesAndSalaries, resolveEffectiveBranchSalary, isBranchMatch, findBranchSummaryEntry } from './branchMatcher.js';
 import { buildPayrollIndexes, computeEmployeeSummaryPure, isCancelledOrRejectedShift } from './payrollSummaryEngine.js';
 import { getCycleDateRange, getPayrollMonthForDate } from './periodEngine.js';
+import { resolveEffectiveWagePolicy } from './wagePolicyHelper.js';
 
 const XLSX_STYLES = {
   headerBg: 'FF0F766E',        // Deep Teal Header
@@ -389,22 +390,103 @@ function collectEmployeeCandidateBranches(emp, empShifts, allBranches, state, ac
   return candidates;
 }
 
+function buildFixedSalaryNotes(summary) {
+  const parts = [];
+  const logicType = summary?.fixedLogicType;
+  if (logicType === 'fixed_punch_day') {
+    parts.push('راتب ثابت - منطق 2 (بالبصمة)');
+  } else if (logicType === 'fixed_actual_strict') {
+    parts.push('راتب ثابت - منطق 3 (انضباط فعلي)');
+  } else {
+    parts.push('راتب ثابت - منطق 1 (شامل)');
+  }
+  if ((summary?.hoursDeficitDaysCount || 0) > 0) {
+    parts.push(`لم يتم قضاء عدد الساعات المعتمدة لك (${summary.hoursDeficitDaysCount} يوم)`);
+  }
+  if ((summary?.unpaidLeaveDaysCount || 0) > 0) {
+    parts.push(`إجازة بدون أجر (${summary.unpaidLeaveDaysCount} يوم)`);
+  }
+  return parts;
+}
+
+function mergeUnifiedBranchSummary(bSummary, unifiedEntry) {
+  if (!bSummary || !unifiedEntry || unifiedEntry.wageMode !== 'fixed_salary') {
+    return bSummary;
+  }
+  const nextBaseEarnings = round2(unifiedEntry.baseEarnings || 0);
+  const nextOtHours = round2(unifiedEntry.approvedOtHours ?? bSummary.approvedOvertimeHours ?? 0);
+  const nextOtEarnings = round2(unifiedEntry.otEarnings ?? bSummary.overtimeEarnings ?? 0);
+  const nextAbsenceDed = round2(unifiedEntry.absenceDeduction ?? 0);
+  const nextUnpaidDed = round2(unifiedEntry.unpaidLeaveDeduction ?? 0);
+  const nextDeficitDed = round2(unifiedEntry.fixedHoursDeficitDeduction ?? 0);
+  const nextLateDed = round2(unifiedEntry.lateDeduction ?? bSummary.lateDeduction ?? 0);
+  const nextTotalDed = round2(
+    (bSummary.manualDeduction || 0) +
+    (bSummary.loanDeduction || 0) +
+    nextAbsenceDed +
+    nextUnpaidDed +
+    nextDeficitDed +
+    nextLateDed
+  );
+  const nextNet = round2(
+    nextBaseEarnings +
+    nextOtEarnings +
+    (bSummary.totalBonus || 0) +
+    (bSummary.totalAllowances || 0) -
+    nextTotalDed
+  );
+
+  return {
+    ...bSummary,
+    wageMode: 'fixed_salary',
+    fixedLogicType: unifiedEntry.fixedLogicType ?? bSummary.fixedLogicType,
+    hours: unifiedEntry.hours ?? bSummary.hours,
+    baseEarnings: nextBaseEarnings,
+    rate: unifiedEntry.rate ?? bSummary.rate,
+    hourlyRate: unifiedEntry.hourlyRate ?? bSummary.hourlyRate,
+    dailyRate: unifiedEntry.dailyRate ?? bSummary.dailyRate,
+    approvedOvertimeHours: nextOtHours,
+    overtimeEarnings: nextOtEarnings,
+    absenceDaysCount: unifiedEntry.absenceDaysCount ?? bSummary.absenceDaysCount,
+    absenceDeduction: nextAbsenceDed,
+    unpaidLeaveDaysCount: unifiedEntry.unpaidLeaveDaysCount ?? bSummary.unpaidLeaveDaysCount,
+    unpaidLeaveDeduction: nextUnpaidDed,
+    hoursDeficitDaysCount: unifiedEntry.hoursDeficitDaysCount ?? bSummary.hoursDeficitDaysCount,
+    fixedHoursDeficitDeduction: nextDeficitDed,
+    fixedStrictLateMinutes: unifiedEntry.fixedStrictLateMinutes ?? bSummary.fixedStrictLateMinutes,
+    fixedStrictEarlyMinutes: unifiedEntry.fixedStrictEarlyMinutes ?? bSummary.fixedStrictEarlyMinutes,
+    fixedStrictTimeDeduction: unifiedEntry.fixedStrictTimeDeduction ?? bSummary.fixedStrictTimeDeduction,
+    tieredLateDeduction: unifiedEntry.tieredLateDeduction ?? bSummary.tieredLateDeduction,
+    lateDeduction: nextLateDed,
+    totalDeduction: nextTotalDed,
+    netSalary: nextNet
+  };
+}
+
 function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCount }) {
+  const isFixedSalary = summary?.wageMode === 'fixed_salary';
   const hours = round2(summary.hours || 0);
   const overtimeHours = round2(summary.approvedOvertimeHours || 0);
-  const rawRate = Number(summary.rate || summary.hourlyRate || 0);
+  const rawRate = Number(
+    isFixedSalary
+      ? (summary.hourlyRate || summary.rate || 0)
+      : (summary.rate || summary.hourlyRate || 0)
+  );
   const targetBaseEarnings = round2(summary.baseEarnings || 0);
 
   let rate = rawRate;
-  if (hours > 0 && targetBaseEarnings > 0) {
-    if (Math.abs(round2(hours * rate) - targetBaseEarnings) > 0.02) {
-      rate = summary.baseEarnings / hours;
+  let baseEarnings = targetBaseEarnings;
+  if (!isFixedSalary) {
+    if (hours > 0 && targetBaseEarnings > 0) {
+      if (Math.abs(round2(hours * rate) - targetBaseEarnings) > 0.02) {
+        rate = summary.baseEarnings / hours;
+      }
+    } else if (hours > 0 && targetBaseEarnings === 0) {
+      rate = 0;
     }
-  } else if (hours > 0 && targetBaseEarnings === 0) {
-    rate = 0;
+    baseEarnings = hours > 0 ? round2(hours * rate) : 0;
   }
 
-  const baseEarnings = hours > 0 ? round2(hours * rate) : 0;
   const overtimeEarnings = overtimeHours > 0 ? round2(overtimeHours * rate) : 0;
 
   const managementAllowance = round2(summary.managementAllowance || 0);
@@ -417,7 +499,9 @@ function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCo
   const totalBonus = round2(summary.totalBonus || 0);
 
   const lateDeduction = round2(summary.lateDeduction || 0);
-  const absenceDeduction = round2(summary.absenceDeduction || 0);
+  const absenceDeduction = isFixedSalary
+    ? round2((summary.absenceDeduction || 0) + (summary.unpaidLeaveDeduction || 0) + (summary.fixedHoursDeficitDeduction || 0))
+    : round2(summary.absenceDeduction || 0);
   let manualDeduction = round2(summary.manualDeduction || 0);
   const loanDeduction = round2(summary.loanDeduction || 0);
 
@@ -427,7 +511,7 @@ function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCo
   const currentNet = round2(currentAdd - currentDed);
   const pennyDiff = round2(targetNet - currentNet);
 
-  const notesParts = [];
+  const notesParts = isFixedSalary ? buildFixedSalaryNotes(summary) : [];
   if (branchMeta.isSecondment) notesParts.push('انتداب');
   if (Math.abs(pennyDiff) > 0) {
     if (pennyDiff > 0) {
@@ -462,6 +546,8 @@ function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCo
     branchDisplay,
     isPrimary: branchMeta.isPrimary,
     isSecondment: branchMeta.isSecondment,
+    isFixedSalary,
+    fixedLogicType: summary?.fixedLogicType || null,
     shiftCount,
     hours,
     overtimeHours,
@@ -685,7 +771,9 @@ export function buildPayrollWorkbookModel({
       );
     } else {
       const candidateResults = candidates.map((bMeta) => {
-        const bSummary = resolveEmpSummary(emp.id, bMeta.branchId);
+        const rawBranchSummary = resolveEmpSummary(emp.id, bMeta.branchId);
+        const unifiedEntry = findBranchSummaryEntry(unifiedSummary?.perBranch, bMeta.branchId);
+        const bSummary = mergeUnifiedBranchSummary(rawBranchSummary, unifiedEntry);
         const bShifts = empNonCancelledShifts.filter((s) =>
           s.branchId ? isBranchMatch(s.branchId, bMeta.branchObj) : bMeta.isPrimary
         );
@@ -1012,7 +1100,7 @@ function renderPayrollLedgerSheet(ws, {
         row.hours,
         row.overtimeHours,
         row.rate,
-        { formula: `ROUND(G${r}*I${r},2)`, result: row.baseEarnings },
+        row.isFixedSalary ? row.baseEarnings : { formula: `ROUND(G${r}*I${r},2)`, result: row.baseEarnings },
         { formula: `ROUND(H${r}*I${r},2)`, result: row.overtimeEarnings },
         row.managementAllowance,
         row.transportAllowance,
@@ -1144,6 +1232,7 @@ export async function generateComprehensivePayrollWorkbook({
     masterRows,
     masterTotals,
     branchSheets,
+    grandPayroll,
     pState
   } = model;
 
@@ -1210,15 +1299,26 @@ export async function generateComprehensivePayrollWorkbook({
     const effHours = round2(getEffectiveShiftHours(s, pState));
 
     const bDetails = (emp.branchesDetails || []).find((bd) => isBranchMatch(bd.branchId, { id: s.branchId }));
+    const wagePolicy = resolveEffectiveWagePolicy(emp, bDetails, activeTargetMonth);
     const { salary: hourlyBase } = resolveEffectiveBranchSalary(bDetails, emp);
     const workHours = parseFloat(bDetails?.workHoursPerDay || bDetails?.workHours || emp.workHoursPerDay) || 8;
     const workDays = parseFloat(bDetails?.workDaysPerMonth || bDetails?.workDays || emp.workDaysPerMonth) || 26;
-    const calcRates = calculateRatesAndSalaries({
-      salaryInput: hourlyBase,
-      workHoursPerDay: workHours,
-      workDaysPerMonth: workDays,
-      breakHours: parseFloat(bDetails?.breakHours || emp.breakHours) || 0
-    });
+    const calcRates = calculateRatesAndSalaries(
+      wagePolicy.wageMode === 'fixed_salary'
+        ? {
+            wageMode: 'fixed_salary',
+            monthlyBaseSalary: wagePolicy.monthlyBaseSalary,
+            workHoursPerDay: wagePolicy.workHoursPerDay,
+            workDaysPerMonth: wagePolicy.workDaysPerMonth,
+            breakHours: wagePolicy.breakHours
+          }
+        : {
+            salaryInput: hourlyBase,
+            workHoursPerDay: workHours,
+            workDaysPerMonth: workDays,
+            breakHours: parseFloat(bDetails?.breakHours || emp.breakHours) || 0
+          }
+    );
     const rate = calcRates.hourlyRate;
     const shiftEarned = round2(effHours * rate);
 
@@ -1226,10 +1326,34 @@ export async function generateComprehensivePayrollWorkbook({
     totalShiftRateSum += rate;
     totalShiftEarned = round2(totalShiftEarned + shiftEarned);
 
+    const empSummary = grandPayroll?.perEmp?.[emp.id];
+    const branchEntry = findBranchSummaryEntry(empSummary?.perBranch, branchObj?.id || s.branchId || emp.branchId);
+    const dayRow = branchEntry?.dailyBreakdownByDate?.[s.date] || empSummary?.fixedDailyBreakdown?.[s.date] || null;
+
     let permStatus = 'بصمة قياسية';
     if (s.hasApprovedPermission || s.permissionNotes || (s.notes && s.notes.includes('⏰ تم تعديل البصمة'))) {
       permStatus = '⏰ معدلة بإذن رسمي معتمد (+ساعات الإذن)';
     }
+
+    const extraShiftNotes = [];
+    if (dayRow?.hoursDeficitStatus === 'rejected') {
+      permStatus = '🔴 مرفوض: لم يتم قضاء عدد الساعات المعتمدة لك';
+      extraShiftNotes.push(
+        dayRow.hoursDeficitDeduction > 0
+          ? `لم يتم قضاء عدد الساعات المعتمدة لك (خصم ${round2(dayRow.hoursDeficitDeduction)} ج.م)`
+          : 'لم يتم قضاء عدد الساعات المعتمدة لك'
+      );
+    } else if (dayRow?.hoursDeficitStatus === 'pending') {
+      permStatus = '⏳ بانتظار موافقة الإدارة العليا على ساعات اليوم';
+      extraShiftNotes.push('بانتظار موافقة الإدارة العليا على ساعات اليوم');
+    }
+    if (dayRow?.strictTimeDeduction > 0) {
+      extraShiftNotes.push(
+        `انضباط فعلي: تأخير ${dayRow.strictLateMinutes || 0} د / خروج مبكر ${dayRow.strictEarlyMinutes || 0} د (خصم ${round2(dayRow.strictTimeDeduction)} ج.م)`
+      );
+    }
+    const baseShiftNote = s.notes || s.permissionNotes || '';
+    const combinedShiftNote = [baseShiftNote, ...extraShiftNotes].filter(Boolean).join(' | ');
 
     const rowVals = [
       idx + 1,
@@ -1246,7 +1370,7 @@ export async function generateComprehensivePayrollWorkbook({
       rate,
       { formula: `ROUND(K${r2}*L${r2},2)`, result: shiftEarned },
       permStatus,
-      s.notes || s.permissionNotes || ''
+      combinedShiftNote
     ];
 
     writeDataRow(ws2, r2, rowVals, {
@@ -1306,12 +1430,46 @@ export async function generateComprehensivePayrollWorkbook({
     views: [{ rightToLeft: true, showGridLines: true, state: 'frozen', ySplit: 4 }]
   });
 
+  const strictFixedIncidents = [];
+  employees.forEach((emp) => {
+    const empSum = grandPayroll?.perEmp?.[emp.id];
+    if (!empSum || empSum.wageMode !== 'fixed_salary' || empSum.fixedLogicType !== 'fixed_actual_strict') return;
+    const bdMap = empSum.fixedDailyBreakdown || {};
+    Object.entries(bdMap).forEach(([dateStr, dayRow]) => {
+      if (!dayRow || !(dayRow.strictTimeDeduction > 0)) return;
+      const totalMins = (dayRow.strictLateMinutes || 0) + (dayRow.strictEarlyMinutes || 0);
+      strictFixedIncidents.push({
+        id: `fixed_strict_${emp.id}_${dateStr}`,
+        _isFixedStrict: true,
+        employeeId: emp.id,
+        employeeCode: emp.code,
+        employeeName: emp.name,
+        branchId: emp.branchId,
+        date: dateStr,
+        scheduledStartTime: dayRow.scheduledStart || '—',
+        actualPunchInTime: '—',
+        lateMinutes: totalMins,
+        tierName: 'انضباط فعلي صارم (منطق 3)',
+        occurrenceNumber: null,
+        actionLabel: `خصم ${totalMins} دقيقة (تأخير ${dayRow.strictLateMinutes || 0}د + مبكر ${dayRow.strictEarlyMinutes || 0}د)`,
+        deductionMinutes: totalMins,
+        penaltyAmount: round2(dayRow.strictTimeDeduction),
+        status: 'approved',
+        overrideReason: `انضباط فعلي صارم — تأخير ${dayRow.strictLateMinutes || 0} دقيقة + خروج مبكر ${dayRow.strictEarlyMinutes || 0} دقيقة`
+      });
+    });
+  });
+
+  const sheet3Incidents = [...lateIncidents, ...strictFixedIncidents].sort((a, b) =>
+    (a.date || '').localeCompare(b.date || '')
+  );
+
   const COLS_S3 = 15;
   createTitleBanner(
     ws3,
     1,
     `📜 سجل وقائع التأخير وجزاءات لائحة العمل والجزاءات — ${orgName}`,
-    `📅 الفترة: ${periodLabel}  |  ⚠️ إجمالي وقائع التأخير المسجلة: ${lateIncidents.length} واقعة`,
+    `📅 الفترة: ${periodLabel}  |  ⚠️ إجمالي وقائع التأخير المسجلة: ${sheet3Incidents.length} واقعة`,
     COLS_S3
   );
 
@@ -1327,21 +1485,24 @@ export async function generateComprehensivePayrollWorkbook({
   let totalLateDedMinsVal = 0;
   let totalLateDedAmtVal = 0;
 
-  lateIncidents.forEach((inc, idx) => {
+  sheet3Incidents.forEach((inc, idx) => {
     const emp = employees.find((e) => isEmpMatch(e, inc.employeeId, inc.employeeCode)) || {};
     const branchObj = branches.find((b) => isBranchMatch(inc.branchId || emp.branchId, b));
     const bName = branchObj?.name || inc.branchName || 'الفرع الرئيسي';
 
-    const isPermExempt = inc.status === 'approved_permission_exempt' || isApprovedPermissionForDate(inc.employeeId, inc.date, pState);
-    const isGrace = inc.actionType === 'grace';
+    const isFixedStrict = Boolean(inc._isFixedStrict);
+    const isPermExempt = !isFixedStrict && (inc.status === 'approved_permission_exempt' || isApprovedPermissionForDate(inc.employeeId, inc.date, pState));
+    const isGrace = !isFixedStrict && inc.actionType === 'grace';
     const isDeducted = (inc.deductionMinutes > 0 || inc.penaltyAmount > 0) && !isPermExempt && !isGrace;
 
-    let statusDesc = '🟢 معتمد ومخصوم لائحياً';
+    let statusDesc = isFixedStrict ? '🔒 خصم انضباط فعلي (راتب ثابت - منطق 3)' : '🟢 معتمد ومخصوم لائحياً';
     if (isPermExempt) statusDesc = '⏰ إذن رسمي معتمد (معفى من الخصم)';
     else if (isGrace) statusDesc = '🟢 سماح لائحى (بدون خصم)';
     else if (inc.status === 'overridden') statusDesc = '✏️ تسوية إدارية معدلة';
 
-    const dynamicAmt = computeLatenessFinancialAmount(inc.deductionMinutes || 0, emp, inc.branchId);
+    const dynamicAmt = isFixedStrict
+      ? round2(inc.penaltyAmount || 0)
+      : computeLatenessFinancialAmount(inc.deductionMinutes || 0, emp, inc.branchId, pState, inc.date);
     const finalAmt = dynamicAmt > 0 ? dynamicAmt : (parseFloat(inc.penaltyAmount) || 0);
     const lateMins = round2(inc.lateMinutes || 0);
     const dedMins = isPermExempt ? 0 : round2(inc.deductionMinutes || 0);
@@ -1384,8 +1545,8 @@ export async function generateComprehensivePayrollWorkbook({
     r3++;
   });
 
-  const endDataRow3 = lateIncidents.length > 0 ? r3 - 1 : 4;
-  if (lateIncidents.length > 0) {
+  const endDataRow3 = sheet3Incidents.length > 0 ? r3 - 1 : 4;
+  if (sheet3Incidents.length > 0) {
     ws3.mergeCells(r3, 1, r3, 7);
     const totLabel3 = ws3.getCell(r3, 1);
     totLabel3.value = 'إجمالي وقائع ودقائق التأخير ومبالغ الخصم اللائحي';
