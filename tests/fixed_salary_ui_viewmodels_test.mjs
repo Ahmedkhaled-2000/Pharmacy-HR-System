@@ -5,7 +5,9 @@ import {
   FIXED_HOURS_DEFICIT_REJECTION_TEXT,
   getWageModeDisplayMeta,
   buildFixedPayslipDisplayData,
-  buildFixedHoursRequestCardViewModel
+  buildFixedHoursRequestCardViewModel,
+  resolveTieredLateDisplayTotals,
+  resolveMultiBranchFixedShiftDisplay
 } from '../src/utils/fixedPayslipViewModel.js';
 import { computeEmployeeSummaryPure } from '../src/utils/payrollSummaryEngine.js';
 import { buildEmployeeMonthTimeline } from '../src/utils/payrollTimelineHelper.js';
@@ -230,15 +232,29 @@ test('buildFixedPayslipDisplayData extracts Logic 3 strict arrival/exit breakdow
     return { id: `sh3_${idx}`, employeeId: empL3.id, branchId: 'b1', date: d, timeIn: '09:00', timeOut: '17:00' };
   });
 
+  const latePenaltyPolicy = {
+    enabled: true,
+    resetScope: 'payroll_cycle',
+    tiers: [
+      {
+        id: 't1',
+        minMinutes: 16,
+        maxMinutes: 60,
+        penalties: [
+          { occurrence: 1, action: 'deduction', label: 'خصم 15 د', deductionMinutes: 15, isDefaultBeyond: true }
+        ]
+      }
+    ]
+  };
+
   const stateL3 = {
     employees: [empL3],
     branches: [{ id: 'b1', name: 'الفرع الرئيسي' }],
     orgSettings: {
       ...CALENDAR_ORG,
-      latePenaltyRules: [
-        { id: 'r1', minMinutes: 16, maxMinutes: 60, firstOccurrenceAction: 'deduct_minutes', firstOccurrenceMinutes: 15 }
-      ]
+      latePenaltyPolicy
     },
+    latePenaltyPolicy,
     rosters: [makeApprovedRoster(empL3.id, 'b1', monthStr, cycleDates)],
     shifts,
     requests: [],
@@ -459,4 +475,250 @@ test('generateOfficialPayslipHTML renders fixed_salary Logic 2 rejected deficit 
   });
   assert.ok(mhHtml.includes('نظام الساعة الشهرية'), 'Payslip HTML must display monthly_hourly label');
   assert.ok(!mhHtml.includes('لم يتم قضاء عدد الساعات المعتمدة لك'));
+});
+
+test('Logic 3 + enableLatePenaltyPolicy displays tiered-only totals in Tiered Late Penalties header/minutes without double-counting strict minutes', () => {
+  const monthStr = '2026-11';
+  const cycleDates = buildDateRange('2026-11-01', '2026-11-30');
+  const workDates = cycleDates.filter((d) => new Date(d + 'T00:00:00').getDay() !== 5);
+  const empL3 = {
+    id: 'emp_l3_stack',
+    code: 'L3ST',
+    name: 'د. طارق نبيل',
+    branchId: 'b1',
+    salary: 6240, // daily=240, hourly=30, minute=0.5
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    breakHours: 0,
+    weeklyRestDays: ['الجمعة'],
+    wageMode: 'fixed_salary',
+    fixedSalaryConfig: {
+      monthlyBaseSalary: 6240,
+      workDaysPerMonth: 26,
+      workHoursPerDay: 8,
+      breakHoursPerDay: 0,
+      logicType: 'fixed_actual_strict',
+      graceMinutes: 15,
+      enableLatePenaltyPolicy: true
+    }
+  };
+
+  const shifts = workDates.map((d, idx) => (d === '2026-11-02'
+    ? { id: `st_${idx}`, employeeId: empL3.id, branchId: 'b1', date: d, timeIn: '09:30', timeOut: '16:40' }
+    : { id: `st_${idx}`, employeeId: empL3.id, branchId: 'b1', date: d, timeIn: '09:00', timeOut: '17:00' }));
+
+  const latePenaltyPolicy = {
+    enabled: true,
+    resetScope: 'payroll_cycle',
+    tiers: [
+      {
+        id: 't1',
+        minMinutes: 16,
+        maxMinutes: 60,
+        penalties: [
+          { occurrence: 1, action: 'deduction', label: 'خصم 15 د', deductionMinutes: 15, isDefaultBeyond: true }
+        ]
+      }
+    ]
+  };
+
+  const stateL3 = {
+    employees: [empL3],
+    branches: [{ id: 'b1', name: 'الفرع الرئيسي' }],
+    orgSettings: {
+      ...CALENDAR_ORG,
+      latePenaltyPolicy
+    },
+    latePenaltyPolicy,
+    rosters: [makeApprovedRoster(empL3.id, 'b1', monthStr, cycleDates)],
+    shifts,
+    requests: [],
+    adjustments: [],
+    loans: [],
+    lateIncidents: [
+      {
+        id: 'late_inc_stack_1',
+        employeeId: empL3.id,
+        branchId: 'b1',
+        date: '2026-11-02',
+        lateMinutes: 30,
+        deductionMinutes: 15,
+        penaltyAmount: 7.5,
+        status: 'approved',
+        tierName: 'تأخير 16-60 د',
+        occurrenceNumber: 1
+      }
+    ]
+  };
+
+  const summaryL3 = computeEmployeeSummaryPure(empL3.id, stateL3, { monthStr, todayStr: '2026-12-01' });
+  assert.equal(summaryL3.fixedStrictTimeDeduction, 25);
+  assert.equal(summaryL3.fixedStrictLateMinutes, 30);
+  assert.equal(summaryL3.fixedStrictEarlyMinutes, 20);
+  assert.equal(summaryL3.tieredLateDeduction, 7.5);
+  assert.equal(summaryL3.lateDeduction, 32.5);
+  assert.equal(summaryL3.lateDeductionMinutes, 65);
+
+  const tieredOnly = resolveTieredLateDisplayTotals(summaryL3, summaryL3.lateIncidentsList);
+  assert.equal(tieredOnly.amount, 7.5);
+  assert.equal(tieredOnly.minutes, 15);
+
+  const html = generateOfficialPayslipHTML({
+    emp: empL3,
+    month: monthStr,
+    shifts,
+    adjustments: [],
+    branches: stateL3.branches,
+    orgSettings: stateL3.orgSettings,
+    summary: summaryL3,
+    startCutoff: '2026-11-01',
+    endCutoff: '2026-11-30',
+    fullMonthLabel: 'نوفمبر 2026',
+    state: stateL3
+  });
+
+  // Tiered Late Penalties table header MUST display tiered-only total (7.50 ج.م, 15 دقيقة), NOT combined 32.50 / 65
+  assert.ok(html.includes('إجمالي الخصم اللائحي: -7.50 ج.م (15 دقيقة)'), 'Tiered late table header must show tiered-only amount and minutes');
+  assert.ok(!html.includes('(65 دقيقة)'), 'Tiered late table header must not leak combined strict+tiered minutes');
+  // Summary box must separate strict vs tiered clearly
+  assert.ok(html.includes('التزام صارم: <strong>-25.00 ج.م</strong>'));
+  assert.ok(html.includes('تأخيرات لائحية: <strong>-7.50 ج.م</strong>'));
+});
+
+test('Multi-branch mixed payslip HTML renders fixed_salary branch shift rows with dailyRate + Logic 2 rejection badge while keeping monthly_hourly branch intact', () => {
+  const monthStr = '2026-11';
+  const cycleDates = buildDateRange('2026-11-01', '2026-11-30');
+  const empMixed = {
+    id: 'emp_mixed_pb',
+    code: 'MX1',
+    name: 'د. نادر يوسف',
+    branchId: 'b_hourly',
+    salary: 260, // 10 EGP/hr on hourly branch
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    branchesDetails: [
+      {
+        branchId: 'b_hourly',
+        wageMode: 'monthly_hourly',
+        salary: 260,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26
+      },
+      {
+        branchId: 'b_fixed',
+        wageMode: 'fixed_salary',
+        salary: 5200,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 5200, // daily = 200
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          breakHoursPerDay: 0,
+          logicType: 'fixed_punch_day',
+          requireMinHoursThreshold: true,
+          thresholdMode: 'fixed_hours',
+          thresholdValue: 6
+        }
+      }
+    ]
+  };
+
+  const branches = [
+    { id: 'b_hourly', name: 'فرع الساعة' },
+    { id: 'b_fixed', name: 'فرع الراتب الثابت' }
+  ];
+
+  // Hourly branch: 2026-11-02 (8h = 80 EGP); Fixed branch: 2026-11-03 (4h < 6h rejected -> dailyRate 200 - 200 deficit)
+  const shifts = [
+    { id: 'sh_hr_1', employeeId: empMixed.id, branchId: 'b_hourly', date: '2026-11-02', timeIn: '09:00', timeOut: '17:00', hours: 8 },
+    { id: 'sh_fx_1', employeeId: empMixed.id, branchId: 'b_fixed', date: '2026-11-03', timeIn: '09:00', timeOut: '13:00', hours: 4 }
+  ];
+
+  const rosters = [
+    {
+      id: 'ros_hr',
+      employeeId: empMixed.id,
+      branchId: 'b_hourly',
+      month: monthStr,
+      status: 'approved',
+      adminApproved: true,
+      schedule: {
+        '2026-11-02': { type: 'shift', start: '09:00', end: '17:00', hours: 8, branchId: 'b_hourly' },
+        '2026-11-03': { type: 'no_shift', isNoShift: true, start: '', end: '', hours: 0, branchId: 'b_hourly' }
+      }
+    },
+    {
+      id: 'ros_fx',
+      employeeId: empMixed.id,
+      branchId: 'b_fixed',
+      month: monthStr,
+      status: 'approved',
+      adminApproved: true,
+      schedule: {
+        '2026-11-02': { type: 'no_shift', isNoShift: true, start: '', end: '', hours: 0, branchId: 'b_fixed' },
+        '2026-11-03': { type: 'shift', start: '09:00', end: '17:00', hours: 8, branchId: 'b_fixed' }
+      }
+    }
+  ];
+
+  const requests = [
+    {
+      id: `req_fdh_${empMixed.id}_2026-11-03`,
+      type: 'fixed_day_hours_approval',
+      employeeId: empMixed.id,
+      date: '2026-11-03',
+      status: 'rejected',
+      adminRejected: true
+    }
+  ];
+
+  const state = {
+    employees: [empMixed],
+    branches,
+    orgSettings: CALENDAR_ORG,
+    rosters,
+    shifts,
+    requests,
+    adjustments: [],
+    loans: [],
+    lateIncidents: []
+  };
+
+  const summary = computeEmployeeSummaryPure(empMixed.id, state, { monthStr, todayStr: '2026-11-04' });
+  assert.equal(summary.wageMode, 'mixed');
+
+  const multiMeta = resolveMultiBranchFixedShiftDisplay({
+    shift: shifts[1],
+    branchSummary: summary.perBranch.b_fixed,
+    fallbackDailyBreakdown: summary.fixedDailyBreakdown,
+    isFirstShiftOnDate: true,
+    branchHourlyRate: 25,
+    branchDailyRate: 200
+  });
+  assert.equal(multiMeta.isFixedBranch, true);
+  assert.equal(multiMeta.shiftEarnings, 200);
+  assert.equal(multiMeta.hoursDeficitStatus, 'rejected');
+  assert.equal(multiMeta.hoursDeficitDeduction, 200);
+
+  const html = generateOfficialPayslipHTML({
+    emp: empMixed,
+    month: monthStr,
+    shifts,
+    adjustments: [],
+    branches,
+    orgSettings: CALENDAR_ORG,
+    summary,
+    startCutoff: '2026-11-01',
+    endCutoff: '2026-11-30',
+    fullMonthLabel: 'نوفمبر 2026',
+    state
+  });
+
+  // Hourly branch shift row remains 8h * 10 = 80.00 ج.م
+  assert.ok(html.includes('80.00 ج.م'), 'Hourly branch shift row must remain 80.00 ج.م');
+  // Fixed branch shift row uses dailyRate (200.00 ج.م) instead of 4 * 25 (100.00 ج.م) and renders rejection badge + deficit note
+  assert.ok(html.includes('200.00 ج.م'), 'Fixed branch shift row must show 200.00 ج.م dailyRate');
+  assert.ok(html.includes('لم يتم قضاء عدد الساعات المعتمدة لك'), 'Multi-branch fixed shift row must render exact Logic 2 rejection badge');
+  assert.ok(html.includes('-200.00 ج.م (نقص ساعات)'), 'Multi-branch fixed shift row must show deficit deduction note');
 });

@@ -17,7 +17,9 @@ import {
 import {
   FIXED_HOURS_DEFICIT_REJECTION_TEXT,
   getWageModeDisplayMeta,
-  buildFixedPayslipDisplayData
+  buildFixedPayslipDisplayData,
+  resolveTieredLateDisplayTotals,
+  resolveMultiBranchFixedShiftDisplay
 } from './fixedPayslipViewModel.js';
 
 export const NativePrint = registerPlugin('NativePrint');
@@ -994,6 +996,7 @@ export function generateOfficialPayslipHTML({
 
   const fixedDisplay = buildFixedPayslipDisplayData(summary, { rows: unifiedTableRows }, emp);
   const wageMeta = fixedDisplay.wageMeta;
+  const tieredLateDisplay = resolveTieredLateDisplayTotals(summary, latePenaltyItems);
 
   // Request 24: Remove loans and unpaid leaves from generalFinancialItems (except explicit fixed_salary deductions)
   const generalFinancialItems = [...allowanceItems, ...manualItems, ...absenceItem, ...fixedDisplay.fixedDeductionItems];
@@ -1405,9 +1408,11 @@ export function generateOfficialPayslipHTML({
                       </tr>
                     </thead>
                     <tbody>
-                      ${bShifts.map((s, idx) => {
-            if (s.type === 'leave') {
-              return `
+                      ${(() => {
+            const seenFixedDatesInBranch = new Set();
+            return bShifts.map((s, idx) => {
+              if (s.type === 'leave') {
+                return `
                             <tr style="background: ${s.isUnpaid ? '#f8fafc' : '#f0fdf4'};">
                               <td style="padding: 2px;">${idx + 1}</td>
                               <td style="padding: 2px; font-weight: bold;">
@@ -1426,36 +1431,80 @@ export function generateOfficialPayslipHTML({
                               </td>
                             </tr>
                           `;
-            }
+              }
 
-            const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
-            const hasPerm = s.hasPermission || false;
-            const shiftMetrics = getShiftHoursMetrics(s, state);
-            const isOtApproved = shiftMetrics.isOvertimeApproved;
-            const otHours = shiftMetrics.overtimeHours;
-            const otStatus = shiftMetrics.overtimeStatus;
-            const effHours = isRej ? 0 : shiftMetrics.regularHours;
-            const totalShiftHours = isRej ? 0 : shiftMetrics.payableHours;
-            const rejOtHours = parseFloat(s.rejectedOvertimeHours || 0) || 0;
+              const isRej = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo' || (typeof s.statusLabel === 'string' && s.statusLabel.includes('رفض الصورة')));
+              const hasPerm = s.hasPermission || false;
+              const shiftMetrics = getShiftHoursMetrics(s, state);
+              const cleanShiftDate = String(s.date || '').slice(0, 10);
+              const isFirstFixedShiftOnDate = !isRej && cleanShiftDate ? !seenFixedDatesInBranch.has(cleanShiftDate) : false;
+              if (isFirstFixedShiftOnDate) seenFixedDatesInBranch.add(cleanShiftDate);
 
-            let otBadgeHtml = '';
-            if (isOtApproved && otHours > 0) {
-              otBadgeHtml = `<span style="background: #f0fdf4; color: #16a34a; border: 1px solid #86efac; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">✅ إضافي معتمد (+${otHours.toFixed(2)} س)</span>`;
-            } else if (otStatus === 'rejected') {
-              otBadgeHtml = `<span style="background: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">❌ إضافي مرفوض ${rejOtHours > 0 ? `(${rejOtHours.toFixed(2)} س)` : ''}</span>`;
-            } else if (otStatus === 'pending' && otHours > 0) {
-              otBadgeHtml = `<span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">⏳ إضافي قيد الاعتماد (+${otHours.toFixed(2)} س)</span>`;
-            }
+              const fixedRowMeta = resolveMultiBranchFixedShiftDisplay({
+                shift: s,
+                branchSummary: bSum,
+                fallbackDailyBreakdown: fixedDisplay.dailyRowByDate,
+                isFirstShiftOnDate: isFirstFixedShiftOnDate,
+                isRejectedPhoto: isRej,
+                isOtApproved: shiftMetrics.isOvertimeApproved,
+                otHours: shiftMetrics.overtimeHours,
+                otStatus: shiftMetrics.overtimeStatus,
+                branchHourlyRate: bRate,
+                branchDailyRate: bDailyRate
+              });
 
-            const isRestDayWork = Boolean(s.isRestDayWork || (s.date && restWorkDatesSet.has(String(s.date).slice(0, 10))));
-            const isNoShiftDayWork = Boolean(shiftMetrics.isNoShiftDayWork || s.isNoShiftDayWork || (s.date && noShiftWorkDatesSet.has(String(s.date).slice(0, 10))));
+              const isOtApproved = fixedRowMeta.isFixedBranch ? fixedRowMeta.isOtApproved : shiftMetrics.isOvertimeApproved;
+              const otHours = fixedRowMeta.isFixedBranch ? fixedRowMeta.otHours : shiftMetrics.overtimeHours;
+              const otStatus = fixedRowMeta.isFixedBranch ? fixedRowMeta.otStatus : shiftMetrics.overtimeStatus;
+              const effHours = isRej ? 0 : shiftMetrics.regularHours;
+              const totalShiftHours = isRej ? 0 : (fixedRowMeta.isFixedBranch ? (isOtApproved ? Math.round((effHours + otHours) * 100) / 100 : effHours) : shiftMetrics.payableHours);
+              const rejOtHours = parseFloat(s.rejectedOvertimeHours || 0) || 0;
+              const rowEarningsAmt = fixedRowMeta.isFixedBranch ? fixedRowMeta.shiftEarnings : (totalShiftHours * bRate);
 
-            return `
-                          <tr style="background: ${isRej ? '#fef2f2' : (isNoShiftDayWork ? '#fffbeb' : (hasPerm ? '#fefce8' : (isRestDayWork ? '#f0f9ff' : (idx % 2 === 0 ? '#fff' : '#f8fafc'))))};">
+              let otBadgeHtml = '';
+              if (isOtApproved && otHours > 0) {
+                otBadgeHtml = `<span style="background: #f0fdf4; color: #16a34a; border: 1px solid #86efac; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">✅ إضافي معتمد (+${otHours.toFixed(2)} س)</span>`;
+              } else if (otStatus === 'rejected') {
+                otBadgeHtml = `<span style="background: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">❌ إضافي مرفوض ${rejOtHours > 0 ? `(${rejOtHours.toFixed(2)} س)` : ''}</span>`;
+              } else if (otStatus === 'pending' && otHours > 0) {
+                otBadgeHtml = `<span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block; margin-top: 1px;">⏳ إضافي قيد الاعتماد (+${otHours.toFixed(2)} س)</span>`;
+              }
+
+              let fixedBadgeHtml = '';
+              if (fixedRowMeta.hoursDeficitStatus === 'rejected') {
+                fixedBadgeHtml = `<div style="margin-top: 1px;"><span style="background: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block;">⚠️ ${FIXED_HOURS_DEFICIT_REJECTION_TEXT}</span></div>`;
+              } else if (fixedRowMeta.hoursDeficitStatus === 'pending') {
+                fixedBadgeHtml = `<div style="margin-top: 1px;"><span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block;">⏳ ${fixedRowMeta.hoursDeficitReason || 'بانتظار موافقة الإدارة العليا على ساعات اليوم'}</span></div>`;
+              } else if (fixedRowMeta.hoursDeficitStatus === 'approved') {
+                fixedBadgeHtml = `<div style="margin-top: 1px;"><span style="background: #f0fdf4; color: #15803d; border: 1px solid #86efac; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block;">✅ حضور معتمد (تجاوز نقص الساعات)</span></div>`;
+              }
+
+              let strictBadgeHtml = '';
+              if (fixedRowMeta.strictTimeDeduction > 0 || fixedRowMeta.tieredLateDeduction > 0) {
+                const strictParts = [];
+                if (fixedRowMeta.strictLateMinutes > 0) strictParts.push(`تأخير ${fixedRowMeta.strictLateMinutes} د`);
+                if (fixedRowMeta.strictEarlyMinutes > 0) strictParts.push(`خروج مبكر ${fixedRowMeta.strictEarlyMinutes} د`);
+                if (fixedRowMeta.strictTimeDeduction > 0) strictParts.push(`(-${fmt(fixedRowMeta.strictTimeDeduction)} ج.م)`);
+                if (fixedRowMeta.tieredLateDeduction > 0) strictParts.push(`+ لائحة (-${fmt(fixedRowMeta.tieredLateDeduction)} ج.م)`);
+                strictBadgeHtml = `<div style="margin-top: 1px;"><span style="background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block;">${strictParts.join(' ')}</span></div>`;
+              }
+
+              const isRestDayWork = Boolean(s.isRestDayWork || (s.date && restWorkDatesSet.has(String(s.date).slice(0, 10))));
+              const isNoShiftDayWork = Boolean(shiftMetrics.isNoShiftDayWork || s.isNoShiftDayWork || (s.date && noShiftWorkDatesSet.has(String(s.date).slice(0, 10))));
+              const rowBgColor = (isRej || fixedRowMeta.hoursDeficitStatus === 'rejected')
+                ? '#fef2f2'
+                : (fixedRowMeta.hoursDeficitStatus === 'pending' || isNoShiftDayWork)
+                  ? '#fffbeb'
+                  : (hasPerm ? '#fefce8' : (isRestDayWork ? '#f0f9ff' : (idx % 2 === 0 ? '#fff' : '#f8fafc')));
+
+              return `
+                          <tr style="background: ${rowBgColor};">
                             <td style="padding: 2px;">${idx + 1}</td>
                             <td style="padding: 2px; font-weight: bold;">
                               ${s.dayName || ''} ${s.date}
                               ${isRej ? '<span style="display: block; color: #dc2626; font-size: 8px; font-weight: 800; margin-top: 2px;">❌ تم رفض بصمة هذا اليوم بسبب رفض الصورة</span>' : ''}
+                              ${fixedBadgeHtml}
+                              ${strictBadgeHtml}
                               ${isRestDayWork ? '<div style="margin-top: 1px;"><span style="background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block;">🛋️ عمل في يوم راحة أسبوعية</span></div>' : ''}
                               ${isNoShiftDayWork ? '<div style="margin-top: 1px;"><span style="background: #fef3c7; color: #b45309; border: 1px solid #fcd34d; padding: 1px 4px; border-radius: 4px; font-weight: bold; font-size: 7.5px; display: inline-block;">⚠️ حضور في يوم بدون وردية</span></div>' : ''}
                               ${otBadgeHtml ? `<div style="margin-top: 1px;">${otBadgeHtml}</div>` : ''}
@@ -1466,10 +1515,11 @@ export function generateOfficialPayslipHTML({
                             <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : 'inherit;'}">${isRej ? '0 س (غير محتسبة)' : (
                 (isOtApproved && otHours > 0) ? `${fmt(effHours + otHours)} س<div style="font-size: 7.5px; color: #16a34a;">(أساسي: ${fmt(effHours)} + إضافي: ${fmt(otHours)})</div>` : `${fmt(effHours)} س`
               )}</td>
-                            <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : '#0d9488;'}">${isRej ? '0.00 ج.م' : `${fmt(totalShiftHours * bRate)} ج.م`}</td>
+                            <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : '#0d9488;'}">${isRej ? '0.00 ج.م' : `${fmt(rowEarningsAmt)} ج.م${fixedRowMeta.hoursDeficitDeduction > 0 ? `<div style="font-size:7.5px;color:#dc2626;">-${fmt(fixedRowMeta.hoursDeficitDeduction)} ج.م (نقص ساعات)</div>` : ''}${fixedRowMeta.strictTimeDeduction > 0 ? `<div style="font-size:7.5px;color:#b45309;">-${fmt(fixedRowMeta.strictTimeDeduction)} ج.م (التزام صارم)</div>` : ''}`}</td>
                           </tr>
                         `;
-          }).join('')}
+            }).join('');
+          })()}
                     </tbody>
                     <tfoot>
                       <tr style="background: #e2e8f0; font-weight: 800; font-size: 9.5px;">
@@ -1944,7 +1994,7 @@ export function generateOfficialPayslipHTML({
         <div style="margin-bottom: 8px; page-break-inside: avoid;">
           <div style="font-weight: 800; color: #c2410c; font-size: 11px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center;">
             <span>⏱️ ثانياً: وقائع وجزاءات التأخير اللائحي (${latePenaltyItems.length} واقعة):</span>
-            <span style="font-size: 9.5px; color: #c2410c; font-weight: bold;">إجمالي الخصم: -${fmt(summary.lateDeduction || 0)} ج.م (${summary.lateDeductionMinutes || 0} دقيقة)</span>
+            <span style="font-size: 9.5px; color: #c2410c; font-weight: bold;">إجمالي الخصم اللائحي: -${fmt(tieredLateDisplay.amount)} ج.م (${tieredLateDisplay.minutes} دقيقة)</span>
           </div>
           <table style="width: 100%; border-collapse: collapse; font-size: 9.5px; text-align: center;">
             <thead>
@@ -2099,7 +2149,10 @@ export function generateOfficialPayslipHTML({
           <div>الإضافي: <strong>+${fmt(summary.overtimeEarnings || 0)} ج.م</strong></div>
           <div>البدلات: <strong>+${fmt(totalAllowances)} ج.م</strong></div>
           <div>المكافآت: <strong>+${fmt(totalBonus)} ج.م</strong></div>
-          <div>تأخيرات: <strong>-${fmt(summary.lateDeduction || 0)} ج.م</strong></div>
+          ${fixedDisplay.isFixedSalary && summary.fixedStrictTimeDeduction > 0 ? `
+            <div>التزام صارم: <strong>-${fmt(summary.fixedStrictTimeDeduction)} ج.م</strong></div>
+            ${tieredLateDisplay.amount > 0 ? `<div>تأخيرات لائحية: <strong>-${fmt(tieredLateDisplay.amount)} ج.م</strong></div>` : ''}
+          ` : `<div>تأخيرات: <strong>-${fmt(summary.lateDeduction || 0)} ج.م</strong></div>`}
           <div>غيابات: <strong>-${fmt(summary.absenceDeduction || 0)} ج.م</strong></div>
           ${summary.unpaidLeaveDeduction > 0 ? `<div>بدون أجر: <strong>-${fmt(summary.unpaidLeaveDeduction)} ج.م</strong></div>` : ''}
           ${summary.fixedHoursDeficitDeduction > 0 ? `<div>عجز ساعات: <strong>-${fmt(summary.fixedHoursDeficitDeduction)} ج.م</strong></div>` : ''}

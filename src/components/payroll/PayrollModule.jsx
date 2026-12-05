@@ -17,7 +17,8 @@ import { apiFetchPayrollSummary, apiSavePayrollSnapshot, apiUnfreezePayrollSnaps
 import {
   FIXED_HOURS_DEFICIT_REJECTION_TEXT,
   getWageModeDisplayMeta,
-  buildFixedPayslipDisplayData
+  buildFixedPayslipDisplayData,
+  resolveTieredLateDisplayTotals
 } from '../../utils/fixedPayslipViewModel';
 
 /**
@@ -1651,6 +1652,7 @@ function PayrollModule({
         const totalDed = empSum.totalDeduction || 0;
         const fixedDisplay = buildFixedPayslipDisplayData(empSum, selectedEmpTimeline, selectedEmpModal);
         const modalWageMeta = fixedDisplay.wageMeta;
+        const tieredLateDisplay = resolveTieredLateDisplayTotals(empSum, selectedEmpLateIncidents);
 
         return (
           <div className="modal-backdrop">
@@ -1832,14 +1834,14 @@ function PayrollModule({
                   </div>
                 )}
 
-                {((fixedDisplay.isFixedSalary ? empSum.tieredLateDeduction : empSum.lateDeduction) > 0) && (
+                {((fixedDisplay.isFixedSalary ? tieredLateDisplay.amount : empSum.lateDeduction) > 0) && (
                   <div style={{ background: '#fff7ed', padding: '14px', borderRadius: '10px', border: '1px solid #fed7aa' }}>
                     <span style={{ fontSize: '12px', color: '#c2410c' }}>⏱️ خصومات التأخير اللائحي</span>
                     <h4 style={{ margin: '4px 0 0 0', color: '#ea580c' }}>
-                      -{fmt(fixedDisplay.isFixedSalary ? empSum.tieredLateDeduction : empSum.lateDeduction)} ج.م
+                      -{fmt(tieredLateDisplay.amount)} ج.م
                     </h4>
                     <div style={{ fontSize: '11px', color: '#9a3412', marginTop: '2px' }}>
-                      خصم {empSum.lateDeductionMinutes} دقيقة ({empSum.lateIncidentsCount} واقعة تأخير)
+                      خصم {tieredLateDisplay.minutes} دقيقة ({empSum.lateIncidentsCount} واقعة تأخير)
                     </div>
                   </div>
                 )}
@@ -2521,7 +2523,7 @@ function PayrollModule({
                         <span>⏱️</span> جدول وقائع وأيام التأخير والخصم اليومي المعتمد ({empLateIncidents.length} واقعة تأخير)
                       </h4>
                       <span style={{ fontSize: '12px', fontWeight: 'bold', color: 'var(--accent)' }}>
-                        إجمالي خصم التأخيرات: {fmt(empSum.lateDeduction)} ج.م ({empSum.lateDeductionMinutes} دقيقة)
+                        إجمالي خصم التأخيرات اللائحية: {fmt(tieredLateDisplay.amount)} ج.م ({tieredLateDisplay.minutes} دقيقة)
                       </span>
                     </div>
 

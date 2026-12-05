@@ -200,6 +200,7 @@ export function buildFixedPayslipDisplayData(summary = {}, timeline = null, emp 
       fixedLogicType: null,
       enableLatePenaltyPolicy: false,
       summaryMetrics,
+      dailyRowByDate: {},
       rejectedDeficitRows: [],
       pendingDeficitRows: [],
       logic2DeficitRows: [],
@@ -438,6 +439,7 @@ export function buildFixedPayslipDisplayData(summary = {}, timeline = null, emp 
     fixedLogicType: wageMeta.fixedLogicType,
     enableLatePenaltyPolicy: Boolean(safeSummary.enableLatePenaltyPolicy),
     summaryMetrics,
+    dailyRowByDate: fixedDailyBreakdown,
     rejectedDeficitRows,
     pendingDeficitRows,
     logic2DeficitRows,
@@ -445,6 +447,116 @@ export function buildFixedPayslipDisplayData(summary = {}, timeline = null, emp 
     unpaidLeaveRows,
     absenceRows,
     fixedDeductionItems
+  };
+}
+
+/**
+ * استخراج إجماليات لائحة التأخير التراكمية بمعزل عن دقائق/خصم الالتزام الصارم (المنطق 3)
+ * لمنع ازدواجية الاحتساب في ترويسة جدول اللائحة وبطاقة الـ KPI
+ */
+export function resolveTieredLateDisplayTotals(summary = {}, latePenaltyItems = []) {
+  const safeSummary = summary || {};
+  const isFixed = safeSummary.wageMode === 'fixed_salary' || safeSummary.wageMode === 'mixed';
+  const items = Array.isArray(latePenaltyItems) ? latePenaltyItems : [];
+
+  if (!isFixed) {
+    return {
+      amount: round2(safeSummary.lateDeduction || 0),
+      minutes: Number(safeSummary.lateDeductionMinutes || 0) || 0
+    };
+  }
+
+  const itemsMinutes = items.reduce((acc, inc) => acc + (parseFloat(inc?.deductionMinutes) || 0), 0);
+  const itemsAmount = round2(items.reduce((acc, inc) => acc + (parseFloat(inc?.amount ?? inc?.calculatedPenalty ?? inc?.penaltyAmount) || 0), 0));
+
+  const strictMins = (Number(safeSummary.fixedStrictLateMinutes) || 0) + (Number(safeSummary.fixedStrictEarlyMinutes) || 0);
+  const derivedTieredMins = Math.max(0, (Number(safeSummary.lateDeductionMinutes) || 0) - strictMins);
+
+  const amount = safeSummary.tieredLateDeduction !== undefined
+    ? round2(safeSummary.tieredLateDeduction)
+    : itemsAmount;
+  const minutes = items.length > 0 ? itemsMinutes : derivedTieredMins;
+
+  return { amount, minutes };
+}
+
+/**
+ * احتساب بيانات وشارات صف الوردية الواحد في جدول الفروع المتعددة لفرع يعمل بنظام الراتب الثابت
+ */
+export function resolveMultiBranchFixedShiftDisplay({
+  shift,
+  branchSummary = {},
+  fallbackDailyBreakdown = {},
+  isFirstShiftOnDate = true,
+  isRejectedPhoto = false,
+  isOtApproved = false,
+  otHours = 0,
+  otStatus = 'none',
+  branchHourlyRate = 0,
+  branchDailyRate = 0
+} = {}) {
+  const isFixedBranch = branchSummary?.wageMode === 'fixed_salary';
+  if (!isFixedBranch) {
+    return { isFixedBranch: false };
+  }
+
+  const cleanDate = String(shift?.date || '').slice(0, 10);
+  const bDailyMap = (branchSummary?.dailyBreakdownByDate && typeof branchSummary.dailyBreakdownByDate === 'object')
+    ? branchSummary.dailyBreakdownByDate
+    : (fallbackDailyBreakdown || {});
+  const fixedRow = bDailyMap[cleanDate] || null;
+  const logicType = branchSummary?.fixedLogicType || null;
+  const isFixedLogic1 = logicType === 'fixed_full';
+
+  let effOtHours = isFixedLogic1 ? 0 : (parseFloat(otHours) || 0);
+  let effIsOtApproved = isFixedLogic1 ? false : Boolean(isOtApproved);
+  let effOtStatus = isFixedLogic1 ? 'none' : otStatus;
+
+  if (!isFixedLogic1 && fixedRow && effOtHours === 0 && (fixedRow.approvedOtHours > 0 || fixedRow.pendingOtHours > 0)) {
+    if (fixedRow.approvedOtHours > 0) {
+      effOtHours = fixedRow.approvedOtHours;
+      effIsOtApproved = true;
+      effOtStatus = 'approved';
+    } else {
+      effOtHours = fixedRow.pendingOtHours;
+      effIsOtApproved = false;
+      effOtStatus = 'pending';
+    }
+  }
+
+  const dailyEarnedBase = (!isRejectedPhoto && isFirstShiftOnDate)
+    ? round2(fixedRow?.earnedBase ?? branchSummary?.dailyRate ?? branchDailyRate ?? 0)
+    : 0;
+  const otEarnings = (!isRejectedPhoto && effIsOtApproved && !isFixedLogic1)
+    ? round2(effOtHours * (parseFloat(branchHourlyRate) || 0))
+    : 0;
+  const shiftEarnings = round2(dailyEarnedBase + otEarnings);
+
+  const hoursDeficitStatus = isFirstShiftOnDate ? (fixedRow?.hoursDeficitStatus || 'none') : 'none';
+  const hoursDeficitReason = isFirstShiftOnDate ? (fixedRow?.hoursDeficitReason || null) : null;
+  const hoursDeficitDeduction = isFirstShiftOnDate ? round2(fixedRow?.hoursDeficitDeduction || 0) : 0;
+  const strictLateMinutes = isFirstShiftOnDate ? (Number(fixedRow?.strictLateMinutes) || 0) : 0;
+  const strictEarlyMinutes = isFirstShiftOnDate ? (Number(fixedRow?.strictEarlyMinutes) || 0) : 0;
+  const strictTimeDeduction = isFirstShiftOnDate ? round2(fixedRow?.strictTimeDeduction || 0) : 0;
+  const tieredLateDeduction = isFirstShiftOnDate ? round2(fixedRow?.tieredLateDeduction || 0) : 0;
+
+  return {
+    isFixedBranch: true,
+    logicType,
+    isFixedLogic1,
+    otHours: effOtHours,
+    isOtApproved: effIsOtApproved,
+    otStatus: effOtStatus,
+    dailyEarnedBase,
+    otEarnings,
+    shiftEarnings,
+    hoursDeficitStatus,
+    hoursDeficitReason,
+    hoursDeficitDeduction,
+    strictLateMinutes,
+    strictEarlyMinutes,
+    strictTimeDeduction,
+    tieredLateDeduction
   };
 }
 
