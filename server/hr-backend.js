@@ -87,6 +87,11 @@ import {
 } from './live-attendance-helpers.js';
 import { applyServerRequestDecisionSideEffects } from './request-decision-executor.js';
 import {
+  buildAuthoritativeEmployeeSnapshotPayroll,
+  filterEmployeeAdjustmentsForSnapshot,
+  filterEmployeeLateIncidentsForSnapshot
+} from './employee-payroll-snapshot.js';
+import {
   maxServerTimestampMs,
   getServerDecisionRevision,
   getServerDecisionTimestampMs,
@@ -3738,6 +3743,17 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       permissionPolicy: resolvedPermPolicy
     };
 
+    const myAdjustments = filterEmployeeAdjustmentsForSnapshot(settings, empId, empCode);
+    const myLateIncidents = filterEmployeeLateIncidentsForSnapshot(settings, empId, empCode);
+    const requestedMonth = req.query.month && /^\d{4}-\d{2}$/.test(String(req.query.month).trim().slice(0, 7))
+      ? String(req.query.month).trim().slice(0, 7)
+      : null;
+    const payrollSnapshot = buildAuthoritativeEmployeeSnapshotPayroll({
+      emp: enrichedUser,
+      settings,
+      monthStr: requestedMonth
+    });
+
     const responsePayload = {
       success: true,
       user: enrichedUser,
@@ -3752,6 +3768,8 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       permissionRequests: myPerms,
       rosters: myRosters,
       disciplinaryPenalties: myPenalties,
+      adjustments: myAdjustments,
+      lateIncidents: myLateIncidents,
       salaries: mySalaries,
       notifications: myNotifs,
       activeShifts: activeShift ? { [empId]: activeShift } : {},
@@ -3760,6 +3778,9 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
       orgSettings: enrichedOrgSettings,
       ipRestrictions: settings.ipRestrictions || {},
       bylaws: settings.bylaws || {},
+      authoritativePayrollMonth: payrollSnapshot.month,
+      authoritativePayrollSummary: payrollSnapshot.authoritativePayrollSummary,
+      authoritativeTimeline: payrollSnapshot.authoritativeTimeline,
       version: settings.version || 1,
       serverTime: new Date().toISOString()
     };
@@ -3771,6 +3792,60 @@ app.get(['/api/employee/dashboard-snapshot', '/employee/dashboard-snapshot'], as
   } catch (err) {
     console.error('[API GET /employee/dashboard-snapshot Error]:', err);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 💰 GET /api/employee/payroll-summary - ملخص مسير الراتب والخط الزمني المعتمد لدورة محددة
+// ══════════════════════════════════════════════════════════════════════════════
+app.get(['/api/employee/payroll-summary', '/employee/payroll-summary'], async (req, res) => {
+  try {
+    const clientAuth = verifyClientRequest(req);
+    if (!clientAuth.isAuthorized) {
+      return res.status(401).json({ success: false, error: 'Unauthorized client request' });
+    }
+
+    const rawCode = req.query.employeeCode || req.query.code || req.query.employeeId || req.query.id;
+    if (!rawCode) {
+      return res.status(400).json({ success: false, error: 'employeeCode is required' });
+    }
+
+    const rawMonth = req.query.month ? String(req.query.month).trim().slice(0, 7) : null;
+    if (rawMonth && !/^\d{4}-\d{2}$/.test(rawMonth)) {
+      return res.status(400).json({ success: false, error: 'Invalid month format (expected YYYY-MM)' });
+    }
+
+    const storageKey = resolveTenantStorageKey(req, req.query.key);
+    const settings = await getSettingsFromStorage(storageKey);
+    if (!settings || typeof settings !== 'object') {
+      return res.status(500).json({ success: false, error: 'System state unavailable' });
+    }
+
+    const cleanCode = String(rawCode).trim();
+    const employees = Array.isArray(settings.employees) ? settings.employees : [];
+    const emp = employees.find((e) =>
+      e && (String(e.code).trim() === cleanCode || String(e.id).trim() === cleanCode || String(e.username).trim() === cleanCode)
+    );
+    if (!emp) {
+      return res.status(404).json({ success: false, error: 'Employee not found' });
+    }
+
+    const payrollSnapshot = buildAuthoritativeEmployeeSnapshotPayroll({
+      emp,
+      settings,
+      monthStr: rawMonth
+    });
+
+    return res.json({
+      success: true,
+      month: payrollSnapshot.month,
+      cycleRange: payrollSnapshot.cycleRange,
+      authoritativePayrollSummary: payrollSnapshot.authoritativePayrollSummary,
+      authoritativeTimeline: payrollSnapshot.authoritativeTimeline
+    });
+  } catch (err) {
+    console.error('[API GET /employee/payroll-summary Error]:', err);
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 

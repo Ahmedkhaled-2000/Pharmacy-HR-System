@@ -42,6 +42,17 @@ class SalarySlipModel {
   final bool isPaid;
   final String? payoutDate;
   final List<BranchSalaryShare> branchShares;
+  final String wageMode;
+  final String? fixedLogicType;
+  final double dailyRate;
+  final double unpaidLeaveDeduction;
+  final double absenceDeduction;
+  final double fixedHoursDeficitDeduction;
+  final double fixedStrictTimeDeduction;
+  final double tieredLateDeduction;
+  final int hoursDeficitDaysCount;
+  final String? deficitMessage;
+  final int accomplishedWorkDaysCount;
 
   const SalarySlipModel({
     required this.id,
@@ -59,6 +70,17 @@ class SalarySlipModel {
     this.isPaid = false,
     this.payoutDate,
     this.branchShares = const [],
+    this.wageMode = 'monthly_hourly',
+    this.fixedLogicType,
+    this.dailyRate = 0.0,
+    this.unpaidLeaveDeduction = 0.0,
+    this.absenceDeduction = 0.0,
+    this.fixedHoursDeficitDeduction = 0.0,
+    this.fixedStrictTimeDeduction = 0.0,
+    this.tieredLateDeduction = 0.0,
+    this.hoursDeficitDaysCount = 0,
+    this.deficitMessage,
+    this.accomplishedWorkDaysCount = 0,
   });
 
   Map<String, dynamic> toJson() => {
@@ -77,6 +99,17 @@ class SalarySlipModel {
     'isPaid': isPaid,
     'payoutDate': payoutDate,
     'branchShares': branchShares.map((s) => s.toJson()).toList(),
+    'wageMode': wageMode,
+    'fixedLogicType': fixedLogicType,
+    'dailyRate': dailyRate,
+    'unpaidLeaveDeduction': unpaidLeaveDeduction,
+    'absenceDeduction': absenceDeduction,
+    'fixedHoursDeficitDeduction': fixedHoursDeficitDeduction,
+    'fixedStrictTimeDeduction': fixedStrictTimeDeduction,
+    'tieredLateDeduction': tieredLateDeduction,
+    'hoursDeficitDaysCount': hoursDeficitDaysCount,
+    'deficitMessage': deficitMessage,
+    'accomplishedWorkDaysCount': accomplishedWorkDaysCount,
   };
 
   factory SalarySlipModel.fromJson(Map<String, dynamic> json) => SalarySlipModel(
@@ -98,6 +131,17 @@ class SalarySlipModel {
             ?.map((e) => BranchSalaryShare.fromJson(e as Map<String, dynamic>))
             .toList() ??
         const [],
+    wageMode: json['wageMode'] as String? ?? 'monthly_hourly',
+    fixedLogicType: json['fixedLogicType'] as String?,
+    dailyRate: (json['dailyRate'] as num?)?.toDouble() ?? 0.0,
+    unpaidLeaveDeduction: (json['unpaidLeaveDeduction'] as num?)?.toDouble() ?? 0.0,
+    absenceDeduction: (json['absenceDeduction'] as num?)?.toDouble() ?? 0.0,
+    fixedHoursDeficitDeduction: (json['fixedHoursDeficitDeduction'] as num?)?.toDouble() ?? 0.0,
+    fixedStrictTimeDeduction: (json['fixedStrictTimeDeduction'] as num?)?.toDouble() ?? 0.0,
+    tieredLateDeduction: (json['tieredLateDeduction'] as num?)?.toDouble() ?? 0.0,
+    hoursDeficitDaysCount: (json['hoursDeficitDaysCount'] as num?)?.toInt() ?? 0,
+    deficitMessage: json['deficitMessage'] as String?,
+    accomplishedWorkDaysCount: (json['accomplishedWorkDaysCount'] as num?)?.toInt() ?? 0,
   );
 }
 

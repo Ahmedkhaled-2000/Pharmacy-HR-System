@@ -57,6 +57,9 @@ class EmployeeDataSnapshot {
   final PayrollCycleRange? activePayrollCycle;
   final Map<String, dynamic> allActiveShifts;
   final List<dynamic> allShifts;
+  final String? authoritativePayrollMonth;
+  final Map<String, dynamic>? authoritativePayrollSummary;
+  final Map<String, dynamic>? authoritativeTimeline;
 
   EmployeeDataSnapshot copyWith({
     UserModel? user,
@@ -98,6 +101,9 @@ class EmployeeDataSnapshot {
     PayrollCycleRange? activePayrollCycle,
     Map<String, dynamic>? allActiveShifts,
     List<dynamic>? allShifts,
+    String? authoritativePayrollMonth,
+    Map<String, dynamic>? authoritativePayrollSummary,
+    Map<String, dynamic>? authoritativeTimeline,
   }) {
     return EmployeeDataSnapshot(
       user: user ?? this.user,
@@ -150,6 +156,12 @@ class EmployeeDataSnapshot {
       activePayrollCycle: activePayrollCycle ?? this.activePayrollCycle,
       allActiveShifts: allActiveShifts ?? this.allActiveShifts,
       allShifts: allShifts ?? this.allShifts,
+      authoritativePayrollMonth:
+          authoritativePayrollMonth ?? this.authoritativePayrollMonth,
+      authoritativePayrollSummary:
+          authoritativePayrollSummary ?? this.authoritativePayrollSummary,
+      authoritativeTimeline:
+          authoritativeTimeline ?? this.authoritativeTimeline,
     );
   }
 
@@ -298,6 +310,9 @@ class EmployeeDataSnapshot {
     this.activePayrollCycle,
     this.allActiveShifts = const {},
     this.allShifts = const [],
+    this.authoritativePayrollMonth,
+    this.authoritativePayrollSummary,
+    this.authoritativeTimeline,
   });
 }
 
@@ -459,6 +474,37 @@ class EmployeeRepository {
     } catch (e) {
       debugPrint('[EmployeeRepo] preloadFaceDescriptors note: $e');
     }
+  }
+
+  /// 💰 جلب ملخص مسير الراتب والخط الزمني المعتمد لدورة مالية محددة من السيرفر
+  Future<Map<String, dynamic>?> fetchEmployeePayrollSummary(
+    String employeeCode,
+    String month,
+  ) async {
+    final cleanCode = employeeCode.trim();
+    final cleanMonth = month.trim();
+    if (cleanCode.isEmpty || cleanMonth.isEmpty) return null;
+    if (!NetworkConnectivityService.instance.isOnline) return null;
+    try {
+      final res = await _apiClient
+          .get(
+            '/employee/payroll-summary',
+            queryParameters: {
+              'employeeCode': cleanCode,
+              'month': cleanMonth,
+            },
+          )
+          .timeout(const Duration(milliseconds: 5000));
+      if (res.statusCode == 200 && res.data is Map) {
+        final body = Map<String, dynamic>.from(res.data as Map);
+        if (body['success'] == true) {
+          return body;
+        }
+      }
+    } catch (e) {
+      debugPrint('[EmployeeRepo] fetchEmployeePayrollSummary note: $e');
+    }
+    return null;
   }
 
   /// جلب البيانات الحقيقية الكاملة للموظف من السيرفر المباشر
@@ -1103,19 +1149,66 @@ class EmployeeRepository {
         empJson['drivePhotoUrl']?.toString() ??
         empJson['avatar']?.toString() ??
         empJson['image']?.toString();
-    final parsedMonthlySalary =
+    final String parsedWageMode =
+        empJson['wageMode']?.toString().trim() == 'fixed_salary'
+            ? 'fixed_salary'
+            : 'monthly_hourly';
+    final Map<String, dynamic>? parsedFixedSalaryConfig =
+        empJson['fixedSalaryConfig'] is Map
+            ? Map<String, dynamic>.from(empJson['fixedSalaryConfig'] as Map)
+            : null;
+    final List<Map<String, dynamic>> parsedWageHistory = [];
+    if (empJson['wageHistory'] is List) {
+      for (final wh in (empJson['wageHistory'] as List)) {
+        if (wh is Map) parsedWageHistory.add(Map<String, dynamic>.from(wh));
+      }
+    }
+
+    final cfgBaseSal = parsedFixedSalaryConfig != null
+        ? double.tryParse(
+            parsedFixedSalaryConfig['monthlyBaseSalary']?.toString() ?? '',
+          )
+        : null;
+    final rawEmpSal =
         double.tryParse(
           empJson['monthlySalary']?.toString() ??
               empJson['salary']?.toString() ??
-              '0',
+              empJson['baseSalary']?.toString() ??
+              '',
+        );
+    final double parsedMonthlySalary = parsedWageMode == 'fixed_salary'
+        ? ((cfgBaseSal != null && cfgBaseSal > 0)
+            ? cfgBaseSal
+            : (rawEmpSal ?? 0.0))
+        : (rawEmpSal ?? 5200.0);
+    final double parsedWorkHours =
+        double.tryParse(
+          parsedFixedSalaryConfig?['workHoursPerDay']?.toString() ??
+              empJson['workHoursPerDay']?.toString() ??
+              empJson['workHours']?.toString() ??
+              '8',
         ) ??
-        5200.0;
+        8.0;
+    final double parsedWorkDays =
+        double.tryParse(
+          parsedFixedSalaryConfig?['workDaysPerMonth']?.toString() ??
+              empJson['workDaysPerMonth']?.toString() ??
+              empJson['workDays']?.toString() ??
+              '26',
+        ) ??
+        26.0;
     final parsedHourlyRate =
-        double.tryParse(empJson['hourlyRate']?.toString() ?? '0') ??
-        (parsedMonthlySalary > 0 ? parsedMonthlySalary / 208.0 : 25.0);
+        double.tryParse(empJson['hourlyRate']?.toString() ?? '') ??
+        (parsedMonthlySalary > 0
+            ? (parsedWageMode == 'fixed_salary'
+                ? ((parsedMonthlySalary / parsedWorkDays) / parsedWorkHours)
+                : (parsedMonthlySalary / 208.0))
+            : 25.0);
     final parsedDayRate =
-        double.tryParse(empJson['dayRate']?.toString() ?? '0') ??
-        (parsedMonthlySalary > 0 ? parsedMonthlySalary / 26.0 : 200.0);
+        double.tryParse(empJson['dayRate']?.toString() ?? '') ??
+        (parsedMonthlySalary > 0
+            ? (parsedMonthlySalary / parsedWorkDays)
+            : 200.0);
     final parsedMgmtAllowance =
         double.tryParse(
           empJson['managementAllowance']?.toString() ??
@@ -1218,6 +1311,10 @@ class EmployeeRepository {
       outstockRole: resolvedOutstockRole,
       unifiedAccess: resolvedUnifiedAccess,
       isOwner: resolvedIsOwner,
+      wageMode: parsedWageMode,
+      fixedSalaryConfig: parsedFixedSalaryConfig,
+      wageHistory: parsedWageHistory,
+      rawBranchesDetails: normalizedBdList,
       hasFaceDescriptor:
           empJson['has_face_descriptor'] == true ||
           empJson['hasFaceDescriptor'] == true ||
@@ -2388,6 +2485,19 @@ class EmployeeRepository {
       activePayrollCycle: cycleRange,
       allActiveShifts: rawActiveShifts,
       allShifts: rawShifts,
+      authoritativePayrollMonth:
+          val['authoritativePayrollMonth']?.toString() ??
+          (val['authoritativePayrollSummary'] is Map
+              ? val['authoritativePayrollSummary']['month']?.toString()
+              : null),
+      authoritativePayrollSummary: val['authoritativePayrollSummary'] is Map
+          ? Map<String, dynamic>.from(
+              val['authoritativePayrollSummary'] as Map,
+            )
+          : null,
+      authoritativeTimeline: val['authoritativeTimeline'] is Map
+          ? Map<String, dynamic>.from(val['authoritativeTimeline'] as Map)
+          : null,
     );
   }
 

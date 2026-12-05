@@ -29,6 +29,10 @@ class UserModel {
   final String? outstockRole;
   final Map<String, dynamic>? unifiedAccess;
   final bool isOwner;
+  final String wageMode;
+  final Map<String, dynamic>? fixedSalaryConfig;
+  final List<Map<String, dynamic>> wageHistory;
+  final List<Map<String, dynamic>> rawBranchesDetails;
 
   bool get isAdmin =>
       isOwner ||
@@ -364,34 +368,63 @@ class UserModel {
     this.outstockRole,
     this.unifiedAccess,
     this.isOwner = false,
+    this.wageMode = 'monthly_hourly',
+    this.fixedSalaryConfig,
+    this.wageHistory = const [],
+    this.rawBranchesDetails = const [],
   });
 
   factory UserModel.fromMap(Map<String, dynamic> map) {
-    final rawBranches = map['branches'] ?? map['branchesDetails'];
+    final String parsedWageMode =
+        map['wageMode']?.toString().trim() == 'fixed_salary'
+            ? 'fixed_salary'
+            : 'monthly_hourly';
+    final Map<String, dynamic>? parsedFixedSalaryConfig =
+        map['fixedSalaryConfig'] is Map
+            ? Map<String, dynamic>.from(map['fixedSalaryConfig'] as Map)
+            : null;
+    final List<Map<String, dynamic>> parsedWageHistory = [];
+    if (map['wageHistory'] is List) {
+      for (final item in (map['wageHistory'] as List)) {
+        if (item is Map) {
+          parsedWageHistory.add(Map<String, dynamic>.from(item));
+        }
+      }
+    }
+
+    final rawBranches = map['branchesDetails'] ?? map['branches'];
     final List<BranchModel> parsedBranches = [];
+    final List<Map<String, dynamic>> parsedBranchesDetails = [];
     double multiBranchSalarySum = 0.0;
 
     void processBranchItem(dynamic b) {
-      if (b is Map<String, dynamic>) {
-        final bm = BranchModel.fromMap(b);
-        if (bm.id.isNotEmpty && !parsedBranches.any((x) => x.id == bm.id)) {
-          parsedBranches.add(bm);
-        }
-        final rawB = double.tryParse(b['salary']?.toString() ?? '0') ?? 0.0;
-        final h =
-            double.tryParse(b['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
-        final monthlyB = (rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB;
-        multiBranchSalarySum += monthlyB;
-      } else if (b is Map) {
+      if (b is Map) {
         final m = Map<String, dynamic>.from(b);
+        parsedBranchesDetails.add(m);
         final bm = BranchModel.fromMap(m);
         if (bm.id.isNotEmpty && !parsedBranches.any((x) => x.id == bm.id)) {
           parsedBranches.add(bm);
         }
-        final rawB = double.tryParse(m['salary']?.toString() ?? '0') ?? 0.0;
-        final h =
-            double.tryParse(m['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
-        final monthlyB = (rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB;
+        final bWageMode = m['wageMode']?.toString().trim() ?? parsedWageMode;
+        final bFixedCfg = m['fixedSalaryConfig'] is Map
+            ? Map<String, dynamic>.from(m['fixedSalaryConfig'] as Map)
+            : null;
+        final bCfgSal = bFixedCfg != null
+            ? double.tryParse(bFixedCfg['monthlyBaseSalary']?.toString() ?? '')
+            : null;
+        final rawB = (bWageMode == 'fixed_salary' && bCfgSal != null && bCfgSal > 0)
+            ? bCfgSal
+            : (double.tryParse(m['salary']?.toString() ?? '0') ?? 0.0);
+        final h = double.tryParse(
+              bFixedCfg?['workHoursPerDay']?.toString() ??
+                  m['workHoursPerDay']?.toString() ??
+                  m['workHours']?.toString() ??
+                  '8',
+            ) ??
+            8.0;
+        final monthlyB = bWageMode == 'fixed_salary'
+            ? rawB
+            : ((rawB >= 150.0 && rawB < 2000.0) ? (rawB * h) : rawB);
         multiBranchSalarySum += monthlyB;
       } else if (b is String && b.trim().isNotEmpty) {
         final cleanId = b.trim();
@@ -429,20 +462,32 @@ class UserModel {
         ? multiBranchSalarySum
         : 0.0;
     if (finalMonthlySalary == 0.0) {
-      final rawS =
-          double.tryParse(
-            map['monthlySalary']?.toString() ??
-                map['salary']?.toString() ??
-                map['basicSalary']?.toString() ??
-                map['baseSalary']?.toString() ??
-                '0',
+      final cfgSal = parsedFixedSalaryConfig != null
+          ? double.tryParse(
+              parsedFixedSalaryConfig['monthlyBaseSalary']?.toString() ?? '',
+            )
+          : null;
+      final rawS = (parsedWageMode == 'fixed_salary' && cfgSal != null && cfgSal > 0)
+          ? cfgSal
+          : (double.tryParse(
+                map['monthlySalary']?.toString() ??
+                    map['salary']?.toString() ??
+                    map['basicSalary']?.toString() ??
+                    map['baseSalary']?.toString() ??
+                    '0',
+              ) ??
+              0.0);
+      final h = double.tryParse(
+            parsedFixedSalaryConfig?['workHoursPerDay']?.toString() ??
+                map['workHoursPerDay']?.toString() ??
+                '8',
           ) ??
-          0.0;
-      final h =
-          double.tryParse(map['workHoursPerDay']?.toString() ?? '8') ?? 8.0;
-      finalMonthlySalary = (rawS >= 150.0 && rawS < 2000.0) ? (rawS * h) : rawS;
+          8.0;
+      finalMonthlySalary = parsedWageMode == 'fixed_salary'
+          ? rawS
+          : ((rawS >= 150.0 && rawS < 2000.0) ? (rawS * h) : rawS);
     }
-    if (finalMonthlySalary == 0.0) {
+    if (finalMonthlySalary == 0.0 && parsedWageMode != 'fixed_salary') {
       finalMonthlySalary = 5200.0;
     }
 
@@ -583,12 +628,18 @@ class UserModel {
           map['role'] == 'owner' ||
           map['username'] == 'saif' ||
           map['code'] == 'saif',
+      wageMode: parsedWageMode,
+      fixedSalaryConfig: parsedFixedSalaryConfig,
+      wageHistory: parsedWageHistory,
+      rawBranchesDetails: parsedBranchesDetails,
     );
   }
 
   /// تفاصيل الفروع بصيغة Map لخدمة محرك الرواتب والطباعة
   List<Map<String, dynamic>> get branchesDetails =>
-      branches.map((b) => b.toMap()).toList();
+      rawBranchesDetails.isNotEmpty
+          ? rawBranchesDetails
+          : branches.map((b) => b.toMap()).toList();
 
   /// رابط الصورة الكامل والمباشر (مع دعم الروابط النسبية للسيرفر وروابط Base64)
   String? get fullPhotoUrl {
@@ -607,9 +658,11 @@ class UserModel {
 
   /// إجمالي الحزمة المالية المعتمدة للراتب (الأساسي + البدلات الثابتة والإدارية)
   double get totalPackageSalary {
-    final base = (monthlySalary >= 150.0 && monthlySalary < 2000.0)
-        ? (monthlySalary * 8.0)
-        : monthlySalary;
+    final base = wageMode == 'fixed_salary'
+        ? monthlySalary
+        : ((monthlySalary >= 150.0 && monthlySalary < 2000.0)
+            ? (monthlySalary * 8.0)
+            : monthlySalary);
     final total =
         base +
         managementAllowance +
@@ -621,6 +674,7 @@ class UserModel {
 
   /// الراتب الشهري الأساسي المعتمد بدون بدلات (محسوب من ساعات اليوم)
   double get effectiveBaseMonthlySalary {
+    if (wageMode == 'fixed_salary') return monthlySalary;
     if (monthlySalary >= 2000.0) return monthlySalary;
     if (monthlySalary >= 150.0) return monthlySalary * 8.0;
     if (hourlyRate > 0) return hourlyRate * 8.0 * 26.0;
@@ -653,6 +707,10 @@ class UserModel {
     String? outstockRole,
     Map<String, dynamic>? unifiedAccess,
     bool? isOwner,
+    String? wageMode,
+    Map<String, dynamic>? fixedSalaryConfig,
+    List<Map<String, dynamic>>? wageHistory,
+    List<Map<String, dynamic>>? rawBranchesDetails,
   }) {
     return UserModel(
       id: id ?? this.id,
@@ -681,6 +739,10 @@ class UserModel {
       outstockRole: outstockRole ?? this.outstockRole,
       unifiedAccess: unifiedAccess ?? this.unifiedAccess,
       isOwner: isOwner ?? this.isOwner,
+      wageMode: wageMode ?? this.wageMode,
+      fixedSalaryConfig: fixedSalaryConfig ?? this.fixedSalaryConfig,
+      wageHistory: wageHistory ?? this.wageHistory,
+      rawBranchesDetails: rawBranchesDetails ?? this.rawBranchesDetails,
     );
   }
 
@@ -707,6 +769,10 @@ class UserModel {
             },
           )
           .toList(),
+      'branchesDetails': branchesDetails,
+      'wageMode': wageMode,
+      'fixedSalaryConfig': fixedSalaryConfig,
+      'wageHistory': wageHistory,
       'annualLeaveBalance': annualLeaveBalance,
       'hourlyRate': hourlyRate,
       'dayRate': dayRate,

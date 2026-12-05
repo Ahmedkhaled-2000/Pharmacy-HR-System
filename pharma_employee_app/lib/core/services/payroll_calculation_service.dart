@@ -57,6 +57,19 @@ class CalculatedPayrollResult {
   final List<BranchRateResult> branchRates;
   final List<AttendanceRecord> processedRecords;
   final Map<String, dynamic> rawShiftExtras;
+  final String wageMode;
+  final String? fixedLogicType;
+  final double dailyRate;
+  final double monthlySalary;
+  final double unpaidLeaveDeduction;
+  final double absenceDeduction;
+  final double fixedHoursDeficitDeduction;
+  final double fixedStrictTimeDeduction;
+  final double tieredLateDeduction;
+  final int hoursDeficitDaysCount;
+  final String? deficitMessage;
+  final int accomplishedWorkDaysCount;
+  final bool completedCycle;
 
   const CalculatedPayrollResult({
     required this.totalRegularHours,
@@ -74,6 +87,19 @@ class CalculatedPayrollResult {
     required this.branchRates,
     required this.processedRecords,
     required this.rawShiftExtras,
+    this.wageMode = 'monthly_hourly',
+    this.fixedLogicType,
+    this.dailyRate = 0.0,
+    this.monthlySalary = 0.0,
+    this.unpaidLeaveDeduction = 0.0,
+    this.absenceDeduction = 0.0,
+    this.fixedHoursDeficitDeduction = 0.0,
+    this.fixedStrictTimeDeduction = 0.0,
+    this.tieredLateDeduction = 0.0,
+    this.hoursDeficitDaysCount = 0,
+    this.deficitMessage,
+    this.accomplishedWorkDaysCount = 0,
+    this.completedCycle = false,
   });
 }
 
@@ -89,6 +115,7 @@ class PayrollCalculationService {
     double workHoursPerDay = 8.0,
     double workDaysPerMonth = 26.0,
     double breakHours = 0.0,
+    String wageMode = 'monthly_hourly',
   }) {
     final rawSalary = salaryInput;
     final hours = workHoursPerDay > 0 ? workHoursPerDay : 8.0;
@@ -104,6 +131,22 @@ class PayrollCalculationService {
         'monthlySalary': 0.0,
         'dailyRate': 0.0,
         'hourlyRate': 0.0,
+        'netHours': netHours,
+        'workHoursPerDay': hours,
+        'workDaysPerMonth': days,
+      };
+    }
+
+    if (wageMode == 'fixed_salary') {
+      monthlySalary = double.parse(rawSalary.toStringAsFixed(2));
+      dailyRate = double.parse((monthlySalary / days).toStringAsFixed(2));
+      // الراتب الثابت يعتمد على إجمالي ساعات اليوم المقررة (بدون طرح البريك)
+      hourlyRate = double.parse((dailyRate / hours).toStringAsFixed(2));
+      return {
+        'monthlySalary': monthlySalary,
+        'dailyRate': dailyRate,
+        'hourlyRate': hourlyRate,
+        'minuteRate': hourlyRate / 60.0,
         'netHours': netHours,
         'workHoursPerDay': hours,
         'workDaysPerMonth': days,
@@ -140,6 +183,110 @@ class PayrollCalculationService {
     };
   }
 
+  /// 🏛️ ترجمة الملخص السلطوي القادم من الخادم مباشرة إلى CalculatedPayrollResult
+  static CalculatedPayrollResult fromAuthoritativeSummary(
+    Map<String, dynamic> summary,
+    UserModel? user,
+  ) {
+    double asDouble(dynamic v, [double fallback = 0.0]) =>
+        double.tryParse(v?.toString() ?? '') ?? fallback;
+    int asInt(dynamic v, [int fallback = 0]) =>
+        int.tryParse(v?.toString() ?? '') ?? fallback;
+
+    final wageMode = summary['wageMode']?.toString() ?? user?.wageMode ?? 'monthly_hourly';
+    final fixedLogicType = summary['fixedLogicType']?.toString();
+    final dailyRate = asDouble(summary['dailyRate']);
+    final monthlySalary = asDouble(summary['monthlySalary'] ?? summary['contractualMonthlySalary']);
+    final regularHours = asDouble(summary['regularHours'] ?? summary['hours']);
+    final approvedOt = asDouble(summary['approvedOvertimeHours'] ?? summary['overtimeHours']);
+    final pendingOt = asDouble(summary['pendingOvertimeHours']);
+    final payableHours = asDouble(summary['totalHours'], regularHours + approvedOt);
+    final baseEarnings = asDouble(summary['baseEarnings']);
+    final otEarnings = asDouble(summary['overtimeEarnings']);
+    final allowances = asDouble(summary['totalAllowances']);
+    final bonuses = asDouble(summary['totalBonus']);
+    final loanDed = asDouble(summary['loanDeduction'] ?? summary['loansDeduction']);
+    final totalDed = asDouble(summary['totalDeduction']);
+    final nonLoanPenalties = double.parse(
+      (totalDed - loanDed >= 0 ? (totalDed - loanDed) : 0.0).toStringAsFixed(2),
+    );
+    final grossSalary = double.parse(
+      (baseEarnings + otEarnings + allowances + bonuses).toStringAsFixed(2),
+    );
+    final netSalary = asDouble(
+      summary['netSalary'],
+      double.parse((grossSalary - totalDed).toStringAsFixed(2)),
+    );
+
+    final List<BranchRateResult> branchResults = [];
+    final rawPerBranch = summary['perBranch'];
+    if (rawPerBranch is Map) {
+      for (final entry in rawPerBranch.entries) {
+        if (entry.value is! Map) continue;
+        final b = Map<String, dynamic>.from(entry.value as Map);
+        final bId = b['branchId']?.toString() ?? entry.key.toString();
+        final bName = b['branchName']?.toString() ??
+            user?.branches
+                .where((x) => x.id == bId)
+                .map((x) => x.name)
+                .firstOrNull ??
+            bId;
+        final bHours = asDouble(b['actualWorkedHours'] ?? b['hours']);
+        final bApprOt = asDouble(b['approvedOtHours']);
+        branchResults.add(
+          BranchRateResult(
+            branchId: bId,
+            branchName: bName,
+            monthlySalaryInput: asDouble(b['monthlySalary']),
+            workHoursPerDay: asDouble(b['workHoursPerDay'], 8.0),
+            workDaysPerMonth: asDouble(b['workDaysPerMonth'], 26.0),
+            dailyRate: asDouble(b['dailyRate'], dailyRate),
+            hourlyRate: asDouble(b['hourlyRate'] ?? b['rate']),
+            calculatedMonthlySalary: asDouble(b['monthlySalary']),
+            workedHours: double.parse((bHours + bApprOt).toStringAsFixed(2)),
+            regularHours: bHours,
+            approvedOvertimeHours: bApprOt,
+            pendingOvertimeHours: asDouble(b['pendingOtHours']),
+            baseEarnings: asDouble(b['baseEarnings']),
+            overtimeEarnings: asDouble(b['otEarnings']),
+            shiftsCount: 0,
+          ),
+        );
+      }
+    }
+
+    return CalculatedPayrollResult(
+      totalRegularHours: regularHours,
+      totalApprovedOvertimeHours: approvedOt,
+      totalPendingOvertimeHours: pendingOt,
+      totalPayableHours: payableHours,
+      totalBaseEarnings: baseEarnings,
+      totalOvertimeEarnings: otEarnings,
+      totalAllowances: allowances,
+      totalBonuses: bonuses,
+      totalPenalties: nonLoanPenalties,
+      totalAdvances: loanDed,
+      grossSalary: grossSalary,
+      netSalary: netSalary,
+      branchRates: branchResults,
+      processedRecords: const [],
+      rawShiftExtras: const {},
+      wageMode: wageMode,
+      fixedLogicType: fixedLogicType,
+      dailyRate: dailyRate,
+      monthlySalary: monthlySalary,
+      unpaidLeaveDeduction: asDouble(summary['unpaidLeaveDeduction']),
+      absenceDeduction: asDouble(summary['absenceDeduction']),
+      fixedHoursDeficitDeduction: asDouble(summary['fixedHoursDeficitDeduction']),
+      fixedStrictTimeDeduction: asDouble(summary['fixedStrictTimeDeduction']),
+      tieredLateDeduction: asDouble(summary['tieredLateDeduction']),
+      hoursDeficitDaysCount: asInt(summary['hoursDeficitDaysCount']),
+      deficitMessage: summary['deficitMessage']?.toString(),
+      accomplishedWorkDaysCount: asInt(summary['accomplishedWorkDaysCount']),
+      completedCycle: summary['completedCycle'] == true,
+    );
+  }
+
   /// 🧮 احتساب مسير الرواتب المعتمد للموظف بكافة فروعه وسجلاته
   static CalculatedPayrollResult computePayroll({
     required UserModel? user,
@@ -169,6 +316,12 @@ class PayrollCalculationService {
       );
     }
 
+    final isFixedUser = user.wageMode == 'fixed_salary';
+    final fixedCfg = user.fixedSalaryConfig ?? const <String, dynamic>{};
+    final fixedLogicType = isFixedUser
+        ? (fixedCfg['logicType']?.toString() ?? 'fixed_full')
+        : null;
+
     // 1. تحديد فروع الموظف المصرح بها وحساب أسعار كل فرع
     final List<Map<String, dynamic>> branchDefinitions = [];
     if (user.branchesDetails.isNotEmpty) {
@@ -181,8 +334,10 @@ class PayrollCalculationService {
           'branchId': b.id,
           'branchName': b.name,
           'salary': user.monthlySalary,
-          'workHours': 8,
-          'workDays': 26,
+          'wageMode': user.wageMode,
+          'fixedSalaryConfig': user.fixedSalaryConfig,
+          'workHours': fixedCfg['workHoursPerDay'] ?? 8,
+          'workDays': fixedCfg['workDaysPerMonth'] ?? 26,
         });
       }
     } else {
@@ -190,8 +345,10 @@ class PayrollCalculationService {
         'branchId': user.branchId ?? 'main',
         'branchName': user.branchName ?? 'الفرع الرئيسي',
         'salary': user.monthlySalary,
-        'workHours': 8,
-        'workDays': 26,
+        'wageMode': user.wageMode,
+        'fixedSalaryConfig': user.fixedSalaryConfig,
+        'workHours': fixedCfg['workHoursPerDay'] ?? 8,
+        'workDays': fixedCfg['workDaysPerMonth'] ?? 26,
       });
     }
 
@@ -199,21 +356,44 @@ class PayrollCalculationService {
     final Map<String, Map<String, double>> branchRatesMap = {};
     for (final bd in branchDefinitions) {
       final bId = bd['branchId']?.toString() ?? '';
-      final sal = double.tryParse(bd['salary']?.toString() ?? '') ??
-          (user.monthlySalary > 0 ? user.monthlySalary : 650.0);
-      final hrs = double.tryParse(bd['workHours']?.toString() ??
-              bd['workHoursPerDay']?.toString() ??
-              '') ??
+      final bWageMode = bd['wageMode']?.toString() ?? user.wageMode;
+      final bFixedCfg = bd['fixedSalaryConfig'] is Map
+          ? Map<String, dynamic>.from(bd['fixedSalaryConfig'] as Map)
+          : fixedCfg;
+      final cfgSal = double.tryParse(
+        bFixedCfg['monthlyBaseSalary']?.toString() ?? '',
+      );
+      final sal = (bWageMode == 'fixed_salary' && cfgSal != null && cfgSal > 0)
+          ? cfgSal
+          : (double.tryParse(bd['salary']?.toString() ?? '') ??
+              (user.monthlySalary > 0 ? user.monthlySalary : 650.0));
+      final hrs = double.tryParse(
+            bFixedCfg['workHoursPerDay']?.toString() ??
+                bd['workHours']?.toString() ??
+                bd['workHoursPerDay']?.toString() ??
+                '',
+          ) ??
           8.0;
-      final dys = double.tryParse(bd['workDays']?.toString() ??
-              bd['workDaysPerMonth']?.toString() ??
-              '') ??
+      final dys = double.tryParse(
+            bFixedCfg['workDaysPerMonth']?.toString() ??
+                bd['workDays']?.toString() ??
+                bd['workDaysPerMonth']?.toString() ??
+                '',
+          ) ??
           26.0;
+      final brk = double.tryParse(
+            bFixedCfg['breakHoursPerDay']?.toString() ??
+                bd['breakHours']?.toString() ??
+                '',
+          ) ??
+          0.0;
 
       final calc = calculateRatesAndSalaries(
         salaryInput: sal,
         workHoursPerDay: hrs,
         workDaysPerMonth: dys,
+        breakHours: brk,
+        wageMode: bWageMode,
       );
       branchRatesMap[bId] = {
         ...calc,
@@ -283,9 +463,11 @@ class PayrollCalculationService {
     for (final bd in branchDefinitions) {
       final bId = bd['branchId']?.toString() ?? '';
       final bName = bd['branchName']?.toString() ?? bId;
+      final bWageMode = bd['wageMode']?.toString() ?? user.wageMode;
       final rates = branchRatesMap[bId] ??
           calculateRatesAndSalaries(
             salaryInput: user.monthlySalary > 0 ? user.monthlySalary : 650.0,
+            wageMode: bWageMode,
           );
 
       final bHourlyRate = rates['hourlyRate'] ?? 25.0;
@@ -306,9 +488,9 @@ class PayrollCalculationService {
         final extra = rawShiftExtras[r.id] as Map<String, dynamic>?;
         if (extra != null) {
           bRegH += (extra['regularHours'] as double? ?? 0.0);
-          if (extra['isOvertimeApproved'] == true) {
+          if (extra['isOvertimeApproved'] == true && fixedLogicType != 'fixed_full') {
             bApprOtH += (extra['overtimeHours'] as double? ?? 0.0);
-          } else {
+          } else if (fixedLogicType != 'fixed_full') {
             bPendOtH += (extra['pendingOvertimeHours'] as double? ?? 0.0);
           }
         } else {
@@ -321,8 +503,24 @@ class PayrollCalculationService {
       bApprOtH = double.parse(bApprOtH.toStringAsFixed(2));
       bPendOtH = double.parse(bPendOtH.toStringAsFixed(2));
 
-      final bBaseEarn = double.parse((bRegH * bHourlyRate).toStringAsFixed(2));
-      final bOtEarn = double.parse((bApprOtH * bHourlyRate).toStringAsFixed(2));
+      final double bBaseEarn;
+      if (bWageMode == 'fixed_salary') {
+        if (fixedLogicType == 'fixed_full') {
+          bBaseEarn = bCalcMonthly;
+        } else {
+          final distinctDays = bRecords.map((r) => r.date).toSet().length;
+          bBaseEarn = double.parse(
+            (distinctDays * bDailyRate)
+                .clamp(0.0, bCalcMonthly)
+                .toStringAsFixed(2),
+          );
+        }
+      } else {
+        bBaseEarn = double.parse((bRegH * bHourlyRate).toStringAsFixed(2));
+      }
+      final bOtEarn = (bWageMode == 'fixed_salary' && fixedLogicType == 'fixed_full')
+          ? 0.0
+          : double.parse((bApprOtH * bHourlyRate).toStringAsFixed(2));
 
       totalRegularHours += bRegH;
       totalApprovedOvertimeHours += bApprOtH;
@@ -426,6 +624,13 @@ class PayrollCalculationService {
       (grossSalary - totalPenalties - totalAdvances).toStringAsFixed(2),
     );
 
+    final primaryDailyRate = branchResults.isNotEmpty
+        ? branchResults.first.dailyRate
+        : 0.0;
+    final primaryCalcMonthly = branchResults.isNotEmpty
+        ? branchResults.first.calculatedMonthlySalary
+        : user.monthlySalary;
+
     return CalculatedPayrollResult(
       totalRegularHours: totalRegularHours,
       totalApprovedOvertimeHours: totalApprovedOvertimeHours,
@@ -442,6 +647,12 @@ class PayrollCalculationService {
       branchRates: branchResults,
       processedRecords: processedList,
       rawShiftExtras: rawShiftExtras,
+      wageMode: user.wageMode,
+      fixedLogicType: fixedLogicType,
+      dailyRate: primaryDailyRate,
+      monthlySalary: primaryCalcMonthly,
+      accomplishedWorkDaysCount:
+          isFixedUser ? records.map((r) => r.date).toSet().length : 0,
     );
   }
 }

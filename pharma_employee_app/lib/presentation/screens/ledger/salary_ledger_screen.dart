@@ -9,6 +9,7 @@ import '../../../data/models/attendance_model.dart';
 import '../../../data/models/salary_slip_model.dart';
 import '../../../data/models/request_models.dart';
 import '../../../data/models/user_model.dart';
+import '../../../data/repositories/employee_repository.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
 
@@ -21,12 +22,55 @@ class SalaryLedgerScreen extends ConsumerStatefulWidget {
 
 class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
   late String _selectedMonth;
+  final Map<String, Map<String, dynamic>> _cycleSummaryCache = {};
+  bool _isFetchingCycleSummary = false;
 
   @override
   void initState() {
     super.initState();
     final now = DateTime.now();
     _selectedMonth = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _loadCycleSummaryIfNeeded(String month, UserModel? user, EmployeeDataSnapshot? snapshot) async {
+    if (user == null || user.code.trim().isEmpty) return;
+    final snapMonth = snapshot?.authoritativePayrollMonth ??
+        snapshot?.authoritativePayrollSummary?['month']?.toString();
+    if (snapshot?.authoritativePayrollSummary != null && snapMonth == month) {
+      return;
+    }
+    if (_cycleSummaryCache.containsKey(month)) return;
+
+    setState(() => _isFetchingCycleSummary = true);
+    try {
+      final res = await ref
+          .read(employeeRepositoryProvider)
+          .fetchEmployeePayrollSummary(user.code, month);
+      if (mounted && res != null && res['authoritativePayrollSummary'] is Map) {
+        setState(() {
+          _cycleSummaryCache[month] = Map<String, dynamic>.from(
+            res['authoritativePayrollSummary'] as Map,
+          );
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isFetchingCycleSummary = false);
+      }
+    }
+  }
+
+  String _fixedLogicBadgeLabel(String wageMode, String? logicType) {
+    if (wageMode == 'mixed') return 'نظام مختلط (راتب ثابت + نظام الساعة)';
+    switch (logicType) {
+      case 'fixed_punch_day':
+        return 'راتب ثابت — المنطق 2 (أجر اليوم بالبصمة)';
+      case 'fixed_actual_strict':
+        return 'راتب ثابت — المنطق 3 (الساعات الفعلية والسماح)';
+      case 'fixed_full':
+      default:
+        return 'راتب ثابت — المنطق 1 (شامل بدون بصمة)';
+    }
   }
 
   void _showOfficialPayslipSheet({
@@ -226,7 +270,9 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       Padding(
                         padding: const EdgeInsets.all(8),
                         child: Text(
-                          'أجر الساعات الفعلية (${slip.workedHours} س × ${slip.hourlyRate.toStringAsFixed(1)} ج.م)',
+                          (slip.wageMode == 'fixed_salary' || slip.wageMode == 'mixed')
+                              ? 'الراتب الأساسي (${slip.accomplishedWorkDaysCount} يوم × ${slip.dailyRate.toStringAsFixed(1)} ج.م)'
+                              : 'أجر الساعات الفعلية (${slip.workedHours} س × ${slip.hourlyRate.toStringAsFixed(1)} ج.م)',
                           style: const TextStyle(fontSize: 11),
                         ),
                       ),
@@ -593,23 +639,55 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
       return acc + actualDed;
     });
 
-    // 5. 🏛️ استخدام محرك الرواتب الموحد المعتمد لنظام الصيدليات (100% تطابق مع الويب)
-    final payrollCalc = PayrollCalculationService.computePayroll(
-      user: user,
-      records: monthAttendanceRecords,
-      penalties: monthPenalties,
-      loans: activeLoans.map((l) => l.toJson()).toList(),
-      adjustments: cycleAdjustments,
-    );
+    // 5. 🏛️ تفضيل الملخص السلطوي المعتمد من السيرفر للدورة المختارة مع fallback آمن للمحرك المحلي
+    final String? snapAuthMonth = snapshot?.authoritativePayrollMonth ??
+        snapshot?.authoritativePayrollSummary?['month']?.toString();
+    final Map<String, dynamic>? authSummary =
+        (snapshot?.authoritativePayrollSummary != null &&
+                snapAuthMonth == _selectedMonth)
+            ? snapshot!.authoritativePayrollSummary
+            : _cycleSummaryCache[_selectedMonth];
 
+    final CalculatedPayrollResult payrollCalc = authSummary != null
+        ? PayrollCalculationService.fromAuthoritativeSummary(authSummary, user)
+        : PayrollCalculationService.computePayroll(
+            user: user,
+            records: monthAttendanceRecords,
+            penalties: monthPenalties,
+            loans: activeLoans.map((l) => l.toJson()).toList(),
+            adjustments: cycleAdjustments,
+          );
+
+    final bool isFixedMode =
+        payrollCalc.wageMode == 'fixed_salary' ||
+        payrollCalc.wageMode == 'mixed';
     final totalWorkedHours = payrollCalc.totalPayableHours;
     final baseEarnings = payrollCalc.totalBaseEarnings;
-    final grossSalary = double.parse(
-      (baseEarnings + totalAllowances).toStringAsFixed(2),
-    );
-    final netSalary = double.parse(
-      (grossSalary - totalPenalties - totalAdvances).toStringAsFixed(2),
-    );
+    final effectiveAllowances = authSummary != null
+        ? double.parse(
+            (payrollCalc.totalAllowances + payrollCalc.totalBonuses)
+                .toStringAsFixed(2),
+          )
+        : totalAllowances;
+    final effectiveBonuses = authSummary != null
+        ? payrollCalc.totalBonuses
+        : cycleBonuses;
+    final effectivePenalties = authSummary != null
+        ? payrollCalc.totalPenalties
+        : totalPenalties;
+    final effectiveAdvances = authSummary != null
+        ? payrollCalc.totalAdvances
+        : totalAdvances;
+    final grossSalary = authSummary != null
+        ? payrollCalc.grossSalary
+        : double.parse(
+            (baseEarnings + totalAllowances).toStringAsFixed(2),
+          );
+    final netSalary = authSummary != null
+        ? payrollCalc.netSalary
+        : double.parse(
+            (grossSalary - totalPenalties - totalAdvances).toStringAsFixed(2),
+          );
 
     // توزيع الساعات والمستحقات حسب الفروع المصرح بها وفق حسابات المحرك المعتمد
     final branchShares = payrollCalc.branchRates.map((br) {
@@ -623,7 +701,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
 
     final primaryHourlyRate = payrollCalc.branchRates.isNotEmpty
         ? payrollCalc.branchRates.first.hourlyRate
-        : 25.0;
+        : (authSummary != null
+            ? (double.tryParse(authSummary['hourlyRate']?.toString() ?? '') ??
+                25.0)
+            : 25.0);
 
     final realSlip = SalarySlipModel(
       id: 'sal-$_selectedMonth',
@@ -633,13 +714,24 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
       hourlyRate: primaryHourlyRate,
       workedHours: totalWorkedHours,
       targetHours: 208.0,
-      allowances: totalAllowances,
-      bonuses: cycleBonuses,
-      penalties: totalPenalties,
-      advances: totalAdvances,
+      allowances: effectiveAllowances,
+      bonuses: effectiveBonuses,
+      penalties: effectivePenalties,
+      advances: effectiveAdvances,
       netSalary: netSalary,
       isPaid: false,
       branchShares: branchShares,
+      wageMode: payrollCalc.wageMode,
+      fixedLogicType: payrollCalc.fixedLogicType,
+      dailyRate: payrollCalc.dailyRate,
+      unpaidLeaveDeduction: payrollCalc.unpaidLeaveDeduction,
+      absenceDeduction: payrollCalc.absenceDeduction,
+      fixedHoursDeficitDeduction: payrollCalc.fixedHoursDeficitDeduction,
+      fixedStrictTimeDeduction: payrollCalc.fixedStrictTimeDeduction,
+      tieredLateDeduction: payrollCalc.tieredLateDeduction,
+      hoursDeficitDaysCount: payrollCalc.hoursDeficitDaysCount,
+      deficitMessage: payrollCalc.deficitMessage,
+      accomplishedWorkDaysCount: payrollCalc.accomplishedWorkDaysCount,
     );
 
     return Scaffold(
@@ -714,7 +806,11 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
             tooltip: 'تحديث البيانات',
-            onPressed: () => ref.read(employeeDataProvider.notifier).refresh(),
+            onPressed: () {
+              _cycleSummaryCache.clear();
+              ref.read(employeeDataProvider.notifier).refresh();
+              _loadCycleSummaryIfNeeded(_selectedMonth, user, snapshot);
+            },
           ),
         ],
       ),
@@ -792,7 +888,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                         );
                       }).toList(),
                       onChanged: (val) {
-                        if (val != null) setState(() => _selectedMonth = val);
+                        if (val != null) {
+                          setState(() => _selectedMonth = val);
+                          _loadCycleSummaryIfNeeded(val, user, snapshot);
+                        }
                       },
                     ),
                   ),
@@ -800,33 +899,45 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
               ),
             ),
             const SizedBox(height: 16),
+            if (_isFetchingCycleSummary)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
 
-            // لافتة نظام الدوام المرن
+            // لافتة نظام الاحتساب المعتمد (ثابت أساسي أو بالساعة)
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: AppColors.eveningShift.withValues(
-                  alpha: isDark ? 0.12 : 0.08,
-                ),
+                color: (isFixedMode ? AppColors.primary : AppColors.eveningShift)
+                    .withValues(alpha: isDark ? 0.14 : 0.08),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: AppColors.eveningShift.withValues(alpha: 0.3),
+                  color: (isFixedMode ? AppColors.primary : AppColors.eveningShift)
+                      .withValues(alpha: 0.35),
                 ),
               ),
               child: Row(
                 children: [
-                  const Icon(
-                    Icons.access_time_filled,
-                    color: AppColors.eveningShift,
+                  Icon(
+                    isFixedMode
+                        ? Icons.workspace_premium_rounded
+                        : Icons.access_time_filled,
+                    color: isFixedMode ? AppColors.primary : AppColors.eveningShift,
                     size: 22,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'نظام العمل باحتساب ساعات الحضور الفعلية\nيتم احتساب الراتب والمستحقات والخصومات وفقاً لسجلات البصمات ومسيرات السيرفر المعتمدة.',
+                      isFixedMode
+                          ? '${_fixedLogicBadgeLabel(payrollCalc.wageMode, payrollCalc.fixedLogicType)}\n'
+                              'الأيام المحتسبة: ${payrollCalc.accomplishedWorkDaysCount} يوم • '
+                              'أجر اليوم: ${payrollCalc.dailyRate.toStringAsFixed(2)} ج.م'
+                              '${authSummary != null ? " • معتمد من السيرفر" : ""}'
+                          : 'نظام العمل باحتساب ساعات الحضور الفعلية\nيتم احتساب الراتب والمستحقات والخصومات وفقاً لسجلات البصمات ومسيرات السيرفر المعتمدة.',
                       style: TextStyle(
                         fontSize: 11.5,
-                        height: 1.4,
+                        height: 1.45,
                         color: isDark
                             ? Colors.white70
                             : const Color(0xFF334155),
@@ -836,6 +947,57 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                 ],
               ),
             ),
+            if (isFixedMode &&
+                (payrollCalc.deficitMessage != null ||
+                    payrollCalc.hoursDeficitDaysCount > 0)) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.danger.withValues(alpha: isDark ? 0.16 : 0.08),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: AppColors.danger.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.warning_amber_rounded,
+                      color: AppColors.danger,
+                      size: 22,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            payrollCalc.deficitMessage ??
+                                'لم يتم قضاء عدد الساعات المعتمدة لك',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.bold,
+                              color: AppColors.danger,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'عدد الأيام المرفوضة: ${payrollCalc.hoursDeficitDaysCount} يوم • إجمالي الخصم: -${payrollCalc.fixedHoursDeficitDeduction.toStringAsFixed(2)} ج.م',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: isDark
+                                  ? Colors.white70
+                                  : const Color(0xFF7F1D1D),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
 
             // شبكة ملخص المستحقات والخصومات المعتمدة
@@ -844,9 +1006,13 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                 Expanded(
                   child: _buildMetricTile(
                     context,
-                    'إجمالي ساعات العمل',
-                    '${realSlip.workedHours.toStringAsFixed(1)} ساعة',
-                    'من أصل 208 ساعة',
+                    isFixedMode ? 'الراتب الأساسي المستحق' : 'إجمالي ساعات العمل',
+                    isFixedMode
+                        ? '${baseEarnings.toStringAsFixed(2)} ج.م'
+                        : '${realSlip.workedHours.toStringAsFixed(1)} ساعة',
+                    isFixedMode
+                        ? '${payrollCalc.accomplishedWorkDaysCount} يوم × ${payrollCalc.dailyRate.toStringAsFixed(2)} ج.م'
+                        : 'من أصل 208 ساعة',
                     AppColors.primary,
                   ),
                 ),
@@ -854,14 +1020,76 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                 Expanded(
                   child: _buildMetricTile(
                     context,
-                    'سعر الساعة التقديري',
-                    '${realSlip.hourlyRate.toStringAsFixed(2)} ج.م/س',
-                    'الراتب الشامل',
+                    isFixedMode ? 'أجر الساعة / الإضافي' : 'سعر الساعة التقديري',
+                    isFixedMode && payrollCalc.totalOvertimeEarnings > 0
+                        ? '+${payrollCalc.totalOvertimeEarnings.toStringAsFixed(2)} ج.م'
+                        : '${realSlip.hourlyRate.toStringAsFixed(2)} ج.م/س',
+                    isFixedMode && payrollCalc.totalOvertimeEarnings > 0
+                        ? '${payrollCalc.totalApprovedOvertimeHours.toStringAsFixed(1)} س × ${realSlip.hourlyRate.toStringAsFixed(2)} ج.م'
+                        : 'الراتب الشامل',
                     AppColors.accentCyan,
                   ),
                 ),
               ],
             ),
+            if (isFixedMode &&
+                (payrollCalc.unpaidLeaveDeduction > 0 ||
+                    payrollCalc.absenceDeduction > 0 ||
+                    payrollCalc.fixedHoursDeficitDeduction > 0 ||
+                    payrollCalc.fixedStrictTimeDeduction > 0 ||
+                    payrollCalc.tieredLateDeduction > 0)) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: isDark ? AppColors.darkSurface : const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: AppColors.danger.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'تفاصيل استقطاعات الراتب الثابت',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.danger,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    if (payrollCalc.unpaidLeaveDeduction > 0)
+                      Text(
+                        '• خصم إجازات بدون أجر: -${payrollCalc.unpaidLeaveDeduction.toStringAsFixed(2)} ج.م',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    if (payrollCalc.absenceDeduction > 0)
+                      Text(
+                        '• خصم أيام الغياب: -${payrollCalc.absenceDeduction.toStringAsFixed(2)} ج.م',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    if (payrollCalc.fixedHoursDeficitDeduction > 0)
+                      Text(
+                        '• خصم نقص ساعات اليوم (${payrollCalc.hoursDeficitDaysCount} يوم): -${payrollCalc.fixedHoursDeficitDeduction.toStringAsFixed(2)} ج.م',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    if (payrollCalc.fixedStrictTimeDeduction > 0)
+                      Text(
+                        '• خصم التأخير والخروج المبكر: -${payrollCalc.fixedStrictTimeDeduction.toStringAsFixed(2)} ج.م',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    if (payrollCalc.tieredLateDeduction > 0)
+                      Text(
+                        '• خصم لائحة التأخيرات: -${payrollCalc.tieredLateDeduction.toStringAsFixed(2)} ج.م',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
             Row(
               children: [
