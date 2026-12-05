@@ -4,6 +4,13 @@
  * متطابقة حسابياً 100% مع محرك calculateRatesAndSalaries بالواجهة.
  */
 
+import {
+  resolveEffectiveWagePolicyServer,
+  calculateFixedSalaryRatesServer,
+  resolveBranchDetailForEmployeeServer,
+  getPayrollMonthForDateServer
+} from './fixed-salary-helpers.js';
+
 export function calculateRatesAndSalariesServer(input = {}) {
   const salaryInput = input?.salaryInput ?? input?.salary ?? input?.baseSalary ?? 0;
   const workHoursPerDay = input?.workHoursPerDay ?? input?.workHours ?? 8;
@@ -59,7 +66,7 @@ export function normalizeUnitTypeServer(item) {
   return 'fixed';
 }
 
-export function resolveAdjustmentAmountServer({ reqObj, empObj = null, targetBranchId = null }) {
+export function resolveAdjustmentAmountServer({ reqObj, empObj = null, targetBranchId = null, orgSettings = null }) {
   if (!reqObj || typeof reqObj !== 'object') return { amount: 0, unitType: 'fixed', unitValue: 0 };
   const unitType = normalizeUnitTypeServer(reqObj);
   const directAmount = parseFloat(reqObj.amount ?? reqObj.penaltyAmount);
@@ -85,30 +92,47 @@ export function resolveAdjustmentAmountServer({ reqObj, empObj = null, targetBra
   }
 
   const branchRef = targetBranchId || reqObj.targetBranchId || reqObj.branchId || empObj?.branchId || null;
-  let salary = parseFloat(empObj?.salary) || 0;
-  let workHours = parseFloat(empObj?.workHoursPerDay) || parseFloat(empObj?.workHours) || 8;
-  let workDays = parseFloat(empObj?.workDaysPerMonth) || parseFloat(empObj?.workDays) || 26;
-  let breakHours = parseFloat(empObj?.breakHours ?? empObj?.defaultBreakHours) || 0;
+  const reqDateStr = String(reqObj.date || reqObj.startDate || reqObj.createdAt || '').slice(0, 10);
+  const cycleMonth = String(
+    reqObj.cycleMonth ||
+    reqObj.month ||
+    (orgSettings && reqDateStr ? getPayrollMonthForDateServer(reqDateStr, orgSettings) : reqDateStr.slice(0, 7)) ||
+    ''
+  ).slice(0, 7) || null;
+  const branchDetail = resolveBranchDetailForEmployeeServer(empObj, branchRef);
+  const policy = resolveEffectiveWagePolicyServer(empObj, branchDetail, cycleMonth);
 
-  if (branchRef && Array.isArray(empObj?.branchesDetails)) {
-    const bd = empObj.branchesDetails.find((b) => b && (String(b.branchId) === String(branchRef) || String(b.id) === String(branchRef)));
-    if (bd) {
-      const bdSal = parseFloat(bd.salary);
-      if (bd.salary !== undefined && bd.salary !== null && bd.salary !== '' && ((Number.isFinite(bdSal) && bdSal > 0) || bd.explicitZeroSalary)) {
+  let calc;
+  if (policy.wageMode === 'fixed_salary') {
+    calc = calculateFixedSalaryRatesServer({
+      monthlyBaseSalary: policy.monthlyBaseSalary,
+      workHoursPerDay: policy.workHoursPerDay,
+      workDaysPerMonth: policy.workDaysPerMonth,
+      breakHours: policy.breakHours
+    });
+  } else {
+    let salary = policy._fromHistory ? policy.salaryInput : (parseFloat(empObj?.salary) || 0);
+    let workHours = policy._fromHistory ? policy.workHoursPerDay : (parseFloat(empObj?.workHoursPerDay) || parseFloat(empObj?.workHours) || 8);
+    let workDays = policy._fromHistory ? policy.workDaysPerMonth : (parseFloat(empObj?.workDaysPerMonth) || parseFloat(empObj?.workDays) || 26);
+    let breakHours = policy._fromHistory ? policy.breakHours : (parseFloat(empObj?.breakHours ?? empObj?.defaultBreakHours) || 0);
+
+    if (!policy._fromHistory && branchDetail) {
+      const bdSal = parseFloat(branchDetail.salary);
+      if (branchDetail.salary !== undefined && branchDetail.salary !== null && branchDetail.salary !== '' && ((Number.isFinite(bdSal) && bdSal > 0) || branchDetail.explicitZeroSalary)) {
         salary = bdSal || 0;
       }
-      workHours = parseFloat(bd.workHoursPerDay) || parseFloat(bd.workHours) || workHours;
-      workDays = parseFloat(bd.workDaysPerMonth) || parseFloat(bd.workDays) || workDays;
-      breakHours = parseFloat(bd.breakHours) || breakHours;
+      workHours = parseFloat(branchDetail.workHoursPerDay) || parseFloat(branchDetail.workHours) || workHours;
+      workDays = parseFloat(branchDetail.workDaysPerMonth) || parseFloat(branchDetail.workDays) || workDays;
+      breakHours = parseFloat(branchDetail.breakHours) || breakHours;
     }
-  }
 
-  const calc = calculateRatesAndSalariesServer({
-    salaryInput: salary,
-    workHoursPerDay: workHours,
-    workDaysPerMonth: workDays,
-    breakHours
-  });
+    calc = calculateRatesAndSalariesServer({
+      salaryInput: salary,
+      workHoursPerDay: workHours,
+      workDaysPerMonth: workDays,
+      breakHours
+    });
+  }
 
   const rate = unitType === 'days' ? calc.dailyRate : calc.hourlyRate;
   const computed = Math.round(unitValue * rate * 100) / 100;
@@ -134,7 +158,8 @@ export function upsertAdjustmentFromRequestServer({
   const resolved = resolveAdjustmentAmountServer({
     reqObj: decidedRequest,
     empObj,
-    targetBranchId: decidedRequest.targetBranchId || decidedRequest.branchId
+    targetBranchId: decidedRequest.targetBranchId || decidedRequest.branchId,
+    orgSettings: settings?.orgSettings || null
   });
   if (resolved.amount <= 0) return null;
 

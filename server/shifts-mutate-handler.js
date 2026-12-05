@@ -7,6 +7,7 @@
 
 import { enforceFrozenCycleRequestGuard } from './request-attributes-core.js';
 import { queryEmployeeShiftsFromProjection } from './targeted-storage.js';
+import { evaluateShiftFixedHoursDeficit } from './fixed-salary-helpers.js';
 
 const recentMutationCache = new Map();
 const MAX_MUTATION_CACHE = 400;
@@ -332,7 +333,61 @@ export async function executeShiftMutationCore({
       } else {
         existing.shifts.unshift(mergedShift);
       }
-      modifiedShifts.push(mergedShift);
+
+      // تقييم عجز ساعات اليوم للراتب الثابت الأساسي (إلغاء الطلب المعلق عند الاكتمال، أو اعتماد مباشر بواسطة الإدارة)
+      const isShiftCompletedForDeficit = Boolean(
+        mergedShift &&
+        !mergedShift.isLiveActive &&
+        mergedShift.status !== 'active' &&
+        mergedShift.status !== 'cancelled' &&
+        !mergedShift.isCancelled &&
+        ((mergedShift.timeOut && mergedShift.timeOut !== '—' && !String(mergedShift.timeOut).includes('قيد العمل')) ||
+          (parseFloat(mergedShift.actualWorkedHours ?? mergedShift.netHours ?? mergedShift.hours ?? 0) || 0) > 0)
+      );
+
+      let finalMergedShift = mergedShift;
+      if (isShiftCompletedForDeficit) {
+        const empObj = (Array.isArray(existing.employees) ? existing.employees : []).find(
+          (e) => e && ((empIdStr && (String(e.id) === empIdStr || String(e.code || '') === empIdStr)) || (empCodeStr && (String(e.id) === empCodeStr || String(e.code || '') === empCodeStr)))
+        ) || null;
+        const deficitEval = evaluateShiftFixedHoursDeficit({
+          emp: empObj,
+          shift: mergedShift,
+          state: existing,
+          actorContext: verifiedActor,
+          isAdminDirect: Boolean(verifiedActor?.isVerifiedAdminOrOwner),
+          nowIso
+        });
+        if (deficitEval.updatedShift) {
+          finalMergedShift = deficitEval.updatedShift;
+          const curIdx = existing.shifts.findIndex((s) => s && String(s.id) === targetId);
+          if (curIdx >= 0) existing.shifts[curIdx] = finalMergedShift;
+        }
+        if (Array.isArray(deficitEval.clearedSiblingShifts) && deficitEval.clearedSiblingShifts.length > 0) {
+          const sibMap = new Map(deficitEval.clearedSiblingShifts.map((s) => [String(s.id), s]));
+          existing.shifts = existing.shifts.map((s) => (s && sibMap.has(String(s.id)) ? sibMap.get(String(s.id)) : s));
+          deficitEval.clearedSiblingShifts.forEach((s) => modifiedShifts.push(s));
+        }
+        if (Array.isArray(deficitEval.supersededRequestIds) && deficitEval.supersededRequestIds.length > 0) {
+          const supSet = new Set(deficitEval.supersededRequestIds.map(String));
+          existing.requests = existing.requests.filter((r) => !(r && supSet.has(String(r.id))));
+          deficitEval.supersededRequestIds.forEach((rid) => {
+            deletedRequestIds.push(String(rid));
+            addedDeletedIds.push(String(rid));
+          });
+          touchedSlicesMap.requests = existing.requests;
+        }
+        const fdhReqUpdate = deficitEval.cancelledRequest || deficitEval.createdOrUpdatedRequest;
+        if (fdhReqUpdate) {
+          const rIdx = existing.requests.findIndex((r) => r && String(r.id) === String(fdhReqUpdate.id));
+          if (rIdx >= 0) existing.requests[rIdx] = fdhReqUpdate;
+          else existing.requests.unshift(fdhReqUpdate);
+          modifiedRequests.push(fdhReqUpdate);
+          touchedSlicesMap.requests = existing.requests;
+        }
+      }
+
+      modifiedShifts.push(finalMergedShift);
       touchedSlicesMap.shifts = existing.shifts;
 
       // إزالة معرّف الوردية من _deletedIds إذا كانت مضافة أو مفعّلة حديثاً

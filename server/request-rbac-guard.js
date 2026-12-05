@@ -49,6 +49,7 @@ function normalizeReqTypeCore(type) {
   if (['meds', 'credit_medicine', 'أدوية'].includes(clean)) return 'meds';
   if (['biometric_verification', 'attendance_punch', 'تأكيد بصمة الوجه', 'تأكيد بصمة اليد'].includes(clean)) return 'biometric_verification';
   if (['biometric_registration', 'biometric_self_registration'].includes(clean)) return 'biometric_registration';
+  if (['fixed_day_hours_approval', 'fixed_day_hours', 'fixed_hours_approval', 'اعتماد نقص ساعات يوم'].includes(clean)) return 'fixed_day_hours_approval';
   if (clean === 'biometric_reset') return 'biometric_reset';
   return clean || 'general';
 }
@@ -309,7 +310,8 @@ export function evaluateServerApprovalPolicy(request = {}, settings = {}) {
   const adminOnlyDefaultTypes = new Set([
     'loan', 'advance', 'meds', 'credit_medicine', 'complaint', 'eval_edit_request',
     'profile_update', 'penalty_objection', 'disciplinary_penalty', 'bonus',
-    'biometric_registration', 'biometric_reset', 'biometric_verification', 'device_punch_mapping'
+    'biometric_registration', 'biometric_reset', 'biometric_verification', 'device_punch_mapping',
+    'fixed_day_hours_approval'
   ]);
 
   let requiresBranch = matched
@@ -319,6 +321,11 @@ export function evaluateServerApprovalPolicy(request = {}, settings = {}) {
   let requiresAdmin = matched
     ? (matched.reqAdmin !== false && matched.requiresSuperAdmin !== false)
     : true;
+
+  if (normType === 'fixed_day_hours_approval') {
+    requiresBranch = false;
+    requiresAdmin = true;
+  }
 
   if (isExceptionalPerm) {
     requiresAdmin = true;
@@ -406,6 +413,14 @@ export function enforceDecisionRBAC({
       allowed: false,
       statusCode: 403,
       error: '⛔ غير مصرح: لا يمكن لمدير الفرع إلغاء طلب تم اعتماده نهائياً من الإدارة العليا.'
+    };
+  }
+
+  if (policy.normType === 'fixed_day_hours_approval') {
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: '⛔ غير مصرح: اعتماد أو رفض نقص ساعات يوم (الراتب الثابت) يقتصر على الإدارة العليا والمالك فقط.'
     };
   }
 

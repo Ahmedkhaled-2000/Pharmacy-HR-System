@@ -27,7 +27,7 @@ export const SERVER_REQUEST_TYPE_GROUPS = [
   {
     id: 'attendance_biometrics',
     title: 'البصمة والحضور والإضافي',
-    types: ['manual_punch', 'missed_punch', 'punch_correction', 'forgotten_break', 'overtime', 'biometric_verification', 'biometric_registration', 'biometric_reset', 'device_punch_mapping']
+    types: ['manual_punch', 'missed_punch', 'punch_correction', 'forgotten_break', 'overtime', 'fixed_day_hours_approval', 'biometric_verification', 'biometric_registration', 'biometric_reset', 'device_punch_mapping']
   },
   {
     id: 'penalties_rewards',
@@ -75,6 +75,7 @@ export const SERVER_TYPE_LABELS = {
   punch_correction: '✏️ طلب تعديل / تصحيح بصمة',
   forgotten_break: '☕ طلب تأكيد نسيان بصمة بريك',
   overtime: '⭐ طلب اعتماد ساعات إضافية',
+  fixed_day_hours_approval: '⏳ اعتماد نقص ساعات يوم (راتب ثابت)',
   biometric_verification: '📸 طلب اعتماد بصمة بالصورة',
   biometric_registration: '🧬 طلب تسجيل بصمة ذكية جديدة',
   biometric_reset: '🔁 طلب إعادة ضبط ومسح البصمة',
@@ -156,6 +157,7 @@ export function normalizeServerRequestTypeKey(reqOrType) {
   if (rawType === 'punch_correction') return 'punch_correction';
   if (['forgotten_break', 'break_forgotten', 'break_confirmation', 'نسيان بصمة بريك'].includes(rawType)) return 'forgotten_break';
   if (['overtime', 'overtime_request', 'extra_hours', 'طلب اضافي', 'إضافي'].includes(rawType)) return 'overtime';
+  if (['fixed_day_hours_approval', 'fixed_day_hours', 'fixed_hours_approval', 'اعتماد نقص ساعات يوم'].includes(rawType)) return 'fixed_day_hours_approval';
   if (['biometric_verification', 'attendance_punch', 'تأكيد بصمة الوجه', 'تأكيد بصمة اليد'].includes(rawType)) return 'biometric_verification';
   if (['biometric_registration', 'biometric_self_registration'].includes(rawType)) return 'biometric_registration';
   if (rawType === 'biometric_reset') return 'biometric_reset';

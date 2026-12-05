@@ -24,6 +24,12 @@ import {
   parseDevicePunchEpoch,
   calculatePunchMinutesDiff
 } from './egypt-time.js';
+import {
+  evaluateShiftFixedHoursDeficit,
+  resolveEffectiveWagePolicyServer,
+  resolveBranchDetailForEmployeeServer,
+  getPayrollMonthForDateServer
+} from './fixed-salary-helpers.js';
 
 export function isBranchMatch(candidate, branch) {
   if (!candidate || !branch) return false;
@@ -3598,6 +3604,20 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     const isApproved = Boolean(shift.overtimeStatus === 'approved' || shift.adminApproved || shift.isAdminCreated);
     if (isApproved) return shift;
 
+    // 🛡️ حارس المنطق الأول للراتب الثابت الأساسي (fixed_full): لا يُحتسب ولا يُولد طلب ساعات إضافية
+    const otCycleMonth = getPayrollMonthForDateServer(shift.date, state?.orgSettings || {});
+    const otBranchId = shift.branchId || branch?.id || emp?.branchId || null;
+    const otBranchDetail = resolveBranchDetailForEmployeeServer(emp, otBranchId, state?.branches || []);
+    const otPolicy = resolveEffectiveWagePolicyServer(emp, otBranchDetail, otCycleMonth || String(shift.date || '').slice(0, 7));
+    if (otPolicy.wageMode === 'fixed_salary' && otPolicy.logicType === 'fixed_full') {
+      return {
+        ...shift,
+        overtimeHours: 0,
+        regularHours: parseFloat(shift.actualWorkedHours || shift.hours || shift.netHours) || 0,
+        overtimeStatus: 'none'
+      };
+    }
+
     // 🛡️ صمام أمان حديدي: إذا كانت ساعات العمل الفعلية أقل من أو تساوي ساعات الوردية المقررة، يُمنع منعاً باتاً إنشاء طلب إضافي!
     const workedHours = parseFloat(shift.actualWorkedHours || shift.hours || shift.netHours) || 0;
     const schedHoursVal = parseFloat(shift.scheduledHours) || 0;
@@ -5040,10 +5060,19 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             schedH = outBranchProfileHours;
           }
 
-          const regHours = isScheduledOff ? 0 : (isExplicitRosterNoShift ? calcHours : Math.min(calcHours, schedH));
-          const otHours = isExplicitRosterNoShift ? 0 : Math.max(0, Math.round((calcHours - regHours) * 100) / 100);
+          const outCycleMonth = getPayrollMonthForDateServer(effectiveDate, state?.orgSettings || {});
+          const outBranchDetail = resolveBranchDetailForEmployeeServer(matchedEmpObj, targetOutBranchId, state?.branches || []);
+          const outWagePolicy = resolveEffectiveWagePolicyServer(matchedEmpObj, outBranchDetail, outCycleMonth || String(effectiveDate || '').slice(0, 7));
+          const isFixedFullLogic1 = outWagePolicy.wageMode === 'fixed_salary' && outWagePolicy.logicType === 'fixed_full';
+
+          const regHours = isFixedFullLogic1
+            ? calcHours
+            : (isScheduledOff ? 0 : (isExplicitRosterNoShift ? calcHours : Math.min(calcHours, schedH)));
+          const otHours = isFixedFullLogic1
+            ? 0
+            : (isExplicitRosterNoShift ? 0 : Math.max(0, Math.round((calcHours - regHours) * 100) / 100));
           const isOtApproved = Boolean(origShift?.overtimeStatus === 'approved' || origShift?.adminApproved || origShift?.isAdminCreated);
-          const otStatus = isOtApproved ? 'approved' : (otHours > 0 ? 'pending' : 'none');
+          const otStatus = isFixedFullLogic1 ? 'none' : (isOtApproved ? 'approved' : (otHours > 0 ? 'pending' : 'none'));
 
           const finalNotes = (forgottenBreakNote
             ? (origShift?.notes ? `${origShift.notes} | ${forgottenBreakNote}` : forgottenBreakNote)
@@ -5139,6 +5168,45 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               rawBreakHours: Math.round((unclosedBreakMins / 60) * 100) / 100,
               totalElapsedHours: rawElapsed
             });
+          }
+
+          // تقييم عجز ساعات اليوم للمنطق الثاني للراتب الثابت الأساسي (fixed_punch_day) بعد إغلاق البصمة
+          const deficitEval = evaluateShiftFixedHoursDeficit({
+            emp: matchedEmpObj,
+            shift: closedRecord,
+            dayShifts: [
+              ...currentShifts.filter((s) => s && s.id !== closedRecord.id),
+              closedRecord
+            ],
+            state: {
+              ...state,
+              shifts: currentShifts,
+              requests: currentRequests,
+              notifications: currentNotifications
+            },
+            isAdminDirect: false,
+            nowIso: closedRecord.updatedAt || new Date().toISOString()
+          });
+          closedRecord = deficitEval.updatedShift || closedRecord;
+          if (Array.isArray(deficitEval.clearedSiblingShifts) && deficitEval.clearedSiblingShifts.length > 0) {
+            const clearedMap = new Map(deficitEval.clearedSiblingShifts.map((s) => [String(s.id), s]));
+            currentShifts = currentShifts.map((s) => (s && clearedMap.has(String(s.id)) ? clearedMap.get(String(s.id)) : s));
+          }
+          if (Array.isArray(deficitEval.supersededRequestIds) && deficitEval.supersededRequestIds.length > 0) {
+            const supSet = new Set(deficitEval.supersededRequestIds.map(String));
+            currentRequests = currentRequests.filter((r) => !(r && supSet.has(String(r.id))));
+          }
+          const fdhReqToSave = deficitEval.cancelledRequest || deficitEval.createdOrUpdatedRequest;
+          if (fdhReqToSave) {
+            const rIdx = currentRequests.findIndex((r) => r && String(r.id) === String(fdhReqToSave.id));
+            if (rIdx >= 0) currentRequests[rIdx] = fdhReqToSave;
+            else currentRequests.unshift(fdhReqToSave);
+          }
+          if (deficitEval.notification) {
+            const nExists = currentNotifications.some(
+              (n) => n && (String(n.id) === String(deficitEval.notification.id) || (n.requestId && String(n.requestId) === String(deficitEval.notification.requestId)))
+            );
+            if (!nExists) currentNotifications.unshift(deficitEval.notification);
           }
 
           if (existIdx >= 0) {

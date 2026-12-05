@@ -16,6 +16,10 @@ import {
   resolveLeaveUpdateServer,
   resolvePermissionUpdateServer
 } from './request-attributes-core.js';
+import {
+  FIXED_HOURS_DEFICIT_REJECTION_REASON,
+  evaluateShiftFixedHoursDeficit
+} from './fixed-salary-helpers.js';
 
 const TERMINAL_STATUSES = new Set(['approved', 'rejected', 'cancelled', 'waived', 'paid', 'partial', 'modified', 'overridden']);
 
@@ -553,6 +557,8 @@ export async function applyServerRequestDecisionSideEffects({
               waived: true,
               latePenaltyWaived: true,
               waiverSource: 'permission_approved',
+              originalPenaltyAmount: inc.originalPenaltyAmount ?? inc.penaltyAmount ?? 0,
+              originalDeductionMinutes: inc.originalDeductionMinutes ?? inc.deductionMinutes ?? inc.lateMinutes ?? 0,
               penaltyAmount: 0,
               deductionMinutes: 0,
               decisionRevision: nextBumpRev(inc, decidedRequest),
@@ -824,6 +830,37 @@ export async function applyServerRequestDecisionSideEffects({
           };
           settings.shifts.unshift(newManualShift);
           pushDelta(deltaResult.changedShifts, newManualShift);
+        }
+
+        // تقييم عجز ساعات اليوم للراتب الثابت عند البصمة اليدوية المعتمدة إدارياً (تجاوز توليد طلب معلق -> approved)
+        if (!isCheckInOnly && targetShiftId) {
+          const mpShiftIdx = settings.shifts.findIndex((s) => s && String(s.id) === String(targetShiftId));
+          if (mpShiftIdx >= 0) {
+            const deficitEval = evaluateShiftFixedHoursDeficit({
+              emp: empObj,
+              shift: settings.shifts[mpShiftIdx],
+              state: settings,
+              isAdminDirect: true,
+              nowIso
+            });
+            if (deficitEval.updatedShift) {
+              settings.shifts[mpShiftIdx] = deficitEval.updatedShift;
+              pushDelta(deltaResult.changedShifts, deficitEval.updatedShift);
+            }
+            if (Array.isArray(deficitEval.clearedSiblingShifts) && deficitEval.clearedSiblingShifts.length > 0) {
+              const sibMap = new Map(deficitEval.clearedSiblingShifts.map((s) => [String(s.id), s]));
+              settings.shifts = settings.shifts.map((s) => (s && sibMap.has(String(s.id)) ? sibMap.get(String(s.id)) : s));
+              deficitEval.clearedSiblingShifts.forEach((s) => pushDelta(deltaResult.changedShifts, s));
+            }
+            if (deficitEval.cancelledRequest) {
+              const cr = deficitEval.cancelledRequest;
+              const crIdx = settings.requests.findIndex((r) => r && String(r.id) === String(cr.id));
+              if (crIdx >= 0) settings.requests[crIdx] = cr;
+              else settings.requests.unshift(cr);
+              pushDelta(deltaResult.changedRequests, cr);
+              touchedSlices.add('requests');
+            }
+          }
         }
 
         // إزالة أي وردية شبحية مكررة لنفس الموظف في نفس اليوم (دون المساس بورديات Split Shift المعتمدة)
@@ -1363,6 +1400,37 @@ export async function applyServerRequestDecisionSideEffects({
       });
       touchedSlices.add('employees');
     }
+
+    // 14. اعتماد نقص ساعات يوم للراتب الثابت الأساسي (fixed_day_hours_approval)
+    if (normType === 'fixed_day_hours_approval') {
+      const reqDate = String(decidedRequest.date || decidedRequest.targetDate || '').slice(0, 10);
+      const shiftIdsSet = new Set(
+        [decidedRequest.shiftId, ...(Array.isArray(decidedRequest.shiftIds) ? decidedRequest.shiftIds : [])]
+          .filter(Boolean)
+          .map(String)
+      );
+      let shiftChanged = false;
+      settings.shifts = settings.shifts.map((s) => {
+        if (!s || s.status === 'cancelled' || s.isCancelled) return s;
+        const isMatch = (s.id && shiftIdsSet.has(String(s.id))) || (matchEmpItem(s, empIdStr, empCodeStr) && reqDate && String(s.date || '').slice(0, 10) === reqDate);
+        if (!isMatch) return s;
+        shiftChanged = true;
+        const nextFdhShift = {
+          ...s,
+          fixedHoursApprovalStatus: 'approved',
+          fixedHoursDeficitReason: null,
+          fixedHoursApprovedBy: decidedRequest.approvedBy || actorName || 'الإدارة العليا',
+          fixedHoursApprovedAt: decidedRequest.approvedAt || nowIso,
+          appliedRequestId: decidedRequest.id,
+          decisionRevision: nextBumpRev(s, decidedRequest),
+          decisionUpdatedAt: nowIso,
+          updatedAt: nowIso
+        };
+        pushDelta(deltaResult.changedShifts, nextFdhShift);
+        return nextFdhShift;
+      });
+      if (shiftChanged) touchedSlices.add('shifts');
+    }
   } else if (isReject || isCancel) {
     // آثار الرفض أو الإلغاء
     if (normType === 'biometric_verification') {
@@ -1370,6 +1438,195 @@ export async function applyServerRequestDecisionSideEffects({
       settings.shifts = settings.shifts.filter((s) => !(s && s.id === decidedRequest.shiftId));
       touchedSlices.add('activeShifts');
       touchedSlices.add('shifts');
+    } else if (normType === 'fixed_day_hours_approval') {
+      const reqDate = String(decidedRequest.date || decidedRequest.targetDate || '').slice(0, 10);
+      const shiftIdsSet = new Set(
+        [decidedRequest.shiftId, ...(Array.isArray(decidedRequest.shiftIds) ? decidedRequest.shiftIds : [])]
+          .filter(Boolean)
+          .map(String)
+      );
+      let shiftChanged = false;
+      settings.shifts = settings.shifts.map((s) => {
+        if (!s || s.status === 'cancelled' || s.isCancelled) return s;
+        const isMatch = (s.id && shiftIdsSet.has(String(s.id))) || (matchEmpItem(s, empIdStr, empCodeStr) && reqDate && String(s.date || '').slice(0, 10) === reqDate);
+        if (!isMatch) return s;
+        shiftChanged = true;
+        const nextFdhShift = isCancel
+          ? {
+              ...s,
+              fixedHoursApprovalStatus: 'none',
+              fixedHoursDeficitReason: null,
+              decisionRevision: nextBumpRev(s, decidedRequest),
+              decisionUpdatedAt: nowIso,
+              updatedAt: nowIso
+            }
+          : {
+              ...s,
+              fixedHoursApprovalStatus: 'rejected',
+              fixedHoursDeficitReason: FIXED_HOURS_DEFICIT_REJECTION_REASON,
+              fixedHoursRejectedBy: decidedRequest.rejectedBy || actorName || 'الإدارة العليا',
+              fixedHoursRejectedAt: decidedRequest.rejectedAt || nowIso,
+              appliedRequestId: decidedRequest.id,
+              decisionRevision: nextBumpRev(s, decidedRequest),
+              decisionUpdatedAt: nowIso,
+              updatedAt: nowIso
+            };
+        pushDelta(deltaResult.changedShifts, nextFdhShift);
+        return nextFdhShift;
+      });
+      if (shiftChanged) touchedSlices.add('shifts');
+    } else if (isCancel && (normType === 'permission' || normType === 'early_exit')) {
+      const cancellationMode = overrides?.cancellationMode || decidedRequest.cancellationMode || 'full_recalc';
+      const effectiveWaiveLateness = cancellationMode === 'hours_only' && decidedRequest.permType !== 'early';
+      const permDate = String(decidedRequest.date || decidedRequest.startDate || '').slice(0, 10);
+
+      const pIdx = settings.permissionRequests.findIndex((p) => p && idVariations.has(String(p.id)));
+      const prevPermReq = pIdx >= 0 ? settings.permissionRequests[pIdx] : null;
+      const cancelledPermItem = {
+        ...(prevPermReq || {}),
+        ...decidedRequest,
+        id: prevPermReq?.id || decidedRequest.id,
+        status: 'cancelled',
+        isCancelled: true,
+        waived: true,
+        adminApproved: false,
+        branchApproved: false,
+        isApproved: false,
+        cancellationMode,
+        waiveLatePenaltyOnCancel: effectiveWaiveLateness,
+        cancelledAt: decidedRequest.cancelledAt || nowIso,
+        cancelledBy: decidedRequest.cancelledBy || actorName,
+        decisionRevision: nextBumpRev(prevPermReq, decidedRequest),
+        decisionUpdatedAt: nowIso,
+        updatedAt: nowIso
+      };
+      if (pIdx >= 0) settings.permissionRequests[pIdx] = cancelledPermItem;
+      else settings.permissionRequests.unshift(cancelledPermItem);
+      pushDelta(deltaResult.changedPermissionRequests, cancelledPermItem);
+      touchedSlices.add('permissionRequests');
+
+      if (Array.isArray(settings.permissions)) {
+        let permSliceChanged = false;
+        settings.permissions = settings.permissions.map((p) => {
+          if (p && idVariations.has(String(p.id))) {
+            permSliceChanged = true;
+            return { ...p, ...cancelledPermItem, id: p.id };
+          }
+          return p;
+        });
+        if (permSliceChanged) touchedSlices.add('permissions');
+      }
+
+      if (permDate || decidedRequest.id) {
+        let shiftChanged = false;
+        settings.shifts = settings.shifts.map((s) => {
+          if (!s) return s;
+          const matchByPermId = s.permissionId && idVariations.has(String(s.permissionId));
+          const matchByEmpDate = matchEmpItem(s, empIdStr, empCodeStr) && permDate && String(s.date || '').slice(0, 10) === permDate;
+          if (!matchByPermId && !matchByEmpDate) return s;
+          shiftChanged = true;
+          const nextShift = {
+            ...s,
+            hasApprovedPermission: false,
+            permissionApproved: false,
+            isUnpaidPermission: false,
+            permissionUnpaid: false,
+            compensationType: null,
+            permissionId: null,
+            permissionType: null,
+            permissionHours: 0,
+            approvedPermissionHours: 0,
+            approvedPermissionMinutes: 0,
+            unpaidPermissionHours: 0,
+            permissionTimeRange: null,
+            permissionNotes: null,
+            permissionCancelledMode: cancellationMode,
+            ...(effectiveWaiveLateness
+              ? {
+                  latePenaltyExempt: true,
+                  latePenaltyWaived: true,
+                  waivedAt: nowIso,
+                  penaltyAmount: 0
+                }
+              : {
+                  latePenaltyExempt: false,
+                  latePenaltyWaived: false,
+                  isReactivated: true,
+                  latePenaltyReactivated: true,
+                  reactivatedAt: nowIso,
+                  waiveReason: '',
+                  waivedAt: null
+                }),
+            decisionRevision: nextBumpRev(s, decidedRequest),
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso
+          };
+          pushDelta(deltaResult.changedShifts, nextShift);
+          return nextShift;
+        });
+        if (shiftChanged) touchedSlices.add('shifts');
+
+        if (!effectiveWaiveLateness && permDate) {
+          let incChanged = false;
+          settings.lateIncidents = settings.lateIncidents.map((inc) => {
+            if (!inc || !matchEmpItem(inc, empIdStr, empCodeStr) || String(inc.date || '').slice(0, 10) !== permDate) {
+              return inc;
+            }
+            const wasWaivedByPerm = Boolean(
+              inc.waiverSource === 'permission_approved' ||
+              inc.waiverSource === 'system_permission' ||
+              inc.status === 'approved_permission_exempt' ||
+              (inc.isCancelled && inc.latePenaltyWaived)
+            );
+            if (!wasWaivedByPerm) return inc;
+            incChanged = true;
+            const restoredInc = {
+              ...inc,
+              status: 'pending',
+              isCancelled: false,
+              waived: false,
+              latePenaltyWaived: false,
+              waiverSource: null,
+              isReactivated: true,
+              reactivatedAt: nowIso,
+              deductionMinutes: inc.originalDeductionMinutes ?? (inc.deductionMinutes || inc.lateMinutes || 0),
+              penaltyAmount: inc.originalPenaltyAmount ?? (inc.penaltyAmount || 0),
+              decisionRevision: nextBumpRev(inc, decidedRequest),
+              decisionUpdatedAt: nowIso,
+              updatedAt: nowIso
+            };
+            pushDelta(deltaResult.changedLateIncidents, restoredInc);
+            return restoredInc;
+          });
+          if (incChanged) touchedSlices.add('lateIncidents');
+
+          let reqChanged = false;
+          settings.requests = settings.requests.map((r) => {
+            if (!r || !matchEmpItem(r, empIdStr, empCodeStr) || String(r.date || '').slice(0, 10) !== permDate) return r;
+            const isPermExemptLateReq = Boolean(
+              (r.subType === 'lateness' || r.type === 'late_penalty' || String(r.id).startsWith('req_late_inc_')) &&
+              r.status === 'approved_permission_exempt'
+            );
+            if (!isPermExemptLateReq) return r;
+            reqChanged = true;
+            const reopenedReq = {
+              ...r,
+              status: 'pending',
+              isCancelled: false,
+              waived: false,
+              isReactivated: true,
+              reactivatedAt: nowIso,
+              cancellationReason: null,
+              decisionRevision: nextBumpRev(r, decidedRequest),
+              decisionUpdatedAt: nowIso,
+              updatedAt: nowIso
+            };
+            pushDelta(deltaResult.changedRequests, reopenedReq);
+            return reopenedReq;
+          });
+          if (reqChanged) touchedSlices.add('requests');
+        }
+      }
     } else if (normType === 'overtime') {
       const reqDate = String(decidedRequest.date || decidedRequest.targetDate || '').slice(0, 10);
       settings.shifts = settings.shifts.map((s) => {
