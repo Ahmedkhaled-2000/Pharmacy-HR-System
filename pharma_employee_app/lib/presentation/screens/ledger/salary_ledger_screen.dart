@@ -21,26 +21,29 @@ class SalaryLedgerScreen extends ConsumerStatefulWidget {
 }
 
 class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
-  late String _selectedMonth;
+  String _selectedMonth = '';
+  bool _hasManualMonthSelection = false;
   final Map<String, Map<String, dynamic>> _cycleSummaryCache = {};
+  final Set<String> _attemptedCycleSummaryMonths = {};
   bool _isFetchingCycleSummary = false;
 
   @override
   void initState() {
     super.initState();
-    final now = DateTime.now();
-    _selectedMonth = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+    _selectedMonth = '';
   }
 
   Future<void> _loadCycleSummaryIfNeeded(String month, UserModel? user, EmployeeDataSnapshot? snapshot) async {
-    if (user == null || user.code.trim().isEmpty) return;
+    if (month.trim().isEmpty || user == null || user.code.trim().isEmpty) return;
     final snapMonth = snapshot?.authoritativePayrollMonth ??
         snapshot?.authoritativePayrollSummary?['month']?.toString();
     if (snapshot?.authoritativePayrollSummary != null && snapMonth == month) {
       return;
     }
     if (_cycleSummaryCache.containsKey(month)) return;
+    if (_isFetchingCycleSummary) return;
 
+    _attemptedCycleSummaryMonths.add(month);
     setState(() => _isFetchingCycleSummary = true);
     try {
       final res = await ref
@@ -546,9 +549,20 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
     final activePayrollMonth = PeriodCycleService.getActivePayrollMonth(
       orgSettings,
     );
+    final String? snapAuthMonth = snapshot?.authoritativePayrollMonth ??
+        snapshot?.authoritativePayrollSummary?['month']?.toString();
+    final String defaultPayrollMonth =
+        (snapAuthMonth != null && snapAuthMonth.trim().isNotEmpty)
+            ? snapAuthMonth.trim()
+            : activePayrollMonth;
 
-    if (_selectedMonth.isEmpty) {
-      _selectedMonth = activePayrollMonth;
+    if (!_hasManualMonthSelection) {
+      if (_selectedMonth.isEmpty ||
+          (snapshot != null && _selectedMonth != defaultPayrollMonth)) {
+        _selectedMonth = defaultPayrollMonth;
+      }
+    } else if (_selectedMonth.isEmpty) {
+      _selectedMonth = defaultPayrollMonth;
     }
 
     final cycleRange = PeriodCycleService.getCycleDateRange(
@@ -640,13 +654,28 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
     });
 
     // 5. 🏛️ تفضيل الملخص السلطوي المعتمد من السيرفر للدورة المختارة مع fallback آمن للمحرك المحلي
-    final String? snapAuthMonth = snapshot?.authoritativePayrollMonth ??
-        snapshot?.authoritativePayrollSummary?['month']?.toString();
     final Map<String, dynamic>? authSummary =
         (snapshot?.authoritativePayrollSummary != null &&
                 snapAuthMonth == _selectedMonth)
             ? snapshot!.authoritativePayrollSummary
             : _cycleSummaryCache[_selectedMonth];
+
+    if (authSummary == null &&
+        user != null &&
+        user.code.trim().isNotEmpty &&
+        !empDataState.isLoading &&
+        !_isFetchingCycleSummary &&
+        !_attemptedCycleSummaryMonths.contains(_selectedMonth)) {
+      final targetMonth = _selectedMonth;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_selectedMonth == targetMonth &&
+            !_isFetchingCycleSummary &&
+            !_attemptedCycleSummaryMonths.contains(targetMonth)) {
+          _loadCycleSummaryIfNeeded(targetMonth, user, snapshot);
+        }
+      });
+    }
 
     final CalculatedPayrollResult payrollCalc = authSummary != null
         ? PayrollCalculationService.fromAuthoritativeSummary(authSummary, user)
@@ -808,6 +837,7 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
             tooltip: 'تحديث البيانات',
             onPressed: () {
               _cycleSummaryCache.clear();
+              _attemptedCycleSummaryMonths.clear();
               ref.read(employeeDataProvider.notifier).refresh();
               _loadCycleSummaryIfNeeded(_selectedMonth, user, snapshot);
             },
@@ -889,7 +919,11 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                       }).toList(),
                       onChanged: (val) {
                         if (val != null) {
-                          setState(() => _selectedMonth = val);
+                          setState(() {
+                            _hasManualMonthSelection = true;
+                            _selectedMonth = val;
+                            _attemptedCycleSummaryMonths.remove(val);
+                          });
                           _loadCycleSummaryIfNeeded(val, user, snapshot);
                         }
                       },

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import {
   buildAuthoritativeEmployeeSnapshotPayroll,
   filterEmployeeAdjustmentsForSnapshot,
-  filterEmployeeLateIncidentsForSnapshot
+  filterEmployeeLateIncidentsForSnapshot,
+  getEmployeeDayScheduleServer
 } from '../server/employee-payroll-snapshot.js';
 
 const baseOrgSettings = {
@@ -557,5 +558,280 @@ describe('Task 8: Server Employee Payroll Snapshot SSOT', () => {
     assert.equal(decSnap.authoritativePayrollSummary.baseEarnings, 5200);
     assert.equal(decSnap.authoritativePayrollSummary.loanDeduction, 500);
     assert.equal(decSnap.authoritativePayrollSummary.netSalary, 4700);
+  });
+
+  it('Test 6: getEmployeeDayScheduleServer prioritizes cycle/calendar month roster, normalizes Arabic hamza + numeric weekday keys, and enforces branch isolation', () => {
+    const emp = {
+      id: 'emp_ros_1',
+      code: '601',
+      name: 'كريم مجدي',
+      branchId: 'br_main',
+      wageMode: 'fixed_salary',
+      salary: 5200,
+      workHoursPerDay: 8,
+      workDaysPerMonth: 26,
+      breakHours: 0,
+      weeklyRestDays: ['الجمعة'],
+      fixedSalaryConfig: {
+        monthlyBaseSalary: 5200,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        breakHoursPerDay: 0,
+        logicType: 'fixed_actual_strict',
+        graceMinutes: 0,
+        enableLatePenaltyPolicy: false
+      }
+    };
+
+    const settings = {
+      orgSettings: baseOrgSettings,
+      branches: [
+        { id: 'br_main', name: 'الفرع الرئيسي' },
+        { id: 'br_other', name: 'الفرع الآخر' }
+      ],
+      employees: [emp],
+      rosters: [
+        // Older month roster for br_main (must NOT win over 2026-12!)
+        {
+          id: 'ros_nov',
+          employeeId: 'emp_ros_1',
+          branchId: 'br_main',
+          month: '2026-11',
+          status: 'approved',
+          schedule: {
+            'الأحد': { type: 'shift', start: '08:00', end: '16:00', hours: 8 }
+          }
+        },
+        // Different branch roster for 2026-12 (must NOT bleed into br_main!)
+        {
+          id: 'ros_dec_other',
+          employeeId: 'emp_ros_1',
+          branchId: 'br_other',
+          month: '2026-12',
+          status: 'approved',
+          schedule: {
+            'الاحد': { type: 'shift', start: '06:00', end: '14:00', hours: 8 },
+            '1': { type: 'shift', start: '06:00', end: '14:00', hours: 8 }
+          }
+        },
+        // Target month 2026-12 roster for br_main using hamza-less 'الاحد' and numeric '1' (Monday)
+        {
+          id: 'ros_dec_main',
+          employeeId: 'emp_ros_1',
+          branchId: 'br_main',
+          month: '2026-12',
+          status: 'approved',
+          schedule: {
+            'الاحد': { type: 'shift', start: '10:00', end: '18:00', hours: 8 },
+            '1': { type: 'shift', start: '09:00', end: '17:00', hours: 8 }
+          }
+        }
+      ],
+      shifts: [
+        // 2026-12-06 is Sunday: 10:30 vs 10:00 -> 30m late (not 08:00 -> 150m or 06:00 -> 270m)
+        {
+          id: 'sh_sun',
+          employeeId: 'emp_ros_1',
+          branchId: 'br_main',
+          date: '2026-12-06',
+          timeIn: '10:30',
+          timeOut: '18:00',
+          breakHours: 0,
+          status: 'completed'
+        },
+        // 2026-12-07 is Monday (jsDay 1): 09:15 vs 09:00 -> 15m late
+        {
+          id: 'sh_mon',
+          employeeId: 'emp_ros_1',
+          branchId: 'br_main',
+          date: '2026-12-07',
+          timeIn: '09:15',
+          timeOut: '17:00',
+          breakHours: 0,
+          status: 'completed'
+        }
+      ],
+      requests: [],
+      adjustments: [],
+      lateIncidents: [],
+      loans: []
+    };
+
+    const snap = buildAuthoritativeEmployeeSnapshotPayroll({
+      emp,
+      settings,
+      monthStr: '2026-12',
+      todayStr: '2026-12-08'
+    });
+
+    assert.equal(snap.authoritativePayrollSummary.fixedStrictLateMinutes, 45);
+    const sunRow = snap.authoritativeTimeline.rows.find((r) => r.date === '2026-12-06');
+    const monRow = snap.authoritativeTimeline.rows.find((r) => r.date === '2026-12-07');
+    assert.equal(sunRow.strictLateMinutes, 30);
+    assert.equal(monRow.strictLateMinutes, 15);
+
+    // Direct check of getEmployeeDayScheduleServer for month prioritization + hamza/numeric keys
+    const directSun = getEmployeeDayScheduleServer(emp, '2026-12-06', settings, 'br_main');
+    assert.equal(directSun?.start, '10:00');
+    const directMon = getEmployeeDayScheduleServer(emp, '2026-12-07', settings, 'br_main');
+    assert.equal(directMon?.start, '09:00');
+
+    // Cross-branch isolation: empIso has ONLY a roster at br_other; br_main must NOT fall back to it
+    const empIso = { ...emp, id: 'emp_iso_1', code: '602' };
+    const isoSettings = {
+      orgSettings: baseOrgSettings,
+      branches: [
+        { id: 'br_main', name: 'الفرع الرئيسي' },
+        { id: 'br_other', name: 'الفرع الآخر' }
+      ],
+      employees: [empIso],
+      rosters: [
+        {
+          id: 'ros_only_other',
+          employeeId: 'emp_iso_1',
+          branchId: 'br_other',
+          month: '2026-12',
+          status: 'approved',
+          schedule: {
+            'الاحد': { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0 }
+          }
+        }
+      ],
+      shifts: [
+        {
+          id: 'sh_iso_sun',
+          employeeId: 'emp_iso_1',
+          branchId: 'br_main',
+          date: '2026-12-06',
+          timeIn: '09:00',
+          timeOut: '17:00',
+          breakHours: 0,
+          status: 'completed'
+        }
+      ],
+      requests: [],
+      adjustments: [],
+      lateIncidents: [],
+      loans: []
+    };
+
+    assert.equal(getEmployeeDayScheduleServer(empIso, '2026-12-06', isoSettings, 'br_main'), null);
+    const isoSnap = buildAuthoritativeEmployeeSnapshotPayroll({
+      emp: empIso,
+      settings: isoSettings,
+      monthStr: '2026-12',
+      todayStr: '2026-12-06'
+    });
+    assert.equal(isoSnap.authoritativePayrollSummary.noShiftDaysCount, 0);
+    assert.equal(isoSnap.authoritativePayrollSummary.fixedDailyBreakdown['2026-12-06']?.isNoShift, false);
+  });
+
+  it('Test 7: monthly_hourly historical wageHistory cycle uses effective policy rate & breakHours for tiered late penalties', () => {
+    const emp = {
+      id: 'emp_mh_hist',
+      code: '701',
+      name: 'مريم عادل',
+      branchId: 'br_main',
+      wageMode: 'fixed_salary',
+      salary: 5200, // current fixed salary (hourlyRate 25.00 without break) — must NOT be used for 2026-11!
+      workHoursPerDay: 8,
+      workDaysPerMonth: 26,
+      breakHours: 0,
+      fixedSalaryConfig: {
+        monthlyBaseSalary: 5200,
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        breakHoursPerDay: 0,
+        logicType: 'fixed_full',
+        effectiveFromCycle: '2026-12'
+      },
+      wageHistory: [
+        {
+          effectiveFromCycle: '2026-11',
+          wageMode: 'monthly_hourly',
+          salary: 600, // 600 * 8 = 4800 -> dailyRate 184.62 -> netHours 7 -> hourlyRate 26.37
+          workHoursPerDay: 8,
+          workDaysPerMonth: 26,
+          breakHours: 1
+        },
+        {
+          effectiveFromCycle: '2026-12',
+          wageMode: 'fixed_salary',
+          salary: 5200,
+          fixedSalaryConfig: {
+            monthlyBaseSalary: 5200,
+            workHoursPerDay: 8,
+            workDaysPerMonth: 26,
+            breakHoursPerDay: 0,
+            logicType: 'fixed_full'
+          }
+        }
+      ]
+    };
+
+    const customLatePolicy = {
+      enabled: true,
+      tiers: [
+        {
+          id: 't_over_30',
+          minMinutes: 31,
+          maxMinutes: 9999,
+          name: '31+',
+          penalties: [
+            { occurrence: 1, action: 'deduction', label: 'خصم 60 دقيقة', deductionMinutes: 60, isDefaultBeyond: true }
+          ]
+        }
+      ]
+    };
+
+    const settings = {
+      orgSettings: { ...baseOrgSettings, latePenaltyPolicy: customLatePolicy },
+      latePenaltyPolicy: customLatePolicy,
+      branches: [{ id: 'br_main', name: 'الفرع الرئيسي' }],
+      employees: [emp],
+      rosters: [
+        {
+          id: 'ros_mh_nov',
+          employeeId: 'emp_mh_hist',
+          branchId: 'br_main',
+          month: '2026-11',
+          status: 'approved',
+          schedule: {
+            '2026-11-10': { type: 'shift', start: '08:00', end: '16:00', hours: 8 }
+          }
+        }
+      ],
+      shifts: [
+        {
+          id: 'sh_mh_nov',
+          employeeId: 'emp_mh_hist',
+          branchId: 'br_main',
+          date: '2026-11-10',
+          timeIn: '09:00', // 60m late -> 60m tiered deduction
+          timeOut: '17:00', // 8 gross - 1 break = 7 net
+          breakHours: 1,
+          status: 'completed'
+        }
+      ],
+      requests: [],
+      adjustments: [],
+      lateIncidents: [],
+      loans: []
+    };
+
+    const novSnap = buildAuthoritativeEmployeeSnapshotPayroll({
+      emp,
+      settings,
+      monthStr: '2026-11',
+      todayStr: '2026-12-20'
+    });
+    const sum = novSnap.authoritativePayrollSummary;
+    assert.equal(sum.wageMode, 'monthly_hourly');
+    assert.equal(sum.hourlyRate, 26.37);
+    // 60m * (26.37 / 60) = 26.37 (NOT 25.00 from current emp.salary=5200 / break=0!)
+    assert.equal(sum.lateDeduction, 26.37);
+    assert.equal(sum.lateDeductionMinutes, 60);
+    assert.equal(sum.lateIncidentsList.length, 1);
+    assert.equal(sum.lateIncidentsList[0].penaltyAmount, 26.37);
   });
 });

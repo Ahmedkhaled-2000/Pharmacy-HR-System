@@ -17,11 +17,13 @@ import {
 import {
   getCycleDateRange,
   getActivePayrollMonth,
+  getPayrollMonthForDate,
   computeEmployeeLoanDeductionsForPeriod
 } from './payroll-loans-daemon.js';
 import { getEgyptDate } from './egypt-time.js';
 
 const AR_WEEKDAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+const EN_WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 const EMPTY_TIME_TOKENS = new Set(['', '—', '-', 'غير مسجل', 'قيد العمل', 'قيد العمل الآن']);
 
 const DEFAULT_LATE_PENALTY_POLICY_SERVER = {
@@ -123,6 +125,39 @@ function arabicWeekday(dateStr) {
   const d = new Date(`${clean}T12:00:00Z`);
   if (Number.isNaN(d.getTime())) return '';
   return AR_WEEKDAYS[d.getUTCDay()] || '';
+}
+
+function normalizeRosterMonthStr(raw) {
+  if (!raw) return '';
+  const trimmed = String(raw).trim().slice(0, 7);
+  const parts = trimmed.split('-');
+  if (parts.length === 2 && /^\d{4}$/.test(parts[0]) && /^\d{1,2}$/.test(parts[1])) {
+    return `${parts[0]}-${parts[1].padStart(2, '0')}`;
+  }
+  return trimmed;
+}
+
+function getScheduleItemFromMapServer(schedMap, dateStr) {
+  if (!schedMap || typeof schedMap !== 'object') return null;
+  const cleanDate = normalizeDateStr(dateStr);
+  if (cleanDate && schedMap[cleanDate]) {
+    return schedMap[cleanDate];
+  }
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? new Date(`${cleanDate}T12:00:00Z`) : null;
+  const jsDayIdx = d && !Number.isNaN(d.getTime()) ? d.getUTCDay() : null;
+  const arDay = jsDayIdx !== null ? AR_WEEKDAYS[jsDayIdx] : arabicWeekday(cleanDate);
+  if (arDay && schedMap[arDay]) return schedMap[arDay];
+  if (jsDayIdx !== null && schedMap[String(jsDayIdx)]) return schedMap[String(jsDayIdx)];
+
+  const normTarget = normalizeArabicDayName(arDay);
+  const enTarget = jsDayIdx !== null ? EN_WEEKDAYS[jsDayIdx] : '';
+  for (const [k, v] of Object.entries(schedMap)) {
+    if (!v) continue;
+    const trimmed = String(k || '').trim();
+    if (normTarget && normalizeArabicDayName(trimmed) === normTarget) return v;
+    if (enTarget && trimmed.toLowerCase() === enTarget) return v;
+  }
+  return null;
 }
 
 function normalizeOrgSettings(rawOrg = {}) {
@@ -401,7 +436,7 @@ function isVariableScheduleEmployeeServer(emp, dateStr = null, settings = null) 
   );
 }
 
-function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, targetBranchId = null) {
+export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, targetBranchId = null) {
   if (!emp || !dateStr) return null;
   const empIdStr = String(emp.id || '').trim();
   const empCodeStr = String(emp.code || '').trim();
@@ -467,8 +502,7 @@ function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, targetBranchI
   // 2. Active secondment fixed schedule
   const sec = getActiveSecondmentServer(emp, dateStr, settings);
   if (sec && sec.scheduleType === 'fixed' && sec.schedule && (!targetBranchId || isBranchMatch(sec.targetBranchId, targetBranchId))) {
-    const arDay = arabicWeekday(dateStr);
-    const secItem = sec.schedule[dateStr] || sec.schedule[arDay];
+    const secItem = getScheduleItemFromMapServer(sec.schedule, dateStr);
     if (secItem) {
       if (isNoShiftDayItem(secItem)) return { type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0, isFallback: false };
       if (isOffDayItem(secItem)) return { type: 'off', isOff: true, isNoShift: false, start: '', end: '', hours: 0, isFallback: false };
@@ -485,28 +519,70 @@ function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, targetBranchI
   }
 
   // 3. Approved rosters
-  const rosters = Array.isArray(settings?.rosters) ? settings.rosters : [];
+  const rosters = Array.isArray(settings?.rosters)
+    ? settings.rosters
+    : (Array.isArray(settings?.monthlyRoster) ? settings.monthlyRoster : []);
   const normOrg = normalizeOrgSettings(settings?.orgSettings);
-  const dateCycle = getCycleDateRange(null, normOrg);
+  const targetCycleMonth = getPayrollMonthForDate(dateStr, normOrg);
+  const targetCalMonth = normalizeDateStr(dateStr).slice(0, 7);
+  const targetB = targetBranchId || null;
+
   const approvedRosters = rosters.filter((r) => {
     if (!r || r.isFallback || r.isCancelled || r.isDeleted) return false;
-    const isApp = r.status === 'approved' || r.status === 'active' || r.status === 'معتمد' || r.adminApproved === true || r.branchApproved === true || !r.status;
+    const isApp = r.status === 'approved' || r.status === 'active' || r.status === 'معتمد' || r.adminApproved === true || r.isApproved === true || r.branchApproved === true || !r.status;
     if (!isApp) return false;
     if (!doesMatchEmp(r, empIdStr, empCodeStr)) return false;
+    if (
+      targetB &&
+      r.branchId &&
+      r.branchId !== 'all' &&
+      r.branchId !== 'all_branches' &&
+      !r.isUnifiedMaster &&
+      !isBranchMatch(r.branchId, targetB)
+    ) {
+      return false;
+    }
+    const rMonth = normalizeRosterMonthStr(r.month || r.cycleMonth);
+    if (rMonth && rMonth !== targetCycleMonth && rMonth !== targetCalMonth) {
+      return false;
+    }
+    if (!rMonth && r.fromDate && r.toDate) {
+      const cleanDate = normalizeDateStr(dateStr);
+      if (cleanDate < normalizeDateStr(r.fromDate) || cleanDate > normalizeDateStr(r.toDate)) {
+        return false;
+      }
+    }
     return Boolean(r.schedule || r.dailySchedule || r.days);
   });
 
-  const targetB = targetBranchId || null;
-  const matchedRoster = approvedRosters.find((r) => {
-    if (targetB && r.branchId && !r.isUnifiedMaster && !isBranchMatch(r.branchId, targetB)) return false;
-    const sched = r.schedule || r.dailySchedule || r.days;
-    return Boolean(sched && (sched[dateStr] || sched[arabicWeekday(dateStr)]));
-  }) || approvedRosters[0] || null;
+  const scoredRosters = approvedRosters
+    .map((r, idx) => {
+      const rMonth = normalizeRosterMonthStr(r.month || r.cycleMonth);
+      const schedMap = r.schedule || r.dailySchedule || r.days;
+      const hasExactDate = Boolean(schedMap && schedMap[dateStr]);
+      const hasDayItem = Boolean(getScheduleItemFromMapServer(schedMap, dateStr));
+      let score = 0;
+      if (rMonth) {
+        if (targetCycleMonth && rMonth === targetCycleMonth) score += 1000;
+        else if (targetCalMonth && rMonth === targetCalMonth) score += 900;
+      } else if (r.fromDate && r.toDate) {
+        score += 850;
+      } else {
+        score += 500;
+      }
+      if (targetB && r.branchId && isBranchMatch(r.branchId, targetB)) score += 200;
+      if (!targetB && r.isUnifiedMaster) score += 50;
+      if (hasExactDate) score += 50;
+      else if (hasDayItem) score += 20;
+      return { r, score, idx };
+    })
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+
+  const matchedRoster = scoredRosters[0]?.r || null;
 
   if (matchedRoster) {
     const schedMap = matchedRoster.schedule || matchedRoster.dailySchedule || matchedRoster.days;
-    const arDay = arabicWeekday(dateStr);
-    const rawItem = schedMap?.[dateStr] || schedMap?.[arDay] || null;
+    const rawItem = getScheduleItemFromMapServer(schedMap, dateStr);
     if (rawItem) {
       if (isNoShiftDayItem(rawItem)) {
         return { ...rawItem, type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0, isFallback: false };
@@ -546,13 +622,29 @@ function hasApprovedRosterForEmp(emp, dateStr, settings = {}, targetBranchId = n
   if (!emp || isVariableScheduleEmployeeServer(emp, dateStr, settings)) return false;
   const empIdStr = String(emp.id || '').trim();
   const empCodeStr = String(emp.code || '').trim();
-  const rosters = Array.isArray(settings?.rosters) ? settings.rosters : [];
+  const normOrg = normalizeOrgSettings(settings?.orgSettings);
+  const targetCycleMonth = getPayrollMonthForDate(dateStr, normOrg);
+  const targetCalMonth = normalizeDateStr(dateStr).slice(0, 7);
+  const rosters = Array.isArray(settings?.rosters)
+    ? settings.rosters
+    : (Array.isArray(settings?.monthlyRoster) ? settings.monthlyRoster : []);
   return rosters.some((r) => {
     if (!r || r.isFallback || r.isCancelled || r.isDeleted) return false;
-    const isApp = r.status === 'approved' || r.adminApproved === true || r.isApproved === true || r.branchApproved === true || !r.status;
+    const isApp = r.status === 'approved' || r.status === 'active' || r.status === 'معتمد' || r.adminApproved === true || r.isApproved === true || r.branchApproved === true || !r.status;
     if (!isApp) return false;
     if (!doesMatchEmp(r, empIdStr, empCodeStr)) return false;
-    if (targetBranchId && r.branchId && !r.isUnifiedMaster && !isBranchMatch(r.branchId, targetBranchId)) return false;
+    if (
+      targetBranchId &&
+      r.branchId &&
+      r.branchId !== 'all' &&
+      r.branchId !== 'all_branches' &&
+      !r.isUnifiedMaster &&
+      !isBranchMatch(r.branchId, targetBranchId)
+    ) {
+      return false;
+    }
+    const rMonth = normalizeRosterMonthStr(r.month || r.cycleMonth);
+    if (rMonth && rMonth !== targetCycleMonth && rMonth !== targetCalMonth) return false;
     return Boolean(r.schedule || r.dailySchedule || r.days);
   });
 }
@@ -1866,11 +1958,12 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
     for (const r of allRosters) {
       if (!r || !doesMatchEmp(r, empIdStr, empCodeStr)) continue;
       if (r.status && r.status !== 'approved' && !r.adminApproved) continue;
-      if (r.month && String(r.month).slice(0, 7) !== targetMonth) continue;
+      const rMonth = normalizeRosterMonthStr(r.month || r.cycleMonth);
+      if (rMonth && rMonth !== targetMonth) continue;
       const sched = r.schedule || r.dailySchedule || r.days;
       if (!sched || typeof sched !== 'object') continue;
       for (const d of cycleDates) {
-        const item = sched[d] || sched[arabicWeekday(d)];
+        const item = getScheduleItemFromMapServer(sched, d);
         if (!item || isOffDayItem(item) || isNoShiftDayItem(item) || item.isOtherBranchShift) continue;
         const iBranch = item.branchId || r.branchId;
         if (iBranch && !isBranchMatch(iBranch, bObj)) set.add(d);
@@ -2199,13 +2292,33 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
   let legacyLateMinutes = 0;
   let legacyIncidents = [];
   if (shouldRunLegacyLate) {
-    const primRates = calculateRatesAndSalariesServer({
-      salaryInput: emp.salary || 0,
-      workHoursPerDay: emp.workHoursPerDay || emp.workHours || 8,
-      workDaysPerMonth: emp.workDaysPerMonth || emp.workDays || 26,
-      breakHours: emp.breakHours ?? emp.defaultBreakHours ?? 0
-    });
-    const mhMinuteRate = (primRates.hourlyRate || 0) / 60;
+    const mhPolicy = resolveEffectiveWagePolicyServer(emp, null, targetMonth);
+    let mhHourlyRate = 0;
+    if (mhPolicy.wageMode === 'monthly_hourly') {
+      const primRates = calculateRatesAndSalariesServer({
+        salaryInput: mhPolicy.salaryInput || 0,
+        workHoursPerDay: mhPolicy.workHoursPerDay || 8,
+        workDaysPerMonth: mhPolicy.workDaysPerMonth || 26,
+        breakHours: mhPolicy.breakHours ?? 0
+      });
+      mhHourlyRate = primRates.hourlyRate || 0;
+    } else {
+      const firstMhBranch = Object.values(perBranch).find(
+        (pb) => pb && pb.wageMode === 'monthly_hourly' && pb.hourlyRate > 0
+      );
+      if (firstMhBranch) {
+        mhHourlyRate = firstMhBranch.hourlyRate;
+      } else {
+        const primRates = calculateRatesAndSalariesServer({
+          salaryInput: emp.salary || 0,
+          workHoursPerDay: emp.workHoursPerDay || emp.workHours || 8,
+          workDaysPerMonth: emp.workDaysPerMonth || emp.workDays || 26,
+          breakHours: emp.breakHours ?? emp.defaultBreakHours ?? 0
+        });
+        mhHourlyRate = primRates.hourlyRate || 0;
+      }
+    }
+    const mhMinuteRate = mhHourlyRate / 60;
     const mhRes = evaluateTieredLatePenaltiesServer({
       emp,
       targetBranchId: null,
