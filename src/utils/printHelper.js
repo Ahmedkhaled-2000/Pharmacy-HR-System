@@ -14,6 +14,11 @@ import {
   resolveEffectiveBranchSalary,
   findBranchSummaryEntry
 } from './branchMatcher.js';
+import {
+  FIXED_HOURS_DEFICIT_REJECTION_TEXT,
+  getWageModeDisplayMeta,
+  buildFixedPayslipDisplayData
+} from './fixedPayslipViewModel.js';
 
 export const NativePrint = registerPlugin('NativePrint');
 
@@ -758,17 +763,20 @@ export function generateOfficialPayslipHTML({
   const deferredLoans = summary.deferredLoansBreakdown || loansCalc.deferredItems || [];
 
   const isVariableSchedule = Boolean(emp?.noMonthlySchedule);
+  const isFixedSalaryMode = summary?.wageMode === 'fixed_salary' || summary?.wageMode === 'mixed';
 
   // 5. Absence deductions (الغياب)
-  const absenceDaysCount = isVariableSchedule ? 0 : (summary.absenceDaysCount || 0);
-  const absenceDeductionTotal = isVariableSchedule ? 0 : (summary.absenceDeduction || 0);
-  const absenceItem = (!isVariableSchedule && absenceDaysCount > 0) ? [{
+  const absenceDaysCount = (isVariableSchedule && !isFixedSalaryMode) ? 0 : (summary.absenceDaysCount || 0);
+  const absenceDeductionTotal = (isVariableSchedule && !isFixedSalaryMode) ? 0 : (summary.absenceDeduction || 0);
+  const absenceItem = (!(isVariableSchedule && !isFixedSalaryMode) && absenceDaysCount > 0) ? [{
     id: 'absence_summary',
     date: `${month} (غيابات الشهر)`,
     typeLabel: '🚫 غياب بدون إذن رسمي',
     amount: absenceDeductionTotal,
     isPositive: false,
-    details: `خصم عدد (${absenceDaysCount}) يوم غياب بدون إذن عن الورديات بسعر اليوم (${fmt(dailyRate)} ج.م)`,
+    details: absenceDeductionTotal > 0
+      ? `خصم عدد (${absenceDaysCount}) يوم غياب بدون إذن عن الورديات بسعر اليوم (${fmt(dailyRate)} ج.م)`
+      : `عدد (${absenceDaysCount}) يوم غياب بدون إذن عن الورديات (غير مدفوع - 0 س)`,
     color: '#b91c1c'
   }] : [];
 
@@ -876,6 +884,16 @@ export function generateOfficialPayslipHTML({
         const secBadge = `<span style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8.5px; display: inline-block;">🔄 وردية انتداب (${row.targetBranchName || row.branchName || 'فرع الانتداب'})</span>`;
         badge = badge ? `${badge}<br/>${secBadge}` : secBadge;
       }
+      if (row.hoursDeficitStatus === 'rejected') {
+        const defRejBadge = `<span style="background: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8px; display: inline-block; margin-top: 2px;">⚠️ ${FIXED_HOURS_DEFICIT_REJECTION_TEXT}</span>`;
+        badge = badge ? `${badge}<br/>${defRejBadge}` : defRejBadge;
+      } else if (row.hoursDeficitStatus === 'pending') {
+        const defPendBadge = `<span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8px; display: inline-block; margin-top: 2px;">⏳ ${row.hoursDeficitReason || 'بانتظار موافقة الإدارة العليا على ساعات اليوم'}</span>`;
+        badge = badge ? `${badge}<br/>${defPendBadge}` : defPendBadge;
+      } else if (row.hoursDeficitStatus === 'approved') {
+        const defAppBadge = `<span style="background: #f0fdf4; color: #15803d; border: 1px solid #86efac; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8px; display: inline-block; margin-top: 2px;">✅ حضور معتمد (تجاوز نقص الساعات)</span>`;
+        badge = badge ? `${badge}<br/>${defAppBadge}` : defAppBadge;
+      }
       if (restWorkBadgeHtml) {
         badge = badge ? `${badge}<br/>${restWorkBadgeHtml}` : restWorkBadgeHtml;
       }
@@ -885,6 +903,10 @@ export function generateOfficialPayslipHTML({
       if (otBadgeHtml) {
         badge = badge ? `${badge}<br/>${otBadgeHtml}` : otBadgeHtml;
       }
+    } else if (row.type === 'full_salary_day') {
+      badge = `<span style="background: #dcfce7; color: #15803d; border: 1px solid #86efac; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8.5px;">✅ يوم محسوب بالراتب الثابت الكامل</span>`;
+    } else if (row.type === 'out_of_contract') {
+      badge = `<span style="background: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8.5px;">🔒 خارج التعاقد</span>`;
     } else if (row.type === 'no_shift') {
       badge = `<span style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 8.5px;">⏸️ ليس له وردية</span>`;
     } else if (row.type === 'rest') {
@@ -916,55 +938,65 @@ export function generateOfficialPayslipHTML({
   });
 
   // 3. Absence days (أيام الغياب غير المبرر عن الورديات المجدولة - للأيام المنقضية فقط)
-  // لا تنطبق على الموظفين ذوي طبيعة العمل المتغيرة بدون جدول شهري ثابت
+  // لا تنطبق على الموظفين ذوي طبيعة العمل المتغيرة بدون جدول شهري ثابت (ما لم يكن نظام راتب ثابت بجدول مرن)
   const absenceDayItems = [];
-  if (!isVariableSchedule) {
+  if (!isVariableSchedule || isFixedSalaryMode) {
     const today = getRealTodayStr();
     const hireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
     cycleDates.forEach(dateStr => {
       if (dateStr >= today) return; // لا تحتسب الأيام الحالية أو المستقبلية كغياب
       if (hireDate && dateStr < hireDate) return; // 🛡️ حصانة مطلقة: لا غياب إطلاقاً قبل تاريخ التعيين الرسمي
       if (shiftDatesSet.has(dateStr) || leaveDatesSet.has(dateStr)) return;
+      const fixedAbsRow = isFixedSalaryMode ? summary?.fixedDailyBreakdown?.[dateStr] : null;
       const daySched = getEmployeeDaySchedule(emp.id, dateStr, state, selectedBranchId);
-      if (daySched && daySched.type !== 'off' && !daySched.isOff && daySched.type !== 'no_shift' && !daySched.isNoShift && !daySched.isOtherBranchShift) {
-        const shiftBranch = daySched.branchId ? getBranchName(daySched.branchId) : '';
-        const shiftTime = (daySched.start && daySched.end) ? `${daySched.start} - ${daySched.end}` : 'وردية كاملة';
+      const isFixedAbsent = Boolean(fixedAbsRow && (fixedAbsRow.status === 'absent' || fixedAbsRow.absenceDeduction > 0));
+      const isRegularAbsent = Boolean(!isVariableSchedule && daySched && daySched.type !== 'off' && !daySched.isOff && daySched.type !== 'no_shift' && !daySched.isNoShift && !daySched.isOtherBranchShift);
+      if (isFixedAbsent || isRegularAbsent) {
+        const shiftBranch = daySched?.branchId ? getBranchName(daySched.branchId) : '';
+        const shiftTime = (daySched?.start && daySched?.end) ? `${daySched.start} - ${daySched.end}` : 'وردية كاملة';
+        const rowDed = isFixedSalaryMode ? (fixedAbsRow?.absenceDeduction || dailyRate) : dailyRate;
         absenceDayItems.push({
           id: `abs_${dateStr}`,
           date: dateStr,
           dateRangeLabel: `${arabicWeekday(dateStr)} ${dateStr}`,
           dayName: arabicWeekday(dateStr),
-          scheduledShift: `${shiftTime}${daySched.isSwapped ? ` (بديل عن ${daySched.swappedWithName || 'الزميل'})` : ''}${shiftBranch ? ` (${shiftBranch})` : ''}`,
-          deductionAmt: dailyRate,
-          effectLabel: `🔴 مخصوم (-${fmt(dailyRate)} ج.م)`,
+          scheduledShift: `${shiftTime}${daySched?.isSwapped ? ` (بديل عن ${daySched.swappedWithName || 'الزميل'})` : ''}${shiftBranch ? ` (${shiftBranch})` : ''}`,
+          deductionAmt: rowDed,
+          effectLabel: `🔴 مخصوم (-${fmt(rowDed)} ج.م)`,
           effectColor: '#dc2626',
-          reason: daySched.isSwapped ? `غياب عن وردية متبدلة معتمدة لتغطية ${daySched.swappedWithName || 'الزميل'}` : 'غياب بدون إذن رسمي / عدم تسجيل بصمة حضور أو تقديم طلب إجازة'
+          reason: daySched?.isSwapped ? `غياب عن وردية متبدلة معتمدة لتغطية ${daySched.swappedWithName || 'الزميل'}` : 'غياب بدون إذن رسمي / عدم تسجيل بصمة حضور أو تقديم طلب إجازة'
         });
       }
     });
   }
 
-  const totalAbsenceDaysCount = isVariableSchedule ? 0 : (summary.absenceDaysCount !== undefined ? summary.absenceDaysCount : absenceDayItems.length);
-  const totalAbsenceDeductionAmt = isVariableSchedule ? 0 : (summary.absenceDeduction !== undefined ? summary.absenceDeduction : Math.round(totalAbsenceDaysCount * dailyRate * 100) / 100);
+  const totalAbsenceDaysCount = (isVariableSchedule && !isFixedSalaryMode) ? 0 : (summary.absenceDaysCount !== undefined ? summary.absenceDaysCount : absenceDayItems.length);
+  const totalAbsenceDeductionAmt = (isVariableSchedule && !isFixedSalaryMode) ? 0 : (summary.absenceDeduction !== undefined ? summary.absenceDeduction : Math.round(totalAbsenceDaysCount * dailyRate * 100) / 100);
 
-  if (!isVariableSchedule && absenceDayItems.length === 0 && totalAbsenceDaysCount > 0) {
+  if ((!isVariableSchedule || isFixedSalaryMode) && absenceDayItems.length === 0 && totalAbsenceDaysCount > 0) {
     for (let i = 0; i < totalAbsenceDaysCount; i++) {
+      const perDayDed = totalAbsenceDeductionAmt > 0 && totalAbsenceDaysCount > 0
+        ? Math.round((totalAbsenceDeductionAmt / totalAbsenceDaysCount) * 100) / 100
+        : dailyRate;
       absenceDayItems.push({
         id: `abs_sum_${i + 1}`,
         date: `${month}`,
         dateRangeLabel: `يوم غياب مسجل بالشهر (#${i + 1})`,
         dayName: 'غياب',
         scheduledShift: 'وردية عمل مجدولة',
-        deductionAmt: dailyRate,
-        effectLabel: `🔴 مخصوم (-${fmt(dailyRate)} ج.م)`,
+        deductionAmt: perDayDed,
+        effectLabel: `🔴 مخصوم (-${fmt(perDayDed)} ج.م)`,
         effectColor: '#dc2626',
         reason: 'غياب بدون إذن رسمي مسجل في نظام المرتبات'
       });
     }
   }
 
-  // Request 24: Remove loans and unpaid leaves from generalFinancialItems
-  const generalFinancialItems = [...allowanceItems, ...manualItems, ...absenceItem];
+  const fixedDisplay = buildFixedPayslipDisplayData(summary, { rows: unifiedTableRows }, emp);
+  const wageMeta = fixedDisplay.wageMeta;
+
+  // Request 24: Remove loans and unpaid leaves from generalFinancialItems (except explicit fixed_salary deductions)
+  const generalFinancialItems = [...allowanceItems, ...manualItems, ...absenceItem, ...fixedDisplay.fixedDeductionItems];
   const isCompact = printFitMode === 'single_page';
 
   return `
@@ -1000,6 +1032,9 @@ export function generateOfficialPayslipHTML({
           <div>المسمى الوظيفي: <strong>${emp?.jobTitle || '—'}</strong></div>
           <div>الفرع / الفروع: <strong>${branchNames}</strong></div>
           <div>رقم الهاتف: <strong>${emp?.phone || '—'}</strong></div>
+          <div style="grid-column: 1 / -1; margin-top: 2px;">
+            نظام الأجر المعتمد: <span style="background: ${wageMeta.bg}; color: ${wageMeta.text}; border: 1px solid ${wageMeta.border}; padding: 1px 7px; border-radius: 5px; font-weight: 800; font-size: 10px;">${wageMeta.label}</span>
+          </div>
         </div>
       </div>
 
@@ -1036,33 +1071,34 @@ export function generateOfficialPayslipHTML({
     const bBaseEarn = bSum.baseEarnings !== undefined ? bSum.baseEarnings : (bHours * bHourlyRate);
     const bOtHours = bSum.approvedOtHours ?? bSum.approvedOvertimeHours ?? 0;
     const bOtEarn = bSum.otEarnings ?? bSum.overtimeEarnings ?? 0;
+    const bWageMeta = getWageModeDisplayMeta(bSum, bd);
 
     return `
                 <div style="border: 1.5px solid #bbf7d0; border-radius: 6px; overflow: hidden; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
-                  <div style="background: #f0fdf4; padding: 4px 8px; color: #047857; font-weight: 800; font-size: 10.5px; border-bottom: 1.5px solid #bbf7d0; display: flex; justify-content: space-between; align-items: center;">
+                  <div style="background: #f0fdf4; padding: 4px 8px; color: #047857; font-weight: 800; font-size: 10.5px; border-bottom: 1.5px solid #bbf7d0; display: flex; justify-content: space-between; align-items: center; gap: 4px;">
                     <span>📍 ${bName}</span>
-                    <span style="font-size: 9px; background: #dcfce7; padding: 1px 5px; border-radius: 4px; color: #166534;">فرع #${idx + 1}</span>
+                    <span style="font-size: 8px; background: ${bWageMeta.bg}; color: ${bWageMeta.text}; border: 1px solid ${bWageMeta.border}; padding: 1px 5px; border-radius: 4px;">${bWageMeta.shortLabel}</span>
                   </div>
                   <div style="padding: 5px 8px; display: flex; flex-direction: column; gap: 3px; font-size: 9.5px;">
                     <div style="display: flex; justify-content: space-between; border-bottom: 1px dotted #cbd5e1; padding-bottom: 2px;">
-                      <span>1. سعر الساعة (الإدارة):</span>
-                      <strong style="direction: ltr;">${fmt(bSalary)} ج.م ${(bInherited || bSum.inheritedPrimarySalary) ? '<span style="font-size:8px;color:#0284c7;">(موروث)</span>' : ''}</strong>
+                      <span>${bWageMeta.isFixed ? '1. الراتب الشهري الثابت:' : '1. سعر الساعة (الإدارة):'}</span>
+                      <strong style="direction: ltr;">${fmt(bWageMeta.isFixed ? (bSum.effectiveSalary || bSum.monthlySalary || bSalary) : bSalary)} ج.م ${(bInherited || bSum.inheritedPrimarySalary) ? '<span style="font-size:8px;color:#0284c7;">(موروث)</span>' : ''}</strong>
                     </div>
                     <div style="display: flex; justify-content: space-between; border-bottom: 1px dotted #cbd5e1; padding-bottom: 2px;">
                       <span>2. ساعات اليوم / أيام الشهر:</span>
                       <strong>${bWorkHours} س · ${bWorkDays} يوم</strong>
                     </div>
                     <div style="display: flex; justify-content: space-between; border-bottom: 1px dotted #cbd5e1; padding-bottom: 2px;">
-                      <span>3. سعر اليوم:</span>
+                      <span>${bWageMeta.isFixed ? '3. أجر اليوم المعتمد:' : '3. سعر اليوم:'}</span>
                       <strong style="color: #047857;">${fmt(bDailyRate)} ج.م/يوم</strong>
                     </div>
                     <div style="display: flex; justify-content: space-between; border-bottom: 1px dotted #cbd5e1; padding-bottom: 2px; color: #047857; font-weight: bold;">
-                      <span>✅ 4. سعر الساعة المعتمد:</span>
+                      <span>${bWageMeta.isFixed ? '✅ 4. أجر الساعة الإضافي:' : '✅ 4. سعر الساعة المعتمد:'}</span>
                       <span>${fmt(bHourlyRate)} ج.م/س</span>
                     </div>
                     <div style="display: flex; justify-content: space-between; border-bottom: 1px dotted #cbd5e1; padding-bottom: 2px; color: #1e293b;">
-                      <span>5. الساعات المسجلة بالفرع:</span>
-                      <strong style="font-size: 10px;">${fmt(bHours)} س${bPaidLeaveDays > 0 ? ` <span style="font-size:8px;color:#15803d;">(عمل: ${fmt(bWorkedHours)} + إجازة: ${fmt(bPaidLeaveHours)})</span>` : ''}</strong>
+                      <span>${bWageMeta.isFixed ? '5. الأيام / الساعات المسجلة:' : '5. الساعات المسجلة بالفرع:'}</span>
+                      <strong style="font-size: 10px;">${bWageMeta.isFixed ? `${bSum.accomplishedWorkDaysCount || 0} يوم (${fmt(bHours)} س)` : `${fmt(bHours)} س`}${bPaidLeaveDays > 0 ? ` <span style="font-size:8px;color:#15803d;">(عمل: ${fmt(bWorkedHours)} + إجازة: ${fmt(bPaidLeaveHours)})</span>` : ''}</strong>
                     </div>
                     ${bPaidLeaveDays > 0 ? `
                       <div style="display: flex; justify-content: space-between; border-bottom: 1px dotted #cbd5e1; padding-bottom: 2px; color: #15803d; background: #f0fdf4; padding: 1px 4px; border-radius: 3px; font-weight: bold;">
@@ -1100,12 +1136,12 @@ export function generateOfficialPayslipHTML({
           <div style="border: 1.5px solid #bbf7d0; border-radius: 8px; overflow: hidden; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
             <div style="background: #f0fdf4; padding: 6px 12px; color: #047857; font-weight: 800; font-size: 11.5px; border-bottom: 1.5px solid #bbf7d0; display: flex; align-items: center; gap: 6px; font-family: 'Cairo', sans-serif;">
               <span>⚙️</span>
-              <span>احتساب سعر الساعة وأجر اليوم وفق المعادلة المعتمدة</span>
+              <span>${fixedDisplay.isFixedSalary ? 'معدلات الراتب الثابت الأساسي' : 'احتساب سعر الساعة وأجر اليوم وفق المعادلة المعتمدة'}</span>
             </div>
             <div style="padding: 8px 12px; display: flex; flex-direction: column; gap: 5px; font-size: 10.5px;">
               <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px dotted #cbd5e1; padding-bottom: 4px;">
-                <span style="color: #334155;">1. سعر الساعة الشهري (المدخل من الإدارة)</span>
-                <strong style="color: #0f172a; direction: ltr;">${fmt(baseSalary)} ج.م ${isTargetInheritedSalary ? '<span style="font-size:8.5px;color:#0284c7;">(موروث)</span>' : ''}</strong>
+                <span style="color: #334155;">${fixedDisplay.isFixedSalary ? '1. الراتب الشهري التعاقدي (ثابت)' : '1. سعر الساعة الشهري (المدخل من الإدارة)'}</span>
+                <strong style="color: #0f172a; direction: ltr;">${fmt(fixedDisplay.isFixedSalary ? (summary.monthlySalary || baseSalary) : baseSalary)} ج.م ${isTargetInheritedSalary ? '<span style="font-size:8.5px;color:#0284c7;">(موروث)</span>' : ''}</strong>
               </div>
               <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px dotted #cbd5e1; padding-bottom: 4px;">
                 <span style="color: #334155;">2. ساعات العمل اليومية المدخلة</span>
@@ -1116,11 +1152,11 @@ export function generateOfficialPayslipHTML({
                 <strong style="color: #0f172a;">${workDaysPerMonth} يوم / شهر</strong>
               </div>
               <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px dotted #cbd5e1; padding-bottom: 4px;">
-                <span style="color: #334155;">4. سعر اليوم = (${fmt(baseSalary)} × ${workHoursPerDay}) ÷ ${workDaysPerMonth}</span>
+                <span style="color: #334155;">${fixedDisplay.isFixedSalary ? `4. أجر اليوم = ${fmt(summary.monthlySalary || baseSalary)} ÷ ${workDaysPerMonth}` : `4. سعر اليوم = (${fmt(baseSalary)} × ${workHoursPerDay}) ÷ ${workDaysPerMonth}`}</span>
                 <strong style="color: #047857;">${fmt(dailyRate)} ج.م / يوم</strong>
               </div>
               <div style="display: flex; justify-content: space-between; align-items: center; color: #047857; font-weight: 800; font-size: 11px; padding-top: 2px;">
-                <span>✅ 5. سعر الساعة اليومي = ${fmt(dailyRate)} ÷ ${workHoursPerDay}</span>
+                <span>${fixedDisplay.isFixedSalary ? `✅ 5. أجر الساعة الإضافي = ${fmt(dailyRate)} ÷ ${workHoursPerDay}` : `✅ 5. سعر الساعة اليومي = ${fmt(dailyRate)} ÷ ${workHoursPerDay}`}</span>
                 <span>${fmt(hourlyRate)} ج.م / ساعة</span>
               </div>
             </div>
@@ -1130,17 +1166,28 @@ export function generateOfficialPayslipHTML({
           <div style="border: 1.5px solid #bbf7d0; border-radius: 8px; overflow: hidden; background: #ffffff; display: flex; flex-direction: column; justify-content: space-between; box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
             <div style="background: #f0fdf4; padding: 6px 12px; color: #047857; font-weight: 800; font-size: 11.5px; border-bottom: 1.5px solid #bbf7d0; display: flex; align-items: center; gap: 6px; font-family: 'Cairo', sans-serif;">
               <span>⏱️</span>
-              <span>ساعات العمل وأجر اليوم / المستحقات</span>
+              <span>${fixedDisplay.isFixedSalary ? 'أيام الاستحقاق الأساسي والمستحقات' : 'ساعات العمل وأجر اليوم / المستحقات'}</span>
             </div>
             <div style="padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 10.5px; flex: 1; justify-content: center;">
-              <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px;">
-                <span style="color: #334155; font-weight: 600;">عدد ساعات العمل الأساسية المسجلة</span>
-                <strong style="color: #0f172a; font-size: 11px;">${fmt(totalHours)} ساعة</strong>
-              </div>
-              <div style="display: flex; justify-content: space-between; align-items: center; color: #047857; font-weight: 800; font-size: 11px; ${summary.approvedOvertimeHours > 0 ? 'border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px;' : ''}">
-                <span>المستحقات الأساسية (${fmt(totalHours)} س × ${fmt(hourlyRate)} ج.م)</span>
-                <span style="font-size: 11.5px;">${fmt(baseEarnings)} ج.م</span>
-              </div>
+              ${fixedDisplay.isFixedSalary ? `
+                <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px;">
+                  <span style="color: #334155; font-weight: 600;">الأيام المحتسبة بالدورة (${summary.completedCycle ? 'مكتملة' : 'حتى تاريخه'})</span>
+                  <strong style="color: #0f172a; font-size: 11px;">${summary.accomplishedWorkDaysCount || 0} يوم (${fmt(totalHours)} س)</strong>
+                </div>
+                <div style="display: flex; justify-content: space-between; align-items: center; color: #047857; font-weight: 800; font-size: 11px; ${summary.approvedOvertimeHours > 0 ? 'border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px;' : ''}">
+                  <span>المستحقات الأساسية (${summary.completedCycle ? 'راتب كامل' : `${summary.accomplishedWorkDaysCount || 0} يوم × ${fmt(dailyRate)}`})</span>
+                  <span style="font-size: 11.5px;">${fmt(baseEarnings)} ج.م</span>
+                </div>
+              ` : `
+                <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px;">
+                  <span style="color: #334155; font-weight: 600;">عدد ساعات العمل الأساسية المسجلة</span>
+                  <strong style="color: #0f172a; font-size: 11px;">${fmt(totalHours)} ساعة</strong>
+                </div>
+                <div style="display: flex; justify-content: space-between; align-items: center; color: #047857; font-weight: 800; font-size: 11px; ${summary.approvedOvertimeHours > 0 ? 'border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px;' : ''}">
+                  <span>المستحقات الأساسية (${fmt(totalHours)} س × ${fmt(hourlyRate)} ج.م)</span>
+                  <span style="font-size: 11.5px;">${fmt(baseEarnings)} ج.م</span>
+                </div>
+              `}
               ${summary.approvedOvertimeHours > 0 ? `
                 <div style="display: flex; justify-content: space-between; align-items: center; color: #166534; font-weight: 800; font-size: 11px;">
                   <span>⭐ أجر الوقت الإضافي (${fmt(summary.approvedOvertimeHours)} س × ${fmt(hourlyRate)} ج.م)</span>
@@ -1567,7 +1614,24 @@ export function generateOfficialPayslipHTML({
                       <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : 'inherit;'}">${isRej ? '0 س (غير محتسبة)' : (
                   item.isOtApproved ? `${fmt(item.totalShiftHours)} س<div style="font-size: 7.5px; color: #16a34a;">(أساسي: ${fmt(item.effHours)} + إضافي: ${fmt(item.otHours)})</div>` : `${fmt(item.effHours)} س`
                 )}</td>
-                      <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : '#0d9488;'}">${isRej ? '0.00 ج.م' : `${fmt(item.earnings)} ج.م`}</td>
+                      <td style="padding: 2px; font-weight: bold; color: ${isRej ? '#dc2626;' : '#0d9488;'}">${isRej ? '0.00 ج.م' : `${fmt(item.earnings)} ج.م${item.hoursDeficitDeduction > 0 ? `<div style="font-size:7.5px;color:#dc2626;">-${fmt(item.hoursDeficitDeduction)} ج.م (نقص ساعات)</div>` : ''}${item.strictTimeDeduction > 0 ? `<div style="font-size:7.5px;color:#b45309;">-${fmt(item.strictTimeDeduction)} ج.م (التزام صارم)</div>` : ''}`}</td>
+                    </tr>
+                  `;
+            } else if (item.type === 'full_salary_day' || item.type === 'out_of_contract') {
+              return `
+                    <tr style="background: ${item.type === 'full_salary_day' ? '#f0fdf4' : '#f8fafc'};">
+                      <td style="padding: 2px; border: 1px solid #cbd5e1; color: #475569;">${idx + 1}</td>
+                      <td style="padding: 2px; border: 1px solid #cbd5e1; font-weight: bold; color: ${item.type === 'full_salary_day' ? '#15803d' : '#64748b'};">
+                        ${item.dayName} ${item.date}
+                        ${item.reason ? `<div style="font-size: 8px; color: #475569; font-weight: normal; margin-top: 1px;">${item.reason}</div>` : ''}
+                      </td>
+                      <td style="padding: 2px; border: 1px solid #cbd5e1; color: #64748b;">—</td>
+                      <td style="padding: 2px; border: 1px solid #cbd5e1; color: #64748b;">—</td>
+                      <td style="padding: 2px; border: 1px solid #cbd5e1; color: #64748b;">—</td>
+                      <td style="padding: 2px; border: 1px solid #cbd5e1;">${item.badge || item.statusLabel}</td>
+                      <td style="padding: 2px; border: 1px solid #cbd5e1; font-weight: bold; color: ${item.effectColor || '#15803d'};">
+                        ${item.effectLabel}
+                      </td>
                     </tr>
                   `;
             } else if (item.type === 'pre_hire') {
@@ -1796,6 +1860,85 @@ export function generateOfficialPayslipHTML({
         `;
     })()}
 
+      <!-- Fixed Salary Logic 2 Deficit Days & Logic 3 Strict Attendance Tables -->
+      ${fixedDisplay.logic2DeficitRows.length > 0 ? `
+        <div style="margin-bottom: 8px; page-break-inside: avoid;">
+          <div style="font-weight: 800; color: #991b1b; font-size: 11px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center;">
+            <span>⏳ أيام نقص الساعات المعتمدة (المنطق 2 — ${fixedDisplay.logic2DeficitRows.length} يوم):</span>
+            <span style="font-size: 9.5px; color: #991b1b; font-weight: bold;">إجمالي الخصم: -${fmt(summary.fixedHoursDeficitDeduction || 0)} ج.م</span>
+          </div>
+          <table style="width: 100%; border-collapse: collapse; font-size: 9.5px; text-align: center;">
+            <thead>
+              <tr style="background: #fee2e2; color: #991b1b; font-weight: 800;">
+                <th style="padding: 2.5px;">اليوم والتاريخ</th>
+                <th style="padding: 2.5px;">الحد الأدنى</th>
+                <th style="padding: 2.5px;">الصافي الفعلي</th>
+                <th style="padding: 2.5px;">الحالة والسبب</th>
+                <th style="padding: 2.5px;">الخصم</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${fixedDisplay.logic2DeficitRows.map((dRow) => `
+                <tr style="background: ${dRow.hoursDeficitStatus === 'rejected' ? '#fff5f5' : '#fffbeb'};">
+                  <td style="padding: 2px; border: 1px solid #fca5a5; font-weight: bold;">${dRow.dayName} ${dRow.date}</td>
+                  <td style="padding: 2px; border: 1px solid #fca5a5;">${dRow.requiredHours} س</td>
+                  <td style="padding: 2px; border: 1px solid #fca5a5; font-weight: bold;">${dRow.actualWorkedHours} س</td>
+                  <td style="padding: 2px; border: 1px solid #fca5a5; font-weight: bold; color: ${dRow.hoursDeficitStatus === 'rejected' ? '#dc2626' : '#d97706'};">
+                    ${dRow.hoursDeficitStatus === 'rejected' ? FIXED_HOURS_DEFICIT_REJECTION_TEXT : dRow.reason}
+                  </td>
+                  <td style="padding: 2px; border: 1px solid #fca5a5; font-weight: bold; color: #dc2626;">-${fmt(dRow.deductionAmount)} ج.م</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : ''}
+
+      ${fixedDisplay.logic3StrictRows.length > 0 ? `
+        <div style="margin-bottom: 8px; page-break-inside: avoid;">
+          <div style="font-weight: 800; color: #92400e; font-size: 11px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center;">
+            <span>⏱️ تفاصيل الالتزام الصارم بدقائق التأخير والخروج المبكر (المنطق 3):</span>
+            <span style="font-size: 9.5px; color: #92400e; font-weight: bold;">خصم الدقائق: -${fmt(summary.fixedStrictTimeDeduction || 0)} ج.م${summary.tieredLateDeduction > 0 ? ` + لائحة: -${fmt(summary.tieredLateDeduction)} ج.م` : ''}</span>
+          </div>
+          <table style="width: 100%; border-collapse: collapse; font-size: 9px; text-align: center;">
+            <thead>
+              <tr style="background: #fefce8; color: #854d0e; font-weight: 800;">
+                <th style="padding: 2.5px;">التاريخ</th>
+                <th style="padding: 2.5px;">بداية الشيفت</th>
+                <th style="padding: 2.5px;">بصمة الدخول</th>
+                <th style="padding: 2.5px;">دقائق التأخير وخصمها</th>
+                <th style="padding: 2.5px;">نهاية الشيفت</th>
+                <th style="padding: 2.5px;">بصمة الخروج</th>
+                <th style="padding: 2.5px;">دقائق الخروج المبكر وخصمها</th>
+                ${fixedDisplay.enableLatePenaltyPolicy ? '<th style="padding: 2.5px;">لائحة التأخير</th>' : ''}
+              </tr>
+            </thead>
+            <tbody>
+              ${fixedDisplay.logic3StrictRows.map((sRow) => `
+                <tr>
+                  <td style="padding: 2px; border: 1px solid #fde68a; font-weight: bold;">${sRow.date}</td>
+                  <td style="padding: 2px; border: 1px solid #fde68a; color: #2563eb;">${sRow.scheduledStart}</td>
+                  <td style="padding: 2px; border: 1px solid #fde68a; font-weight: bold;">${sRow.timeIn}</td>
+                  <td style="padding: 2px; border: 1px solid #fde68a; color: ${sRow.strictLateMinutes > 0 ? '#dc2626' : '#64748b'}; font-weight: bold;">
+                    ${sRow.strictLateMinutes > 0 ? `${sRow.strictLateMinutes} د (-${fmt(sRow.lateDeductionAmount)} ج.م)` : '—'}
+                  </td>
+                  <td style="padding: 2px; border: 1px solid #fde68a; color: #2563eb;">${sRow.scheduledEnd}</td>
+                  <td style="padding: 2px; border: 1px solid #fde68a; font-weight: bold;">${sRow.timeOut}</td>
+                  <td style="padding: 2px; border: 1px solid #fde68a; color: ${sRow.strictEarlyMinutes > 0 ? '#dc2626' : '#64748b'}; font-weight: bold;">
+                    ${sRow.strictEarlyMinutes > 0 ? `${sRow.strictEarlyMinutes} د (-${fmt(sRow.earlyDeductionAmount)} ج.م)` : '—'}
+                  </td>
+                  ${fixedDisplay.enableLatePenaltyPolicy ? `
+                    <td style="padding: 2px; border: 1px solid #fde68a; color: ${sRow.tieredLateDeduction > 0 ? '#c2410c' : '#64748b'}; font-weight: bold;">
+                      ${sRow.tieredLateDeduction > 0 ? `-${fmt(sRow.tieredLateDeduction)} ج.م` : '—'}
+                    </td>
+                  ` : ''}
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : ''}
+
       <!-- Late Penalties Table (If exists) -->
       ${latePenaltyItems.length > 0 ? `
         <div style="margin-bottom: 8px; page-break-inside: avoid;">
@@ -1879,7 +2022,7 @@ export function generateOfficialPayslipHTML({
       ` : ''}
 
       <!-- Absences Record Table (If exists) -->
-      ${!isVariableSchedule && absenceDayItems.length > 0 ? `
+      ${(!isVariableSchedule || isFixedSalaryMode) && absenceDayItems.length > 0 ? `
         <div style="margin-bottom: 8px; page-break-inside: avoid;">
           <div style="font-weight: 800; color: #b91c1c; font-size: 11px; margin-bottom: 3px; display: flex; justify-content: space-between; align-items: center;">
             <span>🚫 رابعاً: سجل أيام الغياب غير المبرر عن العمل (${absenceDayItems.length} يوم):</span>
@@ -1958,6 +2101,8 @@ export function generateOfficialPayslipHTML({
           <div>المكافآت: <strong>+${fmt(totalBonus)} ج.م</strong></div>
           <div>تأخيرات: <strong>-${fmt(summary.lateDeduction || 0)} ج.م</strong></div>
           <div>غيابات: <strong>-${fmt(summary.absenceDeduction || 0)} ج.م</strong></div>
+          ${summary.unpaidLeaveDeduction > 0 ? `<div>بدون أجر: <strong>-${fmt(summary.unpaidLeaveDeduction)} ج.م</strong></div>` : ''}
+          ${summary.fixedHoursDeficitDeduction > 0 ? `<div>عجز ساعات: <strong>-${fmt(summary.fixedHoursDeficitDeduction)} ج.م</strong></div>` : ''}
           <div>سلف وأدوية: <strong>-${fmt(summary.loansDeduction || summary.loanDeduction || 0)} ج.م</strong></div>
           ${summary.manualDeduction > 0 ? `<div>جزاءات/عجز: <strong>-${fmt(summary.manualDeduction)} ج.م</strong></div>` : ''}
           <div>إجمالي الخصومات: <strong>-${fmt(totalDeduction)} ج.م</strong></div>

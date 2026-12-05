@@ -43,6 +43,10 @@ import {
   buildAdjustmentPayrollDescription
 } from '../../utils/adjustmentCalculationEngine';
 import { dispatchAtomicRequestDecision } from '../../utils/requestDecisionDispatcher';
+import {
+  FIXED_HOURS_DEFICIT_REJECTION_TEXT,
+  buildFixedHoursRequestCardViewModel
+} from '../../utils/fixedPayslipViewModel';
 
 export function isPendingRequest(r) {
   return isPendingRequestUnified(r);
@@ -174,6 +178,9 @@ export function getFormattedRequestBadge(type, leaveType, targetAction, fullReq 
   }
   if (cleanType === 'overtime' || cleanType === 'overtime_request' || cleanType === 'إضافي') {
     return <span className="badge badge-success">⭐ ساعات إضافية</span>;
+  }
+  if (cleanType === 'fixed_day_hours_approval' || cleanType === 'fixed_day_hours' || cleanType === 'fixed_hours_approval' || cleanType === 'اعتماد نقص ساعات يوم') {
+    return <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fcd34d', fontWeight: 800, padding: '4px 8px', borderRadius: '6px' }}>⏳ اعتماد نقص ساعات يوم (راتب ثابت)</span>;
   }
   if (cleanType === 'schedule_deviation' || cleanType === 'deviation' || cleanType === 'عدم الالتزام بالجدول') {
     return <span className="badge" style={{ background: '#f59e0b', color: '#fff', fontWeight: 700, padding: '4px 8px', borderRadius: '6px' }}>⚠️ عدم الالتزام بالجدول</span>;
@@ -1013,6 +1020,7 @@ function RequestsModule({
     leave: 'طلبات الإجازات (كافة الأنواع)',
     long_leave: 'طلبات الإجازات',
     schedule_deviation: 'عدم الالتزام بالجدول',
+    fixed_day_hours_approval: 'اعتماد نقص ساعات يوم (راتب ثابت)',
     manual_punch: 'تسجيل البصمة اليدوية',
     overtime: 'الساعات الإضافية',
     permission: 'الأذونات وساعات الاستئذان',
@@ -1056,6 +1064,10 @@ function RequestsModule({
     schedule_deviation: {
       title: '⚠️ إدارة طلبات عدم الالتزام بالجدول',
       desc: 'معاينة واعتماد حالات الحضور والانصراف المتأخر غير المتطابقة مع مواعيد العمل المقررة'
+    },
+    fixed_day_hours_approval: {
+      title: '⏳ إدارة طلبات اعتماد نقص ساعات يوم (الراتب الثابت)',
+      desc: 'مراجعة أيام نقص الساعات لموظفي الراتب الثابت (المنطق 2) والبت في استحقاق أجر اليوم أو تطبيق الخصم'
     },
     manual_punch: {
       title: '🖐️ إدارة طلبات تسجيل البصمة اليدوية',
@@ -1138,6 +1150,13 @@ function RequestsModule({
         r.type === 'casual_leave' ||
         Boolean(r.leaveType) ||
         Boolean(r.isLongLeave)
+      );
+    } else if (type === 'fixed_day_hours_approval') {
+      return (
+        r.type === 'fixed_day_hours_approval' ||
+        r.requestType === 'fixed_day_hours_approval' ||
+        r.type === 'fixed_day_hours' ||
+        r.type === 'fixed_hours_approval'
       );
     } else if (type === 'schedule_deviation') {
       return (
@@ -3368,6 +3387,31 @@ function RequestsModule({
           }
           return s;
         });
+      } else if (approvedTargetReq && (approvedTargetReq.type === 'fixed_day_hours_approval' || approvedTargetReq.requestType === 'fixed_day_hours_approval')) {
+        const reqDate = String(approvedTargetReq.date || approvedTargetReq.targetDate || '').slice(0, 10);
+        const fdhShiftIds = new Set(
+          [approvedTargetReq.shiftId, ...(Array.isArray(approvedTargetReq.shiftIds) ? approvedTargetReq.shiftIds : [])]
+            .filter(Boolean)
+            .map(String)
+        );
+        const fdhNowIso = new Date().toISOString();
+        updatedShifts = updatedShifts.map((s) => {
+          if (!s || s.status === 'cancelled' || s.isCancelled) return s;
+          const matchesShift = (s.id && fdhShiftIds.has(String(s.id))) ||
+            (String(s.employeeId) === String(approvedTargetReq.employeeId) && reqDate && String(s.date || '').slice(0, 10) === reqDate);
+          if (!matchesShift) return s;
+          return {
+            ...s,
+            fixedHoursApprovalStatus: 'approved',
+            fixedHoursDeficitReason: null,
+            fixedHoursApprovedBy: approverName,
+            fixedHoursApprovedAt: fdhNowIso,
+            appliedRequestId: approvedTargetReq.id,
+            decisionRevision: nextDecisionRevision(s, approvedTargetReq),
+            decisionUpdatedAt: fdhNowIso,
+            updatedAt: fdhNowIso
+          };
+        });
       } else if (approvedTargetReq && approvedTargetReq.employeeId && approvedTargetReq.type !== 'loan' && approvedTargetReq.type !== 'advance') {
         try {
           const { updatedState: reconState } = reconcileEmployeeScheduleOrPunchChange({
@@ -3502,11 +3546,13 @@ function RequestsModule({
         action: 'approved',
         approverRole: 'admin',
         title: approvedTargetReq.type === 'penalty_objection' ? '✅ تم قبول تظلمك وإلغاء الجزاء' :
-          (approvedTargetReq.type === 'biometric_registration' ? '🎉 تم اعتماد وتفعيل بصمتك الذكية' :
-            (approvedTargetReq.type === 'biometric_reset' ? '🔄 تمت الموافقة على إعادة تسجيل بصمتك' : undefined)),
+          (approvedTargetReq.type === 'fixed_day_hours_approval' ? '✅ تم اعتماد أجر اليوم رغم نقص الساعات' :
+            (approvedTargetReq.type === 'biometric_registration' ? '🎉 تم اعتماد وتفعيل بصمتك الذكية' :
+              (approvedTargetReq.type === 'biometric_reset' ? '🔄 تمت الموافقة على إعادة تسجيل بصمتك' : undefined))),
         message: approvedTargetReq.type === 'penalty_objection' ? 'تم قبول تظلمك من قِبل الإدارة العليا وإلغاء الجزاء والخصم المالي' :
-          (approvedTargetReq.type === 'biometric_registration' ? 'تمت مراجعة بصمتك واعتمادها بنجاح، يمكنك الآن تسجيل الحضور والانصراف بها عبر الكشك الذكي' :
-            (approvedTargetReq.type === 'biometric_reset' ? 'تمت الموافقة على طلبك ومسح البصمة القديمة، يرجى تسجيل بصمتك الجديدة الآن' : undefined)),
+          (approvedTargetReq.type === 'fixed_day_hours_approval' ? 'وافقت الإدارة العليا على اعتماد استحقاق أجر اليوم كاملاً بالراتب الثابت' :
+            (approvedTargetReq.type === 'biometric_registration' ? 'تمت مراجعة بصمتك واعتمادها بنجاح، يمكنك الآن تسجيل الحضور والانصراف بها عبر الكشك الذكي' :
+              (approvedTargetReq.type === 'biometric_reset' ? 'تمت الموافقة على طلبك ومسح البصمة القديمة، يرجى تسجيل بصمتك الجديدة الآن' : undefined))),
         details: approvedTargetReq.details || approvedTargetReq.reason || (approvedTargetReq.amount ? `${approvedTargetReq.amount} ج.م` : '')
       });
 
@@ -4095,6 +4141,33 @@ function RequestsModule({
         }
       }
 
+      if (rejectedTargetReq && (rejectedTargetReq.type === 'fixed_day_hours_approval' || rejectedTargetReq.requestType === 'fixed_day_hours_approval')) {
+        const reqDate = String(rejectedTargetReq.date || rejectedTargetReq.targetDate || '').slice(0, 10);
+        const fdhShiftIds = new Set(
+          [rejectedTargetReq.shiftId, ...(Array.isArray(rejectedTargetReq.shiftIds) ? rejectedTargetReq.shiftIds : [])]
+            .filter(Boolean)
+            .map(String)
+        );
+        const fdhNowIso = new Date().toISOString();
+        updatedShifts = updatedShifts.map((s) => {
+          if (!s || s.status === 'cancelled' || s.isCancelled) return s;
+          const matchesShift = (s.id && fdhShiftIds.has(String(s.id))) ||
+            (String(s.employeeId) === String(rejectedTargetReq.employeeId) && reqDate && String(s.date || '').slice(0, 10) === reqDate);
+          if (!matchesShift) return s;
+          return {
+            ...s,
+            fixedHoursApprovalStatus: 'rejected',
+            fixedHoursDeficitReason: FIXED_HOURS_DEFICIT_REJECTION_TEXT,
+            fixedHoursRejectedBy: rejectorName,
+            fixedHoursRejectedAt: fdhNowIso,
+            appliedRequestId: rejectedTargetReq.id,
+            decisionRevision: nextDecisionRevision(s, rejectedTargetReq),
+            decisionUpdatedAt: fdhNowIso,
+            updatedAt: fdhNowIso
+          };
+        });
+      }
+
       const updatedLeaveRequests = (state.leaveRequests || []).map((lr) =>
         lr.id === reqId || (rejectedTargetReq && String(lr.employeeId) === String(rejectedTargetReq.employeeId) && lr.startDate === rejectedTargetReq.startDate)
           ? { ...lr, status: 'rejected', adminApproved: false }
@@ -4137,13 +4210,15 @@ function RequestsModule({
         action: 'rejected',
         approverRole: 'admin',
         title: rejectedTargetReq?.type === 'penalty_objection' ? '❌ تم رفض التظلم وتثبيت الجزاء' :
-          (rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? '❌ تم رفض توثيق البصمة بالصورة وإلغاء الوردية' :
-            (rejectedTargetReq?.type === 'biometric_registration' ? '❌ تم رفض طلب اعتماد البصمة' :
-              (rejectedTargetReq?.type === 'biometric_reset' ? '❌ تم رفض طلب إعادة تسجيل البصمة' : undefined)),
+          (rejectedTargetReq?.type === 'fixed_day_hours_approval' ? `❌ ${FIXED_HOURS_DEFICIT_REJECTION_TEXT}` :
+            ((rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? '❌ تم رفض توثيق البصمة بالصورة وإلغاء الوردية' :
+              (rejectedTargetReq?.type === 'biometric_registration' ? '❌ تم رفض طلب اعتماد البصمة' :
+                (rejectedTargetReq?.type === 'biometric_reset' ? '❌ تم رفض طلب إعادة تسجيل البصمة' : undefined)))),
         message: rejectedTargetReq?.type === 'penalty_objection' ? 'تمت دراسة التظلم ورؤي عدم كفاية المبررات وتثبيت القرار التأديبي' :
-          (rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? 'تم رفض طلب اعتماد البصمة بالصورة من قِبل الإدارة، وبناءً عليه تم إلغاء الوردية وشطبها نهائياً من سجل البصمات ونظام الأجور.' :
-            (rejectedTargetReq?.type === 'biometric_registration' ? 'تم رفض اعتماد البصمة الملتقطة، يرجى إعادة تسجيل بصمة أوضح وفق الإرشادات' :
-              (rejectedTargetReq?.type === 'biometric_reset' ? 'تم رفض طلب مسح البصمة من قِبل الإدارة العليا' : undefined)),
+          (rejectedTargetReq?.type === 'fixed_day_hours_approval' ? `${FIXED_HOURS_DEFICIT_REJECTION_TEXT} — تم خصم أجر اليوم عن تاريخ ${rejectedTargetReq?.date || ''}` :
+            ((rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? 'تم رفض طلب اعتماد البصمة بالصورة من قِبل الإدارة، وبناءً عليه تم إلغاء الوردية وشطبها نهائياً من سجل البصمات ونظام الأجور.' :
+              (rejectedTargetReq?.type === 'biometric_registration' ? 'تم رفض اعتماد البصمة الملتقطة، يرجى إعادة تسجيل بصمة أوضح وفق الإرشادات' :
+                (rejectedTargetReq?.type === 'biometric_reset' ? 'تم رفض طلب مسح البصمة من قِبل الإدارة العليا' : undefined)))),
         details: rejectedTargetReq?.reason || rejectedTargetReq?.details || ''
       });
 
@@ -4233,6 +4308,10 @@ function RequestsModule({
         notifications: updatedNotifications
       };
 
+      const changedShiftsForReject = updatedShifts !== state.shifts
+        ? updatedShifts.filter((s) => s && !(state.shifts || []).includes(s))
+        : undefined;
+
       const dispatchRejectRes = await dispatchAtomicRequestDecision({
         currentState: state,
         nextState: updatedState,
@@ -4245,7 +4324,8 @@ function RequestsModule({
           actorName: isBranchActing ? (rejectedTargetReq?.branchApproverName || '') : rejectorName,
           actorRole: isBranchActing ? (rejectedTargetReq?.branchApproverRole || 'branch') : rejectorRole,
           rejectedAt: rejectedTargetReq?.rejectedAt || nowIso,
-          request: rejectedTargetReq || targetReq
+          request: rejectedTargetReq || targetReq,
+          ...(changedShiftsForReject?.length ? { shifts: changedShiftsForReject } : {})
         },
         offlineOutboxMeta: {
           requestId: reqId,
@@ -5483,6 +5563,7 @@ function RequestsModule({
             <option value="from_branch_manager">🏢 طلبات مرسلة من مدير الفرع</option>
             <option value="leave">🏖️ طلبات الإجازات (كافة الأنواع)</option>
             <option value="schedule_deviation">⚠️ عدم الالتزام بالجدول</option>
+            <option value="fixed_day_hours_approval">⏳ اعتماد نقص ساعات يوم (راتب ثابت)</option>
             <option value="manual_punch">🖐️ طلب تسجيل بصمة يدوي</option>
             <option value="overtime">⭐ ساعات إضافية</option>
             <option value="permission">⏰ أذونات وساعات الاستئذان</option>
@@ -5831,6 +5912,32 @@ function RequestsModule({
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                         {getFormattedRequestBadge(req)}
+                        {(req.type === 'fixed_day_hours_approval' || req.requestType === 'fixed_day_hours_approval') && (() => {
+                          const emp = employees.find(e => e.id === req.employeeId || e.code === req.employeeCode);
+                          const vm = buildFixedHoursRequestCardViewModel(req, emp);
+                          return (
+                            <div style={{
+                              width: '100%',
+                              marginTop: '4px',
+                              background: '#f8fafc',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '6px',
+                              padding: '4px 8px',
+                              fontSize: '11px',
+                              color: '#0f172a',
+                              fontWeight: 700,
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: '6px'
+                            }}>
+                              <span>مجدول: <strong>{vm.scheduledHoursLabel}</strong></span>
+                              <span>• المطلوب: <strong style={{ color: '#0f766e' }}>{vm.requiredHoursLabel}</strong></span>
+                              <span>• الفعلي: <strong style={{ color: '#b45309' }}>{vm.actualWorkedHoursLabel}</strong></span>
+                              <span>• العجز: <strong style={{ color: '#dc2626' }}>{vm.deficitHoursLabel}</strong></span>
+                              <span>• الأثر: <strong style={{ color: '#991b1b' }}>{vm.dailyRateImpactLabel}</strong></span>
+                            </div>
+                          );
+                        })()}
                         {(req.photoUrl || req.drivePhotoUrl || req.type === 'biometric_verification' || req.type === 'biometric_registration' || req.type === 'تأكيد بصمة الوجه' || req.type === 'تأكيد بصمة اليد') && (
                           <button
                             type="button"
@@ -5864,7 +5971,7 @@ function RequestsModule({
                             noManager ||
                             req.targetApproval === 'admin_only' ||
                             req.targetApproval === 'admin' ||
-                            ['loan', 'advance', 'credit_medicine', 'eval_edit_request', 'complaint', 'penalty_objection', 'objection', 'biometric_registration', 'biometric_reset'].includes(req.type) ||
+                            ['loan', 'advance', 'credit_medicine', 'eval_edit_request', 'complaint', 'penalty_objection', 'objection', 'biometric_registration', 'biometric_reset', 'fixed_day_hours_approval'].includes(req.type) ||
                             req.branchNotRequired ||
                             req.isDirectToAdmin ||
                             shouldRouteDirectToAdmin(emp, effectiveBranchId, state, req)
@@ -6181,6 +6288,7 @@ function RequestsModule({
         const isProfileUpdate = ['profile_update', 'profile_edit', 'profile_update_request'].includes(previewModalReq.type) || String(previewModalReq.type || '').includes('profile');
         const isOvertime = previewModalReq.type === 'overtime' || previewModalReq.type === 'overtime_request' || previewModalReq.type === 'إضافي';
         const isScheduleDeviation = previewModalReq.type === 'schedule_deviation' || previewModalReq.type === 'عدم الالتزام بالجدول';
+        const isFixedDayHoursApproval = previewModalReq.type === 'fixed_day_hours_approval' || previewModalReq.requestType === 'fixed_day_hours_approval';
         const isExpense = ['expense', 'financial_expense', 'financial_alert', 'invoice'].includes(previewModalReq.type) ||
           previewModalReq.subType === 'invoice' ||
           Boolean(previewModalReq.transactionId) ||
@@ -6205,6 +6313,7 @@ function RequestsModule({
             isComplaint ||
             isPenaltyObjection ||
             isProfileUpdate ||
+            isFixedDayHoursApproval ||
             previewModalReq.branchNotRequired ||
             previewModalReq.isDirectToAdmin ||
             shouldRouteDirectToAdmin(empObj, effectiveReqBranchId, state, previewModalReq)
@@ -8171,6 +8280,61 @@ function RequestsModule({
                   </div>
                 )}
 
+                {/* ── FIXED DAY HOURS APPROVAL DETAILS (اعتماد نقص ساعات يوم - راتب ثابت) ── */}
+                {isFixedDayHoursApproval && (() => {
+                  const fdhVm = buildFixedHoursRequestCardViewModel(previewModalReq, empObj);
+                  return (
+                    <div style={{ background: '#ffffff', padding: '18px', borderRadius: '14px', border: '1.5px solid #f59e0b', boxShadow: '0 2px 10px rgba(245, 158, 11, 0.08)', fontFamily: "'Cairo', sans-serif" }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
+                        <h4 style={{ margin: 0, color: '#92400e', fontSize: '15.5px', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800 }}>
+                          <span>⏳</span>
+                          <span>اعتماد نقص ساعات يوم عمل (نظام الراتب الثابت — المنطق 2):</span>
+                        </h4>
+                        <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fcd34d', padding: '3px 10px', borderRadius: '8px', fontSize: '12px', fontWeight: 800 }}>
+                          {fdhVm.thresholdRuleLabel}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+                        <div style={{ background: '#f8fafc', padding: '12px 14px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
+                          <span style={{ fontSize: '12px', color: '#475569', fontWeight: 700 }}>📅 الساعات المجدولة:</span>
+                          <div style={{ fontWeight: 900, color: '#0f172a', fontSize: '16px', marginTop: '4px' }}>
+                            {fdhVm.scheduledHoursLabel}
+                          </div>
+                        </div>
+
+                        <div style={{ background: '#f0fdfa', padding: '12px 14px', borderRadius: '10px', border: '1px solid #99f6e4' }}>
+                          <span style={{ fontSize: '12px', color: '#0f766e', fontWeight: 700 }}>🎯 الحد الأدنى المطلوب:</span>
+                          <div style={{ fontWeight: 900, color: '#0f766e', fontSize: '16px', marginTop: '4px' }}>
+                            {fdhVm.requiredHoursLabel}
+                          </div>
+                        </div>
+
+                        <div style={{ background: '#fffbeb', padding: '12px 14px', borderRadius: '10px', border: '1px solid #fde68a' }}>
+                          <span style={{ fontSize: '12px', color: '#92400e', fontWeight: 700 }}>⏱️ الساعات الفعلية الصافية:</span>
+                          <div style={{ fontWeight: 900, color: '#b45309', fontSize: '16px', marginTop: '4px' }}>
+                            {fdhVm.actualWorkedHoursLabel}
+                          </div>
+                          <div style={{ fontSize: '11px', color: '#dc2626', fontWeight: 700, marginTop: '2px' }}>
+                            العجز: {fdhVm.deficitHoursLabel}
+                          </div>
+                        </div>
+
+                        <div style={{ background: '#fef2f2', padding: '12px 14px', borderRadius: '10px', border: '1px solid #fca5a5' }}>
+                          <span style={{ fontSize: '12px', color: '#991b1b', fontWeight: 700 }}>💰 أثر أجر اليوم (عند الرفض):</span>
+                          <div style={{ fontWeight: 900, color: '#dc2626', fontSize: '16px', marginTop: '4px' }}>
+                            {fdhVm.dailyRateImpactLabel}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ background: '#f8fafc', padding: '12px 14px', borderRadius: '10px', border: '1px solid #e2e8f0', fontSize: '12.5px', color: '#0f172a', fontWeight: 700 }}>
+                        {fdhVm.decisionImpactText}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* ── OVERTIME DETAILS (ساعات إضافية) ── */}
                 {isOvertime && (
                   <div style={{ background: '#f0fdf4', padding: '18px', borderRadius: '14px', border: '1.5px solid #86efac', boxShadow: '0 2px 10px rgba(22, 101, 52, 0.06)' }}>
@@ -8634,6 +8798,31 @@ function RequestsModule({
                       }}
                     >
                       ❌ رفض الطلب
+                    </button>
+                  </div>
+                ) : isFixedDayHoursApproval && (previewModalReq.status === 'pending' || previewModalReq.status === 'pending_admin') ? (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-start"
+                      style={{ padding: '8px 20px', fontSize: '13px', background: '#16a34a' }}
+                      onClick={() => {
+                        handleApprove(previewModalReq.id);
+                        setPreviewModalReq(null);
+                      }}
+                    >
+                      ✅ اعتماد استحقاق أجر اليوم كاملاً
+                    </button>
+                    <button
+                      type="button"
+                      className="del-btn"
+                      style={{ padding: '8px 18px', fontSize: '13px' }}
+                      onClick={() => {
+                        handleReject(previewModalReq.id);
+                        setPreviewModalReq(null);
+                      }}
+                    >
+                      ❌ رفض (خصم أجر اليوم)
                     </button>
                   </div>
                 ) : previewModalReq.type === 'overtime' && previewModalReq.status === 'pending' ? (

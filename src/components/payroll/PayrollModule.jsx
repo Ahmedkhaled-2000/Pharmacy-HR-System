@@ -14,6 +14,11 @@ import { buildPayrollIndexes, computeEmployeeSummaryPure } from '../../utils/pay
 import { pruneStateForPayrollCycle, computePayrollStabilitySignatures } from '../../utils/payrollPartitionEngine';
 import { savePayrollSnapshotLocally, loadPayrollSnapshotLocally } from '../../utils/offlineStorage';
 import { apiFetchPayrollSummary, apiSavePayrollSnapshot, apiUnfreezePayrollSnapshot } from '../../utils/apiClient';
+import {
+  FIXED_HOURS_DEFICIT_REJECTION_TEXT,
+  getWageModeDisplayMeta,
+  buildFixedPayslipDisplayData
+} from '../../utils/fixedPayslipViewModel';
 
 /**
  * ⚡ مكون صف الموظف في مسير الرواتب - محمي بـ React.memo لمنع إعادة رسم الجدول بالكامل
@@ -51,6 +56,7 @@ const PayrollEmployeeRow = React.memo(function PayrollEmployeeRow({
 
   const totalDed = empSum.totalDeduction || 0;
   const sec = activeSecondmentsMap.get(String(emp.id)) || (emp.code ? activeSecondmentsMap.get(String(emp.code)) : null);
+  const wageMeta = getWageModeDisplayMeta(empSum, emp);
 
   return (
     <tr>
@@ -79,6 +85,20 @@ const PayrollEmployeeRow = React.memo(function PayrollEmployeeRow({
         }}>
           <span>🏬 {branchNameDisplay}</span>
         </div>
+        <div style={{ marginTop: '3px' }}>
+          <span style={{
+            background: wageMeta.bg,
+            color: wageMeta.text,
+            border: `1px solid ${wageMeta.border}`,
+            padding: '1px 7px',
+            borderRadius: '6px',
+            fontSize: '10.5px',
+            fontWeight: '800',
+            display: 'inline-block'
+          }}>
+            {wageMeta.badgeText}
+          </span>
+        </div>
         {isVariableScheduleEmployee(emp) && (
           <div style={{ marginTop: '3px' }}>
             <span style={{ background: '#ede9fe', color: '#6d28d9', padding: '1px 7px', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', border: '1px solid #c4b5fd' }}>
@@ -95,7 +115,18 @@ const PayrollEmployeeRow = React.memo(function PayrollEmployeeRow({
         )}
       </td>
       <td>
-        <strong style={{ color: '#0f766e' }}>{empSum.hours || 0} س أساسي</strong>
+        {wageMeta.isFixed ? (
+          <>
+            <strong style={{ color: wageMeta.text }}>
+              {empSum.accomplishedWorkDaysCount || 0} يوم عمل محتسب
+            </strong>
+            <div style={{ fontSize: '10.5px', color: '#475569', fontWeight: '700', marginTop: '2px' }}>
+              {empSum.completedCycle ? '✅ دورة مكتملة' : '📅 مستحق حتى تاريخه'} • ({empSum.hours || 0} س مسجلة)
+            </div>
+          </>
+        ) : (
+          <strong style={{ color: '#0f766e' }}>{empSum.hours || 0} س أساسي</strong>
+        )}
         {empSum.paidLeaveDaysCount > 0 && (
           <div style={{
             fontSize: '11px',
@@ -169,6 +200,23 @@ const PayrollEmployeeRow = React.memo(function PayrollEmployeeRow({
         {empSum.manualDeduction > 0 && (
           <div style={{ fontSize: '11px', color: '#b91c1c', fontWeight: 'bold', marginTop: '3px', background: '#fee2e2', padding: '1px 6px', borderRadius: '4px', display: 'inline-block' }}>
             منها {fmt(empSum.manualDeduction)} ج.م جزاءات/عجز
+          </div>
+        )}
+        {wageMeta.isFixed && empSum.unpaidLeaveDeduction > 0 && (
+          <div style={{ fontSize: '10.5px', color: '#475569', fontWeight: 'bold', marginTop: '3px', background: '#f1f5f9', padding: '1px 6px', borderRadius: '4px', display: 'inline-block', border: '1px solid #cbd5e1', marginInlineEnd: '4px' }}>
+            ⏸️ إجازة بدون أجر: -{fmt(empSum.unpaidLeaveDeduction)} ج.م
+          </div>
+        )}
+        {wageMeta.isFixed && (empSum.fixedHoursDeficitDeduction > 0 || empSum.hoursDeficitDaysCount > 0 || empSum.pendingHoursApprovalDaysCount > 0) && (
+          <div style={{ fontSize: '10.5px', color: empSum.hoursDeficitDaysCount > 0 ? '#b91c1c' : '#b45309', fontWeight: 'bold', marginTop: '3px', background: empSum.hoursDeficitDaysCount > 0 ? '#fef2f2' : '#fffbeb', padding: '1px 6px', borderRadius: '4px', display: 'inline-block', border: `1px solid ${empSum.hoursDeficitDaysCount > 0 ? '#fecaca' : '#fde68a'}`, marginInlineEnd: '4px' }}>
+            {empSum.hoursDeficitDaysCount > 0
+              ? `⚠️ نقص ساعات (${empSum.hoursDeficitDaysCount} يوم): -${fmt(empSum.fixedHoursDeficitDeduction)} ج.م`
+              : `⏳ معلق نقص ساعات (${empSum.pendingHoursApprovalDaysCount} يوم): -${fmt(empSum.fixedHoursDeficitDeduction)} ج.م`}
+          </div>
+        )}
+        {wageMeta.isFixed && empSum.fixedStrictTimeDeduction > 0 && (
+          <div style={{ fontSize: '10.5px', color: '#9a3412', fontWeight: 'bold', marginTop: '3px', background: '#fff7ed', padding: '1px 6px', borderRadius: '4px', display: 'inline-block', border: '1px solid #fed7aa' }}>
+            ⏱️ التزام صارم: -{fmt(empSum.fixedStrictTimeDeduction)} ج.م
           </div>
         )}
       </td>
@@ -1601,6 +1649,8 @@ function PayrollModule({
           : { hours: 0, baseEarnings: 0, totalBonus: 0, totalDeduction: 0, absenceDeduction: 0, netSalary: 0, absenceDaysCount: 0, approvedOvertimeHours: 0, pendingOvertimeHours: 0, overtimeEarnings: 0 });
 
         const totalDed = empSum.totalDeduction || 0;
+        const fixedDisplay = buildFixedPayslipDisplayData(empSum, selectedEmpTimeline, selectedEmpModal);
+        const modalWageMeta = fixedDisplay.wageMeta;
 
         return (
           <div className="modal-backdrop">
@@ -1617,6 +1667,39 @@ function PayrollModule({
                 <button className="btn btn-ghost" onClick={() => setSelectedEmpModal(null)}>✕ إغلاق</button>
               </div>
 
+              <div style={{
+                background: modalWageMeta.bg,
+                border: `1.5px solid ${modalWageMeta.border}`,
+                color: modalWageMeta.text,
+                padding: '10px 16px',
+                borderRadius: '10px',
+                marginBottom: '12px',
+                fontSize: '13px',
+                fontWeight: 'bold',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                flexWrap: 'wrap'
+              }}>
+                <div>
+                  <span>{modalWageMeta.badgeText}</span>
+                  <div style={{ fontSize: '11.5px', fontWeight: '600', color: '#334155', marginTop: '2px' }}>
+                    {modalWageMeta.description}
+                  </div>
+                </div>
+                {fixedDisplay.isFixedSalary && (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '11.5px' }}>
+                    <span style={{ background: '#ffffff', border: '1px solid #cbd5e1', color: '#0f172a', padding: '3px 9px', borderRadius: '7px' }}>
+                      الأيام المحتسبة: {empSum.accomplishedWorkDaysCount || 0} ({empSum.completedCycle ? 'دورة مكتملة' : 'حتى تاريخه'})
+                    </span>
+                    <span style={{ background: '#ffffff', border: '1px solid #cbd5e1', color: '#0f766e', padding: '3px 9px', borderRadius: '7px' }}>
+                      أجر اليوم: {fmt(empSum.dailyRate || 0)} ج.م | الساعة: {fmt(empSum.hourlyRate || empSum.rate || 0)} ج.م
+                    </span>
+                  </div>
+                )}
+              </div>
+
               {selectedEmpModal.noMonthlySchedule && (
                 <div style={{ background: '#f5f3ff', border: '1.5px solid #c4b5fd', color: '#5b21b6', padding: '12px 16px', borderRadius: '10px', marginBottom: '16px', fontSize: '13px', fontWeight: 'bold', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
                   <span>⏱️ نظام الدوام: مواعيد متغيرة (ليس له جدول شهري) — احتساب الراتب كلياً على الساعات الفعلية للبصمة</span>
@@ -1629,13 +1712,33 @@ function PayrollModule({
               {/* Salary Breakdown */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '14px', marginBottom: '20px' }}>
                 <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>1. الراتب التعاقدي / المعيار المعتمد</span>
-                  <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>{empSalary.toLocaleString()} ج.م</h4>
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                    {fixedDisplay.isFixedSalary ? '1. الراتب الشهري التعاقدي (ثابت)' : '1. الراتب التعاقدي / المعيار المعتمد'}
+                  </span>
+                  <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>
+                    {fmt(fixedDisplay.isFixedSalary ? (empSum.monthlySalary || empSalary) : empSalary)} ج.م
+                  </h4>
+                  {fixedDisplay.isFixedSalary && (
+                    <div style={{ fontSize: '11px', color: '#475569', marginTop: '3px' }}>
+                      أجر اليوم: {fmt(empSum.dailyRate || 0)} ج.م · الساعة: {fmt(empSum.hourlyRate || empSum.rate || 0)} ج.م
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)' }}>
-                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>2. ساعات العمل والإجازات المدفوعة</span>
-                  <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>{fmt(empSum.hours || 0)} ساعة ({fmt(empSum.baseEarnings)} ج.م)</h4>
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                    {fixedDisplay.isFixedSalary ? '2. أيام العمل المحتسبة والاستحقاق الأساسي' : '2. ساعات العمل والإجازات المدفوعة'}
+                  </span>
+                  <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>
+                    {fixedDisplay.isFixedSalary
+                      ? `${empSum.accomplishedWorkDaysCount || 0} يوم (${fmt(empSum.baseEarnings)} ج.م)`
+                      : `${fmt(empSum.hours || 0)} ساعة (${fmt(empSum.baseEarnings)} ج.م)`}
+                  </h4>
+                  {fixedDisplay.isFixedSalary && (
+                    <div style={{ fontSize: '11px', color: '#334155', marginTop: '3px', fontWeight: '600' }}>
+                      ساعات مسجلة: {fmt(empSum.hours || 0)} س • {empSum.completedCycle ? 'راتب كامل للدورة' : 'تراكم يومي حتى تاريخه'}
+                    </div>
+                  )}
                   {empSum.paidLeaveDaysCount > 0 && (
                     <div style={{ fontSize: '11px', color: '#0f766e', marginTop: '3px', fontWeight: 'bold' }}>
                       عمل فعلي: {fmt(empSum.actualWorkedHours ?? (empSum.hours - empSum.paidLeaveHours))} س | 🌴 إجازات مدفوعة: {empSum.paidLeaveDaysCount} يوم ({fmt(empSum.paidLeaveHours)} س - +{fmt(empSum.paidLeaveEarnings)} ج.م)
@@ -1691,11 +1794,49 @@ function PayrollModule({
                   </h4>
                 </div>
 
-                {empSum.lateDeduction > 0 && (
+                {fixedDisplay.isFixedSalary && empSum.unpaidLeaveDeduction > 0 && (
+                  <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1.5px solid #cbd5e1' }}>
+                    <span style={{ fontSize: '12px', color: '#475569', fontWeight: 'bold' }}>⏸️ خصم إجازات بدون أجر</span>
+                    <h4 style={{ margin: '4px 0 0 0', color: '#334155' }}>
+                      -{fmt(empSum.unpaidLeaveDeduction)} ج.م
+                    </h4>
+                    <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                      {empSum.unpaidLeaveDaysCount || 0} يوم × أجر اليوم ({fmt(empSum.dailyRate || 0)} ج.م)
+                    </div>
+                  </div>
+                )}
+
+                {fixedDisplay.isFixedSalary && (empSum.fixedHoursDeficitDeduction > 0 || empSum.hoursDeficitDaysCount > 0 || empSum.pendingHoursApprovalDaysCount > 0) && (
+                  <div style={{ background: empSum.hoursDeficitDaysCount > 0 ? '#fef2f2' : '#fffbeb', padding: '14px', borderRadius: '10px', border: `1.5px solid ${empSum.hoursDeficitDaysCount > 0 ? '#fca5a5' : '#fcd34d'}` }}>
+                    <span style={{ fontSize: '12px', color: empSum.hoursDeficitDaysCount > 0 ? '#991b1b' : '#92400e', fontWeight: 'bold' }}>⏳ خصم نقص ساعات اليوم (المنطق 2)</span>
+                    <h4 style={{ margin: '4px 0 0 0', color: empSum.hoursDeficitDaysCount > 0 ? '#dc2626' : '#d97706' }}>
+                      -{fmt(empSum.fixedHoursDeficitDeduction)} ج.م
+                    </h4>
+                    <div style={{ fontSize: '11px', color: empSum.hoursDeficitDaysCount > 0 ? '#991b1b' : '#b45309', marginTop: '2px' }}>
+                      {empSum.hoursDeficitDaysCount > 0 ? `${empSum.hoursDeficitDaysCount} يوم مرفوض (${FIXED_HOURS_DEFICIT_REJECTION_TEXT})` : ''}
+                      {empSum.pendingHoursApprovalDaysCount > 0 ? `${empSum.hoursDeficitDaysCount > 0 ? ' • ' : ''}${empSum.pendingHoursApprovalDaysCount} يوم معلق` : ''}
+                    </div>
+                  </div>
+                )}
+
+                {fixedDisplay.isFixedSalary && empSum.fixedStrictTimeDeduction > 0 && (
+                  <div style={{ background: '#fffbeb', padding: '14px', borderRadius: '10px', border: '1.5px solid #fde047' }}>
+                    <span style={{ fontSize: '12px', color: '#92400e', fontWeight: 'bold' }}>⏱️ خصم الالتزام الصارم (المنطق 3)</span>
+                    <h4 style={{ margin: '4px 0 0 0', color: '#b45309' }}>
+                      -{fmt(empSum.fixedStrictTimeDeduction)} ج.م
+                    </h4>
+                    <div style={{ fontSize: '11px', color: '#78350f', marginTop: '2px' }}>
+                      تأخير: {empSum.fixedStrictLateMinutes || 0} د | خروج مبكر: {empSum.fixedStrictEarlyMinutes || 0} د
+                      {empSum.tieredLateDeduction > 0 ? ` | + لائحة: -${fmt(empSum.tieredLateDeduction)} ج.م` : ''}
+                    </div>
+                  </div>
+                )}
+
+                {((fixedDisplay.isFixedSalary ? empSum.tieredLateDeduction : empSum.lateDeduction) > 0) && (
                   <div style={{ background: '#fff7ed', padding: '14px', borderRadius: '10px', border: '1px solid #fed7aa' }}>
                     <span style={{ fontSize: '12px', color: '#c2410c' }}>⏱️ خصومات التأخير اللائحي</span>
                     <h4 style={{ margin: '4px 0 0 0', color: '#ea580c' }}>
-                      -{fmt(empSum.lateDeduction)} ج.م
+                      -{fmt(fixedDisplay.isFixedSalary ? empSum.tieredLateDeduction : empSum.lateDeduction)} ج.م
                     </h4>
                     <div style={{ fontSize: '11px', color: '#9a3412', marginTop: '2px' }}>
                       خصم {empSum.lateDeductionMinutes} دقيقة ({empSum.lateIncidentsCount} واقعة تأخير)
@@ -1707,10 +1848,12 @@ function PayrollModule({
                   <div style={{ background: '#fef2f2', padding: '14px', borderRadius: '10px', border: '1px solid #fecaca' }}>
                     <span style={{ fontSize: '12px', color: '#991b1b' }}>🚫 الغياب بدون إذن (غير مدفوع)</span>
                     <h4 style={{ margin: '4px 0 0 0', color: '#dc2626' }}>
-                      عدد {empSum.absenceDaysCount} يوم غياب
+                      {empSum.absenceDeduction > 0 ? `-${fmt(empSum.absenceDeduction)} ج.م (${empSum.absenceDaysCount} يوم)` : `عدد ${empSum.absenceDaysCount} يوم غياب`}
                     </h4>
                     <div style={{ fontSize: '11px', color: '#7f1d1d', marginTop: '2px' }}>
-                      غير مدفوع (0 ساعة عمل / 0.00 ج.م خصم إضافي)
+                      {empSum.absenceDeduction > 0
+                        ? `خصم ${empSum.absenceDaysCount} يوم × أجر اليوم (${fmt(empSum.dailyRate || 0)} ج.م)`
+                        : 'غير مدفوع (0 ساعة عمل / 0.00 ج.م خصم إضافي)'}
                     </div>
                   </div>
                 )}
@@ -1993,14 +2136,20 @@ function PayrollModule({
                               const isAbs = row.type === 'absence';
                               const isPre = row.type === 'pre_hire';
                               const isOtherBranch = row.type === 'other_branch';
+                              const isFullSalaryDay = row.type === 'full_salary_day';
+                              const isOutOfContract = row.type === 'out_of_contract';
 
                               let rowBg = '#fff';
                               if (isShift) {
-                                if (row.isRejectedPhoto) rowBg = '#fef2f2';
-                                else if (row.isNoShiftDayWork) rowBg = '#fffbeb';
+                                if (row.isRejectedPhoto || row.hoursDeficitStatus === 'rejected') rowBg = '#fef2f2';
+                                else if (row.hoursDeficitStatus === 'pending' || row.isNoShiftDayWork) rowBg = '#fffbeb';
                                 else if (row.isRestDayWork) rowBg = '#f0fdf4';
                                 else if (row.hasPerm) rowBg = '#fefce8';
                                 else if (row.seq % 2 === 0) rowBg = '#f8fafc';
+                              } else if (isFullSalaryDay) {
+                                rowBg = '#f0fdf4';
+                              } else if (isOutOfContract) {
+                                rowBg = '#f8fafc';
                               } else if (isRest) {
                                 rowBg = '#f0f9ff';
                               } else if (isNoShift) {
@@ -2065,7 +2214,56 @@ function PayrollModule({
                                             بديل عن {row.swappedWithName}
                                           </div>
                                         )}
+                                        {row.hoursDeficitStatus === 'rejected' && (
+                                          <div style={{ fontSize: '9.5px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', borderRadius: '4px', padding: '1px 5px', marginTop: '3px', fontWeight: 800 }}>
+                                            ⚠️ {FIXED_HOURS_DEFICIT_REJECTION_TEXT}
+                                          </div>
+                                        )}
+                                        {row.hoursDeficitStatus === 'pending' && (
+                                          <div style={{ fontSize: '9.5px', background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', borderRadius: '4px', padding: '1px 5px', marginTop: '3px', fontWeight: 800 }}>
+                                            ⏳ {row.hoursDeficitReason || 'بانتظار موافقة الإدارة العليا على ساعات اليوم'}
+                                          </div>
+                                        )}
+                                        {row.hoursDeficitStatus === 'approved' && (
+                                          <div style={{ fontSize: '9.5px', background: '#f0fdf4', color: '#15803d', border: '1px solid #86efac', borderRadius: '4px', padding: '1px 5px', marginTop: '3px', fontWeight: 800 }}>
+                                            ✅ حضور معتمد (تجاوز نقص الساعات)
+                                          </div>
+                                        )}
+                                        {(row.strictTimeDeduction > 0 || row.tieredLateDeduction > 0) && (
+                                          <div style={{ fontSize: '9px', background: '#fff7ed', color: '#9a3412', border: '1px solid #fed7aa', borderRadius: '4px', padding: '1px 5px', marginTop: '3px', fontWeight: 700 }}>
+                                            {row.strictLateMinutes > 0 ? `تأخير ${row.strictLateMinutes} د ` : ''}
+                                            {row.strictEarlyMinutes > 0 ? `خروج مبكر ${row.strictEarlyMinutes} د ` : ''}
+                                            {row.strictTimeDeduction > 0 ? `(-${fmt(row.strictTimeDeduction)} ج.م)` : ''}
+                                            {row.tieredLateDeduction > 0 ? ` + لائحة (-${fmt(row.tieredLateDeduction)} ج.م)` : ''}
+                                          </div>
+                                        )}
                                       </div>
+                                    ) : isFullSalaryDay ? (
+                                      <span style={{
+                                        background: '#dcfce7',
+                                        color: '#15803d',
+                                        border: '1px solid #86efac',
+                                        padding: '2px 6px',
+                                        borderRadius: '4px',
+                                        fontWeight: 'bold',
+                                        fontSize: '10px',
+                                        display: 'inline-block'
+                                      }}>
+                                        ✅ يوم محسوب بالراتب الثابت الكامل
+                                      </span>
+                                    ) : isOutOfContract ? (
+                                      <span style={{
+                                        background: '#f1f5f9',
+                                        color: '#64748b',
+                                        border: '1px solid #cbd5e1',
+                                        padding: '2px 6px',
+                                        borderRadius: '4px',
+                                        fontWeight: 'bold',
+                                        fontSize: '10px',
+                                        display: 'inline-block'
+                                      }}>
+                                        🔒 خارج التعاقد
+                                      </span>
                                     ) : isNoShift ? (
                                       <span style={{
                                         background: '#f1f5f9',
@@ -2209,6 +2407,106 @@ function PayrollModule({
                   </div>
                 );
               })()}
+
+              {/* Fixed Salary Logic 2 Deficit Days Table */}
+              {fixedDisplay.logic2DeficitRows.length > 0 && (
+                <div style={{ marginBottom: '22px', background: '#ffffff', border: '1.5px solid #fca5a5', borderRadius: '12px', padding: '16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                    <h4 style={{ margin: 0, fontFamily: 'Cairo', color: '#991b1b', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span>⏳</span> جدول أيام نقص الساعات المعتمدة (المنطق 2 — {fixedDisplay.logic2DeficitRows.length} يوم)
+                    </h4>
+                    <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#991b1b', background: '#fee2e2', padding: '3px 10px', borderRadius: '6px' }}>
+                      إجمالي خصم عجز الساعات: -{fmt(empSum.fixedHoursDeficitDeduction || 0)} ج.م
+                    </span>
+                  </div>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'center', background: '#ffffff', borderRadius: '8px', overflow: 'hidden', border: '1px solid #fecaca' }}>
+                      <thead>
+                        <tr style={{ background: '#fef2f2', color: '#991b1b', borderBottom: '1px solid #fca5a5' }}>
+                          <th style={{ padding: '8px 10px' }}>اليوم والتاريخ</th>
+                          <th style={{ padding: '8px 10px' }}>الحد الأدنى المطلوب</th>
+                          <th style={{ padding: '8px 10px' }}>الصافي الفعلي</th>
+                          <th style={{ padding: '8px 10px' }}>الحالة والسبب</th>
+                          <th style={{ padding: '8px 10px' }}>قيمة الخصم</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {fixedDisplay.logic2DeficitRows.map((dRow) => (
+                          <tr key={dRow.id} style={{ borderBottom: '1px solid #fee2e2', background: dRow.hoursDeficitStatus === 'rejected' ? '#fff5f5' : '#fffbeb' }}>
+                            <td style={{ padding: '7px 10px', fontWeight: 700, color: '#0f172a' }}>{dRow.dayName} {dRow.date}</td>
+                            <td style={{ padding: '7px 10px', fontWeight: 700 }}>{dRow.requiredHours} س</td>
+                            <td style={{ padding: '7px 10px', fontWeight: 700, color: '#b45309' }}>{dRow.actualWorkedHours} س</td>
+                            <td style={{ padding: '7px 10px', fontWeight: 700, color: dRow.hoursDeficitStatus === 'rejected' ? '#dc2626' : '#d97706' }}>
+                              {dRow.hoursDeficitStatus === 'rejected' ? FIXED_HOURS_DEFICIT_REJECTION_TEXT : dRow.reason}
+                            </td>
+                            <td style={{ padding: '7px 10px', fontWeight: 800, color: '#dc2626' }}>-{fmt(dRow.deductionAmount)} ج.م</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Fixed Salary Logic 3 Strict Attendance & Early Exit Breakdown Table */}
+              {fixedDisplay.logic3StrictRows.length > 0 && (
+                <div style={{ marginBottom: '22px', background: '#ffffff', border: '1.5px solid #fde047', borderRadius: '12px', padding: '16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                    <h4 style={{ margin: 0, fontFamily: 'Cairo', color: '#92400e', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span>⏱️</span> جدول الالتزام الصارم بدقائق الحضور والانصراف (المنطق 3 — {fixedDisplay.logic3StrictRows.length} يوم)
+                    </h4>
+                    <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#92400e', background: '#fef3c7', padding: '3px 10px', borderRadius: '6px' }}>
+                      خصم الدقائق: -{fmt(empSum.fixedStrictTimeDeduction || 0)} ج.م
+                      {empSum.tieredLateDeduction > 0 ? ` + لائحة التأخير: -${fmt(empSum.tieredLateDeduction)} ج.م` : ''}
+                    </span>
+                  </div>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11.5px', textAlign: 'center', background: '#ffffff', borderRadius: '8px', overflow: 'hidden', border: '1px solid #fde68a' }}>
+                      <thead>
+                        <tr style={{ background: '#fefce8', color: '#854d0e', borderBottom: '1px solid #fde047' }}>
+                          <th style={{ padding: '7px 8px' }}>التاريخ</th>
+                          <th style={{ padding: '7px 8px' }}>بداية الشيفت</th>
+                          <th style={{ padding: '7px 8px' }}>بصمة الدخول</th>
+                          <th style={{ padding: '7px 8px' }}>دقائق التأخير وخصمها</th>
+                          <th style={{ padding: '7px 8px' }}>نهاية الشيفت</th>
+                          <th style={{ padding: '7px 8px' }}>بصمة الخروج</th>
+                          <th style={{ padding: '7px 8px' }}>دقائق الخروج المبكر وخصمها</th>
+                          {fixedDisplay.enableLatePenaltyPolicy && <th style={{ padding: '7px 8px' }}>لائحة التأخير</th>}
+                          <th style={{ padding: '7px 8px' }}>إجمالي خصم اليوم</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {fixedDisplay.logic3StrictRows.map((sRow) => (
+                          <tr key={sRow.id} style={{ borderBottom: '1px solid #fef3c7' }}>
+                            <td style={{ padding: '6px 8px', fontWeight: 700, color: '#0f172a' }}>{sRow.date}</td>
+                            <td style={{ padding: '6px 8px', color: '#2563eb', fontWeight: 600 }}>{sRow.scheduledStart}</td>
+                            <td style={{ padding: '6px 8px', fontWeight: 700, color: sRow.strictLateMinutes > 0 ? '#dc2626' : '#0f766e' }}>{sRow.timeIn}</td>
+                            <td style={{ padding: '6px 8px', color: sRow.strictLateMinutes > 0 ? '#dc2626' : '#64748b', fontWeight: 700 }}>
+                              {sRow.strictLateMinutes > 0 ? `${sRow.strictLateMinutes} د (-${fmt(sRow.lateDeductionAmount)} ج.م)` : '—'}
+                            </td>
+                            <td style={{ padding: '6px 8px', color: '#2563eb', fontWeight: 600 }}>{sRow.scheduledEnd}</td>
+                            <td style={{ padding: '6px 8px', fontWeight: 700, color: sRow.strictEarlyMinutes > 0 ? '#dc2626' : '#0f766e' }}>{sRow.timeOut}</td>
+                            <td style={{ padding: '6px 8px', color: sRow.strictEarlyMinutes > 0 ? '#dc2626' : '#64748b', fontWeight: 700 }}>
+                              {sRow.strictEarlyMinutes > 0 ? `${sRow.strictEarlyMinutes} د (-${fmt(sRow.earlyDeductionAmount)} ج.م)` : '—'}
+                            </td>
+                            {fixedDisplay.enableLatePenaltyPolicy && (
+                              <td style={{ padding: '6px 8px', color: sRow.tieredLateDeduction > 0 ? '#c2410c' : '#64748b', fontWeight: 700 }}>
+                                {sRow.tieredLateDeduction > 0 ? `-${fmt(sRow.tieredLateDeduction)} ج.م` : '—'}
+                              </td>
+                            )}
+                            <td style={{ padding: '6px 8px', fontWeight: 800, color: '#b91c1c' }}>
+                              -{fmt(sRow.totalDayDeduction)} ج.م
+                              {sRow.isCappedAtDailyRate && (
+                                <span style={{ display: 'block', fontSize: '9.5px', color: '#64748b', fontWeight: 600 }}>(سقف أجر اليوم)</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {/* Late Penalties Detailed Incidents Table */}
               {(() => {
