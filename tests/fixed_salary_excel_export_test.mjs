@@ -434,11 +434,13 @@ test('2. fixed_salary Logic 1 (0 shifts, 1 unpaid leave day) exports exact baseE
   assert.equal(ws1.getCell(`N${rL1}`).value, 0, 'Extra allowance must NOT absorb baseEarnings via pennyDiff');
   assert.equal(ws1.getCell(`R${rL1}`).value, 200, 'Col R carries unpaidLeaveDeduction (dailyRate = 200)');
   assert.equal(ws1.getCell(`S${rL1}`).value, 0, 'Col S manualDeduction must NOT be corrupted by pennyDiff');
-  assert.equal(ws1.getCell(`U${rL1}`).value.formula, `SUM(Q${rL1}:T${rL1})`);
-  assert.equal(ws1.getCell(`V${rL1}`).value.formula, `P${rL1}-U${rL1}`);
-  assert.equal(ws1.getCell(`V${rL1}`).value.result, sumL1.netSalary);
+  assert.equal(ws1.getCell(`T${rL1}`).value, 0, 'Col T cashLoanDeduction must be 0');
+  assert.equal(ws1.getCell(`U${rL1}`).value, 0, 'Col U medsDeduction must be 0');
+  assert.equal(ws1.getCell(`V${rL1}`).value.formula, `SUM(Q${rL1}:U${rL1})`);
+  assert.equal(ws1.getCell(`W${rL1}`).value.formula, `P${rL1}-V${rL1}`);
+  assert.equal(ws1.getCell(`W${rL1}`).value.result, sumL1.netSalary);
 
-  const notes = String(ws1.getCell(`W${rL1}`).value || '');
+  const notes = String(ws1.getCell(`X${rL1}`).value || '');
   assert.match(notes, /راتب ثابت - منطق 1/);
   assert.match(notes, /إجازة بدون أجر/);
 });
@@ -467,9 +469,9 @@ test('3. fixed_salary Logic 2 (rejected deficit day + approved OT) exports exact
     round2((sumL2.absenceDeduction || 0) + (sumL2.unpaidLeaveDeduction || 0) + (sumL2.fixedHoursDeficitDeduction || 0))
   );
   assert.equal(ws1.getCell(`S${rL2}`).value, 0);
-  assert.equal(ws1.getCell(`V${rL2}`).value.result, sumL2.netSalary);
+  assert.equal(ws1.getCell(`W${rL2}`).value.result, sumL2.netSalary);
 
-  const notes = String(ws1.getCell(`W${rL2}`).value || '');
+  const notes = String(ws1.getCell(`X${rL2}`).value || '');
   assert.match(notes, /منطق 2/);
   assert.match(notes, /لم يتم قضاء عدد الساعات المعتمدة لك/);
 
@@ -488,7 +490,7 @@ test('3. fixed_salary Logic 2 (rejected deficit day + approved OT) exports exact
   assert.ok(foundDeficitShiftNote, 'Sheet 2 should annotate Logic 2 rejected deficit shift');
 });
 
-test('4. fixed_salary Logic 3 (strict minutes + stacked tiered penalty) exports combined lateDeduction in Col Q and exact netSalary in Col V', async () => {
+test('4. fixed_salary Logic 3 (strict minutes + stacked tiered penalty) exports combined lateDeduction in Col Q and exact netSalary in Col W', async () => {
   const fixture = createMixedPayrollFixture();
   const sumL3 = fixture.computeEmpSummary('emp_l3', fixture.filterFn, fixture.monthPicker);
   assert.ok(sumL3.fixedStrictTimeDeduction > 0);
@@ -507,8 +509,8 @@ test('4. fixed_salary Logic 3 (strict minutes + stacked tiered penalty) exports 
   assert.equal(ws1.getCell(`J${rL3}`).value, sumL3.baseEarnings);
   assert.equal(ws1.getCell(`Q${rL3}`).value, sumL3.lateDeduction);
   assert.equal(ws1.getCell(`S${rL3}`).value, 0);
-  assert.equal(ws1.getCell(`V${rL3}`).value.result, sumL3.netSalary);
-  assert.match(String(ws1.getCell(`W${rL3}`).value || ''), /منطق 3/);
+  assert.equal(ws1.getCell(`W${rL3}`).value.result, sumL3.netSalary);
+  assert.match(String(ws1.getCell(`X${rL3}`).value || ''), /منطق 3/);
 });
 
 test('5. Sheet 7 Branch Rollup & Master Row 8 SUBTOTAL reconcile cleanly across mixed employees including rate-inheriting fixed_salary secondment', async () => {
@@ -553,8 +555,8 @@ test('5. Sheet 7 Branch Rollup & Master Row 8 SUBTOTAL reconcile cleanly across 
   const ws1 = wb.getWorksheet('📊 ملخص الرواتب والأجور');
   const wsRollup = wb.getWorksheet('🏢 ملخص تكاليف الفروع');
 
-  assert.equal(ws1.getCell('V8').value.result, round2(grand.totalNetSalary));
-  assert.equal(wsRollup.getCell('I7').value.result, round2(grand.totalNetSalary), 'Sheet 7 rollup total matches Master V8 & grandPayroll.totalNetSalary');
-  assert.equal(wsRollup.getCell('I5').value.formula, `'الفرع الرئيسي'!V8`);
-  assert.equal(wsRollup.getCell('I6').value.formula, `'فرع الانتداب'!V8`);
+  assert.equal(ws1.getCell('W8').value.result, round2(grand.totalNetSalary));
+  assert.equal(wsRollup.getCell('I7').value.result, round2(grand.totalNetSalary), 'Sheet 7 rollup total matches Master W8 & grandPayroll.totalNetSalary');
+  assert.equal(wsRollup.getCell('I5').value.formula, `'الفرع الرئيسي'!W8`);
+  assert.equal(wsRollup.getCell('I6').value.formula, `'فرع الانتداب'!W8`);
 });

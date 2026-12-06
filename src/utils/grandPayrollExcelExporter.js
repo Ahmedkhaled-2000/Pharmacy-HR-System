@@ -45,7 +45,7 @@ const HOURS_FORMAT = '#,##0.00';
 const INT_FORMAT = '#,##0';
 const PCT_FORMAT = '0.00%';
 
-const COLS_PAYROLL = 23;
+const COLS_PAYROLL = 24;
 
 const PAYROLL_HEADERS = [
   'م',
@@ -67,7 +67,8 @@ const PAYROLL_HEADERS = [
   'خصم التأخير (-)',
   'خصم الغياب (-)',
   'خصومات أخرى (-)',
-  'أقساط السلف والأدوية (-)',
+  'أقساط السلف (-)',
+  'أدوية آجل (-)',
   'إجمالي الاستقطاعات (-)',
   'صافي المرتب المستحق (ج.م)',
   'توقيع الاستلام / ملاحظات'
@@ -504,10 +505,24 @@ function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCo
     : round2(summary.absenceDeduction || 0);
   let manualDeduction = round2(summary.manualDeduction || 0);
   const loanDeduction = round2(summary.loanDeduction || 0);
+  const isMedsLoanItem = (it) => ['meds', 'credit_medicine', 'medication'].includes(String(it?.type || it?.rawType || '').trim().toLowerCase());
+  const breakdownItems = Array.isArray(summary.loansBreakdown) ? summary.loansBreakdown : [];
+  let medsDeduction = 0;
+  let cashLoanDeduction = 0;
+  if (summary.cashLoanDeduction !== undefined && summary.medsDeduction !== undefined) {
+    cashLoanDeduction = round2(summary.cashLoanDeduction || 0);
+    medsDeduction = round2(summary.medsDeduction || 0);
+  } else if (breakdownItems.length > 0) {
+    medsDeduction = round2(breakdownItems.filter(isMedsLoanItem).reduce((s, it) => s + (parseFloat(it?.deductedThisMonth) || 0), 0));
+    cashLoanDeduction = round2(Math.max(0, loanDeduction - medsDeduction));
+  } else {
+    medsDeduction = round2(summary.medsDeduction || 0);
+    cashLoanDeduction = round2(Math.max(0, loanDeduction - medsDeduction));
+  }
 
   const targetNet = round2(summary.netSalary || 0);
   const currentAdd = round2(baseEarnings + overtimeEarnings + managementAllowance + transportAllowance + extraAndDailyAllowance + totalBonus);
-  const currentDed = round2(lateDeduction + absenceDeduction + manualDeduction + loanDeduction);
+  const currentDed = round2(lateDeduction + absenceDeduction + manualDeduction + cashLoanDeduction + medsDeduction);
   const currentNet = round2(currentAdd - currentDed);
   const pennyDiff = round2(targetNet - currentNet);
 
@@ -527,7 +542,7 @@ function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCo
   }
 
   const totalAdditions = round2(baseEarnings + overtimeEarnings + managementAllowance + transportAllowance + extraAndDailyAllowance + totalBonus);
-  const totalDeductions = round2(lateDeduction + absenceDeduction + manualDeduction + loanDeduction);
+  const totalDeductions = round2(lateDeduction + absenceDeduction + manualDeduction + cashLoanDeduction + medsDeduction);
   const netSalary = round2(totalAdditions - totalDeductions);
 
   if (netSalary <= 0) {
@@ -562,6 +577,8 @@ function buildPayrollRowModel({ emp, branchMeta, branchDisplay, summary, shiftCo
     lateDeduction,
     absenceDeduction,
     manualDeduction,
+    cashLoanDeduction,
+    medsDeduction,
     loanDeduction,
     totalDeductions,
     netSalary,
@@ -585,6 +602,8 @@ function summarizeRows(rows) {
   const totalLate = round2(rows.reduce((s, r) => s + r.lateDeduction, 0));
   const totalAbsence = round2(rows.reduce((s, r) => s + r.absenceDeduction, 0));
   const totalManualDed = round2(rows.reduce((s, r) => s + r.manualDeduction, 0));
+  const totalCashLoans = round2(rows.reduce((s, r) => s + (r.cashLoanDeduction || 0), 0));
+  const totalMeds = round2(rows.reduce((s, r) => s + (r.medsDeduction || 0), 0));
   const totalLoans = round2(rows.reduce((s, r) => s + r.loanDeduction, 0));
   const totalDeductions = round2(rows.reduce((s, r) => s + r.totalDeductions, 0));
   const totalNetSalary = round2(rows.reduce((s, r) => s + r.netSalary, 0));
@@ -605,6 +624,8 @@ function summarizeRows(rows) {
     totalLate,
     totalAbsence,
     totalManualDed,
+    totalCashLoans,
+    totalMeds,
     totalLoans,
     totalDeductions,
     totalNetSalary
@@ -843,7 +864,8 @@ export function buildPayrollWorkbookModel({
           primaryRow.lateDeduction +
           primaryRow.absenceDeduction +
           primaryRow.manualDeduction +
-          primaryRow.loanDeduction
+          (primaryRow.cashLoanDeduction || 0) +
+          (primaryRow.medsDeduction || 0)
         );
         primaryRow.netSalary = round2(primaryRow.totalAdditions - primaryRow.totalDeductions);
         primaryRow.notes = [
@@ -964,7 +986,7 @@ function renderPayrollLedgerSheet(ws, {
     {
       c1: 13, c2: 17,
       title: '🔻 إجمالي الخصومات والاستقطاعات (-)',
-      formula: 'U8',
+      formula: 'V8',
       result: totals.totalDeductions,
       numFmt: '#,##0.00 "ج.م"',
       titleColor: 'FFB91C1C', bg: 'FFFEE2E2', fontSize: 14
@@ -972,7 +994,7 @@ function renderPayrollLedgerSheet(ws, {
     {
       c1: 18, c2: COLS_PAYROLL,
       title: kpiNetTitle,
-      formula: 'V8',
+      formula: 'W8',
       result: totals.totalNetSalary,
       numFmt: '#,##0.00 "ج.م"',
       titleColor: 'FF134E4A', bg: 'FFE6FFFA', fontSize: 16
@@ -1050,9 +1072,10 @@ function renderPayrollLedgerSheet(ws, {
       { col: 17, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalLate },
       { col: 18, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalAbsence },
       { col: 19, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalManualDed },
-      { col: 20, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalLoans },
-      { col: 21, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalDeductions },
-      { col: 22, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalNetSalary }
+      { col: 20, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalCashLoans },
+      { col: 21, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalMeds },
+      { col: 22, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalDeductions },
+      { col: 23, fn: 109, fmtStr: MONEY_FORMAT, val: totals.totalNetSalary }
     ];
 
     const styledCells = [countCell, subTagCell];
@@ -1066,7 +1089,7 @@ function renderPayrollLedgerSheet(ws, {
       styledCells.push(cell);
     });
 
-    const notesCell = ws.getCell(targetRow, 23);
+    const notesCell = ws.getCell(targetRow, 24);
     notesCell.value = '';
     styledCells.push(notesCell);
 
@@ -1110,18 +1133,19 @@ function renderPayrollLedgerSheet(ws, {
         row.lateDeduction,
         row.absenceDeduction,
         row.manualDeduction,
-        row.loanDeduction,
-        { formula: `SUM(Q${r}:T${r})`, result: row.totalDeductions },
-        { formula: `P${r}-U${r}`, result: row.netSalary },
+        row.cashLoanDeduction || 0,
+        row.medsDeduction || 0,
+        { formula: `SUM(Q${r}:U${r})`, result: row.totalDeductions },
+        { formula: `P${r}-V${r}`, result: row.netSalary },
         row.notes
       ];
 
       writeDataRow(ws, r, rowVals, {
-        moneyCols: [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+        moneyCols: [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
         hourCols: [7, 8],
         intCols: [1, 6],
         isAlt: index % 2 === 1,
-        highlightCol: 22,
+        highlightCol: 23,
         highlightColor: row.netSalary >= 0
           ? { bg: XLSX_STYLES.highlightGreen, text: XLSX_STYLES.textGreen }
           : { bg: XLSX_STYLES.highlightRed, text: XLSX_STYLES.textRed }
@@ -1175,7 +1199,7 @@ function renderPayrollLedgerSheet(ws, {
   autoFitWorksheetColumns(ws, {
     1: 6, 2: 12, 3: 24, 4: 18, 5: 26, 6: 12, 7: 16, 8: 14, 9: 16,
     10: 16, 11: 14, 12: 13, 13: 13, 14: 15, 15: 13, 16: 16, 17: 14,
-    18: 14, 19: 14, 20: 16, 21: 16, 22: 18, 23: 26
+    18: 14, 19: 14, 20: 16, 21: 15, 22: 16, 23: 18, 24: 26
   });
 }
 
@@ -1702,6 +1726,8 @@ export async function generateComprehensivePayrollWorkbook({
   const startDataRow5 = r5;
   let sumLoanTotal = 0;
   let sumLoanPeriod = 0;
+  let sumCashLoansPeriod = 0;
+  let sumMedsPeriod = 0;
   let sumLoanPaid = 0;
   let sumLoanRem = 0;
 
@@ -1748,6 +1774,11 @@ export async function generateComprehensivePayrollWorkbook({
 
     sumLoanTotal = round2(sumLoanTotal + totalAmt);
     sumLoanPeriod = round2(sumLoanPeriod + periodDed);
+    if (loan.type === 'meds' || loan.type === 'credit_medicine' || loan.type === 'medication') {
+      sumMedsPeriod = round2(sumMedsPeriod + periodDed);
+    } else {
+      sumCashLoansPeriod = round2(sumCashLoansPeriod + periodDed);
+    }
     sumLoanPaid = round2(sumLoanPaid + paidAmt);
     sumLoanRem = round2(sumLoanRem + remAmt);
 
@@ -1776,6 +1807,8 @@ export async function generateComprehensivePayrollWorkbook({
     });
     r5++;
   });
+
+  ws5.getCell(2, 1).value = `📅 الفترة: ${periodLabel}  |  💳 السلف النقدية والمقسطة: ${sumCashLoansPeriod.toFixed(2)} ج.م  |  💊 الأدوية الآجل: ${sumMedsPeriod.toFixed(2)} ج.م  |  📋 عدد السجلات: ${loans.length}`;
 
   const endDataRow5 = loans.length > 0 ? r5 - 1 : 4;
   if (loans.length > 0) {
@@ -1953,8 +1986,8 @@ export async function generateComprehensivePayrollWorkbook({
       { formula: `${q}!G8`, result: t.totalHours },
       { formula: `${q}!H8`, result: t.totalOtHours },
       { formula: `${q}!P8`, result: t.totalAdditions },
-      { formula: `${q}!U8`, result: t.totalDeductions },
-      { formula: `${q}!V8`, result: t.totalNetSalary },
+      { formula: `${q}!V8`, result: t.totalDeductions },
+      { formula: `${q}!W8`, result: t.totalNetSalary },
       { formula: `IF($I$${rollupTotalRow}=0,0,I${rRollup}/$I$${rollupTotalRow})`, result: sharePct }
     ];
 

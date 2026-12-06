@@ -4597,18 +4597,24 @@ function RequestsModule({
 
       const finalReqObj = updatedRequests.find(r => r && String(r.id) === String(reqId));
       try {
-        await apiSubmitRequestDecision({
+        const decideRes = await apiSubmitRequestDecision({
           requestId: reqId,
           decision: 'cancel',
           newStatus: 'cancelled',
-          role: 'admin',
+          role: effectiveRole,
+          actorRole: effectiveRole,
           approvedAt: nowIso,
           request: finalReqObj,
           shifts: changedShifts.length > 0 ? changedShifts : undefined,
           lateIncidents: changedIncidents.length > 0 ? changedIncidents : undefined,
           deletedIds: updatedState._deletedIds
         }, { keepalive: true });
-      } catch (err) { }
+        if (decideRes && decideRes.success === false) {
+          showToast?.(decideRes.error || '⛔ غير مصرح بتنفيذ هذا القرار');
+        }
+      } catch (err) {
+        if (err?.message) showToast?.(err.message);
+      }
 
       if (saveState) {
         await saveState(updatedState, { entityType: 'request', entityId: reqId, immediate: true, keepalive: true }, {

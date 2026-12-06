@@ -223,6 +223,38 @@ export function clearDeveloperSession() {
   } catch { }
 }
 
+function decodeJwtPayloadClient(token) {
+  try {
+    if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(b64));
+  } catch {
+    return null;
+  }
+}
+
+function isJwtRoleCompatible(token, activeRole) {
+  if (!token) return false;
+  const payload = decodeJwtPayloadClient(token);
+  const tokRole = String(payload?.role || '').trim().toLowerCase();
+  const role = String(activeRole || '').trim().toLowerCase();
+  if (!role || role === 'none') return true;
+  if (role === 'owner') return tokRole === 'owner' || tokRole === 'developer';
+  if (role === 'admin' || role === 'super_admin') {
+    if (tokRole === 'admin' || tokRole === 'owner' || tokRole === 'super_admin' || tokRole === 'developer') return true;
+    // Unified-access permissioned employee acting in Top Management portal holds an employee/multi-role JWT
+    const hasEmpSession = Boolean(localStorage.getItem('app_current_emp_user') || localStorage.getItem('app_emp_id_snapshot') || localStorage.getItem('app_emp_code_snapshot'));
+    return Boolean(hasEmpSession && (tokRole === 'employee' || payload?.originalRole === 'employee' || tokRole === 'procurement_manager'));
+  }
+  if (role === 'branch') {
+    const hasEmpSession = Boolean(localStorage.getItem('app_current_emp_user') || localStorage.getItem('app_emp_id_snapshot'));
+    return tokRole === 'branch' || tokRole === 'owner' || (hasEmpSession && (tokRole === 'employee' || payload?.originalRole === 'employee'));
+  }
+  return true;
+}
+
 export async function getValidAuthToken() {
   if (typeof window === 'undefined') return '';
   try {
@@ -236,13 +268,13 @@ export async function getValidAuthToken() {
       if (devTok) return devTok;
     }
 
+    const role = localStorage.getItem('app_auth_role') || (localStorage.getItem('app_is_admin') === 'true' ? 'admin' : '');
     let token = localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token') || '';
-    if (token && isTokenFresh(token)) {
+    if (token && isTokenFresh(token) && isJwtRoleCompatible(token, role)) {
       return token;
     }
 
     // عدم تشغيل أي تجديد صامت داخل مسارات المطور/التسجيل أو دون دور جلسة صريح
-    const role = localStorage.getItem('app_auth_role') || (localStorage.getItem('app_is_admin') === 'true' ? 'admin' : '');
     if (!role || role === 'none' || role === 'developer' || (isDevOrRegRoute && !isImpersonating)) {
       return isDevOrRegRoute && !isImpersonating ? getDeveloperToken() : '';
     }
@@ -252,11 +284,21 @@ export async function getValidAuthToken() {
 
     if (role === 'owner') {
       const ownerObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_owner') || localStorage.getItem('app_owner_user') || '{}'); } catch { return {}; } })();
-      username = localStorage.getItem('app_owner_username_snapshot') || ownerObj.username || '';
+      const rawOwnerUser = localStorage.getItem('app_owner_username_snapshot') || ownerObj.username || '';
+      username = (rawOwnerUser && rawOwnerUser.trim().toLowerCase() !== 'owner') ? rawOwnerUser : 'saif';
       password = localStorage.getItem('app_owner_password_snapshot') || ownerObj.password || '';
     } else if (role === 'admin') {
       username = localStorage.getItem('app_admin_username_snapshot') || 'admin';
       password = localStorage.getItem('app_admin_password_snapshot') || '';
+      if (!password) {
+        const eObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_emp_user') || '{}'); } catch { return {}; } })();
+        const empCode = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
+        const empPass = localStorage.getItem('app_emp_password_snapshot') || eObj.password || '';
+        if (empCode && empPass) {
+          username = empCode;
+          password = empPass;
+        }
+      }
     } else if (role === 'branch') {
       const bObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_branch') || '{}'); } catch { return {}; } })();
       username = localStorage.getItem('app_branch_id_snapshot') || bObj.id || bObj.branchCode || '';
@@ -333,31 +375,37 @@ async function request(endpoint, options = {}) {
         try { controller.abort(); } catch { }
       }, timeoutMs);
 
+      const appRole = (typeof localStorage !== 'undefined' && localStorage.getItem('app_auth_role')) || 'owner';
       let authToken = '';
       try {
         authToken = localStorage.getItem('app_auth_token') || localStorage.getItem('archive_token') || '';
-        if (!authToken && isMutation && endpoint !== 'auth/login') {
+        const tokenCompatible = isJwtRoleCompatible(authToken, appRole);
+        if ((!authToken || !tokenCompatible) && isMutation && endpoint !== 'auth/login') {
           authToken = await getValidAuthToken();
+        }
+        if (authToken && !isJwtRoleCompatible(authToken, appRole)) {
+          authToken = '';
         }
       } catch { }
 
-      const appRole = (typeof localStorage !== 'undefined' && localStorage.getItem('app_auth_role')) || 'owner';
       let appPass = '123';
       let appEmpCode = '';
       let appBranchId = '';
 
       if (typeof localStorage !== 'undefined') {
+        const eObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_emp_user') || '{}'); } catch { return {}; } })();
         if (appRole === 'owner') {
           const ownerObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_owner') || localStorage.getItem('app_owner_user') || '{}'); } catch { return {}; } })();
           appPass = localStorage.getItem('app_owner_password_snapshot') || ownerObj.password || '181013';
         } else if (appRole === 'admin') {
-          appPass = localStorage.getItem('app_admin_password_snapshot') || '123';
+          appEmpCode = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
+          appPass = localStorage.getItem('app_admin_password_snapshot') || localStorage.getItem('app_emp_password_snapshot') || eObj.password || '123';
         } else if (appRole === 'branch') {
           const bObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_branch') || '{}'); } catch { return {}; } })();
           appBranchId = localStorage.getItem('app_branch_id_snapshot') || bObj.id || '';
-          appPass = localStorage.getItem('app_branch_password_snapshot') || bObj.password || bObj.managerPin || '1234';
+          appEmpCode = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
+          appPass = localStorage.getItem('app_branch_password_snapshot') || bObj.password || bObj.managerPin || localStorage.getItem('app_emp_password_snapshot') || eObj.password || '1234';
         } else if (appRole === 'employee' || appRole === 'kiosk') {
-          const eObj = (() => { try { return JSON.parse(localStorage.getItem('app_current_emp_user') || '{}'); } catch { return {}; } })();
           appEmpCode = localStorage.getItem('app_emp_code_snapshot') || eObj.code || eObj.id || '';
           appPass = localStorage.getItem('app_emp_password_snapshot') || eObj.password || '123';
         }

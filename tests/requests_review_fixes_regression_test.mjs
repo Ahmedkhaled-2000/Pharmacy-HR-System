@@ -426,3 +426,180 @@ test('Review Critical #3, #5 & Minor #2, #5: source contracts for /api/requests/
   const adjEngineSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'adjustmentCalculationEngine.js'), 'utf8');
   assert.match(adjEngineSrc, /decisionRevision:\s*\(Number\(req\.decisionRevision\)\s*\|\|\s*0\)\s*\+\s*1.*decisionUpdatedAt:\s*nowIso/s);
 });
+
+test('RBAC Guard Fix: Owner & Admin deciding flutter_mobile_portal requests + permissioned Top-Management employees + suspended/unpermitted denial', () => {
+  const empTopMgr = {
+    id: 'emp_top_1',
+    code: '305',
+    name: 'سمر الإدارة العليا',
+    branchId: 'br_1',
+    status: 'active',
+    password: 'emp_secret_305'
+  };
+  const empTopNoReq = {
+    id: 'emp_top_noreq',
+    code: '306',
+    name: 'رامي لوائح فقط',
+    branchId: 'br_1',
+    status: 'active',
+    password: 'emp_secret_306'
+  };
+  const empSuspended = {
+    id: 'emp_top_susp',
+    code: '307',
+    name: 'موقوف',
+    branchId: 'br_1',
+    status: 'suspended',
+    password: 'emp_secret_307'
+  };
+
+  const settings = {
+    orgSettings: {
+      adminPassword: 'custom_admin_pw_999',
+      employeeUnifiedAccess: {
+        emp_top_1: {
+          isEnabled: true,
+          permissions: {
+            topManagement: { enabled: true, allowedModules: ['requests', 'payroll'] }
+          }
+        },
+        emp_top_noreq: {
+          isEnabled: true,
+          permissions: {
+            topManagement: { enabled: true, allowedModules: ['bylaws'] }
+          }
+        },
+        emp_top_susp: {
+          isEnabled: true,
+          permissions: {
+            topManagement: { enabled: true, allowedModules: ['requests'] }
+          }
+        }
+      }
+    },
+    employees: [empTopMgr, empTopNoReq, empSuspended],
+    branches: [{ id: 'br_1', name: 'الفرع الأول' }]
+  };
+
+  const mobileSubmittedReq = {
+    id: 'req_mob_1',
+    type: 'leave',
+    employeeId: 'emp_worker_1',
+    branchId: 'br_1',
+    source: 'flutter_mobile_portal',
+    status: 'pending'
+  };
+  const fdhReq = {
+    id: 'req_fdh_1',
+    type: 'fixed_day_hours_approval',
+    targetApproval: 'admin_only',
+    employeeId: 'emp_worker_1',
+    branchId: 'br_1',
+    source: 'flutter_mobile_portal',
+    status: 'pending'
+  };
+
+  // 1) Owner JWT approving a request whose body.request.source === 'flutter_mobile_portal' MUST NOT downgrade to employee
+  const ownerMobileCtx = resolveVerifiedActorContext({
+    headers: { 'x-app-role': 'owner' },
+    authUser: { role: 'owner', id: 'owner_user' },
+    body: {
+      requestId: mobileSubmittedReq.id,
+      decision: 'approve',
+      role: 'owner',
+      request: mobileSubmittedReq
+    },
+    settings,
+    isInternalIp: false
+  });
+  assert.equal(ownerMobileCtx.verifiedRole, 'owner');
+  assert.equal(ownerMobileCtx.isVerifiedAdminOrOwner, true);
+  const ownerRbac = enforceDecisionRBAC({
+    verifiedActor: ownerMobileCtx,
+    decision: 'approve',
+    existingRequest: mobileSubmittedReq,
+    incomingRequest: mobileSubmittedReq,
+    settings
+  });
+  assert.equal(ownerRbac.allowed, true);
+  assert.equal(ownerRbac.forceRole, 'owner');
+
+  // 2) Direct caller from mobile portal (`body.source === 'flutter_mobile_portal'` or header) with employee JWT stays employee (403)
+  const mobileCallerCtx = resolveVerifiedActorContext({
+    headers: { 'x-app-role': 'employee', 'x-app-source': 'flutter_mobile_portal' },
+    authUser: { role: 'employee', id: empTopMgr.id },
+    body: { source: 'flutter_mobile_portal', request: mobileSubmittedReq },
+    settings,
+    isInternalIp: false
+  });
+  assert.equal(mobileCallerCtx.verifiedRole, 'employee');
+  assert.equal(mobileCallerCtx.isVerifiedAdminOrOwner, false);
+  const mobileCallerRbac = enforceDecisionRBAC({
+    verifiedActor: mobileCallerCtx,
+    decision: 'approve',
+    existingRequest: mobileSubmittedReq,
+    settings
+  });
+  assert.equal(mobileCallerRbac.allowed, false);
+  assert.equal(mobileCallerRbac.statusCode, 403);
+
+  // 3) Permissioned Top-Management employee (with wrong/default admin password '123' when orgSettings has custom pw)
+  // Both regular `employee` JWT and dual-granted `procurement_manager` JWT must be authorized for requests module
+  for (const jwtRole of ['employee', 'procurement_manager']) {
+    const topEmpCtx = resolveVerifiedActorContext({
+      headers: { 'x-app-role': 'admin', 'x-app-password': '123', 'x-app-emp-code': '305' },
+      authUser: { role: jwtRole, originalRole: 'employee', id: empTopMgr.id, empCode: '305' },
+      body: { requestId: fdhReq.id, decision: 'approve', role: 'admin', request: fdhReq },
+      settings,
+      isInternalIp: false,
+      requiredModules: ['requests']
+    });
+    assert.equal(topEmpCtx.verifiedRole, 'admin', `Expected verifiedRole=admin for ${jwtRole} with topManagement.requests`);
+    assert.equal(topEmpCtx.isVerifiedAdminOrOwner, true);
+    const topEmpRbac = enforceDecisionRBAC({
+      verifiedActor: topEmpCtx,
+      decision: 'approve',
+      existingRequest: fdhReq,
+      incomingRequest: fdhReq,
+      settings
+    });
+    assert.equal(topEmpRbac.allowed, true);
+    assert.equal(topEmpRbac.forceRole, 'admin');
+  }
+
+  // 4) Employee without `requests` module permission (only `bylaws`) MUST stay employee -> 403
+  const noReqPermCtx = resolveVerifiedActorContext({
+    headers: { 'x-app-role': 'admin', 'x-app-emp-code': '306' },
+    authUser: { role: 'employee', id: empTopNoReq.id, empCode: '306' },
+    body: { requestId: mobileSubmittedReq.id, decision: 'approve', role: 'admin', request: mobileSubmittedReq },
+    settings,
+    isInternalIp: false,
+    requiredModules: ['requests']
+  });
+  assert.equal(noReqPermCtx.verifiedRole, 'employee');
+  assert.equal(enforceDecisionRBAC({ verifiedActor: noReqPermCtx, decision: 'approve', existingRequest: mobileSubmittedReq, settings }).allowed, false);
+
+  // 5) Suspended Top-Management employee MUST stay employee -> 403
+  const suspendedCtx = resolveVerifiedActorContext({
+    headers: { 'x-app-role': 'admin', 'x-app-emp-code': '307' },
+    authUser: { role: 'employee', id: empSuspended.id, empCode: '307' },
+    body: { requestId: mobileSubmittedReq.id, decision: 'approve', role: 'admin', request: mobileSubmittedReq },
+    settings,
+    isInternalIp: false,
+    requiredModules: ['requests']
+  });
+  assert.equal(suspendedCtx.verifiedRole, 'employee');
+  assert.equal(enforceDecisionRBAC({ verifiedActor: suspendedCtx, decision: 'approve', existingRequest: mobileSubmittedReq, settings }).allowed, false);
+
+  // 6) Static source contract checks on apiClient.js, AuthContext.jsx, and RequestsModule.jsx
+  const apiClientSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'apiClient.js'), 'utf8');
+  assert.match(apiClientSrc, /isJwtRoleCompatible/);
+  assert.match(apiClientSrc, /appRole === 'admin'[\s\S]*?appEmpCode/);
+  assert.match(apiClientSrc, /'X-App-Emp-Code':\s*appEmpCode/);
+
+  const authCtxSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'context', 'AuthContext.jsx'), 'utf8');
+  assert.match(authCtxSrc, /payload\.role !== 'owner' && payload\.role !== 'developer'/);
+
+  const reqModSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'requests', 'RequestsModule.jsx'), 'utf8');
+  assert.doesNotMatch(reqModSrc, /await dispatchAtomicRequestDecision\(\{\s*requestId: req\.id,\s*decision: 'approve',\s*role: 'admin'/s);
+});

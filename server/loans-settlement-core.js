@@ -878,8 +878,21 @@ export function createLoansEngine(adapters = {}) {
       }
     });
 
+    let cashLoanDeduction = 0;
+    let medsDeduction = 0;
+    items.forEach((it) => {
+      const t = String(it?.type || '').trim().toLowerCase();
+      if (t === 'meds' || t === 'credit_medicine' || t === 'medication') {
+        medsDeduction += parseFloat(it?.deductedThisMonth) || 0;
+      } else {
+        cashLoanDeduction += parseFloat(it?.deductedThisMonth) || 0;
+      }
+    });
+
     return {
       totalDeduction: round2(totalDeduction),
+      cashLoanDeduction: round2(cashLoanDeduction),
+      medsDeduction: round2(medsDeduction),
       items,
       deferredItems,
       hasLoans: items.length > 0

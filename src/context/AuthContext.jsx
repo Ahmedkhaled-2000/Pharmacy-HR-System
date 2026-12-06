@@ -410,6 +410,17 @@ export function AuthProvider({ children }) {
       setCurrentBranch(null);
       setCurrentEmpUser(null);
       try {
+        // Clear stale non-owner JWT (e.g. employee/branch) so owner sessions never carry a lower-role JWT
+        const existingTok = localStorage.getItem('app_auth_token');
+        if (existingTok && existingTok.includes('.')) {
+          const parts = existingTok.split('.');
+          if (parts.length === 3) {
+            const payload = JSON.parse(atob(parts[1]));
+            if (payload?.role && payload.role !== 'owner' && payload.role !== 'developer') {
+              localStorage.removeItem('app_auth_token');
+            }
+          }
+        }
         localStorage.setItem('app_auth_role', 'owner');
         localStorage.setItem('app_owner_authenticated', 'true');
         sessionStorage.setItem('app_owner_authenticated', 'true');

@@ -400,11 +400,11 @@ test('3. Master Sheet 1 uses live row formulas (ROUND, SUM, P-U), KPI formulas t
   const ws1Pre = wb.getWorksheet('📊 ملخص الرواتب والأجور');
   assert.deepEqual(ws1Pre.autoFilter, {
     from: { row: 9, column: 1 },
-    to: { row: endDataRow, column: 23 }
+    to: { row: endDataRow, column: 24 }
   });
 
   // AutoFilter strictly covers Row 9 to endDataRow (excludes Row 8 & bottom totals row) after XLSX round-trip
-  assert.equal(ws1.autoFilter, `A9:W${endDataRow}`);
+  assert.equal(ws1.autoFilter, `A9:X${endDataRow}`);
 
   // KPI cards (Row 5) linked to Row 8
   assert.equal(ws1.getCell('A5').value.formula, 'G8');
@@ -412,8 +412,8 @@ test('3. Master Sheet 1 uses live row formulas (ROUND, SUM, P-U), KPI formulas t
   assert.equal(ws1.getCell('E5').value.formula, 'J8+K8');
   assert.ok(String(ws1.getCell('E5').numFmt).includes('ج.م'));
   assert.equal(ws1.getCell('I5').value.formula, 'L8+M8+N8+O8');
-  assert.equal(ws1.getCell('M5').value.formula, 'U8');
-  assert.equal(ws1.getCell('R5').value.formula, 'V8');
+  assert.equal(ws1.getCell('M5').value.formula, 'V8');
+  assert.equal(ws1.getCell('R5').value.formula, 'W8');
 
   // Row 8 Pinned SUBTOTAL Bar
   assert.equal(ws1.getCell('C8').value.formula, `SUBTOTAL(103,C10:C${endDataRow})`);
@@ -423,16 +423,18 @@ test('3. Master Sheet 1 uses live row formulas (ROUND, SUM, P-U), KPI formulas t
   assert.equal(ws1.getCell('I8').value.formula, `SUBTOTAL(101,I10:I${endDataRow})`);
   assert.equal(ws1.getCell('J8').value.formula, `SUBTOTAL(109,J10:J${endDataRow})`);
   assert.equal(ws1.getCell('P8').value.formula, `SUBTOTAL(109,P10:P${endDataRow})`);
+  assert.equal(ws1.getCell('T8').value.formula, `SUBTOTAL(109,T10:T${endDataRow})`);
   assert.equal(ws1.getCell('U8').value.formula, `SUBTOTAL(109,U10:U${endDataRow})`);
   assert.equal(ws1.getCell('V8').value.formula, `SUBTOTAL(109,V10:V${endDataRow})`);
+  assert.equal(ws1.getCell('W8').value.formula, `SUBTOTAL(109,W10:W${endDataRow})`);
 
   // Every Data Row live formulas + precision
   for (let r = startDataRow; r <= endDataRow; r++) {
     assert.equal(ws1.getCell(`J${r}`).value.formula, `ROUND(G${r}*I${r},2)`);
     assert.equal(ws1.getCell(`K${r}`).value.formula, `ROUND(H${r}*I${r},2)`);
     assert.equal(ws1.getCell(`P${r}`).value.formula, `SUM(J${r}:O${r})`);
-    assert.equal(ws1.getCell(`U${r}`).value.formula, `SUM(Q${r}:T${r})`);
-    assert.equal(ws1.getCell(`V${r}`).value.formula, `P${r}-U${r}`);
+    assert.equal(ws1.getCell(`V${r}`).value.formula, `SUM(Q${r}:U${r})`);
+    assert.equal(ws1.getCell(`W${r}`).value.formula, `P${r}-V${r}`);
 
     const hours = ws1.getCell(`G${r}`).value;
     const rate = ws1.getCell(`I${r}`).value;
@@ -452,7 +454,7 @@ test('3. Master Sheet 1 uses live row formulas (ROUND, SUM, P-U), KPI formulas t
   }
   assert.ok(emp3RowIdx !== null, 'emp_3 row must exist');
   assert.equal(ws1.getCell(`J${emp3RowIdx}`).value.result, round2(emp3Summary.baseEarnings));
-  assert.equal(ws1.getCell(`V${emp3RowIdx}`).value.result, round2(emp3Summary.netSalary));
+  assert.equal(ws1.getCell(`W${emp3RowIdx}`).value.result, round2(emp3Summary.netSalary));
 
   // Sheet 1 Col A (م) width stays compact (<= 12) and is not stretched by merged KPI/banner rows
   assert.ok(ws1Pre.getColumn(1).width <= 12, `Expected Col A width <= 12, got ${ws1Pre.getColumn(1).width}`);
@@ -462,7 +464,7 @@ test('3. Master Sheet 1 uses live row formulas (ROUND, SUM, P-U), KPI formulas t
   assert.equal(ws1.getCell(`C${bottomRow}`).value.formula, `SUBTOTAL(103,C10:C${endDataRow})`);
   assert.equal(ws1.getCell(`G${bottomRow}`).value.formula, `SUBTOTAL(109,G10:G${endDataRow})`);
   assert.equal(ws1.getCell(`I${bottomRow}`).value.formula, `SUBTOTAL(101,I10:I${endDataRow})`);
-  assert.equal(ws1.getCell(`V${bottomRow}`).value.formula, `SUBTOTAL(109,V10:V${endDataRow})`);
+  assert.equal(ws1.getCell(`W${bottomRow}`).value.formula, `SUBTOTAL(109,W10:W${endDataRow})`);
 });
 
 test('4. Sheets 2-6 use SUBTOTAL(109/101) totals and AutoFilter', async () => {
@@ -520,7 +522,7 @@ test('5. Branch Rollup Sheet and separate Per-Branch Worksheets exist with cross
     assert.equal(bWs.views[0].ySplit, 9);
     assert.ok(bWs.autoFilter, `Branch sheet ${bWs.name} must have autoFilter`);
     assert.equal(bWs.getCell('C8').value.formula.startsWith('SUBTOTAL(103,C10:C'), true);
-    assert.equal(bWs.getCell('V8').value.formula.startsWith('SUBTOTAL(109,V10:V'), true);
+    assert.equal(bWs.getCell('W8').value.formula.startsWith('SUBTOTAL(109,W10:W'), true);
 
     const quotedName = `'${bWs.name.replace(/'/g, "''")}'`;
     const r = rollupDataStart + idx;
@@ -528,23 +530,24 @@ test('5. Branch Rollup Sheet and separate Per-Branch Worksheets exist with cross
     assert.equal(rollupWs.getCell(`E${r}`).value.formula, `${quotedName}!G8`);
     assert.equal(rollupWs.getCell(`F${r}`).value.formula, `${quotedName}!H8`);
     assert.equal(rollupWs.getCell(`G${r}`).value.formula, `${quotedName}!P8`);
-    assert.equal(rollupWs.getCell(`H${r}`).value.formula, `${quotedName}!U8`);
-    assert.equal(rollupWs.getCell(`I${r}`).value.formula, `${quotedName}!V8`);
+    assert.equal(rollupWs.getCell(`H${r}`).value.formula, `${quotedName}!V8`);
+    assert.equal(rollupWs.getCell(`I${r}`).value.formula, `${quotedName}!W8`);
   });
 
   // Check br_extra sheet isolation: emp1 (40h, bonus 250, 0 mgmt/transport/loan) + emp3 (72h) = 2 data rows (Rows 10..11)
   const brExtraWs = branchSheets[1];
   assert.equal(brExtraWs.getCell('C8').value.result, 2, 'br_extra should have 2 rows (emp1 + emp3)');
   assert.equal(brExtraWs.getCell('J10').value.formula, 'ROUND(G10*I10,2)');
-  assert.equal(brExtraWs.getCell('V10').value.formula, 'P10-U10');
-  // Verify emp1 row in br_extra does NOT have primary fixed allowances or loan
+  assert.equal(brExtraWs.getCell('W10').value.formula, 'P10-V10');
+  // Verify emp1 row in br_extra does NOT have primary fixed allowances or loan/meds
   assert.equal(brExtraWs.getCell('B10').value, '101');
   assert.equal(brExtraWs.getCell('L10').value, 0);
   assert.equal(brExtraWs.getCell('M10').value, 0);
   assert.equal(brExtraWs.getCell('T10').value, 0);
+  assert.equal(brExtraWs.getCell('U10').value, 0);
   assert.equal(brExtraWs.getCell('O10').value, 250);
   // Bottom SUBTOTAL row at Row 12
-  assert.equal(brExtraWs.getCell('V12').value.formula, 'SUBTOTAL(109,V10:V11)');
+  assert.equal(brExtraWs.getCell('W12').value.formula, 'SUBTOTAL(109,W10:W11)');
 });
 
 test('6. exportComprehensiveCompanyPayrollExcel supports skipDownload: true in Node without DOM', async () => {
@@ -570,13 +573,13 @@ test('7. Branch with 0 payroll rows renders clean empty per-branch sheet and 0-l
 
   const emptyBranchWs = wb.worksheets[wb.worksheets.length - 1];
   assert.equal(emptyBranchWs.getCell('C8').value, 0);
-  assert.equal(emptyBranchWs.getCell('V8').value, 0);
+  assert.equal(emptyBranchWs.getCell('W8').value, 0);
   assert.equal(emptyBranchWs.getCell('A5').value.formula, 'G8');
 
   const rollupWs = wb.getWorksheet('🏢 ملخص تكاليف الفروع');
   const q = `'${emptyBranchWs.name.replace(/'/g, "''")}'`;
   assert.equal(rollupWs.getCell('D8').value.formula, `${q}!C8`);
-  assert.equal(rollupWs.getCell('I8').value.formula, `${q}!V8`);
+  assert.equal(rollupWs.getCell('I8').value.formula, `${q}!W8`);
 });
 
 test('8. Stale _payrollPartition with mismatched monthStr is NOT reused by buildPayrollWorkbookModel', () => {
@@ -606,4 +609,72 @@ test('8. Stale _payrollPartition with mismatched monthStr is NOT reused by build
   assert.equal(modelWithStalePartition.masterTotals.totalHours, freshModel.masterTotals.totalHours);
   assert.ok(modelWithStalePartition.masterTotals.totalHours > 0);
   assert.equal(modelWithStalePartition.masterTotals.totalNetSalary, freshModel.masterTotals.totalNetSalary);
+});
+
+test('9. Separates cash loans (Col T: أقساط السلف) from credit medicines (Col U: أدوية آجل) in payroll summary & branch sheets', async () => {
+  const fixture = createTestFixture();
+  // Add an approved credit medicine purchase to emp_1 (who already has a 300 cash loan) and one to emp_4
+  fixture.state.loans.push(
+    {
+      id: 'med_1',
+      employeeId: 'emp_1',
+      type: 'meds',
+      date: '2026-11-04',
+      amount: 175,
+      totalAmount: 175,
+      paidAmount: 0,
+      dueMonth: '2026-11',
+      status: 'approved'
+    },
+    {
+      id: 'med_4',
+      employeeId: 'emp_4',
+      type: 'meds',
+      date: '2026-11-06',
+      amount: 90,
+      totalAmount: 90,
+      paidAmount: 0,
+      dueMonth: '2026-11',
+      status: 'approved'
+    }
+  );
+
+  const emp1Sum = fixture.computeEmpSummary('emp_1', fixture.filterFn, fixture.monthPicker);
+  assert.equal(emp1Sum.cashLoanDeduction, 300);
+  assert.equal(emp1Sum.medsDeduction, 175);
+  assert.equal(emp1Sum.loanDeduction, 475);
+
+  const wb = await generateComprehensivePayrollWorkbook({
+    ...fixture,
+    mode: 'month',
+    ExcelJS
+  });
+  const ws1 = wb.getWorksheet('📊 ملخص الرواتب والأجور');
+  assert.equal(ws1.getCell('T9').value, 'أقساط السلف (-)');
+  assert.equal(ws1.getCell('U9').value, 'أدوية آجل (-)');
+  assert.equal(ws1.getCell('V9').value, 'إجمالي الاستقطاعات (-)');
+  assert.equal(ws1.getCell('W9').value, 'صافي المرتب المستحق (ج.م)');
+
+  // emp_1 primary row at Row 10, secondary br_extra row at Row 11 -> sum equals emp1Sum.netSalary
+  assert.equal(ws1.getCell('T10').value, 300);
+  assert.equal(ws1.getCell('U10').value, 175);
+  assert.equal(ws1.getCell('V10').value.formula, 'SUM(Q10:U10)');
+  assert.equal(ws1.getCell('W10').value.formula, 'P10-V10');
+  assert.equal(round2(ws1.getCell('W10').value.result + ws1.getCell('W11').value.result), emp1Sum.netSalary);
+
+  // Totals in Row 8: cash loans = 300, meds = 175 + 90 = 265
+  assert.equal(ws1.getCell('T8').value.result, 300);
+  assert.equal(ws1.getCell('U8').value.result, 265);
+  assert.equal(ws1.getCell('T8').value.formula, 'SUBTOTAL(109,T10:T15)');
+  assert.equal(ws1.getCell('U8').value.formula, 'SUBTOTAL(109,U10:U15)');
+
+  // emp_1's secondary branch row must keep 0 on both T and U
+  assert.equal(ws1.getCell('T11').value, 0);
+  assert.equal(ws1.getCell('U11').value, 0);
+
+  // Sheet 5 subtitle also displays separated cash loans vs credit medicines totals
+  const ws5 = wb.getWorksheet('💳 السلف والأدوية الآجل');
+  const s5Sub = String(ws5.getCell('A2').value || '');
+  assert.ok(s5Sub.includes('300.00'), 'Sheet 5 banner should list 300.00 cash loans');
+  assert.ok(s5Sub.includes('265.00'), 'Sheet 5 banner should list 265.00 credit meds');
 });

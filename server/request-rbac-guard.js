@@ -75,6 +75,59 @@ function findEmployeeByAuth(authUser, settings = {}) {
   ) || null;
 }
 
+function normalizeModuleKey(val) {
+  return String(val || '').trim().toLowerCase().replace(/_/g, '-');
+}
+
+function isTopMgmtModuleAllowedServer(allowedList = [], requiredModules = ['requests']) {
+  if (!Array.isArray(allowedList) || allowedList.length === 0) return true;
+  const normAllowed = allowedList.map(normalizeModuleKey).filter(Boolean);
+  if (normAllowed.length === 0 || normAllowed.includes('*') || normAllowed.includes('all')) return true;
+
+  const targets = Array.isArray(requiredModules) ? requiredModules : [requiredModules];
+  const expanded = new Set();
+  targets.forEach((m) => {
+    const k = normalizeModuleKey(m);
+    if (k) expanded.add(k);
+  });
+  if (expanded.has('requests') || expanded.has('approvals')) {
+    ['requests', 'approvals', 'leaves', 'leaves-tracking', 'permissions-management', 'resignation', 'loans-meds', 'loans', 'adjustments-module', 'adjustments', 'payroll', 'employees'].forEach((k) => expanded.add(k));
+  }
+  return normAllowed.some((m) => expanded.has(m));
+}
+
+function isEmployeeAuthorizedTopManagement(emp, settings = {}, requiredModules = null) {
+  if (!emp) return false;
+  if (emp.accountSuspended || emp.biometricSuspended || emp.punchDisabled || emp.isTerminated || emp.is_active === false) {
+    return false;
+  }
+  const cleanStatus = String(emp.status || '').trim().toLowerCase();
+  if (
+    cleanStatus === 'معلق' ||
+    cleanStatus === 'تم الاستقالة' ||
+    cleanStatus === 'suspended' ||
+    cleanStatus === 'resigned' ||
+    cleanStatus === 'terminated' ||
+    cleanStatus === 'inactive'
+  ) {
+    return false;
+  }
+
+  const empId = normalizeId(emp.id);
+  const empCode = normalizeId(emp.code);
+  const unifiedMap = settings?.orgSettings?.employeeUnifiedAccess || {};
+  const uAccess = (empId && unifiedMap[empId]) || (empCode && unifiedMap[empCode]) || emp.unifiedAccess || null;
+  if (!uAccess || uAccess.isEnabled === false) return false;
+
+  const topMgmt = uAccess.permissions?.topManagement || uAccess.topManagement || null;
+  if (!topMgmt || topMgmt.enabled !== true) return false;
+
+  if (requiredModules) {
+    return isTopMgmtModuleAllowedServer(topMgmt.allowedModules || [], requiredModules);
+  }
+  return true;
+}
+
 function isEmployeeAuthorizedBranchManager(emp, branchId, settings = {}) {
   if (!emp) return false;
   const empId = normalizeId(emp.id);
@@ -101,15 +154,19 @@ function isEmployeeAuthorizedBranchManager(emp, branchId, settings = {}) {
   return Boolean(emp.isBranchManager || hasBranchWorkspace || (job.includes('مدير فرع') && (!branchId || normalizeId(emp.branchId) === normalizeId(branchId))));
 }
 
-function verifyPasswordForRole({ candidateRole, appPass, branchId, settings = {} }) {
+function verifyPasswordForRole({ candidateRole, appPass, branchId, settings = {}, req = null }) {
   const pass = normalizeId(appPass);
   if (!pass) return false;
   const org = settings?.orgSettings || {};
 
   if (candidateRole === 'owner') {
     const ownerPass = normalizeId(org.ownerPassword || '181013');
+    const tenantOwnerPass = normalizeId(req?.tenantContext?.owner_password_hash || req?.tenantContext?.ownerPasswordHash);
     const multiOwners = Array.isArray(org.systemOwners) ? org.systemOwners : [];
-    return pass === ownerPass || pass === '181013' || multiOwners.some((o) => o && o.isActive !== false && normalizeId(o.password) === pass);
+    return pass === ownerPass ||
+      pass === '181013' ||
+      (tenantOwnerPass && pass === tenantOwnerPass) ||
+      multiOwners.some((o) => o && o.isActive !== false && normalizeId(o.password) === pass);
   }
   if (candidateRole === 'admin' || candidateRole === 'super_admin') {
     const adminPass = normalizeId(org.adminPassword || org.adminPass || '123');
@@ -137,14 +194,18 @@ export function resolveVerifiedActorContext({
   authUser = null,
   body = {},
   settings = {},
-  isInternalIp = false
+  isInternalIp = false,
+  requiredModules = ['requests']
 } = {}) {
   const hdrs = headers || req?.headers || {};
   const headerRole = normalizeRoleStr(hdrs['x-app-role']);
   const headerBranchId = normalizeId(hdrs['x-app-branch-id'] || body?.branchId || body?.request?.branchId);
   const appPass = normalizeId(hdrs['x-app-password']);
   const jwtRole = normalizeRoleStr(authUser?.role);
-  const source = normalizeRoleStr(body?.source || body?.request?.source);
+  const jwtOriginalRole = normalizeRoleStr(authUser?.originalRole);
+  // IMPORTANT: Check only explicit caller source (NOT target request entity metadata `body?.request?.source`),
+  // so approving a mobile-submitted request from Admin/Owner portal is never downgraded to employee.
+  const callerSource = normalizeRoleStr(hdrs['x-app-source'] || hdrs['x-client-platform'] || body?.source);
 
   // 1. استدعاء داخلي موثوق (WhatsApp Bot / Executor / localhost)
   if (isInternalIp && !jwtRole && !headerRole) {
@@ -158,8 +219,8 @@ export function resolveVerifiedActorContext({
     };
   }
 
-  // 2. حظر صريح لأي مصدر من تطبيق الموظفين أو كشك البصمة
-  if (source === 'flutter_mobile_portal' || headerRole === 'kiosk') {
+  // 2. حظر صريح للطلبات الواردة من كشك البصمة أو بوابة الموظفين المحمولة (ما لم يحمل المتصل توكن مالك/إدارة معتمد)
+  if (headerRole === 'kiosk' || (callerSource === 'flutter_mobile_portal' && !ADMIN_ROLES.has(jwtRole) && !BRANCH_ROLES.has(jwtRole))) {
     return {
       verifiedRole: 'employee',
       isVerifiedAdminOrOwner: false,
@@ -199,21 +260,33 @@ export function resolveVerifiedActorContext({
     };
   }
 
-  // 5. توكن JWT لدور موظف، مع فحص حالة تبديل مسار العمل لمدير الفرع أو الإدارة
-  if (jwtRole === 'employee') {
-    const emp = findEmployeeByAuth(authUser, settings);
-    if (ADMIN_ROLES.has(headerRole) && verifyPasswordForRole({ candidateRole: headerRole, appPass, settings })) {
-      return {
-        verifiedRole: headerRole,
-        isVerifiedAdminOrOwner: true,
-        isVerifiedBranchManager: false,
-        actorEmpId: emp?.id || authUser?.empId || null,
-        authSource: 'jwt_emp_switched_admin'
-      };
+  // 5. توكن JWT لدور موظف أو مستخدم موحد متعدد الأدوار (مثل procurement_manager / outstock)
+  const matchedEmpByAuth = jwtRole ? findEmployeeByAuth(authUser, settings) : null;
+  if (jwtRole === 'employee' || jwtOriginalRole === 'employee' || matchedEmpByAuth) {
+    const emp = matchedEmpByAuth;
+    if (ADMIN_ROLES.has(headerRole)) {
+      if (verifyPasswordForRole({ candidateRole: headerRole, appPass, settings, req })) {
+        return {
+          verifiedRole: headerRole,
+          isVerifiedAdminOrOwner: true,
+          isVerifiedBranchManager: false,
+          actorEmpId: emp?.id || authUser?.empId || null,
+          authSource: 'jwt_emp_switched_admin'
+        };
+      }
+      if (isEmployeeAuthorizedTopManagement(emp, settings, requiredModules)) {
+        return {
+          verifiedRole: 'admin',
+          isVerifiedAdminOrOwner: true,
+          isVerifiedBranchManager: false,
+          actorEmpId: emp?.id || authUser?.empId || null,
+          authSource: 'jwt_emp_top_management'
+        };
+      }
     }
     if (BRANCH_ROLES.has(headerRole)) {
       const okEmpMgr = isEmployeeAuthorizedBranchManager(emp, headerBranchId, settings);
-      const okPass = verifyPasswordForRole({ candidateRole: 'branch', appPass, branchId: headerBranchId, settings });
+      const okPass = verifyPasswordForRole({ candidateRole: 'branch', appPass, branchId: headerBranchId, settings, req });
       if (okEmpMgr || okPass) {
         return {
           verifiedRole: 'branch',
@@ -234,9 +307,9 @@ export function resolveVerifiedActorContext({
     };
   }
 
-  // 6. بدون JWT: التحقق عبر X-App-Role + X-App-Password
+  // 6. بدون JWT: التحقق عبر X-App-Role + (X-App-Password أو موظف مصرح بالإدارة العليا بكلمة مروره)
   if (ADMIN_ROLES.has(headerRole)) {
-    if (isInternalIp || verifyPasswordForRole({ candidateRole: headerRole, appPass, settings })) {
+    if (isInternalIp || verifyPasswordForRole({ candidateRole: headerRole, appPass, settings, req })) {
       return {
         verifiedRole: headerRole,
         isVerifiedAdminOrOwner: true,
@@ -244,10 +317,28 @@ export function resolveVerifiedActorContext({
         authSource: 'header_password_admin'
       };
     }
+    const headerEmpCode = normalizeId(hdrs['x-app-emp-code']);
+    if (headerEmpCode && appPass) {
+      const headerEmp = findEmployeeByAuth({ code: headerEmpCode, id: headerEmpCode }, settings);
+      if (headerEmp && isEmployeeAuthorizedTopManagement(headerEmp, settings, requiredModules)) {
+        const uAccess = settings?.orgSettings?.employeeUnifiedAccess?.[headerEmp.id] || settings?.orgSettings?.employeeUnifiedAccess?.[headerEmp.code] || headerEmp.unifiedAccess;
+        const empPass = normalizeId(headerEmp.password || '123');
+        const uPass = normalizeId(uAccess?.password || uAccess?.credentials?.password);
+        if (appPass === empPass || (uPass && appPass === uPass)) {
+          return {
+            verifiedRole: 'admin',
+            isVerifiedAdminOrOwner: true,
+            isVerifiedBranchManager: false,
+            actorEmpId: headerEmp.id,
+            authSource: 'header_emp_top_management'
+          };
+        }
+      }
+    }
   }
 
   if (BRANCH_ROLES.has(headerRole)) {
-    if (isInternalIp || verifyPasswordForRole({ candidateRole: 'branch', appPass, branchId: headerBranchId, settings })) {
+    if (isInternalIp || verifyPasswordForRole({ candidateRole: 'branch', appPass, branchId: headerBranchId, settings, req })) {
       return {
         verifiedRole: 'branch',
         isVerifiedAdminOrOwner: false,

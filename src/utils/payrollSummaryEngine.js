@@ -1645,6 +1645,20 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
   const loanDeduction = loanCalculation.totalDeduction;
   const loansBreakdown = loanCalculation.items;
   const deferredLoansBreakdown = loanCalculation.deferredItems || [];
+  const cashLoanDeduction = loanCalculation.cashLoanDeduction !== undefined
+    ? loanCalculation.cashLoanDeduction
+    : round2(
+      (loansBreakdown || [])
+        .filter((it) => !['meds', 'credit_medicine', 'medication'].includes(String(it?.type || '').trim().toLowerCase()))
+        .reduce((s, it) => s + (parseFloat(it?.deductedThisMonth) || 0), 0)
+    );
+  const medsDeduction = loanCalculation.medsDeduction !== undefined
+    ? loanCalculation.medsDeduction
+    : round2(
+      (loansBreakdown || [])
+        .filter((it) => ['meds', 'credit_medicine', 'medication'].includes(String(it?.type || '').trim().toLowerCase()))
+        .reduce((s, it) => s + (parseFloat(it?.deductedThisMonth) || 0), 0)
+    );
 
   const primaryBranchId = branches[0]?.branchId;
   const branchRateInfo = perBranch[primaryBranchId] || Object.values(perBranch)[0] || { rate: 0, dailyRate: 0 };
@@ -1971,6 +1985,8 @@ export function computeEmployeeSummaryPure(empId, state, options = {}) {
     manualDeductionsList,
     loanDeduction,
     loansDeduction: loanDeduction,
+    cashLoanDeduction,
+    medsDeduction,
     loansBreakdown,
     deferredLoansBreakdown,
     absenceDeduction: totalAbsenceDeduction,
