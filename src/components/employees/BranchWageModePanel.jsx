@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { fmt } from '../../utils/formatters';
 import {
   FIXED_SALARY_LOGIC_OPTIONS,
@@ -22,6 +23,12 @@ export function WhatIfSalarySimulatorModal({
   initialMonthStr
 }) {
   const [selectedCycle, setSelectedCycle] = useState(initialMonthStr || '');
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedCycle(initialMonthStr || '');
+    }
+  }, [isOpen, initialMonthStr]);
 
   const effectiveCycle = selectedCycle || initialMonthStr || new Date().toISOString().slice(0, 7);
 
@@ -146,10 +153,10 @@ export function WhatIfSalarySimulatorModal({
     );
   };
 
-  return (
+  const modalContent = (
     <div
-      className="modal-overlay"
-      style={{ zIndex: 100020 }}
+      className="modal-overlay supreme-modal-backdrop"
+      style={{ position: 'fixed', inset: 0, zIndex: 10000005, backgroundColor: 'rgba(15, 23, 42, 0.55)' }}
       dir="rtl"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose?.();
@@ -276,6 +283,10 @@ export function WhatIfSalarySimulatorModal({
       </div>
     </div>
   );
+
+  return (typeof document !== 'undefined' && document.body)
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 }
 
 export default function BranchWageModePanel({
