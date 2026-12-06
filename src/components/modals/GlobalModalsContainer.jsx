@@ -9,6 +9,8 @@ import { getEffectiveShiftHours, getShiftHoursMetrics } from '../../utils/latePe
 import { syncEmployeeEntireDrive } from '../../utils/googleDriveService';
 import { getJobsList, getDepartmentsList } from '../../utils/jobsHelper';
 import { emitRevokeSession } from '../../utils/socketClient';
+import { resolveEffectiveWagePolicy } from '../../utils/wagePolicyHelper';
+import { buildQuickEmployeeWageSyncPayload, resolveActiveCycleMonth } from '../../utils/wageFormHelper';
 
 const EmployeeModal = lazy(() => import('../employees/EmployeeModal'));
 const EmployeeIDCardModal = lazy(() => import('../employees/EmployeeIDCardModal'));
@@ -131,17 +133,33 @@ export default function GlobalModalsContainer() {
   const [empPassword, setEmpPassword] = useState('');
   const [empAnnualLeaveBalance, setEmpAnnualLeaveBalance] = useState('21');
   const [empPhotoUrl, setEmpPhotoUrl] = useState('');
+  const [empWageMode, setEmpWageMode] = useState('monthly_hourly');
+  const [empFixedLogicType, setEmpFixedLogicType] = useState('fixed_full');
 
   useEffect(() => {
     if (editingEmp) {
+      const activeCycle = resolveActiveCycleMonth(state?.orgSettings);
+      const primaryBranch = Array.isArray(editingEmp.branchesDetails) && editingEmp.branchesDetails.length > 0
+        ? (editingEmp.branchesDetails.find((b) => b && editingEmp.branchId && String(b.branchId) === String(editingEmp.branchId)) || editingEmp.branchesDetails[0])
+        : null;
+      const effectivePolicy = resolveEffectiveWagePolicy(editingEmp, primaryBranch, activeCycle);
+      const initialWageMode = effectivePolicy.wageMode === 'fixed_salary' ? 'fixed_salary' : 'monthly_hourly';
+      const initialSalary = initialWageMode === 'fixed_salary'
+        ? (effectivePolicy.monthlyBaseSalary || parseFloat(primaryBranch?.salary ?? editingEmp.salary) || 0)
+        : (primaryBranch?.salary ?? editingEmp.salary ?? 0);
+      const initialHours = primaryBranch?.workHoursPerDay ?? editingEmp.workHoursPerDay ?? effectivePolicy.workHoursPerDay ?? 8;
+      const initialDays = primaryBranch?.workDaysPerMonth ?? editingEmp.workDaysPerMonth ?? effectivePolicy.workDaysPerMonth ?? 26;
+
       setEmpName(editingEmp.name || '');
       setEmpNickname(editingEmp.nickname || '');
       setEmpCode(editingEmp.code || '');
       setEmpPhone(editingEmp.phone || '');
       setEmpJobTitle(editingEmp.jobTitle || '');
-      setEmpSalary(String(editingEmp.salary || 0));
-      setEmpWorkHours(String(editingEmp.workHoursPerDay || 8));
-      setEmpWorkDays(String(editingEmp.workDaysPerMonth || 26));
+      setEmpSalary(String(initialSalary));
+      setEmpWorkHours(String(initialHours));
+      setEmpWorkDays(String(initialDays));
+      setEmpWageMode(initialWageMode);
+      setEmpFixedLogicType(effectivePolicy.logicType || 'fixed_full');
       setEmpPassword(editingEmp.password || '');
       setEmpAnnualLeaveBalance(editingEmp.annualLeaveBalance !== undefined && editingEmp.annualLeaveBalance !== null && editingEmp.annualLeaveBalance !== '' ? String(editingEmp.annualLeaveBalance) : '21');
       setEmpPhotoUrl(editingEmp.photoUrl || '');
@@ -154,6 +172,8 @@ export default function GlobalModalsContainer() {
       setEmpSalary('');
       setEmpWorkHours('');
       setEmpWorkDays('');
+      setEmpWageMode('monthly_hourly');
+      setEmpFixedLogicType('fixed_full');
       setEmpPassword('');
       setEmpAnnualLeaveBalance('21');
       setEmpPhotoUrl('');
@@ -206,11 +226,38 @@ export default function GlobalModalsContainer() {
     const workDaysPerMonth = parseArabicFloat(empWorkDays) || 26;
     const annualLeaveBalance = parseAnnualLeaveBalance(empAnnualLeaveBalance, 21);
 
-    const isSalaryChanged = editingEmp && parseFloat(editingEmp.salary) !== salary;
-    const isCutoffChanged = editingEmp && (
-      Math.abs((parseFloat(editingEmp.workHoursPerDay || editingEmp.workHours) || 8) - workHoursPerDay) > 0.01 ||
-      Math.abs((parseFloat(editingEmp.workDaysPerMonth || editingEmp.workDays) || 26) - workDaysPerMonth) > 0.01
+    const activeCycle = resolveActiveCycleMonth(state?.orgSettings);
+    const editingPrimaryBranch = editingEmp && Array.isArray(editingEmp.branchesDetails) && editingEmp.branchesDetails.length > 0
+      ? (editingEmp.branchesDetails.find((b) => b && editingEmp.branchId && String(b.branchId) === String(editingEmp.branchId)) || editingEmp.branchesDetails[0])
+      : null;
+    const priorPolicy = editingEmp ? resolveEffectiveWagePolicy(editingEmp, editingPrimaryBranch, activeCycle) : null;
+    const priorBaseSalary = priorPolicy
+      ? (priorPolicy.wageMode === 'fixed_salary' ? priorPolicy.monthlyBaseSalary : priorPolicy.salaryInput)
+      : (parseFloat(editingEmp?.salary) || 0);
+
+    const isSalaryChanged = Boolean(
+      editingEmp && (
+        Math.abs(priorBaseSalary - salary) > 0.001 ||
+        priorPolicy?.wageMode !== empWageMode ||
+        (empWageMode === 'fixed_salary' && priorPolicy?.logicType !== empFixedLogicType)
+      )
     );
+    const isCutoffChanged = editingEmp && (
+      Math.abs((parseFloat(editingPrimaryBranch?.workHoursPerDay || editingEmp.workHoursPerDay || editingEmp.workHours) || 8) - workHoursPerDay) > 0.01 ||
+      Math.abs((parseFloat(editingPrimaryBranch?.workDaysPerMonth || editingEmp.workDaysPerMonth || editingEmp.workDays) || 26) - workDaysPerMonth) > 0.01
+    );
+
+    const wageSyncPayload = buildQuickEmployeeWageSyncPayload({
+      editingEmp,
+      salary,
+      workHoursPerDay,
+      workDaysPerMonth,
+      wageMode: empWageMode,
+      fixedLogicType: empFixedLogicType,
+      branches: state.branches || [],
+      orgSettings: state.orgSettings || {},
+      activeCycleOverride: activeCycle
+    });
 
     const performSaveEmp = async () => {
       let updatedEmps = [];
@@ -229,9 +276,8 @@ export default function GlobalModalsContainer() {
               code: cleanEmpCode,
               phone: empPhone.trim(),
               jobTitle: empJobTitle.trim(),
-              salary: String(salary),
-              workHoursPerDay: String(workHoursPerDay),
-              workDaysPerMonth: String(workDaysPerMonth),
+              ...wageSyncPayload.rootWageFields,
+              ...(wageSyncPayload.branchesDetails ? { branchesDetails: wageSyncPayload.branchesDetails } : {}),
               password: empPassword.trim(),
               passwordChangedAt: isPassChanged ? new Date().toISOString() : (editingEmp.passwordChangedAt || null),
               sessionVersion: nextEmpSessionVer,
@@ -259,9 +305,7 @@ export default function GlobalModalsContainer() {
           code: cleanEmpCode,
           phone: empPhone.trim(),
           jobTitle: empJobTitle.trim(),
-          salary: String(salary),
-          workHoursPerDay: String(workHoursPerDay),
-          workDaysPerMonth: String(workDaysPerMonth),
+          ...wageSyncPayload.rootWageFields,
           password: empPassword.trim(),
           sessionVersion: 1,
           annualLeaveBalance,
@@ -464,6 +508,10 @@ export default function GlobalModalsContainer() {
             setEmpWorkHours={setEmpWorkHours}
             empWorkDays={empWorkDays}
             setEmpWorkDays={setEmpWorkDays}
+            empWageMode={empWageMode}
+            setEmpWageMode={setEmpWageMode}
+            empFixedLogicType={empFixedLogicType}
+            setEmpFixedLogicType={setEmpFixedLogicType}
             empPassword={empPassword}
             setEmpPassword={setEmpPassword}
             empAnnualLeaveBalance={empAnnualLeaveBalance}

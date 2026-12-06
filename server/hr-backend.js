@@ -92,6 +92,10 @@ import {
   filterEmployeeLateIncidentsForSnapshot
 } from './employee-payroll-snapshot.js';
 import {
+  applyCheckoutFixedSalarySideEffects,
+  suppressFixedFullOvertimeInState
+} from './fixed-salary-helpers.js';
+import {
   maxServerTimestampMs,
   getServerDecisionRevision,
   getServerDecisionTimestampMs,
@@ -1315,9 +1319,21 @@ async function reconcileRecentDbRequestsIntoState(stateObj) {
 
 function ensurePunchOvertimeRequestAndDispatch({ existing, closedShift, explicitOtReq, empObj, branchId, deviceName, storageKey }) {
   try {
-    if (!existing || typeof existing !== 'object') return;
+    if (!existing || typeof existing !== 'object') return { created: false };
     if (!Array.isArray(existing.requests)) existing.requests = [];
     if (!Array.isArray(existing.notifications)) existing.notifications = [];
+
+    // 🛡️ حارس المنطق الأول للراتب الثابت الأساسي (fixed_full): لا يُحتسب ولا يُولد طلب ساعات إضافية
+    const logic1Check = suppressFixedFullOvertimeInState({
+      existing,
+      closedShift,
+      explicitOtReq,
+      empObj,
+      branchId
+    });
+    if (logic1Check.suppressed) {
+      return { created: false };
+    }
 
     let reqToSave = explicitOtReq && explicitOtReq.id ? { ...explicitOtReq } : null;
     if (!reqToSave && closedShift) {
@@ -1326,7 +1342,7 @@ function ensurePunchOvertimeRequestAndDispatch({ existing, closedShift, explicit
       const schedH = parseFloat(closedShift.scheduledHours) || 0;
       const otSt = String(closedShift.overtimeStatus || '').toLowerCase();
       if (otHours <= 0 || otSt === 'approved' || otSt === 'rejected' || (schedH > 0 && actualWorked <= schedH)) {
-        return;
+        return { created: false };
       }
       const empId = closedShift.employeeId || empObj?.id || '';
       const shiftId = closedShift.id || `shift_${empId}_${closedShift.date}`;
@@ -1373,7 +1389,7 @@ function ensurePunchOvertimeRequestAndDispatch({ existing, closedShift, explicit
       closedShift.overtimeRequestId = reqToSave.id;
     }
 
-    if (!reqToSave || !reqToSave.id) return;
+    if (!reqToSave || !reqToSave.id) return { created: false };
     const reqAliases = buildServerRequestIdAliases(reqToSave.id);
     const alreadyExists = existing.requests.some(r =>
       r && (
@@ -1410,9 +1426,12 @@ function ensurePunchOvertimeRequestAndDispatch({ existing, closedShift, explicit
         request: reqToSave,
         triggerSource: 'punch_overtime'
       }).catch(e => console.warn('[Punch OT WA Warn]:', e?.message));
+      return { created: true, request: reqToSave };
     }
+    return { created: false };
   } catch (err) {
     console.warn('[Punch OT Helper Warn]:', err?.message);
+    return { created: false };
   }
 }
 
@@ -3351,7 +3370,23 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
       existing.activeShifts = currentActiveShifts;
       existing.shifts = currentShifts;
 
+      let fdhReqResult = null;
       if (actionType === 'check_out' || actionType === 'stop_shift') {
+        const fixedOut = applyCheckoutFixedSalarySideEffects({
+          existing,
+          closedShift: closedRecord,
+          empObj,
+          branchId,
+          isAdminDirect: false,
+          nowIso: closedRecord?.updatedAt || now,
+          db
+        });
+        if (fixedOut.updatedShift) {
+          closedRecord = fixedOut.updatedShift;
+          currentShifts = existing.shifts;
+        }
+        fdhReqResult = fixedOut.fdhRequest || null;
+
         ensurePunchOvertimeRequestAndDispatch({
           existing,
           closedShift: closedRecord,
@@ -3374,7 +3409,8 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
         currentShifts,
         closedRecord,
         createdShiftRecord,
-        addedPauseMs
+        addedPauseMs,
+        fdhReqResult
       };
     });
 
@@ -3391,7 +3427,8 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
       currentShifts,
       closedRecord,
       createdShiftRecord,
-      addedPauseMs
+      addedPauseMs,
+      fdhReqResult
     } = lockOutcome;
 
     // تسجيل في جدول sync_logs للتتبع
@@ -3433,6 +3470,16 @@ app.post(['/api/punches/record', '/punches/record'], async (req, res) => {
       branchId: branchId || '',
       timestamp: now
     });
+    if (fdhReqResult) {
+      io.emit('entity:changed', {
+        entityType: 'requests',
+        action: 'upsert',
+        requestId: fdhReqResult.id,
+        employeeId,
+        branchId: branchId || '',
+        timestamp: now
+      });
+    }
 
     console.log(`[Atomic Punch] ✅ ${actionType} recorded for emp ${employeeId} (branch: ${branchId}) at ${time} on ${date}`);
 
@@ -4322,19 +4369,42 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
       syncedIds.push(p.clientPunchId || shiftId);
     }
 
-    // حفظ تزايدي آمن في Redis + PostgreSQL
+    existing._punchSource = 'kiosk_slice';
+    existing.activeShifts = currentActiveShifts;
+    existing.shifts = currentShifts;
+
+    // حفظ تزايدي آمن في Redis + PostgreSQL وتطبيق قواعد الراتب الثابت عند الانصراف
+    const outboxFdhRequests = [];
     for (const sp of sortedPunches) {
       const spAct = sp.effectiveActionType || sp.actionType || '';
       if (spAct === 'check_out' || spAct === 'stop_shift') {
         const punchEmpId = sp.employeeId || sp.employeeCode;
         const spEmpObj = employeesList.find(e => String(e.id) === String(punchEmpId) || (e.code && String(e.code) === String(punchEmpId)));
-        const spClosed = currentShifts.find(s =>
+        let spClosed = currentShifts.find(s =>
           s && (
             (sp.shiftId && String(s.id) === String(sp.shiftId)) ||
             (sp.clientPunchId && s.clientPunchId === sp.clientPunchId) ||
             ((String(s.employeeId) === String(punchEmpId) || (sp.employeeCode && String(s.employeeCode) === String(sp.employeeCode))) && s.date === (sp.punchDate || sp.date || todayStr))
           )
         );
+        if (spClosed) {
+          const fixedOut = applyCheckoutFixedSalarySideEffects({
+            existing,
+            closedShift: spClosed,
+            empObj: spEmpObj,
+            branchId: sp.branchId || spClosed.branchId || '',
+            isAdminDirect: false,
+            nowIso: spClosed.updatedAt || now,
+            db
+          });
+          if (fixedOut.updatedShift) {
+            spClosed = fixedOut.updatedShift;
+            currentShifts = existing.shifts;
+          }
+          if (fixedOut.fdhRequest) {
+            outboxFdhRequests.push(fixedOut.fdhRequest);
+          }
+        }
         ensurePunchOvertimeRequestAndDispatch({
           existing,
           closedShift: spClosed || sp.shiftRecord || null,
@@ -4347,7 +4417,6 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
       }
     }
 
-    existing._punchSource = 'kiosk_slice';
     existing.activeShifts = currentActiveShifts;
     existing.shifts = currentShifts;
 
@@ -4381,6 +4450,13 @@ app.post('/api/punches/sync-outbox', async (req, res) => {
       action: 'sync',
       timestamp: now
     });
+    if (outboxFdhRequests.length > 0) {
+      io.emit('entity:changed', {
+        entityType: 'requests',
+        action: 'sync',
+        timestamp: now
+      });
+    }
 
     // بث لحظي لكل بصمة على حدة لتحديث شاشات الكشك والإدارة فورياً دون إعادة تحميل الـ State
     for (const sp of sortedPunches) {

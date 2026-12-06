@@ -209,23 +209,41 @@ export function buildEmployeeMonthTimeline({
     ? parseFloat(passedDailyRate)
     : (rates.dailyRate || (hourlyRate * workHoursPerDay));
 
-  // تحضير بيانات الراتب الثابت الأساسي لكل فرع (إن وجد)
+  // تحضير بيانات الراتب الثابت الأساسي لكل فرع (إن وجد) مع مطابقة انتدابات الأجر الصريح في كلا الوضعين
+  const findCycleExplicitRateSecondment = (targetBranchRef) => {
+    if (!targetBranchRef) return { matchingSec: null, explicitRate: 0 };
+    const matches = (pState?.secondments || []).filter((sec) => {
+      if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
+      const matchEmp = String(sec.employeeId) === empIdStr || (empCodeStr && String(sec.employeeCode) === empCodeStr);
+      if (!matchEmp) return false;
+      if (!isBranchMatch(sec.targetBranchId, { id: targetBranchRef, branchId: targetBranchRef })) return false;
+      const st = String(sec.status || '').toUpperCase();
+      if (st !== 'ACTIVE' && st !== 'RECALLED' && st !== 'EXPIRED') return false;
+      const sDate = sec.startDate ? String(sec.startDate).slice(0, 10) : '';
+      const effEnd = sec.endDate ? String(sec.endDate).slice(0, 10) : (sec.recalledAt ? String(sec.recalledAt).slice(0, 10) : '9999-12-31');
+      if (cycleDates.length > 0) {
+        return cycleDates.some((d) => (!sDate || d >= sDate) && d <= effEnd);
+      }
+      if (cycleStart && cycleEnd) {
+        return (!sDate || sDate <= cycleEnd) && effEnd >= cycleStart;
+      }
+      return true;
+    });
+    const explicitSec = matches.find((sec) => (parseFloat(sec.monthlyHourlyRate) || parseFloat(sec.hourlyRate) || 0) > 0) || null;
+    const matchingSec = explicitSec || matches[0] || null;
+    const explicitRate = explicitSec ? (parseFloat(explicitSec.monthlyHourlyRate) || parseFloat(explicitSec.hourlyRate) || 0) : 0;
+    return { matchingSec, explicitRate };
+  };
+
   const timelineBranches = [];
   if (selectedBranchId) {
     const bd = emp.branchesDetails?.find((b) => isBranchMatch(b.branchId, { id: selectedBranchId, branchId: selectedBranchId }))
       || emp.archivedBranchesDetails?.find((b) => isBranchMatch(b.branchId, { id: selectedBranchId, branchId: selectedBranchId }))
       || null;
-    const matchingSec = (pState?.secondments || []).find((sec) => {
-      if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer') return false;
-      const matchEmp = String(sec.employeeId) === empIdStr || (empCodeStr && String(sec.employeeCode) === empCodeStr);
-      if (!matchEmp) return false;
-      if (!isBranchMatch(sec.targetBranchId, { id: selectedBranchId, branchId: selectedBranchId })) return false;
-      return sec.status === 'ACTIVE' || sec.status === 'RECALLED' || sec.status === 'EXPIRED';
-    });
-    const secHasExplicitRate = Boolean(matchingSec && ((parseFloat(matchingSec.monthlyHourlyRate) || 0) > 0 || (parseFloat(matchingSec.hourlyRate) || 0) > 0));
+    const { matchingSec, explicitRate } = findCycleExplicitRateSecondment(selectedBranchId);
     const homeBd = (Array.isArray(emp.branchesDetails) && emp.branchesDetails[0]) || null;
-    if (secHasExplicitRate) {
-      timelineBranches.push({ branchId: selectedBranchId, wageMode: 'monthly_hourly', fixedSalaryConfig: null, hourlyRateOverride: parseFloat(matchingSec.monthlyHourlyRate) || parseFloat(matchingSec.hourlyRate) });
+    if (explicitRate > 0) {
+      timelineBranches.push({ branchId: selectedBranchId, wageMode: 'monthly_hourly', fixedSalaryConfig: null, hourlyRateOverride: explicitRate });
     } else if (bd) {
       timelineBranches.push(bd);
     } else if (matchingSec && homeBd) {
@@ -235,13 +253,50 @@ export function buildEmployeeMonthTimeline({
     }
   } else {
     if (Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 0) {
-      timelineBranches.push(...emp.branchesDetails);
+      emp.branchesDetails.forEach((b) => {
+        const { explicitRate } = findCycleExplicitRateSecondment(b?.branchId);
+        if (explicitRate > 0) {
+          timelineBranches.push({
+            ...b,
+            wageMode: 'monthly_hourly',
+            fixedSalaryConfig: null,
+            hourlyRateOverride: explicitRate
+          });
+        } else {
+          timelineBranches.push(b);
+        }
+      });
     } else {
-      timelineBranches.push({ branchId: emp.branchId || 'main' });
+      const primaryBId = emp.branchId || 'main';
+      const { explicitRate } = findCycleExplicitRateSecondment(primaryBId);
+      timelineBranches.push(
+        explicitRate > 0
+          ? { branchId: primaryBId, wageMode: 'monthly_hourly', fixedSalaryConfig: null, hourlyRateOverride: explicitRate }
+          : { branchId: primaryBId }
+      );
     }
     rawEmpShifts.forEach((s) => {
       if (s?.branchId && !timelineBranches.some((b) => isBranchMatch(b.branchId, { id: s.branchId, branchName: s.branchName }))) {
-        timelineBranches.push({ branchId: s.branchId, _isRoamingTimeline: true });
+        const { explicitRate } = findCycleExplicitRateSecondment(s.branchId);
+        timelineBranches.push(
+          explicitRate > 0
+            ? { branchId: s.branchId, wageMode: 'monthly_hourly', fixedSalaryConfig: null, hourlyRateOverride: explicitRate, _isRoamingTimeline: true }
+            : { branchId: s.branchId, _isRoamingTimeline: true }
+        );
+      }
+    });
+    (pState?.secondments || []).forEach((sec) => {
+      if (!sec || sec.isDeleted || sec.assignmentType === 'permanent_transfer' || !sec.targetBranchId) return;
+      if (timelineBranches.some((b) => isBranchMatch(b.branchId, { id: sec.targetBranchId, branchId: sec.targetBranchId }))) return;
+      const { matchingSec, explicitRate } = findCycleExplicitRateSecondment(sec.targetBranchId);
+      if (matchingSec && explicitRate > 0) {
+        timelineBranches.push({
+          branchId: sec.targetBranchId,
+          wageMode: 'monthly_hourly',
+          fixedSalaryConfig: null,
+          hourlyRateOverride: explicitRate,
+          _isRoamingTimeline: true
+        });
       }
     });
   }

@@ -745,3 +745,199 @@ export function evaluateShiftFixedHoursDeficit({
     notification
   };
 }
+
+function resolveEmployeeForPunchServer(existing = {}, empObj = null, closedShift = null, explicitOtReq = null) {
+  if (empObj && typeof empObj === 'object') return empObj;
+  const employees = Array.isArray(existing?.employees) ? existing.employees : [];
+  const empIdRaw = String(closedShift?.employeeId ?? explicitOtReq?.employeeId ?? '').trim();
+  const empCodeRaw = String(closedShift?.employeeCode ?? explicitOtReq?.employeeCode ?? '').trim();
+  if (!empIdRaw && !empCodeRaw) return null;
+  return employees.find((e) => e && (
+    (empIdRaw && (String(e.id) === empIdRaw || String(e.code || '') === empIdRaw)) ||
+    (empCodeRaw && (String(e.id) === empCodeRaw || String(e.code || '') === empCodeRaw))
+  )) || null;
+}
+
+/**
+ * التحقق مما إذا كانت سياسة الموظف/الفرع لتاريخ الوردية هي المنطق الأول للراتب الثابت (fixed_full)
+ * الذي يُمنع فيه احتساب أو توليد طلبات الساعات الإضافية
+ */
+export function shouldSuppressOvertimeForFixedFullServer({
+  existing = {},
+  closedShift = null,
+  explicitOtReq = null,
+  empObj = null,
+  branchId = null
+} = {}) {
+  const emp = resolveEmployeeForPunchServer(existing, empObj, closedShift, explicitOtReq);
+  if (!emp) return false;
+  const dateStr = String(closedShift?.date || explicitOtReq?.date || '').slice(0, 10);
+  const targetBranchId = branchId || closedShift?.branchId || explicitOtReq?.branchId || emp?.branchId || null;
+  const cycleMonth = getPayrollMonthForDateServer(dateStr, existing?.orgSettings || {}) || (dateStr ? dateStr.slice(0, 7) : null);
+  const branchDetail = resolveBranchDetailForEmployeeServer(emp, targetBranchId, existing?.branches || []);
+  const policy = resolveEffectiveWagePolicyServer(emp, branchDetail, cycleMonth);
+  return policy.wageMode === 'fixed_salary' && policy.logicType === 'fixed_full';
+}
+
+/**
+ * قمع وتنظيف الساعات الإضافية وطلبات req_ot_* المعلقة لموظفي المنطق الأول (fixed_full)
+ */
+export function suppressFixedFullOvertimeInState({
+  existing = {},
+  closedShift = null,
+  explicitOtReq = null,
+  empObj = null,
+  branchId = null
+} = {}) {
+  if (!shouldSuppressOvertimeForFixedFullServer({ existing, closedShift, explicitOtReq, empObj, branchId })) {
+    return { suppressed: false, updatedShift: closedShift };
+  }
+
+  let updatedShift = closedShift;
+  if (closedShift && typeof closedShift === 'object') {
+    const worked = parseFloat(closedShift.actualWorkedHours || closedShift.hours || closedShift.netHours) || 0;
+    closedShift.overtimeHours = 0;
+    closedShift.overtimeStatus = 'none';
+    closedShift.isOvertimeApproved = false;
+    closedShift.regularHours = worked;
+    delete closedShift.overtimeRequestId;
+    updatedShift = closedShift;
+
+    if (Array.isArray(existing.shifts) && closedShift.id) {
+      const idx = existing.shifts.findIndex((s) => s && String(s.id) === String(closedShift.id));
+      if (idx >= 0 && existing.shifts[idx] !== closedShift) {
+        existing.shifts[idx] = {
+          ...existing.shifts[idx],
+          overtimeHours: 0,
+          overtimeStatus: 'none',
+          isOvertimeApproved: false,
+          regularHours: worked
+        };
+        delete existing.shifts[idx].overtimeRequestId;
+      }
+    }
+  }
+
+  if (Array.isArray(existing.requests)) {
+    const targetShiftId = closedShift?.id ? String(closedShift.id) : null;
+    const explicitReqId = explicitOtReq?.id ? String(explicitOtReq.id) : null;
+    const shiftOtReqId = closedShift?.overtimeRequestId ? String(closedShift.overtimeRequestId) : null;
+    existing.requests = existing.requests.filter((r) => {
+      if (!r || r.type !== 'overtime') return true;
+      const st = String(r.status || 'pending').toLowerCase();
+      if (st !== 'pending' && st !== 'pending_admin') return true;
+      if (explicitReqId && String(r.id) === explicitReqId) return false;
+      if (shiftOtReqId && String(r.id) === shiftOtReqId) return false;
+      if (targetShiftId && r.shiftId && String(r.shiftId) === targetShiftId) return false;
+      return true;
+    });
+  }
+
+  return { suppressed: true, updatedShift };
+}
+
+/**
+ * تطبيق آثار الراتب الثابت بعد إغلاق البصمة (الكشك الحي + مزامنة الأوفلاين):
+ * 1) قمع إضافي المنطق الأول (fixed_full)
+ * 2) تقييم عجز الساعات للمنطق الثاني (fixed_punch_day) وتحديث shifts + requests + notifications
+ */
+export function applyCheckoutFixedSalarySideEffects({
+  existing = {},
+  closedShift = null,
+  empObj = null,
+  branchId = null,
+  isAdminDirect = false,
+  nowIso = new Date().toISOString(),
+  db = null
+} = {}) {
+  if (!existing || typeof existing !== 'object') {
+    return { updatedShift: closedShift, deficitEval: null, fdhRequest: null, logic1Suppressed: false };
+  }
+  if (!Array.isArray(existing.shifts)) existing.shifts = [];
+  if (!Array.isArray(existing.requests)) existing.requests = [];
+  if (!Array.isArray(existing.notifications)) existing.notifications = [];
+
+  const resolvedEmp = resolveEmployeeForPunchServer(existing, empObj, closedShift, null);
+  const supRes = suppressFixedFullOvertimeInState({
+    existing,
+    closedShift,
+    empObj: resolvedEmp,
+    branchId
+  });
+  let currentShift = supRes.updatedShift || closedShift;
+  if (!currentShift) {
+    return { updatedShift: currentShift, deficitEval: null, fdhRequest: null, logic1Suppressed: supRes.suppressed };
+  }
+
+  const deficitEval = evaluateShiftFixedHoursDeficit({
+    emp: resolvedEmp,
+    shift: currentShift,
+    dayShifts: existing.shifts,
+    state: existing,
+    isAdminDirect,
+    nowIso
+  });
+
+  if (deficitEval.updatedShift) {
+    currentShift = deficitEval.updatedShift;
+    if (currentShift.id) {
+      const sIdx = existing.shifts.findIndex((s) => s && String(s.id) === String(currentShift.id));
+      if (sIdx >= 0) existing.shifts[sIdx] = currentShift;
+    }
+  }
+
+  if (Array.isArray(deficitEval.clearedSiblingShifts) && deficitEval.clearedSiblingShifts.length > 0) {
+    const sibMap = new Map(deficitEval.clearedSiblingShifts.map((s) => [String(s.id), s]));
+    existing.shifts = existing.shifts.map((s) => (s && sibMap.has(String(s.id)) ? sibMap.get(String(s.id)) : s));
+  }
+
+  if (Array.isArray(deficitEval.supersededRequestIds) && deficitEval.supersededRequestIds.length > 0) {
+    const supSet = new Set(deficitEval.supersededRequestIds.map(String));
+    existing.requests = existing.requests.filter((r) => !(r && supSet.has(String(r.id))));
+  }
+
+  const fdhReqToSave = deficitEval.cancelledRequest || deficitEval.createdOrUpdatedRequest || null;
+  if (fdhReqToSave) {
+    const rIdx = existing.requests.findIndex((r) => r && String(r.id) === String(fdhReqToSave.id));
+    if (rIdx >= 0) existing.requests[rIdx] = fdhReqToSave;
+    else existing.requests.unshift(fdhReqToSave);
+
+    if (db) {
+      db.query(
+        `INSERT INTO public.requests (
+          id, idempotency_key, request_type, employee_id, employee_name, employee_code,
+          branch_id, target_role, priority, status, payload,
+          queued_at, sent_at, delivered_at, created_at, updated_at
+        ) VALUES ($1,$2,'fixed_day_hours_approval',$3,$4,$5,$6,'admin','NORMAL',$7,$8::jsonb,NOW(),NOW(),NOW(),NOW(),NOW())
+        ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, updated_at = NOW(), payload = EXCLUDED.payload`,
+        [
+          String(fdhReqToSave.id),
+          `fdh_${fdhReqToSave.id}`,
+          String(fdhReqToSave.employeeId || ''),
+          String(fdhReqToSave.employeeName || ''),
+          String(fdhReqToSave.employeeCode || ''),
+          String(fdhReqToSave.branchId || 'BR01'),
+          String(fdhReqToSave.status || 'pending').toUpperCase(),
+          JSON.stringify(fdhReqToSave)
+        ]
+      ).catch(() => {});
+    }
+  }
+
+  if (deficitEval.notification) {
+    const nExists = existing.notifications.some(
+      (n) => n && (
+        String(n.id) === String(deficitEval.notification.id) ||
+        (n.requestId && String(n.requestId) === String(deficitEval.notification.requestId))
+      )
+    );
+    if (!nExists) existing.notifications.unshift(deficitEval.notification);
+  }
+
+  return {
+    updatedShift: currentShift,
+    deficitEval,
+    fdhRequest: fdhReqToSave,
+    logic1Suppressed: supRes.suppressed
+  };
+}

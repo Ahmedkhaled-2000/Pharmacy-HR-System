@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeBranchWageFormState,
   buildBranchWageSavePayload,
+  buildQuickEmployeeWageSyncPayload,
   buildSimulatedEmployeeForWhatIf,
   runWhatIfCycleSimulation
 } from '../src/utils/wageFormHelper.js';
@@ -361,4 +362,179 @@ test('buildSimulatedEmployeeForWhatIf & runWhatIfCycleSimulation compute accurat
   assert.equal(simResult.simulatedSummary.fixedLogicType, 'fixed_full');
   assert.equal(simResult.simulatedSummary.netSalary, 7800); // fixed_full full monthly base
   assert.equal(simResult.deltaNetSalary, 7400);
+});
+
+test('Quick Edit (EmployeeModal) syncs wageMode, fixedSalaryConfig.monthlyBaseSalary, logicType, primary branchesDetails[0], and wageHistory without touching secondary branches', () => {
+  const editingEmp = {
+    id: 'emp_quick_1',
+    name: 'د. عمر حسن',
+    branchId: 'b1',
+    salary: '5200',
+    workHoursPerDay: '8',
+    workDaysPerMonth: '26',
+    breakHours: '1',
+    wageMode: 'fixed_salary',
+    fixedSalaryConfig: {
+      logicType: 'fixed_punch_day',
+      monthlyBaseSalary: 5200,
+      workDaysPerMonth: 26,
+      workHoursPerDay: 8,
+      breakHoursPerDay: 1,
+      requireMinHoursThreshold: true,
+      thresholdMode: 'fixed_hours',
+      thresholdValue: 6,
+      enableLatePenaltyPolicy: true,
+      effectiveFromCycle: '2026-11'
+    },
+    wageHistory: [
+      {
+        effectiveFromCycle: '2026-11',
+        wageMode: 'fixed_salary',
+        salary: '5200',
+        workHoursPerDay: '8',
+        workDaysPerMonth: '26',
+        breakHours: '1',
+        fixedSalaryConfig: {
+          logicType: 'fixed_punch_day',
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          breakHoursPerDay: 1,
+          requireMinHoursThreshold: true,
+          thresholdMode: 'fixed_hours',
+          thresholdValue: 6,
+          enableLatePenaltyPolicy: true,
+          effectiveFromCycle: '2026-11'
+        }
+      }
+    ],
+    branchesDetails: [
+      {
+        branchId: 'b1',
+        branchName: 'الفرع الأول',
+        salary: '5200',
+        workHoursPerDay: '8',
+        workDaysPerMonth: '26',
+        breakHours: '1',
+        wageMode: 'fixed_salary',
+        fixedSalaryConfig: {
+          logicType: 'fixed_punch_day',
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          breakHoursPerDay: 1,
+          requireMinHoursThreshold: true,
+          thresholdMode: 'fixed_hours',
+          thresholdValue: 6,
+          enableLatePenaltyPolicy: true,
+          effectiveFromCycle: '2026-11'
+        },
+        wageHistory: [
+          {
+            effectiveFromCycle: '2026-11',
+            wageMode: 'fixed_salary',
+            salary: '5200',
+            workHoursPerDay: '8',
+            workDaysPerMonth: '26',
+            breakHours: '1',
+            fixedSalaryConfig: {
+              logicType: 'fixed_punch_day',
+              monthlyBaseSalary: 5200,
+              workDaysPerMonth: 26,
+              workHoursPerDay: 8,
+              breakHoursPerDay: 1,
+              requireMinHoursThreshold: true,
+              thresholdMode: 'fixed_hours',
+              thresholdValue: 6,
+              enableLatePenaltyPolicy: true,
+              effectiveFromCycle: '2026-11'
+            }
+          }
+        ]
+      },
+      {
+        branchId: 'b2',
+        branchName: 'الفرع الثاني',
+        salary: '400',
+        workHoursPerDay: '8',
+        workDaysPerMonth: '26',
+        breakHours: '0',
+        wageMode: 'monthly_hourly',
+        fixedSalaryConfig: null
+      }
+    ]
+  };
+
+  const branches = [
+    { id: 'b1', name: 'الفرع الأول', branchCode: 'B1' },
+    { id: 'b2', name: 'الفرع الثاني', branchCode: 'B2' }
+  ];
+
+  // 1) Update salary & logic in 2026-12 via Quick Edit
+  const sync1 = buildQuickEmployeeWageSyncPayload({
+    editingEmp,
+    salary: 6500,
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    wageMode: 'fixed_salary',
+    fixedLogicType: 'fixed_actual_strict',
+    branches,
+    activeCycleOverride: '2026-12'
+  });
+
+  assert.equal(sync1.rootWageFields.wageMode, 'fixed_salary');
+  assert.equal(sync1.rootWageFields.salary, '6500');
+  assert.equal(sync1.rootWageFields.fixedSalaryConfig.monthlyBaseSalary, 6500);
+  assert.equal(sync1.rootWageFields.fixedSalaryConfig.logicType, 'fixed_actual_strict');
+  assert.equal(sync1.rootWageFields.fixedSalaryConfig.enableLatePenaltyPolicy, true);
+  assert.equal(sync1.branchesDetails.length, 2);
+  assert.equal(sync1.branchesDetails[0].salary, '6500');
+  assert.equal(sync1.branchesDetails[0].fixedSalaryConfig.monthlyBaseSalary, 6500);
+  assert.equal(sync1.branchesDetails[0].fixedSalaryConfig.logicType, 'fixed_actual_strict');
+  // Secondary branch stays untouched
+  assert.equal(sync1.branchesDetails[1].branchId, 'b2');
+  assert.equal(sync1.branchesDetails[1].salary, '400');
+  assert.equal(sync1.branchesDetails[1].wageMode, 'monthly_hourly');
+
+  const updatedEmp = {
+    ...editingEmp,
+    ...sync1.rootWageFields,
+    branchesDetails: sync1.branchesDetails
+  };
+
+  // Nov stays on 5200 / fixed_punch_day while Dec moves to 6500 / fixed_actual_strict
+  const novPol = resolveEffectiveWagePolicy(updatedEmp, updatedEmp.branchesDetails[0], '2026-11');
+  const decPol = resolveEffectiveWagePolicy(updatedEmp, updatedEmp.branchesDetails[0], '2026-12');
+  assert.equal(novPol.monthlyBaseSalary, 5200);
+  assert.equal(novPol.logicType, 'fixed_punch_day');
+  assert.equal(decPol.monthlyBaseSalary, 6500);
+  assert.equal(decPol.logicType, 'fixed_actual_strict');
+
+  // 2) Switch back to monthly_hourly in 2027-01 via Quick Edit
+  const sync2 = buildQuickEmployeeWageSyncPayload({
+    editingEmp: updatedEmp,
+    salary: 700,
+    workHoursPerDay: 8,
+    workDaysPerMonth: 26,
+    wageMode: 'monthly_hourly',
+    fixedLogicType: 'fixed_full',
+    branches,
+    activeCycleOverride: '2027-01'
+  });
+
+  assert.equal(sync2.rootWageFields.wageMode, 'monthly_hourly');
+  assert.equal(sync2.rootWageFields.salary, '700');
+  assert.equal(sync2.rootWageFields.fixedSalaryConfig, null);
+  assert.equal(sync2.branchesDetails[0].wageMode, 'monthly_hourly');
+  assert.equal(sync2.branchesDetails[0].fixedSalaryConfig, null);
+  assert.equal(sync2.branchesDetails[0].wageHistory.length, 3);
+
+  const switchedEmp = {
+    ...updatedEmp,
+    ...sync2.rootWageFields,
+    branchesDetails: sync2.branchesDetails
+  };
+  assert.equal(resolveEffectiveWagePolicy(switchedEmp, switchedEmp.branchesDetails[0], '2026-12').wageMode, 'fixed_salary');
+  assert.equal(resolveEffectiveWagePolicy(switchedEmp, switchedEmp.branchesDetails[0], '2027-01').wageMode, 'monthly_hourly');
+  assert.equal(resolveEffectiveWagePolicy(switchedEmp, switchedEmp.branchesDetails[0], '2027-01').salaryInput, 700);
 });

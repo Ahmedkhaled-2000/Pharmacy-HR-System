@@ -6,7 +6,9 @@ import http from 'node:http';
 import {
   resolveEffectiveWagePolicyServer,
   calculateFixedSalaryRatesServer,
-  evaluateShiftFixedHoursDeficit
+  evaluateShiftFixedHoursDeficit,
+  suppressFixedFullOvertimeInState,
+  applyCheckoutFixedSalarySideEffects
 } from '../server/fixed-salary-helpers.js';
 import { resolveAdjustmentAmountServer } from '../server/adjustment-helpers.js';
 import { enforceDecisionRBAC, resolveVerifiedActorContext } from '../server/request-rbac-guard.js';
@@ -747,5 +749,140 @@ describe('Task 4: Server-Side Fixed Salary Helpers, Deficit Workflow & Atomic De
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+
+  it('Test 10: Kiosk checkout helper suppresses Logic 1 (fixed_full) overtime requests & clears OT fields', () => {
+    const emp = makeLogic1Emp({ id: 'emp_l1_kiosk', code: '105' });
+    const shift = {
+      id: 'shift_kiosk_l1',
+      employeeId: emp.id,
+      employeeCode: emp.code,
+      branchId: 'br_main',
+      date: '2026-12-06',
+      timeIn: '09:00',
+      timeOut: '19:00',
+      breakHours: 1,
+      scheduledHours: 8,
+      hours: 9,
+      actualWorkedHours: 9,
+      regularHours: 8,
+      overtimeHours: 1,
+      overtimeStatus: 'pending',
+      overtimeRequestId: 'req_ot_stale_l1',
+      status: 'completed'
+    };
+    const explicitOtReq = {
+      id: 'req_ot_stale_l1',
+      shiftId: 'shift_kiosk_l1',
+      employeeId: emp.id,
+      type: 'overtime',
+      date: '2026-12-06',
+      hours: 1,
+      status: 'pending'
+    };
+    const existing = {
+      orgSettings: baseOrgSettings,
+      employees: [emp],
+      branches: [{ id: 'br_main', name: 'الفرع الرئيسي' }],
+      shifts: [shift],
+      requests: [explicitOtReq],
+      notifications: []
+    };
+
+    const out = applyCheckoutFixedSalarySideEffects({
+      existing,
+      closedShift: shift,
+      empObj: emp,
+      branchId: 'br_main',
+      nowIso: '2026-12-06T19:05:00.000Z'
+    });
+    assert.equal(out.logic1Suppressed, true);
+    assert.equal(out.updatedShift.overtimeHours, 0);
+    assert.equal(out.updatedShift.overtimeStatus, 'none');
+    assert.equal(out.updatedShift.overtimeRequestId, undefined);
+    assert.equal(existing.requests.filter((r) => r.type === 'overtime').length, 0);
+
+    const supCheck = suppressFixedFullOvertimeInState({
+      existing,
+      closedShift: shift,
+      explicitOtReq,
+      empObj: emp,
+      branchId: 'br_main'
+    });
+    assert.equal(supCheck.suppressed, true);
+  });
+
+  it('Test 11: Kiosk live/offline checkout helper generates admin_only req_fdh_* for Logic 2 deficit and cancels it when split shift completes hours', () => {
+    const emp = makeLogic2Emp({ id: 'emp_l2_kiosk', code: '205' });
+    const shortShift = {
+      id: 'shift_kiosk_l2_1',
+      employeeId: emp.id,
+      employeeCode: emp.code,
+      employeeName: emp.name,
+      branchId: 'br_main',
+      date: '2026-12-07',
+      timeIn: '09:00',
+      timeOut: '14:30',
+      breakHours: 1,
+      scheduledHours: 8,
+      hours: 4.5,
+      actualWorkedHours: 4.5,
+      status: 'completed',
+      source: 'kiosk'
+    };
+    const existing = {
+      orgSettings: baseOrgSettings,
+      employees: [emp],
+      branches: [{ id: 'br_main', name: 'الفرع الرئيسي', managerId: 'emp_mgr' }],
+      shifts: [shortShift],
+      requests: [],
+      notifications: []
+    };
+
+    const res1 = applyCheckoutFixedSalarySideEffects({
+      existing,
+      closedShift: shortShift,
+      empObj: emp,
+      branchId: 'br_main',
+      nowIso: '2026-12-07T14:35:00.000Z'
+    });
+
+    assert.equal(res1.updatedShift.fixedHoursApprovalStatus, 'pending');
+    assert.ok(res1.fdhRequest);
+    assert.equal(res1.fdhRequest.id, 'req_fdh_emp_l2_kiosk_2026-12-07');
+    assert.equal(res1.fdhRequest.targetApproval, 'admin_only');
+    assert.equal(res1.fdhRequest.status, 'pending');
+    assert.equal(existing.shifts[0].fixedHoursApprovalStatus, 'pending');
+    assert.equal(existing.requests.length, 1);
+    assert.equal(existing.notifications.length, 1);
+
+    // Offline second split shift in same day pushes net hours to 4.5 + 2.5 = 7.0 >= 6h -> clears & cancels
+    const secondShift = {
+      id: 'shift_kiosk_l2_2',
+      employeeId: emp.id,
+      employeeCode: emp.code,
+      employeeName: emp.name,
+      branchId: 'br_main',
+      date: '2026-12-07',
+      timeIn: '17:00',
+      timeOut: '19:30',
+      breakHours: 0,
+      scheduledHours: 8,
+      hours: 2.5,
+      actualWorkedHours: 2.5,
+      status: 'completed',
+      source: 'kiosk_offline'
+    };
+    existing.shifts.unshift(secondShift);
+    const res2 = applyCheckoutFixedSalarySideEffects({
+      existing,
+      closedShift: secondShift,
+      empObj: emp,
+      branchId: 'br_main',
+      nowIso: '2026-12-07T19:35:00.000Z'
+    });
+    assert.equal(res2.updatedShift.fixedHoursApprovalStatus, 'none');
+    assert.equal(existing.shifts.find((s) => s.id === 'shift_kiosk_l2_1').fixedHoursApprovalStatus, 'none');
+    assert.equal(existing.requests[0].status, 'cancelled');
   });
 });

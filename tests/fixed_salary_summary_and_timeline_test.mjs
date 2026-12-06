@@ -1114,3 +1114,135 @@ test('Test 9 (Finding 4): fastCacheKey and computePayrollStabilitySignatures rea
   const sigEditedBranchThresh = computePayrollStabilitySignatures(threshState, monthStr);
   assert.notEqual(sigEditedBranchThresh.employeesSig, sigBranchBase.employeesSig, 'employeesSig must react to branch-level fixedSalaryConfig edits');
 });
+
+test('Test 10 (Finding 3): All-Branches timeline (selectedBranchId = null) honors explicit-rate secondments and matches computeEmployeeSummaryPure', () => {
+  const monthStr = '2026-11';
+  const cycleDates = buildDateRange('2026-11-01', '2026-11-30');
+  const emp = makeFixedEmp({
+    id: 'emp_sec_tl',
+    code: 'ST1',
+    branchId: 'b_home',
+    salary: '5200',
+    branchesDetails: [
+      {
+        branchId: 'b_home',
+        branchName: 'الفرع الأساسي',
+        wageMode: 'fixed_salary',
+        salary: '5200',
+        workHoursPerDay: 8,
+        workDaysPerMonth: 26,
+        breakHours: 0,
+        fixedSalaryConfig: {
+          monthlyBaseSalary: 5200,
+          workDaysPerMonth: 26,
+          workHoursPerDay: 8,
+          breakHoursPerDay: 0,
+          logicType: 'fixed_punch_day',
+          enableLatePenaltyPolicy: false
+        }
+      }
+    ]
+  });
+
+  // Home roster covers all workdays except Nov 10-11 (marked other_branch for secondment to b_sec)
+  const rosterHome = makeApprovedRoster(emp.id, 'b_home', monthStr, cycleDates);
+  rosterHome.schedule['2026-11-10'] = { type: 'other_branch', isOtherBranchShift: true, isOff: false };
+  rosterHome.schedule['2026-11-11'] = { type: 'other_branch', isOtherBranchShift: true, isOff: false };
+
+  const shifts = [];
+  for (const d of cycleDates) {
+    const jsDay = new Date(d + 'T00:00:00').getDay();
+    if (jsDay === 5) continue;
+    if (d === '2026-11-10' || d === '2026-11-11') {
+      shifts.push({
+        id: `sh_sec_${d}`,
+        employeeId: emp.id,
+        branchId: 'b_sec',
+        branchName: 'فرع الانتداب',
+        date: d,
+        timeIn: '09:00',
+        timeOut: '17:00'
+      });
+    } else {
+      shifts.push({
+        id: `sh_home_${d}`,
+        employeeId: emp.id,
+        branchId: 'b_home',
+        branchName: 'الفرع الأساسي',
+        date: d,
+        timeIn: '09:00',
+        timeOut: '17:00'
+      });
+    }
+  }
+
+  const state = {
+    employees: [emp],
+    branches: [
+      { id: 'b_home', name: 'الفرع الأساسي' },
+      { id: 'b_sec', name: 'فرع الانتداب' }
+    ],
+    orgSettings: CALENDAR_ORG,
+    rosters: [rosterHome],
+    shifts,
+    requests: [],
+    adjustments: [],
+    loans: [],
+    lateIncidents: [],
+    secondments: [
+      {
+        id: 'sec_explicit_1',
+        employeeId: emp.id,
+        employeeCode: emp.code,
+        targetBranchId: 'b_sec',
+        targetBranchName: 'فرع الانتداب',
+        status: 'ACTIVE',
+        startDate: '2026-11-10',
+        endDate: '2026-11-11',
+        hourlyRate: 50,
+        monthlyHourlyRate: 50,
+        allowance: 0
+      }
+    ]
+  };
+
+  const summary = computeEmployeeSummaryPure(emp.id, state, { monthStr, todayStr: '2026-12-04' });
+  const tl = buildEmployeeMonthTimeline({
+    emp,
+    month: monthStr,
+    state,
+    selectedBranchId: null,
+    todayStr: '2026-12-04'
+  });
+
+  // Both must classify as mixed (fixed_salary home + monthly_hourly explicit-rate secondment)
+  assert.equal(summary.wageMode, 'mixed');
+  assert.equal(tl.stats.wageMode, 'mixed');
+
+  // Base earnings must match b_home fixed_salary baseEarnings (NOT inflated by running fixed_salary on b_sec)
+  assert.equal(tl.stats.baseEarnings, summary.perBranch.b_home.baseEarnings);
+  assert.equal(summary.perBranch.b_home.baseEarnings, 5200);
+  assert.equal(summary.perBranch.b_sec.baseEarnings, 800);
+  assert.equal(summary.baseEarnings, 6000);
+
+  const secRow = tl.rows.find((r) => r.date === '2026-11-10');
+  assert.ok(secRow);
+  assert.equal(secRow.isSecondment, true);
+  assert.equal(secRow.wageMode, undefined, 'Explicit-rate secondment row must use monthly_hourly rather than fixed_salary');
+  assert.equal(secRow.shiftRate, 50);
+  assert.equal(secRow.earnings, 400);
+
+  // Also verify in-progress cycle (remainingFixedCap > 0): b_sec must STILL not get fixed_salary baseEarnings!
+  const inProgressSummary = computeEmployeeSummaryPure(emp.id, state, { monthStr, todayStr: '2026-11-20' });
+  const inProgressTl = buildEmployeeMonthTimeline({
+    emp,
+    month: monthStr,
+    state,
+    selectedBranchId: null,
+    todayStr: '2026-11-20'
+  });
+  assert.equal(inProgressSummary.wageMode, 'mixed');
+  assert.equal(inProgressTl.stats.wageMode, 'mixed');
+  assert.equal(inProgressTl.stats.baseEarnings, inProgressSummary.perBranch.b_home.baseEarnings);
+  assert.equal(inProgressSummary.perBranch.b_sec.wageMode, 'monthly_hourly');
+});

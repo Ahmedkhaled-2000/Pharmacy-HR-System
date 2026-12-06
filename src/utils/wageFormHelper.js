@@ -4,7 +4,7 @@
  */
 
 import { getActivePayrollMonth } from './periodEngine.js';
-import { calculateFixedSalaryRates } from './wagePolicyHelper.js';
+import { calculateFixedSalaryRates, resolveEffectiveWagePolicy } from './wagePolicyHelper.js';
 import { calculateRatesAndSalaries } from './branchMatcher.js';
 import { computeEmployeeSummaryPure } from './payrollSummaryEngine.js';
 
@@ -551,5 +551,116 @@ export function runWhatIfCycleSimulation({
     currentSummary,
     simulatedSummary,
     deltaNetSalary: round2(simulatedNet - currentNet)
+  };
+}
+
+/**
+ * مزامنة تعديل الموظف السريع (EmployeeModal) مع ملف الموظف الكامل:
+ * يحدّث الجذر + الفرع الأساسي في branchesDetails + fixedSalaryConfig + wageHistory دون مساس بالفروع الثانوية
+ */
+export function buildQuickEmployeeWageSyncPayload({
+  editingEmp = null,
+  salary = 0,
+  workHoursPerDay = 8,
+  workDaysPerMonth = 26,
+  wageMode = 'monthly_hourly',
+  fixedLogicType = 'fixed_full',
+  branches = [],
+  orgSettings = {},
+  activeCycleOverride = null
+} = {}) {
+  const activeCycle = normalizeCycleMonth(activeCycleOverride) || resolveActiveCycleMonth(orgSettings);
+  const normMode = normalizeWageMode(wageMode);
+  const normLogic = normalizeLogicType(fixedLogicType);
+  const salaryNum = Math.max(0, parseFloat(salary) || 0);
+  const hoursNum = parseFloat(workHoursPerDay) || 8;
+  const daysNum = parseFloat(workDaysPerMonth) || 26;
+
+  const existingBranches = Array.isArray(editingEmp?.branchesDetails) ? editingEmp.branchesDetails : [];
+  const hasExistingBranches = existingBranches.length > 0;
+  let primaryIdx = 0;
+  if (hasExistingBranches && editingEmp?.branchId) {
+    const matchedIdx = existingBranches.findIndex((b) => b && String(b.branchId) === String(editingEmp.branchId));
+    if (matchedIdx >= 0) primaryIdx = matchedIdx;
+  }
+  const primaryRaw = hasExistingBranches ? existingBranches[primaryIdx] : null;
+  const breakHours = Math.max(
+    0,
+    parseFloat(
+      primaryRaw?.breakHours ??
+      primaryRaw?.defaultBreakHours ??
+      primaryRaw?.fixedSalaryConfig?.breakHoursPerDay ??
+      editingEmp?.breakHours ??
+      editingEmp?.defaultBreakHours ??
+      editingEmp?.fixedSalaryConfig?.breakHoursPerDay
+    ) || 0
+  );
+
+  const priorPolicy = editingEmp ? resolveEffectiveWagePolicy(editingEmp, primaryRaw, activeCycle) : null;
+  const wageChanged = Boolean(
+    !editingEmp ||
+    priorPolicy.wageMode !== normMode ||
+    Math.abs((priorPolicy.salaryInput || 0) - salaryNum) > 0.001 ||
+    Math.abs((priorPolicy.workHoursPerDay || 8) - hoursNum) > 0.01 ||
+    Math.abs((priorPolicy.workDaysPerMonth || 26) - daysNum) > 0.01 ||
+    (normMode === 'fixed_salary' && priorPolicy.logicType !== normLogic)
+  );
+
+  const effectiveCycle = wageChanged
+    ? activeCycle
+    : (normalizeCycleMonth(
+        primaryRaw?.effectiveFromCycle ||
+        primaryRaw?.fixedSalaryConfig?.effectiveFromCycle ||
+        editingEmp?.fixedSalaryConfig?.effectiveFromCycle
+      ) || activeCycle);
+
+  const baseFixedCfg = primaryRaw?.fixedSalaryConfig || editingEmp?.fixedSalaryConfig || {};
+  const primaryInput = {
+    ...(primaryRaw || {}),
+    branchId: primaryRaw?.branchId || editingEmp?.branchId || branches[0]?.id || '',
+    branchName: primaryRaw?.branchName || editingEmp?.branchName || '',
+    branchCode: primaryRaw?.branchCode || '',
+    salary: String(salaryNum),
+    workHours: String(hoursNum),
+    workDays: String(daysNum),
+    breakHours: String(breakHours),
+    wageMode: normMode,
+    effectiveFromCycle: effectiveCycle,
+    fixedSalaryConfig: normMode === 'fixed_salary'
+      ? {
+          ...baseFixedCfg,
+          logicType: normLogic,
+          monthlyBaseSalary: salaryNum,
+          workHoursPerDay: hoursNum,
+          workDaysPerMonth: daysNum,
+          breakHoursPerDay: breakHours,
+          enableLatePenaltyPolicy: normLogic === 'fixed_full' ? false : Boolean(baseFixedCfg.enableLatePenaltyPolicy),
+          effectiveFromCycle: effectiveCycle
+        }
+      : null,
+    wageHistory: Array.isArray(primaryRaw?.wageHistory) && primaryRaw.wageHistory.length > 0
+      ? primaryRaw.wageHistory
+      : (Array.isArray(editingEmp?.wageHistory) ? editingEmp.wageHistory : [])
+  };
+
+  const payload = buildBranchWageSavePayload({
+    branchesDetails: [primaryInput],
+    archivedBranchesDetails: [],
+    editingEmp,
+    branches,
+    orgSettings,
+    activeCycleOverride: effectiveCycle
+  });
+
+  const nextBranchesDetails = hasExistingBranches
+    ? existingBranches.map((b, idx) => (idx === primaryIdx ? payload.branchesDetails[0] : b))
+    : null;
+
+  return {
+    activeCycle,
+    effectiveCycle,
+    wageChanged,
+    rootWageFields: payload.rootWageFields,
+    branchesDetails: nextBranchesDetails
   };
 }
