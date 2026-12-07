@@ -113,16 +113,37 @@ class FaceEmbeddingService {
 
   bool _isInitialized = false;
   bool _isInitFailed = false;
+  DateTime? _lastInitFailureAt;
   String? _initError;
   OrtSession? _session;
+  static const Duration _initRetryCooldown = Duration(seconds: 5);
 
   bool get isReady => _isInitialized && _session != null;
+  bool get isInitFailed => _isInitFailed;
   String? get initError => _initError;
 
-  /// تهيئة المحرك وتحميل النموذج من أصول التطبيق
-  Future<bool> initialize() async {
+  @visibleForTesting
+  void resetInitializationStateForTesting() {
+    _session?.release();
+    _session = null;
+    _isInitialized = false;
+    _isInitFailed = false;
+    _lastInitFailureAt = null;
+    _initError = null;
+  }
+
+  /// تهيئة المحرك وتحميل النموذج من أصول التطبيق مع إمكانية إعادة المحاولة تلقائياً بعد فشل مؤقت
+  Future<bool> initialize({
+    bool forceRetry = false,
+    Duration? retryCooldown,
+  }) async {
     if (_isInitialized && _session != null) return true;
-    if (_isInitFailed) return false;
+    if (_isInitFailed && !forceRetry && _lastInitFailureAt != null) {
+      final elapsed = DateTime.now().difference(_lastInitFailureAt!);
+      if (elapsed < (retryCooldown ?? _initRetryCooldown)) {
+        return false;
+      }
+    }
 
     try {
       debugPrint(
@@ -148,12 +169,15 @@ class FaceEmbeddingService {
 
       _isInitialized = true;
       _isInitFailed = false;
+      _lastInitFailureAt = null;
+      _initError = null;
       debugPrint(
         '✅ [FaceAI] تم تحميل محرك ArcFace 512D بنجاح وجاهز للاستنتاج.',
       );
       return true;
     } catch (e, stack) {
       _isInitFailed = true;
+      _lastInitFailureAt = DateTime.now();
       _initError = e.toString();
       debugPrint('❌ [FaceAI] خطأ في تحميل نموذج الوجه: $e\n$stack');
       return false;
@@ -229,6 +253,45 @@ class FaceEmbeddingService {
     return list;
   }
 
+  /// استخراج ومعالجة ومحاذاة الصورة + بناء مصفوفات الـ Tensor بالكامل داخل Isolate خلفي لمنع تجمد الواجهة
+  Future<List<Float32List>> prepareMultiFaceTensorsAsync({
+    required Uint8List imageBytes,
+    required math.Rectangle<num> boundingBox,
+    List<math.Point<double>>? landmarks5,
+    double marginFactor = 0.15,
+    double luminance = 60.0,
+  }) async {
+    return compute(
+      _prepareFaceTensorsIsolate,
+      _FacePrepArgs(
+        imageBytes: imageBytes,
+        bboxLeft: boundingBox.left.toDouble(),
+        bboxTop: boundingBox.top.toDouble(),
+        bboxWidth: boundingBox.width.toDouble(),
+        bboxHeight: boundingBox.height.toDouble(),
+        landmarkXs: landmarks5?.map((p) => p.x).toList() ?? const [],
+        landmarkYs: landmarks5?.map((p) => p.y).toList() ?? const [],
+        marginFactor: marginFactor,
+        luminance: luminance,
+      ),
+    );
+  }
+
+  /// استخراج متجهات الوجه 512D انطلاقاً من مصفوفات Tensors المحضّرة بالخلفية
+  Future<List<List<double>>> getMultiEmbeddingsFromTensors(
+    List<Float32List> tensors,
+  ) async {
+    if (tensors.isEmpty) return [];
+    final list = <List<double>>[];
+    for (final tensor in tensors) {
+      final desc = await _runEmbeddingInference(tensor);
+      if (desc != null && desc.isNotEmpty) {
+        list.add(desc);
+      }
+    }
+    return list;
+  }
+
   /// قص الوجه وتجهيزه بأبعاد 112x112 مع هامش آمن
   img.Image? cropAndResizeFace({
     required Uint8List imageBytes,
@@ -285,7 +348,7 @@ class FaceEmbeddingService {
   /// floatArray[i] = (b - 127.5) / 127.5
   /// floatArray[planeSize + i] = (g - 127.5) / 127.5
   /// floatArray[2 * planeSize + i] = (r - 127.5) / 127.5
-  Float32List preprocessFaceImageToBgrPlanar(img.Image face112) {
+  static Float32List preprocessFaceImageToBgrPlanarStatic(img.Image face112) {
     const planeSize = inputSize * inputSize;
     final tensorData = Float32List(3 * planeSize);
 
@@ -307,15 +370,22 @@ class FaceEmbeddingService {
     return tensorData;
   }
 
+  Float32List preprocessFaceImageToBgrPlanar(img.Image face112) =>
+      preprocessFaceImageToBgrPlanarStatic(face112);
+
   /// استخراج بصمة الوجه 512D Vector من الصورة المقصوصة
   Future<List<double>?> getEmbeddingFromFaceImage(img.Image face112) async {
+    final inputData = preprocessFaceImageToBgrPlanarStatic(face112);
+    return _runEmbeddingInference(inputData);
+  }
+
+  Future<List<double>?> _runEmbeddingInference(Float32List inputData) async {
     if (!await initialize() || _session == null) return null;
 
     OrtValueTensor? inputTensor;
     OrtRunOptions? runOptions;
 
     try {
-      final inputData = preprocessFaceImageToBgrPlanar(face112);
       inputTensor = OrtValueTensor.createTensorWithDataList(inputData, [
         1,
         3,
@@ -522,5 +592,107 @@ class FaceEmbeddingService {
     _session?.release();
     _session = null;
     _isInitialized = false;
+  }
+}
+
+class _FacePrepArgs {
+  final Uint8List imageBytes;
+  final double bboxLeft;
+  final double bboxTop;
+  final double bboxWidth;
+  final double bboxHeight;
+  final List<double> landmarkXs;
+  final List<double> landmarkYs;
+  final double marginFactor;
+  final double luminance;
+
+  const _FacePrepArgs({
+    required this.imageBytes,
+    required this.bboxLeft,
+    required this.bboxTop,
+    required this.bboxWidth,
+    required this.bboxHeight,
+    required this.landmarkXs,
+    required this.landmarkYs,
+    required this.marginFactor,
+    required this.luminance,
+  });
+}
+
+List<Float32List> _prepareFaceTensorsIsolate(_FacePrepArgs args) {
+  try {
+    final decoded = img.decodeImage(args.imageBytes);
+    if (decoded == null) return const [];
+    final original = img.bakeOrientation(decoded);
+
+    img.Image? face112;
+    if (args.landmarkXs.length >= 2 &&
+        args.landmarkXs.length == args.landmarkYs.length) {
+      final pts = List<math.Point<double>>.generate(
+        args.landmarkXs.length,
+        (i) => math.Point<double>(args.landmarkXs[i], args.landmarkYs[i]),
+      );
+      face112 = FaceAlignmentService.instance.alignFace(
+        sourceImage: original,
+        srcPoints: pts,
+      );
+    }
+
+    if (face112 == null) {
+      final marginX = (args.bboxWidth * args.marginFactor).round();
+      final marginY = (args.bboxHeight * args.marginFactor).round();
+      final left = math.max(0, (args.bboxLeft - marginX).round());
+      final top = math.max(0, (args.bboxTop - marginY).round());
+      final right = math.min(
+        original.width,
+        (args.bboxLeft + args.bboxWidth + marginX).round(),
+      );
+      final bottom = math.min(
+        original.height,
+        (args.bboxTop + args.bboxHeight + marginY).round(),
+      );
+      final width = right - left;
+      final height = bottom - top;
+      if (width <= 0 || height <= 0) return const [];
+      final cropped = img.copyCrop(
+        original,
+        x: left,
+        y: top,
+        width: width,
+        height: height,
+      );
+      face112 = img.copyResize(
+        cropped,
+        width: FaceEmbeddingService.inputSize,
+        height: FaceEmbeddingService.inputSize,
+        interpolation: img.Interpolation.linear,
+      );
+    }
+
+    final result = <Float32List>[
+      FaceEmbeddingService.preprocessFaceImageToBgrPlanarStatic(face112),
+    ];
+
+    try {
+      final flipped = img.flipHorizontal(img.Image.from(face112));
+      result.add(
+        FaceEmbeddingService.preprocessFaceImageToBgrPlanarStatic(flipped),
+      );
+    } catch (_) {}
+
+    try {
+      final enhanced = img.adjustColor(
+        img.Image.from(face112),
+        gamma: FaceEmbeddingService.calculateGammaCorrection(args.luminance),
+        contrast: 1.15,
+      );
+      result.add(
+        FaceEmbeddingService.preprocessFaceImageToBgrPlanarStatic(enhanced),
+      );
+    } catch (_) {}
+
+    return result;
+  } catch (_) {
+    return const [];
   }
 }

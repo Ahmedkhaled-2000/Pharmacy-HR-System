@@ -22,7 +22,9 @@ import '../../providers/employee_data_provider.dart';
 import '../../widgets/biometrics/face_camera_scanner_modal.dart';
 
 class BiometricKioskScreen extends ConsumerStatefulWidget {
-  const BiometricKioskScreen({super.key});
+  final IpAuthResult? initialIpAuthResult;
+
+  const BiometricKioskScreen({super.key, this.initialIpAuthResult});
 
   /// فحص صلاحية تبديل الفرع في الكشك (مسموح فقط للموظف متعدد الفروع أو الإدارة العليا)
   static bool canUserSwitchBranch(UserModel? user, {String? userRole}) {
@@ -46,7 +48,9 @@ class BiometricKioskScreen extends ConsumerStatefulWidget {
 class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
   String _inputCode = '';
   Timer? _clockTimer;
-  DateTime _currentClock = DateTime.now();
+  final ValueNotifier<DateTime> _clockNotifier = ValueNotifier<DateTime>(
+    DateTime.now(),
+  );
   bool _isPunching = false;
   String _selectedKioskBranchId = '';
 
@@ -60,9 +64,14 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
     super.initState();
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) {
-        setState(() => _currentClock = DateTime.now());
+        _clockNotifier.value = DateTime.now();
       }
     });
+
+    if (widget.initialIpAuthResult != null) {
+      _ipAuthResult = widget.initialIpAuthResult;
+      _isCheckingIp = false;
+    }
 
     final user = ref.read(authProvider).user;
     _selectedKioskBranchId =
@@ -77,7 +86,9 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
           !MobilePermissionService.canAccess('kiosk', user: curUser, orgSettings: snap?.orgSettings)) {
         return;
       }
-      _checkBranchIpAuth();
+      if (widget.initialIpAuthResult == null) {
+        _checkBranchIpAuth();
+      }
       _preloadBranchFaceDescriptors();
     });
   }
@@ -95,6 +106,7 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
   @override
   void dispose() {
     _clockTimer?.cancel();
+    _clockNotifier.dispose();
     super.dispose();
   }
 
@@ -1855,15 +1867,6 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
          matchedActiveShift['isPaused'] == true ||
          matchedActiveShift['status'] == 'break');
 
-    final clockTimeStr = DateFormat(
-      'hh:mm:ss a',
-      'ar_EG',
-    ).format(_currentClock);
-    final clockDateStr = DateFormat(
-      'EEEE، d MMMM yyyy',
-      'ar_EG',
-    ).format(_currentClock);
-
     return Scaffold(
       backgroundColor: isDark
           ? AppColors.darkBackground
@@ -2035,22 +2038,36 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                       ],
                     ),
                     const SizedBox(height: 14),
-                    Text(
-                      clockTimeStr,
-                      style: const TextStyle(
-                        color: AppColors.accentCyan,
-                        fontSize: 28,
-                        fontWeight: FontWeight.bold,
-                        fontFamily: 'monospace',
-                        letterSpacing: 2,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      clockDateStr,
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 12,
+                    RepaintBoundary(
+                      child: ValueListenableBuilder<DateTime>(
+                        valueListenable: _clockNotifier,
+                        builder: (context, now, _) {
+                          final timeStr = DateFormat('hh:mm:ss a', 'ar_EG').format(now);
+                          final dateStr = DateFormat('EEEE، d MMMM yyyy', 'ar_EG').format(now);
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                timeStr,
+                                style: const TextStyle(
+                                  color: AppColors.accentCyan,
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.bold,
+                                  fontFamily: 'monospace',
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                dateStr,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          );
+                        },
                       ),
                     ),
                     const SizedBox(height: 10),

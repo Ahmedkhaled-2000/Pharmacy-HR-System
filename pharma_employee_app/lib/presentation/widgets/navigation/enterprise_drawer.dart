@@ -79,6 +79,8 @@ class EnterpriseDrawer extends ConsumerWidget {
                         ? CachedNetworkImage(
                             imageUrl: user.fullPhotoUrl!,
                             fit: BoxFit.cover,
+                            memCacheWidth: 160,
+                            memCacheHeight: 160,
                             placeholder: (_, _) => CircleAvatar(
                               backgroundColor: AppColors.primary,
                               child: Text(

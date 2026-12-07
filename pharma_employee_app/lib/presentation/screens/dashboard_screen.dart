@@ -71,6 +71,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   Timer? _elapsedTicker;
+  Timer? _socketReloadDebounce;
   final ValueNotifier<String> _elapsedNotifier = ValueNotifier<String>(
     '00:00:00',
   );
@@ -402,10 +403,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         eventName == 'punch:recorded' ||
         eventName == 'entity:changed' ||
         eventName == 'state:updated') {
-      // ⚡ تحديث فوري لكافة مزامنات وسجلات الموظف في الواجهة بدون إعادة تحميل
-      final code = _effectiveUser.code;
-      ref.read(employeeDataProvider.notifier).loadData(code);
-      ref.read(requestsProvider.notifier).loadServerRequests(code);
+      // ⚡ دمج وتأخير التحديث المتكرر (400ms Debounce) لمنع عواصف إعادة التحميل والتجميد
+      _socketReloadDebounce?.cancel();
+      _socketReloadDebounce = Timer(const Duration(milliseconds: 400), () {
+        if (!mounted) return;
+        final code = _effectiveUser.code;
+        ref.read(employeeDataProvider.notifier).loadData(code);
+        ref.read(requestsProvider.notifier).loadServerRequests(code);
+      });
     }
   }
 
@@ -460,6 +465,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       _onSystemNotificationClicked,
     );
     _elapsedTicker?.cancel();
+    _socketReloadDebounce?.cancel();
     _elapsedNotifier.dispose();
     super.dispose();
   }
@@ -2235,11 +2241,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                     (snapshot?.user.fullPhotoUrl ??
                                             currentUser.fullPhotoUrl)!
                                         .isNotEmpty)
-                                ? CachedNetworkImage(
-                                    imageUrl:
-                                        (snapshot?.user.fullPhotoUrl ??
-                                        currentUser.fullPhotoUrl)!,
-                                    fit: BoxFit.cover,
+                                ? RepaintBoundary(
+                                    child: CachedNetworkImage(
+                                      imageUrl:
+                                          (snapshot?.user.fullPhotoUrl ??
+                                          currentUser.fullPhotoUrl)!,
+                                      fit: BoxFit.cover,
+                                      memCacheWidth: 160,
+                                      memCacheHeight: 160,
                                     placeholder: (_, _) => CircleAvatar(
                                       backgroundColor:
                                           themeSettings.primaryColor,
@@ -2274,6 +2283,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                         ),
                                       ),
                                     ),
+                                  ),
                                   )
                                 : CircleAvatar(
                                     backgroundColor: themeSettings.primaryColor,

@@ -7283,12 +7283,73 @@ app.get(['/api/attachments', '/api/attachment'], async (req, res) => {
   }
 });
 
+async function patchSingleEmployeeInSettings({
+  req,
+  employeeId,
+  employeeCode,
+  fields = {},
+  removeKeys = []
+}) {
+  const empIdStr = employeeId !== undefined && employeeId !== null ? String(employeeId).trim() : '';
+  const empCodeStr = employeeCode !== undefined && employeeCode !== null ? String(employeeCode).trim() : '';
+  if (!empIdStr && !empCodeStr) return false;
+
+  const key = resolveTenantStorageKey(req, req?.body?.key);
+  const clientIp = req?.headers?.['x-forwarded-for'] || req?.socket?.remoteAddress || '';
+
+  return withSettingsWriteLock(key, async () => {
+    const existing = await getSettingsFromStorage(key);
+    if (!existing || !Array.isArray(existing.employees)) return false;
+
+    let updatedEmp = null;
+    for (let i = 0; i < existing.employees.length; i++) {
+      const emp = existing.employees[i];
+      if (!emp || typeof emp !== 'object') continue;
+      const eId = emp.id !== undefined && emp.id !== null ? String(emp.id).trim() : '';
+      const eCode = emp.code !== undefined && emp.code !== null ? String(emp.code).trim() : '';
+      if ((empIdStr && (eId === empIdStr || eCode === empIdStr)) ||
+          (empCodeStr && (eCode === empCodeStr || eId === empCodeStr))) {
+        const nextEmp = { ...emp, ...fields };
+        for (const rk of removeKeys) {
+          delete nextEmp[rk];
+        }
+        existing.employees[i] = nextEmp;
+        updatedEmp = nextEmp;
+        break;
+      }
+    }
+
+    if (!updatedEmp) return false;
+
+    await saveTargetedSlicesToStorage({
+      db,
+      redis,
+      storageKey: key,
+      existingState: existing,
+      touchedSlicesMap: { employees: existing.employees },
+      clientIp,
+      syncLogAction: 'EMPLOYEE_TARGETED_PATCH',
+      invalidatePayrollCache: invalidatePayrollSnapshotCache
+    });
+
+    io.emit('entity:changed', {
+      entityType: 'employees',
+      entityId: updatedEmp.id || empIdStr,
+      data: updatedEmp,
+      action: 'update',
+      timestamp: new Date().toISOString()
+    });
+    return true;
+  });
+}
+
 app.post(['/api/attachments', '/api/attachment'], async (req, res) => {
   try {
     const payload = req.body;
     const id = (payload.id || `att_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`).trim();
     const entityType = (payload.entity_type || 'general').trim();
     const entityId = (payload.entity_id || 'none').trim();
+    const employeeCode = payload.employee_code ? String(payload.employee_code).trim() : '';
     const fieldName = (payload.field_name || 'document').trim();
     const fileData = payload.file_data || payload.data || '';
     const mimeType = (payload.mime_type || 'image/jpeg').trim();
@@ -7305,10 +7366,24 @@ app.post(['/api/attachments', '/api/attachment'], async (req, res) => {
       SET file_data = EXCLUDED.file_data, mime_type = EXCLUDED.mime_type, file_size = EXCLUDED.file_size, updated_at = NOW()
     `, [id, entityType, entityId, fieldName, fileData, mimeType, size]);
 
+    const url = `/api/attachments?id=${id}&raw=1`;
+    if (entityType === 'employees' && fieldName === 'photoUrl') {
+      try {
+        await patchSingleEmployeeInSettings({
+          req,
+          employeeId: entityId,
+          employeeCode,
+          fields: { photoUrl: url }
+        });
+      } catch (patchErr) {
+        console.warn('[Attachments] Targeted employee photoUrl patch note:', patchErr.message);
+      }
+    }
+
     res.json({
       success: true,
       id,
-      url: `/api/attachments?id=${id}&raw=1`,
+      url,
       file_size: size
     });
   } catch (err) {
@@ -7943,7 +8018,7 @@ app.get(['/api/faces', '/faces'], async (req, res) => {
 
 app.post(['/api/faces', '/faces'], async (req, res) => {
   try {
-    const { employee_id, descriptor, hand_descriptor, biometric_type = 'face' } = req.body;
+    const { employee_id, employee_code, descriptor, hand_descriptor, biometric_type = 'face' } = req.body;
     if (!employee_id) {
       return res.status(400).json({ success: false, error: 'Missing employee_id' });
     }
@@ -7965,6 +8040,27 @@ app.post(['/api/faces', '/faces'], async (req, res) => {
       hand_descriptor ? JSON.stringify(hand_descriptor) : null,
       biometric_type,
     ]);
+
+    if (descriptor) {
+      try {
+        const nowStr = new Date().toISOString();
+        await patchSingleEmployeeInSettings({
+          req,
+          employeeId: employee_id,
+          employeeCode: employee_code,
+          fields: {
+            has_face_descriptor: true,
+            hasFaceDescriptor: true,
+            face_descriptor: descriptor,
+            biometricFaceApprovedAt: nowStr,
+            biometricApprovedAt: nowStr,
+          },
+          removeKeys: ['biometricFaceResetAt', 'biometricResetAt'],
+        });
+      } catch (patchErr) {
+        console.warn('[Faces] Targeted employee face patch note:', patchErr.message);
+      }
+    }
 
     // بث التحديث اللحظي للبصمة
     io.emit('face:updated', { employee_id, data: result.rows[0] });

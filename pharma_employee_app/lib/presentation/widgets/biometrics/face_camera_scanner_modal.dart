@@ -336,20 +336,21 @@ class _FaceCameraScannerModalState extends State<FaceCameraScannerModal>
         math.Point(eyeRight.x.toDouble(), eyeRight.y.toDouble()),
       ];
 
-      // 4. استخراج ومعالجة الوجه بالذكاء الاصطناعي مع المحاذاة الصلبة للعينين (InsightFace ArcFace 512D)
+      // 4. استخراج ومعالجة الوجه بالذكاء الاصطناعي بالكامل داخل Isolate خلفي لمنع تجمد الواجهة (60fps)
       final imageBytes = await imageFile.readAsBytes();
-      final face112 = FaceEmbeddingService.instance.alignOrCropFace(
-        imageBytes: imageBytes,
-        boundingBox: math.Rectangle(
-          face.boundingBox.left,
-          face.boundingBox.top,
-          face.boundingBox.width,
-          face.boundingBox.height,
-        ),
-        landmarks5: eyeLandmarks,
-      );
+      final preparedTensors = await FaceEmbeddingService.instance
+          .prepareMultiFaceTensorsAsync(
+            imageBytes: imageBytes,
+            boundingBox: math.Rectangle(
+              face.boundingBox.left,
+              face.boundingBox.top,
+              face.boundingBox.width,
+              face.boundingBox.height,
+            ),
+            landmarks5: eyeLandmarks,
+          );
 
-      if (face112 == null) {
+      if (preparedTensors.isEmpty) {
         if (mounted) {
           setState(() {
             _isProcessing = false;
@@ -362,7 +363,7 @@ class _FaceCameraScannerModalState extends State<FaceCameraScannerModal>
 
       // 5. استخراج المتجهات البيومترية 512D (الأصلية + المنعكسة أفقياً + المحسنة)
       final multiEmbeddings = await FaceEmbeddingService.instance
-          .getMultiEmbeddings(face112);
+          .getMultiEmbeddingsFromTensors(preparedTensors);
       if (multiEmbeddings.isEmpty) {
         if (mounted) {
           setState(() {

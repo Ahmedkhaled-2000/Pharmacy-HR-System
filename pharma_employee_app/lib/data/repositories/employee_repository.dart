@@ -2606,10 +2606,11 @@ class EmployeeRepository {
     );
   }
 
-  /// 🧬 حفظ أو تسجيل بصمة وجه الموظف الحقيقية في قاعدة البيانات السحابية (MariaDB / PostgreSQL)
+  /// 🧬 حفظ أو تسجيل بصمة وجه الموظف الحقيقية في قاعدة البيانات السحابية (بمسار استهداف ذري واحد دون إعادة إرسال مصفوفة الموظفين كاملة)
   Future<bool> saveFaceDescriptorToServer({
     required String employeeId,
     required dynamic descriptor,
+    String? employeeCode,
   }) async {
     try {
       dynamic parsedDescriptor = descriptor;
@@ -2624,62 +2625,14 @@ class EmployeeRepository {
       final res = await _apiClient.post(
         '/faces',
         data: {
+          'key': _storageKey,
           'employee_id': employeeId,
+          if (employeeCode != null && employeeCode.trim().isNotEmpty)
+            'employee_code': employeeCode.trim(),
           'descriptor': parsedDescriptor,
           'biometric_type': 'face',
         },
       );
-
-      // مزامنة فورية مع شريحة الموظفين في settings بقاعدة البيانات
-      try {
-        final existingSettings = await _apiClient.get(
-          '/settings',
-          queryParameters: {'key': _storageKey},
-        );
-        if (existingSettings.statusCode == 200 &&
-            existingSettings.data is Map) {
-          final stateData =
-              existingSettings.data['data'] ?? existingSettings.data['value'];
-          final Map<String, dynamic> valMap = stateData is String
-              ? jsonDecode(stateData)
-              : (stateData is Map ? Map<String, dynamic>.from(stateData) : {});
-          if (valMap['employees'] is List) {
-            final employeesList = List<Map<String, dynamic>>.from(
-              (valMap['employees'] as List).whereType<Map<String, dynamic>>(),
-            );
-            bool found = false;
-            final nowStr = DateTime.now().toIso8601String();
-            for (int i = 0; i < employeesList.length; i++) {
-              final emp = employeesList[i];
-              if (emp['id']?.toString() == employeeId ||
-                  emp['code']?.toString() == employeeId) {
-                employeesList[i] = Map<String, dynamic>.from(emp)
-                  ..['has_face_descriptor'] = true
-                  ..['hasFaceDescriptor'] = true
-                  ..['face_descriptor'] = parsedDescriptor
-                  ..['biometricFaceApprovedAt'] = nowStr
-                  ..['biometricApprovedAt'] = nowStr
-                  ..remove('biometricFaceResetAt')
-                  ..remove('biometricResetAt');
-                found = true;
-                break;
-              }
-            }
-            if (found) {
-              await _apiClient.post(
-                '/settings/slice',
-                data: {
-                  'key': _storageKey,
-                  'sliceKey': 'employees',
-                  'sliceValue': employeesList,
-                },
-              );
-            }
-          }
-        }
-      } catch (e) {
-        debugPrint('[SaveFace] Note: settings slice sync error: $e');
-      }
 
       // 💾 حفظ وفهرسة فورية في الذاكرة الحية والمخزن المشفر المحلي (0ms Local-First)
       final strDescriptor = parsedDescriptor is String
@@ -2717,13 +2670,15 @@ class EmployeeRepository {
       final attId =
           'att_emp_${user.id}_photo_${DateTime.now().millisecondsSinceEpoch}';
 
-      // 1. إرسال الصورة إلى جدول المرفقات بقاعدة البيانات السحابية
+      // 1. إرسال الصورة إلى جدول المرفقات مع تحديث photoUrl ذرياً بالخادم في طلب واحد دون تحميل/إعادة إرسال مصفوفة الموظفين
       final attRes = await _apiClient.post(
         '/attachments',
         data: {
+          'key': _storageKey,
           'id': attId,
           'entity_type': 'employees',
           'entity_id': user.id,
+          'employee_code': user.code,
           'field_name': 'photoUrl',
           'file_data': 'data:$mimeType;base64,$base64Image',
           'mime_type': mimeType,
@@ -2736,50 +2691,6 @@ class EmployeeRepository {
               attRes.data['url'] != null)
           ? attRes.data['url'].toString()
           : '/api/attachments?id=$attId&raw=1';
-
-      // 2. تحديث رابط الصورة في كائن الموظفين بقاعدة البيانات العامة (pharmacy-tracker-data)
-      try {
-        final existingSettings = await _apiClient.get(
-          '/settings',
-          queryParameters: {'key': 'pharmacy-tracker-data'},
-        );
-        if (existingSettings.statusCode == 200 &&
-            existingSettings.data is Map) {
-          final stateData =
-              existingSettings.data['data'] ?? existingSettings.data['value'];
-          if (stateData is Map && stateData['employees'] is List) {
-            final employeesList = List<Map<String, dynamic>>.from(
-              (stateData['employees'] as List)
-                  .whereType<Map<String, dynamic>>(),
-            );
-
-            bool found = false;
-            for (int i = 0; i < employeesList.length; i++) {
-              final emp = employeesList[i];
-              if (emp['id']?.toString() == user.id ||
-                  emp['code']?.toString() == user.code) {
-                employeesList[i] = Map<String, dynamic>.from(emp)
-                  ..['photoUrl'] = returnedUrl;
-                found = true;
-                break;
-              }
-            }
-
-            if (found) {
-              await _apiClient.post(
-                '/settings/slice',
-                data: {
-                  'key': 'pharmacy-tracker-data',
-                  'sliceKey': 'employees',
-                  'sliceValue': employeesList,
-                },
-              );
-            }
-          }
-        }
-      } catch (err) {
-        debugPrint('[ProfilePhoto] Error slicing settings: $err');
-      }
 
       return returnedUrl;
     } catch (e) {
