@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../core/constants/app_colors.dart';
+import 'pharma_brand_mark.dart';
 
 /// مجرد واجهة قابلة للاختبار لمشغّل فيديو البداية حتى يمكن فحص السلوك بدقة دون كسر المنصة
 abstract class SplashVideoDriver {
@@ -394,40 +395,7 @@ class _VideoSplashScreenState extends State<VideoSplashScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 100,
-              height: 100,
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(28),
-                border: Border.all(
-                  color: isDark
-                      ? AppColors.darkBorder
-                      : const Color(0xFFE2E8F0),
-                  width: 1.5,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: AppColors.primary.withValues(alpha: 0.18),
-                    blurRadius: 26,
-                    offset: const Offset(0, 10),
-                  ),
-                ],
-              ),
-              padding: const EdgeInsets.all(10),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(18),
-                child: Image.asset(
-                  'assets/images/app_logo.png',
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => const Icon(
-                    Icons.local_pharmacy_rounded,
-                    size: 48,
-                    color: AppColors.primary,
-                  ),
-                ),
-              ),
-            ),
+            const PharmaBrandMark(size: 100, borderRadius: 28, padding: 10),
             const SizedBox(height: 18),
             Text(
               'نظام إدارة الصيدليات',

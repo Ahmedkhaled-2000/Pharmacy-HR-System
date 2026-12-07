@@ -7,6 +7,7 @@ import '../../../core/services/security_service.dart';
 import '../../../data/repositories/auth_repository.dart';
 import '../../../main.dart';
 import '../../providers/auth_provider.dart';
+import '../../widgets/pharma_brand_mark.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   final ProvisionedCompanyInfo? initialProvisionedCompany;
@@ -168,37 +169,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   // 🏥 الشعار الصيدلاني المعتمد (PharmaSystem)
-                  Container(
-                    width: 96,
-                    height: 96,
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: AppColors.primary.withValues(alpha: 0.2),
-                          blurRadius: 20,
-                          spreadRadius: 2,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
-                      border: Border.all(
-                        color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
-                        width: 2,
-                      ),
-                    ),
-                    padding: const EdgeInsets.all(8),
-                    child: ClipOval(
-                      child: Image.asset(
-                        'assets/images/app_logo.png',
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, _, _) => const Icon(
-                          Icons.local_pharmacy_rounded,
-                          color: AppColors.primary,
-                          size: 44,
-                        ),
-                      ),
-                    ),
+                  const PharmaBrandMark(
+                    size: 96,
+                    isCircle: true,
+                    padding: 8,
                   ),
                   const SizedBox(height: 20),
 

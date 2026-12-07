@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
 import '../../core/constants/app_colors.dart';
+import '../widgets/pharma_brand_mark.dart';
 import '../../core/services/period_cycle_service.dart';
 import '../../core/services/app_notification_service.dart';
 import '../../core/services/security_service.dart';
@@ -1800,32 +1801,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         ),
         title: Row(
           children: [
-            Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: isDark
-                      ? AppColors.darkBorder
-                      : const Color(0xFFE2E8F0),
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.06),
-                    blurRadius: 4,
-                  ),
-                ],
-              ),
-              padding: const EdgeInsets.all(2),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Image.asset(
-                  'assets/images/app_logo.png',
-                  fit: BoxFit.contain,
-                ),
-              ),
+            const PharmaBrandMark(
+              size: 34,
+              borderRadius: 10,
+              padding: 2,
+              shadowColor: Color(0x0F000000),
             ),
             const SizedBox(width: 8),
             Expanded(

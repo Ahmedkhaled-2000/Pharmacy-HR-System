@@ -316,7 +316,7 @@ class ApkUpdateDownloadService : Service() {
         val pi = PendingIntent.getActivity(this, 0, launchIntent, pendingFlags)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_pharma)
             .setContentTitle("تحديث بوابة الموظف الذكية")
             .setContentText(text)
             .setOngoing(indeterminate || progress < 100)

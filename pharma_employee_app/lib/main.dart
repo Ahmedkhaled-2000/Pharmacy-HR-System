@@ -25,6 +25,7 @@ import 'presentation/screens/dashboard_screen.dart';
 import 'presentation/screens/outstock/pharmacy/pharmacy_orders_hub_screen.dart';
 import 'presentation/screens/outstock/procurement/procurement_manager_hub_screen.dart';
 import 'presentation/screens/workspace/workspace_selection_screen.dart';
+import 'presentation/widgets/pharma_brand_mark.dart';
 import 'presentation/widgets/video_splash_screen.dart';
 
 void main() async {
@@ -304,40 +305,7 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 80,
-                height: 80,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(22),
-                  border: Border.all(
-                    color: isDark
-                        ? AppColors.darkBorder
-                        : const Color(0xFFE2E8F0),
-                    width: 1.5,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: AppColors.primary.withValues(alpha: 0.18),
-                      blurRadius: 20,
-                      offset: const Offset(0, 8),
-                    ),
-                  ],
-                ),
-                padding: const EdgeInsets.all(8),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(16),
-                  child: Image.asset(
-                    'assets/images/app_logo.png',
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, _, _) => const Icon(
-                      Icons.local_pharmacy_rounded,
-                      color: AppColors.primary,
-                      size: 38,
-                    ),
-                  ),
-                ),
-              ),
+              const PharmaBrandMark(size: 80, borderRadius: 22, padding: 8),
               const SizedBox(height: 24),
               const SplashMotionDots(),
             ],

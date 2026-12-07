@@ -207,7 +207,7 @@ class OutstockRealtimeService {
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
-        icon: '@mipmap/ic_launcher',
+        icon: '@drawable/ic_stat_pharma',
         styleInformation: BigTextStyleInformation(
           body,
           contentTitle: title,

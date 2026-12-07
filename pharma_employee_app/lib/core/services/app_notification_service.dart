@@ -30,7 +30,7 @@ class AppNotificationService {
     if (_isInitialized) return;
 
     try {
-      const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const androidSettings = AndroidInitializationSettings('@drawable/ic_stat_pharma');
       const initSettings = InitializationSettings(android: androidSettings);
 
       await _notificationsPlugin.initialize(
@@ -161,7 +161,7 @@ class AppNotificationService {
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
-        icon: '@mipmap/ic_launcher',
+        icon: '@drawable/ic_stat_pharma',
       );
 
       const notificationDetails = NotificationDetails(android: androidDetails);
@@ -209,7 +209,7 @@ class AppNotificationService {
       when: shiftStartEpochMs,
       usesChronometer: true,
       chronometerCountDown: false,
-      icon: '@mipmap/ic_launcher',
+      icon: '@drawable/ic_stat_pharma',
     );
   }
 

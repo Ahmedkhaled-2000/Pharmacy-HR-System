@@ -13,6 +13,7 @@ import '../../../core/services/face_embedding_service.dart';
 import '../../../core/services/app_realtime_socket_service.dart';
 import '../../../core/services/mobile_permission_service.dart';
 import '../../widgets/permission_gate.dart';
+import '../../widgets/pharma_brand_mark.dart';
 import '../../../data/models/branch_model.dart';
 import '../../../data/models/user_model.dart';
 import '../../../data/repositories/employee_repository.dart';
@@ -1924,18 +1925,11 @@ class _BiometricKioskScreenState extends ConsumerState<BiometricKioskScreen> {
                       children: [
                         Row(
                           children: [
-                            Container(
-                              width: 38,
-                              height: 38,
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              padding: const EdgeInsets.all(2),
-                              child: Image.asset(
-                                'assets/images/app_logo.png',
-                                fit: BoxFit.contain,
-                              ),
+                            const PharmaBrandMark(
+                              size: 38,
+                              borderRadius: 10,
+                              padding: 2,
+                              showBorder: false,
                             ),
                             const SizedBox(width: 10),
                             const Column(
