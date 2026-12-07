@@ -24,7 +24,12 @@ class ProcurementNavigationDrawer extends ConsumerWidget {
           children: [
             Icon(Icons.logout_rounded, color: Colors.redAccent, size: 22),
             SizedBox(width: 8),
-            Text('تسجيل الخروج', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            Expanded(
+              child: Text(
+                'تسجيل الخروج',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+            ),
           ],
         ),
         content: const Text(
@@ -158,6 +163,8 @@ class ProcurementNavigationDrawer extends ConsumerWidget {
                               fontSize: 10,
                               fontWeight: FontWeight.bold,
                             ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
                       ],
@@ -306,44 +313,64 @@ class ProcurementNavigationDrawer extends ConsumerWidget {
                   if (workspaceState.hasMultipleWorkspaces)
                     SizedBox(
                       width: double.infinity,
-                      child: ElevatedButton.icon(
+                      child: ElevatedButton(
                         onPressed: () => _switchWorkspace(context, ref),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF0D9488),
                           foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
                           elevation: 0,
                         ),
-                        icon: const Icon(Icons.sync_alt_rounded, size: 18),
-                        label: const Text(
-                          'تبديل مسار العمل / مساحات العمل 🔄',
-                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.sync_alt_rounded, size: 18),
+                            SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                'تبديل مسار العمل / مساحات العمل 🔄',
+                                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   if (workspaceState.hasMultipleWorkspaces) const SizedBox(height: 8),
                   SizedBox(
                     width: double.infinity,
-                    child: OutlinedButton.icon(
+                    child: OutlinedButton(
                       onPressed: () => _handleLogout(context, ref),
                       style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         side: BorderSide(color: Colors.redAccent.withValues(alpha: 0.5)),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
                         ),
                       ),
-                      icon: const Icon(Icons.logout_rounded, size: 18, color: Colors.redAccent),
-                      label: const Text(
-                        'تسجيل الخروج 🚪',
-                        style: TextStyle(
-                          color: Colors.redAccent,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.bold,
-                        ),
+                      child: const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.logout_rounded, size: 18, color: Colors.redAccent),
+                          SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              'تسجيل الخروج 🚪',
+                              style: TextStyle(
+                                color: Colors.redAccent,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),

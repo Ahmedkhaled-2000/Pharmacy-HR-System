@@ -138,9 +138,11 @@ class _ProcurementManagerHubScreenState
               size: 22,
             ),
             const SizedBox(width: 8),
-            Text(
-              'تعديل كمية ${it.medicationName}',
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+            Expanded(
+              child: Text(
+                'تعديل كمية ${it.medicationName}',
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -403,29 +405,35 @@ class _ProcurementManagerHubScreenState
               ),
             ),
             const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  isCosmeticsScope
-                      ? 'مسؤول مستحضرات التجميل'
-                      : 'إدارة المشتريات المركزية',
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    isCosmeticsScope
+                        ? 'مسؤول مستحضرات التجميل'
+                        : 'إدارة المشتريات المركزية',
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-                Text(
-                  isCosmeticsScope
-                      ? 'قسم العناية والتجميل 💄'
-                      : 'كافة الفروع والموزعين 🌐',
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    color: isDark ? Colors.white54 : const Color(0xFF64748B),
+                  Text(
+                    isCosmeticsScope
+                        ? 'قسم العناية والتجميل 💄'
+                        : 'كافة الفروع والموزعين 🌐',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: isDark ? Colors.white54 : const Color(0xFF64748B),
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
@@ -533,7 +541,7 @@ class _ProcurementManagerHubScreenState
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 6),
                       Expanded(
                         child: Row(
                           children: [
@@ -545,17 +553,21 @@ class _ProcurementManagerHubScreenState
                                   backgroundColor: Colors.green,
                                   foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
                                     vertical: 8,
                                   ),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                 ),
-                                child: const Text(
-                                  'متوفر 🟢',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
+                                child: const FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    'متوفر 🟢',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -569,17 +581,21 @@ class _ProcurementManagerHubScreenState
                                   backgroundColor: Colors.indigo,
                                   foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
                                     vertical: 8,
                                   ),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                 ),
-                                child: const Text(
-                                  'تجهيز 🟡',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
+                                child: const FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    'تجهيز 🟡',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -593,17 +609,21 @@ class _ProcurementManagerHubScreenState
                                   backgroundColor: Colors.red,
                                   foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
                                     vertical: 8,
                                   ),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                 ),
-                                child: const Text(
-                                  'عجز 🔴',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
+                                child: const FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    'عجز 🔴',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -611,12 +631,17 @@ class _ProcurementManagerHubScreenState
                           ],
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 4),
                       IconButton(
                         tooltip: 'إلغاء التحديد',
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
+                        ),
                         icon: const Icon(
                           Icons.close_rounded,
-                          size: 20,
+                          size: 18,
                           color: Colors.grey,
                         ),
                         onPressed: () =>
@@ -912,34 +937,42 @@ class _ProcurementManagerHubScreenState
                   color: Color(0xFF0284C7),
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  ord.branchName,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        ord.branchName,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
+                      if (ord.urgency != OutstockUrgency.normal)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.red.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            ord.urgency.label,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.red,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                if (ord.urgency != OutstockUrgency.normal)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.red.withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      ord.urgency.label,
-                      style: const TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.red,
-                      ),
-                    ),
-                  ),
-                const Spacer(),
+                const SizedBox(width: 6),
                 Text(
                   '${ord.elapsedMinutesSinceSent} دقيقة ⏱️',
                   style: TextStyle(
@@ -981,6 +1014,9 @@ class _ProcurementManagerHubScreenState
                           Checkbox(
                             value: isChecked,
                             activeColor: AppColors.primary,
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(4),
                             ),
@@ -1005,7 +1041,7 @@ class _ProcurementManagerHubScreenState
                                             ? '📄'
                                             : '💊')),
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 4),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1017,27 +1053,41 @@ class _ProcurementManagerHubScreenState
                                     fontSize: 13,
                                   ),
                                 ),
-                                if (ord.customerName.isNotEmpty)
-                                  Text(
-                                    'طلب عميل: ${ord.customerName} (#${ord.orderNumber})',
-                                    style: const TextStyle(
-                                      fontSize: 10,
-                                      color: Colors.grey,
+                                const SizedBox(height: 2),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 2,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(
+                                      'الكمية: ${it.quantity} علبة',
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 11.5,
+                                        color: AppColors.primary,
+                                      ),
                                     ),
-                                  ),
+                                    if (ord.customerName.isNotEmpty)
+                                      Text(
+                                        'طلب عميل: ${ord.customerName} (#${ord.orderNumber})',
+                                        style: const TextStyle(
+                                          fontSize: 10,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
+                                  ],
+                                ),
                               ],
-                            ),
-                          ),
-                          Text(
-                            '${it.quantity} علبة',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12,
                             ),
                           ),
                           // تعديل الكمية
                           IconButton(
                             tooltip: 'تعديل الكمية',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 32,
+                              minHeight: 32,
+                            ),
                             icon: const Icon(
                               Icons.edit_outlined,
                               size: 16,
@@ -1048,6 +1098,11 @@ class _ProcurementManagerHubScreenState
                           // اقتراح بديل
                           IconButton(
                             tooltip: 'اقتراح بديل معتمد',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 32,
+                              minHeight: 32,
+                            ),
                             icon: const Icon(
                               Icons.published_with_changes_rounded,
                               size: 16,
@@ -1063,7 +1118,7 @@ class _ProcurementManagerHubScreenState
                       Row(
                         children: [
                           Expanded(
-                            child: OutlinedButton.icon(
+                            child: OutlinedButton(
                               onPressed: () {
                                 _openDecisionSheet(
                                   branchId: ord.branchId,
@@ -1077,25 +1132,35 @@ class _ProcurementManagerHubScreenState
                                 foregroundColor: Colors.green,
                                 side: const BorderSide(color: Colors.green),
                                 padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
                                   vertical: 6,
                                 ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                               ),
-                              icon: const Icon(Icons.check_rounded, size: 14),
-                              label: const Text(
-                                'متوفر 🟢',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
+                              child: const FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.check_rounded, size: 14),
+                                    SizedBox(width: 3),
+                                    Text(
+                                      'متوفر 🟢',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 4),
                           Expanded(
-                            child: OutlinedButton.icon(
+                            child: OutlinedButton(
                               onPressed: () {
                                 ref
                                     .read(procurementOrdersProvider.notifier)
@@ -1110,28 +1175,35 @@ class _ProcurementManagerHubScreenState
                                 foregroundColor: Colors.indigo,
                                 side: const BorderSide(color: Colors.indigo),
                                 padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
                                   vertical: 6,
                                 ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                               ),
-                              icon: const Icon(
-                                Icons.local_shipping_outlined,
-                                size: 14,
-                              ),
-                              label: const Text(
-                                'قيد التجهيز 🟡',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
+                              child: const FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.local_shipping_outlined, size: 14),
+                                    SizedBox(width: 3),
+                                    Text(
+                                      'قيد التجهيز 🟡',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 4),
                           Expanded(
-                            child: OutlinedButton.icon(
+                            child: OutlinedButton(
                               onPressed: () {
                                 _openDecisionSheet(
                                   branchId: ord.branchId,
@@ -1145,18 +1217,28 @@ class _ProcurementManagerHubScreenState
                                 foregroundColor: Colors.red,
                                 side: const BorderSide(color: Colors.red),
                                 padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
                                   vertical: 6,
                                 ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                               ),
-                              icon: const Icon(Icons.close_rounded, size: 14),
-                              label: const Text(
-                                'غير متوفر 🔴',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
+                              child: const FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.close_rounded, size: 14),
+                                    SizedBox(width: 3),
+                                    Text(
+                                      'غير متوفر 🔴',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),

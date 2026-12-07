@@ -172,6 +172,8 @@ class PharmacyNavigationDrawer extends ConsumerWidget {
                               fontSize: 10,
                               fontWeight: FontWeight.bold,
                             ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
                       ],
@@ -330,12 +332,16 @@ class PharmacyNavigationDrawer extends ConsumerWidget {
                               size: 18,
                             ),
                             SizedBox(width: 8),
-                            Text(
-                              'تبديل مسار العمل (بوابة الأنظمة) 🔄',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.primary,
+                            Flexible(
+                              child: Text(
+                                'تبديل مسار العمل (بوابة الأنظمة) 🔄',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.primary,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                               ),
                             ),
                           ],
@@ -366,12 +372,16 @@ class PharmacyNavigationDrawer extends ConsumerWidget {
                             size: 18,
                           ),
                           SizedBox(width: 8),
-                          Text(
-                            'تسجيل الخروج من المنظومة',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.redAccent,
+                          Flexible(
+                            child: Text(
+                              'تسجيل الخروج من المنظومة',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.redAccent,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
                         ],

@@ -368,23 +368,34 @@ class _PharmacyOrdersHubScreenState
                     ),
                   ),
                   child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Row(
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          const Icon(
-                            Icons.storefront_rounded,
-                            size: 18,
-                            color: Color(0xFF0284C7),
+                          const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.storefront_rounded,
+                                size: 18,
+                                color: Color(0xFF0284C7),
+                              ),
+                              SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  'الفرع المعتمد:',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          const Text(
-                            'الفرع المعتمد:',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const Spacer(),
                           Text(
                             branchName,
                             style: const TextStyle(
@@ -396,22 +407,32 @@ class _PharmacyOrdersHubScreenState
                         ],
                       ),
                       const Divider(height: 20),
-                      Row(
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          const Icon(
-                            Icons.router_rounded,
-                            size: 18,
-                            color: Color(0xFF64748B),
+                          const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.router_rounded,
+                                size: 18,
+                                color: Color(0xFF64748B),
+                              ),
+                              SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  'عنوان IP الحالي للجهاز:',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          const Text(
-                            'عنوان IP الحالي للجهاز:',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const Spacer(),
                           Text(
                             currentIp,
                             style: const TextStyle(
@@ -611,9 +632,11 @@ class _PharmacyOrdersHubScreenState
               color: Colors.redAccent,
             ),
             const SizedBox(width: 8),
-            Text(
-              'تسجيل مرتجع للطلب #${ord.orderNumber}',
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+            Expanded(
+              child: Text(
+                'تسجيل مرتجع للطلب #${ord.orderNumber}',
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -756,9 +779,11 @@ class _PharmacyOrdersHubScreenState
               size: 22,
             ),
             const SizedBox(width: 8),
-            Text(
-              'تعديل العربون لطلب #${ord.orderNumber}',
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+            Expanded(
+              child: Text(
+                'تعديل العربون لطلب #${ord.orderNumber}',
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -1010,6 +1035,7 @@ class _PharmacyOrdersHubScreenState
       appBar: AppBar(
         backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,
         elevation: 0.5,
+        titleSpacing: 4,
         title: Row(
           children: [
             Container(
@@ -1024,7 +1050,7 @@ class _PharmacyOrdersHubScreenState
                 size: 20,
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1045,6 +1071,8 @@ class _PharmacyOrdersHubScreenState
                       fontSize: 10.5,
                       color: isDark ? Colors.white54 : const Color(0xFF64748B),
                     ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),
@@ -1054,24 +1082,26 @@ class _PharmacyOrdersHubScreenState
         actions: [
           if (_activeSection == 'customer_orders')
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+              padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 2),
               child: FilledButton.icon(
                 onPressed: () {
                   HapticFeedback.lightImpact();
                   _openNewCustomerOrder();
                 },
-                icon: const Icon(Icons.add_circle_outline_rounded, size: 16),
+                icon: const Icon(Icons.add_circle_outline_rounded, size: 15),
                 label: const Text(
                   'طلب جديد +',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
                 ),
                 style: FilledButton.styleFrom(
                   backgroundColor: AppColors.primary,
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
+                    horizontal: 8,
                     vertical: 0,
                   ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(10),
                   ),
@@ -1082,6 +1112,7 @@ class _PharmacyOrdersHubScreenState
           if (canShowWorkspaceSwitcher)
             IconButton(
               tooltip: 'تبديل مسار العمل / مساحات العمل',
+              visualDensity: VisualDensity.compact,
               icon: Container(
                 padding: const EdgeInsets.all(6),
                 decoration: BoxDecoration(
@@ -1091,13 +1122,14 @@ class _PharmacyOrdersHubScreenState
                 child: const Icon(
                   Icons.swap_horiz_rounded,
                   color: AppColors.primary,
-                  size: 20,
+                  size: 18,
                 ),
               ),
               onPressed: _openWorkspaceSwitcher,
             ),
           IconButton(
             tooltip: 'تحديث البيانات',
+            visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.refresh_rounded),
             onPressed: () {
               HapticFeedback.lightImpact();
@@ -1335,7 +1367,7 @@ class _PharmacyOrdersHubScreenState
   Widget _buildMetricPill(String title, int count, Color color, IconData icon) {
     return Expanded(
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
         decoration: BoxDecoration(
           color: color.withValues(alpha: 0.08),
           borderRadius: BorderRadius.circular(12),
@@ -1344,24 +1376,30 @@ class _PharmacyOrdersHubScreenState
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 16, color: color),
-            const SizedBox(width: 6),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '$count',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                    color: color,
+            Icon(icon, size: 15, color: color),
+            const SizedBox(width: 5),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '$count',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                      color: color,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-                Text(
-                  title,
-                  style: const TextStyle(fontSize: 10, color: Colors.grey),
-                ),
-              ],
+                  Text(
+                    title,
+                    style: const TextStyle(fontSize: 9.5, color: Colors.grey),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -1580,61 +1618,76 @@ class _PharmacyOrdersHubScreenState
                 top: Radius.circular(18),
               ),
             ),
-            child: Row(
-              children: [
-                Text(
-                  '#${ord.orderNumber}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                if (ord.urgency != OutstockUrgency.normal)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: ord.urgency == OutstockUrgency.critical
-                          ? Colors.red.withValues(alpha: 0.15)
-                          : Colors.amber.withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      ord.urgency.label,
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                        color: ord.urgency == OutstockUrgency.critical
-                            ? Colors.red
-                            : Colors.amber.shade900,
+            child: SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        '#${ord.orderNumber}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12.5,
+                        ),
                       ),
-                    ),
+                      if (ord.urgency != OutstockUrgency.normal)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: ord.urgency == OutstockUrgency.critical
+                                ? Colors.red.withValues(alpha: 0.15)
+                                : Colors.amber.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            ord.urgency.label,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: ord.urgency == OutstockUrgency.critical
+                                  ? Colors.red
+                                  : Colors.amber.shade900,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                const Spacer(),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.access_time_rounded,
-                      size: 13,
-                      color: isDark ? Colors.white54 : const Color(0xFF64748B),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      DateFormat('yyyy/MM/dd hh:mm a').format(ord.createdAt),
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: isDark
-                            ? Colors.white70
-                            : const Color(0xFF475569),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.access_time_rounded,
+                        size: 13,
+                        color: isDark ? Colors.white54 : const Color(0xFF64748B),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          DateFormat('yyyy/MM/dd hh:mm a').format(ord.createdAt),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            color: isDark
+                                ? Colors.white70
+                                : const Color(0xFF475569),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
 
@@ -1653,14 +1706,17 @@ class _PharmacyOrdersHubScreenState
                         color: AppColors.primary,
                       ),
                       const SizedBox(width: 6),
-                      Text(
-                        ord.customerName,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13.5,
+                      Expanded(
+                        child: Text(
+                          ord.customerName,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13.5,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      const Spacer(),
                       if (ord.customerPhone.isNotEmpty) ...[
                         InkWell(
                           onTap: () =>
@@ -1717,6 +1773,7 @@ class _PharmacyOrdersHubScreenState
                         ),
                         const SizedBox(width: 6),
                         Expanded(
+                          flex: 3,
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -1738,38 +1795,44 @@ class _PharmacyOrdersHubScreenState
                             ],
                           ),
                         ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: it.status == OutstockItemStatus.available
-                                ? Colors.green.withValues(alpha: 0.12)
-                                : (it.status == OutstockItemStatus.inPreparation
-                                      ? Colors.indigo.withValues(alpha: 0.12)
-                                      : (it.status ==
-                                                OutstockItemStatus.unavailable
-                                            ? Colors.red.withValues(alpha: 0.12)
-                                            : Colors.amber.withValues(
-                                                alpha: 0.12,
-                                              ))),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            it.status.label,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
+                        const SizedBox(width: 6),
+                        Flexible(
+                          flex: 2,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
                               color: it.status == OutstockItemStatus.available
-                                  ? Colors.green
-                                  : (it.status ==
-                                            OutstockItemStatus.inPreparation
-                                        ? Colors.indigo
+                                  ? Colors.green.withValues(alpha: 0.12)
+                                  : (it.status == OutstockItemStatus.inPreparation
+                                        ? Colors.indigo.withValues(alpha: 0.12)
                                         : (it.status ==
                                                   OutstockItemStatus.unavailable
-                                              ? Colors.red
-                                              : Colors.amber.shade900)),
+                                              ? Colors.red.withValues(alpha: 0.12)
+                                              : Colors.amber.withValues(
+                                                  alpha: 0.12,
+                                                ))),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              it.status.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: it.status == OutstockItemStatus.available
+                                    ? Colors.green
+                                    : (it.status ==
+                                              OutstockItemStatus.inPreparation
+                                          ? Colors.indigo
+                                          : (it.status ==
+                                                    OutstockItemStatus.unavailable
+                                                ? Colors.red
+                                                : Colors.amber.shade900)),
+                              ),
                             ),
                           ),
                         ),
@@ -1819,33 +1882,38 @@ class _PharmacyOrdersHubScreenState
                 ],
 
                 // الحسابات المالية (الإجمالي · العربون · المتبقي)
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'الإجمالي: ${ord.totalAmount.toStringAsFixed(1)} ج.م',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      Text(
+                        'الإجمالي: ${ord.totalAmount.toStringAsFixed(1)} ج.م',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
-                    ),
-                    Text(
-                      'العربون: ${ord.depositAmount.toStringAsFixed(1)} ج.م',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Colors.blue,
-                        fontWeight: FontWeight.bold,
+                      Text(
+                        'العربون: ${ord.depositAmount.toStringAsFixed(1)} ج.م',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.blue,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
-                    ),
-                    Text(
-                      'المتبقي: ${ord.remainingAmount.toStringAsFixed(1)} ج.م',
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: Colors.red,
-                        fontWeight: FontWeight.bold,
+                      Text(
+                        'المتبقي: ${ord.remainingAmount.toStringAsFixed(1)} ج.م',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: Colors.red,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 12),
 
