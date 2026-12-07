@@ -146,8 +146,8 @@ class AppUpdateService {
     ),
   );
 
-  // الإصدار الحالي للتطبيق المحمول الموحد (v1.2.85 Build 67)
-  static const int currentVersionCode = 67;
+  // الإصدار الحالي للتطبيق المحمول الموحد (v1.2.85 Build 68)
+  static const int currentVersionCode = 68;
   static const String currentVersionName = '1.2.85';
 
   AppUpdateManifest? _lastManifest;
@@ -373,9 +373,17 @@ class AppUpdateService {
       if (await apkFile.exists()) {
         final len = await apkFile.length();
         if (expectedSize != null && expectedSize > 0) {
-          if (len >= expectedSize * 0.98) {
-            return apkFile;
+          if (len == expectedSize) {
+            final expectedSha = lastManifest?.sha256Checksum.trim() ?? '';
+            if (expectedSha.isEmpty) return apkFile;
+            final digest = await sha256.bind(apkFile.openRead()).first;
+            if (digest.toString().toLowerCase() == expectedSha.toLowerCase()) {
+              return apkFile;
+            }
           }
+          try {
+            await apkFile.delete();
+          } catch (_) {}
         } else if (len > 10 * 1024 * 1024) {
           return apkFile;
         }

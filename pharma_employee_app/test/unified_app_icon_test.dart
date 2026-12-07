@@ -13,6 +13,9 @@ void main() {
         '$resRoot/drawable/ic_stat_pharma.xml',
         '$resRoot/mipmap-anydpi-v26/ic_launcher.xml',
         '$resRoot/mipmap-anydpi-v26/ic_launcher_round.xml',
+        '$resRoot/mipmap-anydpi-v33/ic_launcher.xml',
+        '$resRoot/mipmap-anydpi-v33/ic_launcher_round.xml',
+        '$resRoot/raw/keep.xml',
         for (final density in ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi']) ...[
           '$resRoot/drawable-$density/ic_launcher_foreground.png',
           '$resRoot/mipmap-$density/ic_launcher.png',
@@ -25,6 +28,12 @@ void main() {
         expect(file.existsSync(), isTrue, reason: 'Missing resource: $path');
         expect(file.lengthSync(), greaterThan(0), reason: 'Empty resource: $path');
       }
+
+      // Ensure <monochrome> is scoped to v33+ only so Android 8-12 PackageParser never chokes on v26
+      final v26Icon = File('$resRoot/mipmap-anydpi-v26/ic_launcher.xml').readAsStringSync();
+      expect(v26Icon, isNot(contains('<monochrome')));
+      final v33Icon = File('$resRoot/mipmap-anydpi-v33/ic_launcher.xml').readAsStringSync();
+      expect(v33Icon, contains('<monochrome'));
 
       final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
       expect(manifest, contains('android:icon="@mipmap/ic_launcher"'));

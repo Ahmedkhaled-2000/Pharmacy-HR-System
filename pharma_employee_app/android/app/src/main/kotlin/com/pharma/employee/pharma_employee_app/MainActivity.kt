@@ -119,7 +119,7 @@ class MainActivity : FlutterFragmentActivity() {
                             )
                         )
                     } catch (e: Exception) {
-                        result.success(mapOf("versionName" to "1.2.85", "versionCode" to 67))
+                        result.success(mapOf("versionName" to "1.2.85", "versionCode" to 68))
                     }
                 }
 
