@@ -25,6 +25,7 @@ import 'presentation/screens/dashboard_screen.dart';
 import 'presentation/screens/outstock/pharmacy/pharmacy_orders_hub_screen.dart';
 import 'presentation/screens/outstock/procurement/procurement_manager_hub_screen.dart';
 import 'presentation/screens/workspace/workspace_selection_screen.dart';
+import 'presentation/widgets/video_splash_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -217,8 +218,15 @@ class PharmaEmployeeApp extends ConsumerWidget {
 
 class AppAuthGate extends ConsumerStatefulWidget {
   final bool? initialProvisioned;
+  final bool? showSplash;
+  final SplashVideoDriver Function()? splashDriverFactory;
 
-  const AppAuthGate({super.key, this.initialProvisioned});
+  const AppAuthGate({
+    super.key,
+    this.initialProvisioned,
+    this.showSplash,
+    this.splashDriverFactory,
+  });
 
   @override
   ConsumerState<AppAuthGate> createState() => _AppAuthGateState();
@@ -228,10 +236,12 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
   final SecurityTimeoutScope _provScope = SecurityTimeoutScope();
   late bool _isCheckingProvisioning;
   late bool _isProvisioned;
+  late bool _splashDone;
 
   @override
   void initState() {
     super.initState();
+    _splashDone = !(widget.showSplash ?? (widget.initialProvisioned == null));
     if (widget.initialProvisioned != null) {
       _isProvisioned = widget.initialProvisioned!;
       _isCheckingProvisioning = false;
@@ -263,10 +273,30 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
   @override
   Widget build(BuildContext context) {
     final authState = ref.watch(authProvider);
+    final isBootReady = !_isCheckingProvisioning && !authState.isCheckingSession;
 
-    if (_isCheckingProvisioning || authState.isCheckingSession) {
+    if (!_splashDone) {
+      return AnimatedSwitcher(
+        duration: const Duration(milliseconds: 380),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeIn,
+        child: VideoSplashScreen(
+          key: const ValueKey('video_splash'),
+          isBootReady: isBootReady,
+          driverFactory: widget.splashDriverFactory,
+          onCompletedOrSkipped: () {
+            if (mounted) {
+              setState(() => _splashDone = true);
+            }
+          },
+        ),
+      );
+    }
+
+    late final Widget targetScreen;
+    if (!isBootReady) {
       final isDark = Theme.of(context).brightness == Brightness.dark;
-      return Scaffold(
+      targetScreen = Scaffold(
         backgroundColor: isDark
             ? AppColors.darkBackground
             : const Color(0xFFF8FAFC),
@@ -300,67 +330,65 @@ class _AppAuthGateState extends ConsumerState<AppAuthGate> {
                   child: Image.asset(
                     'assets/images/app_logo.png',
                     fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) => const Icon(
+                      Icons.local_pharmacy_rounded,
+                      color: AppColors.primary,
+                      size: 38,
+                    ),
                   ),
                 ),
               ),
               const SizedBox(height: 24),
-              const CircularProgressIndicator(color: AppColors.primary),
-              const SizedBox(height: 16),
-              Text(
-                'جارٍ فتح بوابة الموظف الذكية...',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                  color: isDark ? Colors.white70 : const Color(0xFF64748B),
-                ),
-              ),
+              const SplashMotionDots(),
             ],
           ),
         ),
       );
-    }
-
-    // 📱 إذا لم يتم تهيئة وربط الجهاز بالمؤسسة، يظهر فحص QR أو كود الربط لمرة واحدة فقط
-    if (!_isProvisioned) {
-      return DeviceProvisioningScreen(
+    } else if (!_isProvisioned) {
+      // 📱 إذا لم يتم تهيئة وربط الجهاز بالمؤسسة، يظهر فحص QR أو كود الربط لمرة واحدة فقط
+      targetScreen = DeviceProvisioningScreen(
         onProvisioned: () {
           setState(() {
             _isProvisioned = true;
           });
         },
       );
-    }
-
-    if (authState.isAuthenticated && authState.user != null) {
+    } else if (authState.isAuthenticated && authState.user != null) {
       final user = authState.user!;
       final workspaceState = ref.watch(outstockWorkspaceProvider);
 
       // 1. الدخول المباشر فقط لحسابات فروع الصيدليات بنظام OutStock وأجهزة POS Terminals الحصرية (غير الموظفين)
       if (user.isDirectBranchTerminal) {
-        return const PharmacyOrdersHubScreen();
-      }
-
-      // 2. إذا كان لدى المستخدم مساحات عمل متعددة ولم يختر بعد، نعرض بوابة الاختيار
-      if (workspaceState.hasMultipleWorkspaces &&
+        targetScreen = const PharmacyOrdersHubScreen();
+      } else if (workspaceState.hasMultipleWorkspaces &&
           !workspaceState.hasUserExplicitlyChosenWorkspace) {
-        return const WorkspaceSelectionScreen();
+        // 2. إذا كان لدى المستخدم مساحات عمل متعددة ولم يختر بعد، نعرض بوابة الاختيار
+        targetScreen = const WorkspaceSelectionScreen();
+      } else {
+        // 3. التوجيه لمساحة العمل النشطة بعد الاختيار أو عند وجود مسار عمل فردي
+        final activeWsId = workspaceState.currentWorkspace?.id;
+        if (activeWsId == 'procurement_hub' || activeWsId == 'cosmetics_hub') {
+          targetScreen = const ProcurementManagerHubScreen();
+        } else if (activeWsId == 'pharmacy_hub') {
+          targetScreen = const PharmacyOrdersHubScreen();
+        } else {
+          // 4. التوجيه الافتراضي لبوابة الموظف الشخصية
+          targetScreen = DashboardScreen(user: user);
+        }
       }
-
-      // 3. التوجيه لمساحة العمل النشطة بعد الاختيار أو عند وجود مسار عمل فردي
-      final activeWsId = workspaceState.currentWorkspace?.id;
-      if (activeWsId == 'procurement_hub' || activeWsId == 'cosmetics_hub') {
-        return const ProcurementManagerHubScreen();
-      } else if (activeWsId == 'pharmacy_hub') {
-        return const PharmacyOrdersHubScreen();
-      } else if (activeWsId == 'hr_portal') {
-        return DashboardScreen(user: user);
-      }
-
-      // 4. التوجيه الافتراضي لبوابة الموظف الشخصية
-      return DashboardScreen(user: user);
+    } else {
+      // الدخول مباشرة لشاشة تسجيل الدخول عند فتح التطبيق أول مرة أو عدم وجود جلسة
+      targetScreen = const LoginScreen();
     }
 
-    // الدخول مباشرة لشاشة تسجيل الدخول عند فتح التطبيق أول مرة أو عدم وجود جلسة
-    return const LoginScreen();
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 380),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeIn,
+      child: KeyedSubtree(
+        key: const ValueKey('app_gate_content'),
+        child: targetScreen,
+      ),
+    );
   }
 }
