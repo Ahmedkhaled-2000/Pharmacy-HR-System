@@ -3,11 +3,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/services/app_haptic_service.dart';
 import '../../../core/services/device_provisioning_service.dart';
+import '../../../core/services/security_service.dart';
+import '../../../data/repositories/auth_repository.dart';
 import '../../../main.dart';
 import '../../providers/auth_provider.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
-  const LoginScreen({super.key});
+  final ProvisionedCompanyInfo? initialProvisionedCompany;
+
+  const LoginScreen({
+    super.key,
+    this.initialProvisionedCompany,
+  });
 
   @override
   ConsumerState<LoginScreen> createState() => _LoginScreenState();
@@ -16,6 +23,7 @@ class LoginScreen extends ConsumerStatefulWidget {
 class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _codeController = TextEditingController();
   final _passwordController = TextEditingController();
+  final SecurityTimeoutScope _loadScope = SecurityTimeoutScope();
   bool _obscurePassword = true;
   String? _localError;
   ProvisionedCompanyInfo? _provisionedCompany;
@@ -23,26 +31,37 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   @override
   void initState() {
     super.initState();
+    _provisionedCompany = widget.initialProvisionedCompany;
     _loadProvisionedCompany();
   }
 
   Future<void> _loadProvisionedCompany() async {
-    final comp = await DeviceProvisioningService.instance.getProvisionedCompany();
-    if (mounted) {
-      setState(() => _provisionedCompany = comp);
-    }
+    try {
+      final comp = await SecurityService.instance.runWithScopeTimeout<ProvisionedCompanyInfo?>(
+        action: () => DeviceProvisioningService.instance.getProvisionedCompany(
+          scope: _loadScope,
+        ),
+        timeout: const Duration(milliseconds: 1200),
+        onTimeout: () => _provisionedCompany,
+        scope: _loadScope,
+      );
+      if (mounted && !_loadScope.isCancelled && comp != null) {
+        setState(() => _provisionedCompany = comp);
+      }
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _loadScope.cancel();
     _codeController.dispose();
     _passwordController.dispose();
     super.dispose();
   }
 
   Future<void> _submitLogin() async {
-    final code = _codeController.text.trim();
-    final pass = _passwordController.text.trim();
+    final code = AuthRepository.toStdDigits(_codeController.text.trim());
+    final pass = AuthRepository.toStdDigits(_passwordController.text.trim());
 
     if (code.isEmpty || pass.isEmpty) {
       AppHapticService.warning();
@@ -173,6 +192,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                       child: Image.asset(
                         'assets/images/app_logo.png',
                         fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => const Icon(
+                          Icons.local_pharmacy_rounded,
+                          color: AppColors.primary,
+                          size: 44,
+                        ),
                       ),
                     ),
                   ),
@@ -216,12 +240,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         children: [
                           const Icon(Icons.business_rounded, size: 16, color: Color(0xFF059669)),
                           const SizedBox(width: 6),
-                          Text(
-                            _provisionedCompany!.name,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.bold,
-                              color: isDark ? Colors.white : const Color(0xFF065F46),
+                          Flexible(
+                            child: Text(
+                              _provisionedCompany!.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.bold,
+                                color: isDark ? Colors.white : const Color(0xFF065F46),
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -297,79 +325,91 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         ],
 
                         // كود الموظف
-                        Text(
-                          'كود الموظف / يوزر الصيدلية / إدارة المشتريات',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: isDark ? Colors.white70 : const Color(0xFF334155),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        TextField(
-                          controller: _codeController,
-                          keyboardType: TextInputType.text,
-                          style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
-                          decoration: InputDecoration(
-                            hintText: 'كود الموظف، هاتف، أو يوزر الصيدلية المباشر',
-                            prefixIcon: const Icon(Icons.badge_outlined, color: AppColors.primary, size: 20),
-                            filled: true,
-                            fillColor: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: const BorderSide(color: AppColors.primary, width: 1.5),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 18),
-
-                        // كلمة المرور
-                        Text(
-                          'كلمة المرور',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: isDark ? Colors.white70 : const Color(0xFF334155),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        TextField(
-                          controller: _passwordController,
-                          obscureText: _obscurePassword,
-                          style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
-                          decoration: InputDecoration(
-                            hintText: '••••••••',
-                            prefixIcon: const Icon(Icons.lock_outline, color: AppColors.primary, size: 20),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                _obscurePassword ? Icons.visibility_off : Icons.visibility,
-                                color: isDark ? Colors.grey : const Color(0xFF94A3B8),
-                                size: 18,
+                        AutofillGroup(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'كود الموظف / يوزر الصيدلية / إدارة المشتريات',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: isDark ? Colors.white70 : const Color(0xFF334155),
+                                ),
                               ),
-                              onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
-                            ),
-                            filled: true,
-                            fillColor: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: const BorderSide(color: AppColors.primary, width: 1.5),
-                            ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _codeController,
+                                keyboardType: TextInputType.text,
+                                textInputAction: TextInputAction.next,
+                                autofillHints: const [AutofillHints.username],
+                                style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
+                                decoration: InputDecoration(
+                                  hintText: 'كود الموظف، هاتف، أو يوزر الصيدلية المباشر',
+                                  prefixIcon: const Icon(Icons.badge_outlined, color: AppColors.primary, size: 20),
+                                  filled: true,
+                                  fillColor: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                                  ),
+                                  enabledBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                                  ),
+                                  focusedBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: const BorderSide(color: AppColors.primary, width: 1.5),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+
+                              // كلمة المرور
+                              Text(
+                                'كلمة المرور',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: isDark ? Colors.white70 : const Color(0xFF334155),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _passwordController,
+                                obscureText: _obscurePassword,
+                                textInputAction: TextInputAction.done,
+                                autofillHints: const [AutofillHints.password],
+                                onSubmitted: (_) => _submitLogin(),
+                                style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
+                                decoration: InputDecoration(
+                                  hintText: '••••••••',
+                                  prefixIcon: const Icon(Icons.lock_outline, color: AppColors.primary, size: 20),
+                                  suffixIcon: IconButton(
+                                    icon: Icon(
+                                      _obscurePassword ? Icons.visibility_off : Icons.visibility,
+                                      color: isDark ? Colors.grey : const Color(0xFF94A3B8),
+                                      size: 18,
+                                    ),
+                                    onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                                  ),
+                                  filled: true,
+                                  fillColor: isDark ? Colors.black.withValues(alpha: 0.25) : const Color(0xFFF8FAFC),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                                  ),
+                                  enabledBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: BorderSide(color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0)),
+                                  ),
+                                  focusedBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: const BorderSide(color: AppColors.primary, width: 1.5),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                         const SizedBox(height: 24),

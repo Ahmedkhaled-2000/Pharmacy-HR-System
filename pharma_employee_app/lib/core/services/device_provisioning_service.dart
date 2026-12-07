@@ -81,10 +81,11 @@ class DeviceProvisioningService {
   static const String keyPoliciesJson = 'provisioned_policies_json';
 
   /// فحص هل تم تهيئة وربط الجهاز بمؤسسة مسبقاً
-  Future<bool> isProvisioned() async {
+  Future<bool> isProvisioned({SecurityTimeoutScope? scope}) async {
     try {
-      final val = await _securityService.read(keyIsProvisioned);
-      final compId = await _securityService.read(keyCompanyId);
+      final val = await _securityService.read(keyIsProvisioned, scope: scope);
+      if (scope?.isCancelled == true) return false;
+      final compId = await _securityService.read(keyCompanyId, scope: scope);
       return val == 'true' && compId != null && compId.isNotEmpty;
     } catch (e) {
       debugPrint('⚠️ [DeviceProvisioningService] خطأ فحص حالة التهيئة: $e');
@@ -115,19 +116,21 @@ class DeviceProvisioningService {
   }
 
   /// استرجاع بيانات المؤسسة المربوطة بالجهاز
-  Future<ProvisionedCompanyInfo?> getProvisionedCompany() async {
+  Future<ProvisionedCompanyInfo?> getProvisionedCompany({
+    SecurityTimeoutScope? scope,
+  }) async {
     try {
-      final isProv = await isProvisioned();
-      if (!isProv) return null;
+      final isProv = await isProvisioned(scope: scope);
+      if (!isProv || scope?.isCancelled == true) return null;
 
-      final id = await _securityService.read(keyCompanyId) ?? '';
-      final code = await _securityService.read(keyCompanyCode) ?? '';
-      final name = await _securityService.read(keyCompanyName) ?? '';
-      final subdomain = await _securityService.read(keyCompanySubdomain);
+      final id = await _securityService.read(keyCompanyId, scope: scope) ?? '';
+      final code = await _securityService.read(keyCompanyCode, scope: scope) ?? '';
+      final name = await _securityService.read(keyCompanyName, scope: scope) ?? '';
+      final subdomain = await _securityService.read(keyCompanySubdomain, scope: scope);
       final brandColor =
-          await _securityService.read(keyBrandColor) ?? '#0d9488';
-      final apiBaseUrl = await _securityService.read(keyApiBaseUrl);
-      final rawPolicies = await _securityService.read(keyPoliciesJson);
+          await _securityService.read(keyBrandColor, scope: scope) ?? '#0d9488';
+      final apiBaseUrl = await _securityService.read(keyApiBaseUrl, scope: scope);
+      final rawPolicies = await _securityService.read(keyPoliciesJson, scope: scope);
 
       Map<String, dynamic>? policies;
       if (rawPolicies != null && rawPolicies.isNotEmpty) {
