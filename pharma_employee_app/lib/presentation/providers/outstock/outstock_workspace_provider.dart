@@ -47,21 +47,38 @@ class OutstockWorkspaceState {
 class OutstockWorkspaceNotifier extends Notifier<OutstockWorkspaceState> {
   static const String _keyLastWorkspaceId =
       'outstock_last_selected_workspace_id';
+  String? _lastUserKey;
 
   @override
   OutstockWorkspaceState build() {
     final authState = ref.watch(authProvider);
     final user = authState.user;
-    if (user == null) return const OutstockWorkspaceState();
+    if (user == null) {
+      _lastUserKey = null;
+      return const OutstockWorkspaceState();
+    }
+
+    final currentUserKey = '${user.id}:${user.code}';
+    final sameUser = _lastUserKey == currentUserKey;
+    _lastUserKey = currentUserKey;
 
     final workspaces = _resolveWorkspacesForUser(user);
-    final initial = workspaces.length == 1 ? workspaces.first : null;
+    final prevState = stateOrNull;
+    final prevWs = sameUser ? prevState?.currentWorkspace : null;
+    final preserved = prevWs != null
+        ? workspaces.where((w) => w.id == prevWs.id).firstOrNull
+        : null;
+    final initial =
+        preserved ?? (workspaces.length == 1 ? workspaces.first : null);
+    final chosen = preserved != null
+        ? (prevState?.hasUserExplicitlyChosenWorkspace ?? true)
+        : (workspaces.length == 1);
 
     return OutstockWorkspaceState(
       availableWorkspaces: workspaces,
       currentWorkspace: initial,
       hasMultipleWorkspaces: workspaces.length > 1,
-      hasUserExplicitlyChosenWorkspace: workspaces.length == 1,
+      hasUserExplicitlyChosenWorkspace: chosen,
     );
   }
 

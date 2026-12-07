@@ -29,12 +29,8 @@ class EnterpriseDrawer extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final workspaceState = ref.watch(outstockWorkspaceProvider);
-    final u = user.unifiedAccess;
-    final bool isCustomUnifiedEnabled =
-        u != null &&
-        (u['isEnabled'] == true || u['isEnabled']?.toString() == 'true');
     final bool canShowWorkspaceSwitcher =
-        isCustomUnifiedEnabled && workspaceState.availableWorkspaces.length > 1;
+        user.canSwitchWorkspace && workspaceState.hasMultipleWorkspaces;
 
     return Drawer(
       backgroundColor:

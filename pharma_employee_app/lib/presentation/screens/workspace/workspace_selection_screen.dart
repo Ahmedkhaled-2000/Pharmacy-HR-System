@@ -193,12 +193,16 @@ class WorkspaceSelectionScreen extends ConsumerWidget {
                                   color: AppColors.primary,
                                 ),
                                 SizedBox(width: 6),
-                                Text(
-                                  'المستخدم الموحد · Unified Access Hub',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: AppColors.primary,
+                                Flexible(
+                                  child: Text(
+                                    'المستخدم الموحد · Unified Access Hub',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: AppColors.primary,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -315,18 +319,19 @@ class WorkspaceSelectionScreen extends ConsumerWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 4,
                     children: [
-                      Expanded(
-                        child: Text(
-                          ws.title,
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.bold,
-                            color: isDark
-                                ? Colors.white
-                                : const Color(0xFF0F172A),
-                          ),
+                      Text(
+                        ws.title,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                          color: isDark
+                              ? Colors.white
+                              : const Color(0xFF0F172A),
                         ),
                       ),
                       Container(
@@ -342,6 +347,8 @@ class WorkspaceSelectionScreen extends ConsumerWidget {
                         ),
                         child: Text(
                           ws.badge,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 10.5,
                             fontWeight: FontWeight.bold,
@@ -376,6 +383,17 @@ class WorkspaceSelectionScreen extends ConsumerWidget {
   }
 
   void _navigateToWorkspace(BuildContext context, OutstockWorkspaceModel ws) {
+    if (isStandaloneModal) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      return;
+    }
+
+    // If AppAuthGate is at the root, selectWorkspace() already updates AppAuthGate reactively
+    // so the active workspace switches immediately while keeping reactive revocation alive.
+    if (context.findAncestorWidgetOfExactType<AppAuthGate>() != null) {
+      return;
+    }
+
     Widget targetScreen;
 
     switch (ws.id) {

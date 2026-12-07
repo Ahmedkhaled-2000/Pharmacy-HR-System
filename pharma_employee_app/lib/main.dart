@@ -13,6 +13,7 @@ import 'core/services/network_connectivity_service.dart';
 import 'core/services/offline_sync_engine.dart';
 import 'core/services/outstock_offline_sync_service.dart';
 import 'core/services/outstock_realtime_service.dart';
+import 'core/services/security_service.dart';
 import 'core/services/shift_persistence_service.dart';
 import 'core/theme/app_theme.dart';
 import 'core/theme/theme_provider.dart';
@@ -215,25 +216,43 @@ class PharmaEmployeeApp extends ConsumerWidget {
 }
 
 class AppAuthGate extends ConsumerStatefulWidget {
-  const AppAuthGate({super.key});
+  final bool? initialProvisioned;
+
+  const AppAuthGate({super.key, this.initialProvisioned});
 
   @override
   ConsumerState<AppAuthGate> createState() => _AppAuthGateState();
 }
 
 class _AppAuthGateState extends ConsumerState<AppAuthGate> {
-  bool _isCheckingProvisioning = true;
-  bool _isProvisioned = false;
+  final SecurityTimeoutScope _provScope = SecurityTimeoutScope();
+  late bool _isCheckingProvisioning;
+  late bool _isProvisioned;
 
   @override
   void initState() {
     super.initState();
-    _checkProvisioningStatus();
+    if (widget.initialProvisioned != null) {
+      _isProvisioned = widget.initialProvisioned!;
+      _isCheckingProvisioning = false;
+    } else {
+      _isProvisioned = false;
+      _isCheckingProvisioning = true;
+      _checkProvisioningStatus();
+    }
+  }
+
+  @override
+  void dispose() {
+    _provScope.cancel();
+    super.dispose();
   }
 
   Future<void> _checkProvisioningStatus() async {
-    final isProv = await DeviceProvisioningService.instance.isProvisioned();
-    if (mounted) {
+    final isProv = await DeviceProvisioningService.instance.isProvisioned(
+      scope: _provScope,
+    );
+    if (mounted && !_provScope.isCancelled) {
       setState(() {
         _isProvisioned = isProv;
         _isCheckingProvisioning = false;
