@@ -1,7 +1,6 @@
 import 'dart:io';
-import 'dart:typed_data';
 
-import 'package:intl/intl.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -14,10 +13,87 @@ import 'app_notification_service.dart';
 import 'payroll_calculation_service.dart';
 import 'period_cycle_service.dart';
 
+class _CairoPdfFonts {
+  final pw.Font regular;
+  final pw.Font bold;
+  const _CairoPdfFonts(this.regular, this.bold);
+}
+
 class AttendancePdfService {
-  /// 🏛️ توليد كشف مرتب وبصمات رسمي A4 أفقي في ورقة واحدة (Single-page A4 Landscape)
-  /// يتضمن: جداول البصمات، جدول البدلات والمكافآت، جدول الخصومات والجزاءات والغيابات، جدول السلف، والملخص المالي والتوقيعات
-  static Future<Uint8List> generateAttendancePdf({
+  static _CairoPdfFonts? _cachedFonts;
+
+  static bool lastUsedBundledCairo = false;
+
+  static Future<_CairoPdfFonts> _loadBundledCairoFonts() async {
+    if (_cachedFonts != null) return _cachedFonts!;
+    try {
+      final regData = await rootBundle.load('assets/fonts/Cairo-Regular.ttf');
+      final boldData = await rootBundle.load('assets/fonts/Cairo-Bold.ttf');
+      final regFont = pw.Font.ttf(regData);
+      final boldFont = pw.Font.ttf(boldData);
+      _cachedFonts = _CairoPdfFonts(regFont, boldFont);
+      lastUsedBundledCairo = true;
+      return _cachedFonts!;
+    } catch (_) {
+      try {
+        final regFile = File('assets/fonts/Cairo-Regular.ttf');
+        final boldFile = File('assets/fonts/Cairo-Bold.ttf');
+        if (await regFile.exists() && await boldFile.exists()) {
+          final regBytes = await regFile.readAsBytes();
+          final boldBytes = await boldFile.readAsBytes();
+          final regFont = pw.Font.ttf(ByteData.sublistView(regBytes));
+          final boldFont = pw.Font.ttf(ByteData.sublistView(boldBytes));
+          _cachedFonts = _CairoPdfFonts(regFont, boldFont);
+          lastUsedBundledCairo = true;
+          return _cachedFonts!;
+        }
+      } catch (_) {}
+      lastUsedBundledCairo = false;
+      return _CairoPdfFonts(pw.Font.helvetica(), pw.Font.helveticaBold());
+    }
+  }
+
+  static const PdfColor _tealPrimary = PdfColor.fromInt(0xFF0F766E);
+  static const PdfColor _tealDark = PdfColor.fromInt(0xFF0D5B54);
+  static const PdfColor _tealLight = PdfColor.fromInt(0xFFF0FDFA);
+  static const PdfColor _tealBorder = PdfColor.fromInt(0xFF99F6E4);
+  static const PdfColor _slateText = PdfColor.fromInt(0xFF0F172A);
+  static const PdfColor _mutedText = PdfColor.fromInt(0xFF475569);
+  static const PdfColor _borderLight = PdfColor.fromInt(0xFFCBD5E1);
+  static const PdfColor _surfaceLight = PdfColor.fromInt(0xFFF8FAFC);
+  static const PdfColor _redAccent = PdfColor.fromInt(0xFFDC2626);
+  static const PdfColor _redBg = PdfColor.fromInt(0xFFFEF2F2);
+  static const PdfColor _amberAccent = PdfColor.fromInt(0xFFD97706);
+  static const PdfColor _amberBg = PdfColor.fromInt(0xFFFFFBEB);
+
+  static String _fmtDateTime(DateTime dt) {
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final h24 = dt.hour;
+    final period = h24 >= 12 ? 'م' : 'ص';
+    final h12 = (h24 % 12 == 0 ? 12 : h24 % 12).toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    return '$d-$m-$y  $h12:$min $period';
+  }
+
+  static String _weekdayAr(String dateStr) {
+    final dt = DateTime.tryParse(dateStr.split('T').first);
+    if (dt == null) return dateStr;
+    const names = [
+      'الاثنين',
+      'الثلاثاء',
+      'الأربعاء',
+      'الخميس',
+      'الجمعة',
+      'السبت',
+      'الأحد',
+    ];
+    return '${names[dt.weekday - 1]} $dateStr';
+  }
+
+  /// 🏛️ كشف المرتب والبصمات الرسمي (A4 عمودي مطابق 100% لكشف الإدارة العليا بالموقع)
+  static Future<Uint8List> generateOfficialPayslipPdf({
     required UserModel user,
     required List<AttendanceRecord> records,
     required SalarySlipModel salarySlip,
@@ -26,19 +102,16 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? loans,
     List<Map<String, dynamic>>? penalties,
     List<Map<String, dynamic>>? adjustments,
+    List<Map<String, dynamic>>? secondments,
+    List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
   }) async {
+    final fonts = await _loadBundledCairoFonts();
     final pdf = pw.Document();
 
-    // تحميل خط القاهرة العربي المعتمد رسمياً للطباعة الاحترافية
-    final cairoRegular = await PdfGoogleFonts.cairoRegular();
-    final cairoBold = await PdfGoogleFonts.cairoBold();
-
-    final nowStr = DateFormat('d MMMM yyyy - hh:mm a', 'ar_EG').format(DateTime.now());
     final cycleRange = PeriodCycleService.getCycleDateRange(month, orgSettings);
-    final periodStr = 'الفترة: من ${cycleRange.startDateStr} إلى ${cycleRange.endDateStr}';
+    final nowStr = _fmtDateTime(DateTime.now());
 
-    // احتساب الرواتب والمستحقات بالمحرك الموحد المعتمد
     final calc = PayrollCalculationService.computePayroll(
       user: user,
       records: records,
@@ -46,9 +119,11 @@ class AttendancePdfService {
       loans: loans,
       penalties: penalties,
       adjustments: adjustments,
+      targetMonth: month,
+      orgSettings: orgSettings,
+      absenceRecords: absenceRecords,
     );
 
-    // تجميع السجلات حسب الفرع
     final Map<String, List<AttendanceRecord>> branchRecordsMap = {};
     for (final r in records) {
       final bId = r.branchId.isNotEmpty ? r.branchId : (user.branchId ?? 'main');
@@ -59,873 +134,780 @@ class AttendancePdfService {
         ? calc.branchRates.map((b) => b.branchName).join(' + ')
         : (user.branchName ?? 'الفرع المعتمد');
 
-    // تجهيز قائمة البدلات والمكافآت للعرض في جدول البدلات
-    final allowanceRows = <Map<String, String>>[];
-    if (user.managementAllowance > 0) {
-      allowanceRows.add({
-        'title': 'بدل إدارة وإشراف',
-        'type': 'بدل شهري ثابت',
-        'amount': '${user.managementAllowance.toStringAsFixed(2)} ج.م',
-      });
-    }
-    if (user.transportAllowance > 0) {
-      allowanceRows.add({
-        'title': 'بدل انتقال ومواصلات',
-        'type': 'بدل شهري ثابت',
-        'amount': '${user.transportAllowance.toStringAsFixed(2)} ج.م',
-      });
-    }
-    if (user.fixedAllowances > 0) {
-      allowanceRows.add({
-        'title': 'بدلات وظيفية ثابتة',
-        'type': 'بدل ثابت',
-        'amount': '${user.fixedAllowances.toStringAsFixed(2)} ج.م',
-      });
-    }
-    if (user.extraAllowance > 0) {
-      allowanceRows.add({
-        'title': user.extraAllowanceTitle?.isNotEmpty == true ? user.extraAllowanceTitle! : 'بدل إضافي خاص',
-        'type': 'بدل خاص',
-        'amount': '${user.extraAllowance.toStringAsFixed(2)} ج.م',
-      });
-    }
-    if (adjustments != null) {
-      for (final a in adjustments) {
-        final type = (a['type'] ?? '').toString().toLowerCase();
-        if (type == 'bonus' || type == 'reward' || type == 'allowance' || type == 'incentive') {
-          final amt = double.tryParse(a['amount']?.toString() ?? '0') ?? 0.0;
-          if (amt > 0) {
-            allowanceRows.add({
-              'title': a['title']?.toString() ?? a['reason']?.toString() ?? 'مكافأة تميز وإنتاجية',
-              'type': 'مكافأة معتمدة',
-              'amount': '+${amt.toStringAsFixed(2)} ج.م',
-            });
-          }
-        }
+    final normalizedPenalties = penalties != null
+        ? PayrollCalculationService.deduplicateAndNormalizePenalties(
+            penalties,
+            financialOnly: true,
+          )
+        : const <Map<String, dynamic>>[];
+    final cleanAdjustments = adjustments != null
+        ? PayrollCalculationService.deduplicateAdjustments(adjustments)
+        : const <Map<String, dynamic>>[];
+
+    final lateIncidentsList = <Map<String, dynamic>>[];
+    final adminPenaltiesList = <Map<String, dynamic>>[];
+    for (final p in normalizedPenalties) {
+      final cat = p['categoryType']?.toString().toLowerCase() ?? '';
+      if (cat == 'lateness' ||
+          p['lateMinutes'] != null ||
+          p['deductionMinutes'] != null) {
+        lateIncidentsList.add(p);
+      } else {
+        adminPenaltiesList.add(p);
       }
     }
+    final totalLateDedMins = lateIncidentsList.fold<int>(
+      0,
+      (sum, li) =>
+          sum +
+          (int.tryParse(li['deductionMinutes']?.toString() ?? '0') ?? 0),
+    );
 
-    // تجهيز قائمة الجزاءات والخصومات للعرض في جدول الخصومات
-    final penaltyRows = <Map<String, String>>[];
-    if (penalties != null && penalties.isNotEmpty) {
-      for (final p in penalties) {
-        final amt = double.tryParse(
-              p['amount']?.toString() ??
-                  p['penaltyAmount']?.toString() ??
-                  p['financialAmount']?.toString() ??
-                  '0',
-            ) ??
-            0.0;
-        final dateStr = (p['date'] ?? p['createdAt'] ?? '').toString().split('T')[0];
-        final reason = p['reason'] ?? p['penaltyTitle'] ?? p['violationName'] ?? 'جزاء إداري';
-        if (amt > 0) {
-          penaltyRows.add({
-            'title': reason.toString(),
-            'date': dateStr,
-            'amount': '-${amt.toStringAsFixed(2)} ج.م',
-          });
-        }
-      }
+    final restDayRecords =
+        records.where((r) => r.status == AttendanceStatus.dayOff).toList();
+    final workRecordsByBranch = <String, List<AttendanceRecord>>{};
+    for (final entry in branchRecordsMap.entries) {
+      workRecordsByBranch[entry.key] =
+          entry.value.where((r) => r.status != AttendanceStatus.dayOff).toList();
     }
 
-    // صفحة واحدة A4 أفقي (Single Page Guard)
+    final double effectiveBase = calc.totalBaseEarnings > 0
+        ? calc.totalBaseEarnings
+        : salarySlip.baseSalary;
+    final double effectiveOvertime = calc.totalOvertimeEarnings > 0
+        ? calc.totalOvertimeEarnings
+        : salarySlip.overtimeEarnings;
+    final double effectiveAllowances =
+        (calc.totalAllowances + calc.totalBonuses) > 0
+            ? (calc.totalAllowances + calc.totalBonuses)
+            : salarySlip.allowances;
+    final double effectivePenalties =
+        calc.totalPenalties > 0 ? calc.totalPenalties : salarySlip.penalties;
+    final double effectiveAdvances =
+        calc.totalAdvances > 0 ? calc.totalAdvances : salarySlip.advances;
+    final double effectiveGross = double.parse(
+      (effectiveBase + effectiveOvertime + effectiveAllowances).toStringAsFixed(2),
+    );
+    final double effectiveNet = salarySlip.netSalary != 0 && records.isEmpty
+        ? salarySlip.netSalary
+        : double.parse(
+            (effectiveGross - effectivePenalties - effectiveAdvances)
+                .toStringAsFixed(2),
+          );
+
+    pw.TextStyle tReg(double size, {PdfColor color = _slateText}) =>
+        pw.TextStyle(font: fonts.regular, fontSize: size, color: color);
+    pw.TextStyle tBold(double size, {PdfColor color = _slateText}) =>
+        pw.TextStyle(font: fonts.bold, fontSize: size, color: color);
+
+    pw.Widget cellText(
+      String text, {
+      double size = 7.8,
+      bool bold = false,
+      PdfColor color = _slateText,
+      pw.TextAlign align = pw.TextAlign.center,
+    }) {
+      return pw.Padding(
+        padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3.5),
+        child: pw.Text(
+          text,
+          textAlign: align,
+          style: bold
+              ? pw.TextStyle(font: fonts.bold, fontSize: size, color: color)
+              : pw.TextStyle(font: fonts.regular, fontSize: size, color: color),
+        ),
+      );
+    }
+
     pdf.addPage(
-      pw.Page(
-        pageFormat: PdfPageFormat.a4.landscape,
-        margin: const pw.EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        theme: pw.ThemeData.withFont(base: cairoRegular, bold: cairoBold),
-        build: (pw.Context context) {
-          return pw.Directionality(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+        theme: pw.ThemeData.withFont(base: fonts.regular, bold: fonts.bold),
+        header: (context) => context.pageNumber == 1
+            ? pw.SizedBox()
+            : pw.Padding(
+                padding: const pw.EdgeInsets.only(bottom: 6),
+                child: pw.Directionality(
+                  textDirection: pw.TextDirection.rtl,
+                  child: pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'تابع كشف مرتب وبصمات: ${user.name} (${user.code})',
+                        style: tBold(8, color: _tealPrimary),
+                      ),
+                      pw.Text(
+                        'صفحة ${context.pageNumber} من ${context.pagesCount}',
+                        style: tReg(7.5, color: _mutedText),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+        build: (context) => [
+          pw.Directionality(
             textDirection: pw.TextDirection.rtl,
             child: pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.stretch,
               children: [
-                // 1. 🏢 الترويسة الرسمية العليا لكشف الإدارة
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  crossAxisAlignment: pw.CrossAxisAlignment.center,
-                  children: [
-                    // يمين: اسم المنظومة وإدارة الصيدليات
-                    pw.Column(
-                      crossAxisAlignment: pw.CrossAxisAlignment.start,
-                      children: [
-                        pw.Text(
-                          'نظام إدارة الصيدليات',
-                          style: pw.TextStyle(
-                            fontSize: 13,
-                            fontWeight: pw.FontWeight.bold,
-                            color: PdfColors.teal900,
-                          ),
-                        ),
-                        pw.Text(
-                          'د. سيف مقرب - المدير العام للصيدليات',
-                          style: const pw.TextStyle(
-                            fontSize: 8.5,
-                            color: PdfColors.teal800,
-                          ),
-                        ),
-                      ],
+                // 1. الترويسة الرسمية المطابقة للإدارة العليا
+                pw.Container(
+                  padding: const pw.EdgeInsets.only(bottom: 8),
+                  decoration: const pw.BoxDecoration(
+                    border: pw.Border(
+                      bottom: pw.BorderSide(color: _tealPrimary, width: 2.2),
                     ),
-
-                    // وسط: شارة كشف المرتب والفترة
-                    pw.Container(
-                      padding: const pw.EdgeInsets.symmetric(horizontal: 18, vertical: 4),
-                      decoration: pw.BoxDecoration(
-                        border: pw.Border.all(color: PdfColors.teal700, width: 1.2),
-                        borderRadius: const pw.BorderRadius.all(pw.Radius.circular(8)),
-                        color: PdfColors.teal50,
-                      ),
-                      child: pw.Column(
+                  ),
+                  child: pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: pw.CrossAxisAlignment.center,
+                    children: [
+                      pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.start,
                         children: [
+                          pw.Text('نظام إدارة الصيدليات', style: tBold(14, color: _tealPrimary)),
+                          pw.SizedBox(height: 2),
                           pw.Text(
-                            'كشف مرتب وبصمات شهر $month',
-                            style: pw.TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: pw.FontWeight.bold,
-                              color: PdfColors.teal900,
+                            'كشف مفردات المرتب والبصمات الرسمي (A4)',
+                            style: tReg(8.5, color: _mutedText),
+                          ),
+                        ],
+                      ),
+                      pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.end,
+                        children: [
+                          pw.Container(
+                            padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            decoration: pw.BoxDecoration(
+                              color: _tealPrimary,
+                              borderRadius: pw.BorderRadius.circular(5),
+                            ),
+                            child: pw.Text(
+                              'كشف مرتب شهر $month',
+                              style: tBold(9.5, color: PdfColors.white),
                             ),
                           ),
+                          pw.SizedBox(height: 3),
                           pw.Text(
-                            periodStr,
-                            style: const pw.TextStyle(
-                              fontSize: 7.5,
-                              color: PdfColors.grey800,
+                            'الفترة: من ${cycleRange.startDateStr} إلى ${cycleRange.endDateStr}',
+                            style: tBold(7.8, color: _slateText),
+                          ),
+                          pw.Text(
+                            'تاريخ الطباعة: $nowStr',
+                            style: tReg(7, color: _mutedText),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                pw.SizedBox(height: 8),
+
+                // 2. بطاقة بيانات الموظف
+                pw.Container(
+                  padding: const pw.EdgeInsets.all(8),
+                  decoration: pw.BoxDecoration(
+                    color: _surfaceLight,
+                    borderRadius: pw.BorderRadius.circular(6),
+                    border: pw.Border.all(color: _borderLight, width: 0.7),
+                  ),
+                  child: pw.Column(
+                    children: [
+                      pw.Row(
+                        children: [
+                          pw.Expanded(
+                            child: pw.Text('الموظف: ${user.name}', style: tBold(8.5)),
+                          ),
+                          pw.Expanded(
+                            child: pw.Text('كود الموظف: ${user.code}', style: tReg(8)),
+                          ),
+                          pw.Expanded(
+                            child: pw.Text('المسمى الوظيفي: ${user.jobTitle}', style: tReg(8)),
+                          ),
+                        ],
+                      ),
+                      pw.SizedBox(height: 4),
+                      pw.Row(
+                        children: [
+                          pw.Expanded(
+                            flex: 2,
+                            child: pw.Text('الفرع / الفروع: $branchNames', style: tReg(8)),
+                          ),
+                          pw.Expanded(
+                            child: pw.Text(
+                              'نظام الأجر: ${user.monthlySalary >= 2000 ? "راتب شهري" : "ساعة شهرية"}',
+                              style: tBold(8, color: _tealPrimary),
                             ),
                           ),
                         ],
                       ),
-                    ),
-
-                    // يسار: تاريخ الطباعة وكود الموظف
-                    pw.Column(
-                      crossAxisAlignment: pw.CrossAxisAlignment.end,
-                      children: [
-                        pw.Text(
-                          'تاريخ الطباعة: $nowStr',
-                          style: const pw.TextStyle(
-                            fontSize: 7.5,
-                            color: PdfColors.grey700,
-                          ),
-                        ),
-                        pw.Text(
-                          'كود الموظف: ${user.code}',
-                          style: pw.TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: pw.FontWeight.bold,
-                            color: PdfColors.teal900,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-
-                pw.SizedBox(height: 4),
-
-                // 2. 👤 بطاقة بيانات الموظف المعتمدة
-                pw.Container(
-                  padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-                  decoration: pw.BoxDecoration(
-                    border: pw.Border.all(color: PdfColors.grey400, width: 0.6),
-                    borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                    color: PdfColors.grey50,
-                  ),
-                  child: pw.Row(
-                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                    children: [
-                      pw.Text('اسم الموظف: ${user.name}',
-                          style: pw.TextStyle(fontSize: 8.5, fontWeight: pw.FontWeight.bold)),
-                      pw.Text('المسمى الوظيفي: ${user.jobTitle}',
-                          style: const pw.TextStyle(fontSize: 8)),
-                      pw.Text('الفرع / الفروع: $branchNames',
-                          style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.teal800)),
-                      pw.Text('رقم الهاتف: ${user.phone ?? "01272129532"}',
-                          style: const pw.TextStyle(fontSize: 8)),
                     ],
                   ),
                 ),
+                pw.SizedBox(height: 8),
 
-                pw.SizedBox(height: 4),
-
-                // 3. 🏢 تفاصيل احتساب الأجر وسعر الساعة وساعات العمل لكل فرع
+                // 3. بطاقة تفاصيل احتساب الأجر وسعر الساعة وساعات العمل لكل فرع
                 pw.Container(
                   decoration: pw.BoxDecoration(
-                    border: pw.Border.all(color: PdfColors.teal800, width: 1),
-                    borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
+                    color: _tealLight,
+                    borderRadius: pw.BorderRadius.circular(6),
+                    border: pw.Border.all(color: _tealBorder, width: 0.8),
                   ),
                   child: pw.Column(
                     crossAxisAlignment: pw.CrossAxisAlignment.stretch,
                     children: [
-                      // شريط عنوان القسم
                       pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        color: PdfColors.teal800,
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
+                        decoration: const pw.BoxDecoration(
+                          color: _tealPrimary,
+                          borderRadius: pw.BorderRadius.vertical(top: pw.Radius.circular(5)),
+                        ),
                         child: pw.Row(
                           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                           children: [
                             pw.Text(
-                              'تفاصيل احتساب الأجر وسعر الساعة وساعات العمل لكل فرع على حدة (${calc.branchRates.length} فروع):',
-                              style: pw.TextStyle(
-                                fontSize: 8,
-                                fontWeight: pw.FontWeight.bold,
-                                color: PdfColors.white,
-                              ),
+                              'تفاصيل احتساب الأجر وسعر الساعة وساعات العمل لكل فرع (${calc.branchRates.length} فرع)',
+                              style: tBold(8.2, color: PdfColors.white),
                             ),
-                            pw.Text(
-                              'إجمالي ساعات العمل: ${calc.totalPayableHours.toStringAsFixed(2)} س  |  إجمالي المستحقات الأساسية: ${calc.totalBaseEarnings.toStringAsFixed(2)} ج.م',
-                              style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                            ),
+                            if (user.isMultiBranch)
+                              pw.Text('موظف متعدد الفروع', style: tBold(7.5, color: PdfColors.white)),
                           ],
                         ),
                       ),
-
-                      // شبكة بطاقات الفروع المدمجة
                       pw.Padding(
-                        padding: const pw.EdgeInsets.all(3),
-                        child: pw.Row(
-                          crossAxisAlignment: pw.CrossAxisAlignment.start,
-                          children: calc.branchRates.asMap().entries.map((entry) {
-                            final idx = entry.key;
-                            final br = entry.value;
-                            return pw.Expanded(
-                              child: pw.Container(
-                                margin: pw.EdgeInsets.only(
-                                  left: idx < calc.branchRates.length - 1 ? 4 : 0,
-                                ),
-                                padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                decoration: pw.BoxDecoration(
-                                  border: pw.Border.all(color: PdfColors.green300, width: 0.8),
-                                  borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                                  color: PdfColors.white,
-                                ),
-                                child: pw.Row(
-                                  mainAxisAlignment: pw.MainAxisAlignment.spaceAround,
-                                  children: [
-                                    pw.Text(
-                                      '📍 ${br.branchName} (فرع #${idx + 1}):',
-                                      style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.green900),
-                                    ),
-                                    pw.Text('سعر الإدارة: ${br.monthlySalaryInput.toStringAsFixed(0)} ج.م', style: const pw.TextStyle(fontSize: 7)),
-                                    pw.Text('دوام: ${br.workHoursPerDay.toInt()}س×${br.workDaysPerMonth.toInt()}ي', style: const pw.TextStyle(fontSize: 7)),
-                                    pw.Text('سعر اليوم: ${br.dailyRate.toStringAsFixed(0)} ج.م', style: const pw.TextStyle(fontSize: 7)),
-                                    pw.Text('سعر الساعة: ${br.hourlyRate.toStringAsFixed(2)} ج.م/س',
-                                        style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.green900)),
-                                    pw.Text('الساعات: ${br.workedHours.toStringAsFixed(2)} س', style: const pw.TextStyle(fontSize: 7)),
-                                    pw.Text('المستحق: ${br.baseEarnings.toStringAsFixed(2)} ج.م',
-                                        style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.green800)),
-                                  ],
-                                ),
+                        padding: const pw.EdgeInsets.all(6),
+                        child: pw.Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: calc.branchRates.map((br) {
+                            final cardW = calc.branchRates.length > 1 ? 260.0 : 540.0;
+                            return pw.Container(
+                              width: cardW,
+                              padding: const pw.EdgeInsets.all(6),
+                              decoration: pw.BoxDecoration(
+                                color: PdfColors.white,
+                                borderRadius: pw.BorderRadius.circular(4),
+                                border: pw.Border.all(color: _tealBorder, width: 0.6),
+                              ),
+                              child: pw.Column(
+                                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                                children: [
+                                  pw.Text(br.branchName, style: tBold(8.2, color: _tealPrimary)),
+                                  pw.Divider(color: _tealBorder, height: 6),
+                                  _rateRow(fonts, '1. الراتب / المدخل:', '${br.monthlySalaryInput.toStringAsFixed(2)} ج.م'),
+                                  _rateRow(fonts, '2. ساعات اليوم / أيام الشهر:', '${br.workHoursPerDay.toStringAsFixed(0)} س / ${br.workDaysPerMonth.toStringAsFixed(0)} يوم'),
+                                  _rateRow(fonts, '3. سعر اليوم:', '${br.dailyRate.toStringAsFixed(2)} ج.م/يوم'),
+                                  _rateRow(fonts, '4. سعر الساعة المعتمد:', '${br.hourlyRate.toStringAsFixed(2)} ج.م/س', highlight: true),
+                                  _rateRow(fonts, '5. الساعات المسجلة بالفرع:', '${br.workedHours.toStringAsFixed(2)} ساعة'),
+                                  _rateRow(fonts, '6. المستحقات بالفرع:', '${br.baseEarnings.toStringAsFixed(2)} ج.م', highlight: true),
+                                  if (br.approvedOvertimeHours > 0)
+                                    _rateRow(fonts, 'إضافي الفرع (${br.approvedOvertimeHours.toStringAsFixed(2)} س):', '+${br.overtimeEarnings.toStringAsFixed(2)} ج.م'),
+                                ],
                               ),
                             );
                           }).toList(),
                         ),
                       ),
+                      pw.Container(
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                        decoration: const pw.BoxDecoration(
+                          color: PdfColors.white,
+                          borderRadius: pw.BorderRadius.vertical(bottom: pw.Radius.circular(5)),
+                        ),
+                        child: pw.Row(
+                          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                          children: [
+                            pw.Text('إجمالي ساعات العمل: ${(calc.totalPayableHours > 0 ? calc.totalPayableHours : salarySlip.workedHours).toStringAsFixed(2)} ساعة', style: tBold(8)),
+                            pw.Text('المستحقات الأساسية: ${effectiveBase.toStringAsFixed(2)} ج.م', style: tBold(8, color: _tealPrimary)),
+                            pw.Text('إجمالي الإضافي: +${effectiveOvertime.toStringAsFixed(2)} ج.م', style: tBold(8, color: _tealPrimary)),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
                 ),
+                pw.SizedBox(height: 10),
 
+                // 4. أولاً: سجلات وبصمات الحضور والإجازات والراحات المفصلة لكل فرع
+                pw.Text(
+                  'أولاً: سجلات وبصمات الحضور والإجازات والراحات (${records.length} سجل)',
+                  style: tBold(9.5, color: _tealPrimary),
+                ),
                 pw.SizedBox(height: 4),
-
-                // 4. 📊 القسم الأوسط المتوازن: الجداول التفصيلية (بصمات وسلف على اليمين + بدلات وخصومات على اليسار)
-                pw.Expanded(
-                  child: pw.Row(
-                    crossAxisAlignment: pw.CrossAxisAlignment.start,
-                    children: [
-                      // العمود الأيمن (عرض 60%): جدول سجلات وبصمات الحضور + جدول السلف
-                      pw.Expanded(
-                        flex: 60,
-                        child: pw.Column(
-                          crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                          children: [
-                            // 📋 أولاً: جدول سجلات وبصمات الحضور والورديات
-                            pw.Container(
-                              decoration: pw.BoxDecoration(
-                                border: pw.Border.all(color: PdfColors.teal800, width: 1),
-                                borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                              ),
-                              child: pw.Column(
-                                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                                children: [
-                                  pw.Container(
-                                    padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    color: PdfColors.teal800,
-                                    child: pw.Row(
-                                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        pw.Text(
-                                          'أولاً: جدول سجلات وبصمات الحضور والورديات (${records.length} وردية):',
-                                          style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                        pw.Text(
-                                          'ساعات العمل: ${calc.totalPayableHours.toStringAsFixed(2)} س  |  المستحق: ${calc.totalBaseEarnings.toStringAsFixed(2)} ج.م',
-                                          style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  pw.Table(
-                                    border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.5),
-                                    columnWidths: const {
-                                      0: pw.FixedColumnWidth(16), // #
-                                      1: pw.FlexColumnWidth(2.2), // اليوم والتاريخ
-                                      2: pw.FlexColumnWidth(1.2), // الفرع
-                                      3: pw.FlexColumnWidth(1.2), // دخول
-                                      4: pw.FlexColumnWidth(1.2), // خروج
-                                      5: pw.FlexColumnWidth(1.1), // بريك
-                                      6: pw.FlexColumnWidth(1.2), // ساعات
-                                      7: pw.FlexColumnWidth(2.3), // المستحق بالفرع
-                                    },
-                                    children: [
-                                      pw.TableRow(
-                                        decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-                                        children: [
-                                          _tableHCell('#'),
-                                          _tableHCell('اليوم والتاريخ'),
-                                          _tableHCell('الفرع'),
-                                          _tableHCell('دخول'),
-                                          _tableHCell('خروج'),
-                                          _tableHCell('البريك'),
-                                          _tableHCell('العمل'),
-                                          _tableHCell('المستحق المعتمد'),
-                                        ],
-                                      ),
-                                      if (records.isEmpty)
-                                        pw.TableRow(
-                                          children: [
-                                            _tableBCell('-'),
-                                            _tableBCell('لا توجد بصمات مسجلة في هذه الدورة'),
-                                            _tableBCell('-'),
-                                            _tableBCell('-'),
-                                            _tableBCell('-'),
-                                            _tableBCell('0.00 س'),
-                                            _tableBCell('0.00 س'),
-                                            _tableBCell('0.00 ج.م'),
-                                          ],
-                                        ),
-                                      ...records.asMap().entries.map((entry) {
-                                        final i = entry.key;
-                                        final r = entry.value;
-                                        final br = calc.branchRates.firstWhere(
-                                          (b) => b.branchId == r.branchId,
-                                          orElse: () => calc.branchRates.isNotEmpty
-                                              ? calc.branchRates.first
-                                              : BranchRateResult(
-                                                   branchId: 'main',
-                                                   branchName: r.branchName.isNotEmpty ? r.branchName : 'الفرع',
-                                                   monthlySalaryInput: 650,
-                                                   workHoursPerDay: 8,
-                                                   workDaysPerMonth: 26,
-                                                   dailyRate: 200,
-                                                   hourlyRate: 25,
-                                                   calculatedMonthlySalary: 5200,
-                                                   workedHours: r.workedHours,
-                                                   regularHours: r.effectiveRegularHours,
-                                                   approvedOvertimeHours: r.isApprovedOvertime ? r.effectiveOvertimeHours : 0.0,
-                                                   pendingOvertimeHours: !r.isApprovedOvertime ? r.effectiveOvertimeHours : 0.0,
-                                                   baseEarnings: r.workedHours * 25,
-                                                   overtimeEarnings: 0.0,
-                                                   shiftsCount: 1,
-                                                 ),
-                                        );
-                                        final extra = calc.rawShiftExtras[r.id] as Map<String, dynamic>?;
-                                        final regH = extra != null ? (extra['regularHours'] as double? ?? r.effectiveRegularHours) : r.effectiveRegularHours;
-                                        final pendOt = extra != null ? (extra['pendingOvertimeHours'] as double? ?? r.effectiveOvertimeHours) : r.effectiveOvertimeHours;
-                                        final isAppOt = r.isApprovedOvertime;
-                                        final earn = regH * br.hourlyRate;
-
-                                        return pw.TableRow(
-                                          children: [
-                                            _tableBCell('${i + 1}'),
-                                            _tableBCell('${_getArabicDayName(r.date)} ${r.date}'),
-                                            _tableBCell(r.branchName.isNotEmpty ? r.branchName : br.branchName),
-                                            _tableBCell(r.checkIn),
-                                            _tableBCell(r.checkOut.isNotEmpty ? r.checkOut : 'قيد العمل'),
-                                            _tableBCell('${r.breakHours.toStringAsFixed(2)} س'),
-                                            _tableBCell('${regH.toStringAsFixed(2)} س'),
-                                            _tableBCell(
-                                              '${earn.toStringAsFixed(2)} ج.م${pendOt > 0.05 ? (isAppOt ? " (إضافي معتمد: +${pendOt.toStringAsFixed(2)} س)" : " (إضافي قيد الاعتماد: +${pendOt.toStringAsFixed(2)} س)") : ""}',
-                                              isBold: true,
-                                              isGreen: true,
-                                            ),
-                                          ],
-                                        );
-                                      }),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            pw.SizedBox(height: 3),
-
-                            // 💳 جدول السلف ومشتريات الأدوية والأقساط
-                            pw.Container(
-                              decoration: pw.BoxDecoration(
-                                border: pw.Border.all(color: PdfColors.amber800, width: 0.8),
-                                borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                              ),
-                              child: pw.Column(
-                                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                                children: [
-                                  pw.Container(
-                                    padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    color: PdfColors.amber800,
-                                    child: pw.Row(
-                                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        pw.Text(
-                                          'أقساط السلف ومشتريات الأدوية الجارية:',
-                                          style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                        pw.Text(
-                                          'المخصوم بالدورة: -${calc.totalAdvances.toStringAsFixed(2)} ج.م',
-                                          style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  pw.Table(
-                                    border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.5),
-                                    columnWidths: const {
-                                      0: pw.FlexColumnWidth(2.6), // البيان
-                                      1: pw.FlexColumnWidth(1.6), // التاريخ
-                                      2: pw.FlexColumnWidth(1.4), // الأصل
-                                      3: pw.FlexColumnWidth(1.4), // المسدد
-                                      4: pw.FlexColumnWidth(1.5), // المخصوم
-                                      5: pw.FlexColumnWidth(1.4), // المتبقي
-                                    },
-                                    children: [
-                                      pw.TableRow(
-                                        decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-                                        children: [
-                                          _tableHCell('البيان'),
-                                          _tableHCell('التاريخ'),
-                                          _tableHCell('أصل المبلغ'),
-                                          _tableHCell('المسدد'),
-                                          _tableHCell('المخصوم'),
-                                          _tableHCell('المتبقي'),
-                                        ],
-                                      ),
-                                      if (loans != null && loans.isNotEmpty)
-                                        ...loans.map((l) {
-                                          final desc = l['reason'] ?? l['details'] ?? 'قسط سلفة مقسطة';
-                                          final dt = (l['date'] ?? l['createdAt'] ?? '').toString().split('T')[0];
-                                          final totalAmt = double.tryParse(l['amount']?.toString() ?? '5000') ?? 5000.0;
-                                          final ded = double.tryParse(l['monthlyDeduction']?.toString() ?? '2500') ?? 2500.0;
-                                          final paid = double.tryParse(l['paidAmount']?.toString() ?? '2500') ?? 2500.0;
-                                          final rem = double.tryParse(l['remainingAmount']?.toString() ?? '0') ?? 0.0;
-
-                                          return pw.TableRow(
-                                            children: [
-                                              _tableBCell(desc.toString()),
-                                              _tableBCell(dt),
-                                              _tableBCell('${totalAmt.toStringAsFixed(0)} ج.م'),
-                                              _tableBCell('${paid.toStringAsFixed(0)} ج.م'),
-                                              _tableBCell('-${ded.toStringAsFixed(2)} ج.م', isBold: true, isRed: true),
-                                              _tableBCell('${rem.toStringAsFixed(0)} ج.م'),
-                                            ],
-                                          );
-                                        })
-                                      else if (calc.totalAdvances > 0)
-                                        pw.TableRow(
-                                          children: [
-                                            _tableBCell('قسط سلفة مقسطة معتمدة'),
-                                            _tableBCell('دورة $month'),
-                                            _tableBCell('${(calc.totalAdvances * 2).toStringAsFixed(0)} ج.م'),
-                                            _tableBCell('${calc.totalAdvances.toStringAsFixed(0)} ج.م'),
-                                            _tableBCell('-${calc.totalAdvances.toStringAsFixed(2)} ج.م', isBold: true, isRed: true),
-                                            _tableBCell('0.00 ج.م'),
-                                          ],
-                                        )
-                                      else
-                                        pw.TableRow(
-                                          children: [
-                                            _tableBCell('لا توجد سلف أو أقساط مديونية مستحقة'),
-                                            _tableBCell('-'),
-                                            _tableBCell('0 ج.م'),
-                                            _tableBCell('0 ج.م'),
-                                            _tableBCell('0.00 ج.م'),
-                                            _tableBCell('0 ج.م'),
-                                          ],
-                                        ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      pw.SizedBox(width: 6),
-
-                      // العمود الأيسر (عرض 40%): جدول البدلات والمكافآت + جدول الخصومات والجزاءات والغيابات
-                      pw.Expanded(
-                        flex: 40,
-                        child: pw.Column(
-                          crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                          children: [
-                            // 🎁 جدول البدلات والمكافآت المعتمدة
-                            pw.Container(
-                              decoration: pw.BoxDecoration(
-                                border: pw.Border.all(color: PdfColors.blue800, width: 0.8),
-                                borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                              ),
-                              child: pw.Column(
-                                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                                children: [
-                                  pw.Container(
-                                    padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    color: PdfColors.blue800,
-                                    child: pw.Row(
-                                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        pw.Text(
-                                          'جدول البدلات والمكافآت والحوافز:',
-                                          style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                        pw.Text(
-                                          'الإجمالي: +${(calc.totalAllowances + calc.totalBonuses).toStringAsFixed(2)} ج.م',
-                                          style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  pw.Table(
-                                    border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.5),
-                                    columnWidths: const {
-                                      0: pw.FlexColumnWidth(3.0), // البند
-                                      1: pw.FlexColumnWidth(2.0), // النوع
-                                      2: pw.FlexColumnWidth(2.0), // القيمة
-                                    },
-                                    children: [
-                                      pw.TableRow(
-                                        decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-                                        children: [
-                                          _tableHCell('البند'),
-                                          _tableHCell('النوع'),
-                                          _tableHCell('القيمة'),
-                                        ],
-                                      ),
-                                      if (allowanceRows.isNotEmpty)
-                                        ...allowanceRows.map((a) {
-                                          return pw.TableRow(
-                                            children: [
-                                              _tableBCell(a['title']!),
-                                              _tableBCell(a['type']!),
-                                              _tableBCell(a['amount']!, isBold: true, isGreen: true),
-                                            ],
-                                          );
-                                        })
-                                      else
-                                        pw.TableRow(
-                                          children: [
-                                            _tableBCell('لا توجد بدلات أو مكافآت مسجلة'),
-                                            _tableBCell('راتب أساسي فقط'),
-                                            _tableBCell('+0.00 ج.م'),
-                                          ],
-                                        ),
-                                      // سطر إجمالي البدلات
-                                      pw.TableRow(
-                                        decoration: const pw.BoxDecoration(color: PdfColors.grey100),
-                                        children: [
-                                          _tableBCell('إجمالي البدلات والمكافآت:', isBold: true),
-                                          _tableBCell('معتمد'),
-                                          _tableBCell('+${(calc.totalAllowances + calc.totalBonuses).toStringAsFixed(2)} ج.م', isBold: true, isGreen: true),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            pw.SizedBox(height: 3),
-
-                            // ⚠️ جدول الخصومات والجزاءات والغيابات
-                            pw.Container(
-                              decoration: pw.BoxDecoration(
-                                border: pw.Border.all(color: PdfColors.red800, width: 0.8),
-                                borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                              ),
-                              child: pw.Column(
-                                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                                children: [
-                                  pw.Container(
-                                    padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    color: PdfColors.red800,
-                                    child: pw.Row(
-                                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        pw.Text(
-                                          'جدول الخصومات والجزاءات والغيابات:',
-                                          style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                        pw.Text(
-                                          'الإجمالي: -${calc.totalPenalties.toStringAsFixed(2)} ج.م',
-                                          style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  pw.Table(
-                                    border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.5),
-                                    columnWidths: const {
-                                      0: pw.FlexColumnWidth(3.0), // البيان
-                                      1: pw.FlexColumnWidth(2.0), // التاريخ
-                                      2: pw.FlexColumnWidth(2.0), // القيمة
-                                    },
-                                    children: [
-                                      pw.TableRow(
-                                        decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-                                        children: [
-                                          _tableHCell('نوع الخصم / الجزاء'),
-                                          _tableHCell('التاريخ'),
-                                          _tableHCell('القيمة'),
-                                        ],
-                                      ),
-                                      if (penaltyRows.isNotEmpty)
-                                        ...penaltyRows.map((p) {
-                                          return pw.TableRow(
-                                            children: [
-                                              _tableBCell(p['title']!),
-                                              _tableBCell(p['date']!),
-                                              _tableBCell(p['amount']!, isBold: true, isRed: true),
-                                            ],
-                                          );
-                                        })
-                                      else
-                                        pw.TableRow(
-                                          children: [
-                                            _tableBCell('سجل منضبط! لا توجد جزاءات أو غيابات'),
-                                            _tableBCell('دورة $month'),
-                                            _tableBCell('-0.00 ج.م'),
-                                          ],
-                                        ),
-                                      // سطر إجمالي الخصومات
-                                      pw.TableRow(
-                                        decoration: const pw.BoxDecoration(color: PdfColors.grey100),
-                                        children: [
-                                          _tableBCell('إجمالي الجزاءات والخصومات:', isBold: true),
-                                          _tableBCell('معتمد'),
-                                          _tableBCell('-${calc.totalPenalties.toStringAsFixed(2)} ج.م', isBold: true, isRed: true),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                pw.SizedBox(height: 3),
-
-                // 5. 🏆 الملخص المالي النهائي لشهر الدورة
-                pw.Container(
-                  decoration: pw.BoxDecoration(
-                    border: pw.Border.all(color: PdfColors.teal900, width: 1),
-                    borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                  ),
-                  child: pw.Column(
-                    crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-                    children: [
-                      pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        color: PdfColors.teal900,
-                        child: pw.Text(
-                          'الملخص المالي النهائي لشهر $month:',
-                          style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                        ),
-                      ),
-                      pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-                        color: PdfColors.teal800,
-                        child: pw.Column(
-                          children: [
-                            // الصف الأول: الاستحقاقات والاستقطاعات
-                            pw.Row(
+                if (records.isEmpty)
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(8),
+                    decoration: pw.BoxDecoration(
+                      color: _surfaceLight,
+                      border: pw.Border.all(color: _borderLight, width: 0.6),
+                    ),
+                    child: pw.Text(
+                      'لا توجد سجلات بصمة أو حضور مسجلة ضمن نطاق هذه الدورة.',
+                      style: tReg(8, color: _mutedText),
+                      textAlign: pw.TextAlign.center,
+                    ),
+                  )
+                else
+                  ...workRecordsByBranch.entries.map((entry) {
+                    final branchRows = entry.value;
+                    if (branchRows.isEmpty) return pw.SizedBox();
+                    final brInfo = calc.branchRates.firstWhere(
+                      (b) => b.branchId == entry.key || b.branchName == branchRows.first.branchName,
+                      orElse: () => calc.branchRates.first,
+                    );
+                    return pw.Padding(
+                      padding: const pw.EdgeInsets.only(bottom: 8),
+                      child: pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                        children: [
+                          pw.Container(
+                            padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            color: _surfaceLight,
+                            child: pw.Row(
                               mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                               children: [
-                                _summaryChip('الأساسي:', '${calc.totalBaseEarnings.toStringAsFixed(2)} ج.م'),
-                                _summaryChip('الإضافي:', '+${calc.totalOvertimeEarnings.toStringAsFixed(2)} ج.م'),
-                                _summaryChip('البدلات والمكافآت:', '+${(calc.totalAllowances + calc.totalBonuses).toStringAsFixed(2)} ج.م'),
-                                _summaryChip('تأخيرات وجزاءات:', '-${calc.totalPenalties.toStringAsFixed(2)} ج.م'),
-                                _summaryChip('غيابات:', '-0.00 ج.م'),
-                                _summaryChip('سلف وأدوية:', '-${calc.totalAdvances.toStringAsFixed(2)} ج.م'),
-                                _summaryChip('إجمالي الخصومات:', '-${(calc.totalPenalties + calc.totalAdvances).toStringAsFixed(2)} ج.م'),
+                                pw.Text('${brInfo.branchName} (${branchRows.length} وردية)', style: tBold(8, color: _slateText)),
+                                pw.Text('سعر الساعة: ${brInfo.hourlyRate.toStringAsFixed(2)} ج.م', style: tBold(7.8, color: _tealPrimary)),
                               ],
                             ),
-                            pw.SizedBox(height: 3),
-                            // شريط صافي المرتب الأخضر
-                            pw.Container(
-                              padding: const pw.EdgeInsets.symmetric(horizontal: 14, vertical: 2.5),
-                              decoration: const pw.BoxDecoration(
-                                color: PdfColors.teal900,
-                                borderRadius: pw.BorderRadius.all(pw.Radius.circular(4)),
-                              ),
-                              child: pw.Row(
-                                mainAxisAlignment: pw.MainAxisAlignment.center,
+                          ),
+                          pw.Table(
+                            border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                            columnWidths: const {
+                              0: pw.FixedColumnWidth(20),
+                              1: pw.FlexColumnWidth(2.4),
+                              2: pw.FlexColumnWidth(1.0),
+                              3: pw.FlexColumnWidth(1.0),
+                              4: pw.FlexColumnWidth(0.9),
+                              5: pw.FlexColumnWidth(2.0),
+                              6: pw.FlexColumnWidth(1.2),
+                            },
+                            children: [
+                              pw.TableRow(
+                                decoration: const pw.BoxDecoration(color: _tealLight),
                                 children: [
-                                  pw.Text(
-                                    'صافي المرتب المستحق: ',
-                                    style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-                                  ),
-                                  pw.Text(
-                                    '${calc.netSalary.toStringAsFixed(2)} ج.م',
-                                    style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold, color: PdfColors.amber300),
-                                  ),
+                                  cellText('#', bold: true),
+                                  cellText('اليوم والتاريخ / البيان', bold: true),
+                                  cellText('الدخول', bold: true),
+                                  cellText('الخروج', bold: true),
+                                  cellText('البريك', bold: true),
+                                  cellText('الصافي / الإضافي', bold: true),
+                                  cellText('المستحق', bold: true),
                                 ],
                               ),
-                            ),
-                          ],
-                        ),
+                              ...branchRows.asMap().entries.map((rowEntry) {
+                                final idx = rowEntry.key + 1;
+                                final rec = rowEntry.value;
+                                final regH = rec.effectiveRegularHours;
+                                final otH = rec.effectiveOvertimeHours;
+                                final earn = (regH + (rec.isApprovedOvertime ? otH : 0.0)) * brInfo.hourlyRate;
+                                final netLabel = otH > 0
+                                    ? '${rec.workedHours.toStringAsFixed(2)} س (أساسي ${regH.toStringAsFixed(2)} + إضافي ${otH.toStringAsFixed(2)} ${rec.isApprovedOvertime ? "معتمد" : "غير معتمد"})'
+                                    : '${rec.workedHours.toStringAsFixed(2)} س';
+                                return pw.TableRow(
+                                  children: [
+                                    cellText('$idx'),
+                                    cellText(_weekdayAr(rec.date), align: pw.TextAlign.right),
+                                    cellText(rec.checkIn.isNotEmpty ? rec.checkIn : '--:--'),
+                                    cellText(rec.checkOut.isNotEmpty ? rec.checkOut : '--:--'),
+                                    cellText('${rec.breakHours.toStringAsFixed(2)} س'),
+                                    cellText(netLabel),
+                                    cellText('${earn.toStringAsFixed(2)} ج.م', bold: true, color: _tealPrimary),
+                                  ],
+                                );
+                              }),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+
+                // جدول الراحات الأسبوعية إذا وجد
+                if (restDayRecords.isNotEmpty) ...[
+                  pw.Text('سجل أيام الراحة الأسبوعية (${restDayRecords.length} يوم)', style: tBold(8.5, color: _tealPrimary)),
+                  pw.SizedBox(height: 3),
+                  pw.Table(
+                    border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                    children: [
+                      pw.TableRow(
+                        decoration: const pw.BoxDecoration(color: _tealLight),
+                        children: [
+                          cellText('اليوم والتاريخ', bold: true),
+                          cellText('التصنيف', bold: true),
+                          cellText('الأثر المالي', bold: true),
+                        ],
+                      ),
+                      ...restDayRecords.map((r) => pw.TableRow(
+                            children: [
+                              cellText(_weekdayAr(r.date)),
+                              cellText('راحة أسبوعية'),
+                              cellText('مشمولة ضمن الراتب الأساسي'),
+                            ],
+                          )),
+                    ],
+                  ),
+                  pw.SizedBox(height: 8),
+                ],
+
+                // شريط الإجمالي المجمع للورديات
+                pw.Container(
+                  padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: pw.BoxDecoration(
+                    color: _tealDark,
+                    borderRadius: pw.BorderRadius.circular(5),
+                  ),
+                  child: pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'إجمالي البصمات والراحات: ${records.length} سجل | ساعات أساسية: ${calc.totalRegularHours.toStringAsFixed(2)} س | إضافي معتمد: ${calc.totalApprovedOvertimeHours.toStringAsFixed(2)} س',
+                        style: tBold(7.8, color: PdfColors.white),
+                      ),
+                      pw.Text(
+                        '${(effectiveBase + effectiveOvertime).toStringAsFixed(2)} ج.م',
+                        style: tBold(8.5, color: PdfColors.white),
                       ),
                     ],
                   ),
                 ),
+                pw.SizedBox(height: 8),
 
+                // الانتدابات إن وجدت
+                if (secondments != null && secondments.isNotEmpty) ...[
+                  pw.Text('سجل الانتدابات بين الفروع (${secondments.length})', style: tBold(8.5, color: _tealPrimary)),
+                  pw.SizedBox(height: 3),
+                  pw.Table(
+                    border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                    children: [
+                      pw.TableRow(
+                        decoration: const pw.BoxDecoration(color: _tealLight),
+                        children: [
+                          cellText('الفرع المستهدف', bold: true),
+                          cellText('من تاريخ', bold: true),
+                          cellText('إلى تاريخ', bold: true),
+                          cellText('البدل / النوع', bold: true),
+                        ],
+                      ),
+                      ...secondments.map((s) => pw.TableRow(
+                            children: [
+                              cellText(s['targetBranchName']?.toString() ?? 'فرع'),
+                              cellText(s['startDate']?.toString() ?? ''),
+                              cellText(s['endDate']?.toString() ?? ''),
+                              cellText(s['assignmentType'] == 'permanent_transfer' ? 'نقل دائم' : 'انتداب'),
+                            ],
+                          )),
+                    ],
+                  ),
+                  pw.SizedBox(height: 8),
+                ],
+
+                // 5. ثانياً: وقائع وجزاءات التأخير اللائحي (مطابقة كاملة لجدول الإدارة العليا بـ 8 أعمدة)
+                pw.Text(
+                  'ثانياً: وقائع وجزاءات التأخير اللائحي (${lateIncidentsList.length} واقعة) — إجمالي الخصم اللائحي: -${calc.totalLatenessDeductions.toStringAsFixed(2)} ج.م [$totalLateDedMins دقيقة]',
+                  style: tBold(8.8, color: _redAccent),
+                ),
                 pw.SizedBox(height: 3),
+                if (lateIncidentsList.isEmpty)
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(6),
+                    decoration: pw.BoxDecoration(color: _surfaceLight, border: pw.Border.all(color: _borderLight, width: 0.5)),
+                    child: pw.Text('لا توجد وقائع تأخير لائحي خلال هذه الدورة.', style: tReg(7.8, color: _mutedText)),
+                  )
+                else
+                  pw.Table(
+                    border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                    children: [
+                      pw.TableRow(
+                        decoration: const pw.BoxDecoration(color: _redBg),
+                        children: [
+                          cellText('التاريخ', size: 7.2, bold: true),
+                          cellText('الشفت', size: 7.2, bold: true),
+                          cellText('الحضور', size: 7.2, bold: true),
+                          cellText('التأخير', size: 7.2, bold: true),
+                          cellText('الفئة (المرة X)', size: 7.2, bold: true),
+                          cellText('الجزاء اللائحي', size: 7.2, bold: true),
+                          cellText('دقائق الخصم', size: 7.2, bold: true),
+                          cellText('مبلغ الخصم', size: 7.2, bold: true),
+                        ],
+                      ),
+                      ...lateIncidentsList.map((li) {
+                        final amt = double.tryParse(
+                              li['penaltyAmount']?.toString() ??
+                                  li['amount']?.toString() ??
+                                  li['financialAmount']?.toString() ??
+                                  '0',
+                            ) ??
+                            0.0;
+                        final lateMins = (double.tryParse(
+                                  (li['lateMinutes'] ?? li['delayMinutes'] ?? '0').toString(),
+                                ) ??
+                                0)
+                            .round();
+                        final dedMins = (double.tryParse(
+                                  (li['deductionMinutes'] ?? '0').toString(),
+                                ) ??
+                                0)
+                            .round();
+                        final occ = li['occurrenceNumber'] ?? li['occurrence'] ?? 1;
+                        final tierName = (li['tierName'] ?? li['tierLabel'] ?? '').toString().trim();
+                        final tierCell = tierName.isNotEmpty
+                            ? '$tierName (المرة $occ)'
+                            : (li['ruleTitle']?.toString().trim().isNotEmpty == true
+                                ? li['ruleTitle'].toString()
+                                : 'المرة $occ');
+                        final shiftStart = (li['scheduledStartTime'] ??
+                                li['shiftStart'] ??
+                                li['startTime'] ??
+                                '--:--')
+                            .toString();
+                        final punchIn = (li['actualPunchInTime'] ??
+                                li['checkIn'] ??
+                                li['timeIn'] ??
+                                '--:--')
+                            .toString();
+                        final actionLabel = (li['actionLabel'] ??
+                                li['actionTitle'] ??
+                                'خصم $dedMins دقيقة')
+                            .toString();
+                        return pw.TableRow(
+                          children: [
+                            cellText(li['date']?.toString().split('T').first ?? '', size: 7.0),
+                            cellText(shiftStart, size: 7.0),
+                            cellText(punchIn, size: 7.0),
+                            cellText('$lateMins د', size: 7.0),
+                            cellText(tierCell, size: 7.0),
+                            cellText(actionLabel, size: 7.0),
+                            cellText('$dedMins د', size: 7.0),
+                            cellText('-${amt.toStringAsFixed(2)} ج.م', size: 7.0, bold: true, color: _redAccent),
+                          ],
+                        );
+                      }),
+                    ],
+                  ),
+                pw.SizedBox(height: 8),
 
-                // 6. ✍️ صندوق التوقيعات والاعتماد الرسمي الثلاثي
+                // 6. ثالثاً: السلف الشهرية والمقسطة والأدوية الآجل
+                pw.Text(
+                  'ثالثاً: السلف الشهرية، السلف المقسطة، والأدوية الآجل — الإجمالي المخصوم: -${effectiveAdvances.toStringAsFixed(2)} ج.م',
+                  style: tBold(8.8, color: _amberAccent),
+                ),
+                pw.SizedBox(height: 3),
+                if (calc.loanBreakdown.allItems.isEmpty)
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(6),
+                    decoration: pw.BoxDecoration(color: _surfaceLight, border: pw.Border.all(color: _borderLight, width: 0.5)),
+                    child: pw.Text('لا توجد سلف أو أدوية آجل مستحقة للخصم في هذه الدورة.', style: tReg(7.8, color: _mutedText)),
+                  )
+                else
+                  pw.Table(
+                    border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                    children: [
+                      pw.TableRow(
+                        decoration: const pw.BoxDecoration(color: _amberBg),
+                        children: [
+                          cellText('التصنيف', bold: true),
+                          cellText('البيان', bold: true),
+                          cellText('القسط', bold: true),
+                          cellText('الأصل', bold: true),
+                          cellText('مخصوم الدورة', bold: true),
+                          cellText('المتبقي بعد الخصم', bold: true),
+                        ],
+                      ),
+                      ...calc.loanBreakdown.allItems.map((item) {
+                        final catAr = item.category == 'monthly_cash'
+                            ? 'سلفة شهرية'
+                            : item.category == 'installment_cash'
+                                ? 'سلفة مقسطة'
+                                : item.category == 'monthly_meds'
+                                    ? 'أدوية آجل'
+                                    : 'أدوية مقسطة';
+                        return pw.TableRow(
+                          children: [
+                            cellText(catAr, bold: true),
+                            cellText(item.reason, align: pw.TextAlign.right),
+                            cellText(item.installmentLabel),
+                            cellText('${item.totalAmount.toStringAsFixed(0)} ج.م'),
+                            cellText('-${item.deductedThisMonth.toStringAsFixed(2)} ج.م', bold: true, color: _amberAccent),
+                            cellText('${item.remainingBalance.toStringAsFixed(2)} ج.م'),
+                          ],
+                        );
+                      }),
+                    ],
+                  ),
+                pw.SizedBox(height: 8),
+
+                // 7. رابعاً: أيام الغياب غير المبرر
+                pw.Text(
+                  'رابعاً: سجل أيام الغياب غير المبرر (${absenceRecords?.length ?? 0} يوم)',
+                  style: tBold(8.8, color: _redAccent),
+                ),
+                pw.SizedBox(height: 3),
+                if (absenceRecords == null || absenceRecords.isEmpty)
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(6),
+                    decoration: pw.BoxDecoration(color: _surfaceLight, border: pw.Border.all(color: _borderLight, width: 0.5)),
+                    child: pw.Text('لا توجد أيام غياب غير مبرر مسجلة خلال الدورة.', style: tReg(7.8, color: _mutedText)),
+                  )
+                else
+                  pw.Table(
+                    border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                    children: [
+                      pw.TableRow(
+                        decoration: const pw.BoxDecoration(color: _redBg),
+                        children: [
+                          cellText('اليوم والتاريخ', bold: true),
+                          cellText('البيان / السبب', bold: true),
+                        ],
+                      ),
+                      ...absenceRecords.map((ab) => pw.TableRow(
+                            children: [
+                              cellText(_weekdayAr(ab['date']?.toString() ?? '')),
+                              cellText(ab['reason']?.toString() ?? 'غياب بدون إذن مسبق'),
+                            ],
+                          )),
+                    ],
+                  ),
+                pw.SizedBox(height: 8),
+
+                // 8. خامساً: البدلات الثابتة والمكافآت والجزاءات الإدارية
+                pw.Text(
+                  'خامساً: البدلات الثابتة والمكافآت والجزاءات الإدارية',
+                  style: tBold(8.8, color: _tealPrimary),
+                ),
+                pw.SizedBox(height: 3),
+                pw.Table(
+                  border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+                  children: [
+                    pw.TableRow(
+                      decoration: const pw.BoxDecoration(color: _tealLight),
+                      children: [
+                        cellText('البند', bold: true),
+                        cellText('النوع', bold: true),
+                        cellText('المبلغ', bold: true),
+                      ],
+                    ),
+                    if (user.managementAllowance > 0)
+                      pw.TableRow(children: [cellText('بدل إدارة شهري'), cellText('بدل ثابت'), cellText('+${user.managementAllowance.toStringAsFixed(2)} ج.م', color: _tealPrimary)]),
+                    if (user.transportAllowance > 0)
+                      pw.TableRow(children: [cellText('بدل انتقال ومواصلات'), cellText('بدل ثابت'), cellText('+${user.transportAllowance.toStringAsFixed(2)} ج.م', color: _tealPrimary)]),
+                    if (calc.dailyAttendanceAllowanceTotal > 0)
+                      pw.TableRow(children: [cellText('بدل حضور يومي (${user.dailyAttendanceAllowance.toStringAsFixed(0)} × أيام الحضور)'), cellText('بدل حضور'), cellText('+${calc.dailyAttendanceAllowanceTotal.toStringAsFixed(2)} ج.م', color: _tealPrimary)]),
+                    if (user.extraAllowance > 0)
+                      pw.TableRow(children: [cellText(user.extraAllowanceTitle ?? 'بدل إضافي'), cellText('بدل ثابت'), cellText('+${user.extraAllowance.toStringAsFixed(2)} ج.م', color: _tealPrimary)]),
+                    ...cleanAdjustments.map((a) {
+                      final amt = double.tryParse(a['amount']?.toString() ?? '0') ?? 0;
+                      return pw.TableRow(children: [
+                        cellText(a['title']?.toString() ?? a['reason']?.toString() ?? 'مكافأة / تسوية'),
+                        cellText('حافز / مكافأة'),
+                        cellText('+${amt.toStringAsFixed(2)} ج.م', color: _tealPrimary),
+                      ]);
+                    }),
+                    ...adminPenaltiesList.map((p) {
+                      final amt = double.tryParse(p['penaltyAmount']?.toString() ?? p['amount']?.toString() ?? '0') ?? 0;
+                      return pw.TableRow(children: [
+                        cellText(p['reason']?.toString() ?? p['ruleTitle']?.toString() ?? 'جزاء إداري'),
+                        cellText('جزاء إداري'),
+                        cellText('-${amt.toStringAsFixed(2)} ج.م', color: _redAccent),
+                      ]);
+                    }),
+                  ],
+                ),
+                pw.SizedBox(height: 10),
+
+                // 9. الملخص المالي النهائي وصافي الصرف المعتمد + التوقيعات الثلاثية
+                pw.Container(
+                  padding: const pw.EdgeInsets.all(10),
+                  decoration: pw.BoxDecoration(
+                    color: _tealDark,
+                    borderRadius: pw.BorderRadius.circular(6),
+                  ),
+                  child: pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.start,
+                        children: [
+                          pw.Text('إجمالي الاستحقاقات: ${effectiveGross.toStringAsFixed(2)} ج.م', style: tReg(8.5, color: PdfColors.white)),
+                          pw.Text('إجمالي الخصومات والسلف والجزاءات: -${(effectivePenalties + effectiveAdvances).toStringAsFixed(2)} ج.م', style: tReg(8.5, color: PdfColors.white)),
+                        ],
+                      ),
+                      pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.end,
+                        children: [
+                          pw.Text('صافي الراتب المستحق للصرف', style: tBold(8.5, color: PdfColors.white)),
+                          pw.Text('${effectiveNet.toStringAsFixed(2)} ج.م', style: tBold(14, color: PdfColors.white)),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                pw.SizedBox(height: 14),
                 pw.Row(
                   mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                   children: [
-                    // توقيع الموظف
-                    pw.Expanded(
-                      child: pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 2.5, horizontal: 6),
-                        decoration: pw.BoxDecoration(
-                          border: pw.Border.all(color: PdfColors.grey300, width: 0.6),
-                          borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                        ),
-                        child: pw.Column(
-                          children: [
-                            pw.Text('توقيع الموظف المستلم', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
-                            pw.SizedBox(height: 4),
-                            pw.Text(user.name, style: const pw.TextStyle(fontSize: 7, color: PdfColors.grey700)),
-                          ],
-                        ),
-                      ),
-                    ),
-                    pw.SizedBox(width: 8),
-                    // توقيع الإدارة المالية
-                    pw.Expanded(
-                      child: pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 2.5, horizontal: 6),
-                        decoration: pw.BoxDecoration(
-                          border: pw.Border.all(color: PdfColors.grey300, width: 0.6),
-                          borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                        ),
-                        child: pw.Column(
-                          children: [
-                            pw.Text('توقيع الإدارة المالية', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
-                            pw.SizedBox(height: 4),
-                            pw.Text('المحاسب المالي والختم', style: const pw.TextStyle(fontSize: 7, color: PdfColors.grey700)),
-                          ],
-                        ),
-                      ),
-                    ),
-                    pw.SizedBox(width: 8),
-                    // اعتماد المدير العام
-                    pw.Expanded(
-                      child: pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(vertical: 2.5, horizontal: 6),
-                        decoration: pw.BoxDecoration(
-                          border: pw.Border.all(color: PdfColors.grey300, width: 0.6),
-                          borderRadius: const pw.BorderRadius.all(pw.Radius.circular(4)),
-                        ),
-                        child: pw.Column(
-                          children: [
-                            pw.Text('اعتماد المدير العام', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
-                            pw.SizedBox(height: 4),
-                            pw.Text('د. سيف مقرب - المدير العام للصيدليات', style: const pw.TextStyle(fontSize: 7, color: PdfColors.grey700)),
-                          ],
-                        ),
-                      ),
-                    ),
+                    _sigCard(fonts, 'إعداد شئون العاملين'),
+                    _sigCard(fonts, 'اعتماد المدير العام'),
+                    _sigCard(fonts, 'توقيع الموظف بالاستلام'),
                   ],
                 ),
               ],
             ),
-          );
-        },
+          ),
+        ],
       ),
     );
 
     return pdf.save();
   }
 
-  static pw.Widget _summaryChip(String title, String val) {
-    return pw.Row(
-      children: [
-        pw.Text(
-          '$title ',
-          style: const pw.TextStyle(fontSize: 7, color: PdfColors.grey300),
-        ),
-        pw.Text(
-          val,
-          style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
-        ),
-      ],
-    );
-  }
-
-  static pw.Widget _tableHCell(String text) {
+  static pw.Widget _rateRow(
+    _CairoPdfFonts fonts,
+    String label,
+    String value, {
+    bool highlight = false,
+  }) {
     return pw.Padding(
-      padding: const pw.EdgeInsets.symmetric(vertical: 2, horizontal: 2),
-      child: pw.Text(
-        text,
-        style: pw.TextStyle(fontSize: 6.8, fontWeight: pw.FontWeight.bold, color: PdfColors.grey900),
-        textAlign: pw.TextAlign.center,
+      padding: const pw.EdgeInsets.symmetric(vertical: 1.5),
+      child: pw.Row(
+        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+        children: [
+          pw.Text(label, style: pw.TextStyle(font: fonts.regular, fontSize: 7.4, color: _mutedText)),
+          pw.Text(
+            value,
+            style: pw.TextStyle(
+              font: highlight ? fonts.bold : fonts.regular,
+              fontSize: 7.6,
+              color: highlight ? _tealPrimary : _slateText,
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  static pw.Widget _tableBCell(String text, {bool isBold = false, bool isGreen = false, bool isRed = false}) {
-    return pw.Padding(
-      padding: const pw.EdgeInsets.symmetric(vertical: 2, horizontal: 2),
-      child: pw.Text(
-        text,
-        style: pw.TextStyle(
-          fontSize: 6.8,
-          fontWeight: isBold ? pw.FontWeight.bold : pw.FontWeight.normal,
-          color: isGreen ? PdfColors.green800 : (isRed ? PdfColors.red800 : PdfColors.grey900),
-        ),
-        textAlign: pw.TextAlign.center,
+  static pw.Widget _sigCard(_CairoPdfFonts fonts, String title) {
+    return pw.Container(
+      width: 155,
+      padding: const pw.EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+      decoration: pw.BoxDecoration(
+        color: _surfaceLight,
+        borderRadius: pw.BorderRadius.circular(5),
+        border: pw.Border.all(color: _borderLight, width: 0.6),
+      ),
+      child: pw.Column(
+        children: [
+          pw.Text(title, style: pw.TextStyle(font: fonts.bold, fontSize: 8, color: _slateText)),
+          pw.SizedBox(height: 18),
+          pw.Divider(color: _borderLight),
+        ],
       ),
     );
   }
 
-  static String _getArabicDayName(String dateStr) {
-    try {
-      final dt = DateTime.parse(dateStr);
-      switch (dt.weekday) {
-        case DateTime.saturday:
-          return 'السبت';
-        case DateTime.sunday:
-          return 'الأحد';
-        case DateTime.monday:
-          return 'الإثنين';
-        case DateTime.tuesday:
-          return 'الثلاثاء';
-        case DateTime.wednesday:
-          return 'الأربعاء';
-        case DateTime.thursday:
-          return 'الخميس';
-        case DateTime.friday:
-          return 'الجمعة';
-      }
-    } catch (_) {}
-    return '';
-  }
-
-  /// فتح نافذة المعاينة والطباعة المباشرة من النظام
-  static Future<void> printOrExportPdf({
+  /// التوافق العكسي مع الاستدعاءات القائمة بتمريرها مباشرة للمولد الرسمي Portrait A4
+  static Future<Uint8List> generateAttendancePdf({
     required UserModel user,
     required List<AttendanceRecord> records,
     required SalarySlipModel salarySlip,
@@ -934,9 +916,11 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? loans,
     List<Map<String, dynamic>>? penalties,
     List<Map<String, dynamic>>? adjustments,
+    List<Map<String, dynamic>>? secondments,
+    List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
-  }) async {
-    final pdfBytes = await generateAttendancePdf(
+  }) {
+    return generateOfficialPayslipPdf(
       user: user,
       records: records,
       salarySlip: salarySlip,
@@ -945,16 +929,13 @@ class AttendancePdfService {
       loans: loans,
       penalties: penalties,
       adjustments: adjustments,
+      secondments: secondments,
+      absenceRecords: absenceRecords,
       orgSettings: orgSettings,
-    );
-
-    await Printing.layoutPdf(
-      onLayout: (PdfPageFormat format) async => pdfBytes,
-      name: 'كشف_بصمة_${user.code}_$month.pdf',
     );
   }
 
-  /// مشاركة ملف الـ PDF كملف مستند عبر الواتساب أو التطبيقات الأخرى
+  /// التوافق العكسي لمشاركة الكشف مباشرة
   static Future<void> sharePdf({
     required UserModel user,
     required List<AttendanceRecord> records,
@@ -964,9 +945,11 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? loans,
     List<Map<String, dynamic>>? penalties,
     List<Map<String, dynamic>>? adjustments,
+    List<Map<String, dynamic>>? secondments,
+    List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
-  }) async {
-    final pdfBytes = await generateAttendancePdf(
+  }) {
+    return printOrExportPdf(
       user: user,
       records: records,
       salarySlip: salarySlip,
@@ -975,12 +958,43 @@ class AttendancePdfService {
       loans: loans,
       penalties: penalties,
       adjustments: adjustments,
+      secondments: secondments,
+      absenceRecords: absenceRecords,
+      orgSettings: orgSettings,
+    );
+  }
+
+  /// معاينة وطباعة ومشاركة كشف البصمات والراتب الرسمي
+  static Future<void> printOrExportPdf({
+    required UserModel user,
+    required List<AttendanceRecord> records,
+    required SalarySlipModel salarySlip,
+    required String month,
+    List<Map<String, dynamic>>? rawShifts,
+    List<Map<String, dynamic>>? loans,
+    List<Map<String, dynamic>>? penalties,
+    List<Map<String, dynamic>>? adjustments,
+    List<Map<String, dynamic>>? secondments,
+    List<Map<String, dynamic>>? absenceRecords,
+    Map<String, dynamic>? orgSettings,
+  }) async {
+    final pdfBytes = await generateOfficialPayslipPdf(
+      user: user,
+      records: records,
+      salarySlip: salarySlip,
+      month: month,
+      rawShifts: rawShifts,
+      loans: loans,
+      penalties: penalties,
+      adjustments: adjustments,
+      secondments: secondments,
+      absenceRecords: absenceRecords,
       orgSettings: orgSettings,
     );
 
     await Printing.sharePdf(
       bytes: pdfBytes,
-      filename: 'كشف_بصمة_${user.code}_$month.pdf',
+      filename: 'كشف_مرتب_وبصمات_${user.code}_$month.pdf',
     );
   }
 
@@ -994,11 +1008,13 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? loans,
     List<Map<String, dynamic>>? penalties,
     List<Map<String, dynamic>>? adjustments,
+    List<Map<String, dynamic>>? secondments,
+    List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
   }) async {
     await AppNotificationService.requestStoragePermission();
 
-    final pdfBytes = await generateAttendancePdf(
+    final pdfBytes = await generateOfficialPayslipPdf(
       user: user,
       records: records,
       salarySlip: salarySlip,
@@ -1007,6 +1023,8 @@ class AttendancePdfService {
       loans: loans,
       penalties: penalties,
       adjustments: adjustments,
+      secondments: secondments,
+      absenceRecords: absenceRecords,
       orgSettings: orgSettings,
     );
 

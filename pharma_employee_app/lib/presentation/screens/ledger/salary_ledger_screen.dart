@@ -12,6 +12,8 @@ import '../../../data/models/user_model.dart';
 import '../../../data/repositories/employee_repository.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../widgets/permission_gate.dart';
+import 'payslip_pdf_preview_screen.dart';
 
 class SalaryLedgerScreen extends ConsumerStatefulWidget {
   const SalaryLedgerScreen({super.key});
@@ -540,9 +542,12 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final user = ref.watch(authProvider).user;
     final empDataState = ref.watch(employeeDataProvider);
     final snapshot = empDataState.snapshot;
+    final user = snapshot?.user ?? ref.watch(authProvider).user;
+    if (!resolveLivePermissions(ref, fallbackUser: user).canViewSalary) {
+      return const AccessDeniedScaffold(screenTitle: 'كشف الراتب ومسير الأجور');
+    }
     final orgSettings = snapshot?.orgSettings;
 
     final availableCycles = PeriodCycleService.getAvailableCycles(orgSettings);
@@ -583,14 +588,18 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
         (user?.extraAllowance ?? 0.0) +
         (user?.fixedAllowances ?? 0.0);
 
-    final adjustmentsList = snapshot?.adjustments ?? [];
+    final adjustmentsList = PayrollCalculationService.deduplicateAdjustments(
+      snapshot?.adjustments ?? const [],
+    );
     final cycleAdjustments = adjustmentsList.where((a) {
       final dateStr = a['date']?.toString() ?? a['createdAt']?.toString() ?? '';
       final isCycle =
           cycleRange.containsDateStr(dateStr) || a['month'] == _selectedMonth;
       final type = a['type']?.toString().toLowerCase() ?? '';
+      final subType = a['subType']?.toString().toLowerCase() ?? '';
       return isCycle &&
           (type == 'bonus' ||
+              subType == 'bonus' ||
               type == 'reward' ||
               type == 'allowance' ||
               type == 'incentive');
@@ -601,11 +610,14 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
     });
     final totalAllowances = fixedAllowances + cycleBonuses;
 
-    // 3. إجمالي الجزاءات الموقعة في نطاق دورة الشهر المختار حصراً
-    final allPenalties = snapshot?.penalties ?? [];
+    // 3. إجمالي الجزاءات الموقعة في نطاق دورة الشهر المختار حصراً (بدون تكرار أو Grace صفري)
+    final allPenalties = PayrollCalculationService.deduplicateAndNormalizePenalties(
+      snapshot?.penalties ?? const [],
+      financialOnly: true,
+    );
     final monthPenalties = allPenalties.where((p) {
       final dateStr = p['date']?.toString() ?? p['createdAt']?.toString() ?? '';
-      return cycleRange.containsDateStr(dateStr);
+      return cycleRange.containsDateStr(dateStr) || dateStr.isEmpty;
     }).toList();
     final totalPenalties = monthPenalties.fold<double>(0.0, (acc, p) {
       final amt =
@@ -663,6 +675,7 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
     if (authSummary == null &&
         user != null &&
         user.code.trim().isNotEmpty &&
+        (snapshot?.isLiveOnline == true || _hasManualMonthSelection) &&
         !empDataState.isLoading &&
         !_isFetchingCycleSummary &&
         !_attemptedCycleSummaryMonths.contains(_selectedMonth)) {
@@ -740,6 +753,10 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
       employeeId: user?.id ?? '',
       month: _selectedMonth,
       baseSalary: baseEarnings,
+      overtimeEarnings: payrollCalc.totalOvertimeEarnings,
+      approvedOvertimeHours: payrollCalc.totalApprovedOvertimeHours,
+      pendingOvertimeHours: payrollCalc.totalPendingOvertimeHours,
+      rejectedOvertimeHours: payrollCalc.totalRejectedOvertimeHours,
       hourlyRate: primaryHourlyRate,
       workedHours: totalWorkedHours,
       targetHours: 208.0,
@@ -747,6 +764,12 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
       bonuses: effectiveBonuses,
       penalties: effectivePenalties,
       advances: effectiveAdvances,
+      monthlyCashLoans: payrollCalc.loanBreakdown.monthlyCashTotal,
+      installmentCashLoans: payrollCalc.loanBreakdown.installmentCashTotal,
+      creditMedicineLoans: payrollCalc.loanBreakdown.creditMedicineTotal,
+      latenessDeductions: payrollCalc.totalLatenessDeductions,
+      adminPenalties: payrollCalc.totalAdminPenalties,
+      absenceDays: payrollCalc.totalAbsenceDays,
       netSalary: netSalary,
       isPaid: false,
       branchShares: branchShares,
@@ -763,6 +786,34 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
       accomplishedWorkDaysCount: payrollCalc.accomplishedWorkDaysCount,
     );
 
+    final rawShiftsMaps = (snapshot?.allShifts ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    final allLoansJson = allLoans.map((l) => l.toJson()).toList();
+    final cycleSecondments = snapshot?.secondments ?? [];
+
+    void openOfficialPdfPreview() {
+      if (user == null) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PayslipPdfPreviewScreen(
+            user: user,
+            records: monthAttendanceRecords,
+            salarySlip: realSlip,
+            month: _selectedMonth,
+            rawShifts: rawShiftsMaps,
+            loans: allLoansJson,
+            penalties: monthPenalties.map((p) => Map<String, dynamic>.from(p)).toList(),
+            adjustments: cycleAdjustments,
+            secondments: cycleSecondments,
+            orgSettings: orgSettings,
+          ),
+        ),
+      );
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -774,49 +825,44 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
           ),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.download_for_offline_rounded),
-            tooltip: 'حفظ كشف الراتب في التخزين (Downloads)',
-            onPressed: () async {
-              if (user != null) {
-                final path = await AttendancePdfService.savePdfToStorage(
-                  user: user,
-                  records: monthAttendanceRecords,
-                  salarySlip: realSlip,
-                  month: _selectedMonth,
-                );
-                if (context.mounted && path != null) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        '✅ تم حفظ كشف الراتب بنجاح وإرسال إشعار للنظام:\n$path',
-                      ),
-                      backgroundColor: AppColors.primary,
-                      duration: const Duration(seconds: 4),
-                    ),
+          if (resolveLivePermissions(ref, fallbackUser: user).canExportExcel)
+            IconButton(
+              icon: const Icon(Icons.download_for_offline_rounded),
+              tooltip: 'حفظ كشف الراتب في التخزين (Downloads)',
+              onPressed: () async {
+                if (user != null) {
+                  final path = await AttendancePdfService.savePdfToStorage(
+                    user: user,
+                    records: monthAttendanceRecords,
+                    salarySlip: realSlip,
+                    month: _selectedMonth,
+                    rawShifts: rawShiftsMaps,
+                    loans: allLoansJson,
+                    penalties: monthPenalties.map((p) => Map<String, dynamic>.from(p)).toList(),
+                    adjustments: cycleAdjustments,
+                    secondments: cycleSecondments,
+                    orgSettings: orgSettings,
                   );
+                  if (context.mounted && path != null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          '✅ تم حفظ كشف الراتب بنجاح وإرسال إشعار للنظام:\n$path',
+                        ),
+                        backgroundColor: AppColors.primary,
+                        duration: const Duration(seconds: 4),
+                      ),
+                    );
+                  }
                 }
-              }
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.picture_as_pdf_rounded),
-            tooltip: 'طباعة وتصدير كشف البصمة والراتب PDF',
-            onPressed: () {
-              if (user != null) {
-                AttendancePdfService.printOrExportPdf(
-                  user: user,
-                  records: monthAttendanceRecords,
-                  salarySlip: realSlip,
-                  month: _selectedMonth,
-                  loans: activeLoans.map((l) => l.toJson()).toList(),
-                  penalties: monthPenalties.map((p) => Map<String, dynamic>.from(p)).toList(),
-                  adjustments: cycleAdjustments,
-                  orgSettings: orgSettings,
-                );
-              }
-            },
-          ),
+              },
+            ),
+          if (resolveLivePermissions(ref, fallbackUser: user).canExportExcel)
+            IconButton(
+              icon: const Icon(Icons.picture_as_pdf_rounded),
+              tooltip: 'معاينة وطباعة كشف المرتب الرسمي PDF (A4)',
+              onPressed: openOfficialPdfPreview,
+            ),
           IconButton(
             icon: const Icon(Icons.receipt_long_rounded),
             tooltip: 'معاينة المسير المعتمد',
@@ -871,16 +917,20 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                     color: AppColors.primary,
                     size: 20,
                   ),
-                  const SizedBox(width: 12),
-                  Text(
-                    'الفترة المعتمدة للرواتب:',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      'الفترة المعتمدة:',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : const Color(0xFF0F172A),
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: DropdownButton<String>(
                       value:
@@ -1217,37 +1267,51 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'صافي الصرف الفعلي المعتمد',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                          color: isDark
-                              ? Colors.white70
-                              : const Color(0xFF0F172A),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'صافي الصرف الفعلي المعتمد',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                            color: isDark
+                                ? Colors.white70
+                                : const Color(0xFF0F172A),
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        cycleRange.label,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: isDark ? Colors.grey : const Color(0xFF64748B),
+                        const SizedBox(height: 4),
+                        Text(
+                          cycleRange.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: isDark ? Colors.grey : const Color(0xFF64748B),
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                  Text(
-                    '${realSlip.netSalary.toStringAsFixed(2)} ج.م',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w900,
-                      color: realSlip.netSalary >= 0
-                          ? AppColors.primary
-                          : AppColors.danger,
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: Text(
+                        '${realSlip.netSalary.toStringAsFixed(2)} ج.م',
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w900,
+                          color: realSlip.netSalary >= 0
+                              ? AppColors.primary
+                              : AppColors.danger,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -1353,32 +1417,45 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Row(
-                        children: [
-                          const Icon(
-                            Icons.storefront,
-                            color: AppColors.primary,
-                            size: 18,
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            bs.branchName,
-                            style: TextStyle(
+                      Expanded(
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.storefront,
+                              color: AppColors.primary,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                bs.branchName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                  color: isDark
+                                      ? Colors.white
+                                      : const Color(0xFF0F172A),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            '${bs.workedHours.toStringAsFixed(1)} س • ${bs.shareAmount.toStringAsFixed(2)} ج.م',
+                            maxLines: 1,
+                            style: const TextStyle(
+                              fontSize: 12,
                               fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                              color: isDark
-                                  ? Colors.white
-                                  : const Color(0xFF0F172A),
+                              color: AppColors.primary,
                             ),
                           ),
-                        ],
-                      ),
-                      Text(
-                        '${bs.workedHours.toStringAsFixed(1)} س • ${bs.shareAmount.toStringAsFixed(2)} ج.م',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primary,
                         ),
                       ),
                     ],
@@ -1477,31 +1554,38 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: AppColors.primary.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
+              Expanded(
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: AppColors.primary.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(
+                        Icons.add_circle_outline_rounded,
+                        color: AppColors.primary,
+                        size: 18,
+                      ),
                     ),
-                    child: const Icon(
-                      Icons.add_circle_outline_rounded,
-                      color: AppColors.primary,
-                      size: 18,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'تفاصيل البدلات والمكافآت المعتمدة',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                          color: isDark ? Colors.white : const Color(0xFF0F172A),
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'تفاصيل البدلات والمكافآت المعتمدة',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : const Color(0xFF0F172A),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '+${totalAllowances.toStringAsFixed(2)} ج.م',
                 style: const TextStyle(
@@ -1615,31 +1699,38 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: AppColors.warning.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
+              Expanded(
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: AppColors.warning.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(
+                        Icons.account_balance_wallet_outlined,
+                        color: AppColors.warning,
+                        size: 18,
+                      ),
                     ),
-                    child: const Icon(
-                      Icons.account_balance_wallet_outlined,
-                      color: AppColors.warning,
-                      size: 18,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'أقساط السلف والمديونيات الجارية',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                          color: isDark ? Colors.white : const Color(0xFF0F172A),
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'أقساط السلف والمديونيات الجارية',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : const Color(0xFF0F172A),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '-${totalAdvances.toStringAsFixed(2)} ج.م',
                 style: const TextStyle(
@@ -1768,31 +1859,38 @@ class _SalaryLedgerScreenState extends ConsumerState<SalaryLedgerScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: AppColors.danger.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
+              Expanded(
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: AppColors.danger.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(
+                        Icons.remove_circle_outline_rounded,
+                        color: AppColors.danger,
+                        size: 18,
+                      ),
                     ),
-                    child: const Icon(
-                      Icons.remove_circle_outline_rounded,
-                      color: AppColors.danger,
-                      size: 18,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'جزاءات وخصومات دورة الشهر حصراً',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                          color: isDark ? Colors.white : const Color(0xFF0F172A),
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'جزاءات وخصومات دورة الشهر حصراً',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : const Color(0xFF0F172A),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '-${totalPenalties.toStringAsFixed(2)} ج.م',
                 style: const TextStyle(

@@ -8,6 +8,7 @@ import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../../data/repositories/employee_repository.dart';
 import '../../widgets/biometrics/face_camera_scanner_modal.dart';
+import '../../widgets/permission_gate.dart';
 
 class ElectronicBiometricsScreen extends ConsumerStatefulWidget {
   const ElectronicBiometricsScreen({super.key});
@@ -475,6 +476,10 @@ class _ElectronicBiometricsScreenState
 
   @override
   Widget build(BuildContext context) {
+    final perms = resolveLivePermissions(ref);
+    if (!(perms.canLivePunch || perms.canEnrollBiometric)) {
+      return const AccessDeniedScaffold(screenTitle: 'البصمة الإلكترونية');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final empData = ref.watch(employeeDataProvider);
     final snapshot = empData.snapshot;
@@ -633,9 +638,10 @@ class _ElectronicBiometricsScreenState
                   ),
                   const SizedBox(height: 12),
 
-                  if (isApprovedReset ||
-                      (!hasBiometric && !isPendingRegistration) ||
-                      (hasBiometric && !hasDescriptorVector && !isPendingRegistration)) ...[
+                  if ((isApprovedReset ||
+                          (!hasBiometric && !isPendingRegistration) ||
+                          (hasBiometric && !hasDescriptorVector && !isPendingRegistration)) &&
+                      perms.canEnrollBiometric) ...[
                     // زر تسجيل أو استكمال التقاط ملامح الوجه
                     SizedBox(
                       width: double.infinity,
@@ -669,61 +675,86 @@ class _ElectronicBiometricsScreenState
                     const SizedBox(height: 14),
                   ],
 
+                  if ((isApprovedReset || (!hasBiometric && !isPendingRegistration)) &&
+                      !perms.canEnrollBiometric)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(14),
+                      margin: const EdgeInsets.only(bottom: 14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFFFCA5A5)),
+                      ),
+                      child: const Text(
+                        '🔒 تسجيل أو تحديث بصمة الوجه الذاتية مقيد من الإدارة العليا حالياً.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF991B1B),
+                        ),
+                      ),
+                    ),
+
                   if (hasBiometric) ...[
                     Row(
                       children: [
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: _testFaceMatch,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.primary,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
+                        if (perms.canLivePunch)
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: _testFaceMatch,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.primary,
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(vertical: 14),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
                               ),
-                            ),
-                            icon: const Icon(Icons.security_rounded, size: 18),
-                            label: const Text(
-                              'اختبار المطابقة',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: isPendingReset
-                                ? null
-                                : _showResetBiometricDialog,
-                            style: OutlinedButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              side: BorderSide(
-                                color: isDark
-                                    ? AppColors.darkBorder
-                                    : const Color(0xFFCBD5E1),
-                              ),
-                            ),
-                            icon: const Icon(
-                              Icons.restart_alt_rounded,
-                              size: 18,
-                              color: AppColors.warning,
-                            ),
-                            label: const Text(
-                              'إعادة تعيين',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
+                              icon: const Icon(Icons.security_rounded, size: 18),
+                              label: const Text(
+                                'اختبار المطابقة',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
                             ),
                           ),
-                        ),
+                        if (perms.canLivePunch && perms.canEnrollBiometric)
+                          const SizedBox(width: 12),
+                        if (perms.canEnrollBiometric)
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: isPendingReset
+                                  ? null
+                                  : _showResetBiometricDialog,
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(vertical: 14),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                side: BorderSide(
+                                  color: isDark
+                                      ? AppColors.darkBorder
+                                      : const Color(0xFFCBD5E1),
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.restart_alt_rounded,
+                                size: 18,
+                                color: AppColors.warning,
+                              ),
+                              label: const Text(
+                                'إعادة تعيين',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ],

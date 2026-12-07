@@ -8,6 +8,7 @@ import '../../../data/models/user_model.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../providers/requests_provider.dart';
+import '../../widgets/permission_gate.dart';
 import 'leave_request_form.dart';
 import 'permission_form.dart';
 import 'loan_request_form.dart';
@@ -147,8 +148,20 @@ class _CategoryRequestsScreenState
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final user = ref.watch(authProvider).user;
+    final perms = resolveLivePermissions(ref, fallbackUser: user);
+    final bool isAllowed = switch (widget.category) {
+      RequestCategory.leaves => perms.canApplyLeave,
+      RequestCategory.permissions => perms.canApplyPermission,
+      RequestCategory.loans => perms.canApplyLoan,
+      RequestCategory.swaps => perms.canApplySwap,
+      RequestCategory.missedPunches => perms.canManualShift,
+      RequestCategory.resignations => perms.canApplyResignation,
+    };
+    if (!isAllowed) {
+      return AccessDeniedScaffold(screenTitle: widget.category.titleAr);
+    }
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final reqState = ref.watch(requestsProvider);
     final empDataState = ref.watch(employeeDataProvider);
 

@@ -59,11 +59,16 @@ class AppRealtimeSocketService {
         debugPrint('⚡ [Socket.io] Connected to server: $uri');
         isConnected.value = true;
 
-        // الانضمام لغرفة الموظف وغرفة الفرع
-        _socket!.emit('join', 'room:employee:${user.id}');
-        if (user.branchId != null && user.branchId!.isNotEmpty) {
-          _socket!.emit('join', 'room:branch:${user.branchId}');
-        }
+        // الانضمام لغرفة الموظف وغرفة الفرع بالحدث الرسمي المعتمد بالسيرفر (join_room)
+        final normalizedRole = user.isSuperAdmin
+            ? 'owner'
+            : (user.isAdmin ? 'admin' : 'employee');
+        _socket!.emit('join_room', {
+          'employeeId': user.id,
+          'employeeCode': user.code,
+          'branchId': user.branchId ?? '',
+          'role': normalizedRole,
+        });
       });
 
       _socket!.onDisconnect((_) {
@@ -131,12 +136,17 @@ class AppRealtimeSocketService {
     }
   }
 
-  /// قطع الاتصال
-  void disconnect() {
+  /// قطع الاتصال مع خيار المسح الكامل لهوية المستخدم ومستمعي الأحداث عند تسجيل الخروج
+  void disconnect({bool clearSession = true}) {
     if (_socket != null) {
       _socket!.disconnect();
       _socket!.dispose();
       _socket = null;
+    }
+    if (clearSession) {
+      _currentUser = null;
+      _currentToken = null;
+      _listeners.clear();
     }
     isConnected.value = false;
   }

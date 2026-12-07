@@ -7,19 +7,128 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.HashMap
 
-class MainActivity : FlutterActivity() {
-    private val CHANNEL = "com.pharma.employee/package_installer"
+class MainActivity : FlutterFragmentActivity() {
+
+    private val legacyInstallerChannel = "com.pharma.employee/package_installer"
+    private val updaterMethodChannel = "com.pharma.employee/updater"
+    private val updaterEventChannel = "com.pharma.employee/updater_progress"
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var eventSink: EventChannel.EventSink? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+
+        // 1. Native Resumable Foreground APK Updater EventChannel + MethodChannel
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, updaterEventChannel).setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                    ApkUpdateDownloadService.progressListener = { payload ->
+                        mainHandler.post { eventSink?.success(payload) }
+                    }
+                    events?.success(ApkUpdateDownloadService.getSavedStatus(this@MainActivity))
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
+                    ApkUpdateDownloadService.progressListener = null
+                }
+            }
+        )
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updaterMethodChannel).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startBackgroundDownload" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    val versionCode = call.argument<Int>("versionCode") ?: 0
+                    val versionName = call.argument<String>("versionName") ?: ""
+                    val sha256 = call.argument<String>("sha256") ?: ""
+                    val fileSize = call.argument<Number>("fileSize")?.toLong() ?: 0L
+
+                    val svcIntent = Intent(this, ApkUpdateDownloadService::class.java).apply {
+                        putExtra(ApkUpdateDownloadService.EXTRA_URL, url)
+                        putExtra(ApkUpdateDownloadService.EXTRA_VERSION_CODE, versionCode)
+                        putExtra(ApkUpdateDownloadService.EXTRA_VERSION_NAME, versionName)
+                        putExtra(ApkUpdateDownloadService.EXTRA_SHA256, sha256)
+                        putExtra(ApkUpdateDownloadService.EXTRA_FILE_SIZE, fileSize)
+                    }
+                    ContextCompat.startForegroundService(this, svcIntent)
+                    result.success(true)
+                }
+
+                "getDownloadStatus" -> {
+                    result.success(ApkUpdateDownloadService.getSavedStatus(this))
+                }
+
+                "getUpdatesDirectory" -> {
+                    val dir = getExternalFilesDir("updates") ?: filesDir
+                    if (!dir.exists()) dir.mkdirs()
+                    result.success(dir.absolutePath)
+                }
+
+                "canRequestPackageInstalls" -> {
+                    val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        packageManager.canRequestPackageInstalls()
+                    } else {
+                        true
+                    }
+                    result.success(allowed)
+                }
+
+                "openInstallPermissionSettings" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                            data = Uri.parse("package:$packageName")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    }
+                    result.success(true)
+                }
+
+                "installApk" -> {
+                    val apkPath = call.argument<String>("apkPath") ?: ""
+                    launchApkInstall(apkPath, result)
+                }
+
+                "getAppVersionInfo" -> {
+                    try {
+                        val pInfo = packageManager.getPackageInfo(packageName, 0)
+                        val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            pInfo.longVersionCode.toInt()
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pInfo.versionCode
+                        }
+                        result.success(
+                            mapOf(
+                                "versionName" to (pInfo.versionName ?: "1.2.85"),
+                                "versionCode" to vCode
+                            )
+                        )
+                    } catch (e: Exception) {
+                        result.success(mapOf("versionName" to "1.2.85", "versionCode" to 67))
+                    }
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+
+        // 2. Legacy DownloadManager + FileProvider channel kept for backward compatibility
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, legacyInstallerChannel).setMethodCallHandler { call, result ->
             when (call.method) {
                 "startNativeDownload" -> {
                     val url = call.argument<String>("url")
@@ -34,8 +143,6 @@ class MainActivity : FlutterActivity() {
                     try {
                         val downloadManager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                         val uri = Uri.parse(url)
-
-                        // حذف الملف القديم إن وجد لمنع التضارب
                         val destDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                         if (destDir != null) {
                             val oldFile = File(destDir, fileName)
@@ -43,7 +150,6 @@ class MainActivity : FlutterActivity() {
                                 try { oldFile.delete() } catch (_: Exception) {}
                             }
                         }
-
                         val request = DownloadManager.Request(uri).apply {
                             setTitle(title)
                             setDescription(description)
@@ -52,9 +158,7 @@ class MainActivity : FlutterActivity() {
                             setAllowedOverMetered(true)
                             setAllowedOverRoaming(true)
                         }
-
-                        val downloadId = downloadManager.enqueue(request)
-                        result.success(downloadId)
+                        result.success(downloadManager.enqueue(request))
                     } catch (e: Exception) {
                         result.error("DOWNLOAD_START_FAILED", e.localizedMessage, e.message)
                     }
@@ -66,35 +170,29 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     val fileName = call.argument<String>("fileName") ?: "pharmacy_update.apk"
-
                     try {
                         val downloadManager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                        val query = DownloadManager.Query().setFilterById(downloadId)
-                        val cursor = downloadManager.query(query)
-
+                        val cursor = downloadManager.query(DownloadManager.Query().setFilterById(downloadId))
                         if (cursor != null && cursor.moveToFirst()) {
                             val statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
                             val status = if (statusCol != -1) cursor.getInt(statusCol) else -1
-                            val bytesDownloadedCol = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                            val bytesDownloaded = if (bytesDownloadedCol != -1) cursor.getLong(bytesDownloadedCol) else 0L
-                            val bytesTotalCol = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                            val bytesTotal = if (bytesTotalCol != -1) cursor.getLong(bytesTotalCol) else 0L
-
+                            val bytesDownCol = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                            val bytesDown = if (bytesDownCol != -1) cursor.getLong(bytesDownCol) else 0L
+                            val bytesTotCol = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                            val bytesTot = if (bytesTotCol != -1) cursor.getLong(bytesTotCol) else 0L
                             val resMap = HashMap<String, Any>()
-                            resMap["bytesDownloaded"] = bytesDownloaded
-                            resMap["bytesTotal"] = bytesTotal
-
+                            resMap["bytesDownloaded"] = bytesDown
+                            resMap["bytesTotal"] = bytesTot
                             when (status) {
                                 DownloadManager.STATUS_SUCCESSFUL -> {
                                     resMap["status"] = "successful"
                                     val destDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                                     val destFile = if (destDir != null) File(destDir, fileName) else null
-                                    if (destFile != null && destFile.exists()) {
-                                        resMap["filePath"] = destFile.absolutePath
+                                    resMap["filePath"] = if (destFile != null && destFile.exists()) {
+                                        destFile.absolutePath
                                     } else {
                                         val uriCol = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
-                                        val localUri = if (uriCol != -1) cursor.getString(uriCol) else ""
-                                        resMap["filePath"] = localUri
+                                        if (uriCol != -1) cursor.getString(uriCol) else ""
                                     }
                                 }
                                 DownloadManager.STATUS_RUNNING -> resMap["status"] = "running"
@@ -103,8 +201,7 @@ class MainActivity : FlutterActivity() {
                                 DownloadManager.STATUS_FAILED -> {
                                     resMap["status"] = "failed"
                                     val reasonCol = cursor.getColumnIndex(DownloadManager.COLUMN_REASON)
-                                    val reason = if (reasonCol != -1) cursor.getInt(reasonCol) else -1
-                                    resMap["reason"] = reason
+                                    resMap["reason"] = if (reasonCol != -1) cursor.getInt(reasonCol) else -1
                                 }
                                 else -> resMap["status"] = "unknown"
                             }
@@ -125,7 +222,7 @@ class MainActivity : FlutterActivity() {
                             val downloadManager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                             downloadManager.remove(downloadId)
                             result.success(true)
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             result.success(false)
                         }
                     } else {
@@ -133,53 +230,60 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "installApk" -> {
-                    val filePath = call.argument<String>("filePath")
-                    if (filePath.isNullOrEmpty()) {
-                        result.error("INVALID_PATH", "مسار ملف APK غير صالح", null)
-                        return@setMethodCallHandler
-                    }
-                    try {
-                        val file = File(filePath)
-                        if (!file.exists()) {
-                            result.error("FILE_NOT_FOUND", "ملف APK غير موجود على هذا المسار", null)
-                            return@setMethodCallHandler
-                        }
-                        val context = applicationContext
-                        val contentUri = FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.fileprovider",
-                            file
-                        )
-                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(contentUri, "application/vnd.android.package-archive")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-
-                        // Explicitly grant URI read permission to all matching package installer handlers
-                        val resolveInfoList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            packageManager.queryIntentActivities(
-                                installIntent,
-                                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
-                            )
-                        } else {
-                            @Suppress("DEPRECATION")
-                            packageManager.queryIntentActivities(installIntent, PackageManager.MATCH_DEFAULT_ONLY)
-                        }
-
-                        for (resolveInfo in resolveInfoList) {
-                            val targetPackage = resolveInfo.activityInfo.packageName
-                            grantUriPermission(targetPackage, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-
-                        startActivity(installIntent)
-                        result.success(true)
-                    } catch (e: Exception) {
-                        result.error("INSTALL_FAILED", e.localizedMessage, e.message)
-                    }
+                    val filePath = call.argument<String>("filePath") ?: ""
+                    launchApkInstall(filePath, result)
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun launchApkInstall(apkPath: String, result: MethodChannel.Result) {
+        if (apkPath.isEmpty()) {
+            result.error("INVALID_PATH", "مسار ملف APK غير صالح", null)
+            return
+        }
+        val apkFile = File(apkPath)
+        if (!apkFile.exists()) {
+            result.error("APK_NOT_FOUND", "ملف التحديث غير موجود: $apkPath", null)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:$packageName")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(settingsIntent)
+            result.error("PERMISSION_REQUIRED", "يرجى تفعيل إذن تثبيت التطبيقات من هذا المصدر ثم إعادة الضغط على تثبيت", null)
+            return
+        }
+        try {
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val resolveInfoList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(
+                    installIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(installIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+            for (resolveInfo in resolveInfoList) {
+                grantUriPermission(resolveInfo.activityInfo.packageName, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(installIntent)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("INSTALL_FAILED", e.localizedMessage, e.message)
         }
     }
 }

@@ -81,10 +81,10 @@ export async function renderHtmlToPdfBuffer(htmlContent) {
       '--no-first-run',
       '--no-pdf-header-footer',
       '--run-all-compositor-stages-before-draw',
-      '--virtual-time-budget=2500',
+      '--virtual-time-budget=1500',
       '--print-to-pdf=' + pdfPath,
       htmlPath
-    ], (err) => {
+    ], { timeout: 25000, maxBuffer: 20 * 1024 * 1024 }, (err) => {
       try {
         if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
       } catch { }
@@ -103,6 +103,9 @@ export async function renderHtmlToPdfBuffer(htmlContent) {
       try {
         const buffer = fs.readFileSync(pdfPath);
         fs.unlinkSync(pdfPath);
+        if (!buffer || buffer.length < 512) {
+          return reject(new Error('Generated PDF buffer is empty or invalid.'));
+        }
         resolve(buffer);
       } catch (readErr) {
         reject(readErr);
@@ -1161,7 +1164,7 @@ app.use((req, res, next) => {
 });
 
 app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 // 🛡️ حارس أمني لحماية بوابة إرسال الواتساب والـ PDF من الاستغلال الخارجي غير المصرح
 const WA_API_KEY = process.env.WA_API_KEY || process.env.JWT_SECRET || 'pharmacy_wa_gateway_key_2026';
@@ -1322,7 +1325,7 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
   const sId = extractSessionId(req);
   const session = getOrCreateSession(sId, false);
 
-  const { phone, jid: explicitJid, message, poll, pdfBase64, pdfHtml, documentBase64, documentMimeType, fileName, imageUrl, imageBase64, images, strictSession } = req.body;
+  const { phone, jid: explicitJid, message, poll, pdfBase64, pdfHtml, requirePdf, documentBase64, documentMimeType, fileName, imageUrl, imageBase64, images, strictSession } = req.body;
 
   if ((!phone && !explicitJid) || (!message && !poll && !pdfBase64 && !pdfHtml && !documentBase64 && !imageUrl && !imageBase64 && (!Array.isArray(images) || images.length === 0))) {
     return res.status(400).json({ success: false, error: 'رقم الهاتف ونص الرسالة أو ملف الميديا مطلوبان.' });
@@ -1367,14 +1370,25 @@ app.post(['/send', '/api/send', '/send-message', '/api/send-message', '/send-med
   try {
     let pdfBuffer = null;
     if (pdfBase64) {
-      pdfBuffer = Buffer.from(pdfBase64, 'base64');
-    } else if (pdfHtml) {
-      try {
-        console.log(`[WhatsApp:${activeSessionId}] 📄 Rendering PDF from HTML for +${jid}...`);
-        pdfBuffer = await renderHtmlToPdfBuffer(pdfHtml);
-      } catch (renderErr) {
-        console.error(`[WhatsApp:${activeSessionId}] PDF rendering error:`, renderErr.message);
+      const decoded = Buffer.from(pdfBase64, 'base64');
+      if (decoded.length >= 512) pdfBuffer = decoded;
+    }
+    if (!pdfBuffer && pdfHtml) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          console.log(`[WhatsApp:${activeSessionId}] 📄 Rendering PDF from HTML for +${jid} (attempt ${attempt})...`);
+          pdfBuffer = await renderHtmlToPdfBuffer(pdfHtml);
+          if (pdfBuffer) break;
+        } catch (renderErr) {
+          console.error(`[WhatsApp:${activeSessionId}] PDF rendering error (attempt ${attempt}):`, renderErr.message);
+        }
       }
+    }
+    if (requirePdf && !pdfBuffer) {
+      return res.status(500).json({
+        success: false,
+        error: 'فشل توليد ملف الـ PDF المطلوب؛ تم إيقاف الإرسال النصي المنفرد لضمان عدم وصول كشف ناقص.'
+      });
     }
 
     // تجميع الصور والوسائط المرفقة
@@ -1541,14 +1555,34 @@ app.post(['/send-bulk', '/api/send-bulk'], async (req, res) => {
 
         let pdfBuffer = null;
         if (item.pdfBase64) {
-          pdfBuffer = Buffer.from(item.pdfBase64, 'base64');
-        } else if (item.pdfHtml) {
-          try {
-            console.log(`[WhatsApp:${activeBulkSessionId} Bulk] 📄 Rendering PDF for (${item.empName || jid})...`);
-            pdfBuffer = await renderHtmlToPdfBuffer(item.pdfHtml);
-          } catch (renderErr) {
-            console.error(`[WhatsApp:${activeBulkSessionId} Bulk PDF Render Error for ${item.empName}]:`, renderErr.message);
+          const decoded = Buffer.from(item.pdfBase64, 'base64');
+          if (decoded.length >= 512) pdfBuffer = decoded;
+        }
+        if (!pdfBuffer && item.pdfHtml) {
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              console.log(`[WhatsApp:${activeBulkSessionId} Bulk] 📄 Rendering PDF for (${item.empName || jid}) attempt ${attempt}...`);
+              pdfBuffer = await renderHtmlToPdfBuffer(item.pdfHtml);
+              if (pdfBuffer) break;
+            } catch (renderErr) {
+              console.error(`[WhatsApp:${activeBulkSessionId} Bulk PDF Render Error for ${item.empName} attempt ${attempt}]:`, renderErr.message);
+            }
           }
+        }
+
+        if (item.requirePdf && !pdfBuffer) {
+          console.error(`[WhatsApp:${activeBulkSessionId} Bulk] ❌ Skipping text-only fallback for ${item.empName || jid}: requirePdf=true but PDF generation failed.`);
+          activeBulkSession.logs.push({
+            id: 'WAM_ERR_' + Date.now(),
+            phone: jid.split('@')[0],
+            empName: item.empName || '',
+            messageSnippet: '❌ فشل توليد ملف PDF لكشف المرتب',
+            timestamp: new Date().toLocaleTimeString('ar-EG'),
+            status: 'FAILED_PDF_RENDER',
+            hasPdf: false,
+            sessionId: activeBulkSessionId
+          });
+          continue;
         }
 
         if (item.documentBase64) {

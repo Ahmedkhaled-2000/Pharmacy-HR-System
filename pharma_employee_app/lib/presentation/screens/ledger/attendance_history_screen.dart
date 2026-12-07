@@ -7,6 +7,7 @@ import '../../../core/services/period_cycle_service.dart';
 import '../../../data/models/attendance_model.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../providers/active_branch_provider.dart';
+import '../../widgets/permission_gate.dart';
 
 class AttendanceHistoryScreen extends ConsumerStatefulWidget {
   const AttendanceHistoryScreen({super.key});
@@ -23,6 +24,9 @@ class _AttendanceHistoryScreenState
 
   @override
   Widget build(BuildContext context) {
+    if (!resolveLivePermissions(ref).canViewShifts) {
+      return const AccessDeniedScaffold(screenTitle: 'سجل البصمات وتفاصيل الدوام');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final empData = ref.watch(employeeDataProvider);
     final snapshot = empData.snapshot;
@@ -136,25 +140,30 @@ class _AttendanceHistoryScreenState
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Row(
-                            children: [
-                              const Icon(
-                                Icons.calendar_month_rounded,
-                                color: AppColors.primary,
-                                size: 20,
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                'فلتر دورة الشهر المعتمدة:',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: isDark
-                                      ? Colors.white70
-                                      : const Color(0xFF334155),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.calendar_month_rounded,
+                                  color: AppColors.primary,
+                                  size: 20,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    'فلتر دورة الشهر المعتمدة:',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: isDark
+                                          ? Colors.white70
+                                          : const Color(0xFF334155),
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                           TextButton(
                             onPressed: () {
@@ -265,12 +274,15 @@ class _AttendanceHistoryScreenState
                                 color: AppColors.primary,
                               ),
                               SizedBox(width: 8),
-                              Text(
-                                'يتم عرض كافة سجلات البصمات التاريخية المسجلة',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: AppColors.primary,
-                                  fontWeight: FontWeight.bold,
+                              Expanded(
+                                child: Text(
+                                  'يتم عرض كافة سجلات البصمات التاريخية المسجلة',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: AppColors.primary,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                             ],
@@ -297,7 +309,7 @@ class _AttendanceHistoryScreenState
                                 return Padding(
                                   padding: const EdgeInsets.only(left: 6),
                                   child: ChoiceChip(
-                                    label: Text(b.name, style: const TextStyle(fontSize: 11)),
+                                    label: Text('فرع: ${b.name}', style: const TextStyle(fontSize: 11)),
                                     selected: isSel,
                                     selectedColor: AppColors.primary.withValues(alpha: 0.18),
                                     onSelected: (_) {
@@ -326,46 +338,53 @@ class _AttendanceHistoryScreenState
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceAround,
                           children: [
-                            _buildSummaryMetric(
-                              'الأساسي',
-                              '${totalRegularInCycle.toStringAsFixed(1)} س',
-                              AppColors.primary,
-                              isDark,
+                            Expanded(
+                              child: _buildSummaryMetric(
+                                'الأساسي',
+                                '${totalRegularInCycle.toStringAsFixed(1)} س',
+                                AppColors.primary,
+                                isDark,
+                              ),
                             ),
                             Container(
                               width: 1,
                               height: 28,
                               color: Colors.grey.withValues(alpha: 0.3),
                             ),
-                            _buildSummaryMetric(
-                              'الإضافي',
-                              '${totalOvertimeInCycle.toStringAsFixed(1)} س',
-                              AppColors.warning,
-                              isDark,
+                            Expanded(
+                              child: _buildSummaryMetric(
+                                'الإضافي',
+                                '${totalOvertimeInCycle.toStringAsFixed(1)} س',
+                                AppColors.warning,
+                                isDark,
+                              ),
                             ),
                             Container(
                               width: 1,
                               height: 28,
                               color: Colors.grey.withValues(alpha: 0.3),
                             ),
-                            _buildSummaryMetric(
-                              'إجمالي العمل',
-                              '${totalHoursInCycle.toStringAsFixed(1)} س',
-                              AppColors.accentCyan,
-                              isDark,
+                            Expanded(
+                              child: _buildSummaryMetric(
+                                'إجمالي العمل',
+                                '${totalHoursInCycle.toStringAsFixed(1)} س',
+                                AppColors.accentCyan,
+                                isDark,
+                              ),
                             ),
                             Container(
                               width: 1,
                               height: 28,
                               color: Colors.grey.withValues(alpha: 0.3),
                             ),
-                            _buildSummaryMetric(
-                              'إجمالي البريك',
-                              '${totalBreakInCycle.toStringAsFixed(2)} س',
-                              AppColors.eveningShift,
-                              isDark,
+                            Expanded(
+                              child: _buildSummaryMetric(
+                                'إجمالي البريك',
+                                '${totalBreakInCycle.toStringAsFixed(2)} س',
+                                AppColors.eveningShift,
+                                isDark,
+                              ),
                             ),
                           ],
                         ),
@@ -477,156 +496,157 @@ class _AttendanceHistoryScreenState
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
+                                    crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
-                                      Row(
-                                        children: [
-                                          const Icon(
-                                            Icons.calendar_today,
-                                            size: 16,
-                                            color: AppColors.primary,
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Text(
-                                            r.date,
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 13.5,
-                                              color: isDark
-                                                  ? Colors.white
-                                                  : const Color(0xFF0F172A),
-                                            ),
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 3,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: isDark
-                                                  ? Colors.black.withValues(
-                                                      alpha: 0.3,
-                                                    )
-                                                  : const Color(0xFFF1F5F9),
-                                              borderRadius:
-                                                  BorderRadius.circular(6),
-                                              border: Border.all(
-                                                color: isDark
-                                                    ? Colors.transparent
-                                                    : const Color(0xFFE2E8F0),
-                                              ),
-                                            ),
-                                            child: Text(
-                                              r.branchName.isNotEmpty
-                                                  ? r.branchName
-                                                  : 'الفرع',
-                                              style: TextStyle(
-                                                fontSize: 10.5,
-                                                fontWeight: FontWeight.bold,
-                                                color: isDark
-                                                    ? Colors.white70
-                                                    : const Color(0xFF334155),
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      Row(
-                                        children: [
-                                          if (r.effectiveOvertimeHours >
-                                              0.05) ...[
-                                            Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 7,
-                                                    vertical: 2.5,
+                                      // العمود الأيمن: التاريخ + اسم الفرع أسفل التاريخ مباشرةً دون أي تداخل
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                const Icon(
+                                                  Icons.calendar_today,
+                                                  size: 16,
+                                                  color: AppColors.primary,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Flexible(
+                                                  child: Text(
+                                                    r.date,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontWeight: FontWeight.bold,
+                                                      fontSize: 13.5,
+                                                      color: isDark
+                                                          ? Colors.white
+                                                          : const Color(0xFF0F172A),
+                                                    ),
                                                   ),
-                                              margin: const EdgeInsets.only(
-                                                left: 6,
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 6),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                                vertical: 4,
                                               ),
                                               decoration: BoxDecoration(
-                                                color: r.isApprovedOvertime
-                                                    ? AppColors.primary
-                                                          .withValues(
-                                                            alpha: isDark
-                                                                ? 0.25
-                                                                : 0.12,
-                                                          )
-                                                    : (r.isRejectedOvertime
-                                                          ? AppColors.danger
-                                                                .withValues(
-                                                                  alpha: isDark
-                                                                      ? 0.25
-                                                                      : 0.12,
-                                                                )
-                                                          : AppColors.warning
-                                                                .withValues(
-                                                                  alpha: isDark
-                                                                      ? 0.25
-                                                                      : 0.12,
-                                                                )),
-                                                borderRadius:
-                                                    BorderRadius.circular(6),
+                                                color: isDark
+                                                    ? Colors.black.withValues(alpha: 0.3)
+                                                    : const Color(0xFFF1F5F9),
+                                                borderRadius: BorderRadius.circular(8),
                                                 border: Border.all(
-                                                  color: r.isApprovedOvertime
-                                                      ? AppColors.primary
-                                                            .withValues(
-                                                              alpha: 0.4,
-                                                            )
-                                                      : (r.isRejectedOvertime
-                                                            ? AppColors.danger
-                                                                  .withValues(
-                                                                    alpha: 0.4,
-                                                                  )
-                                                            : AppColors.warning
-                                                                  .withValues(
-                                                                    alpha: 0.4,
-                                                                  )),
+                                                  color: isDark
+                                                      ? Colors.transparent
+                                                      : const Color(0xFFE2E8F0),
                                                 ),
                                               ),
-                                              child: Text(
-                                                r.overtimeStatusBadge,
-                                                style: TextStyle(
-                                                  fontSize: 9.5,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: r.isApprovedOvertime
-                                                      ? AppColors.primary
-                                                      : (r.isRejectedOvertime
-                                                            ? AppColors.danger
-                                                            : AppColors
-                                                                  .warning),
-                                                ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    Icons.storefront_outlined,
+                                                    size: 13,
+                                                    color: isDark
+                                                        ? Colors.white70
+                                                        : AppColors.primary,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Flexible(
+                                                    child: Text(
+                                                      r.branchName.isNotEmpty
+                                                          ? r.branchName
+                                                          : 'الفرع',
+                                                      maxLines: 2,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        fontWeight: FontWeight.bold,
+                                                        color: isDark
+                                                            ? Colors.white70
+                                                            : const Color(0xFF334155),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
                                             ),
                                           ],
-                                          Text(
-                                            (r.checkOut == '--:--' ||
-                                                    r.checkOut.isEmpty ||
-                                                    r.checkOut == '—' ||
-                                                    r.checkOut ==
-                                                        'قيد العمل الآن')
-                                                ? 'قيد العمل الآن 🟢'
-                                                : r.status.labelAr,
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 11,
-                                              color:
-                                                  (r.checkOut == '--:--' ||
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      // العمود الأيسر: حالة الحضور وشارة الإضافي ضمن Wrap مرن
+                                      Flexible(
+                                        child: Wrap(
+                                          alignment: WrapAlignment.end,
+                                          spacing: 6,
+                                          runSpacing: 4,
+                                          children: [
+                                            Text(
+                                              (r.checkOut == '--:--' ||
                                                       r.checkOut.isEmpty ||
                                                       r.checkOut == '—' ||
-                                                      r.checkOut ==
-                                                          'قيد العمل الآن')
-                                                  ? AppColors.primary
-                                                  : (r.status ==
-                                                            AttendanceStatus
-                                                                .present
+                                                      r.checkOut == 'قيد العمل الآن')
+                                                  ? 'قيد العمل الآن 🟢'
+                                                  : r.status.labelAr,
+                                              style: TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 11,
+                                                color: (r.checkOut == '--:--' ||
+                                                        r.checkOut.isEmpty ||
+                                                        r.checkOut == '—' ||
+                                                        r.checkOut == 'قيد العمل الآن')
+                                                    ? AppColors.primary
+                                                    : (r.status == AttendanceStatus.present
                                                         ? AppColors.primary
                                                         : AppColors.warning),
+                                              ),
                                             ),
-                                          ),
-                                        ],
+                                            if (r.effectiveOvertimeHours > 0.05)
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 7,
+                                                  vertical: 2.5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: r.isApprovedOvertime
+                                                      ? AppColors.primary.withValues(
+                                                          alpha: isDark ? 0.25 : 0.12,
+                                                        )
+                                                      : (r.isRejectedOvertime
+                                                          ? AppColors.danger.withValues(
+                                                              alpha: isDark ? 0.25 : 0.12,
+                                                            )
+                                                          : AppColors.warning.withValues(
+                                                              alpha: isDark ? 0.25 : 0.12,
+                                                            )),
+                                                  borderRadius: BorderRadius.circular(6),
+                                                  border: Border.all(
+                                                    color: r.isApprovedOvertime
+                                                        ? AppColors.primary.withValues(alpha: 0.4)
+                                                        : (r.isRejectedOvertime
+                                                            ? AppColors.danger.withValues(alpha: 0.4)
+                                                            : AppColors.warning.withValues(alpha: 0.4)),
+                                                  ),
+                                                ),
+                                                child: Text(
+                                                  r.overtimeStatusBadge,
+                                                  style: TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: r.isApprovedOvertime
+                                                        ? AppColors.primary
+                                                        : (r.isRejectedOvertime
+                                                            ? AppColors.danger
+                                                            : AppColors.warning),
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
                                       ),
                                     ],
                                   ),
@@ -638,60 +658,68 @@ class _AttendanceHistoryScreenState
                                   ),
                                   // الصف الأول: أوقات الحضور والانصراف والبريك
                                   Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
                                     children: [
-                                      _buildTimeBadge(
-                                        'وقت الحضور',
-                                        r.checkIn,
-                                        AppColors.primary,
-                                        isDark,
+                                      Expanded(
+                                        child: _buildTimeBadge(
+                                          'وقت الحضور',
+                                          r.checkIn,
+                                          AppColors.primary,
+                                          isDark,
+                                        ),
                                       ),
-                                      _buildTimeBadge(
-                                        'وقت الانصراف',
-                                        r.checkOut,
-                                        AppColors.eveningShift,
-                                        isDark,
+                                      Expanded(
+                                        child: _buildTimeBadge(
+                                          'وقت الانصراف',
+                                          r.checkOut,
+                                          AppColors.eveningShift,
+                                          isDark,
+                                        ),
                                       ),
-                                      _buildTimeBadge(
-                                        'وقت البريك',
-                                        r.breakDurationLabel,
-                                        AppColors.warning,
-                                        isDark,
+                                      Expanded(
+                                        child: _buildTimeBadge(
+                                          'وقت البريك',
+                                          r.breakDurationLabel,
+                                          AppColors.warning,
+                                          isDark,
+                                        ),
                                       ),
                                     ],
                                   ),
                                   const SizedBox(height: 8),
                                   // الصف الثاني: تفصيل الوقت الأساسي والإضافي والفعلية
                                   Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
                                     children: [
-                                      _buildTimeBadge(
-                                        'الوقت الأساسي',
-                                        '${r.effectiveRegularHours.toStringAsFixed(2)} س',
-                                        isDark
-                                            ? Colors.white70
-                                            : const Color(0xFF334155),
-                                        isDark,
+                                      Expanded(
+                                        child: _buildTimeBadge(
+                                          'الوقت الأساسي',
+                                          '${r.effectiveRegularHours.toStringAsFixed(2)} س',
+                                          isDark
+                                              ? Colors.white70
+                                              : const Color(0xFF334155),
+                                          isDark,
+                                        ),
                                       ),
-                                      _buildTimeBadge(
-                                        'الوقت الإضافي',
-                                        '${r.effectiveOvertimeHours.toStringAsFixed(2)} س',
-                                        r.effectiveOvertimeHours > 0.05
-                                            ? (r.isApprovedOvertime
-                                                  ? AppColors.primary
-                                                  : AppColors.warning)
-                                            : (isDark
-                                                  ? Colors.grey
-                                                  : const Color(0xFF94A3B8)),
-                                        isDark,
+                                      Expanded(
+                                        child: _buildTimeBadge(
+                                          'الوقت الإضافي',
+                                          '${r.effectiveOvertimeHours.toStringAsFixed(2)} س',
+                                          r.effectiveOvertimeHours > 0.05
+                                              ? (r.isApprovedOvertime
+                                                    ? AppColors.primary
+                                                    : AppColors.warning)
+                                              : (isDark
+                                                    ? Colors.grey
+                                                    : const Color(0xFF94A3B8)),
+                                          isDark,
+                                        ),
                                       ),
-                                      _buildTimeBadge(
-                                        'الساعات الفعلية',
-                                        '${r.workedHours.toStringAsFixed(2)} س',
-                                        AppColors.accentCyan,
-                                        isDark,
+                                      Expanded(
+                                        child: _buildTimeBadge(
+                                          'الساعات الفعلية',
+                                          '${r.workedHours.toStringAsFixed(2)} س',
+                                          AppColors.accentCyan,
+                                          isDark,
+                                        ),
                                       ),
                                     ],
                                   ),
@@ -713,21 +741,30 @@ class _AttendanceHistoryScreenState
     bool isDark,
   ) {
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: 10.5,
-            color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            label,
+            maxLines: 1,
+            style: TextStyle(
+              fontSize: 10.5,
+              color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+            ),
           ),
         ),
         const SizedBox(height: 2),
-        Text(
-          value,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.bold,
-            color: color,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            value,
+            maxLines: 1,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
           ),
         ),
       ],
@@ -737,21 +774,30 @@ class _AttendanceHistoryScreenState
   Widget _buildTimeBadge(String title, String val, Color color, bool isDark) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          title,
-          style: TextStyle(
-            fontSize: 10.5,
-            color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            title,
+            maxLines: 1,
+            style: TextStyle(
+              fontSize: 10.5,
+              color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+            ),
           ),
         ),
         const SizedBox(height: 2),
-        Text(
-          val,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.bold,
-            color: color,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            val,
+            maxLines: 1,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
           ),
         ),
       ],

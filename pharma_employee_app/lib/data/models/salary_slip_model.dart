@@ -42,6 +42,16 @@ class SalarySlipModel {
   final bool isPaid;
   final String? payoutDate;
   final List<BranchSalaryShare> branchShares;
+  final double overtimeEarnings;
+  final double approvedOvertimeHours;
+  final double pendingOvertimeHours;
+  final double rejectedOvertimeHours;
+  final double monthlyCashLoans;
+  final double installmentCashLoans;
+  final double creditMedicineLoans;
+  final double latenessDeductions;
+  final double adminPenalties;
+  final int absenceDays;
   final String wageMode;
   final String? fixedLogicType;
   final double dailyRate;
@@ -70,6 +80,16 @@ class SalarySlipModel {
     this.isPaid = false,
     this.payoutDate,
     this.branchShares = const [],
+    this.overtimeEarnings = 0.0,
+    this.approvedOvertimeHours = 0.0,
+    this.pendingOvertimeHours = 0.0,
+    this.rejectedOvertimeHours = 0.0,
+    this.monthlyCashLoans = 0.0,
+    this.installmentCashLoans = 0.0,
+    this.creditMedicineLoans = 0.0,
+    this.latenessDeductions = 0.0,
+    this.adminPenalties = 0.0,
+    this.absenceDays = 0,
     this.wageMode = 'monthly_hourly',
     this.fixedLogicType,
     this.dailyRate = 0.0,
@@ -99,6 +119,16 @@ class SalarySlipModel {
     'isPaid': isPaid,
     'payoutDate': payoutDate,
     'branchShares': branchShares.map((s) => s.toJson()).toList(),
+    'overtimeEarnings': overtimeEarnings,
+    'approvedOvertimeHours': approvedOvertimeHours,
+    'pendingOvertimeHours': pendingOvertimeHours,
+    'rejectedOvertimeHours': rejectedOvertimeHours,
+    'monthlyCashLoans': monthlyCashLoans,
+    'installmentCashLoans': installmentCashLoans,
+    'creditMedicineLoans': creditMedicineLoans,
+    'latenessDeductions': latenessDeductions,
+    'adminPenalties': adminPenalties,
+    'absenceDays': absenceDays,
     'wageMode': wageMode,
     'fixedLogicType': fixedLogicType,
     'dailyRate': dailyRate,
@@ -131,6 +161,16 @@ class SalarySlipModel {
             ?.map((e) => BranchSalaryShare.fromJson(e as Map<String, dynamic>))
             .toList() ??
         const [],
+    overtimeEarnings: (json['overtimeEarnings'] as num?)?.toDouble() ?? 0.0,
+    approvedOvertimeHours: (json['approvedOvertimeHours'] as num?)?.toDouble() ?? 0.0,
+    pendingOvertimeHours: (json['pendingOvertimeHours'] as num?)?.toDouble() ?? 0.0,
+    rejectedOvertimeHours: (json['rejectedOvertimeHours'] as num?)?.toDouble() ?? 0.0,
+    monthlyCashLoans: (json['monthlyCashLoans'] as num?)?.toDouble() ?? 0.0,
+    installmentCashLoans: (json['installmentCashLoans'] as num?)?.toDouble() ?? 0.0,
+    creditMedicineLoans: (json['creditMedicineLoans'] as num?)?.toDouble() ?? 0.0,
+    latenessDeductions: (json['latenessDeductions'] as num?)?.toDouble() ?? 0.0,
+    adminPenalties: (json['adminPenalties'] as num?)?.toDouble() ?? 0.0,
+    absenceDays: (json['absenceDays'] as num?)?.toInt() ?? 0,
     wageMode: json['wageMode'] as String? ?? 'monthly_hourly',
     fixedLogicType: json['fixedLogicType'] as String?,
     dailyRate: (json['dailyRate'] as num?)?.toDouble() ?? 0.0,

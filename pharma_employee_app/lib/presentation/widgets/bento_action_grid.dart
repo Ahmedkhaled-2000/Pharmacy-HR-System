@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../core/constants/app_colors.dart';
 import '../../data/models/permission_model.dart';
-import 'permission_gate.dart';
 
 class BentoActionGrid extends StatelessWidget {
   final PermissionModel permissions;
@@ -26,6 +25,64 @@ class BentoActionGrid extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final visibleCards = <Widget>[
+      if (permissions.canApplyLeave)
+        _buildBentoCard(
+          context,
+          title: 'طلب إجازة',
+          subtitle: 'سنوية / مرضية',
+          icon: Icons.beach_access,
+          color: AppColors.primary,
+          onTap: onApplyLeave,
+        ),
+      if (permissions.canApplySwap)
+        _buildBentoCard(
+          context,
+          title: 'تبديل شيفت',
+          subtitle: 'مع زملاء الفرع',
+          icon: Icons.swap_horiz,
+          color: AppColors.accentCyan,
+          onTap: onApplySwap,
+        ),
+      if (permissions.canApplyLoan)
+        _buildBentoCard(
+          context,
+          title: 'سلفة / علاج',
+          subtitle: 'نقدية أو علاج آجل',
+          icon: Icons.account_balance_wallet,
+          color: AppColors.eveningShift,
+          onTap: onApplyLoan,
+        ),
+      if (permissions.canViewSalary)
+        _buildBentoCard(
+          context,
+          title: 'مفردات الراتب',
+          subtitle: 'كشف المستحقات',
+          icon: Icons.receipt_long,
+          color: AppColors.morningShift,
+          onTap: onViewSalary,
+        ),
+      if (permissions.canManualShift)
+        _buildBentoCard(
+          context,
+          title: 'بصمة منسية',
+          subtitle: 'توثيق يدوي',
+          icon: Icons.history_toggle_off,
+          color: AppColors.warning,
+          onTap: onMissedPunch,
+        ),
+      if (permissions.canViewBylaws)
+        _buildBentoCard(
+          context,
+          title: 'لائحة العمل',
+          subtitle: 'الجزاءات والسياسات',
+          icon: Icons.gavel,
+          color: AppColors.dayOff,
+          onTap: onViewBylaws,
+        ),
+    ];
+
+    if (visibleCards.isEmpty) return const SizedBox.shrink();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -39,98 +96,16 @@ class BentoActionGrid extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 12),
-        GridView.count(
-          crossAxisCount: 2,
+        GridView(
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            mainAxisExtent: 124,
+          ),
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          crossAxisSpacing: 12,
-          mainAxisSpacing: 12,
-          childAspectRatio: 1.5,
-          children: [
-            // 🏖️ طلب إجازة
-            PermissionGate(
-              permission: 'canApplyLeave',
-              permissions: permissions,
-              child: _buildBentoCard(
-                context,
-                title: 'طلب إجازة',
-                subtitle: 'سنوية / مرضية',
-                icon: Icons.beach_access,
-                color: AppColors.primary,
-                onTap: onApplyLeave,
-              ),
-            ),
-
-            // 🔄 تبديل وردية
-            PermissionGate(
-              permission: 'canApplySwap',
-              permissions: permissions,
-              child: _buildBentoCard(
-                context,
-                title: 'تبديل شيفت',
-                subtitle: 'مع زملاء الفرع',
-                icon: Icons.swap_horiz,
-                color: AppColors.accentCyan,
-                onTap: onApplySwap,
-              ),
-            ),
-
-            // 💳 سلفة ومسحوبات
-            PermissionGate(
-              permission: 'canApplyLoan',
-              permissions: permissions,
-              child: _buildBentoCard(
-                context,
-                title: 'سلفة / علاج',
-                subtitle: 'نقدية أو علاج آجل',
-                icon: Icons.account_balance_wallet,
-                color: AppColors.eveningShift,
-                onTap: onApplyLoan,
-              ),
-            ),
-
-            // 📄 مسير الراتب
-            PermissionGate(
-              permission: 'canViewSalary',
-              permissions: permissions,
-              child: _buildBentoCard(
-                context,
-                title: 'مفردات الراتب',
-                subtitle: 'كشف المستحقات',
-                icon: Icons.receipt_long,
-                color: AppColors.morningShift,
-                onTap: onViewSalary,
-              ),
-            ),
-
-            // ⏰ تصحيح بصمة منسية
-            PermissionGate(
-              permission: 'canManualShift',
-              permissions: permissions,
-              child: _buildBentoCard(
-                context,
-                title: 'بصمة منسية',
-                subtitle: 'توثيق يدوي',
-                icon: Icons.history_toggle_off,
-                color: AppColors.warning,
-                onTap: onMissedPunch,
-              ),
-            ),
-
-            // 📜 لائحة العمل
-            PermissionGate(
-              permission: 'canViewBylaws',
-              permissions: permissions,
-              child: _buildBentoCard(
-                context,
-                title: 'لائحة العمل',
-                subtitle: 'الجزاءات والسياسات',
-                icon: Icons.gavel,
-                color: AppColors.dayOff,
-                onTap: onViewBylaws,
-              ),
-            ),
-          ],
+          children: visibleCards,
         ),
       ],
     );
@@ -157,7 +132,9 @@ class BentoActionGrid extends StatelessWidget {
             color: isDark ? color.withValues(alpha: 0.1) : Colors.white,
             borderRadius: BorderRadius.circular(18),
             border: Border.all(
-              color: isDark ? color.withValues(alpha: 0.28) : const Color(0xFFE2E8F0),
+              color: isDark
+                  ? color.withValues(alpha: 0.28)
+                  : const Color(0xFFE2E8F0),
               width: 1.2,
             ),
             boxShadow: isDark
@@ -188,7 +165,9 @@ class BentoActionGrid extends StatelessWidget {
                   Icon(
                     Icons.arrow_forward_ios,
                     size: 11,
-                    color: isDark ? color.withValues(alpha: 0.6) : const Color(0xFF94A3B8),
+                    color: isDark
+                        ? color.withValues(alpha: 0.6)
+                        : const Color(0xFF94A3B8),
                   ),
                 ],
               ),
@@ -197,6 +176,8 @@ class BentoActionGrid extends StatelessWidget {
                 children: [
                   Text(
                     title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: 13,
@@ -205,9 +186,13 @@ class BentoActionGrid extends StatelessWidget {
                   ),
                   Text(
                     subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 10,
-                      color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+                      color: isDark
+                          ? Colors.grey.shade400
+                          : const Color(0xFF64748B),
                     ),
                   ),
                 ],

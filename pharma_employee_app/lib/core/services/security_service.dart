@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -6,12 +7,40 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
+/// نطاق إلغاء مهلة العمليات المرتبطة بدورة حياة الشاشات لمنع بقاء المؤقتات بعد إغلاق الواجهة
+class SecurityTimeoutScope {
+  bool _cancelled = false;
+  final List<VoidCallback> _callbacks = [];
+
+  bool get isCancelled => _cancelled;
+
+  void register(VoidCallback cancelCallback) {
+    if (_cancelled) {
+      cancelCallback();
+    } else {
+      _callbacks.add(cancelCallback);
+    }
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    for (final cb in _callbacks.toList()) {
+      cb();
+    }
+    _callbacks.clear();
+  }
+}
+
 /// 🔐 خدمة التخزين الآمن متعددة الطبقات (Multi-Tier Resilient Secure Storage Vault)
-/// المستوى الأول: تشفير عتادي Hardware-Backed عبر Android Jetpack EncryptedSharedPreferences (AES-256-GCM)
-/// المستوى الثاني: محرك استعادة ذاتي (Self-Healing Fallback) عبر صندوق Hive مشفر بـ AES-256 عند تعطل الـ Keystore
+/// المستوى الأول: تشفير عتادي Hardware-Backed عبر Android KeyStore (AES-256-GCM) مع مهل زمنية لتجنب تجمد الإقلاع
+/// المستوى الثاني: محرك استعادة ذاتي مشفر (Self-Healing AES-256 Encrypted Hive Vault + Memory Cache)
 class SecurityService {
   SecurityService._();
   static final SecurityService instance = SecurityService._();
+
+  static const Duration _defaultTimeout = Duration(milliseconds: 1200);
+  static const String _fallbackBoxName = 'resilient_secure_vault';
 
   static const _androidOptions = AndroidOptions(
     resetOnError: true,
@@ -30,28 +59,60 @@ class SecurityService {
 
   FlutterSecureStorage get secureStorage => _storage;
 
-  // حالة تفعيل المخزن البديل في حال فشل مخزن المفاتيح العتادي
+  final Map<String, String> _memoryFallback = {};
   bool _isFallbackActive = false;
   bool get isFallbackActive => _isFallbackActive;
+
+  Box<String>? _fallbackBox;
 
   @visibleForTesting
   void setFallbackActiveForTesting(bool active) {
     _isFallbackActive = active;
   }
 
-  static const String _fallbackBoxName = 'resilient_secure_vault';
-  Box<String>? _fallbackBox;
+  Future<T> runWithScopeTimeout<T>({
+    required Future<T> Function() action,
+    required Duration timeout,
+    required FutureOr<T> Function() onTimeout,
+    SecurityTimeoutScope? scope,
+  }) {
+    if (scope?.isCancelled == true) {
+      return Future<T>.value(onTimeout());
+    }
+    final completer = Completer<T>();
+    Timer? timer;
+    timer = Timer(timeout, () {
+      if (!completer.isCompleted) {
+        completer.complete(Future<T>.value(onTimeout()));
+      }
+    });
+    scope?.register(() {
+      timer?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(Future<T>.value(onTimeout()));
+      }
+    });
+    action().then((value) {
+      timer?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(value);
+      }
+    }).catchError((Object err, StackTrace st) {
+      timer?.cancel();
+      if (!completer.isCompleted) {
+        completer.completeError(err, st);
+      }
+    });
+    return completer.future;
+  }
 
-  /// تهيئة صندوق التخزين المشفر البديل عند تعطل معالج الأمان العتادي
+  /// تهيئة صندوق التخزين المشفر AES-256
   Future<Box<String>?> _getFallbackBox() async {
     if (_fallbackBox != null && _fallbackBox!.isOpen) {
       return _fallbackBox;
     }
-
     try {
-      // اشتقاق مفتاح AES-256 مشفر (32 بايت) مشتق من مزيج بيانات عتادية ومحلية ثابتة
       final keyBytes = _deriveFallbackKey();
-
       if (Hive.isBoxOpen(_fallbackBoxName)) {
         _fallbackBox = Hive.box<String>(_fallbackBoxName);
       } else {
@@ -61,15 +122,8 @@ class SecurityService {
             encryptionCipher: HiveAesCipher(keyBytes),
           );
         } catch (e) {
-          debugPrint('🛡️ [SecurityService] Open fallback box notice: $e');
-          try {
-            _fallbackBox = await Hive.openBox<String>(_fallbackBoxName);
-          } catch (innerErr) {
-            debugPrint(
-              '🛡️ [SecurityService] Fallback unencrypted box open notice: $innerErr',
-            );
-            return null;
-          }
+          debugPrint('🛡️ [SecurityService] Open encrypted vault notice: $e');
+          return null;
         }
       }
       return _fallbackBox;
@@ -79,18 +133,44 @@ class SecurityService {
     }
   }
 
-  /// اشتقاق مفتاح تشفير 256 بت آمن وثابت للتطبيق
   List<int> _deriveFallbackKey() {
     const salt = 'PHARMA_RESILIENT_SECURE_VAULT_SEED_v2_2026';
     final hash = sha256.convert(utf8.encode(salt));
     return hash.bytes;
   }
 
-  /// كتابة قيمة بأمان فائق داخل مخزن المفاتيح المشفر مع التزامن المزدوج للطبقتين
-  Future<void> write(String key, String value) async {
-    // 🛡️ حفظ دائم متزامن في الصندوق المشفر الاحتياطي (Dual-Tier Resilience)
+  Future<String?> _readEncryptedFallback(
+    String key, {
+    SecurityTimeoutScope? scope,
+  }) async {
+    if (scope?.isCancelled == true) return _memoryFallback[key];
     try {
-      final box = await _getFallbackBox();
+      final box = await runWithScopeTimeout<Box<String>?>(
+        action: () => _getFallbackBox(),
+        timeout: const Duration(milliseconds: 700),
+        onTimeout: () => null,
+        scope: scope,
+      );
+      final val = box?.get(key);
+      if (val != null && val.isNotEmpty) {
+        _memoryFallback[key] = val;
+        return val;
+      }
+    } catch (e) {
+      debugPrint('🛡️ [SecurityService-Fallback] Error reading key $key: $e');
+    }
+    final mem = _memoryFallback[key];
+    return (mem != null && mem.isNotEmpty) ? mem : null;
+  }
+
+  /// كتابة قيمة بأمان فائق داخل الصندوق المشفر AES-256 وعتاد Keystore بالتوازي
+  Future<void> write(String key, String value, {Duration? timeout}) async {
+    _memoryFallback[key] = value;
+    try {
+      final box = await _getFallbackBox().timeout(
+        const Duration(milliseconds: 900),
+        onTimeout: () => null,
+      );
       if (box != null) {
         await box.put(key, value);
       }
@@ -100,83 +180,107 @@ class SecurityService {
       );
     }
 
-    if (!_isFallbackActive) {
-      try {
-        await _storage.write(key: key, value: value);
-      } catch (e) {
-        debugPrint(
-          '🛡️ [SecurityService] Hardware Keystore failed on write, switching to fallback vault: $e',
-        );
-        _isFallbackActive = true;
+    if (_isFallbackActive) return;
+
+    try {
+      await _storage
+          .write(key: key, value: value)
+          .timeout(timeout ?? _defaultTimeout);
+    } on TimeoutException catch (e) {
+      _isFallbackActive = true;
+      debugPrint('⏳ [SecurityService] Keystore write timeout ($key): $e');
+    } catch (e) {
+      _isFallbackActive = true;
+      debugPrint(
+        '🛡️ [SecurityService] Hardware Keystore failed on write, switching to encrypted vault: $e',
+      );
+    }
+  }
+
+  /// قراءة قيمة مشفرة من مخزن المفاتيح بمهلة قصوى لتفادي تجمد الإقلاع
+  Future<String?> readWithTimeout(
+    String key, {
+    Duration timeout = _defaultTimeout,
+    FlutterSecureStorage? storageOverride,
+    SecurityTimeoutScope? scope,
+  }) async {
+    if (scope?.isCancelled == true) {
+      return _memoryFallback[key];
+    }
+
+    // 1. إذا لم يكن هناك Storage محقون للاختبار: اقرأ فوراً من المخزن المحلي المشفر AES-256
+    if (storageOverride == null) {
+      final vaultVal = await _readEncryptedFallback(key, scope: scope);
+      if (vaultVal != null && vaultVal.isNotEmpty) {
+        return vaultVal;
       }
+      if (_isFallbackActive) return null;
+    }
+
+    // 2. القراءة من عتاد Keystore (أو Storage البديل) ضمن مهلة محكومة بالـ Scope
+    try {
+      final target = storageOverride ?? _storage;
+      bool timedOut = false;
+      final val = await runWithScopeTimeout<String?>(
+        action: () => target.read(key: key),
+        timeout: timeout,
+        onTimeout: () {
+          timedOut = true;
+          return null;
+        },
+        scope: scope,
+      );
+      if (scope?.isCancelled == true) return _memoryFallback[key];
+      if (timedOut) {
+        _isFallbackActive = true;
+        debugPrint('⏳ [SecurityService] Keystore read timeout ($key)');
+        return await _readEncryptedFallback(key, scope: scope);
+      }
+      if (val != null && val.isNotEmpty) {
+        _memoryFallback[key] = val;
+        if (storageOverride == null) {
+          try {
+            final box = await _getFallbackBox();
+            await box?.put(key, val);
+          } catch (_) {}
+        }
+        return val;
+      }
+      return await _readEncryptedFallback(key, scope: scope);
+    } catch (e) {
+      _isFallbackActive = true;
+      debugPrint('🛡️ [SecurityService] Hardware Keystore read error ($key): $e');
+      return _readEncryptedFallback(key, scope: scope);
     }
   }
 
   /// قراءة قيمة مشفرة من مخزن المفاتيح مع التحقق والتحويل التلقائي الذكي
-  Future<String?> read(String key) async {
-    // 🚀 1. قراءة فورية من الصندوق المشفر الاحتياطي أولاً (0ms Instant Local Vault)
-    try {
-      final box = await _getFallbackBox();
-      final localVal = box?.get(key);
-      if (localVal != null && localVal.isNotEmpty) {
-        return localVal;
-      }
-    } catch (e) {
-      debugPrint('🛡️ [SecurityService-Fallback] Error reading key $key: $e');
-    }
-
-    if (_isFallbackActive) return null;
-
-    // 2. محاولة القراءة من عتاد الحماية بمهلة أمان قصوى لمنع أي تعليق لواجهة المستخدم
-    try {
-      final val = await _storage
-          .read(key: key)
-          .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
-      if (val != null && val.isNotEmpty) {
-        // مزامنة فورية للصندوق المحلي لتسريع القراءات القادمة
-        try {
-          final box = await _getFallbackBox();
-          await box?.put(key, val);
-        } catch (_) {}
-        return val;
-      }
-    } catch (e) {
-      debugPrint(
-        '🛡️ [SecurityService] Hardware Keystore failed on read, switching to fallback vault: $e',
+  Future<String?> read(String key, {SecurityTimeoutScope? scope}) =>
+      readWithTimeout(
+        key,
+        timeout: const Duration(milliseconds: 450),
+        scope: scope,
       );
-      _isFallbackActive = true;
-    }
-
-    return null;
-  }
 
   /// حذف مفتاح مشفر من كافة الطبقات
   Future<void> delete(String key) async {
+    _memoryFallback.remove(key);
     try {
       final box = await _getFallbackBox().timeout(
-        const Duration(milliseconds: 1000),
+        const Duration(milliseconds: 900),
         onTimeout: () => null,
       );
       if (box != null) {
         await box
             .delete(key)
-            .timeout(const Duration(milliseconds: 1000), onTimeout: () {});
+            .timeout(const Duration(milliseconds: 900), onTimeout: () {});
       }
     } catch (e) {
       debugPrint('🛡️ [SecurityService-Fallback] Error deleting key $key: $e');
     }
 
     try {
-      await _storage
-          .delete(key: key)
-          .timeout(
-            const Duration(milliseconds: 1200),
-            onTimeout: () {
-              debugPrint(
-                '⏱️ [SecurityService] Storage delete key $key timed out',
-              );
-            },
-          );
+      await _storage.delete(key: key).timeout(_defaultTimeout);
     } catch (e) {
       debugPrint('🛡️ [SecurityService] Error deleting key $key: $e');
     }
@@ -184,33 +288,28 @@ class SecurityService {
 
   /// حذف كافة المفاتيح عند تسجيل الخروج التام
   Future<void> deleteAll() async {
-    try {
-      await _storage.deleteAll().timeout(
-        const Duration(milliseconds: 1500),
-        onTimeout: () {
-          debugPrint('⏱️ [SecurityService] Storage deleteAll timed out');
-        },
-      );
-    } catch (e) {
-      debugPrint('🛡️ [SecurityService] Error clearing hardware storage: $e');
-    }
-
+    _memoryFallback.clear();
     try {
       final box = await _getFallbackBox().timeout(
-        const Duration(milliseconds: 1000),
+        const Duration(milliseconds: 900),
         onTimeout: () => null,
       );
       await box?.clear().timeout(
-        const Duration(milliseconds: 1000),
+        const Duration(milliseconds: 900),
         onTimeout: () => 0,
       );
     } catch (e) {
       debugPrint('🛡️ [SecurityService] Error clearing fallback vault: $e');
     }
+
+    try {
+      await _storage.deleteAll().timeout(const Duration(milliseconds: 1500));
+    } catch (e) {
+      debugPrint('🛡️ [SecurityService] Error clearing hardware storage: $e');
+    }
   }
 
   /// الحصول على أو توليد مفتاح تشفير عتادي AES-256 (32 Bytes)
-  /// يُستخدم لتشفير قواعد البيانات المحلية (Hive/Sqlite) وقوالب بصمات الوجه
   Future<Uint8List> getOrCreateMasterCipherKey() async {
     const keyName = 'pharma_master_cipher_key_256';
     final existingHex = await read(keyName);
@@ -223,7 +322,6 @@ class SecurityService {
       );
     }
 
-    // توليد مفتاح تشفير عشوائي آمن بطول 256 بت
     final random = Random.secure();
     final keyBytes = Uint8List.fromList(
       List<int>.generate(32, (_) => random.nextInt(256)),
@@ -236,7 +334,7 @@ class SecurityService {
     return keyBytes;
   }
 
-  /// تشفير نصوص حساسة مثل الرموز التعبيرية وبصمات الوجه بصيغة Base64 مشفرة
+  /// تشفير نصوص حساسة مثل بصمات الوجه بصيغة Base64 مشفرة
   Future<String?> encryptSensitiveData(String plainText) async {
     try {
       final key = await getOrCreateMasterCipherKey();

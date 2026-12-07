@@ -70,7 +70,9 @@ class AppSettingsScreen extends ConsumerWidget {
                           width: isSel ? 1.5 : 1.0,
                         ),
                       ),
-                      child: ListTile(
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: ListTile(
                         leading: Container(
                           padding: const EdgeInsets.all(8),
                           decoration: BoxDecoration(
@@ -120,6 +122,7 @@ class AppSettingsScreen extends ConsumerWidget {
                           );
                         },
                       ),
+                      ),
                     );
                   }),
                 ],
@@ -138,33 +141,40 @@ class AppSettingsScreen extends ConsumerWidget {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'المظهر الطبي الفاتح (الافتراضي)',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
-                              color: isDark
-                                  ? Colors.white
-                                  : const Color(0xFF0F172A),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'المظهر الطبي الفاتح (الافتراضي)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                                color: isDark
+                                    ? Colors.white
+                                    : const Color(0xFF0F172A),
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            isDark
-                                ? 'الوضع الليلي مفعّل حالياً'
-                                : 'الوضع الفاتح مفعّل ومُعتمد',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: isDark
-                                  ? Colors.grey
-                                  : const Color(0xFF64748B),
+                            const SizedBox(height: 2),
+                            Text(
+                              isDark
+                                  ? 'الوضع الليلي مفعّل حالياً'
+                                  : 'الوضع الفاتح مفعّل ومُعتمد',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: isDark
+                                    ? Colors.grey
+                                    : const Color(0xFF64748B),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
+                      const SizedBox(width: 8),
                       Switch(
                         value: themeSettings.themeMode == ThemeMode.light,
                         activeThumbColor: AppColors.primary,
@@ -192,8 +202,10 @@ class AppSettingsScreen extends ConsumerWidget {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  Wrap(
+                    alignment: WrapAlignment.spaceAround,
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
                       _buildColorSwatch(
                         context,
@@ -546,7 +558,7 @@ class AppSettingsScreen extends ConsumerWidget {
                         );
                         try {
                           final updateInfo =
-                              await AppUpdateService.checkForUpdate();
+                              await AppUpdateService.checkForUpdateManifest();
                           if (context.mounted) {
                             if (updateInfo != null && updateInfo.hasUpdate) {
                               AppUpdateDialog.show(context, updateInfo);
@@ -609,7 +621,7 @@ class AppSettingsScreen extends ConsumerWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    'الإصدار v1.2.43 (Build 2026.10)',
+                    'الإصدار v${AppUpdateService.currentVersionName} (Build ${AppUpdateService.currentVersionCode})',
                     style: TextStyle(
                       fontSize: 10,
                       color: isDark ? Colors.grey : const Color(0xFF94A3B8),
@@ -654,29 +666,36 @@ class AppSettingsScreen extends ConsumerWidget {
                 ),
               ],
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, color: AppColors.primary, size: 20),
-              const SizedBox(width: 8),
-              Text(
-                title,
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13.5,
-                  color: isDark ? Colors.white : const Color(0xFF0F172A),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(icon, color: AppColors.primary, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13.5,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                  ),
                 ),
-              ),
-            ],
-          ),
-          Divider(
-            height: 20,
-            color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
-          ),
-          child,
-        ],
+              ],
+            ),
+            Divider(
+              height: 20,
+              color: isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0),
+            ),
+            child,
+          ],
+        ),
       ),
     );
   }

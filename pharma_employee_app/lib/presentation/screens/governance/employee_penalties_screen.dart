@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/payroll_calculation_service.dart';
 import '../../../core/services/period_cycle_service.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../widgets/permission_gate.dart';
 import 'bylaws_screen.dart';
 
 class EmployeePenaltiesScreen extends ConsumerStatefulWidget {
@@ -18,6 +20,9 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
 
   @override
   Widget build(BuildContext context) {
+    if (!resolveLivePermissions(ref).canViewBylaws) {
+      return const AccessDeniedScaffold(screenTitle: 'سجل الجزاءات والمخالفات');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(employeeDataProvider).snapshot;
     final orgSettings = snapshot?.orgSettings;
@@ -29,7 +34,10 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
         ? PeriodCycleService.getCycleDateRange(currentCycle, orgSettings)
         : null;
 
-    final penalties = snapshot?.penalties ?? [];
+    final penalties = PayrollCalculationService.deduplicateAndNormalizePenalties(
+      snapshot?.penalties ?? const [],
+      financialOnly: false,
+    );
 
     // تصفية الجزاءات حسب دورة الشهر المحددة
     final cyclePenalties = currentCycle == 'all'
@@ -294,25 +302,27 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                 child: const Icon(Icons.gavel_rounded, color: AppColors.danger, size: 22),
               ),
               const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'سجل الانضباط والقرارات والخصومات',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
-                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'سجل الانضباط والقرارات والخصومات',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 14,
+                        color: isDark ? Colors.white : const Color(0xFF0F172A),
+                      ),
                     ),
-                  ),
-                  Text(
-                    'يشمل قرارات الإدارة العليا وتأخيرات المنظومة المعتمدة',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: isDark ? Colors.grey : const Color(0xFF64748B),
+                    Text(
+                      'يشمل قرارات الإدارة العليا وتأخيرات المنظومة المعتمدة',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: isDark ? Colors.grey : const Color(0xFF64748B),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ],
           ),

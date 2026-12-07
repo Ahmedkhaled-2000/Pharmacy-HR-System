@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -9,12 +11,14 @@ import 'package:path_provider/path_provider.dart';
 import '../network/api_client.dart';
 import 'device_provisioning_service.dart';
 import 'security_service.dart';
+import 'version_migration_service.dart';
 
 class AppUpdateManifest {
   final String latestVersion;
   final int latestVersionCode;
   final int minSupportedCode;
   final String downloadUrl;
+  final String sha256Checksum;
   final int fileSize;
   final bool mandatoryUpdate;
   final String releaseNotes;
@@ -28,10 +32,11 @@ class AppUpdateManifest {
     required this.latestVersionCode,
     this.minSupportedCode = 1,
     required this.downloadUrl,
+    this.sha256Checksum = '',
     this.fileSize = 0,
     this.mandatoryUpdate = false,
     required this.releaseNotes,
-    required this.releaseDate,
+    this.releaseDate = '',
   });
 
   factory AppUpdateManifest.fromMap(Map<String, dynamic> map) {
@@ -39,23 +44,27 @@ class AppUpdateManifest {
       latestVersion:
           map['latest_version']?.toString() ??
           map['latestVersion']?.toString() ??
-          '1.2.72',
+          '1.2.85',
       latestVersionCode:
           int.tryParse(
-            (map['latest_version_code'] ?? map['versionCode'] ?? '54')
+            (map['latest_version_code'] ?? map['versionCode'] ?? '0')
                 .toString(),
           ) ??
-          54,
+          0,
       minSupportedCode:
           int.tryParse(
-            (map['min_supported_code'] ?? map['minSupportedCode'] ?? '1')
+            (map['min_supported_code'] ?? map['minSupportedCode'] ?? '0')
                 .toString(),
           ) ??
-          1,
+          0,
       downloadUrl:
           map['download_url']?.toString() ??
           map['downloadUrl']?.toString() ??
           '/downloads/pharmacy-employee-portal.apk',
+      sha256Checksum:
+          map['sha256_checksum']?.toString() ??
+          map['sha256Checksum']?.toString() ??
+          '',
       fileSize:
           int.tryParse(
             (map['file_size'] ?? map['fileSize'] ?? '0').toString(),
@@ -77,15 +86,58 @@ class AppUpdateManifest {
   }
 }
 
+class AppUpdateStatusInfo {
+  final AppUpdateManifest manifest;
+  final int currentVersionCode;
+  final bool hasUpdate;
+  final bool isReadyToInstall;
+  final bool isDownloading;
+  final bool isPaused;
+  final int downloadedBytes;
+  final int totalBytes;
+  final int percent;
+  final String? localApkPath;
+  final String? error;
+
+  const AppUpdateStatusInfo({
+    required this.manifest,
+    required this.currentVersionCode,
+    required this.hasUpdate,
+    this.isReadyToInstall = false,
+    this.isDownloading = false,
+    this.isPaused = false,
+    this.downloadedBytes = 0,
+    this.totalBytes = 0,
+    this.percent = 0,
+    this.localApkPath,
+    this.error,
+  });
+
+  int get latestVersionCode => manifest.latestVersionCode;
+}
+
 class AppUpdateService {
-  AppUpdateService._();
+  AppUpdateService._({ApiClient? apiClient})
+      : _apiClient = apiClient ?? ApiClient.instance;
+
+  factory AppUpdateService({ApiClient? apiClient}) {
+    if (apiClient == null) return instance;
+    return AppUpdateService._(apiClient: apiClient);
+  }
+
   static final AppUpdateService instance = AppUpdateService._();
 
+  static const MethodChannel _methodChannel = MethodChannel(
+    'com.pharma.employee/updater',
+  );
+  static const EventChannel _eventChannel = EventChannel(
+    'com.pharma.employee/updater_progress',
+  );
   static const MethodChannel _installerChannel = MethodChannel(
     'com.pharma.employee/package_installer',
   );
 
-  final ApiClient _apiClient = ApiClient();
+  final ApiClient _apiClient;
   final Dio _dio = Dio(
     BaseOptions(
       connectTimeout: const Duration(seconds: 30),
@@ -94,19 +146,38 @@ class AppUpdateService {
     ),
   );
 
-  // الإصدار الحالي للتطبيق المكتبي والمحمول (v1.2.81 Build 63)
-  static const int currentVersionCode = 63;
-  static const String currentVersionName = '1.2.81';
+  // الإصدار الحالي للتطبيق المحمول الموحد (v1.2.85 Build 67)
+  static const int currentVersionCode = 67;
+  static const String currentVersionName = '1.2.85';
 
   AppUpdateManifest? _lastManifest;
   AppUpdateManifest? get lastManifest => _lastManifest;
 
-  /// فحص توفر تحديث جديد للتطبيق عبر السيرفر (دالة مساعدة ساكنة)
-  static Future<AppUpdateManifest?> checkForUpdate() =>
-      instance._checkUpdateInternal();
+  static Future<Map<String, dynamic>> getAppVersionInfo() async {
+    try {
+      final res = await _methodChannel.invokeMethod<Map>('getAppVersionInfo');
+      if (res != null) {
+        return Map<String, dynamic>.from(res);
+      }
+    } catch (_) {}
+    return {
+      'versionName': currentVersionName,
+      'versionCode': currentVersionCode,
+    };
+  }
 
-  /// فحص توفر تحديث جديد للتطبيق عبر السيرفر
-  Future<AppUpdateManifest?> _checkUpdateInternal() async {
+  Stream<Map<String, dynamic>> watchDownloadProgress() {
+    return _eventChannel.receiveBroadcastStream().map((event) {
+      if (event is Map) return Map<String, dynamic>.from(event);
+      return <String, dynamic>{};
+    });
+  }
+
+  /// فحص توفر تحديث جديد للتطبيق عبر السيرفر (للاستدعاء الساكن بالواجهات)
+  static Future<AppUpdateManifest?> checkForUpdateManifest() =>
+      instance._checkUpdateManifestInternal();
+
+  Future<AppUpdateManifest?> _checkUpdateManifestInternal() async {
     try {
       final res = await _apiClient.get(
         '/app/update-manifest',
@@ -117,15 +188,13 @@ class AppUpdateService {
       );
 
       if (res.statusCode == 200 &&
-          res.data != null &&
-          res.data['success'] == true) {
+          res.data is Map &&
+          (res.data['success'] == true || res.data['latest_version_code'] != null)) {
         final manifest = AppUpdateManifest.fromMap(
           Map<String, dynamic>.from(res.data as Map),
         );
-
         _lastManifest = manifest;
 
-        // 🛡️ فحص صارم: فقط إذا كان كود السيرفر أكبر من كود التطبيق المثبت
         if (manifest.latestVersionCode > currentVersionCode) {
           return manifest;
         }
@@ -134,6 +203,159 @@ class AppUpdateService {
       debugPrint('ℹ️ [AppUpdateService] ملاحظة فحص التحديثات: $e');
     }
     return null;
+  }
+
+  Future<AppUpdateStatusInfo?> checkForUpdate({
+    int? currentVersionCode,
+    Directory? updatesDirOverride,
+  }) async {
+    try {
+      final vInfo = currentVersionCode == null ? await getAppVersionInfo() : null;
+      final curCode = currentVersionCode ??
+          (int.tryParse(
+                vInfo?['versionCode']?.toString() ?? '${AppUpdateService.currentVersionCode}',
+              ) ??
+              AppUpdateService.currentVersionCode);
+
+      final res = await _apiClient
+          .get('/app/update-manifest')
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode != 200 || res.data is! Map) return null;
+
+      final manifest = AppUpdateManifest.fromMap(
+        Map<String, dynamic>.from(res.data as Map),
+      );
+      if (manifest.latestVersionCode <= 0) return null;
+      _lastManifest = manifest;
+
+      final hasUpdate = manifest.latestVersionCode > curCode;
+      if (!hasUpdate) {
+        return AppUpdateStatusInfo(
+          manifest: manifest,
+          currentVersionCode: curCode,
+          hasUpdate: false,
+        );
+      }
+
+      // فحص هل ملف الـ APK المكتمل موجود محلياً بالفعل ومتطابق (تثبيت فوري بدون إعادة تحميل)
+      String? updatesPath = updatesDirOverride?.path;
+      if (updatesPath == null) {
+        try {
+          updatesPath =
+              await _methodChannel.invokeMethod<String>('getUpdatesDirectory');
+        } catch (_) {}
+      }
+
+      if (updatesPath != null && updatesPath.isNotEmpty) {
+        final apkFile = File(
+          '$updatesPath/update_v${manifest.latestVersionCode}.apk',
+        );
+        if (await apkFile.exists()) {
+          final validSize =
+              manifest.fileSize <= 0 || await apkFile.length() == manifest.fileSize;
+          bool validSha = true;
+          if (manifest.sha256Checksum.trim().isNotEmpty) {
+            final digest = await sha256.bind(apkFile.openRead()).first;
+            validSha = digest.toString().toLowerCase() ==
+                manifest.sha256Checksum.trim().toLowerCase();
+          }
+          if (validSize && validSha) {
+            return AppUpdateStatusInfo(
+              manifest: manifest,
+              currentVersionCode: curCode,
+              hasUpdate: true,
+              isReadyToInstall: true,
+              downloadedBytes: await apkFile.length(),
+              totalBytes: await apkFile.length(),
+              percent: 100,
+              localApkPath: apkFile.path,
+            );
+          }
+        }
+      }
+
+      // فحص حالة التحميل المستمرة أو المتوقفة من الخدمة الأصلية (Resumable state)
+      Map<String, dynamic> nativeState = {};
+      try {
+        final raw = await _methodChannel.invokeMethod<Map>('getDownloadStatus');
+        if (raw != null) nativeState = Map<String, dynamic>.from(raw);
+      } catch (_) {}
+
+      final savedVCode =
+          int.tryParse(nativeState['versionCode']?.toString() ?? '0') ?? 0;
+      final savedStatus = nativeState['status']?.toString() ?? 'idle';
+      if (savedVCode == manifest.latestVersionCode) {
+        final apkPath = nativeState['apkPath']?.toString() ?? '';
+        final dlBytes =
+            int.tryParse(nativeState['downloadedBytes']?.toString() ?? '0') ??
+                0;
+        final totBytes =
+            int.tryParse(nativeState['totalBytes']?.toString() ?? '0') ??
+                manifest.fileSize;
+        final pct =
+            int.tryParse(nativeState['percent']?.toString() ?? '0') ?? 0;
+
+        return AppUpdateStatusInfo(
+          manifest: manifest,
+          currentVersionCode: curCode,
+          hasUpdate: true,
+          isReadyToInstall: savedStatus == 'completed' && apkPath.isNotEmpty,
+          isDownloading: savedStatus == 'downloading',
+          isPaused: savedStatus == 'paused',
+          downloadedBytes: dlBytes,
+          totalBytes: totBytes,
+          percent: pct,
+          localApkPath: apkPath.isNotEmpty ? apkPath : null,
+          error: nativeState['error']?.toString(),
+        );
+      }
+
+      return AppUpdateStatusInfo(
+        manifest: manifest,
+        currentVersionCode: curCode,
+        hasUpdate: true,
+        totalBytes: manifest.fileSize,
+      );
+    } catch (e) {
+      debugPrint('📲 [AppUpdateService] checkForUpdate error: $e');
+      return null;
+    }
+  }
+
+  Future<bool> startOrResumeBackgroundDownload(AppUpdateManifest manifest) async {
+    try {
+      String downloadUrl = manifest.downloadUrl;
+      if (!downloadUrl.startsWith('http://') &&
+          !downloadUrl.startsWith('https://')) {
+        downloadUrl =
+            '${ApiClient.origin}${downloadUrl.startsWith('/') ? '' : '/'}$downloadUrl';
+      }
+      final res =
+          await _methodChannel.invokeMethod<bool>('startBackgroundDownload', {
+        'url': downloadUrl,
+        'versionCode': manifest.latestVersionCode,
+        'versionName': manifest.latestVersion,
+        'sha256': manifest.sha256Checksum,
+        'fileSize': manifest.fileSize,
+      });
+      return res == true;
+    } catch (e) {
+      debugPrint('📲 [AppUpdateService] startBackgroundDownload error: $e');
+      return false;
+    }
+  }
+
+  Future<bool> installReadyApk(
+    String apkPath, {
+    required int nextVersionCode,
+  }) async {
+    await VersionMigrationService.purgeBeforeInstallingUpdate(
+      nextVersionCode: nextVersionCode,
+    );
+    final res = await _methodChannel.invokeMethod<bool>('installApk', {
+      'apkPath': apkPath,
+    });
+    return res == true;
   }
 
   /// 📦 فحص هل توجد حزمة APK مكتملة التحميل مسبقاً لهذا الإصدار
@@ -166,7 +388,7 @@ class AppUpdateService {
   Future<String> downloadApk({
     required String downloadUrl,
     required void Function(double progress, int receivedBytes, int totalBytes)
-    onProgress,
+        onProgress,
     int? targetVersionCode,
     CancelToken? cancelToken,
   }) async {
@@ -176,7 +398,6 @@ class AppUpdateService {
         (currentVersionCode + 1);
     final fileName = 'pharmacy_update_$code.apk';
 
-    // تكوين الرابط المباشر
     String fullUrl = downloadUrl;
     if (!fullUrl.startsWith('http://') && !fullUrl.startsWith('https://')) {
       final origin = ApiClient.origin;
@@ -187,8 +408,6 @@ class AppUpdateService {
       '📥 [AppUpdateService] بدء تنزيل التحديث من: $fullUrl (حزمة: $fileName)',
     );
 
-    // 1. محاولة التنزيل عبر محرك نظام أندرويد الأصلي (Android System DownloadManager)
-    // يضمن استمرار التحميل بنسبة 100% في الخلفية حتى مع إغلاق الشاشة أو مغادرة التطبيق
     if (Platform.isAndroid) {
       try {
         final downloadId = await _installerChannel.invokeMethod<num>(
@@ -205,10 +424,6 @@ class AppUpdateService {
 
         if (downloadId != null && downloadId.toInt() > 0) {
           final id = downloadId.toInt();
-          debugPrint(
-            '🤖 [NativeDownloadManager] تم تسجيل مهمة التنزيل بالنظام بنجاح: ID=$id',
-          );
-
           while (true) {
             if (cancelToken?.isCancelled == true) {
               await _installerChannel.invokeMethod('cancelDownload', {
@@ -240,9 +455,6 @@ class AppUpdateService {
                   final f = File(filePath);
                   if (await f.exists() &&
                       (await f.length()) > 5 * 1024 * 1024) {
-                    debugPrint(
-                      '✅ [NativeDownloadManager] اكتمل التنزيل بنجاح: $filePath (${await f.length()} بايت)',
-                    );
                     return filePath;
                   }
                 }
@@ -250,7 +462,7 @@ class AppUpdateService {
               } else if (status == 'failed') {
                 final reason = res['reason'];
                 throw Exception(
-                  'تعذر اكتمال التنزيل عبر نظام أندرويد (رمز السبب: $reason). جاري التحويل للمسار الاحتياطي.',
+                  'تعذر اكتمال التنزيل عبر نظام أندرويد (رمز السبب: $reason).',
                 );
               }
             }
@@ -263,7 +475,6 @@ class AppUpdateService {
       }
     }
 
-    // 2. المسار البديل الآمن (Dio In-App Stream Fallback)
     final tempDir = await getTemporaryDirectory();
     final savePath = '${tempDir.path}/$fileName';
     final file = File(savePath);
@@ -296,8 +507,7 @@ class AppUpdateService {
         sink.add(chunk);
         receivedBytes += chunk.length;
         if (totalBytes > 0) {
-          final progress = receivedBytes / totalBytes;
-          onProgress(progress, receivedBytes, totalBytes);
+          onProgress(receivedBytes / totalBytes, receivedBytes, totalBytes);
         } else {
           onProgress(0.0, receivedBytes, totalBytes);
         }
@@ -314,7 +524,7 @@ class AppUpdateService {
         } catch (_) {}
       }
       throw Exception(
-        'لم يكتمل تنزيل حزمة التحديث بالكامل ($receivedBytes من $totalBytes بايت). يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى.',
+        'لم يكتمل تنزيل حزمة التحديث بالكامل ($receivedBytes من $totalBytes بايت).',
       );
     }
 
@@ -325,29 +535,22 @@ class AppUpdateService {
         } catch (_) {}
       }
       throw Exception(
-        'ملف التحديث غير صالح أو تالف (الحجم: $receivedBytes بايت). يرجى إعادة المحاولة.',
+        'ملف التحديث غير صالح أو تالف (الحجم: $receivedBytes بايت).',
       );
     }
 
-    debugPrint(
-      '✅ [AppUpdateService] اكتمل تنزيل التحديث في: $savePath (الحجم: $receivedBytes بايت)',
-    );
     return savePath;
   }
 
   /// 🧹 التطهير الانتقائي الآمن لذاكرة وبيانات التطبيق مع استثناء بيانات الاقتران بالمؤسسة
-  /// (يمسح جميع بيانات الكاش والمخلفات ما عدا الاتصال بكود المنظومة أو المؤسسة)
   Future<void> purgeAppCacheExceptProvisioning() async {
     debugPrint('🧹 [AppUpdateService] بدء التطهير الانتقائي لذاكرة التطبيق...');
-
     try {
-      // 1. الاحتفاظ بنسخة احتياطية مشفرة من بيانات الاقتران والربط بالمؤسسة
       final prov = DeviceProvisioningService.instance;
       final isProv = await prov.isProvisioned();
       final compInfo = await prov.getProvisionedCompany();
       final fp = await prov.getOrCreateDeviceFingerprint();
 
-      // 2. تفريغ ومسح صناديق Hive المحلية
       try {
         await Hive.close();
         final appDir = await getApplicationDocumentsDirectory();
@@ -359,7 +562,6 @@ class AppUpdateService {
         debugPrint('⚠️ [AppUpdateService] خطأ تفريغ Hive: $hiveErr');
       }
 
-      // 3. مسح كاش الجلسات والملفات الشخصية من SecurityService
       final sec = SecurityService.instance;
       await sec.delete('app_auth_token');
       await sec.delete('jwt_token');
@@ -369,7 +571,6 @@ class AppUpdateService {
       await sec.delete('offline_shift_data');
       await sec.delete('active_clock_in_timestamp');
 
-      // 4. إعادة ترسيخ وحفظ بيانات المؤسسة المعتمدة (Zero Loss of Org Pairing)
       if (isProv && compInfo != null) {
         await sec.write(DeviceProvisioningService.keyIsProvisioned, 'true');
         await sec.write(DeviceProvisioningService.keyCompanyId, compInfo.id);
@@ -390,9 +591,6 @@ class AppUpdateService {
         if (fp.isNotEmpty) {
           await sec.write(DeviceProvisioningService.keyDeviceFingerprint, fp);
         }
-        debugPrint(
-          '🏢 [AppUpdateService] تم تثبيت اقتران المؤسسة بنجاح 100%: ${compInfo.name}',
-        );
       }
     } catch (e) {
       debugPrint('⚠️ [AppUpdateService] خطأ أثناء التطهير الانتقائي: $e');
@@ -402,9 +600,11 @@ class AppUpdateService {
   /// إطلاق معالج تثبيت حزمة الأندرويد المحدثة
   Future<bool> installApk(String filePath) async {
     try {
-      // تنفيذ التطهير الانتقائي قبل التثبيت مباشرة وفق طلب المستخدم الصارم
       await purgeAppCacheExceptProvisioning();
-
+      await VersionMigrationService.purgeBeforeInstallingUpdate(
+        nextVersionCode:
+            lastManifest?.latestVersionCode ?? (currentVersionCode + 1),
+      );
       final res = await _installerChannel.invokeMethod<bool>('installApk', {
         'filePath': filePath,
       });

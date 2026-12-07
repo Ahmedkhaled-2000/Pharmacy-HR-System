@@ -1,5 +1,75 @@
 import '../../data/models/attendance_model.dart';
 import '../../data/models/user_model.dart';
+import 'period_cycle_service.dart';
+
+/// 💳 تفصيل بند سلفة أو دواء آجل محسوب للدورة الشهرية وفق loansEngine.js
+class LoanLineItem {
+  final String id;
+  final String category; // monthly_cash | installment_cash | monthly_meds | installment_meds
+  final String reason;
+  final double totalAmount;
+  final double paidAmount;
+  final double deductedThisMonth;
+  final double remainingBalance;
+  final int monthsCount;
+  final int currentInstallmentNumber;
+  final String installmentLabel;
+  final String date;
+  final String startMonth;
+
+  const LoanLineItem({
+    required this.id,
+    required this.category,
+    required this.reason,
+    required this.totalAmount,
+    required this.paidAmount,
+    required this.deductedThisMonth,
+    required this.remainingBalance,
+    required this.monthsCount,
+    required this.currentInstallmentNumber,
+    required this.installmentLabel,
+    this.date = '',
+    this.startMonth = '',
+  });
+
+  bool get isMedicine => category == 'monthly_meds' || category == 'installment_meds';
+  bool get isInstallment => category == 'installment_cash' || category == 'installment_meds';
+}
+
+/// 📊 نتيجة تصنيف كافة السلف الشهرية والمقسطة والأدوية الآجل للدورة
+class LoanBreakdownResult {
+  final List<LoanLineItem> monthlyCashItems;
+  final List<LoanLineItem> installmentCashItems;
+  final List<LoanLineItem> monthlyMedicineItems;
+  final List<LoanLineItem> installmentMedicineItems;
+  final double monthlyCashTotal;
+  final double installmentCashTotal;
+  final double monthlyMedicineTotal;
+  final double installmentMedicineTotal;
+  final double totalDeduction;
+
+  const LoanBreakdownResult({
+    this.monthlyCashItems = const [],
+    this.installmentCashItems = const [],
+    this.monthlyMedicineItems = const [],
+    this.installmentMedicineItems = const [],
+    this.monthlyCashTotal = 0.0,
+    this.installmentCashTotal = 0.0,
+    this.monthlyMedicineTotal = 0.0,
+    this.installmentMedicineTotal = 0.0,
+    this.totalDeduction = 0.0,
+  });
+
+  double get creditMedicineTotal =>
+      double.parse((monthlyMedicineTotal + installmentMedicineTotal).toStringAsFixed(2));
+
+  List<LoanLineItem> get allItems => [
+        ...monthlyCashItems,
+        ...installmentCashItems,
+        ...monthlyMedicineItems,
+        ...installmentMedicineItems,
+      ];
+}
 
 /// 🏛️ مقاييس احتساب الأجر وسعر الساعة لفرع محدد
 class BranchRateResult {
@@ -15,6 +85,8 @@ class BranchRateResult {
   final double regularHours;
   final double approvedOvertimeHours;
   final double pendingOvertimeHours;
+  final double rejectedOvertimeHours;
+  final double breakHours;
   final double baseEarnings;
   final double overtimeEarnings;
   final int shiftsCount;
@@ -32,6 +104,8 @@ class BranchRateResult {
     required this.regularHours,
     required this.approvedOvertimeHours,
     required this.pendingOvertimeHours,
+    this.rejectedOvertimeHours = 0.0,
+    this.breakHours = 0.0,
     required this.baseEarnings,
     required this.overtimeEarnings,
     required this.shiftsCount,
@@ -45,13 +119,20 @@ class CalculatedPayrollResult {
   final double totalRegularHours;
   final double totalApprovedOvertimeHours;
   final double totalPendingOvertimeHours;
+  final double totalRejectedOvertimeHours;
+  final double totalBreakHours;
   final double totalPayableHours;
   final double totalBaseEarnings;
   final double totalOvertimeEarnings;
   final double totalAllowances;
+  final double dailyAttendanceAllowanceTotal;
   final double totalBonuses;
   final double totalPenalties;
+  final double totalLatenessDeductions;
+  final double totalAdminPenalties;
+  final int totalAbsenceDays;
   final double totalAdvances;
+  final LoanBreakdownResult loanBreakdown;
   final double grossSalary;
   final double netSalary;
   final List<BranchRateResult> branchRates;
@@ -75,13 +156,20 @@ class CalculatedPayrollResult {
     required this.totalRegularHours,
     required this.totalApprovedOvertimeHours,
     required this.totalPendingOvertimeHours,
+    this.totalRejectedOvertimeHours = 0.0,
+    this.totalBreakHours = 0.0,
     required this.totalPayableHours,
     required this.totalBaseEarnings,
     required this.totalOvertimeEarnings,
     required this.totalAllowances,
+    this.dailyAttendanceAllowanceTotal = 0.0,
     required this.totalBonuses,
     required this.totalPenalties,
+    this.totalLatenessDeductions = 0.0,
+    this.totalAdminPenalties = 0.0,
+    this.totalAbsenceDays = 0,
     required this.totalAdvances,
+    this.loanBreakdown = const LoanBreakdownResult(),
     required this.grossSalary,
     required this.netSalary,
     required this.branchRates,
@@ -295,6 +383,9 @@ class PayrollCalculationService {
     List<Map<String, dynamic>>? loans,
     List<Map<String, dynamic>>? penalties,
     List<Map<String, dynamic>>? adjustments,
+    String? targetMonth,
+    Map<String, dynamic>? orgSettings,
+    List<Map<String, dynamic>>? absenceRecords,
   }) {
     if (user == null) {
       return const CalculatedPayrollResult(
@@ -407,6 +498,7 @@ class PayrollCalculationService {
 
     // معالجة كل وردية وحساب ساعاتها المالية
     final List<AttendanceRecord> processedList = [];
+    double totalBreakHours = 0.0;
 
     for (final r in records) {
       final bId = r.branchId.isNotEmpty ? r.branchId : (user.branchId ?? 'main');
@@ -427,25 +519,37 @@ class PayrollCalculationService {
         );
       }
 
-      final isOtApproved = rawShift?['isOvertimeApproved'] == true ||
+      final otStatus =
+          (rawShift?['overtimeStatus']?.toString() ?? r.overtimeStatus)
+              .toLowerCase();
+      final isOtApproved = r.isApprovedOvertime ||
+          rawShift?['isOvertimeApproved'] == true ||
           rawShift?['overtimeApproved'] == true ||
-          rawShift?['overtimeStatus'] == 'approved';
+          otStatus == 'approved';
+      final isOtRejected =
+          rawShift?['overtimeRejected'] == true || otStatus == 'rejected';
 
       final schedHours = r.requiredHours > 0 ? r.requiredHours : 8.0;
-      final actualH = r.workedHours;
-
-      double regularH = actualH > schedHours ? schedHours : actualH;
-      double overtimeH = actualH > schedHours ? (actualH - schedHours) : 0.0;
+      final regularH = r.regularHours > 0
+          ? r.regularHours
+          : (r.workedHours > schedHours ? schedHours : r.workedHours);
+      final overtimeH = r.overtimeHours > 0
+          ? r.overtimeHours
+          : (r.workedHours > schedHours ? (r.workedHours - schedHours) : 0.0);
 
       // تقريب لأقرب منزلتين
-      regularH = double.parse(regularH.toStringAsFixed(2));
-      overtimeH = double.parse(overtimeH.toStringAsFixed(2));
+      final regClean = double.parse(regularH.toStringAsFixed(2));
+      final otClean = double.parse(overtimeH.toStringAsFixed(2));
+      totalBreakHours += r.breakHours;
 
       rawShiftExtras[r.id] = {
-        'regularHours': regularH,
-        'overtimeHours': overtimeH,
+        'regularHours': regClean,
+        'overtimeHours': otClean,
         'isOvertimeApproved': isOtApproved,
-        'pendingOvertimeHours': !isOtApproved ? overtimeH : 0.0,
+        'isOvertimeRejected': isOtRejected,
+        'approvedOvertimeHours': isOtApproved ? otClean : 0.0,
+        'rejectedOvertimeHours': isOtRejected ? otClean : 0.0,
+        'pendingOvertimeHours': (!isOtApproved && !isOtRejected) ? otClean : 0.0,
       };
 
       processedList.add(r);
@@ -457,6 +561,7 @@ class PayrollCalculationService {
     double totalRegularHours = 0.0;
     double totalApprovedOvertimeHours = 0.0;
     double totalPendingOvertimeHours = 0.0;
+    double totalRejectedOvertimeHours = 0.0;
     double totalBaseEarnings = 0.0;
     double totalOvertimeEarnings = 0.0;
 
@@ -482,16 +587,19 @@ class PayrollCalculationService {
       double bRegH = 0.0;
       double bApprOtH = 0.0;
       double bPendOtH = 0.0;
+      double bRejOtH = 0.0;
+      double bBreakH = 0.0;
 
       for (final r in bRecords) {
         bWorkedH += r.workedHours;
+        bBreakH += r.breakHours;
         final extra = rawShiftExtras[r.id] as Map<String, dynamic>?;
         if (extra != null) {
           bRegH += (extra['regularHours'] as double? ?? 0.0);
-          if (extra['isOvertimeApproved'] == true && fixedLogicType != 'fixed_full') {
-            bApprOtH += (extra['overtimeHours'] as double? ?? 0.0);
-          } else if (fixedLogicType != 'fixed_full') {
+          if (fixedLogicType != 'fixed_full') {
+            bApprOtH += (extra['approvedOvertimeHours'] as double? ?? 0.0);
             bPendOtH += (extra['pendingOvertimeHours'] as double? ?? 0.0);
+            bRejOtH += (extra['rejectedOvertimeHours'] as double? ?? 0.0);
           }
         } else {
           bRegH += r.workedHours;
@@ -502,6 +610,8 @@ class PayrollCalculationService {
       bRegH = double.parse(bRegH.toStringAsFixed(2));
       bApprOtH = double.parse(bApprOtH.toStringAsFixed(2));
       bPendOtH = double.parse(bPendOtH.toStringAsFixed(2));
+      bRejOtH = double.parse(bRejOtH.toStringAsFixed(2));
+      bBreakH = double.parse(bBreakH.toStringAsFixed(2));
 
       final double bBaseEarn;
       if (bWageMode == 'fixed_salary') {
@@ -525,6 +635,7 @@ class PayrollCalculationService {
       totalRegularHours += bRegH;
       totalApprovedOvertimeHours += bApprOtH;
       totalPendingOvertimeHours += bPendOtH;
+      totalRejectedOvertimeHours += bRejOtH;
       totalBaseEarnings += bBaseEarn;
       totalOvertimeEarnings += bOtEarn;
 
@@ -542,6 +653,8 @@ class PayrollCalculationService {
           regularHours: bRegH,
           approvedOvertimeHours: bApprOtH,
           pendingOvertimeHours: bPendOtH,
+          rejectedOvertimeHours: bRejOtH,
+          breakHours: bBreakH,
           baseEarnings: bBaseEarn,
           overtimeEarnings: bOtEarn,
           shiftsCount: bRecords.length,
@@ -554,6 +667,9 @@ class PayrollCalculationService {
         double.parse(totalApprovedOvertimeHours.toStringAsFixed(2));
     totalPendingOvertimeHours =
         double.parse(totalPendingOvertimeHours.toStringAsFixed(2));
+    totalRejectedOvertimeHours =
+        double.parse(totalRejectedOvertimeHours.toStringAsFixed(2));
+    totalBreakHours = double.parse(totalBreakHours.toStringAsFixed(2));
     totalBaseEarnings = double.parse(totalBaseEarnings.toStringAsFixed(2));
     totalOvertimeEarnings =
         double.parse(totalOvertimeEarnings.toStringAsFixed(2));
@@ -561,53 +677,89 @@ class PayrollCalculationService {
     final totalPayableHours =
         double.parse((totalRegularHours + totalApprovedOvertimeHours).toStringAsFixed(2));
 
-    // 4. البدلات والمكافآت
-    final fixedAllowances = (user.managementAllowance) +
-        (user.transportAllowance) +
-        (user.dailyAttendanceAllowance);
+    // 4. البدلات والمكافآت (متضمنة بدل الحضور اليومي مضروباً في أيام الحضور + إزالة التكرار 1:1)
+    final attendedUniqueDays = records.map((r) => r.date).toSet().length;
+    final dailyAttendanceTotal = double.parse(
+      (user.dailyAttendanceAllowance * attendedUniqueDays).toStringAsFixed(2),
+    );
+    final fixedAllowances =
+        user.managementAllowance +
+        user.transportAllowance +
+        user.extraAllowance +
+        user.fixedAllowances +
+        dailyAttendanceTotal;
+
+    final cleanAdjustments = adjustments != null
+        ? deduplicateAdjustments(adjustments)
+        : const <Map<String, dynamic>>[];
 
     double totalAdjustmentsBonus = 0.0;
     double totalAdjustmentsDeduction = 0.0;
 
-    if (adjustments != null) {
-      for (final adj in adjustments) {
-        final amt = double.tryParse(adj['amount']?.toString() ?? '') ?? 0.0;
-        final type = adj['type']?.toString().toLowerCase() ?? '';
-        if (type == 'bonus' || type == 'reward' || type == 'allowance') {
-          totalAdjustmentsBonus += amt;
-        } else if (type == 'deduction' || type == 'penalty') {
-          totalAdjustmentsDeduction += amt;
-        }
+    for (final adj in cleanAdjustments) {
+      final amt = double.tryParse(adj['amount']?.toString() ?? '') ?? 0.0;
+      final type = adj['type']?.toString().toLowerCase() ?? '';
+      if (type == 'bonus' ||
+          type == 'reward' ||
+          type == 'allowance' ||
+          type == 'incentive') {
+        totalAdjustmentsBonus += amt;
+      } else if (type == 'deduction' || type == 'penalty') {
+        totalAdjustmentsDeduction += amt;
       }
     }
 
     final totalAllowances = double.parse(fixedAllowances.toStringAsFixed(2));
     final totalBonuses = double.parse(totalAdjustmentsBonus.toStringAsFixed(2));
 
-    // 5. الخصومات والجزاءات
-    double totalPenaltyAmount = 0.0;
-    if (penalties != null) {
-      for (final p in penalties) {
-        totalPenaltyAmount +=
-            double.tryParse(p['penaltyAmount']?.toString() ??
-                    p['amount']?.toString() ??
-                    '') ??
-                0.0;
+    // 5. الخصومات والجزاءات (إزالة التكرار بين lateIncidents وreq_late_inc_* واستبعاد الـ Grace)
+    final cleanPenalties = penalties != null
+        ? deduplicateAndNormalizePenalties(penalties, financialOnly: true)
+        : const <Map<String, dynamic>>[];
+
+    double totalLateness = 0.0;
+    double totalAdminPen = totalAdjustmentsDeduction;
+    for (final p in cleanPenalties) {
+      final amt = double.tryParse(
+            p['penaltyAmount']?.toString() ??
+                p['amount']?.toString() ??
+                p['financialAmount']?.toString() ??
+                '',
+          ) ??
+          0.0;
+      final cat = p['categoryType']?.toString().toLowerCase() ?? '';
+      final isLate = cat == 'lateness' ||
+          p['lateMinutes'] != null ||
+          p['deductionMinutes'] != null;
+      if (isLate) {
+        totalLateness += amt;
+      } else {
+        totalAdminPen += amt;
       }
     }
-    totalPenaltyAmount += totalAdjustmentsDeduction;
-    final totalPenalties = double.parse(totalPenaltyAmount.toStringAsFixed(2));
+    final cleanLateness = double.parse(totalLateness.toStringAsFixed(2));
+    final cleanAdminPen = double.parse(totalAdminPen.toStringAsFixed(2));
+    final totalPenalties = double.parse((cleanLateness + cleanAdminPen).toStringAsFixed(2));
 
-    // 6. السلف وأقساط المديونيات
-    double totalLoanDeductions = 0.0;
-    if (loans != null) {
+    // 6. تصنيف السلف الشهرية والمقسطة والأدوية الآجل عبر classifyLoans
+    final resolvedMonth =
+        targetMonth ?? PeriodCycleService.getActivePayrollMonth(orgSettings);
+    final loanBreakdown = classifyLoans(
+      loans: loans ?? const [],
+      targetMonth: resolvedMonth,
+      orgSettings: orgSettings,
+    );
+    double totalLoanDeductions = loanBreakdown.totalDeduction;
+    if (totalLoanDeductions <= 0 && loans != null && loans.isNotEmpty) {
       for (final l in loans) {
         final status = l['status']?.toString().toLowerCase() ?? '';
         final isApproved = status == 'approved' || status == 'completed';
         if (isApproved) {
-          final ded = double.tryParse(l['monthlyDeduction']?.toString() ??
-                  l['deductionAmount']?.toString() ??
-                  '') ??
+          final ded = double.tryParse(
+                l['monthlyDeduction']?.toString() ??
+                    l['deductionAmount']?.toString() ??
+                    '',
+              ) ??
               0.0;
           totalLoanDeductions += ded;
         }
@@ -635,13 +787,20 @@ class PayrollCalculationService {
       totalRegularHours: totalRegularHours,
       totalApprovedOvertimeHours: totalApprovedOvertimeHours,
       totalPendingOvertimeHours: totalPendingOvertimeHours,
+      totalRejectedOvertimeHours: totalRejectedOvertimeHours,
+      totalBreakHours: totalBreakHours,
       totalPayableHours: totalPayableHours,
       totalBaseEarnings: totalBaseEarnings,
       totalOvertimeEarnings: totalOvertimeEarnings,
       totalAllowances: totalAllowances,
+      dailyAttendanceAllowanceTotal: dailyAttendanceTotal,
       totalBonuses: totalBonuses,
       totalPenalties: totalPenalties,
+      totalLatenessDeductions: cleanLateness,
+      totalAdminPenalties: cleanAdminPen,
+      totalAbsenceDays: absenceRecords?.length ?? 0,
       totalAdvances: totalAdvances,
+      loanBreakdown: loanBreakdown,
       grossSalary: grossSalary,
       netSalary: netSalary,
       branchRates: branchResults,
@@ -654,6 +813,499 @@ class PayrollCalculationService {
       accomplishedWorkDaysCount:
           isFixedUser ? records.map((r) => r.date).toSet().length : 0,
     );
+  }
+
+  /// 💳 تصنيف واحتساب استقطاعات السلف النقدية والمقسطة والأدوية الآجل بدقة loansEngine.js
+  static LoanBreakdownResult classifyLoans({
+    required List<Map<String, dynamic>> loans,
+    required String targetMonth,
+    Map<String, dynamic>? orgSettings,
+  }) {
+    final activeMonth = targetMonth.trim().isNotEmpty
+        ? targetMonth.trim()
+        : PeriodCycleService.getActivePayrollMonth(orgSettings);
+    final List<LoanLineItem> monthlyCash = [];
+    final List<LoanLineItem> installmentCash = [];
+    final List<LoanLineItem> monthlyMeds = [];
+    final List<LoanLineItem> installmentMeds = [];
+
+    double monthlyCashSum = 0.0;
+    double installmentCashSum = 0.0;
+    double monthlyMedsSum = 0.0;
+    double installmentMedsSum = 0.0;
+
+    final seenIds = <String>{};
+    for (final raw in loans) {
+      final id = raw['id']?.toString() ?? 'loan_${raw.hashCode}';
+      if (!seenIds.add(id)) continue;
+
+      final status = raw['status']?.toString().toLowerCase() ?? 'approved';
+      if (status == 'rejected' || status == 'cancelled' || status == 'paid') {
+        continue;
+      }
+      if (raw['isPaid'] == true) continue;
+
+      final totalAmount = double.tryParse(
+            raw['totalAmount']?.toString() ?? raw['amount']?.toString() ?? '0',
+          ) ??
+          0.0;
+      if (totalAmount <= 0) continue;
+
+      final paidAmount = double.tryParse(raw['paidAmount']?.toString() ?? '0') ?? 0.0;
+      final remaining = raw['remainingAmount'] != null
+          ? (double.tryParse(raw['remainingAmount'].toString()) ?? (totalAmount - paidAmount))
+          : (totalAmount - paidAmount);
+      final clampedRemaining = remaining < 0 ? 0.0 : remaining;
+      if (clampedRemaining <= 0 && paidAmount > 0) continue;
+
+      final loanType = raw['loanType']?.toString().toLowerCase() ?? '';
+      final rawType = (raw['type'] ?? raw['category'] ?? '').toString().toLowerCase();
+      final isMeds = rawType == 'meds' ||
+          rawType == 'credit_medicine' ||
+          rawType == 'medicine' ||
+          loanType == 'medicine' ||
+          loanType == 'meds' ||
+          raw['isMedicine'] == true;
+
+      final monthsCount = (int.tryParse(
+                raw['monthsCount']?.toString() ??
+                    raw['installmentsCount']?.toString() ??
+                    '1',
+              ) ??
+              1)
+          .clamp(1, 120);
+
+      final monthlyDedInput = double.tryParse(
+            raw['monthlyDeduction']?.toString() ??
+                raw['installmentAmount']?.toString() ??
+                raw['deductionAmount']?.toString() ??
+                '0',
+          ) ??
+          0.0;
+
+      final isInstallment = loanType == 'installment' ||
+          loanType == 'installments' ||
+          monthsCount > 1 ||
+          (monthlyDedInput > 0 && monthlyDedInput < totalAmount);
+
+      final installmentAmount = monthlyDedInput > 0
+          ? monthlyDedInput
+          : (isInstallment ? (totalAmount / monthsCount).ceilToDouble() : totalAmount);
+
+      final dateStr = raw['date']?.toString() ?? raw['createdAt']?.toString() ?? '';
+      final startMonth = (raw['firstInstallmentMonth'] ?? raw['startMonth'])
+              ?.toString()
+              .trim() ??
+          (dateStr.isNotEmpty
+              ? PeriodCycleService.getPayrollMonthForDate(dateStr, orgSettings)
+              : activeMonth);
+
+      final diff = PeriodCycleService.getMonthDiff(startMonth, activeMonth);
+      if (diff < 0) continue;
+      if (!isInstallment && diff != 0) continue;
+      if (isInstallment && diff >= monthsCount) continue;
+
+      final effectiveRemaining = clampedRemaining > 0 ? clampedRemaining : totalAmount;
+      final deductedThisMonth = isInstallment
+          ? (installmentAmount < effectiveRemaining ? installmentAmount : effectiveRemaining)
+          : effectiveRemaining;
+
+      if (deductedThisMonth <= 0) continue;
+
+      final instNum = isInstallment ? (diff + 1).clamp(1, monthsCount) : 1;
+      final label = isInstallment ? 'قسط $instNum من $monthsCount' : 'سداد شهر واحد';
+      final reason = (raw['reason'] ?? raw['description'] ?? raw['notes'] ?? '')
+          .toString()
+          .trim();
+
+      final category = isMeds
+          ? (isInstallment ? 'installment_meds' : 'monthly_meds')
+          : (isInstallment ? 'installment_cash' : 'monthly_cash');
+
+      final line = LoanLineItem(
+        id: id,
+        category: category,
+        reason: reason.isNotEmpty
+            ? reason
+            : (isMeds ? 'أدوية آجل معتمدة' : (isInstallment ? 'سلفة مقسطة' : 'سلفة شهرية')),
+        totalAmount: double.parse(totalAmount.toStringAsFixed(2)),
+        paidAmount: double.parse(paidAmount.toStringAsFixed(2)),
+        deductedThisMonth: double.parse(deductedThisMonth.toStringAsFixed(2)),
+        remainingBalance: double.parse(
+          (effectiveRemaining - deductedThisMonth).clamp(0.0, effectiveRemaining).toStringAsFixed(2),
+        ),
+        monthsCount: isInstallment ? monthsCount : 1,
+        currentInstallmentNumber: instNum,
+        installmentLabel: label,
+        date: dateStr.split('T').first,
+        startMonth: startMonth,
+      );
+
+      if (category == 'monthly_cash') {
+        monthlyCash.add(line);
+        monthlyCashSum += line.deductedThisMonth;
+      } else if (category == 'installment_cash') {
+        installmentCash.add(line);
+        installmentCashSum += line.deductedThisMonth;
+      } else if (category == 'monthly_meds') {
+        monthlyMeds.add(line);
+        monthlyMedsSum += line.deductedThisMonth;
+      } else {
+        installmentMeds.add(line);
+        installmentMedsSum += line.deductedThisMonth;
+      }
+    }
+
+    final totalDeduction = double.parse(
+      (monthlyCashSum + installmentCashSum + monthlyMedsSum + installmentMedsSum)
+          .toStringAsFixed(2),
+    );
+
+    return LoanBreakdownResult(
+      monthlyCashItems: monthlyCash,
+      installmentCashItems: installmentCash,
+      monthlyMedicineItems: monthlyMeds,
+      installmentMedicineItems: installmentMeds,
+      monthlyCashTotal: double.parse(monthlyCashSum.toStringAsFixed(2)),
+      installmentCashTotal: double.parse(installmentCashSum.toStringAsFixed(2)),
+      monthlyMedicineTotal: double.parse(monthlyMedsSum.toStringAsFixed(2)),
+      installmentMedicineTotal: double.parse(installmentMedsSum.toStringAsFixed(2)),
+      totalDeduction: totalDeduction,
+    );
+  }
+
+  /// إزالة التكرار بالكامل بين جدول التسويات (adjustments) وطلبات المكافآت/الخصومات المعتمدة (requests) 1:1 مع الويب
+  static List<Map<String, dynamic>> deduplicateAdjustments(
+    List<dynamic> rawAdjustments, {
+    List<dynamic>? extraRequests,
+  }) {
+    final result = <Map<String, dynamic>>[];
+    final seenIds = <String>{};
+    final seenFingerprints = <String>{};
+
+    bool isDisallowedStatus(dynamic st) {
+      final s = st?.toString().trim().toLowerCase() ?? '';
+      return s == 'rejected' ||
+          s == 'cancelled' ||
+          s == 'canceled' ||
+          s == 'objected' ||
+          s == 'pending' ||
+          s == 'declined';
+    }
+
+    String buildFp(Map<String, dynamic> item) {
+      final type = item['type']?.toString().toLowerCase() ?? '';
+      final subType = item['subType']?.toString().toLowerCase() ?? '';
+      final isBonus = type == 'bonus' ||
+          subType == 'bonus' ||
+          type == 'reward' ||
+          type == 'allowance' ||
+          type == 'incentive';
+      final cat = isBonus ? 'bonus' : 'deduction';
+      final dateStr = (item['date'] ??
+              item['createdAt'] ??
+              item['timestamp'] ??
+              item['month'] ??
+              '')
+          .toString()
+          .split('T')
+          .first
+          .trim();
+      final amt = double.tryParse(item['amount']?.toString() ?? '0') ?? 0.0;
+      final cents = (amt * 100).round();
+      final reasonRaw = (item['reason'] ??
+              item['title'] ??
+              item['description'] ??
+              item['notes'] ??
+              '')
+          .toString()
+          .trim()
+          .toLowerCase()
+          .replaceAll(RegExp(r'\s+'), ' ');
+      return '${cat}_${dateStr}_${cents}_$reasonRaw';
+    }
+
+    void registerKeys(Map<String, dynamic> item) {
+      final rawId = item['id']?.toString().trim() ?? '';
+      final reqId = item['requestId']?.toString().trim() ?? '';
+      final adjId = item['adjustmentId']?.toString().trim() ?? '';
+      for (final candidate in [rawId, reqId, adjId]) {
+        if (candidate.isEmpty) continue;
+        seenIds.add(candidate);
+        seenIds.add('adj_$candidate');
+        seenIds.add('adj_bonus_$candidate');
+        if (candidate.startsWith('adj_bonus_')) {
+          seenIds.add(candidate.substring('adj_bonus_'.length));
+        } else if (candidate.startsWith('adj_')) {
+          seenIds.add(candidate.substring('adj_'.length));
+        }
+      }
+      seenFingerprints.add(buildFp(item));
+    }
+
+    bool alreadySeen(Map<String, dynamic> item, {required bool checkFingerprint}) {
+      final rawId = item['id']?.toString().trim() ?? '';
+      final reqId = item['requestId']?.toString().trim() ?? '';
+      final adjId = item['adjustmentId']?.toString().trim() ?? '';
+      for (final candidate in [rawId, reqId, adjId]) {
+        if (candidate.isEmpty) continue;
+        if (seenIds.contains(candidate) ||
+            seenIds.contains('adj_$candidate') ||
+            seenIds.contains('adj_bonus_$candidate')) {
+          return true;
+        }
+        if (candidate.startsWith('adj_bonus_') &&
+            seenIds.contains(candidate.substring('adj_bonus_'.length))) {
+          return true;
+        }
+        if (candidate.startsWith('adj_') &&
+            seenIds.contains(candidate.substring('adj_'.length))) {
+          return true;
+        }
+      }
+      if (checkFingerprint && seenFingerprints.contains(buildFp(item))) {
+        return true;
+      }
+      return false;
+    }
+
+    for (final raw in rawAdjustments) {
+      if (raw == null || raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      if (isDisallowedStatus(item['status'])) continue;
+      if (alreadySeen(item, checkFingerprint: true)) continue;
+      registerKeys(item);
+      result.add(item);
+    }
+
+    if (extraRequests != null) {
+      for (final raw in extraRequests) {
+        if (raw == null || raw is! Map) continue;
+        final item = Map<String, dynamic>.from(raw);
+        final statusStr = item['status']?.toString().trim().toLowerCase() ?? '';
+        if (statusStr.isNotEmpty && statusStr != 'approved') continue;
+        if (alreadySeen(item, checkFingerprint: true)) continue;
+        registerKeys(item);
+        result.add(item);
+      }
+    }
+
+    return result;
+  }
+
+  /// توحيد وإزالة التكرار من وقائع التأخير والجزاءات وإسقاط السجلات المعفاة أو الصفرية (Grace) عند المطابقة المالية
+  static List<Map<String, dynamic>> deduplicateAndNormalizePenalties(
+    List<dynamic> rawPenalties, {
+    bool financialOnly = false,
+  }) {
+    final normalized = <Map<String, dynamic>>[];
+    final indexByKey = <String, int>{};
+
+    bool isInactiveIncident(Map<String, dynamic> p) {
+      final st = p['status']?.toString().trim().toLowerCase() ?? '';
+      if (st == 'cancelled' ||
+          st == 'canceled' ||
+          st == 'rejected' ||
+          st == 'objected' ||
+          st == 'exempted' ||
+          st == 'permission_exempt' ||
+          st == 'excused') {
+        return true;
+      }
+      if (p['isCancelled'] == true ||
+          p['isExempted'] == true ||
+          p['isObjected'] == true ||
+          p['hasPermission'] == true) {
+        return true;
+      }
+      return false;
+    }
+
+    String stripIncPrefixes(String rawId) {
+      var id = rawId.trim();
+      for (final pfx in ['req_late_inc_', 'req_late_', 'late_inc_', 'pen_']) {
+        if (id.startsWith(pfx)) {
+          id = id.substring(pfx.length);
+          break;
+        }
+      }
+      return id;
+    }
+
+    double parseAmt(Map<String, dynamic> p) {
+      return double.tryParse(
+            p['penaltyAmount']?.toString() ??
+                p['amount']?.toString() ??
+                p['financialAmount']?.toString() ??
+                '0',
+          ) ??
+          0.0;
+    }
+
+    double parseDedMins(Map<String, dynamic> p) {
+      return double.tryParse(p['deductionMinutes']?.toString() ?? '0') ?? 0.0;
+    }
+
+    int parseOcc(Map<String, dynamic> p) {
+      final raw = p['occurrenceNumber'] ?? p['occurrence'] ?? p['tierIndex'];
+      final parsed = int.tryParse(raw?.toString() ?? '');
+      if (parsed != null && parsed > 0) return parsed;
+      final rule = p['ruleTitle']?.toString() ?? p['title']?.toString() ?? '';
+      final match = RegExp(r'المرة\s*(\d+)').firstMatch(rule);
+      if (match != null) {
+        return int.tryParse(match.group(1) ?? '') ?? 1;
+      }
+      return 1;
+    }
+
+    List<String> keysFor(Map<String, dynamic> p, bool isLateness) {
+      final keys = <String>[];
+      for (final rawCandidate in [
+        p['id'],
+        p['incidentId'],
+        p['requestId'],
+        p['shiftId'],
+      ]) {
+        final s = rawCandidate?.toString().trim() ?? '';
+        if (s.isEmpty) continue;
+        keys.add('id:$s');
+        final stripped = stripIncPrefixes(s);
+        if (stripped.isNotEmpty) {
+          keys.add('canon:$stripped');
+        }
+      }
+      final dateStr = (p['date'] ?? p['createdAt'] ?? p['timestamp'] ?? '')
+          .toString()
+          .split('T')
+          .first
+          .trim();
+      final amtCents = (parseAmt(p) * 100).round();
+      if (isLateness && dateStr.isNotEmpty) {
+        final lateMins = (double.tryParse(
+                  (p['lateMinutes'] ?? p['delayMinutes'] ?? '0').toString(),
+                ) ??
+                0)
+            .round();
+        keys.add('late:${dateStr}_${lateMins}_$amtCents');
+        if (p['shiftId'] != null && p['shiftId'].toString().trim().isNotEmpty) {
+          keys.add('shift:${p['shiftId'].toString().trim()}_$dateStr');
+        }
+      }
+      return keys;
+    }
+
+    for (final raw in rawPenalties) {
+      if (raw == null || raw is! Map) continue;
+      final entry = Map<String, dynamic>.from(raw);
+      if (isInactiveIncident(entry)) continue;
+
+      final cat = entry['categoryType']?.toString().toLowerCase() ?? '';
+      final type = entry['type']?.toString().toLowerCase() ?? '';
+      final subType = entry['subType']?.toString().toLowerCase() ?? '';
+      final idStr = entry['id']?.toString() ?? '';
+      final isLateness = cat == 'lateness' ||
+          type == 'lateness' ||
+          subType == 'lateness' ||
+          idStr.startsWith('req_late_') ||
+          idStr.startsWith('late_inc_') ||
+          entry['lateMinutes'] != null ||
+          entry['delayMinutes'] != null ||
+          entry['deductionMinutes'] != null;
+
+      final amt = parseAmt(entry);
+      final dedMins = parseDedMins(entry);
+      final days = double.tryParse(
+            entry['deductionDays']?.toString() ?? entry['days']?.toString() ?? '0',
+          ) ??
+          0.0;
+      final actionType = entry['actionType']?.toString().toLowerCase() ?? '';
+
+      if (financialOnly && isLateness && amt <= 0 && dedMins <= 0 && days <= 0) {
+        continue;
+      }
+      if (financialOnly && !isLateness && amt <= 0 && days <= 0) {
+        continue;
+      }
+      if (isLateness &&
+          (actionType == 'grace' || (amt <= 0 && dedMins <= 0 && days <= 0))) {
+        continue;
+      }
+
+      final occ = parseOcc(entry);
+      entry['occurrenceNumber'] ??= occ;
+      entry['occurrence'] ??= occ;
+      entry['categoryType'] = isLateness ? 'lateness' : (cat.isNotEmpty ? cat : 'admin');
+      if (isLateness) {
+        final lateM = (double.tryParse(
+                  (entry['lateMinutes'] ?? entry['delayMinutes'] ?? '0').toString(),
+                ) ??
+                0)
+            .round();
+        final tierName = entry['tierName']?.toString().trim() ??
+            entry['tierLabel']?.toString().trim() ??
+            '';
+        final existingRule = entry['ruleTitle']?.toString().trim() ?? '';
+        if (existingRule.isEmpty ||
+            existingRule.startsWith('تأخير عن الشيفت')) {
+          if (tierName.isNotEmpty) {
+            entry['ruleTitle'] =
+                'جزاء تأخير: $tierName ($lateM دقيقة - المرة $occ)';
+          } else {
+            entry['ruleTitle'] =
+                'جزاء تأخير ($lateM دقيقة - المرة $occ)';
+          }
+        }
+        entry['actionTitle'] ??= entry['actionLabel']?.toString().trim().isNotEmpty == true
+            ? entry['actionLabel']
+            : (dedMins > 0
+                ? 'خصم ${dedMins.round()} دقيقة (${amt.toStringAsFixed(2)} ج.م)'
+                : '${amt.toStringAsFixed(2)} ج.م');
+      }
+
+      final keys = keysFor(entry, isLateness);
+      int? matchIdx;
+      for (final k in keys) {
+        if (indexByKey.containsKey(k)) {
+          matchIdx = indexByKey[k];
+          break;
+        }
+      }
+
+      if (matchIdx != null) {
+        final prev = normalized[matchIdx];
+        final merged = Map<String, dynamic>.from(prev);
+        for (final kv in entry.entries) {
+          final existing = merged[kv.key];
+          final existingStr = existing?.toString().trim() ?? '';
+          final newStr = kv.value?.toString().trim() ?? '';
+          if (existing == null || existingStr.isEmpty) {
+            merged[kv.key] = kv.value;
+          } else if (kv.key == 'ruleTitle' &&
+              existingStr.startsWith('تأخير عن الشيفت') &&
+              newStr.isNotEmpty &&
+              !newStr.startsWith('تأخير عن الشيفت')) {
+            merged['ruleTitle'] = kv.value;
+          } else if (kv.key == 'occurrenceNumber' &&
+              (int.tryParse(existingStr) ?? 1) <= 1 &&
+              (int.tryParse(newStr) ?? 1) > 1) {
+            merged['occurrenceNumber'] = kv.value;
+            merged['occurrence'] = kv.value;
+          }
+        }
+        normalized[matchIdx] = merged;
+        for (final k in keys) {
+          indexByKey[k] = matchIdx;
+        }
+      } else {
+        final idx = normalized.length;
+        normalized.add(entry);
+        for (final k in keys) {
+          indexByKey[k] = idx;
+        }
+      }
+    }
+
+    return normalized;
   }
 }
 

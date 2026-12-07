@@ -12,6 +12,7 @@ class HeroClockInCard extends StatelessWidget {
   final String activeElapsedStr;
   final ValueListenable<String>? activeElapsedNotifier;
   final PermissionModel permissions;
+  final String displayMode;
   final bool isMultiBranch;
   final List<BranchModel> activeBranches;
   final String selectedBranchId;
@@ -30,6 +31,7 @@ class HeroClockInCard extends StatelessWidget {
     this.activeElapsedStr = '00:00:00',
     this.activeElapsedNotifier,
     required this.permissions,
+    this.displayMode = 'hidden',
     required this.isMultiBranch,
     required this.activeBranches,
     required this.selectedBranchId,
@@ -229,40 +231,100 @@ class HeroClockInCard extends StatelessWidget {
 
           const SizedBox(height: 14),
 
-          // If shift is NOT active: Show direct button to Biometric Kiosk ONLY IF kiosk permission is granted
-          if (!isShiftActive && canAccessKiosk && onOpenBiometrics != null) ...[
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: ElevatedButton.icon(
-                onPressed: onOpenBiometrics,
-                icon: const Icon(
-                  Icons.fingerprint_rounded,
-                  size: 22,
-                  color: Colors.white,
-                ),
-                label: const Text(
-                  'الانتقال إلى كشك البصمة والدوام الذكي 📟',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13.5,
+          // If shift is NOT active: Enforce canAccessKiosk & canStartEnd RBAC with displayMode
+          if (!isShiftActive) ...[
+            if (canAccessKiosk && permissions.canAccessKiosk && onOpenBiometrics != null)
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: ElevatedButton.icon(
+                  onPressed: onOpenBiometrics,
+                  icon: const Icon(
+                    Icons.fingerprint_rounded,
+                    size: 22,
                     color: Colors.white,
                   ),
-                ),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.primary,
-                  foregroundColor: Colors.white,
-                  elevation: 2,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+                  label: const Text(
+                    'الانتقال إلى كشك البصمة والدوام الذكي 📟',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13.5,
+                      color: Colors.white,
+                    ),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    foregroundColor: Colors.white,
+                    elevation: 2,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
                   ),
                 ),
+              )
+            else if (permissions.canStartEnd && onClockIn != null)
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: ElevatedButton.icon(
+                  onPressed: onClockIn,
+                  icon: const Icon(
+                    Icons.play_circle_filled_rounded,
+                    size: 20,
+                    color: Colors.white,
+                  ),
+                  label: const Text(
+                    'بدء الوردية وتوثيق الحضور 🟢',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                      color: Colors.white,
+                    ),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    foregroundColor: Colors.white,
+                    elevation: 2,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                ),
+              )
+            else if (displayMode == 'locked')
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: isDark ? Colors.white.withValues(alpha: 0.05) : const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1),
+                  ),
+                ),
+                child: const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.lock_outline_rounded, size: 18, color: Color(0xFF64748B)),
+                    SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        'تسجيل الحضور عبر الهاتف مقيد من الإدارة العليا 🔒',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF64748B),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
           ],
 
-          // If shift IS active: Show Break and End Shift buttons with Face Biometric verification!
-          if (isShiftActive) ...[
+          // If shift IS active: Show Break and End Shift buttons only when canStartEnd is enabled!
+          if (isShiftActive && permissions.canStartEnd) ...[
             Row(
               children: [
                 Expanded(
@@ -370,6 +432,36 @@ class HeroClockInCard extends StatelessWidget {
                 ),
               ),
             ],
+          ],
+          if (isShiftActive && !permissions.canStartEnd && displayMode == 'locked') ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: isDark ? Colors.white.withValues(alpha: 0.05) : const Color(0xFFF1F5F9),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1),
+                ),
+              ),
+              child: const Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.lock_outline_rounded, size: 16, color: Color(0xFF64748B)),
+                  SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'أزرار البريك والانصراف المباشر مقيدة من الإدارة 🔒',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ],
       ),

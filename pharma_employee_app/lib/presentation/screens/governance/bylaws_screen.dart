@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../widgets/permission_gate.dart';
 import 'employee_penalties_screen.dart';
 
 class BylawsScreen extends ConsumerStatefulWidget {
@@ -244,6 +245,9 @@ class _BylawsScreenState extends ConsumerState<BylawsScreen>
 
   @override
   Widget build(BuildContext context) {
+    if (!resolveLivePermissions(ref).canViewBylaws) {
+      return const AccessDeniedScaffold(screenTitle: 'لائحة العمل والسياسات');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(employeeDataProvider).snapshot;
 

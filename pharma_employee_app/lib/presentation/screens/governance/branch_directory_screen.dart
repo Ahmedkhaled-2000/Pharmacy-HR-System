@@ -8,6 +8,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../data/models/branch_model.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../widgets/permission_gate.dart';
 
 class BranchDirectoryScreen extends ConsumerStatefulWidget {
   const BranchDirectoryScreen({super.key});
@@ -119,9 +120,12 @@ class _BranchDirectoryScreenState extends ConsumerState<BranchDirectoryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final user = ref.watch(authProvider).user;
+    if (!resolveLivePermissions(ref, fallbackUser: user).canViewBranchAddresses) {
+      return const AccessDeniedScaffold(screenTitle: 'دليل الفروع وعناوين GPS');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final empData = ref.watch(employeeDataProvider);
-    final user = ref.watch(authProvider).user;
     final snapshot = empData.snapshot;
 
     final List<BranchModel> rawBranches =

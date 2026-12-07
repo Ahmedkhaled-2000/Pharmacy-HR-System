@@ -4,11 +4,12 @@ import {
   WHATSAPP_TEMPLATE_CATEGORIES,
   READY_WHATSAPP_TEMPLATES,
   populateWhatsAppTemplate,
-  generatePayslipPrintHtml,
   generateSalaryIncreaseCertificateHtml,
   sendEmployeeRequestDecisionWhatsApp,
   generateSampleDecisionMessage
 } from '../../utils/whatsappTemplates';
+import { buildOfficialPayslipDocumentHTML } from '../../utils/printHelper';
+import { createDatePredicate } from '../../utils/periodEngine';
 import {
   Send, FileText, CheckCircle2, AlertCircle, RefreshCw, Sparkles, Filter, Users, UserCheck,
   LogOut, Globe, Network, Copy, Check, ExternalLink, Smartphone, Wifi, ShieldCheck, QrCode,
@@ -672,17 +673,18 @@ export default function WhatsAppCenterModule({
     });
   }, [previewEmp, branches, state?.orgSettings, decisionPreviewStatus]);
 
-  // حساب ملخص الموظف للمعاينة
+  // حساب ملخص الموظف للمعاينة وفق دورة الرواتب المعتمدة بالمؤسسة
   const getEmpSummaryData = useCallback((empId) => {
     if (typeof computeEmpSummary === 'function') {
       try {
-        return computeEmpSummary(empId, (d) => d.startsWith(activeMonth), activeMonth);
+        const cyclePred = createDatePredicate({ filterMode: 'month', selectedMonth: activeMonth, orgSettings });
+        return computeEmpSummary(empId, cyclePred, activeMonth);
       } catch {
         return {};
       }
     }
     return {};
-  }, [computeEmpSummary, activeMonth]);
+  }, [computeEmpSummary, activeMonth, orgSettings]);
 
   // القوالب المتاحة بالفئة المختارة
   const currentCategoryTemplates = useMemo(() => {
@@ -1067,7 +1069,17 @@ export default function WhatsAppCenterModule({
       try {
         const html = isPromotion
           ? generateSalaryIncreaseCertificateHtml(emp, promoData, orgSettings, branchObj?.name)
-          : generatePayslipPrintHtml(emp, summary, orgSettings, monthLabel, branchObj?.name);
+          : buildOfficialPayslipDocumentHTML({
+              emp,
+              month: activeMonth,
+              summary,
+              branches,
+              orgSettings,
+              computeEmpSummary,
+              state,
+              printFitMode: 'single_page',
+              forHeadlessPdf: false
+            });
         const printWin = window.open('', '_blank', 'width=850,height=900');
         if (printWin) {
           printWin.document.write(html);
@@ -1309,39 +1321,55 @@ export default function WhatsAppCenterModule({
     }
   }, [showToast]);
 
-  // توليد PDF Base64 لموظف معين سواء عبر تطبيق الديسكتوب أو خادم الواتساب المحلي
+  // توليد PDF Base64 لموظف معين سواء عبر تطبيق الديسكتوب أو خادم الواتساب المحلي مع إعادة المحاولة
   const generateEmpPdfBase64 = async (emp, summary, htmlInput) => {
     if (!attachPdfPayslip) return null;
 
-    const branchObj = branches.find(b => b.id === emp.branchId);
-    const html = htmlInput || generatePayslipPrintHtml(emp, summary, orgSettings, monthLabel, branchObj?.name);
+    const html = htmlInput || buildOfficialPayslipDocumentHTML({
+      emp,
+      month: activeMonth,
+      summary,
+      branches,
+      orgSettings,
+      computeEmpSummary,
+      state,
+      printFitMode: 'single_page',
+      forHeadlessPdf: true
+    });
 
-    // 1. أولوية استخدام Electron IPC في تطبيق سطح المكتب
+    // 1. أولوية استخدام Electron IPC في تطبيق سطح المكتب (مع إعادة محاولة عند الفشل العابر)
     if (typeof window !== 'undefined' && window.desktopAPI?.generatePdfBase64) {
-      try {
-        const res = await window.desktopAPI.generatePdfBase64(html);
-        if (res?.success && res.pdfBase64) {
-          return res.pdfBase64;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const res = await window.desktopAPI.generatePdfBase64(html);
+          if (res?.success && res.pdfBase64) {
+            return res.pdfBase64;
+          }
+        } catch (err) {
+          console.warn(`Desktop PDF generation error (attempt ${attempt}) for emp:`, emp.name, err);
         }
-      } catch (err) {
-        console.warn('Desktop PDF generation error for emp:', emp.name, err);
       }
     }
 
-    // 2. التحويل السريع عبر خادم الواتساب المحلي المتاح على النظام (للمتصفح والديسكتوب)
-    try {
-      const res = await fetch(`${serverUrl.replace(/\/$/, '')}/api/render-pdf`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': 'true' },
-        body: JSON.stringify({ html })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.success && data.pdfBase64) {
-          return data.pdfBase64;
+    // 2. التحويل السريع عبر خادم الواتساب المحلي/السحابي (مع إعادة محاولة تلقائية)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch(`${serverUrl.replace(/\/$/, '')}/api/render-pdf`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': 'true' },
+          body: JSON.stringify({ html })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && data.pdfBase64) {
+            return data.pdfBase64;
+          }
         }
+      } catch (err) {
+        console.warn(`Server render-pdf error (attempt ${attempt}) for emp:`, emp.name, err);
       }
-    } catch { }
+      await new Promise((r) => setTimeout(r, 350));
+    }
 
     return null;
   };
@@ -1411,10 +1439,21 @@ export default function WhatsAppCenterModule({
         // إنشاء ملف الـ PDF المشفر إذا كان خيار الـ PDF مفعل
         let pdfBase64 = null;
         let pdfHtml = null;
-        if (attachPdfPayslip && selectedTemplate?.supportsPdf) {
+        const shouldAttachPdf = Boolean(attachPdfPayslip && selectedTemplate?.supportsPdf);
+        if (shouldAttachPdf) {
           pdfHtml = isPromotion
             ? generateSalaryIncreaseCertificateHtml(emp, promoData, orgSettings, branchObj?.name)
-            : generatePayslipPrintHtml(emp, summary, orgSettings, monthLabel, branchObj?.name);
+            : buildOfficialPayslipDocumentHTML({
+                emp,
+                month: activeMonth,
+                summary,
+                branches,
+                orgSettings,
+                computeEmpSummary,
+                state,
+                printFitMode: 'single_page',
+                forHeadlessPdf: true
+              });
 
           setSendProgressText(`توليد مستند PDF معتمد (${i + 1}/${validRecipients.length}): ${getEmpDisplayName(emp)}...`);
           pdfBase64 = await generateEmpPdfBase64(emp, summary, pdfHtml);
@@ -1431,25 +1470,40 @@ export default function WhatsAppCenterModule({
           message: msgBody,
           empName: getEmpDisplayName(emp),
           pdfBase64,
-          pdfHtml,
+          // نرسل pdfHtml كاحتياطي فقط إذا فشل التوليد المسبق لتقليل حجم الحمولة بنسبة 50%
+          pdfHtml: pdfBase64 ? null : pdfHtml,
+          requirePdf: shouldAttachPdf,
           fileName
         });
       }
 
-      setSendProgressText('جاري تمرير الحزمة لخادم الواتساب للإرسال الآمن...');
+      // تقسيم الإرسال إلى دفعات آمنة (15 موظفاً لكل دفعة) لتفادي تجاوز حد حجم الطلب في الخادم أو Nginx
+      const BATCH_SIZE = 15;
+      let totalAccepted = 0;
+      for (let start = 0; start < messagesPayload.length; start += BATCH_SIZE) {
+        const batch = messagesPayload.slice(start, start + BATCH_SIZE);
+        setSendProgressText(`جاري تمرير الدفعة (${Math.floor(start / BATCH_SIZE) + 1}/${Math.ceil(messagesPayload.length / BATCH_SIZE)}) لخادم الواتساب...`);
 
-      const res = await fetch(`${serverUrl.replace(/\/$/, '')}/api/send-bulk`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': 'true' },
-        body: JSON.stringify({ sessionId: 'hr_main', messages: messagesPayload })
-      });
+        const res = await fetch(`${serverUrl.replace(/\/$/, '')}/api/send-bulk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': 'true' },
+          body: JSON.stringify({ sessionId: 'hr_main', messages: batch })
+        });
 
-      if (res.ok) {
-        const data = await res.json();
-        showToast?.(`🚀 ${data.message || `بدأ إرسال ${messagesPayload.length} رسالة بنجاح عبر الواتساب!`}`);
-      } else {
-        const errData = await res.json().catch(() => ({}));
-        showToast?.(`❌ فشل بدء الإرسال: ${errData.error || 'خطأ في استجابة السيرفر'}`);
+        if (res.ok) {
+          totalAccepted += batch.length;
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          showToast?.(`❌ فشل بدء الإرسال للدفعة: ${errData.error || 'خطأ في استجابة السيرفر'}`);
+        }
+      }
+
+      if (totalAccepted > 0) {
+        const preGeneratedCount = messagesPayload.filter(m => Boolean(m.pdfBase64)).length;
+        const pdfInfo = (attachPdfPayslip && selectedTemplate?.supportsPdf)
+          ? ` (تم تجهيز PDF مسبقاً لـ ${preGeneratedCount}/${totalAccepted})`
+          : '';
+        showToast?.(`🚀 بدأ إرسال ${totalAccepted} رسالة بنجاح عبر الواتساب${pdfInfo}!`);
       }
     } catch (err) {
       console.error('Send broadcast error:', err);

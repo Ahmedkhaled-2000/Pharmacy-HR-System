@@ -1595,6 +1595,14 @@ export default function DesktopLayout({
               desc: 'تحميل ملف APK، رمز الـ QR، وتعليمات التثبيت'
             },
             {
+              id: 'settings:mobile_permissions',
+              targetTab: 'settings',
+              targetSubTab: 'mobile_permissions',
+              label: '📱🛡️ صلاحيات تطبيق الأندرويد',
+              icon: '🛡️',
+              desc: 'التحكم في صفحات وميزات الأندرويد للمؤسسة والفروع والموظفين'
+            },
+            {
               id: 'settings:general',
               targetTab: 'settings',
               targetSubTab: 'general',

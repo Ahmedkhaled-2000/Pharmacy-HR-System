@@ -32,10 +32,18 @@ class NetworkConnectivityService {
 
   bool get isOnline => _isOnline;
 
-  /// تهيئة وبدء الاستماع التفاعلي لتغيرات الشبكة
+  /// تهيئة وبدء الاستماع التفاعلي لتغيرات الشبكة بدون حظر إقلاع التطبيق
   Future<void> initialize({VoidCallback? onInternetRestored}) async {
-    // 1. فحص الاتصال الأولي
-    await checkConnectivity(triggerSyncIfOnline: false);
+    // 1. فحص واجهة الشبكة المحلية فورياً ثم فحص الخادم بالخلفية بدون حظر
+    try {
+      final results = await _connectivity
+          .checkConnectivity()
+          .timeout(const Duration(milliseconds: 500));
+      final hasInterface = results.any((r) => r != ConnectivityResult.none);
+      _setOnlineStatus(hasInterface);
+    } catch (_) {}
+
+    unawaited(checkConnectivity(triggerSyncIfOnline: false));
 
     // 2. الاستماع لتغيرات واجهة الشبكة (Wi-Fi, Mobile Data, None)
     _subscription?.cancel();

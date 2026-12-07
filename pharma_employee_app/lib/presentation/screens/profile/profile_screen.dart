@@ -11,6 +11,7 @@ import '../../../data/models/user_model.dart';
 import '../../../data/repositories/employee_repository.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../widgets/permission_gate.dart';
 
 class ProfileScreen extends ConsumerStatefulWidget {
   final UserModel user;
@@ -229,8 +230,11 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final currentUser = ref.watch(authProvider).user ?? widget.user;
+    if (!resolveLivePermissions(ref, fallbackUser: currentUser).canViewProfile) {
+      return const AccessDeniedScaffold(screenTitle: 'الملف الشخصي وبيانات التعاقد');
+    }
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final photoUrl = currentUser.fullPhotoUrl;
 
     return Scaffold(
@@ -401,8 +405,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                     ),
                   ),
                   const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 12,
+                    runSpacing: 8,
                     children: [
                       _buildMiniBadge(
                         context,
@@ -410,7 +416,6 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         '${currentUser.annualLeaveBalance} يوم',
                         AppColors.primary,
                       ),
-                      const SizedBox(width: 12),
                       _buildMiniBadge(
                         context,
                         'حالة الحساب',
@@ -501,12 +506,14 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             children: [
               Icon(icon, color: AppColors.primary, size: 20),
               const SizedBox(width: 8),
-              Text(
-                title,
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13.5,
-                  color: isDark ? Colors.white : const Color(0xFF0F172A),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13.5,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
                 ),
               ),
             ],
@@ -519,21 +526,27 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    item['label']!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: isDark ? Colors.grey : const Color(0xFF64748B),
+                  Flexible(
+                    child: Text(
+                      item['label']!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isDark ? Colors.grey : const Color(0xFF64748B),
+                      ),
                     ),
                   ),
-                  Text(
-                    item['value']!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      item['value']!,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : const Color(0xFF0F172A),
+                      ),
                     ),
                   ),
                 ],
@@ -560,25 +573,27 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: color.withValues(alpha: 0.3)),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            '$title: ',
-            style: TextStyle(
-              fontSize: 11,
-              color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+      child: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: '$title: ',
+              style: TextStyle(
+                fontSize: 11,
+                color: isDark ? Colors.grey.shade400 : const Color(0xFF64748B),
+              ),
             ),
-          ),
-          Text(
-            val,
-            style: TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.bold,
-              color: color,
+            TextSpan(
+              text: val,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.bold,
+                color: color,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
+        textAlign: TextAlign.center,
       ),
     );
   }

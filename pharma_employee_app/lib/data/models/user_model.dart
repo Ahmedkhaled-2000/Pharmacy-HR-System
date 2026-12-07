@@ -24,6 +24,11 @@ class UserModel {
   final String? extraAllowanceTitle;
   final double fixedAllowances;
   final PermissionModel permissions;
+  final String mobileDisplayMode;
+  final String? permissionsHash;
+  final String? explicitRole;
+  final bool? isAdminFlag;
+  final bool? isSuperAdminFlag;
   final bool hasFaceDescriptor;
   final String? preferredBiometric;
   final String? outstockRole;
@@ -34,13 +39,31 @@ class UserModel {
   final List<Map<String, dynamic>> wageHistory;
   final List<Map<String, dynamic>> rawBranchesDetails;
 
-  bool get isAdmin =>
-      isOwner ||
-      code.toLowerCase() == 'saif' ||
-      jobTitle.contains('مالك') ||
-      jobTitle.toLowerCase().contains('admin');
-  bool get isSuperAdmin =>
-      isOwner || code.toLowerCase() == 'saif' || jobTitle.contains('مالك');
+  bool get isAdmin {
+    final r = (explicitRole ?? '').trim().toLowerCase();
+    return isOwner ||
+        isAdminFlag == true ||
+        code == '00' ||
+        code == '0' ||
+        code.toLowerCase() == 'saif' ||
+        r == 'admin' ||
+        r == 'owner' ||
+        r == 'superadmin' ||
+        jobTitle.contains('مالك') ||
+        jobTitle.toLowerCase().contains('admin');
+  }
+
+  bool get isSuperAdmin {
+    final r = (explicitRole ?? '').trim().toLowerCase();
+    return isOwner ||
+        isSuperAdminFlag == true ||
+        code == '00' ||
+        code == '0' ||
+        code.toLowerCase() == 'saif' ||
+        r == 'owner' ||
+        r == 'superadmin' ||
+        jobTitle.contains('مالك');
+  }
 
   bool get isUnifiedAccessEnabled {
     if (unifiedAccess == null) return false;
@@ -255,7 +278,7 @@ class UserModel {
 
   bool get isOutstockBranch => isDirectBranchTerminal;
   bool get canSwitchWorkspace => !isDirectBranchTerminal;
-  String get role => outstockRole ?? jobTitle;
+  String get role => explicitRole ?? outstockRole ?? jobTitle;
 
   /// الحصول على معرف فرع الصيدلية المحدد للموظف من مصفوفة الصلاحيات الموحدة بدقة
   String? get assignedOutstockBranchId {
@@ -363,6 +386,12 @@ class UserModel {
     this.extraAllowanceTitle,
     this.fixedAllowances = 0.0,
     this.permissions = const PermissionModel(),
+    this.mobileDisplayMode = 'hidden',
+    this.permissionsHash,
+    String? role,
+    String? explicitRole,
+    this.isAdminFlag,
+    this.isSuperAdminFlag,
     this.hasFaceDescriptor = false,
     this.preferredBiometric,
     this.outstockRole,
@@ -372,7 +401,7 @@ class UserModel {
     this.fixedSalaryConfig,
     this.wageHistory = const [],
     this.rawBranchesDetails = const [],
-  });
+  }) : explicitRole = explicitRole ?? role;
 
   factory UserModel.fromMap(Map<String, dynamic> map) {
     final String parsedWageMode =
@@ -597,9 +626,17 @@ class UserModel {
       extraAllowanceTitle: map['extraAllowanceTitle']?.toString(),
       fixedAllowances:
           double.tryParse(map['fixedAllowances']?.toString() ?? '0') ?? 0.0,
-      permissions: PermissionModel.fromMap(
-        map['permissions'] as Map<String, dynamic>?,
+      permissions: PermissionModel.resolveHierarchical(
+        empJson: map,
+        effectivePermissionsOverride: map['permissions'] is Map
+            ? Map<String, dynamic>.from(map['permissions'] as Map)
+            : null,
       ),
+      mobileDisplayMode: map['mobileDisplayMode']?.toString() ?? 'hidden',
+      permissionsHash: map['permissionsHash']?.toString(),
+      explicitRole: map['role']?.toString(),
+      isAdminFlag: map['isAdmin'] is bool ? map['isAdmin'] as bool : null,
+      isSuperAdminFlag: map['isSuperAdmin'] is bool ? map['isSuperAdmin'] as bool : null,
       hasFaceDescriptor:
           map['hasFaceDescriptor'] == true ||
           map['has_face_descriptor'] == true ||
@@ -689,6 +726,7 @@ class UserModel {
     String? branchId,
     String? branchName,
     String? photoUrl,
+    String? phone,
     bool? isMultiBranch,
     List<BranchModel>? branches,
     int? annualLeaveBalance,
@@ -702,6 +740,11 @@ class UserModel {
     String? extraAllowanceTitle,
     double? fixedAllowances,
     PermissionModel? permissions,
+    String? mobileDisplayMode,
+    String? permissionsHash,
+    String? explicitRole,
+    bool? isAdminFlag,
+    bool? isSuperAdminFlag,
     bool? hasFaceDescriptor,
     String? preferredBiometric,
     String? outstockRole,
@@ -720,6 +763,7 @@ class UserModel {
       branchId: branchId ?? this.branchId,
       branchName: branchName ?? this.branchName,
       photoUrl: photoUrl ?? this.photoUrl,
+      phone: phone ?? this.phone,
       isMultiBranch: isMultiBranch ?? this.isMultiBranch,
       branches: branches ?? this.branches,
       annualLeaveBalance: annualLeaveBalance ?? this.annualLeaveBalance,
@@ -734,6 +778,11 @@ class UserModel {
       extraAllowanceTitle: extraAllowanceTitle ?? this.extraAllowanceTitle,
       fixedAllowances: fixedAllowances ?? this.fixedAllowances,
       permissions: permissions ?? this.permissions,
+      mobileDisplayMode: mobileDisplayMode ?? this.mobileDisplayMode,
+      permissionsHash: permissionsHash ?? this.permissionsHash,
+      explicitRole: explicitRole ?? this.explicitRole,
+      isAdminFlag: isAdminFlag ?? this.isAdminFlag,
+      isSuperAdminFlag: isSuperAdminFlag ?? this.isSuperAdminFlag,
       hasFaceDescriptor: hasFaceDescriptor ?? this.hasFaceDescriptor,
       preferredBiometric: preferredBiometric ?? this.preferredBiometric,
       outstockRole: outstockRole ?? this.outstockRole,
@@ -755,7 +804,14 @@ class UserModel {
       'branchId': branchId,
       'branchName': branchName,
       'photoUrl': photoUrl,
+      'phone': phone,
+      'role': explicitRole ?? role,
+      'isAdmin': isAdminFlag,
+      'isSuperAdmin': isSuperAdminFlag,
       'isMultiBranch': isMultiBranch,
+      'mobileDisplayMode': mobileDisplayMode,
+      'permissionsHash': permissionsHash,
+      'permissions': permissions.toMap(),
       'branches': branches
           .map(
             (b) => {

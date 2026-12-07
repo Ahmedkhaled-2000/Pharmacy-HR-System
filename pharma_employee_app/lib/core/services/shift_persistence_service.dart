@@ -266,16 +266,13 @@ class ShiftPersistenceService {
     return newState;
   }
 
-  /// 📦 حفظ كاش كامل لبيانات الموظف الخام من السيرفر (Stale-While-Revalidate)
+  /// 📦 حفظ كاش كامل لبيانات الموظف الخام من السيرفر (معزول بكود الموظف فقط لمنع تسرب الجلسات)
   Future<void> cacheEmployeeSnapshot(String employeeCode, Map<String, dynamic> rawSnapshotMap) async {
     await initialize();
     try {
+      if (employeeCode.trim().isEmpty) return;
       final jsonStr = jsonEncode(rawSnapshotMap);
-      if (employeeCode.isNotEmpty) {
-        await _cacheBox?.put('snapshot_$employeeCode', jsonStr);
-      }
-      // 🌟 حفظ الكاش كأحدث كاش نشط للمستخدم على هذا الجهاز (Global Last Active)
-      await _cacheBox?.put('snapshot_last_active', jsonStr);
+      await _cacheBox?.put('snapshot_${employeeCode.trim()}', jsonStr);
       debugPrint('📦 [ShiftPersistenceService] تم تحديث كاش بيانات الموظف $employeeCode بنجاح.');
     } catch (e) {
       debugPrint('⚠️ [ShiftPersistenceService] فشل كتابة كاش الموظف: $e');
@@ -288,34 +285,25 @@ class ShiftPersistenceService {
     return getCachedEmployeeSnapshotSync(employeeCode);
   }
 
-  /// 🧹 مسح كاش الموظف النشط عند تسجيل الخروج التام
-  Future<void> clearUserCache() async {
+  /// 🧹 مسح كاش الجلسة المشتركة فوراً عند تسجيل الخروج مع الحفاظ على بيانات ربط الصيدلية
+  Future<void> clearSessionCacheOnLogout() async {
+    await initialize();
     try {
+      await _shiftBox?.delete('current_active_shift');
       await _cacheBox?.delete('snapshot_last_active');
-    } catch (_) {}
+      debugPrint('🧹 [ShiftPersistenceService] تم تطهير كاش الجلسة النشطة عند تسجيل الخروج.');
+    } catch (e) {
+      debugPrint('⚠️ [ShiftPersistenceService] تعذر مسح كاش الجلسة عند الخروج: $e');
+    }
   }
 
-  /// ⚡ قراءة فورية متزامنة (0ms Synchronous) لكاش بيانات الموظف لتسريع الإقلاع الأولي
+  /// 🧹 مسح كاش الموظف النشط عند تسجيل الخروج التام
+  Future<void> clearUserCache() => clearSessionCacheOnLogout();
+
+  /// ⚡ قراءة فورية متزامنة (0ms Synchronous) لكاش بيانات الموظف المعزول بكوده فقط
   Map<String, dynamic>? getCachedEmployeeSnapshotSync(String employeeCode) {
-    String? jsonStr;
-    if (employeeCode.isNotEmpty) {
-      jsonStr = _cacheBox?.get('snapshot_$employeeCode');
-    }
-    // 🛡️ إذا لم يعثر عليه بكود الموظف، يتم الفحص في الكاش الأخير النشط للجهاز
-    jsonStr ??= _cacheBox?.get('snapshot_last_active');
-    
-    // 🛡️ فحص في أي كاش متاح في الصندوق في حال اختلاف الكود
-    if (jsonStr == null && _cacheBox != null && _cacheBox!.isNotEmpty) {
-      for (final key in _cacheBox!.keys) {
-        if (key.toString().startsWith('snapshot_')) {
-          final val = _cacheBox!.get(key);
-          if (val != null && val.trim().isNotEmpty) {
-            jsonStr = val;
-            break;
-          }
-        }
-      }
-    }
+    if (employeeCode.trim().isEmpty) return null;
+    final String? jsonStr = _cacheBox?.get('snapshot_${employeeCode.trim()}');
 
     if (jsonStr == null || jsonStr.trim().isEmpty) return null;
     try {

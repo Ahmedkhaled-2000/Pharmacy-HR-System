@@ -1514,18 +1514,23 @@ ipcMain.handle('whatsapp:force-reset', async () => {
 // توليد ملف PDF مشفر كـ Base64 من كود HTML لإرفاقه مباشرة عبر الواتساب
 ipcMain.handle('print:generate-pdf-base64', async (_event, htmlContent, printOptions = {}) => {
   let pdfWindow = null;
+  let tmpHtmlPath = null;
   try {
+    const tmpName = `wa_pdf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.html`;
+    tmpHtmlPath = path.join(os.tmpdir(), tmpName);
+    fs.writeFileSync(tmpHtmlPath, String(htmlContent || ''), 'utf8');
+
     pdfWindow = new BrowserWindow({
       show: false,
-      width: 800,
-      height: 1000,
+      width: 820,
+      height: 1120,
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true
       }
     });
 
-    await pdfWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(htmlContent)}`);
+    await pdfWindow.loadFile(tmpHtmlPath);
 
     const pdfBuffer = await pdfWindow.webContents.printToPDF({
       marginsType: 0,
@@ -1545,6 +1550,11 @@ ipcMain.handle('print:generate-pdf-base64', async (_event, htmlContent, printOpt
   } finally {
     if (pdfWindow && !pdfWindow.isDestroyed()) {
       pdfWindow.destroy();
+    }
+    if (tmpHtmlPath) {
+      try {
+        if (fs.existsSync(tmpHtmlPath)) fs.unlinkSync(tmpHtmlPath);
+      } catch { }
     }
   }
 });

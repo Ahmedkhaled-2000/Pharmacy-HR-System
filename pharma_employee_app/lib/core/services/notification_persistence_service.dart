@@ -152,6 +152,16 @@ class NotificationPersistenceService {
     return true;
   }
 
+  /// 🧹 تصفير حالة الذاكرة اللحظية بالكامل عند تسجيل الخروج لمنع تسرب أي إشعار للمستخدم التالي
+  Future<void> reset() async {
+    _readIds.clear();
+    _pushedSystemIds.clear();
+    _deletedIds.clear();
+    _currentEmpCode = null;
+    _isLoaded = false;
+    debugPrint('🧹 [NotificationService] Session memory reset completed.');
+  }
+
   Future<void> _persist() async {
     if (_currentEmpCode == null || !_isLoaded) return;
     try {

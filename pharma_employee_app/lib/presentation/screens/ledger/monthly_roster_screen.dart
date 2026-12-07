@@ -8,6 +8,7 @@ import '../../../data/models/roster_model.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../../data/repositories/employee_repository.dart';
+import '../../widgets/permission_gate.dart';
 
 enum RosterViewMode { monthly, weekly }
 
@@ -48,6 +49,9 @@ class _MonthlyRosterScreenState extends ConsumerState<MonthlyRosterScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (!resolveLivePermissions(ref).canViewRoster) {
+      return const AccessDeniedScaffold(screenTitle: 'الجدول الشهري للورديات');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final authState = ref.watch(authProvider);
     final user = authState.user;
@@ -267,65 +271,77 @@ class _MonthlyRosterScreenState extends ConsumerState<MonthlyRosterScreen> {
                   ],
                 ),
                 const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
                     if (branches.isNotEmpty)
-                      DropdownButton<String>(
-                        value: branches.any((b) => b.id == _selectedBranchId)
-                            ? _selectedBranchId
-                            : branches.first.id,
-                        dropdownColor: isDark
-                            ? AppColors.darkSurface
-                            : Colors.white,
-                        underline: const SizedBox.shrink(),
-                        items: branches.map((b) {
-                          return DropdownMenuItem(
-                            value: b.id,
-                            child: Row(
-                              children: [
-                                const Icon(
-                                  Icons.storefront,
-                                  size: 16,
-                                  color: AppColors.primary,
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  b.name,
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                    color: isDark
-                                        ? Colors.white
-                                        : const Color(0xFF0F172A),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 260),
+                        child: DropdownButton<String>(
+                          isExpanded: true,
+                          value: branches.any((b) => b.id == _selectedBranchId)
+                              ? _selectedBranchId
+                              : branches.first.id,
+                          dropdownColor: isDark
+                              ? AppColors.darkSurface
+                              : Colors.white,
+                          underline: const SizedBox.shrink(),
+                          items: branches.map((b) {
+                            return DropdownMenuItem(
+                              value: b.id,
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.storefront,
+                                    size: 16,
+                                    color: AppColors.primary,
                                   ),
-                                ),
-                              ],
-                            ),
-                          );
-                        }).toList(),
-                        onChanged: (val) {
-                          if (val != null) {
-                            setState(() => _selectedBranchId = val);
-                          }
-                        },
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      b.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 12,
+                                        color: isDark
+                                            ? Colors.white
+                                            : const Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          }).toList(),
+                          onChanged: (val) {
+                            if (val != null) {
+                              setState(() => _selectedBranchId = val);
+                            }
+                          },
+                        ),
                       )
                     else
                       Text(
                         user?.branchName ?? 'الفرع',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 12,
                         ),
                       ),
-                    Row(
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
                       children: [
                         _buildLegend('صباحي', AppColors.morningShift),
-                        const SizedBox(width: 6),
                         _buildLegend('مسائي', AppColors.eveningShift),
-                        const SizedBox(width: 6),
                         _buildLegend('سهر', AppColors.nightShift),
-                        const SizedBox(width: 6),
                         _buildLegend('راحة', AppColors.dayOff),
                       ],
                     ),
@@ -519,20 +535,21 @@ class _MonthlyRosterScreenState extends ConsumerState<MonthlyRosterScreen> {
     bool isDark,
   ) {
     if (rosterList.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
                 Icons.calendar_month_outlined,
-                size: 64,
+                size: 56,
                 color: isDark ? Colors.grey.shade700 : const Color(0xFFCBD5E1),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               Text(
                 'لا يوجد جدول معتمد معروض لهذا الفرع حالياً',
+                textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.bold,
@@ -958,6 +975,9 @@ class _RosterEditModalState extends ConsumerState<_RosterEditModal> {
 
   @override
   Widget build(BuildContext context) {
+    if (!resolveLivePermissions(ref).canViewRoster) {
+      return const AccessDeniedScaffold(screenTitle: 'الجدول الشهري للورديات');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(

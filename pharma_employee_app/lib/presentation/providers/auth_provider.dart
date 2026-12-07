@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/services/app_notification_service.dart';
+import '../../core/services/app_realtime_socket_service.dart';
+import '../../core/services/notification_persistence_service.dart';
+import '../../core/services/security_service.dart';
+import '../../core/services/shift_persistence_service.dart';
 import '../../data/models/user_model.dart';
 import '../../data/repositories/auth_repository.dart';
 import '../../data/repositories/employee_repository.dart';
@@ -43,41 +47,64 @@ class AuthState {
 
 class AuthNotifier extends Notifier<AuthState> {
   AuthRepository get _repository => ref.read(authRepositoryProvider);
+  SecurityTimeoutScope _scope = SecurityTimeoutScope();
 
   @override
   AuthState build() {
     ref.watch(authRepositoryProvider);
-    Future.microtask(() => _initSession());
+    _scope.cancel();
+    _scope = SecurityTimeoutScope();
+    final currentScope = _scope;
+    ref.onDispose(currentScope.cancel);
+    Future.microtask(() => _initSession(currentScope));
     return const AuthState(isCheckingSession: true);
   }
 
-  Future<void> _initSession() async {
-    // 🚀 استعادة فورية لحظية خلال أقل من 10ms دون أي تعليق لواجهة التطبيق
+  Future<void> _initSession(SecurityTimeoutScope scope) async {
+    // 🚀 استعادة فورية لحظية خلال مهلة محكومة بدون ترك مؤقتات معلقة عند الإغلاق
     try {
-      final fastUser = await _repository.tryRestoreSessionFast();
+      final fastUser = await _repository.tryRestoreSessionFast(scope: scope);
+      if (scope.isCancelled) return;
       if (fastUser != null) {
         state = state.copyWith(
           isAuthenticated: true,
           isCheckingSession: false,
           user: fastUser,
         );
-        // تحديث بروفايل الموظف في الخلفية بهدوء
         unawaited(_silentRefreshProfile(fastUser.code));
+        _repository.refreshAuthoritativePermissions(fastUser).then((fresh) {
+          if (fresh != null && !scope.isCancelled && state.isAuthenticated) {
+            state = state.copyWith(user: fresh);
+          }
+        });
         return;
       }
     } catch (_) {}
+    if (scope.isCancelled) return;
 
     try {
-      final user = await _repository.tryRestoreSession();
+      final user = await SecurityService.instance.runWithScopeTimeout<UserModel?>(
+        action: () => _repository.tryRestoreSession(scope: scope),
+        timeout: const Duration(milliseconds: 2200),
+        onTimeout: () => null,
+        scope: scope,
+      );
+      if (scope.isCancelled) return;
       if (user != null) {
         state = state.copyWith(
           isAuthenticated: true,
           isCheckingSession: false,
           user: user,
         );
+        _repository.refreshAuthoritativePermissions(user).then((fresh) {
+          if (fresh != null && !scope.isCancelled && state.isAuthenticated) {
+            state = state.copyWith(user: fresh);
+          }
+        });
         return;
       }
     } catch (_) {}
+    if (scope.isCancelled) return;
 
     state = const AuthState(
       isAuthenticated: false,
@@ -123,8 +150,11 @@ class AuthNotifier extends Notifier<AuthState> {
   }
 
   Future<void> logout() async {
+    AppRealtimeSocketService.instance.disconnect(clearSession: true);
+    await NotificationPersistenceService.instance.reset();
+    await AppNotificationService.cancelAllNotifications();
+    await ShiftPersistenceService.instance.clearSessionCacheOnLogout();
     await _repository.logout();
-    AppNotificationService.cancelOngoingShiftNotification();
     ref.read(employeeDataProvider.notifier).clearState();
     ref.read(requestsProvider.notifier).clearState();
     state = const AuthState(

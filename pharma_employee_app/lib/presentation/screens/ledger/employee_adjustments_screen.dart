@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/payroll_calculation_service.dart';
 import '../../../core/services/period_cycle_service.dart';
 import '../../providers/employee_data_provider.dart';
+import '../../widgets/permission_gate.dart';
 
 class EmployeeAdjustmentsScreen extends ConsumerStatefulWidget {
   const EmployeeAdjustmentsScreen({super.key});
@@ -18,13 +20,18 @@ class _EmployeeAdjustmentsScreenState
 
   @override
   Widget build(BuildContext context) {
+    if (!resolveLivePermissions(ref).canViewAdjustments) {
+      return const AccessDeniedScaffold(screenTitle: 'سجل المكافآت والخصومات');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(employeeDataProvider).snapshot;
 
     final activeCycle = snapshot?.activePayrollCycle ??
         PeriodCycleService.getCycleDateRange(null, snapshot?.orgSettings);
 
-    final rawAdjustments = snapshot?.adjustments ?? [];
+    final rawAdjustments = PayrollCalculationService.deduplicateAdjustments(
+      snapshot?.adjustments ?? const [],
+    );
 
     // تصفية السجلات التابعة لدورة الشهر المحاسبية المعتمدة
     final cycleAdjustments = rawAdjustments.where((adj) {
@@ -152,14 +159,17 @@ class _EmployeeAdjustmentsScreenState
             const SizedBox(height: 20),
 
             // أزرار الفلترة والتصنيف
-            Row(
-              children: [
-                _buildFilterChip('all', 'الكل (${cycleAdjustments.length})'),
-                const SizedBox(width: 8),
-                _buildFilterChip('bonus', 'المكافآت والحوافز'),
-                const SizedBox(width: 8),
-                _buildFilterChip('deduction', 'الخصومات والجزاءات'),
-              ],
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _buildFilterChip('all', 'الكل (${cycleAdjustments.length})'),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('bonus', 'المكافآت والحوافز'),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('deduction', 'الخصومات والجزاءات'),
+                ],
+              ),
             ),
             const SizedBox(height: 16),
 

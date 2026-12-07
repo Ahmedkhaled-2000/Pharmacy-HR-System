@@ -258,5 +258,15 @@ class AppNotificationService {
       debugPrint('Error canceling ongoing shift notification: $e');
     }
   }
+
+  /// 🧹 مسح كافة إشعارات التطبيق من شريط النظام عند تسجيل الخروج لمنع التسرب
+  static Future<void> cancelAllNotifications() async {
+    try {
+      await initialize();
+      await _notificationsPlugin.cancelAll();
+    } catch (e) {
+      debugPrint('Error canceling all notifications: $e');
+    }
+  }
 }
 

@@ -8,6 +8,7 @@ import '../../../data/models/request_models.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../providers/requests_provider.dart';
 import '../../widgets/dialogs/access_denied_dialog.dart';
+import '../../widgets/permission_gate.dart';
 import 'leave_request_form.dart';
 import 'permission_form.dart';
 import 'loan_request_form.dart';
@@ -216,6 +217,10 @@ class _RequestsHubScreenState extends ConsumerState<RequestsHubScreen>
 
   @override
   Widget build(BuildContext context) {
+    final perms = resolveLivePermissions(ref);
+    if (!perms.hasAnyRequestAccess) {
+      return const AccessDeniedScaffold(screenTitle: 'مركز الطلبات والخدمات');
+    }
     final reqState = ref.watch(requestsProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 

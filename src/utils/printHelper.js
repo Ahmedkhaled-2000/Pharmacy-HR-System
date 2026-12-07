@@ -2182,11 +2182,7 @@ export function generateOfficialPayslipHTML({
   `;
 }
 
-/**
- * دالة الطباعة المباشرة لكشف مفردات المرتب والبصمات في نافذة منعزلة نظيفة تماماً
- * مطابقة لنظام طباعة عقد العمل الفردي الموحد بنسبة 100%
- */
-export function printEmployeePayslipDirect({
+function prepareOfficialPayslipBodyHTML({
   emp,
   month,
   shifts = [],
@@ -2197,17 +2193,17 @@ export function printEmployeePayslipDirect({
   computeEmpSummary = null,
   selectedBranchId = null,
   state = {},
-  printFitMode = 'single_page'
+  printFitMode = 'single_page',
+  forHeadlessPdf = false
 }) {
-  if (!emp) return;
-
   const targetMonth = month || new Date().toISOString().slice(0, 7);
   const [y, m] = targetMonth.split('-');
   const monthName = AR_MONTHS[parseInt(m, 10) - 1] || m;
   const fullMonthLabel = `${monthName} ${y}`;
 
   // Cutoff dates calculation via Period Engine
-  const cycleRange = getCycleDateRange(targetMonth, orgSettings || state?.orgSettings);
+  const effectiveOrgSettings = Object.keys(orgSettings).length > 0 ? orgSettings : (state.orgSettings || {});
+  const cycleRange = getCycleDateRange(targetMonth, effectiveOrgSettings);
   const startCutoff = cycleRange.startDate;
   const endCutoff = cycleRange.endDate;
 
@@ -2263,13 +2259,18 @@ export function printEmployeePayslipDirect({
     };
   });
 
-  const html = generateOfficialPayslipHTML({
+  // في وضع التوليد الصامت للـ PDF نتجنب الروابط النسبية التي قد تعطل Chromium
+  const safeOrgSettings = forHeadlessPdf && effectiveOrgSettings.logoUrl && !/^(data:image\/|https?:\/\/)/i.test(effectiveOrgSettings.logoUrl)
+    ? { ...effectiveOrgSettings, logoUrl: '' }
+    : effectiveOrgSettings;
+
+  const bodyHtml = generateOfficialPayslipHTML({
     emp,
     month: targetMonth,
     shifts: mappedShiftsForPrint,
     adjustments: empAdjs,
     branches: branches.length > 0 ? branches : (state.branches || []),
-    orgSettings: Object.keys(orgSettings).length > 0 ? orgSettings : (state.orgSettings || {}),
+    orgSettings: safeOrgSettings,
     summary: calculatedSummary,
     startCutoff,
     endCutoff,
@@ -2279,7 +2280,81 @@ export function printEmployeePayslipDirect({
     printFitMode
   });
 
-  triggerDirectPrint(html, `كشف مرتب - ${emp.name} - ${fullMonthLabel}`);
+  return { bodyHtml, fullMonthLabel };
+}
+
+/**
+ * دالة موحدة لتجهيز وبناء وثيقة HTML الكاملة لكشف المرتب والبصمات الرسمي (A4)
+ * صالحة للطباعة المباشرة وللتحويل إلى PDF عبر Electron أو خادم الواتساب
+ */
+export function buildOfficialPayslipDocumentHTML(params) {
+  if (!params?.emp) return '';
+  const { bodyHtml, fullMonthLabel } = prepareOfficialPayslipBodyHTML(params);
+  const documentTitle = `كشف مرتب - ${params.emp.name} - ${fullMonthLabel}`;
+  const fontLinks = params.forHeadlessPdf
+    ? ''
+    : `<link rel="preconnect" href="https://fonts.googleapis.com">
+      <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+      <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet">`;
+
+  return `<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${documentTitle}</title>
+  ${fontLinks}
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 4mm 5mm;
+    }
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff !important;
+      color: #0f172a !important;
+      font-family: 'Cairo', 'Noto Sans Arabic', 'Noto Kufi Arabic', 'Tajawal', 'Segoe UI', Tahoma, sans-serif !important;
+      direction: rtl;
+      text-align: right;
+      font-size: 11px;
+      line-height: 1.4;
+      width: 100%;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 3px 5px;
+    }
+    .no-print {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  ${bodyHtml}
+</body>
+</html>`;
+}
+
+/**
+ * دالة الطباعة المباشرة لكشف مفردات المرتب والبصمات في نافذة منعزلة نظيفة تماماً
+ * مطابقة لنظام طباعة عقد العمل الفردي الموحد بنسبة 100%
+ */
+export function printEmployeePayslipDirect(params) {
+  if (!params?.emp) return;
+  const { bodyHtml, fullMonthLabel } = prepareOfficialPayslipBodyHTML({ ...params, forHeadlessPdf: false });
+  triggerDirectPrint(bodyHtml, `كشف مرتب - ${params.emp.name} - ${fullMonthLabel}`);
 }
 
 /**

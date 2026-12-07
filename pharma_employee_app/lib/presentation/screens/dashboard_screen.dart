@@ -115,7 +115,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   Future<void> _checkForAppUpdate() async {
     try {
-      final updateInfo = await AppUpdateService.checkForUpdate();
+      final updateInfo = await AppUpdateService.checkForUpdateManifest();
       if (updateInfo != null && updateInfo.hasUpdate && mounted) {
         AppUpdateDialog.show(context, updateInfo);
       }
@@ -145,7 +145,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       ),
     );
     try {
-      final updateInfo = await AppUpdateService.checkForUpdate();
+      final updateInfo = await AppUpdateService.checkForUpdateManifest();
       if (!mounted) return;
       if (updateInfo != null && updateInfo.hasUpdate) {
         AppUpdateDialog.show(context, updateInfo);
@@ -170,7 +170,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   Future<void> _initNotificationsAndSocket() async {
     await NotificationPersistenceService.instance.init(widget.user.code);
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+
+    final snap = ref.read(employeeDataProvider).snapshot;
+    if (snap != null &&
+        snap.user.id == _effectiveUser.id &&
+        snap.user.code == _effectiveUser.code) {
+      _dispatchNewSystemNotifications(_getLiveNotifications(snap));
+    }
 
     final token = await SecurityService.instance.read('jwt_token') ?? '';
     AppRealtimeSocketService.instance.connect(user: widget.user, token: token);
@@ -181,17 +189,50 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     debugPrint('⚡ [Dashboard Realtime] Received event: $eventName');
     if (!mounted) return;
 
+    if (data is Map) {
+      final reqObj = data['request'] is Map ? data['request'] as Map : data;
+      final tId = (data['targetEmployeeId'] ??
+              reqObj['targetEmployeeId'] ??
+              data['employeeId'] ??
+              reqObj['employeeId'])
+          ?.toString()
+          .trim();
+      final tCode = (data['targetEmployeeCode'] ??
+              reqObj['targetEmployeeCode'] ??
+              data['employeeCode'] ??
+              reqObj['employeeCode'])
+          ?.toString()
+          .trim();
+      final hasTarget =
+          (tId != null && tId.isNotEmpty) || (tCode != null && tCode.isNotEmpty);
+      if (hasTarget) {
+        final me = _effectiveUser;
+        final matchesMe =
+            (tId != null && (tId == me.id || tId == me.code)) ||
+            (tCode != null && (tCode == me.id || tCode == me.code));
+        if (!matchesMe) {
+          return;
+        }
+      }
+    }
+
     // ⚡ 1. معالجة تحديث صلاحيات تطبيق الأندرويد اللحظية (< 0.1ms Instant In-Memory Swap)
     if (eventName == 'mobile_permissions:updated') {
       debugPrint(
         '🛡️ [Dashboard Realtime] Live mobile_permissions:updated payload received',
       );
-      if (data is Map) {
+      if (data is Map &&
+          (data.containsKey('global') ||
+              data.containsKey('branches') ||
+              data.containsKey('employees') ||
+              data.containsKey('displayMode'))) {
         final permsMap = Map<String, dynamic>.from(data);
         ref
             .read(employeeDataProvider.notifier)
             .updateMobilePermissionsInstant(permsMap);
         _enforceActiveViewPermissions();
+      } else {
+        ref.read(employeeDataProvider.notifier).refresh();
       }
       return;
     }
@@ -459,16 +500,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final empState = ref.read(employeeDataProvider);
     final orgSettings = empState.snapshot?.orgSettings;
     final currentUser = _effectiveUser;
-    if (!MobilePermissionService.canAccess(
-          'kiosk',
-          user: currentUser,
-          orgSettings: orgSettings,
-        ) &&
-        !MobilePermissionService.canAccess(
-          'shifts',
-          user: currentUser,
-          orgSettings: orgSettings,
-        )) {
+    if (!currentUser.permissions.canStartEnd ||
+        (!MobilePermissionService.canAccess(
+              'kiosk',
+              user: currentUser,
+              orgSettings: orgSettings,
+            ) &&
+            !MobilePermissionService.canAccess(
+              'shifts',
+              user: currentUser,
+              orgSettings: orgSettings,
+            ))) {
       AccessDeniedDialog.show(context, screenKey: 'kiosk');
       return;
     }
@@ -524,16 +566,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final empState = ref.read(employeeDataProvider);
     final orgSettings = empState.snapshot?.orgSettings;
     final currentUser = _effectiveUser;
-    if (!MobilePermissionService.canAccess(
-          'kiosk',
-          user: currentUser,
-          orgSettings: orgSettings,
-        ) &&
-        !MobilePermissionService.canAccess(
-          'shifts',
-          user: currentUser,
-          orgSettings: orgSettings,
-        )) {
+    if (!currentUser.permissions.canStartEnd ||
+        (!MobilePermissionService.canAccess(
+              'kiosk',
+              user: currentUser,
+              orgSettings: orgSettings,
+            ) &&
+            !MobilePermissionService.canAccess(
+              'shifts',
+              user: currentUser,
+              orgSettings: orgSettings,
+            ))) {
       AccessDeniedDialog.show(context, screenKey: 'kiosk');
       return;
     }
@@ -550,113 +593,117 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       );
       return;
     }
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Row(
-          children: [
-            Icon(Icons.face_rounded, color: AppColors.danger, size: 22),
-            SizedBox(width: 8),
-            Text(
-              'تأكيد إنهاء الوردية بالوجه',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-            ),
-          ],
-        ),
-        content: const Text(
-          'لإنهاء الوردية وتوثيق بصمة الانصراف، سيتم فتح كاميرا الوجه للتحقق البيومتري من هويتك ومنع التسجيل بالنيابة.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton.icon(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.danger,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-            ),
-            icon: const Icon(Icons.camera_alt_rounded, size: 16),
-            label: const Text('فتح الكاميرا والتحقق'),
-          ),
-        ],
-      ),
-    );
 
-    if (confirmed != true) return;
-
-    final snap = ref.read(employeeDataProvider).snapshot;
-    final registeredDesc =
-        snap?.faceDescriptor ??
-        snap?.allFaceDescriptors[currentUser.id] ??
-        snap?.allFaceDescriptors[currentUser.code];
-
-    if (registeredDesc == null || registeredDesc.trim().isEmpty) {
-      if (mounted) {
-        showDialog(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(20),
-            ),
-            title: const Text('⚠️ تنبيه البصمة البيومترية'),
-            content: const Text(
-              'لا توجد بصمة وجه معتمدة مسجلة لك في النظام. يرجى التوجه لصفحة البصمة الإلكترونية أولاً لتوثيق بصمة وجهك.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('حسناً'),
-              ),
-              ElevatedButton(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _navigate(
-                    const ElectronicBiometricsScreen(),
-                    screenKey: 'biometrics',
-                  );
-                },
-                child: const Text('تسجيل البصمة الآن'),
+    FaceScannerResult? result;
+    if (currentUser.permissions.canLivePunch) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Row(
+            children: [
+              Icon(Icons.face_rounded, color: AppColors.danger, size: 22),
+              SizedBox(width: 8),
+              Text(
+                'تأكيد إنهاء الوردية بالوجه',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
               ),
             ],
           ),
-        );
-      }
-      return;
-    }
-
-    if (!mounted) return;
-
-    // 📸 فتح كاميرا الذكاء الاصطناعي لفحص ومطابقة ملامح الوجه وحيوية الموظف
-    final result = await Navigator.push<FaceScannerResult>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => FaceCameraScannerModal(
-          mode: FaceScannerMode.verify,
-          registeredDescriptor: registeredDesc,
-          employeeName: currentUser.name,
-        ),
-      ),
-    );
-
-    if (result == null || !result.success) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              result?.message ??
-                  '⚠️ تم إلغاء مطابقة الوجه — لم يتم توثيق الانصراف',
-            ),
-            backgroundColor: AppColors.danger,
+          content: const Text(
+            'لإنهاء الوردية وتوثيق بصمة الانصراف، سيتم فتح كاميرا الوجه للتحقق البيومتري من هويتك ومنع التسجيل بالنيابة.',
           ),
-        );
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.danger,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              icon: const Icon(Icons.camera_alt_rounded, size: 16),
+              label: const Text('فتح الكاميرا والتحقق'),
+            ),
+          ],
+        ),
+      );
+
+      if (confirmed != true) return;
+
+      final snap = ref.read(employeeDataProvider).snapshot;
+      final registeredDesc =
+          snap?.faceDescriptor ??
+          snap?.allFaceDescriptors[currentUser.id] ??
+          snap?.allFaceDescriptors[currentUser.code];
+
+      if (registeredDesc == null || registeredDesc.trim().isEmpty) {
+        if (mounted) {
+          showDialog(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+              title: const Text('⚠️ تنبيه البصمة البيومترية'),
+              content: const Text(
+                'لا توجد بصمة وجه معتمدة مسجلة لك في النظام. يرجى التوجه لصفحة البصمة الإلكترونية أولاً لتوثيق بصمة وجهك.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('حسناً'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _navigate(
+                      const ElectronicBiometricsScreen(),
+                      screenKey: 'biometrics',
+                    );
+                  },
+                  child: const Text('تسجيل البصمة الآن'),
+                ),
+              ],
+            ),
+          );
+        }
+        return;
       }
-      return;
+
+      if (!mounted) return;
+
+      // 📸 فتح كاميرا الذكاء الاصطناعي لفحص ومطابقة ملامح الوجه وحيوية الموظف
+      result = await Navigator.push<FaceScannerResult>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => FaceCameraScannerModal(
+            mode: FaceScannerMode.verify,
+            registeredDescriptor: registeredDesc,
+            employeeName: currentUser.name,
+          ),
+        ),
+      );
+
+      if (result == null || !result.success) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                result?.message ??
+                    '⚠️ تم إلغاء مطابقة الوجه — لم يتم توثيق الانصراف',
+              ),
+              backgroundColor: AppColors.danger,
+            ),
+          );
+        }
+        return;
+      }
     }
 
     setState(() => _isPunching = true);
@@ -670,7 +717,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       branchId: _selectedBranchId.isNotEmpty
           ? _selectedBranchId
           : (currentUser.branchId ?? ''),
-      punchType: 'biometric_face',
+      punchType: currentUser.permissions.canLivePunch
+          ? 'biometric_face'
+          : 'direct_mobile',
     );
 
     setState(() => _isPunching = false);
@@ -678,11 +727,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     if (mounted) {
       final isOnline = NetworkConnectivityService.instance.isOnline;
+      final successText = result != null
+          ? '✅ تم التحقق من بصمة الوجه بنسبة ${result.matchPercentage.toStringAsFixed(1)}% وإنهاء الوردية بنجاح'
+          : '✅ تم إنهاء الوردية بنجاح';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             isOnline
-                ? '✅ تم التحقق من بصمة الوجه بنسبة ${result.matchPercentage.toStringAsFixed(1)}% وإنهاء الوردية بنجاح'
+                ? successText
                 : '⚠️ تم تسجيل إنهاء الوردية محلياً وسيتم المزامنة فور عودة الإنترنت 📴',
           ),
           backgroundColor: AppColors.danger,
@@ -699,70 +751,78 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final actionTitle = isOnBreak ? 'استئناف العمل' : 'بدء الاستراحة (البريك)';
     final currentUser = _effectiveUser;
 
-    final registeredDesc =
-        snap?.faceDescriptor ??
-        snap?.allFaceDescriptors[currentUser.id] ??
-        snap?.allFaceDescriptors[currentUser.code];
-
-    if (registeredDesc == null || registeredDesc.trim().isEmpty) {
-      if (mounted) {
-        showDialog(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(20),
-            ),
-            title: const Text('⚠️ تنبيه البصمة البيومترية'),
-            content: const Text(
-              'لا توجد بصمة وجه معتمدة مسجلة لك في النظام. يرجى تسجيل بصمتك الإلكترونية أولاً.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('حسناً'),
-              ),
-              ElevatedButton(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _navigate(
-                    const ElectronicBiometricsScreen(),
-                    screenKey: 'biometrics',
-                  );
-                },
-                child: const Text('تسجيل البصمة الآن'),
-              ),
-            ],
-          ),
-        );
-      }
+    if (!currentUser.permissions.canStartEnd) {
+      AccessDeniedDialog.show(context, screenKey: 'kiosk');
       return;
     }
 
-    // 📸 فتح كاميرا الذكاء الاصطناعي لفحص ومطابقة ملامح الوجه وحيوية الموظف
-    final result = await Navigator.push<FaceScannerResult>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => FaceCameraScannerModal(
-          mode: FaceScannerMode.verify,
-          registeredDescriptor: registeredDesc,
-          employeeName: currentUser.name,
-        ),
-      ),
-    );
+    FaceScannerResult? result;
+    if (currentUser.permissions.canLivePunch) {
+      final registeredDesc =
+          snap?.faceDescriptor ??
+          snap?.allFaceDescriptors[currentUser.id] ??
+          snap?.allFaceDescriptors[currentUser.code];
 
-    if (result == null || !result.success) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              result?.message ??
-                  '⚠️ تم إلغاء مطابقة الوجه — لم يتم توثيق $actionTitle',
+      if (registeredDesc == null || registeredDesc.trim().isEmpty) {
+        if (mounted) {
+          showDialog(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+              title: const Text('⚠️ تنبيه البصمة البيومترية'),
+              content: const Text(
+                'لا توجد بصمة وجه معتمدة مسجلة لك في النظام. يرجى تسجيل بصمتك الإلكترونية أولاً.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('حسناً'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _navigate(
+                      const ElectronicBiometricsScreen(),
+                      screenKey: 'biometrics',
+                    );
+                  },
+                  child: const Text('تسجيل البصمة الآن'),
+                ),
+              ],
             ),
-            backgroundColor: AppColors.warning,
-          ),
-        );
+          );
+        }
+        return;
       }
-      return;
+
+      // 📸 فتح كاميرا الذكاء الاصطناعي لفحص ومطابقة ملامح الوجه وحيوية الموظف
+      result = await Navigator.push<FaceScannerResult>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => FaceCameraScannerModal(
+            mode: FaceScannerMode.verify,
+            registeredDescriptor: registeredDesc,
+            employeeName: currentUser.name,
+          ),
+        ),
+      );
+
+      if (result == null || !result.success) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                result?.message ??
+                    '⚠️ تم إلغاء مطابقة الوجه — لم يتم توثيق $actionTitle',
+              ),
+              backgroundColor: AppColors.warning,
+            ),
+          );
+        }
+        return;
+      }
     }
 
     setState(() => _isPunching = true);
@@ -778,7 +838,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       branchId: _selectedBranchId.isNotEmpty
           ? _selectedBranchId
           : (currentUser.branchId ?? ''),
-      punchType: 'biometric_face',
+      punchType: currentUser.permissions.canLivePunch
+          ? 'biometric_face'
+          : 'direct_mobile',
     );
 
     setState(() => _isPunching = false);
@@ -786,13 +848,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     if (mounted) {
       final isOnline = NetworkConnectivityService.instance.isOnline;
+      final breakMsg = result != null
+          ? (isOnBreak
+                ? '☕ تم تأكيد الوجه بنسبة ${result.matchPercentage.toStringAsFixed(1)}% وإنهاء البريك واستئناف العمل'
+                : '☕ تم تأكيد الوجه بنسبة ${result.matchPercentage.toStringAsFixed(1)}% وبدء فترة الاستراحة')
+          : (isOnBreak
+                ? '☕ تم إنهاء البريك واستئناف العمل بنجاح'
+                : '☕ تم تسجيل بدء فترة الاستراحة بنجاح');
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             isOnline
-                ? (isOnBreak
-                      ? '☕ تم تأكيد الوجه بنسبة ${result.matchPercentage.toStringAsFixed(1)}% وإنهاء البريك واستئناف العمل'
-                      : '☕ تم تأكيد الوجه بنسبة ${result.matchPercentage.toStringAsFixed(1)}% وبدء فترة الاستراحة')
+                ? breakMsg
                 : '⚠️ تم تسجيل $actionTitle محلياً وسيتم المزامنة فور عودة الإنترنت 📴',
           ),
           backgroundColor: AppColors.warning,
@@ -1392,9 +1459,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     // ترتيب الإشعارات حسب الحداثة الزمنية
     list.sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
-    // 📲 التحقق ودفع أي إشعار جديد إلى شريط إشعارات هاتف الأندرويد مع صمام الأمان الزمني
-    _dispatchNewSystemNotifications(list);
-
     return list;
   }
 
@@ -1677,10 +1741,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final currentUser = _effectiveUser;
 
-    // 🔔 المزامنة اللحظية للإشعار الدائم للوردية النشطة بالهاتف
+    // 🔔 المزامنة اللحظية للإشعار الدائم للوردية النشطة بالهاتف + عزل الإشعارات
     ref.listen<EmployeeDataState>(employeeDataProvider, (prev, next) {
       final snap = next.snapshot;
       if (snap != null) {
+        if (snap.user.id == currentUser.id &&
+            snap.user.code == currentUser.code) {
+          _dispatchNewSystemNotifications(_getLiveNotifications(snap));
+        }
+        if (_bottomNavIndex != 0) {
+          _enforceActiveViewPermissions();
+        }
         if (snap.isShiftActive) {
           int startEpochMs = 0;
           if (snap.activeShiftStartEpoch != null) {
@@ -1814,27 +1885,38 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
           // زر اختيار الفروع للموظفين متعددي الفروع
           if (currentUser.isMultiBranch)
-            TextButton.icon(
-              onPressed: _showBranchSelector,
-              style: TextButton.styleFrom(
-                backgroundColor: themeSettings.primaryColor.withValues(
-                  alpha: isDark ? 0.15 : 0.1,
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 120),
+              child: TextButton.icon(
+                onPressed: _showBranchSelector,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  backgroundColor: themeSettings.primaryColor.withValues(
+                    alpha: isDark ? 0.15 : 0.1,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                  ),
                 ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(20),
-                ),
-              ),
-              icon: Icon(
-                Icons.location_on,
-                size: 13,
-                color: themeSettings.primaryColor,
-              ),
-              label: Text(
-                activeBranchName,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.bold,
+                icon: Icon(
+                  Icons.location_on,
+                  size: 13,
                   color: themeSettings.primaryColor,
+                ),
+                label: Text(
+                  activeBranchName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.bold,
+                    color: themeSettings.primaryColor,
+                  ),
                 ),
               ),
             ),
@@ -1843,6 +1925,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       ),
       bottomNavigationBar: ModernBottomBar(
         currentIndex: _bottomNavIndex,
+        permissions: currentUser.permissions,
+        displayMode: currentUser.mobileDisplayMode,
         onIndexChanged: (idx) {
           final empState = ref.read(employeeDataProvider);
           final orgSettings = empState.snapshot?.orgSettings;
@@ -2246,30 +2330,34 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                               const SizedBox(height: 4),
                               Row(
                                 children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 3,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.black.withValues(alpha: 0.25)
-                                          : const Color(0xFFF1F5F9),
-                                      borderRadius: BorderRadius.circular(6),
-                                      border: Border.all(
-                                        color: isDark
-                                            ? Colors.transparent
-                                            : const Color(0xFFE2E8F0),
+                                  Flexible(
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 3,
                                       ),
-                                    ),
-                                    child: Text(
-                                      '${currentUser.jobTitle} | كود: ${currentUser.code}',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.bold,
+                                      decoration: BoxDecoration(
                                         color: isDark
-                                            ? Colors.white70
-                                            : const Color(0xFF334155),
+                                            ? Colors.black.withValues(alpha: 0.25)
+                                            : const Color(0xFFF1F5F9),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(
+                                          color: isDark
+                                              ? Colors.transparent
+                                              : const Color(0xFFE2E8F0),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        '${currentUser.jobTitle} | كود: ${currentUser.code}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                          color: isDark
+                                              ? Colors.white70
+                                              : const Color(0xFF334155),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -2332,6 +2420,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         activeElapsedNotifier: _elapsedNotifier,
                         canAccessKiosk: canAccessKiosk,
                         permissions: currentUser.permissions,
+                        displayMode: currentUser.mobileDisplayMode,
                         isMultiBranch: currentUser.isMultiBranch,
                         activeBranches: currentUser.branches,
                         selectedBranchId: _selectedBranchId,
@@ -2525,11 +2614,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 ),
               ),
               const SizedBox(width: 8),
-              const Text(
-                'تفاصيل كل فرع على حدة (موزعة ومقسمة)',
-                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold),
+              const Expanded(
+                child: Text(
+                  'تفاصيل كل فرع على حدة (موزعة ومقسمة)',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(

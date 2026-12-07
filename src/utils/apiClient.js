@@ -1175,3 +1175,16 @@ export async function apiUnfreezePayrollSnapshot(month, branchId = 'all') {
     timeout: 6000
   });
 }
+
+// ── 7. إدارة وحوكمة صلاحيات تطبيق الأندرويد (Android Mobile Permissions RBAC) ──
+export async function apiFetchMobilePermissions() {
+  return await request('settings/mobile-permissions', { method: 'GET', noCache: true });
+}
+
+export async function apiSaveMobilePermissions(permissionsConfig) {
+  return await request('settings/mobile-permissions', {
+    method: 'POST',
+    body: JSON.stringify({ permissions: permissionsConfig }),
+    noCache: true
+  });
+}

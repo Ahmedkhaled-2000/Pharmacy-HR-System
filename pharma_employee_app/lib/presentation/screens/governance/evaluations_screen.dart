@@ -5,6 +5,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/employee_data_provider.dart';
 import '../../../data/repositories/employee_repository.dart';
+import '../../widgets/permission_gate.dart';
 
 class EvaluationsScreen extends ConsumerStatefulWidget {
   const EvaluationsScreen({super.key});
@@ -76,6 +77,10 @@ class _EvaluationsScreenState extends ConsumerState<EvaluationsScreen>
 
   @override
   Widget build(BuildContext context) {
+    final perms = resolveLivePermissions(ref);
+    if (!perms.canViewEvaluations && !perms.canSubmitComplaint) {
+      return const AccessDeniedScaffold(screenTitle: 'تقييمات الأداء والشكاوى');
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(employeeDataProvider).snapshot;
     final allEvaluations = snapshot?.evaluations ?? [];

@@ -130,6 +130,7 @@ class RequestsNotifier extends Notifier<RequestsState> {
       final snapshot = await _employeeRepo.fetchEmployeeData(
         employeeCode: code,
       );
+      if (!ref.mounted) return;
       state = state.copyWith(
         leaves: snapshot.leaves,
         loans: snapshot.loans,
@@ -140,6 +141,7 @@ class RequestsNotifier extends Notifier<RequestsState> {
         isLoading: false,
       );
     } catch (_) {
+      if (!ref.mounted) return;
       state = state.copyWith(isLoading: false);
     }
   }

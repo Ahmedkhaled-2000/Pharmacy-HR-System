@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../core/network/api_client.dart';
 import '../../core/services/app_realtime_socket_service.dart';
 import '../../core/services/network_connectivity_service.dart';
+import '../../core/services/notification_persistence_service.dart';
 import '../../core/services/security_service.dart';
 import '../../core/services/shift_persistence_service.dart';
 import '../models/user_model.dart';
@@ -47,50 +48,52 @@ class AuthRepository {
     return null;
   }
 
-  /// استعادة الجلسة والملف الشخصي فورياً من الذاكرة المحلية (< 10ms)
-  Future<UserModel?> tryRestoreSessionFast() async {
-    // 0. 🚀 الفحص اللحظي الفوري من كاش الموظف النشط في الذاكرة (0ms Instant Hive Sync)
-    try {
-      final rawSnapMap = ShiftPersistenceService.instance
-          .getCachedEmployeeSnapshotSync('');
-      if (rawSnapMap != null) {
-        final snap = EmployeeRepository.parseSnapshotForTest(
-          val: rawSnapMap,
-          employeeCode: '',
-        );
-        if (snap.user.id.isNotEmpty) {
-          return snap.user;
-        }
-      }
-    } catch (_) {}
+  static const Duration _ioTimeout = Duration(milliseconds: 1200);
 
+  Future<String?> _readSafe(String key, {SecurityTimeoutScope? scope}) {
+    return _securityService.readWithTimeout(
+      key,
+      timeout: _ioTimeout,
+      scope: scope,
+    );
+  }
+
+  Future<void> _writeSafe(String key, String value) {
+    return _securityService.write(key, value, timeout: _ioTimeout);
+  }
+
+  Future<void> _deleteSafe(String key) {
+    return _securityService.delete(key);
+  }
+
+  /// استعادة الجلسة والملف الشخصي فورياً من الذاكرة المحلية (< 10ms)
+  Future<UserModel?> tryRestoreSessionFast({SecurityTimeoutScope? scope}) async {
     try {
-      final cachedJson = await _securityService.read(_keyCachedUserProfile);
+      final cachedJson = await _readSafe(_keyCachedUserProfile, scope: scope);
       final user = parseCachedUser(cachedJson);
       if (user != null && user.id.isNotEmpty) {
         return user;
       }
     } catch (_) {}
+    if (scope?.isCancelled == true) return null;
 
-    // 🛡️ استرجاع بديل فائق الأمان من كاش الموظف في Hive
+    // 🛡️ استرجاع بديل فائق الأمان من كاش الموظف المعزول في Hive
     try {
-      final storedCode = await _securityService.read(_keyUserCode) ?? '';
-      if (storedCode.isNotEmpty) {
-        final cachedSnapMap = ShiftPersistenceService.instance
-            .getCachedEmployeeSnapshotSync(storedCode);
-        if (cachedSnapMap != null) {
-          final snap = EmployeeRepository.parseSnapshotForTest(
-            val: cachedSnapMap,
-            employeeCode: storedCode,
+      final storedCode = await _readSafe(_keyUserCode, scope: scope) ?? '';
+      if (storedCode.isEmpty || scope?.isCancelled == true) return null;
+      final cachedSnapMap = ShiftPersistenceService.instance
+          .getCachedEmployeeSnapshotSync(storedCode);
+      if (cachedSnapMap != null) {
+        final snap = EmployeeRepository.parseSnapshotForTest(
+          val: cachedSnapMap,
+          employeeCode: storedCode,
+        );
+        if (snap.user.id.isNotEmpty) {
+          await _writeSafe(
+            _keyCachedUserProfile,
+            jsonEncode(snap.user.toMap()),
           );
-          if (snap.user.id.isNotEmpty) {
-            // حفظ الملف الشخصي لسرعة الاسترجاع القادم
-            await _securityService.write(
-              _keyCachedUserProfile,
-              jsonEncode(snap.user.toMap()),
-            );
-            return snap.user;
-          }
+          return snap.user;
         }
       }
     } catch (_) {}
@@ -160,7 +163,8 @@ class AuthRepository {
 
       final token = data['token']?.toString();
       if (token != null && token.isNotEmpty) {
-        await _securityService.write('jwt_token', token);
+        await _writeSafe('jwt_token', token);
+        ApiClient.updateCachedHeader('jwt_token', token);
       }
 
       // 👤 بناء واستعادة بروفايل الموظف فورياً ومباشرة من استجابة الدخول الرسمية
@@ -219,16 +223,20 @@ class AuthRepository {
       throw Exception(msg);
     }
 
-    await _securityService.write(_keyUserCode, userCode);
-    await _securityService.write(_keyUserPass, userPass);
+    await _writeSafe(_keyUserCode, userCode);
+    await _writeSafe(_keyUserPass, userPass);
 
     if (authenticatedUser != null && authenticatedUser.id.isNotEmpty) {
       try {
-        await _securityService.write(
+        await _writeSafe(
           _keyCachedUserProfile,
           jsonEncode(authenticatedUser.toMap()),
         );
       } catch (_) {}
+      // حسابات الفروع المباشرة لا تملك بيانات HR snapshot، فلا نضيع وقت الدخول بطلبها
+      if (authenticatedUser.isDirectBranchTerminal) {
+        return authenticatedUser;
+      }
     }
 
     // 2. محاولة جلب البيانات المعتمدة الكاملة للموظف من السيرفر بالخلفية دون تعطيل عملية الدخول
@@ -249,7 +257,7 @@ class AuthRepository {
           : snapshot.user;
 
       try {
-        await _securityService.write(
+        await _writeSafe(
           _keyCachedUserProfile,
           jsonEncode(finalUser.toMap()),
         );
@@ -260,65 +268,100 @@ class AuthRepository {
         'ℹ️ [AuthRepo] تم الدخول بالملف المعتمد واستكمال المزامنة الخلفية: $snapErr',
       );
       if (authenticatedUser != null && authenticatedUser.id.isNotEmpty) {
+        final authPerms =
+            await _employeeRepo.fetchAuthoritativePermissions(userCode);
+        if (authPerms != null) {
+          authenticatedUser = authenticatedUser.copyWith(
+            permissions: authPerms.permissions,
+            mobileDisplayMode: authPerms.displayMode,
+            permissionsHash: authPerms.hash,
+          );
+          try {
+            await _writeSafe(
+              _keyCachedUserProfile,
+              jsonEncode(authenticatedUser.toMap()),
+            );
+          } catch (_) {}
+        }
         return authenticatedUser;
       }
       rethrow;
     }
   }
 
-  Future<UserModel?> tryRestoreSession() async {
+  Future<UserModel?> tryRestoreSession({SecurityTimeoutScope? scope}) async {
     // 1. استعادة سريعة وفورية من الكاش المحلي (Instant Restore < 10ms)
-    final cached = await tryRestoreSessionFast();
-    if (cached != null) return cached;
+    final cached = await tryRestoreSessionFast(scope: scope);
+    if (cached != null || scope?.isCancelled == true) return cached;
 
     // 2. محاولة الاستعادة من السيرفر أو الكاش المحلي الموسع
     try {
-      final code = await _securityService.read(_keyUserCode);
-      if (code == null || code.trim().isEmpty) return null;
+      final code = await _readSafe(_keyUserCode, scope: scope);
+      if (code == null || code.trim().isEmpty || scope?.isCancelled == true) {
+        return null;
+      }
       final snapshot = await _employeeRepo
           .fetchEmployeeData(employeeCode: code.trim())
           .timeout(
-            const Duration(milliseconds: 1500),
+            const Duration(seconds: 4),
             onTimeout: () =>
                 throw TimeoutException('استجابة السيرفر تجاوزت المهلة المحددة'),
           );
       if (snapshot.user.id.isNotEmpty) {
-        final finalUser =
-            (snapshot.user.unifiedAccess == null &&
-                cached?.unifiedAccess != null)
-            ? snapshot.user.copyWith(
-                unifiedAccess: cached!.unifiedAccess,
-                outstockRole: snapshot.user.outstockRole ?? cached.outstockRole,
-                isOwner: snapshot.user.isOwner || cached.isOwner,
-              )
-            : snapshot.user;
-
-        await _securityService.write(
+        final finalUser = snapshot.user;
+        await _writeSafe(
           _keyCachedUserProfile,
           jsonEncode(finalUser.toMap()),
         );
         return finalUser;
       }
     } catch (_) {
-      // في حالة الفشل نكرر الاستعادة السريعة
       return await tryRestoreSessionFast();
     }
     return null;
   }
 
+  Future<UserModel?> refreshAuthoritativePermissions(UserModel current) async {
+    final code = current.code.isNotEmpty ? current.code : current.id;
+    if (code.trim().isEmpty || current.isDirectBranchTerminal) return null;
+    try {
+      final authPerms =
+          await _employeeRepo.fetchAuthoritativePermissions(code.trim());
+      if (authPerms == null) return null;
+      final updated = current.copyWith(
+        permissions: authPerms.permissions,
+        mobileDisplayMode: authPerms.displayMode,
+        permissionsHash: authPerms.hash,
+      );
+      await _writeSafe(
+        _keyCachedUserProfile,
+        jsonEncode(updated.toMap()),
+      );
+      return updated;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> logout() async {
     try {
-      AppRealtimeSocketService.instance.disconnect();
+      AppRealtimeSocketService.instance.disconnect(clearSession: true);
+    } catch (_) {}
+    try {
+      await NotificationPersistenceService.instance.reset();
+    } catch (_) {}
+    try {
+      await _apiClient.invalidateSessionMemoryCache();
     } catch (_) {}
 
     try {
       await Future.wait([
-        _securityService.delete(_keyToken),
-        _securityService.delete('jwt_token'),
-        _securityService.delete(_keyUserCode),
-        _securityService.delete(_keyUserPass),
-        _securityService.delete(_keyCachedUserProfile),
-        ShiftPersistenceService.instance.clearUserCache(),
+        _deleteSafe(_keyToken),
+        _deleteSafe('jwt_token'),
+        _deleteSafe(_keyUserCode),
+        _deleteSafe(_keyUserPass),
+        _deleteSafe(_keyCachedUserProfile),
+        ShiftPersistenceService.instance.clearSessionCacheOnLogout(),
       ]).timeout(
         const Duration(milliseconds: 2000),
         onTimeout: () {

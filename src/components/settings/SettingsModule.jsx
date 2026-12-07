@@ -34,6 +34,7 @@ import AccountingSystemGuideCard from './AccountingSystemGuideCard';
 import KeyboardShortcutsSettingsCard from './KeyboardShortcutsSettingsCard';
 import EnterpriseHeaderSettingsCard from './EnterpriseHeaderSettingsCard';
 import AndroidAppDownloadCard from './AndroidAppDownloadCard';
+import MobileAppPermissionsPanel from './MobileAppPermissionsPanel';
 import BiometricDevicesCard from './BiometricDevicesCard';
 import SubscriptionBillingCard from './SubscriptionBillingCard';
 import SupportTicketsCard from './SupportTicketsCard';
@@ -1411,6 +1412,14 @@ export default function SettingsModule({
       desc: 'تفعيل أزرار الحضور والانصراف السريع من داخل لوحة التحكم'
     },
     {
+      key: 'canAccessKiosk',
+      label: '📟 الدخول واستخدام كشك البصمة والدوام الذكي',
+      category: 'الحضور والانصراف',
+      defaultVal: true,
+      icon: '📟',
+      desc: 'إظهار وتشغيل زر كشك البصمة الإلكترونية وبصمة الوجه من تطبيق الهاتف'
+    },
+    {
       key: 'canLivePunch',
       label: '📸 تسجيل الحضور بالبصمة الحية (الوجه / الكاميرا)',
       category: 'الحضور والانصراف',
@@ -2023,6 +2032,7 @@ export default function SettingsModule({
           }}>
             {activeTab === 'general' && '🏥 بيانات الصيدلية والمدير العام'}
             {activeTab === 'mobile_app' && '📱 تطبيق الأندرويد والهاتف (APK)'}
+            {activeTab === 'mobile_permissions' && '📱🛡️ صلاحيات تطبيق الأندرويد'}
             {(activeTab === 'dates' || activeTab === 'cutoff') && '📅 التواريخ والفترات ودورات الرواتب'}
             {activeTab === 'permissions' && '🔒 إدارة الصلاحيات'}
             {activeTab === 'rules' && '🔐 قواعد الموافقة المزدوجة'}
@@ -2050,6 +2060,7 @@ export default function SettingsModule({
       >
         {[
           { id: 'mobile_app', label: '📱 تطبيق الأندرويد (APK)' },
+          { id: 'mobile_permissions', label: '📱 صلاحيات تطبيق الأندرويد' },
           { id: 'general', label: '🏥 بيانات المؤسسة' },
           { id: 'biometrics', label: '📟 أجهزة البصمة (ZKTeco)' },
           { id: 'subscription', label: '💳 متابعة الاشتراك والمدفوعات' },
@@ -2102,14 +2113,34 @@ export default function SettingsModule({
         })}
       </div>
 
-      {/* Tab: Android Mobile App APK */}
+      {/* Tab: Android Mobile App APK + Permissions */}
       {activeTab === 'mobile_app' && (
-        <AndroidAppDownloadCard
-          showToast={showToast}
-          isCompact={false}
+        <>
+          <AndroidAppDownloadCard
+            showToast={showToast}
+            isCompact={false}
+            state={state}
+            setState={setState}
+            saveState={saveState}
+          />
+          <MobileAppPermissionsPanel
+            state={state}
+            setState={setState}
+            saveState={saveState}
+            showToast={showToast}
+            executeWithOwnerGuard={executeWithOwnerGuard}
+          />
+        </>
+      )}
+
+      {/* Tab: Android App Permissions (Dedicated Quick Access) */}
+      {activeTab === 'mobile_permissions' && (
+        <MobileAppPermissionsPanel
           state={state}
           setState={setState}
           saveState={saveState}
+          showToast={showToast}
+          executeWithOwnerGuard={executeWithOwnerGuard}
         />
       )}
 
@@ -2287,6 +2318,17 @@ export default function SettingsModule({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', padding: '7px 12px', borderColor: '#0f766e', color: '#0f766e' }}
+                onClick={() => {
+                  setActiveTab('mobile_permissions');
+                  if (setActiveSubTab) setActiveSubTab('mobile_permissions');
+                }}
+              >
+                📱 صلاحيات تطبيق الأندرويد
+              </button>
               <button
                 type="button"
                 className="btn btn-outline"

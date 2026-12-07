@@ -138,6 +138,8 @@ class EnterpriseDrawer extends ConsumerWidget {
                       const SizedBox(height: 4),
                       Text(
                         '${user.jobTitle} • كود: ${user.code}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 11,
                           color: isDark
@@ -253,16 +255,22 @@ class EnterpriseDrawer extends ConsumerWidget {
                     Icons.edit_calendar_rounded,
                   ),
                 ),
-                PermissionGate(
-                  permission: 'canLivePunch',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
+                if (user.permissions.canLivePunch ||
+                    user.permissions.canEnrollBiometric)
+                  _buildDrawerItem(
                     context,
                     'biometric',
                     'البصمة الإلكترونية (بصمة الوجه)',
                     Icons.face_rounded,
+                  )
+                else if (user.mobileDisplayMode == 'locked')
+                  _buildDrawerItem(
+                    context,
+                    'biometric',
+                    'البصمة الإلكترونية (بصمة الوجه)',
+                    Icons.face_rounded,
+                    forceDenied: true,
                   ),
-                ),
                 if (user.permissions.canAccessKiosk)
                   _buildDrawerItem(
                     context,
@@ -278,11 +286,12 @@ class EnterpriseDrawer extends ConsumerWidget {
                       : const Color(0xFFE2E8F0),
                 ),
                 _buildSectionHeader(context, 'الخدمات والطلبات'),
-                _buildDrawerItem(
+                _buildGuardedDrawerItem(
                   context,
-                  'requests',
-                  'مركز الطلبات الشامل',
-                  Icons.inbox_rounded,
+                  allowed: user.permissions.hasAnyRequestAccess,
+                  tabId: 'requests',
+                  title: 'مركز الطلبات الشامل',
+                  icon: Icons.inbox_rounded,
                 ),
                 PermissionGate(
                   permission: 'canApplyLeave',
@@ -362,11 +371,12 @@ class EnterpriseDrawer extends ConsumerWidget {
                     Icons.receipt_long_rounded,
                   ),
                 ),
-                _buildDrawerItem(
+                _buildGuardedDrawerItem(
                   context,
-                  'penalties',
-                  'سجل الجزاءات والمخالفات',
-                  Icons.gavel_rounded,
+                  allowed: user.permissions.canViewBylaws,
+                  tabId: 'penalties',
+                  title: 'سجل الجزاءات والمخالفات',
+                  icon: Icons.gavel_rounded,
                 ),
 
                 Divider(
@@ -414,11 +424,12 @@ class EnterpriseDrawer extends ConsumerWidget {
                       : const Color(0xFFE2E8F0),
                 ),
                 _buildSectionHeader(context, 'التطبيق والمظهر'),
-                _buildDrawerItem(
+                _buildGuardedDrawerItem(
                   context,
-                  'profile',
-                  'الملف الشخصي وبيانات التعاقد',
-                  Icons.person_rounded,
+                  allowed: user.permissions.canViewProfile,
+                  tabId: 'profile',
+                  title: 'الملف الشخصي وبيانات التعاقد',
+                  icon: Icons.person_rounded,
                 ),
                 _buildDrawerItem(
                   context,
@@ -482,29 +493,49 @@ class EnterpriseDrawer extends ConsumerWidget {
     );
   }
 
+  Widget _buildGuardedDrawerItem(
+    BuildContext context, {
+    required bool allowed,
+    required String tabId,
+    required String title,
+    required IconData icon,
+  }) {
+    final bool stealth =
+        MobilePermissionService.isStealthMode(orgSettings) ||
+        user.mobileDisplayMode == 'stealth';
+    if (!allowed && stealth) {
+      return const SizedBox.shrink();
+    }
+    return _buildDrawerItem(
+      context,
+      tabId,
+      title,
+      icon,
+      forceDenied: !allowed,
+    );
+  }
+
   Widget _buildDrawerItem(
     BuildContext context,
     String tabId,
     String title,
-    IconData icon,
-  ) {
-    if (orgSettings != null &&
-        MobilePermissionService.isStealthMode(orgSettings) &&
-        !MobilePermissionService.canAccess(
-          tabId,
-          user: user,
-          orgSettings: orgSettings,
-        )) {
-      return const SizedBox.shrink();
-    }
-
-    final bool isAllowed =
+    IconData icon, {
+    bool forceDenied = false,
+  }) {
+    final bool canService =
         orgSettings == null ||
         MobilePermissionService.canAccess(
           tabId,
           user: user,
           orgSettings: orgSettings,
         );
+    final bool isAllowed = !forceDenied && canService;
+    final bool stealth =
+        MobilePermissionService.isStealthMode(orgSettings) ||
+        user.mobileDisplayMode == 'stealth';
+    if (!isAllowed && stealth) {
+      return const SizedBox.shrink();
+    }
     final isSelected = activeTab == tabId;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 

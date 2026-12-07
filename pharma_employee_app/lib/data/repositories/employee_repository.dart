@@ -12,6 +12,7 @@ import '../models/request_models.dart';
 import '../models/attendance_model.dart';
 import '../models/roster_model.dart';
 import '../../core/services/period_cycle_service.dart';
+import '../../core/services/payroll_calculation_service.dart';
 import '../../core/services/offline_sync_engine.dart';
 import '../../core/services/shift_persistence_service.dart';
 import '../../core/services/network_connectivity_service.dart';
@@ -28,8 +29,10 @@ class EmployeeDataSnapshot {
   final List<AttendanceRecord> attendanceRecords;
   final List<ShiftRosterItem> rosterItems;
   final List<Map<String, dynamic>> penalties;
+  final List<Map<String, dynamic>> lateIncidents;
   final List<Map<String, dynamic>> adjustments;
   final List<Map<String, dynamic>> evaluations;
+  final List<Map<String, dynamic>> secondments;
   final List<Map<String, dynamic>> delayTiers;
   final List<Map<String, dynamic>> complaints;
   final List<Map<String, dynamic>> disciplinaryPolicy;
@@ -72,8 +75,10 @@ class EmployeeDataSnapshot {
     List<AttendanceRecord>? attendanceRecords,
     List<ShiftRosterItem>? rosterItems,
     List<Map<String, dynamic>>? penalties,
+    List<Map<String, dynamic>>? lateIncidents,
     List<Map<String, dynamic>>? adjustments,
     List<Map<String, dynamic>>? evaluations,
+    List<Map<String, dynamic>>? secondments,
     List<Map<String, dynamic>>? complaints,
     List<Map<String, dynamic>>? delayTiers,
     List<Map<String, dynamic>>? disciplinaryPolicy,
@@ -116,8 +121,10 @@ class EmployeeDataSnapshot {
       attendanceRecords: attendanceRecords ?? this.attendanceRecords,
       rosterItems: rosterItems ?? this.rosterItems,
       penalties: penalties ?? this.penalties,
+      lateIncidents: lateIncidents ?? this.lateIncidents,
       adjustments: adjustments ?? this.adjustments,
       evaluations: evaluations ?? this.evaluations,
+      secondments: secondments ?? this.secondments,
       complaints: complaints ?? this.complaints,
       delayTiers: delayTiers ?? this.delayTiers,
       disciplinaryPolicy: disciplinaryPolicy ?? this.disciplinaryPolicy,
@@ -281,8 +288,10 @@ class EmployeeDataSnapshot {
     this.attendanceRecords = const [],
     this.rosterItems = const [],
     this.penalties = const [],
+    this.lateIncidents = const [],
     this.adjustments = const [],
     this.evaluations = const [],
+    this.secondments = const [],
     this.complaints = const [],
     this.delayTiers = const [],
     this.disciplinaryPolicy = const [],
@@ -318,6 +327,7 @@ class EmployeeDataSnapshot {
 
 class EmployeeRepository {
   final ApiClient _apiClient;
+  static final Map<String, Future<EmployeeDataSnapshot>> _inFlightFetches = {};
 
   EmployeeRepository({ApiClient? apiClient})
     : _apiClient = apiClient ?? ApiClient();
@@ -507,14 +517,30 @@ class EmployeeRepository {
     return null;
   }
 
-  /// جلب البيانات الحقيقية الكاملة للموظف من السيرفر المباشر
+  /// جلب البيانات الحقيقية الكاملة للموظف مع دمج الطلبات المتزامنة (Single-Flight Deduplication)
   Future<EmployeeDataSnapshot> fetchEmployeeData({
     required String employeeCode,
-  }) async {
+  }) {
     final cleanCode = employeeCode.trim();
     if (cleanCode.isEmpty) {
-      throw Exception('يرجى تحديد كود الموظف');
+      return Future.error(Exception('يرجى تحديد كود الموظف'));
     }
+
+    final existing = _inFlightFetches[cleanCode];
+    if (existing != null) {
+      return existing;
+    }
+
+    final future = _fetchEmployeeDataInternal(cleanCode).whenComplete(() {
+      _inFlightFetches.remove(cleanCode);
+    });
+    _inFlightFetches[cleanCode] = future;
+    return future;
+  }
+
+  Future<EmployeeDataSnapshot> _fetchEmployeeDataInternal(
+    String cleanCode,
+  ) async {
 
     // ⚡ 1. صمام الأمان الفوري فائق السرعة في وضع عدم الاتصال (Instant Offline Bailout)
     // إذا كان الهاتف غير متصل بالإنترنت، لا ننتظر مهلة انتهاء الاتصال (8 ثوانٍ) ونرجع الكاش المحلي في أقل من 2ms!
@@ -579,6 +605,37 @@ class EmployeeRepository {
               fBody['value'] as Map,
             );
 
+            // استخراج بصمات الوجه المرسلة ضمن اللقطة السريعة (SQL employee_faces + State)
+            final Map<String, dynamic> snapFaces = Map<String, dynamic>.from(
+              _globalFaceDescriptors,
+            );
+            if (val['faceDescriptors'] is Map) {
+              (val['faceDescriptors'] as Map).forEach((k, v) {
+                if (v != null) {
+                  final s = v is String ? v : jsonEncode(v);
+                  if (s.isNotEmpty && s != 'null' && s != '[]') {
+                    snapFaces[k.toString().trim()] = s;
+                  }
+                }
+              });
+            }
+            if (val['user'] is Map) {
+              final uMap = val['user'] as Map;
+              final uDesc = uMap['face_descriptor'];
+              if (uDesc != null) {
+                final s = uDesc is String ? uDesc : jsonEncode(uDesc);
+                if (s.isNotEmpty && s != 'null' && s != '[]') {
+                  final uId = uMap['id']?.toString().trim() ?? '';
+                  final uCode = uMap['code']?.toString().trim() ?? cleanCode;
+                  if (uId.isNotEmpty) snapFaces[uId] = s;
+                  if (uCode.isNotEmpty) {
+                    snapFaces[uCode] = s;
+                    snapFaces['emp_${uCode.replaceAll('emp_', '')}'] = s;
+                  }
+                }
+              }
+            }
+
             // 💾 حفظ كاش محلي فائق الخفة للموظف (25 KB فقط)
             await ShiftPersistenceService.instance.cacheEmployeeSnapshot(
               cleanCode,
@@ -587,7 +644,7 @@ class EmployeeRepository {
             final liveSnapshot = _parseLiveSnapshot(
               val,
               cleanCode,
-              _globalFaceDescriptors,
+              snapFaces,
             );
 
             final localShift = ShiftPersistenceService.instance
@@ -853,6 +910,19 @@ class EmployeeRepository {
     String employeeCode, [
     Map<String, dynamic> allFaces = const {},
   ]) {
+    final Map<String, dynamic> resolvedFaces = Map<String, dynamic>.from(
+      allFaces,
+    );
+    if (val['faceDescriptors'] is Map) {
+      (val['faceDescriptors'] as Map).forEach((k, v) {
+        if (v != null) {
+          final s = v is String ? v : jsonEncode(v);
+          if (s.isNotEmpty && s != 'null' && s != '[]') {
+            resolvedFaces[k.toString().trim()] = s;
+          }
+        }
+      });
+    }
     final List<dynamic> employees = val['employees'] as List<dynamic>? ?? [];
     final List<dynamic> rawBranches = val['branches'] as List<dynamic>? ?? [];
     final Map<String, dynamic> ipRestrictions = val['ipRestrictions'] is Map
@@ -977,8 +1047,10 @@ class EmployeeRepository {
           : jsonEncode(initialFace);
       if (sFace.isNotEmpty && sFace != 'null' && sFace != '[]') {
         indexFaceDescriptor(empId, empCode, sFace);
-        allFaces[empId] = sFace;
-        allFaces[empCode] = sFace;
+        resolvedFaces[empId] = sFace;
+        resolvedFaces[empCode] = sFace;
+        resolvedFaces['emp_${empCode.replaceAll('emp_', '')}'] = sFace;
+        resolvedFaces['emp_${empId.replaceAll('emp_', '')}'] = sFace;
       }
     }
     final empName = empJson['name']?.toString() ?? 'موظف';
@@ -1023,7 +1095,7 @@ class EmployeeRepository {
       for (final bd in normalizedBdList) {
         final bId = (bd['branchId'] ?? bd['id'])?.toString() ?? '';
         final bName = (bd['branchName'] ?? bd['name'])?.toString() ?? '';
-        final matchRaw = rawBranches.firstWhere(
+        final matchRaw = rawBranches.cast<dynamic>().firstWhere(
           (b) =>
               b is Map &&
               (b['id']?.toString() == bId ||
@@ -1063,7 +1135,7 @@ class EmployeeRepository {
 
     // مطابقة وإضافة الفرع الأساسي للموظف إن لم يكن مدرجاً
     if (primaryBranchId.isNotEmpty) {
-      final matchPrimaryRaw = rawBranches.firstWhere(
+      final matchPrimaryRaw = rawBranches.cast<dynamic>().firstWhere(
         (b) =>
             b is Map &&
             (b['id']?.toString() == primaryBranchId ||
@@ -1846,6 +1918,7 @@ class EmployeeRepository {
     }
 
     // إضافة وقائع وتأخيرات النظام التلقائية (lateIncidents)
+    final employeeLateIncidents = <Map<String, dynamic>>[];
     final rawLateIncidents =
         val['lateIncidents'] as List<dynamic>? ??
         val['lateness'] as List<dynamic>? ??
@@ -1856,6 +1929,9 @@ class EmployeeRepository {
       final liEmpCode = li['employeeCode']?.toString().trim() ?? '';
       if ((liEmpId.isNotEmpty && liEmpId == empId) ||
           (liEmpCode.isNotEmpty && liEmpCode == empCode)) {
+        final incMap = Map<String, dynamic>.from(li);
+        incMap['categoryType'] = 'lateness';
+        employeeLateIncidents.add(incMap);
         final dedMins =
             double.tryParse(li['deductionMinutes']?.toString() ?? '0') ?? 0;
         final lateMins =
@@ -1882,19 +1958,34 @@ class EmployeeRepository {
       }
     }
 
-    // 7.ب استخراج سجل المكافآت والخصومات الشهرية للموظف (Adjustments)
+    final deduplicatedPenalties =
+        PayrollCalculationService.deduplicateAndNormalizePenalties(
+      penalties,
+      financialOnly: false,
+    );
+    final deduplicatedLateIncidents =
+        PayrollCalculationService.deduplicateAndNormalizePenalties(
+      [
+        ...employeeLateIncidents,
+        ...deduplicatedPenalties.where((p) => p['categoryType'] == 'lateness'),
+      ],
+      financialOnly: true,
+    );
+
+    // 7.ب استخراج سجل المكافآت والخصومات الشهرية للموظف مع منع التكرار 1:1
     final List<dynamic> rawAdjustments =
         val['adjustments'] as List<dynamic>? ?? [];
-    final employeeAdjustments = <Map<String, dynamic>>[];
+    final empDirectAdjustments = <Map<String, dynamic>>[];
     for (final a in rawAdjustments) {
       if (a == null || a is! Map) continue;
       final aEmpId = a['employeeId']?.toString().trim() ?? '';
       final aEmpCode = a['employeeCode']?.toString().trim() ?? '';
       if ((aEmpId.isNotEmpty && aEmpId == empId) ||
           (aEmpCode.isNotEmpty && aEmpCode == empCode)) {
-        employeeAdjustments.add(Map<String, dynamic>.from(a));
+        empDirectAdjustments.add(Map<String, dynamic>.from(a));
       }
     }
+    final empAdjustmentRequests = <Map<String, dynamic>>[];
     for (final r in rawRequests) {
       if (r == null || r is! Map) continue;
       final rType = r['type']?.toString() ?? '';
@@ -1907,14 +1998,14 @@ class EmployeeRepository {
         final rEmpCode = r['employeeCode']?.toString().trim() ?? '';
         if ((rEmpId.isNotEmpty && rEmpId == empId) ||
             (rEmpCode.isNotEmpty && rEmpCode == empCode)) {
-          if (!employeeAdjustments.any(
-            (ea) => ea['id']?.toString() == r['id']?.toString(),
-          )) {
-            employeeAdjustments.add(Map<String, dynamic>.from(r));
-          }
+          empAdjustmentRequests.add(Map<String, dynamic>.from(r));
         }
       }
     }
+    final employeeAdjustments = PayrollCalculationService.deduplicateAdjustments(
+      empDirectAdjustments,
+      extraRequests: empAdjustmentRequests,
+    );
 
     // 7.ج استخراج تقييمات الأداء الشهرية المعتمدة من مدير الفرع (Evaluations)
     final List<dynamic> rawEvaluations =
@@ -1968,30 +2059,15 @@ class EmployeeRepository {
     DateTime? extractRequestTimestamp(
       dynamic r, {
       bool preferApproval = false,
+      bool avoidBulkUpdatedAt = false,
     }) {
       if (r is! Map) return null;
-      if (preferApproval) {
-        for (final key in [
-          'approvedAt',
-          'decisionDate',
-          'actionDate',
-          'updatedAt',
-          'resolvedAt',
-        ]) {
-          final s = r[key]?.toString();
-          if (s != null && s.isNotEmpty) {
-            final dt = DateTime.tryParse(s);
-            if (dt != null) return dt;
-          }
-        }
-      }
-      for (final key in [
-        'createdAt',
-        'date',
-        'updatedAt',
-        'decisionDate',
-        'actionDate',
-      ]) {
+      final keysToCheck = preferApproval
+          ? (avoidBulkUpdatedAt
+              ? ['approvedAt', 'decisionDate', 'actionDate', 'resolvedAt', 'createdAt', 'date', 'updatedAt']
+              : ['approvedAt', 'decisionDate', 'actionDate', 'updatedAt', 'resolvedAt'])
+          : ['createdAt', 'date', 'decisionDate', 'actionDate', 'updatedAt'];
+      for (final key in keysToCheck) {
         final s = r[key]?.toString();
         if (s != null && s.isNotEmpty) {
           final dt = DateTime.tryParse(s);
@@ -2049,7 +2125,11 @@ class EmployeeRepository {
         if (t == 'biometric_reset') {
           if (isApproved) {
             final tReset =
-                extractRequestTimestamp(r, preferApproval: true) ??
+                extractRequestTimestamp(
+                  r,
+                  preferApproval: true,
+                  avoidBulkUpdatedAt: true,
+                ) ??
                 DateTime.now();
             if (latestReset == null || tReset.isAfter(latestReset)) {
               latestReset = tReset;
@@ -2105,10 +2185,10 @@ class EmployeeRepository {
 
       // البحث عن بصمة الموظف في خريطة البصمات الموحدة أو كائن الموظف أو الكاش العالمي
       final rawFace =
-          allFaces[id] ??
-          allFaces[c] ??
-          allFaces['emp_$c'] ??
-          allFaces['emp_$id'] ??
+          resolvedFaces[id] ??
+          resolvedFaces[c] ??
+          resolvedFaces['emp_$c'] ??
+          resolvedFaces['emp_$id'] ??
           _globalFaceDescriptors[id] ??
           _globalFaceDescriptors[c] ??
           _globalFaceDescriptors['emp_$c'] ??
@@ -2137,14 +2217,14 @@ class EmployeeRepository {
         m['hasFaceDescriptor'] = true;
         m['has_face_descriptor'] = true;
         if (id.isNotEmpty) {
-          allFaces[id] = normFace;
+          resolvedFaces[id] = normFace;
           indexFaceDescriptor(id, c, normFace);
         }
         if (c.isNotEmpty) {
-          allFaces[c] = normFace;
-          allFaces['emp_$c'] = normFace;
+          resolvedFaces[c] = normFace;
+          resolvedFaces['emp_$c'] = normFace;
         }
-        if (id.isNotEmpty) allFaces['emp_$id'] = normFace;
+        if (id.isNotEmpty) resolvedFaces['emp_$id'] = normFace;
       } else {
         m['face_descriptor'] = null;
         m['hasFaceDescriptor'] = hasFace;
@@ -2165,6 +2245,7 @@ class EmployeeRepository {
         empJson['biometricFaceApprovedAt']?.toString() ??
         empJson['biometricApprovedAt']?.toString() ??
         empJson['face_registered_at']?.toString();
+    final sqlRegStr = empJson['face_registered_at']?.toString();
 
     DateTime? resetTime;
     if (resetStr != null && resetStr.isNotEmpty) {
@@ -2173,10 +2254,15 @@ class EmployeeRepository {
       } catch (_) {}
     }
     DateTime? approvedTime;
-    if (approvedStr != null && approvedStr.isNotEmpty) {
-      try {
-        approvedTime = DateTime.parse(approvedStr);
-      } catch (_) {}
+    for (final cand in [approvedStr, sqlRegStr]) {
+      if (cand != null && cand.isNotEmpty) {
+        try {
+          final parsed = DateTime.parse(cand);
+          if (approvedTime == null || parsed.isAfter(approvedTime)) {
+            approvedTime = parsed;
+          }
+        } catch (_) {}
+      }
     }
 
     final currentBioStatus = evaluateBiometricTimeline(
@@ -2191,10 +2277,11 @@ class EmployeeRepository {
 
     // استخراج معالم بصمة الوجه المسجلة للموظف من كافة المصادر الحية
     final physicalDesc =
-        allFaces[empId] ??
-        allFaces[empCode] ??
-        allFaces['emp_$empCode'] ??
-        allFaces['emp_$empId'] ??
+        resolvedFaces[empId] ??
+        resolvedFaces[empCode] ??
+        resolvedFaces['emp_${empCode.replaceAll('emp_', '')}'] ??
+        resolvedFaces['emp_${empId.replaceAll('emp_', '')}'] ??
+        resolvedFaces[empId.replaceAll('emp_', '')] ??
         empJson['face_descriptor'];
 
     String? faceDescriptor =
@@ -2276,12 +2363,12 @@ class EmployeeRepository {
       isFaceResetApproved = true;
 
       // مسح البصمة اللاغية من خريطة البصمات لكافة المعرفات منعاً لأي تعارض
-      allFaces.remove(empId);
-      allFaces.remove(cleanEmpId);
-      allFaces.remove('emp_$cleanEmpId');
-      allFaces.remove(empCode);
-      allFaces.remove(cleanEmpCode);
-      allFaces.remove('emp_$cleanEmpCode');
+      resolvedFaces.remove(empId);
+      resolvedFaces.remove(cleanEmpId);
+      resolvedFaces.remove('emp_$cleanEmpId');
+      resolvedFaces.remove(empCode);
+      resolvedFaces.remove(cleanEmpCode);
+      resolvedFaces.remove('emp_$cleanEmpCode');
     } else {
       hasFaceDescriptor =
           (faceDescriptor != null && faceDescriptor.isNotEmpty) ||
@@ -2292,13 +2379,13 @@ class EmployeeRepository {
         // الموظف لديه بصمة وجه مسجلة بالفعل في قاعدة البيانات ومحفوظة بنجاح
         // يتم تثبيتها وتأكيد تواجدها في خريطة البصمات لكلا المعرفين
         if (faceDescriptor != null && faceDescriptor.isNotEmpty) {
-          allFaces[empId] = faceDescriptor;
-          if (empCode.isNotEmpty) allFaces[empCode] = faceDescriptor;
+          resolvedFaces[empId] = faceDescriptor;
+          if (empCode.isNotEmpty) resolvedFaces[empCode] = faceDescriptor;
           if (cleanEmpCode.isNotEmpty) {
-            allFaces['emp_$cleanEmpCode'] = faceDescriptor;
+            resolvedFaces['emp_$cleanEmpCode'] = faceDescriptor;
           }
           if (cleanEmpId.isNotEmpty) {
-            allFaces['emp_$cleanEmpId'] = faceDescriptor;
+            resolvedFaces['emp_$cleanEmpId'] = faceDescriptor;
           }
           indexFaceDescriptor(empId, empCode, faceDescriptor);
         }
@@ -2442,6 +2529,22 @@ class EmployeeRepository {
     final String? activeShiftBranchName = activeShiftData?['branchName']
         ?.toString();
 
+    final employeeSecondments = <Map<String, dynamic>>[];
+    final rawSecondmentsList =
+        val['secondments'] as List<dynamic>? ??
+        orgSettings['secondments'] as List<dynamic>? ??
+        [];
+    for (final sec in rawSecondmentsList) {
+      if (sec is Map) {
+        final sId = sec['employeeId']?.toString().trim() ?? '';
+        final sCode = sec['employeeCode']?.toString().trim() ?? '';
+        if ((sId.isNotEmpty && sId == empId) ||
+            (sCode.isNotEmpty && sCode == empCode)) {
+          employeeSecondments.add(Map<String, dynamic>.from(sec));
+        }
+      }
+    }
+
     return EmployeeDataSnapshot(
       user: user,
       leaves: leaves,
@@ -2452,9 +2555,11 @@ class EmployeeRepository {
       resignations: resigns,
       attendanceRecords: uniqueAttendanceRecords,
       rosterItems: rosterItems,
-      penalties: penalties,
+      penalties: deduplicatedPenalties,
+      lateIncidents: deduplicatedLateIncidents,
       adjustments: employeeAdjustments,
       evaluations: employeeEvaluations,
+      secondments: employeeSecondments,
       complaints: complaints,
       delayTiers: delayTiers,
       disciplinaryPolicy: disciplinaryPolicy,
@@ -2479,7 +2584,7 @@ class EmployeeRepository {
       activeShiftBranchName: activeShiftBranchName,
       allFaceDescriptors: Map<String, dynamic>.from({
         ..._globalFaceDescriptors,
-        ...allFaces,
+        ...resolvedFaces,
       }),
       ipRestrictions: ipRestrictions,
       activePayrollCycle: cycleRange,
@@ -3030,6 +3135,33 @@ class EmployeeRepository {
     );
 
     return true;
+  }
+
+  /// 🛡️ جلب سريع ومباشر لصلاحيات الموظف المعتمدة من الخادم
+  Future<({PermissionModel permissions, String displayMode, String? hash})?>
+      fetchAuthoritativePermissions(String employeeCode) async {
+    final code = employeeCode.trim();
+    if (code.isEmpty) return null;
+    try {
+      final res = await _apiClient
+          .get(
+            '/employee/permissions',
+            queryParameters: {'employeeCode': code},
+          )
+          .timeout(const Duration(seconds: 4));
+      if (res.statusCode == 200 && res.data is Map && res.data['success'] == true) {
+        final data = Map<String, dynamic>.from(res.data as Map);
+        final permsMap = data['permissions'] is Map
+            ? Map<String, dynamic>.from(data['permissions'] as Map)
+            : <String, dynamic>{};
+        return (
+          permissions: PermissionModel.fromMap(permsMap),
+          displayMode: data['displayMode']?.toString() ?? 'hidden',
+          hash: data['permissionsHash']?.toString(),
+        );
+      }
+    } catch (_) {}
+    return null;
   }
 }
 

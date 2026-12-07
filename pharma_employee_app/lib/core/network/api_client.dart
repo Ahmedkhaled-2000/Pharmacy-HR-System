@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -12,6 +13,50 @@ class ApiClient {
 
   static String get origin => _activeOrigin;
   static String get baseUrl => _activeBaseUrl;
+
+  static const List<String> _warmKeys = [
+    'provisioned_api_base_url',
+    'jwt_token',
+    'app_auth_token',
+    'provisioned_company_id',
+    'provisioned_company_code',
+    'device_fingerprint',
+  ];
+
+  static const List<String> _sessionKeys = [
+    'jwt_token',
+    'app_auth_token',
+  ];
+
+  static final Map<String, String?> _cachedHeaders = {};
+  static bool _memoryCacheWarmed = false;
+
+  /// قراءة القيمة المخزنة في الذاكرة السريعة بدون استدعاء Keystore
+  static String? cachedHeaderValue(String key) => _cachedHeaders[key];
+
+  /// تحديث فوري لقيمة في ذاكرة الهيدر عند تسجيل الدخول أو ربط المؤسسة
+  static void updateCachedHeader(String key, String? value) {
+    if (value == null || value.trim().isEmpty) {
+      _cachedHeaders.remove(key);
+    } else {
+      _cachedHeaders[key] = value.trim();
+      if (key == 'provisioned_api_base_url') {
+        updateBaseUrl(_normalizeHttpsUrl(value.trim()));
+      }
+    }
+  }
+
+  static String _normalizeHttpsUrl(String url) {
+    var sanitized = url.trim();
+    if (sanitized.startsWith('http://') &&
+        !sanitized.contains('localhost') &&
+        !sanitized.contains('127.0.0.1') &&
+        !sanitized.contains('192.168.') &&
+        !sanitized.contains('10.')) {
+      sanitized = 'https://${sanitized.substring(7)}';
+    }
+    return sanitized;
+  }
 
   /// 🛡️ دالة تطهير وتوحيد المسارات لمنع مشكلة إسقاط /api/ بواسطة محرك حل الـ URIs في Dio
   static String sanitizePath(String path) {
@@ -83,29 +128,17 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          // 🌐 التوجيه الديناميكي للـ VPS الخاص بالمؤسسة المربوطة في كل طلب مع الشفاء الذاتي والترقية لـ HTTPS
-          try {
-            final savedApiUrl = await SecurityService.instance.read(
-              'provisioned_api_base_url',
-            );
-            if (savedApiUrl != null && savedApiUrl.trim().isNotEmpty) {
-              var sanitized = savedApiUrl.trim();
-              if (sanitized.startsWith('http://') &&
-                  !sanitized.contains('localhost') &&
-                  !sanitized.contains('127.0.0.1') &&
-                  !sanitized.contains('192.168.') &&
-                  !sanitized.contains('10.')) {
-                sanitized = 'https://${sanitized.substring(7)}';
-                try {
-                  await SecurityService.instance.write(
-                    'provisioned_api_base_url',
-                    sanitized,
-                  );
-                } catch (_) {}
-              }
-              updateBaseUrl(sanitized);
-            }
-          } catch (_) {}
+          if (!_memoryCacheWarmed) {
+            await warmUpMemoryCache();
+          }
+
+          final savedApiUrl = _cachedHeaders['provisioned_api_base_url'] ??
+              await _readKeySafe('provisioned_api_base_url');
+          if (savedApiUrl != null && savedApiUrl.trim().isNotEmpty) {
+            final sanitized = _normalizeHttpsUrl(savedApiUrl);
+            _cachedHeaders['provisioned_api_base_url'] = sanitized;
+            updateBaseUrl(sanitized);
+          }
 
           // 🛡️ توحيد وضمان توجيه الرابط إلى مسار الـ API الصحيح دائماً
           final guaranteedBase = _activeBaseUrl.endsWith('/')
@@ -117,29 +150,28 @@ class ApiClient {
             options.path = sanitizePath(options.path);
           }
 
-          final token = await SecurityService.instance.read('jwt_token');
+          final token = _cachedHeaders['jwt_token'] ??
+              _cachedHeaders['app_auth_token'] ??
+              await _readKeySafe('jwt_token');
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           }
 
           // 🏢 تضمين سياق المؤسسة وبصمة الجهاز تلقائياً لكافة استدعاءات الـ API
-          final compId = await SecurityService.instance.read(
-            'provisioned_company_id',
-          );
+          final compId = _cachedHeaders['provisioned_company_id'] ??
+              await _readKeySafe('provisioned_company_id');
           if (compId != null && compId.isNotEmpty) {
             options.headers['X-Company-Id'] = compId;
           }
 
-          final compCode = await SecurityService.instance.read(
-            'provisioned_company_code',
-          );
+          final compCode = _cachedHeaders['provisioned_company_code'] ??
+              await _readKeySafe('provisioned_company_code');
           if (compCode != null && compCode.isNotEmpty) {
             options.headers['X-Company-Code'] = compCode;
           }
 
-          final deviceFp = await SecurityService.instance.read(
-            'device_fingerprint',
-          );
+          final deviceFp = _cachedHeaders['device_fingerprint'] ??
+              await _readKeySafe('device_fingerprint');
           if (deviceFp != null && deviceFp.isNotEmpty) {
             options.headers['X-Device-Fingerprint'] = deviceFp;
           }
@@ -148,14 +180,17 @@ class ApiClient {
         },
         onError: (DioException error, handler) async {
           if (error.response?.statusCode == 401) {
+            await invalidateSessionMemoryCache();
             await SecurityService.instance.delete('jwt_token');
           } else if (error.response?.statusCode == 403) {
             final data = error.response?.data;
             if (data is Map &&
                 (data['device_blocked'] == true ||
                     data['device_wiped'] == true)) {
+              await invalidateSessionMemoryCache();
               await SecurityService.instance.delete('jwt_token');
               if (data['device_wiped'] == true) {
+                _cachedHeaders.clear();
                 await SecurityService.instance.deleteAll();
               }
             }
@@ -164,6 +199,55 @@ class ApiClient {
         },
       ),
     );
+  }
+
+  /// 🚀 تدفئة الذاكرة السريعة (RAM) بالتوازي مرة واحدة بدلاً من قراءات متسلسلة في كل طلب
+  Future<void> warmUpMemoryCache() async {
+    final values = await Future.wait(_warmKeys.map(_readKeySafe));
+    for (int i = 0; i < _warmKeys.length; i++) {
+      final k = _warmKeys[i];
+      final v = values[i];
+      if (v != null && v.trim().isNotEmpty) {
+        _cachedHeaders[k] = k == 'provisioned_api_base_url'
+            ? _normalizeHttpsUrl(v)
+            : v.trim();
+      }
+    }
+    final apiUrl = _cachedHeaders['provisioned_api_base_url'];
+    if (apiUrl != null && apiUrl.isNotEmpty) {
+      updateBaseUrl(apiUrl);
+    }
+    _memoryCacheWarmed = true;
+  }
+
+  /// 🧹 مسح مفاتيح الجلسة فقط من الذاكرة السريعة عند تسجيل الخروج مع الإبقاء الصارم على ربط المؤسسة
+  Future<void> invalidateSessionMemoryCache() async {
+    for (final k in _sessionKeys) {
+      _cachedHeaders.remove(k);
+    }
+  }
+
+  Future<String?> _readKeySafe(String key) async {
+    final val = await SecurityService.instance.readWithTimeout(
+      key,
+      timeout: const Duration(milliseconds: 900),
+      storageOverride: storage,
+    );
+    if (val != null && val.trim().isNotEmpty) {
+      _cachedHeaders[key] = val.trim();
+      return val.trim();
+    }
+    try {
+      final fallback = await SecurityService.instance.readWithTimeout(
+        key,
+        timeout: const Duration(milliseconds: 900),
+      );
+      if (fallback != null && fallback.trim().isNotEmpty) {
+        _cachedHeaders[key] = fallback.trim();
+        return fallback.trim();
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<Response> get(

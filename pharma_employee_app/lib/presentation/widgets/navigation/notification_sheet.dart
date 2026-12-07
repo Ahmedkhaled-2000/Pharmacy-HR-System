@@ -69,48 +69,56 @@ class _NotificationSheetState extends State<NotificationSheet> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: AppColors.primary.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.notifications_active_rounded,
-                        color: AppColors.primary,
-                        size: 20,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'مركز الإشعارات والتنبيهات',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 15,
-                            color: isDark ? Colors.white : const Color(0xFF0F172A),
-                          ),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppColors.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(12),
                         ),
-                        if (unreadCount > 0)
-                          Text(
-                            '$unreadCount إشعار جديد غير مقروء',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              color: AppColors.primary,
-                              fontWeight: FontWeight.w600,
+                        child: const Icon(
+                          Icons.notifications_active_rounded,
+                          color: AppColors.primary,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'مركز الإشعارات والتنبيهات',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 15,
+                                color: isDark ? Colors.white : const Color(0xFF0F172A),
+                              ),
                             ),
-                          ),
-                      ],
-                    ),
-                  ],
+                            if (unreadCount > 0)
+                              Text(
+                                '$unreadCount إشعار جديد غير مقروء',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: AppColors.primary,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     if (unreadCount > 0 && widget.onMarkAllRead != null)
                       TextButton.icon(
@@ -121,7 +129,7 @@ class _NotificationSheetState extends State<NotificationSheet> {
                           style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
                         ),
                         style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                         ),
                       ),
                     if (widget.notifications.isNotEmpty && widget.onClearAll != null)
@@ -143,14 +151,17 @@ class _NotificationSheetState extends State<NotificationSheet> {
           // شرائح التصفية (Filters)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: Row(
-              children: [
-                buildFilterChip('الكل (${widget.notifications.length})', 'all', isDark),
-                const SizedBox(width: 8),
-                buildFilterChip('غير مقروءة ($unreadCount)', 'unread', isDark),
-                const SizedBox(width: 8),
-                buildFilterChip('قرارات هامة', 'decisions', isDark),
-              ],
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  buildFilterChip('الكل (${widget.notifications.length})', 'all', isDark),
+                  const SizedBox(width: 8),
+                  buildFilterChip('غير مقروءة ($unreadCount)', 'unread', isDark),
+                  const SizedBox(width: 8),
+                  buildFilterChip('قرارات هامة', 'decisions', isDark),
+                ],
+              ),
             ),
           ),
 
