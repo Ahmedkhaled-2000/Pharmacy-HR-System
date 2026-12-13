@@ -23,7 +23,7 @@ import {
   sendProcurementGatewayMessage
 } from './outstock-procurement-reports.js';
 
-export const DEFAULT_PUBLIC_APP_URL = 'https://169-58-214-20.sslip.io';
+export const DEFAULT_PUBLIC_APP_URL = 'https://pharmasystem.net';
 export const NON_COSMETICS_PROCUREMENT_CATEGORIES = ['medication', 'medical_supplies', 'paperwork'];
 
 function isInternalOrUnsafeHost(rawUrl = '') {
@@ -61,7 +61,7 @@ export function sanitizePublicBaseUrl(rawUrl, fallback = '') {
   if (!clean || isInternalOrUnsafeHost(clean)) return fallback;
   try {
     const parsed = new URL(clean);
-    if (parsed.protocol === 'http:' && (parsed.hostname.endsWith('.sslip.io') || parsed.hostname.endsWith('.pharmacore.site'))) {
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'pharmasystem.net' || parsed.hostname.endsWith('.pharmasystem.net') || parsed.hostname.endsWith('.sslip.io') || parsed.hostname.endsWith('.pharmacore.site'))) {
       parsed.protocol = 'https:';
     }
     return parsed.origin;

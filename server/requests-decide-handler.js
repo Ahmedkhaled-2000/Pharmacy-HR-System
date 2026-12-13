@@ -23,9 +23,10 @@ function buildDecideIdVariations(targetId) {
   ]);
 }
 
-function emitTargetedDeltaEvents(io, updatedSlicesDelta = {}, nowIso = new Date().toISOString()) {
+function emitTargetedDeltaEvents(io, updatedSlicesDelta = {}, nowIso = new Date().toISOString(), originClientId = null) {
   if (!io || !updatedSlicesDelta || typeof updatedSlicesDelta !== 'object') return;
   const sliceMap = {
+    requests: updatedSlicesDelta.requests,
     adjustments: updatedSlicesDelta.adjustments,
     shifts: updatedSlicesDelta.shifts,
     lateIncidents: updatedSlicesDelta.lateIncidents,
@@ -33,6 +34,8 @@ function emitTargetedDeltaEvents(io, updatedSlicesDelta = {}, nowIso = new Date(
     leaveRequests: updatedSlicesDelta.leaveRequests,
     leaveHistory: updatedSlicesDelta.leaveHistory,
     loans: updatedSlicesDelta.loans,
+    shiftSwaps: updatedSlicesDelta.shiftSwaps,
+    resignationRequests: updatedSlicesDelta.resignationRequests,
     permissionRequests: updatedSlicesDelta.permissionRequests
   };
 
@@ -45,6 +48,7 @@ function emitTargetedDeltaEvents(io, updatedSlicesDelta = {}, nowIso = new Date(
         entityId: String(item.id),
         data: item,
         action: 'update',
+        ...(originClientId ? { clientId: originClientId } : {}),
         timestamp: nowIso
       });
     }
@@ -60,6 +64,7 @@ function emitTargetedDeltaEvents(io, updatedSlicesDelta = {}, nowIso = new Date(
         entityId: dStr,
         data: { id: dStr },
         action: 'delete',
+        ...(originClientId ? { clientId: originClientId } : {}),
         timestamp: nowIso
       });
     }
@@ -70,6 +75,7 @@ function emitTargetedDeltaEvents(io, updatedSlicesDelta = {}, nowIso = new Date(
       entityId: 'all',
       data: delIds,
       action: 'append',
+      ...(originClientId ? { clientId: originClientId } : {}),
       timestamp: nowIso
     });
   }
@@ -94,7 +100,8 @@ export async function handleAtomicRequestDecide(req, res, deps) {
     getServerDecisionRevision = (it) => Number(it?.decisionRevision || 0),
     requestBatchQueue = [],
     outboxManager = null,
-    unifiedIntegrationEngine = null
+    unifiedIntegrationEngine = null,
+    persistMobilePermissionsToDb = null
   } = deps;
 
   try {
@@ -122,7 +129,8 @@ export async function handleAtomicRequestDecide(req, res, deps) {
       deletedIds: incomingDeletedIds,
       employees: incomingEmployees,
       leaveHistory: incomingLeaveHistory,
-      actorName = 'الإدارة'
+      actorName = 'الإدارة',
+      originClientId = null
     } = req.body || {};
     const key = resolveTenantStorageKey(req, req.body?.key);
 
@@ -132,198 +140,11 @@ export async function handleAtomicRequestDecide(req, res, deps) {
     }
 
     const idVariations = buildDecideIdVariations(targetId);
-    const preSettings = await getSettingsFromStorage(key);
     const decideAuthUser = getAuthFromReq(req);
     const decideClientIp = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip || '';
     const decideIsInternalIp = decideClientIp.includes('127.0.0.1') || decideClientIp.includes('::1') || decideClientIp === 'localhost' || decideClientIp.startsWith('172.') || decideClientIp.startsWith('10.');
-
-    const verifiedActor = resolveVerifiedActorContext({
-      req,
-      authUser: decideAuthUser,
-      body: req.body,
-      settings: preSettings || {},
-      isInternalIp: decideIsInternalIp
-    });
-
-    const findExistingInPre = (arrName) => Array.isArray(preSettings?.[arrName])
-      ? preSettings[arrName].find((x) => {
-        if (!x || !x.id) return false;
-        const xId = String(x.id);
-        const xRaw = xId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_)/, '');
-        return idVariations.has(xId) || idVariations.has(xRaw);
-      })
-      : null;
-
-    const preExistingReq =
-      findExistingInPre('requests') ||
-      findExistingInPre('permissionRequests') ||
-      findExistingInPre('leaveRequests') ||
-      findExistingInPre('shiftSwaps') ||
-      findExistingInPre('loans') ||
-      findExistingInPre('resignationRequests') ||
-      null;
-
     const explicitStatus = String(newStatus || status || '').toLowerCase();
-    const rbacCheck = enforceDecisionRBAC({
-      verifiedActor,
-      decision,
-      existingRequest: preExistingReq,
-      incomingRequest: reqItem,
-      explicitStatus,
-      settings: preSettings || {}
-    });
-    if (!rbacCheck.allowed) {
-      return res.status(rbacCheck.statusCode || 403).json({ success: false, error: rbacCheck.error });
-    }
-
-    const isUpdateAttributes = decision === 'update_attributes';
-    if (isUpdateAttributes && !verifiedActor.isVerifiedAdminOrOwner) {
-      return res.status(403).json({
-        success: false,
-        error: '⛔ غير مصرح: تعديل خصائص الطلب متاح للإدارة العليا والمالك فقط'
-      });
-    }
-
-    const effectiveRole = verifiedActor.verifiedRole === 'owner'
-      ? 'owner'
-      : (rbacCheck.forceRole || verifiedActor.verifiedRole || 'employee');
-    const frozenGuard = enforceFrozenCycleRequestGuard({
-      request: preExistingReq || reqItem,
-      updates: { ...(reqItem || {}), ...(overrides || {}), ...(req.body || {}) },
-      orgSettings: preSettings?.orgSettings || {},
-      verifiedRole: effectiveRole
-    });
-    if (!frozenGuard.allowed) {
-      return res.status(frozenGuard.statusCode || 403).json({
-        success: false,
-        code: 'CYCLE_FROZEN',
-        cycleMonth: frozenGuard.cycleMonth,
-        error: frozenGuard.error
-      });
-    }
-
-    const isBranchRole = effectiveRole === 'branch' || effectiveRole === 'branch_manager' || (!verifiedActor.isVerifiedAdminOrOwner && branchApproved !== undefined);
-    if (isBranchRole && reqItem && typeof reqItem === 'object') {
-      reqItem = sanitizeIncomingRequestForActor({
-        incomingReq: reqItem,
-        existingReq: preExistingReq,
-        verifiedActor,
-        settings: preSettings || {}
-      });
-      if (rbacCheck.forcePendingAdmin) adminApproved = false;
-    }
-
-    let resolvedActorName = actorName;
-    if (isBranchRole) {
-      if (!resolvedActorName || ['الإدارة', 'الادارة', 'admin', 'مدير الفرع', ''].includes(resolvedActorName.trim())) {
-        resolvedActorName = req.body?.branchApproverName || reqItem?.branchApproverName || 'مدير الفرع';
-      }
-    } else {
-      if (!resolvedActorName || ['الإدارة', 'الادارة', 'admin', ''].includes(resolvedActorName.trim())) {
-        resolvedActorName = req.body?.approvedBy || reqItem?.approvedBy || verifiedActor.actorName || 'د/ سيف مقرب (المدير العام والمالك)';
-      }
-    }
-
-    const isCancel = !isUpdateAttributes && (decision === 'cancel' || explicitStatus === 'cancelled' || explicitStatus === 'waived');
-    const isReactivate = !isUpdateAttributes && !isCancel && decision === 'reactivate';
-    const isApprove = !isUpdateAttributes && !isCancel && (isReactivate || decision === 'approve' || explicitStatus === 'approved' || explicitStatus === 'modified' || explicitStatus === 'overridden' || (adminApproved === true && !isBranchRole));
-    const isReject = !isUpdateAttributes && !isCancel && !isReactivate && (decision === 'reject' || explicitStatus === 'rejected');
-    const cancellationMode = isCancel ? (req.body?.cancellationMode || reqItem?.cancellationMode || 'full_recalc') : null;
-    const reactivationMode = isReactivate ? (req.body?.reactivationMode || req.body?.compensationType || reqItem?.reactivationMode || reqItem?.compensationType || 'paid') : null;
-
-    let finalBranchApproved = false;
-    let finalBranchDecision = null;
-    let finalAdminApproved = false;
-    let finalStatus = 'pending';
-
-    if (isBranchRole) {
-      if (isCancel) {
-        finalStatus = 'cancelled';
-      } else if (isApprove || branchApproved === true) {
-        finalBranchApproved = true;
-        finalBranchDecision = 'approved';
-        const allowBranchAutoComplete = !rbacCheck.forcePendingAdmin && rbacCheck.policy && rbacCheck.policy.requiresAdmin === false;
-        finalAdminApproved = Boolean(preExistingReq?.adminApproved === true || allowBranchAutoComplete);
-        finalStatus = finalAdminApproved ? 'approved' : 'pending_admin';
-      } else if (isReject || branchApproved === false) {
-        finalBranchDecision = 'rejected';
-        finalStatus = 'pending_admin';
-      } else {
-        finalStatus = rbacCheck.forcePendingAdmin ? 'pending_admin' : String(explicitStatus || 'pending_admin').toLowerCase();
-        finalBranchApproved = Boolean(branchApproved);
-        finalAdminApproved = Boolean(preExistingReq?.adminApproved === true);
-        finalBranchDecision = branchApproved ? 'approved' : (branchApproved === false ? 'rejected' : null);
-      }
-    } else {
-      if (isCancel) {
-        finalStatus = explicitStatus === 'waived' ? 'waived' : 'cancelled';
-      } else if (isApprove) {
-        finalAdminApproved = true;
-        finalBranchApproved = true;
-        finalBranchDecision = 'approved';
-        finalStatus = ['modified', 'overridden'].includes(explicitStatus) ? explicitStatus : 'approved';
-      } else if (isReject) {
-        finalBranchDecision = 'rejected';
-        finalStatus = 'rejected';
-      } else {
-        finalStatus = String(explicitStatus || 'approved').toLowerCase();
-        finalAdminApproved = ['approved', 'completed', 'paid', 'partial', 'modified', 'overridden'].includes(finalStatus);
-        finalBranchApproved = finalAdminApproved;
-        finalBranchDecision = finalAdminApproved ? 'approved' : null;
-      }
-    }
-
     const nowIso = new Date().toISOString();
-    const rawOverrideInput = {
-      ...(reqItem && typeof reqItem === 'object' ? reqItem : {}),
-      ...(overrides && typeof overrides === 'object' ? overrides : {})
-    };
-    if (isUpdateAttributes) {
-      delete rawOverrideInput._compOffDeducted;
-      delete rawOverrideInput._compOffDeductedDays;
-      delete rawOverrideInput._compOffCredited;
-      delete rawOverrideInput.originalType;
-      delete rawOverrideInput.originalLeaveType;
-      delete rawOverrideInput.originalDaysCount;
-      delete rawOverrideInput.originalStartDate;
-      delete rawOverrideInput.originalEndDate;
-      delete rawOverrideInput.originalHours;
-      delete rawOverrideInput.originalDurationMinutes;
-      delete rawOverrideInput.originalUnitType;
-      delete rawOverrideInput.originalUnitValue;
-      delete rawOverrideInput.originalAmount;
-      delete rawOverrideInput.originalDate;
-      delete rawOverrideInput.decisionRevision;
-    }
-    const resolvedOverrides = {
-      ...rawOverrideInput,
-      ...(req.body?.compensationType !== undefined ? { compensationType: req.body.compensationType } : {}),
-      ...(req.body?.isPaid !== undefined ? { isPaid: req.body.isPaid } : {}),
-      ...(req.body?.isUnpaid !== undefined ? { isUnpaid: req.body.isUnpaid } : {}),
-      ...(req.body?.hours !== undefined ? { hours: req.body.hours } : {}),
-      ...(req.body?.durationMinutes !== undefined ? { durationMinutes: req.body.durationMinutes } : {}),
-      ...(req.body?.leaveType !== undefined ? { leaveType: req.body.leaveType } : {}),
-      ...(req.body?.startDate !== undefined ? { startDate: req.body.startDate } : {}),
-      ...(req.body?.endDate !== undefined ? { endDate: req.body.endDate } : {}),
-      ...(req.body?.daysCount !== undefined ? { daysCount: req.body.daysCount } : {}),
-      ...(reason ? { adminNotes: reason } : {}),
-      clientDeltas: {
-        ...(Array.isArray(incomingShifts) ? { shifts: incomingShifts } : {}),
-        ...(Array.isArray(incomingLateIncidents) ? { lateIncidents: incomingLateIncidents } : {})
-      }
-    };
-
-    for (const queuedItem of requestBatchQueue) {
-      if (queuedItem?.request?.id && idVariations.has(String(queuedItem.request.id))) {
-        if (!isUpdateAttributes) {
-          queuedItem.request.status = finalStatus;
-          queuedItem.request.adminApproved = finalAdminApproved;
-          queuedItem.request.branchApproved = finalBranchApproved;
-          if (finalBranchDecision) queuedItem.request.branchDecision = finalBranchDecision;
-        }
-        queuedItem.request.updatedAt = nowIso;
-      }
-    }
 
     const lockSaveResult = await withSettingsWriteLock(key, async () => {
       const settings = await getSettingsFromStorage(key);
@@ -331,9 +152,13 @@ export async function handleAtomicRequestDecide(req, res, deps) {
         throw Object.assign(new Error('تعذر تحميل حالة النظام الحالية'), { statusCode: 500 });
       }
 
-      let matched = false;
-      const incomingItemRev = getServerDecisionRevision(reqItem);
-      let resolvedDecisionRev = Math.max(incomingItemRev, 1);
+      const verifiedActor = resolveVerifiedActorContext({
+        req,
+        authUser: decideAuthUser,
+        body: req.body,
+        settings,
+        isInternalIp: decideIsInternalIp
+      });
 
       const findInSettings = (sObj) => {
         const pools = ['requests', 'permissionRequests', 'permissions', 'leaveRequests', 'loans', 'shiftSwaps', 'resignationRequests', 'leaveHistory'];
@@ -352,14 +177,188 @@ export async function handleAtomicRequestDecide(req, res, deps) {
 
       const existingBeforePatch = findInSettings(settings);
 
+      const rbacCheck = enforceDecisionRBAC({
+        verifiedActor,
+        decision,
+        existingRequest: existingBeforePatch,
+        incomingRequest: reqItem,
+        explicitStatus,
+        settings
+      });
+      if (!rbacCheck.allowed) {
+        return { rejected: true, statusCode: rbacCheck.statusCode || 403, body: { success: false, error: rbacCheck.error } };
+      }
+
+      const isUpdateAttributes = decision === 'update_attributes';
+      if (isUpdateAttributes && !verifiedActor.isVerifiedAdminOrOwner) {
+        return {
+          rejected: true,
+          statusCode: 403,
+          body: { success: false, error: '⛔ غير مصرح: تعديل خصائص الطلب متاح للإدارة العليا والمالك فقط' }
+        };
+      }
+
+      const effectiveRole = verifiedActor.verifiedRole === 'owner'
+        ? 'owner'
+        : (rbacCheck.forceRole || verifiedActor.verifiedRole || 'employee');
+      const frozenGuard = enforceFrozenCycleRequestGuard({
+        request: existingBeforePatch || reqItem,
+        updates: { ...(reqItem || {}), ...(overrides || {}), ...(req.body || {}) },
+        orgSettings: settings?.orgSettings || {},
+        verifiedRole: effectiveRole
+      });
+      if (!frozenGuard.allowed) {
+        return {
+          rejected: true,
+          statusCode: frozenGuard.statusCode || 403,
+          body: {
+            success: false,
+            code: 'CYCLE_FROZEN',
+            cycleMonth: frozenGuard.cycleMonth,
+            error: frozenGuard.error
+          }
+        };
+      }
+
+      const isBranchRole = effectiveRole === 'branch' || effectiveRole === 'branch_manager' || (!verifiedActor.isVerifiedAdminOrOwner && branchApproved !== undefined);
+      if (isBranchRole && reqItem && typeof reqItem === 'object') {
+        reqItem = sanitizeIncomingRequestForActor({
+          incomingReq: reqItem,
+          existingReq: existingBeforePatch,
+          verifiedActor,
+          settings
+        });
+        if (rbacCheck.forcePendingAdmin) adminApproved = false;
+      }
+
+      let resolvedActorName = actorName;
+      if (isBranchRole) {
+        if (!resolvedActorName || ['الإدارة', 'الادارة', 'admin', 'مدير الفرع', ''].includes(resolvedActorName.trim())) {
+          resolvedActorName = req.body?.branchApproverName || reqItem?.branchApproverName || 'مدير الفرع';
+        }
+      } else {
+        if (!resolvedActorName || ['الإدارة', 'الادارة', 'admin', ''].includes(resolvedActorName.trim())) {
+          resolvedActorName = req.body?.approvedBy || reqItem?.approvedBy || verifiedActor.actorName || 'د/ سيف مقرب (المدير العام والمالك)';
+        }
+      }
+
+      const isCancel = !isUpdateAttributes && (decision === 'cancel' || explicitStatus === 'cancelled' || explicitStatus === 'waived');
+      const isReactivate = !isUpdateAttributes && !isCancel && decision === 'reactivate';
+      const isApprove = !isUpdateAttributes && !isCancel && (isReactivate || decision === 'approve' || explicitStatus === 'approved' || explicitStatus === 'modified' || explicitStatus === 'overridden' || (adminApproved === true && !isBranchRole));
+      const isReject = !isUpdateAttributes && !isCancel && !isReactivate && (decision === 'reject' || explicitStatus === 'rejected');
+      const cancellationMode = isCancel ? (req.body?.cancellationMode || reqItem?.cancellationMode || 'full_recalc') : null;
+      const reactivationMode = isReactivate ? (req.body?.reactivationMode || req.body?.compensationType || reqItem?.reactivationMode || reqItem?.compensationType || 'paid') : null;
+
+      let finalBranchApproved = false;
+      let finalBranchDecision = null;
+      let finalAdminApproved = false;
+      let finalStatus = 'pending';
+
+      if (isBranchRole) {
+        if (isCancel) {
+          finalStatus = 'cancelled';
+        } else if (isApprove || branchApproved === true) {
+          finalBranchApproved = true;
+          finalBranchDecision = 'approved';
+          const allowBranchAutoComplete = !rbacCheck.forcePendingAdmin && rbacCheck.policy && rbacCheck.policy.requiresAdmin === false;
+          finalAdminApproved = Boolean(existingBeforePatch?.adminApproved === true || allowBranchAutoComplete);
+          finalStatus = finalAdminApproved ? 'approved' : 'pending_admin';
+        } else if (isReject || branchApproved === false) {
+          finalBranchDecision = 'rejected';
+          finalStatus = 'pending_admin';
+        } else {
+          finalStatus = rbacCheck.forcePendingAdmin ? 'pending_admin' : String(explicitStatus || 'pending_admin').toLowerCase();
+          finalBranchApproved = Boolean(branchApproved);
+          finalAdminApproved = Boolean(existingBeforePatch?.adminApproved === true);
+          finalBranchDecision = branchApproved ? 'approved' : (branchApproved === false ? 'rejected' : null);
+        }
+      } else {
+        if (isCancel) {
+          finalStatus = explicitStatus === 'waived' ? 'waived' : 'cancelled';
+        } else if (isApprove) {
+          finalAdminApproved = true;
+          finalBranchApproved = true;
+          finalBranchDecision = 'approved';
+          finalStatus = ['modified', 'overridden'].includes(explicitStatus) ? explicitStatus : 'approved';
+        } else if (isReject) {
+          finalBranchDecision = 'rejected';
+          finalStatus = 'rejected';
+        } else {
+          finalStatus = String(explicitStatus || 'approved').toLowerCase();
+          finalAdminApproved = ['approved', 'completed', 'paid', 'partial', 'modified', 'overridden'].includes(finalStatus);
+          finalBranchApproved = finalAdminApproved;
+          finalBranchDecision = finalAdminApproved ? 'approved' : null;
+        }
+      }
+
+      const rawOverrideInput = {
+        ...(reqItem && typeof reqItem === 'object' ? reqItem : {}),
+        ...(overrides && typeof overrides === 'object' ? overrides : {})
+      };
+      if (isUpdateAttributes) {
+        delete rawOverrideInput._compOffDeducted;
+        delete rawOverrideInput._compOffDeductedDays;
+        delete rawOverrideInput._compOffCredited;
+        delete rawOverrideInput.originalType;
+        delete rawOverrideInput.originalLeaveType;
+        delete rawOverrideInput.originalDaysCount;
+        delete rawOverrideInput.originalStartDate;
+        delete rawOverrideInput.originalEndDate;
+        delete rawOverrideInput.originalHours;
+        delete rawOverrideInput.originalDurationMinutes;
+        delete rawOverrideInput.originalUnitType;
+        delete rawOverrideInput.originalUnitValue;
+        delete rawOverrideInput.originalAmount;
+        delete rawOverrideInput.originalDate;
+        delete rawOverrideInput.decisionRevision;
+      }
+      const resolvedOverrides = {
+        ...rawOverrideInput,
+        ...(req.body?.compensationType !== undefined ? { compensationType: req.body.compensationType } : {}),
+        ...(req.body?.isPaid !== undefined ? { isPaid: req.body.isPaid } : {}),
+        ...(req.body?.isUnpaid !== undefined ? { isUnpaid: req.body.isUnpaid } : {}),
+        ...(req.body?.hours !== undefined ? { hours: req.body.hours } : {}),
+        ...(req.body?.durationMinutes !== undefined ? { durationMinutes: req.body.durationMinutes } : {}),
+        ...(req.body?.leaveType !== undefined ? { leaveType: req.body.leaveType } : {}),
+        ...(req.body?.startDate !== undefined ? { startDate: req.body.startDate } : {}),
+        ...(req.body?.endDate !== undefined ? { endDate: req.body.endDate } : {}),
+        ...(req.body?.daysCount !== undefined ? { daysCount: req.body.daysCount } : {}),
+        ...(reason ? { adminNotes: reason } : {}),
+        clientDeltas: {
+          ...(Array.isArray(incomingShifts) ? { shifts: incomingShifts } : {}),
+          ...(Array.isArray(incomingLateIncidents) ? { lateIncidents: incomingLateIncidents } : {})
+        }
+      };
+
+      for (const queuedItem of requestBatchQueue) {
+        if (queuedItem?.request?.id && idVariations.has(String(queuedItem.request.id))) {
+          if (!isUpdateAttributes) {
+            queuedItem.request.status = finalStatus;
+            queuedItem.request.adminApproved = finalAdminApproved;
+            queuedItem.request.branchApproved = finalBranchApproved;
+            if (finalBranchDecision) queuedItem.request.branchDecision = finalBranchDecision;
+          }
+          queuedItem.request.updatedAt = nowIso;
+        }
+      }
+
+      let matched = false;
+      const incomingItemRev = getServerDecisionRevision(reqItem);
+      let resolvedDecisionRev = Math.max(incomingItemRev, 1);
+      const serverTouchedSlices = new Set(['requests']);
+      const patchedSpecialtyMap = new Map();
+
       const patchArray = (arrName) => {
         if (!Array.isArray(settings[arrName])) return;
+        let arrMatched = false;
+        const matchedItems = [];
         settings[arrName] = settings[arrName].map((item) => {
           if (!item) return item;
           const iId = String(item.id || '');
           const iRaw = iId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_)/, '');
           if (!idVariations.has(iId) && !idVariations.has(iRaw)) return item;
           matched = true;
+          arrMatched = true;
           const nextRev = Math.max(incomingItemRev, getServerDecisionRevision(item) + 1);
           resolvedDecisionRev = Math.max(resolvedDecisionRev, nextRev);
           const updated = {
@@ -420,8 +419,15 @@ export async function handleAtomicRequestDecide(req, res, deps) {
             updated.rejectedBy = resolvedActorName;
             if (reason || comment) updated.rejectionReason = reason || comment;
           }
+          matchedItems.push(updated);
           return updated;
         });
+        if (arrMatched) {
+          serverTouchedSlices.add(arrName);
+          if (arrName !== 'requests' && matchedItems.length > 0) {
+            patchedSpecialtyMap.set(arrName, matchedItems);
+          }
+        }
       };
 
       if (!isUpdateAttributes) {
@@ -447,10 +453,13 @@ export async function handleAtomicRequestDecide(req, res, deps) {
               : freshItem.type === 'resignation' ? 'resignationRequests' : 'requests';
         if (!Array.isArray(settings[targetArrName])) settings[targetArrName] = [];
         settings[targetArrName] = [freshItem, ...settings[targetArrName].filter((x) => x && !idVariations.has(String(x.id)))];
+        serverTouchedSlices.add(targetArrName);
+        if (targetArrName !== 'requests') {
+          patchedSpecialtyMap.set(targetArrName, [freshItem]);
+        }
       }
 
       const canApplyAdminSideEffects = verifiedActor.isVerifiedAdminOrOwner || Boolean(rbacCheck.policy && rbacCheck.policy.requiresAdmin === false && finalAdminApproved);
-      const serverTouchedSlices = new Set(['requests']);
       const canonicalDecidedReq = isUpdateAttributes
         ? (existingBeforePatch || findInSettings(settings) || reqItem)
         : (findInSettings(settings) || reqItem);
@@ -601,6 +610,10 @@ export async function handleAtomicRequestDecide(req, res, deps) {
         invalidatePayrollCache: invalidatePayrollSnapshotCache
       });
 
+      if (touchedSlicesMap.orgSettings?.mobileAppPermissions && typeof persistMobilePermissionsToDb === 'function') {
+        persistMobilePermissionsToDb(touchedSlicesMap.orgSettings.mobileAppPermissions).catch(() => { });
+      }
+
       const finalReqSnapshot =
         execOutcome.decidedRequest ||
         (settings.requests || []).find((r) => r && idVariations.has(String(r.id))) ||
@@ -608,16 +621,31 @@ export async function handleAtomicRequestDecide(req, res, deps) {
         (settings.permissionRequests || []).find((r) => r && idVariations.has(String(r.id))) ||
         reqItem;
 
+      const resolveSpecDelta = (arrName, execArr) => {
+        if (Array.isArray(execArr) && execArr.length > 0) return execArr;
+        const patched = patchedSpecialtyMap.get(arrName);
+        return Array.isArray(patched) && patched.length > 0 ? patched : null;
+      };
+
+      const leaveDelta = resolveSpecDelta('leaveRequests', dRes.changedLeaveRequests);
+      const lhDelta = resolveSpecDelta('leaveHistory', dRes.changedLeaveHistory);
+      const permDelta = resolveSpecDelta('permissionRequests', dRes.changedPermissionRequests);
+      const loansDelta = resolveSpecDelta('loans', dRes.changedLoans);
+      const swapsDelta = resolveSpecDelta('shiftSwaps', dRes.changedShiftSwaps);
+      const resigDelta = resolveSpecDelta('resignationRequests', dRes.changedResignationRequests);
+
       const updatedSlicesDelta = {
         requests: finalReqSnapshot ? [finalReqSnapshot] : [],
         ...(dRes.changedAdjustments?.length ? { adjustments: dRes.changedAdjustments } : {}),
         ...((dRes.changedShifts?.length || extraChangedShifts.length) ? { shifts: [...(dRes.changedShifts || []), ...extraChangedShifts] } : {}),
         ...(dRes.changedLateIncidents?.length ? { lateIncidents: dRes.changedLateIncidents } : {}),
         ...(dRes.changedEmployees?.length ? { employees: dRes.changedEmployees } : {}),
-        ...(dRes.changedLeaveRequests?.length ? { leaveRequests: dRes.changedLeaveRequests } : {}),
-        ...(dRes.changedLeaveHistory?.length ? { leaveHistory: dRes.changedLeaveHistory } : {}),
-        ...(dRes.changedPermissionRequests?.length ? { permissionRequests: dRes.changedPermissionRequests } : {}),
-        ...(dRes.changedLoans?.length ? { loans: dRes.changedLoans } : {}),
+        ...(leaveDelta ? { leaveRequests: leaveDelta } : {}),
+        ...(lhDelta ? { leaveHistory: lhDelta } : {}),
+        ...(permDelta ? { permissionRequests: permDelta } : {}),
+        ...(loansDelta ? { loans: loansDelta } : {}),
+        ...(swapsDelta ? { shiftSwaps: swapsDelta } : {}),
+        ...(resigDelta ? { resignationRequests: resigDelta } : {}),
         ...((allRemovedAdjIds.length > 0 || incomingDeletedIds?.length > 0)
           ? { deletedIds: Array.from(new Set([...allRemovedAdjIds, ...(incomingDeletedIds || []).map(String)])) }
           : {}),
@@ -625,6 +653,18 @@ export async function handleAtomicRequestDecide(req, res, deps) {
       };
 
       return {
+        rejected: false,
+        isUpdateAttributes,
+        isBranchRole,
+        isApprove,
+        isReject,
+        isCancel,
+        finalStatus,
+        finalAdminApproved,
+        finalBranchApproved,
+        finalBranchDecision,
+        resolvedActorName,
+        effectiveRole,
         newVer: saveRes.version,
         resolvedDecisionRev: Math.max(resolvedDecisionRev, Number(finalReqSnapshot?.decisionRevision) || 1),
         savedReqSnapshot: finalReqSnapshot,
@@ -632,6 +672,23 @@ export async function handleAtomicRequestDecide(req, res, deps) {
         updatedSlicesDelta
       };
     });
+
+    if (lockSaveResult?.rejected) {
+      return res.status(lockSaveResult.statusCode || 403).json(lockSaveResult.body);
+    }
+
+    const {
+      isUpdateAttributes,
+      isBranchRole,
+      isReject,
+      isCancel,
+      finalStatus,
+      finalAdminApproved,
+      finalBranchApproved,
+      finalBranchDecision,
+      resolvedActorName,
+      effectiveRole
+    } = lockSaveResult;
 
     const savedReqSnapshot = lockSaveResult.savedReqSnapshot;
     const effectiveStatus = isUpdateAttributes ? (savedReqSnapshot?.status || reqItem?.status || 'approved') : finalStatus;
@@ -650,6 +707,7 @@ export async function handleAtomicRequestDecide(req, res, deps) {
       branchRejected: !isUpdateAttributes && isBranchRole && isReject,
       decisionRevision: lockSaveResult.resolvedDecisionRev,
       updatedAt: nowIso,
+      ...(originClientId ? { clientId: originClientId, originClientId } : {}),
       request: savedReqSnapshot ? {
         ...savedReqSnapshot,
         status: effectiveStatus,
@@ -677,9 +735,13 @@ export async function handleAtomicRequestDecide(req, res, deps) {
         entityId: targetId,
         data: broadcastPayload,
         action: effectiveStatus,
+        ...(originClientId ? { clientId: originClientId } : {}),
         timestamp: nowIso
       });
-      emitTargetedDeltaEvents(io, lockSaveResult.updatedSlicesDelta, nowIso);
+      emitTargetedDeltaEvents(io, lockSaveResult.updatedSlicesDelta, nowIso, originClientId);
+      if (lockSaveResult.settings?.orgSettings?.mobileAppPermissions && String(savedReqSnapshot?.type || '').toLowerCase() === 'mobile_permission_unlock') {
+        io.emit('mobile_permissions:updated', lockSaveResult.settings.orgSettings.mobileAppPermissions);
+      }
     }
 
     if (!isUpdateAttributes && isBranchRole && !finalAdminApproved && finalStatus === 'pending_admin' && typeof dispatchRequestWhatsAppAlert === 'function') {
@@ -1171,7 +1233,7 @@ export async function flushTenantRequestBatches({
       });
     });
 
-    if (saveRes && io) {
+      if (saveRes && io) {
       io.emit('requests:batch_saved', {
         key: targetKey,
         count: tenantItems.length,
@@ -1179,5 +1241,413 @@ export async function flushTenantRequestBatches({
         updated_at: saveRes.updated_at
       });
     }
+  }
+}
+
+/**
+ * المعالج الذري للاعتماد أو الرفض الجماعي للطلبات في قفل تزامن واحد وحفظ واحد (< 35ms للدفعة)
+ */
+export async function handleAtomicBatchRequestDecide(req, res, deps) {
+  const {
+    db,
+    redis = null,
+    io,
+    verifyClientRequest,
+    getAuthFromReq,
+    resolveTenantStorageKey,
+    withSettingsWriteLock,
+    getSettingsFromStorage,
+    saveTargetedSlicesToStorage,
+    invalidatePayrollSnapshotCache,
+    resolveVerifiedActorContext,
+    enforceDecisionRBAC,
+    sanitizeIncomingRequestForActor,
+    getServerDecisionRevision = (it) => Number(it?.decisionRevision || 0),
+    outboxManager = null,
+    unifiedIntegrationEngine = null
+  } = deps;
+
+  try {
+    const clientAuth = verifyClientRequest(req);
+    if (!clientAuth.isAuthorized) {
+      return res.status(401).json({ success: false, error: 'غير مصرح: يرجى تسجيل الدخول أو استخدام توكن جهاز معتمد' });
+    }
+
+    const {
+      items = [],
+      decision = 'approve',
+      actorName = 'الإدارة',
+      reason = '',
+      originClientId = null
+    } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ success: false, error: 'Missing items array for batch decision' });
+    }
+
+    const key = resolveTenantStorageKey(req, req.body?.key);
+    const decideAuthUser = getAuthFromReq(req);
+    const decideClientIp = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip || '';
+    const decideIsInternalIp = decideClientIp.includes('127.0.0.1') || decideClientIp.includes('::1') || decideClientIp === 'localhost' || decideClientIp.startsWith('172.') || decideClientIp.startsWith('10.');
+    const nowIso = new Date().toISOString();
+
+    const batchOutcome = await withSettingsWriteLock(key, async () => {
+      const settings = await getSettingsFromStorage(key);
+      if (!settings || typeof settings !== 'object') {
+        throw Object.assign(new Error('تعذر تحميل حالة النظام الحالية'), { statusCode: 500 });
+      }
+
+      const verifiedActor = resolveVerifiedActorContext({
+        req,
+        authUser: decideAuthUser,
+        body: req.body,
+        settings,
+        isInternalIp: decideIsInternalIp
+      });
+
+      const serverTouchedSlices = new Set(['requests']);
+      const deltaBuckets = {
+        requests: [],
+        adjustments: [],
+        shifts: [],
+        lateIncidents: [],
+        employees: [],
+        leaveRequests: [],
+        leaveHistory: [],
+        permissionRequests: [],
+        loans: [],
+        shiftSwaps: [],
+        resignationRequests: [],
+        deletedIds: []
+      };
+      const removedAdjIdsAll = new Set();
+      const decidedResults = [];
+      const rejectedItems = [];
+
+      const findInSettings = (sObj, idVars) => {
+        const pools = ['requests', 'permissionRequests', 'permissions', 'leaveRequests', 'loans', 'shiftSwaps', 'resignationRequests', 'leaveHistory'];
+        for (const arrName of pools) {
+          if (!Array.isArray(sObj?.[arrName])) continue;
+          const hit = sObj[arrName].find((item) => {
+            if (!item || !item.id) return false;
+            const iId = String(item.id);
+            const iRaw = iId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_|lhist_)/, '');
+            return idVars.has(iId) || idVars.has(iRaw) || (item.originalRequestId && idVars.has(String(item.originalRequestId)));
+          });
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      for (const rawItem of items) {
+        const targetId = String(rawItem?.requestId || rawItem?.id || rawItem?.request?.id || '').trim();
+        if (!targetId) continue;
+        const itemDecision = String(rawItem?.decision || decision || 'approve').toLowerCase();
+        const explicitStatus = String(rawItem?.newStatus || rawItem?.status || (itemDecision === 'reject' ? 'rejected' : 'approved')).toLowerCase();
+        const idVariations = buildDecideIdVariations(targetId);
+        const existingBeforePatch = findInSettings(settings, idVariations);
+        let reqItem = rawItem?.request || existingBeforePatch;
+
+        const rbacCheck = enforceDecisionRBAC({
+          verifiedActor,
+          decision: itemDecision,
+          existingRequest: existingBeforePatch,
+          incomingRequest: reqItem,
+          explicitStatus,
+          settings
+        });
+        if (!rbacCheck.allowed) {
+          rejectedItems.push({ requestId: targetId, error: rbacCheck.error, statusCode: rbacCheck.statusCode || 403 });
+          continue;
+        }
+
+        const effectiveRole = verifiedActor.verifiedRole === 'owner'
+          ? 'owner'
+          : (rbacCheck.forceRole || verifiedActor.verifiedRole || 'employee');
+        const frozenGuard = enforceFrozenCycleRequestGuard({
+          request: existingBeforePatch || reqItem,
+          updates: reqItem || {},
+          orgSettings: settings?.orgSettings || {},
+          verifiedRole: effectiveRole
+        });
+        if (!frozenGuard.allowed) {
+          rejectedItems.push({ requestId: targetId, error: frozenGuard.error, statusCode: frozenGuard.statusCode || 403 });
+          continue;
+        }
+
+        const isBranchRole = effectiveRole === 'branch' || effectiveRole === 'branch_manager' || (!verifiedActor.isVerifiedAdminOrOwner && rawItem?.branchApproved !== undefined);
+        if (isBranchRole && reqItem && typeof reqItem === 'object') {
+          reqItem = sanitizeIncomingRequestForActor({
+            incomingReq: reqItem,
+            existingReq: existingBeforePatch,
+            verifiedActor,
+            settings
+          });
+        }
+
+        let resolvedActorName = rawItem?.actorName || actorName;
+        if (isBranchRole) {
+          if (!resolvedActorName || ['الإدارة', 'الادارة', 'admin', 'مدير الفرع', ''].includes(resolvedActorName.trim())) {
+            resolvedActorName = reqItem?.branchApproverName || 'مدير الفرع';
+          }
+        } else if (!resolvedActorName || ['الإدارة', 'الادارة', 'admin', ''].includes(resolvedActorName.trim())) {
+          resolvedActorName = reqItem?.approvedBy || verifiedActor.actorName || 'د/ سيف مقرب (المدير العام والمالك)';
+        }
+
+        const isApprove = itemDecision === 'approve' || explicitStatus === 'approved';
+        const isReject = !isApprove && (itemDecision === 'reject' || explicitStatus === 'rejected');
+        const finalBranchApproved = isBranchRole ? Boolean(isApprove) : Boolean(isApprove || existingBeforePatch?.branchApproved);
+        const finalBranchDecision = isApprove ? 'approved' : (isReject ? 'rejected' : null);
+        const allowBranchAuto = isBranchRole && isApprove && !rbacCheck.forcePendingAdmin && rbacCheck.policy && rbacCheck.policy.requiresAdmin === false;
+        const finalAdminApproved = isBranchRole
+          ? Boolean(existingBeforePatch?.adminApproved === true || allowBranchAuto)
+          : Boolean(isApprove);
+        const finalStatus = isBranchRole
+          ? (finalAdminApproved ? 'approved' : 'pending_admin')
+          : (isApprove ? 'approved' : 'rejected');
+
+        let matched = false;
+        const patchArr = (arrName) => {
+          if (!Array.isArray(settings[arrName])) return;
+          let arrMatched = false;
+          settings[arrName] = settings[arrName].map((it) => {
+            if (!it) return it;
+            const iId = String(it.id || '');
+            const iRaw = iId.replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_|adj_)/, '');
+            if (!idVariations.has(iId) && !idVariations.has(iRaw)) return it;
+            matched = true;
+            arrMatched = true;
+            const nextRev = Math.max(getServerDecisionRevision(reqItem), getServerDecisionRevision(it) + 1);
+            const updated = {
+              ...it,
+              ...(reqItem && typeof reqItem === 'object' ? reqItem : {}),
+              id: it.id,
+              status: finalStatus,
+              adminApproved: finalAdminApproved,
+              branchApproved: finalBranchApproved,
+              ...(finalBranchDecision ? { branchDecision: finalBranchDecision } : {}),
+              decisionRevision: nextRev,
+              decisionUpdatedAt: nowIso,
+              updatedAt: nowIso
+            };
+            if (isBranchRole) {
+              if (isApprove) {
+                updated.branchRejected = false;
+                updated.branchApprovedAt = updated.branchApprovedAt || nowIso;
+                updated.branchApproverName = resolvedActorName;
+                updated.branchAutoApprovedByAdmin = false;
+              } else if (isReject) {
+                updated.branchRejected = true;
+                updated.branchRejectedAt = updated.branchRejectedAt || nowIso;
+                updated.branchRejecterName = resolvedActorName;
+              }
+            }
+            if (finalAdminApproved) {
+              updated.isCancelled = false;
+              updated.waived = false;
+              updated.cancelledAt = null;
+              updated.waivedAt = null;
+              updated.approvedAt = it.approvedAt || reqItem?.approvedAt || nowIso;
+              updated.approvedBy = it.approvedBy || resolvedActorName;
+              if (!isBranchRole && !updated.branchApprovedAt && !updated.submittedByBranchManager) {
+                updated.branchAutoApprovedByAdmin = true;
+              }
+            } else if (isReject && !isBranchRole) {
+              updated.rejectedAt = updated.rejectedAt || nowIso;
+              updated.rejectedBy = resolvedActorName;
+              if (rawItem?.reason || reason) updated.rejectionReason = rawItem?.reason || reason;
+            }
+            if (arrName !== 'requests' && Array.isArray(deltaBuckets[arrName])) {
+              deltaBuckets[arrName].push(updated);
+            }
+            return updated;
+          });
+          if (arrMatched) serverTouchedSlices.add(arrName);
+        };
+
+        ['requests', 'leaveRequests', 'leaveHistory', 'loans', 'shiftSwaps', 'resignationRequests', 'permissionRequests', 'permissions'].forEach(patchArr);
+
+        if (!matched && reqItem && reqItem.id) {
+          const freshItem = {
+            ...reqItem,
+            status: finalStatus,
+            adminApproved: finalAdminApproved,
+            branchApproved: finalBranchApproved,
+            ...(finalBranchDecision ? { branchDecision: finalBranchDecision } : {}),
+            decisionRevision: Math.max(getServerDecisionRevision(reqItem), 1),
+            decisionUpdatedAt: nowIso,
+            updatedAt: nowIso
+          };
+          const targetArrName = freshItem.type === 'leave' || freshItem.leaveType ? 'leaveRequests'
+            : freshItem.type === 'loan' ? 'loans'
+              : freshItem.type === 'swap' || freshItem.swapType ? 'shiftSwaps'
+                : freshItem.type === 'resignation' ? 'resignationRequests' : 'requests';
+          if (!Array.isArray(settings[targetArrName])) settings[targetArrName] = [];
+          settings[targetArrName] = [freshItem, ...settings[targetArrName].filter((x) => x && !idVariations.has(String(x.id)))];
+          serverTouchedSlices.add(targetArrName);
+        }
+
+        const canonicalReq = findInSettings(settings, idVariations) || reqItem;
+        const canApplySideEffects = verifiedActor.isVerifiedAdminOrOwner || Boolean(rbacCheck.policy && rbacCheck.policy.requiresAdmin === false && finalAdminApproved);
+        let execOut = { touchedSlices: [], decidedRequest: canonicalReq, deltaResult: {} };
+        if (canApplySideEffects && canonicalReq && (finalAdminApproved || (!isBranchRole && isReject))) {
+          execOut = await applyServerRequestDecisionSideEffects({
+            db,
+            settings,
+            decidedRequest: canonicalReq,
+            decision: finalAdminApproved ? 'approve' : 'reject',
+            overrides: { ...(rawItem?.overrides || {}), ...(reason ? { adminNotes: reason } : {}) },
+            actorName: resolvedActorName,
+            actorRole: isBranchRole ? 'branch' : effectiveRole,
+            decidedVia: 'api_decide_batch',
+            nowIso,
+            touchedSlices: serverTouchedSlices
+          });
+        }
+
+        const dRes = execOut.deltaResult || {};
+        if (Array.isArray(dRes.changedAdjustments)) deltaBuckets.adjustments.push(...dRes.changedAdjustments);
+        if (Array.isArray(dRes.changedShifts)) deltaBuckets.shifts.push(...dRes.changedShifts);
+        if (Array.isArray(dRes.changedLateIncidents)) deltaBuckets.lateIncidents.push(...dRes.changedLateIncidents);
+        if (Array.isArray(dRes.changedEmployees)) deltaBuckets.employees.push(...dRes.changedEmployees);
+        if (Array.isArray(dRes.changedLeaveRequests)) deltaBuckets.leaveRequests.push(...dRes.changedLeaveRequests);
+        if (Array.isArray(dRes.changedLeaveHistory)) deltaBuckets.leaveHistory.push(...dRes.changedLeaveHistory);
+        if (Array.isArray(dRes.changedPermissionRequests)) deltaBuckets.permissionRequests.push(...dRes.changedPermissionRequests);
+        if (Array.isArray(dRes.changedLoans)) deltaBuckets.loans.push(...dRes.changedLoans);
+        if (Array.isArray(dRes.removedAdjustmentIds)) {
+          dRes.removedAdjustmentIds.forEach((rid) => {
+            if (rid) {
+              removedAdjIdsAll.add(String(rid));
+              deltaBuckets.deletedIds.push(String(rid));
+            }
+          });
+        }
+
+        const finalReqSnap = execOut.decidedRequest || canonicalReq;
+        if (finalReqSnap) deltaBuckets.requests.push(finalReqSnap);
+        decidedResults.push({
+          requestId: targetId,
+          status: finalStatus,
+          adminApproved: finalAdminApproved,
+          branchApproved: finalBranchApproved,
+          request: finalReqSnap
+        });
+
+        if (db && finalReqSnap) {
+          db.query(
+            `UPDATE public.requests
+             SET request_type = COALESCE($1::text, request_type),
+                 status = COALESCE($2::text, status),
+                 payload = COALESCE($3::jsonb, payload),
+                 completed_at = CASE WHEN $2::text IN ('APPROVED', 'REJECTED', 'COMPLETED', 'CANCELLED', 'MODIFIED', 'OVERRIDDEN') THEN NOW() ELSE completed_at END,
+                 updated_at = NOW()
+             WHERE id = ANY($4::text[])`,
+            [finalReqSnap.type ? String(finalReqSnap.type) : null, String(finalStatus).toUpperCase(), JSON.stringify(finalReqSnap), Array.from(idVariations)]
+          ).catch(() => { });
+        }
+      }
+
+      if (decidedResults.length === 0 && rejectedItems.length > 0) {
+        return { rejected: true, statusCode: rejectedItems[0].statusCode || 403, body: { success: false, error: rejectedItems[0].error, rejectedItems } };
+      }
+
+      settings._requestsUpdatedAt = nowIso;
+      settings.updatedAt = nowIso;
+      const touchedSlicesMap = { _requestsUpdatedAt: nowIso };
+      for (const sName of serverTouchedSlices) {
+        if (settings[sName] !== undefined) touchedSlicesMap[sName] = settings[sName];
+      }
+
+      const adjustmentSyncDelta = (deltaBuckets.adjustments.length > 0 || removedAdjIdsAll.size > 0)
+        ? { upserts: deltaBuckets.adjustments, deleteIds: Array.from(removedAdjIdsAll) }
+        : null;
+
+      const saveRes = await saveTargetedSlicesToStorage({
+        db,
+        redis,
+        storageKey: key,
+        existingState: settings,
+        touchedSlicesMap,
+        adjustmentSyncDelta,
+        clientIp: req.ip || 'request-decide-batch',
+        syncLogAction: 'BATCH_DECIDE_REQUEST',
+        invalidatePayrollCache: invalidatePayrollSnapshotCache
+      });
+
+      const updatedSlicesDelta = {};
+      for (const [bKey, bArr] of Object.entries(deltaBuckets)) {
+        if (Array.isArray(bArr) && bArr.length > 0) {
+          if (bKey === 'deletedIds') {
+            updatedSlicesDelta.deletedIds = Array.from(new Set(bArr));
+          } else {
+            const dedup = new Map();
+            bArr.forEach((it) => { if (it && it.id) dedup.set(String(it.id), it); });
+            updatedSlicesDelta[bKey] = Array.from(dedup.values());
+          }
+        }
+      }
+
+      return {
+        rejected: false,
+        newVer: saveRes.version,
+        decidedResults,
+        rejectedItems,
+        updatedSlicesDelta
+      };
+    });
+
+    if (batchOutcome?.rejected) {
+      return res.status(batchOutcome.statusCode || 403).json(batchOutcome.body);
+    }
+
+    if (io) {
+      for (const resItem of batchOutcome.decidedResults) {
+        io.emit('request:updated', {
+          requestId: resItem.requestId,
+          id: resItem.requestId,
+          decision,
+          status: resItem.status,
+          adminApproved: resItem.adminApproved,
+          branchApproved: resItem.branchApproved,
+          request: resItem.request,
+          updatedAt: nowIso,
+          ...(originClientId ? { clientId: originClientId, originClientId } : {}),
+          timestamp: nowIso
+        });
+      }
+      emitTargetedDeltaEvents(io, batchOutcome.updatedSlicesDelta, nowIso, originClientId);
+    }
+
+    if (unifiedIntegrationEngine?.publishEvent) {
+      try {
+        unifiedIntegrationEngine.publishEvent('REQUESTS_BATCH_DECIDED', {
+          count: batchOutcome.decidedResults.length,
+          decision,
+          timestamp: nowIso
+        });
+      } catch { }
+    }
+    if (outboxManager?.enqueueEvent && batchOutcome.decidedResults.length > 0) {
+      outboxManager.enqueueEvent(
+        db,
+        'REQUESTS_BATCH_DECIDED',
+        'REQUEST',
+        batchOutcome.decidedResults.map((r) => r.requestId).join(',').slice(0, 120),
+        { count: batchOutcome.decidedResults.length, decision, timestamp: nowIso }
+      ).catch(() => { });
+    }
+
+    return res.json({
+      success: true,
+      processedCount: batchOutcome.decidedResults.length,
+      rejectedItems: batchOutcome.rejectedItems,
+      results: batchOutcome.decidedResults,
+      updatedSlicesDelta: batchOutcome.updatedSlicesDelta,
+      version: batchOutcome.newVer,
+      updated_at: nowIso
+    });
+  } catch (err) {
+    console.error('[API /requests/decide-batch Error]:', err);
+    return res.status(err?.statusCode || 500).json({ success: false, error: err.message });
   }
 }

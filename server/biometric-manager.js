@@ -14,6 +14,7 @@ if (typeof process !== 'undefined' && process.env) {
 import express from 'express';
 import net from 'net';
 import falconSentinel from './error-sentinel.js';
+import { sendThroughGatewayWithOutbox } from './whatsapp-outbox.js';
 import {
   getEgyptParts,
   getEgyptDate,
@@ -802,6 +803,46 @@ function isBiometricShiftClosed(s) {
   );
 }
 
+export function isEmployeeShiftMatch(shift, possibleEmpKeys = []) {
+  if (!shift || typeof shift !== 'object') return false;
+  return possibleEmpKeys.some(k =>
+    String(shift.employeeId || '') === String(k) ||
+    (shift.employeeCode && String(shift.employeeCode) === String(k))
+  );
+}
+
+export function getShiftStartEpoch(shift) {
+  if (!shift || typeof shift !== 'object') return 0;
+  const rawEp = Number(shift.startEpoch);
+  if (Number.isFinite(rawEp) && rawEp > 0) return rawEp;
+  const d = String(shift.actualPunchDate || shift.date || '').slice(0, 10);
+  const t = String(shift.timeIn || '00:00').slice(0, 5);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return 0;
+  return parseEgyptTimeToEpoch(`${d} ${t}:00`);
+}
+
+export function isSafetyValveAutoClosedShift(shift) {
+  if (!shift || typeof shift !== 'object') return false;
+  if (shift.punchOutSource === 'biometric_device' || shift.punchOutDeviceSerial) return false;
+  if (shift.autoClosedBySafetyValve === true) return true;
+  const label = String(shift.statusLabel || '');
+  const notes = `${String(shift.notes || '')} ${String(shift.note || '')}`;
+  return (
+    label.includes('صمام الأمان') ||
+    notes.includes('أغلقت بواسطة صمام الأمان') ||
+    notes.includes('أغلقت تلقائياً لتجاوز')
+  );
+}
+
+export function stripSafetyValveNote(notesStr) {
+  const cleaned = String(notesStr || '')
+    .replace(/\s*\|?\s*\[أغلقت بواسطة صمام الأمان[^\]]*\]/g, '')
+    .replace(/\s*\|?\s*\[أغلقت تلقائياً لتجاوز[^\]]*\]/g, '')
+    .replace(/^\s*\|\s*/, '')
+    .trim();
+  return cleaned;
+}
+
 /**
  * 🛡️ التحقق مما إذا كانت بصمة حضور خام قد أُغلقت ورديتها فعلاً (عبر الإدارة أو الكشك أو اللمسة الواحدة)
  * لمنع استرداد بصمة منتهية وتحويل دخول اليوم التالي إلى انصراف خاطئ
@@ -904,23 +945,28 @@ export function queueDeviceCommand(serialNumber, cmdString, cmdType = 'USER_UPDA
   if (!serialNumber || !cmdString) return;
   const normalizedCmd = normalizeAdmsCommandText(cmdString);
 
-  // منع تكرار أوامر الفحص (CHECK/PING) في حال وجود أمر فحص سابق معلق لم ينفذ بعد لتفادي إرباك الماكينة
-  if (cmdType === 'PING' || cmdType === 'DEVICE_CHECK' || normalizedCmd.includes(':CHECK')) {
+  // منع تكرار أوامر الفحص (CHECK/PING) أو إعادة التشغيل (REBOOT) في حال وجود أمر سابق معلق لم ينفذ بعد
+  const isDedupedCheck = (cmdType === 'PING' || cmdType === 'DEVICE_CHECK' || normalizedCmd.includes(':CHECK'));
+  const isDedupedReboot = (cmdType === 'REBOOT' || normalizedCmd.endsWith(':REBOOT'));
+  if (isDedupedCheck || isDedupedReboot) {
     if (globalDb) {
+      const sqlFilter = isDedupedReboot
+        ? `(command_type = 'REBOOT' OR command_text LIKE '%:REBOOT')`
+        : `(command_type IN ('PING', 'DEVICE_CHECK') OR command_text LIKE '%:CHECK')`;
       globalDb.query(
         `UPDATE public.biometric_device_commands 
          SET status = 'CANCELLED', acknowledged_at = CURRENT_TIMESTAMP 
-         WHERE device_serial = $1 AND (command_type IN ('PING', 'DEVICE_CHECK') OR command_text LIKE '%:CHECK') AND status = 'PENDING'`,
+         WHERE device_serial = $1 AND ${sqlFilter} AND status = 'PENDING'`,
         [serialNumber]
       ).catch(() => {});
     }
   }
 
-  // 1. إضافة للذاكرة المؤقتة للاستجابة اللحظية مع تصفية الفحوصات المكررة
+  // 1. إضافة للذاكرة المؤقتة للاستجابة اللحظية مع تصفية الأوامر المكررة
   const list = deviceCommandQueues.get(serialNumber) || [];
-  const filteredList = (cmdType === 'PING' || cmdType === 'DEVICE_CHECK' || normalizedCmd.includes(':CHECK'))
+  const filteredList = isDedupedCheck
     ? list.filter(c => !c.includes(':CHECK'))
-    : list;
+    : (isDedupedReboot ? list.filter(c => !c.endsWith(':REBOOT')) : list);
   filteredList.push(normalizedCmd);
   deviceCommandQueues.set(serialNumber, filteredList);
 
@@ -1377,8 +1423,16 @@ export function formatAttendanceAlert(template, vars = {}) {
   return text;
 }
 
+let _biometricOutboxDb = null;
+let _biometricOutboxRedis = null;
+
+export function setBiometricOutboxContext({ db = null, redis = null } = {}) {
+  if (db) _biometricOutboxDb = db;
+  if (redis) _biometricOutboxRedis = redis;
+}
+
 /**
- * دالة إرسال رسالة واتساب مباشرة وموحدة عبر خادم واتساب
+ * دالة إرسال رسالة واتساب مباشرة وموحدة عبر خادم واتساب (مع حفظ تلقائي في Outbox عند الفشل)
  */
 export async function sendWhatsAppMessageDirect(phone, message, options = {}) {
   if (!phone || (!message && !options.pdfHtml && !options.pdfBase64)) return false;
@@ -1389,6 +1443,31 @@ export async function sendWhatsAppMessageDirect(phone, message, options = {}) {
     normalized = '20' + normalized;
   }
   if (normalized.length < 9) return false;
+
+  const targetDb = options.db || _biometricOutboxDb;
+  const targetRedis = options.redis || _biometricOutboxRedis;
+  if (targetDb && !options.skipOutbox) {
+    const out = await sendThroughGatewayWithOutbox({
+      db: targetDb,
+      redis: targetRedis,
+      sessionId: options.sessionId || 'hr_main',
+      strictSession: Boolean(options.strictSession),
+      phone: normalized,
+      recipientName: options.recipientName || null,
+      message: message || '',
+      pdfHtml: options.pdfHtml || null,
+      pdfBase64: options.pdfBase64 || null,
+      fileName: options.fileName || 'document.pdf',
+      requirePdf: Boolean(options.requirePdf),
+      cacheKey: options.cacheKey || null,
+      sourceModule: options.sourceModule || 'biometric',
+      dedupeKey: options.dedupeKey || null,
+      priority: options.priority ?? 5,
+      expiresInHours: options.expiresInHours ?? 12,
+      metadata: options.metadata || {}
+    });
+    return Boolean(out?.success);
+  }
 
   const waUrls = [
     'http://hr-whatsapp-server:3100/send',
@@ -1409,9 +1488,12 @@ export async function sendWhatsAppMessageDirect(phone, message, options = {}) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(options.pdfHtml ? 12000 : 4000)
+        signal: AbortSignal.timeout(options.pdfHtml ? 28000 : 5000)
       });
       if (resp.ok) return true;
+      if (resp.status === 503 || (resp.status >= 400 && resp.status < 500)) {
+        return false;
+      }
     } catch {}
   }
   return false;
@@ -1664,25 +1746,17 @@ export async function sendUniversalAttendanceWhatsAppAlert(punchPayload, state) 
           اسم_الموظف: emp?.name || resolvedEmpName
         });
 
-        for (const waUrl of waUrls) {
-          try {
-            const resp = await fetch(waUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                sessionId: 'hr_main',
-                phone: empPhone,
-                message: empMsg
-              }),
-              signal: AbortSignal.timeout(4000)
-            });
-            if (resp.ok) {
-              console.log(`[Attendance WhatsApp] 📲 تم إرسال إشعار (${action}) بنجاح إلى هاتف الموظف (${emp?.name || templateVars.employee_name} - ${empPhone})`);
-              break;
-            }
-          } catch (e) {
-            console.warn(`[Attendance WA Employee Error (${waUrl})]:`, e.message);
-          }
+        const sentEmp = await sendWhatsAppMessageDirect(empPhone, empMsg, {
+          sessionId: 'hr_main',
+          recipientName: emp?.name || resolvedEmpName,
+          sourceModule: 'attendance_employee',
+          dedupeKey: `att_emp_${punchPayload.employeeId}_${action}_${punchPayload.date || ''}_${punchPayload.time || ''}`,
+          priority: 4,
+          expiresInHours: 8,
+          metadata: { employeeId: punchPayload.employeeId, action, date: punchPayload.date, time: punchPayload.time }
+        });
+        if (sentEmp) {
+          console.log(`[Attendance WhatsApp] 📲 تم إرسال إشعار (${action}) بنجاح إلى هاتف الموظف (${emp?.name || templateVars.employee_name} - ${empPhone})`);
         }
       }
     }
@@ -1709,23 +1783,17 @@ export async function sendUniversalAttendanceWhatsAppAlert(punchPayload, state) 
         if (phone.startsWith('01') && phone.length === 11) phone = '2' + phone;
         else if (phone.startsWith('1') && phone.length === 10) phone = '20' + phone;
 
-        for (const waUrl of waUrls) {
-          try {
-            const resp = await fetch(waUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                sessionId: 'hr_main',
-                phone,
-                message: adminMsg
-              }),
-              signal: AbortSignal.timeout(4000)
-            });
-            if (resp.ok) {
-              console.log(`[Attendance WhatsApp] 📲 تم إرسال إشعار (${action}) بنجاح إلى الإدارة العليا (${phone})`);
-              break;
-            }
-          } catch {}
+        const sentAdmin = await sendWhatsAppMessageDirect(phone, adminMsg, {
+          sessionId: 'hr_main',
+          recipientName: 'الإدارة العليا',
+          sourceModule: 'attendance_admin',
+          dedupeKey: `att_adm_${punchPayload.employeeId || resolvedEmpName}_${action}_${punchPayload.date || ''}_${punchPayload.time || ''}_${phone}`,
+          priority: 4,
+          expiresInHours: 8,
+          metadata: { employeeId: punchPayload.employeeId, action, date: punchPayload.date, time: punchPayload.time }
+        });
+        if (sentAdmin) {
+          console.log(`[Attendance WhatsApp] 📲 تم إرسال إشعار (${action}) بنجاح إلى الإدارة العليا (${phone})`);
         }
       }
     }
@@ -1777,25 +1845,16 @@ export async function sendBreakTimeoutWarningWhatsAppAlert({ employeeId, employe
 🏢 *${companyName}*`;
 
     if (empPhone.length >= 9) {
-      for (const waUrl of waUrls) {
-        try {
-          const resp = await fetch(waUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              sessionId: 'hr_main',
-              phone: empPhone,
-              message: warningMessage
-            }),
-            signal: AbortSignal.timeout(4000)
-          });
-          if (resp.ok) {
-            console.log(`[Break Warning WA] 📲 تم إرسال تنبيه تجاوز 180 دقيقة استراحة بنجاح للموظف (${targetEmpName} - ${empPhone})`);
-            break;
-          }
-        } catch (e) {
-          console.warn(`[Break Warning WA Error (${waUrl})]:`, e.message);
-        }
+      const sentBreak = await sendWhatsAppMessageDirect(empPhone, warningMessage, {
+        sessionId: 'hr_main',
+        recipientName: targetEmpName,
+        sourceModule: 'break_warning',
+        priority: 3,
+        expiresInHours: 4,
+        metadata: { employeeId, branchId, breakStartTime }
+      });
+      if (sentBreak) {
+        console.log(`[Break Warning WA] 📲 تم إرسال تنبيه تجاوز 180 دقيقة استراحة بنجاح للموظف (${targetEmpName} - ${empPhone})`);
       }
     }
   } catch (err) {
@@ -2094,9 +2153,9 @@ export function getEmployeeScheduledDayDetails(empObj, dateStr, stateData, targe
       if (hasDateA !== hasDateB) return hasDateB - hasDateA;
 
       if (targetBIdStr) {
-        const matchA = isTargetBranchMatch(a.branchId) ? 1 : 0;
-        const matchB = isTargetBranchMatch(b.branchId) ? 1 : 0;
-        if (matchA !== matchB) return matchB - matchA;
+        const aDed = !isUnifiedRosterRecord(a) && (isTargetBranchMatch(a.branchId) || String(a.id || '').includes(`_b_${targetBIdStr}`)) ? 2 : (isTargetBranchMatch(a.branchId) ? 1 : 0);
+        const bDed = !isUnifiedRosterRecord(b) && (isTargetBranchMatch(b.branchId) || String(b.id || '').includes(`_b_${targetBIdStr}`)) ? 2 : (isTargetBranchMatch(b.branchId) ? 1 : 0);
+        if (aDed !== bDed) return bDed - aDed;
       }
       const timeA = new Date(a.approvedAt || a.updatedAt || a.createdAt || 0).getTime();
       const timeB = new Date(b.approvedAt || b.updatedAt || b.createdAt || 0).getTime();
@@ -2108,18 +2167,10 @@ export function getEmployeeScheduledDayDetails(empObj, dateStr, stateData, targe
     if (r.schedule) {
       const item = r.schedule[dateStr] || (arDay ? r.schedule[arDay] : null);
       if (item) {
-        if (item.isNoShift || item.type === 'no_shift') {
-          return {
-            isOff: false,
-            isNoShift: true,
-            hasApprovedRoster: true,
-            type: 'no_shift',
-            start: '',
-            end: '',
-            hours: 0,
-            label: 'ليس له وردية'
-          };
-        }
+        const bStates = item.branchStates && typeof item.branchStates === 'object' ? item.branchStates : null;
+        const matchedBState = (targetBIdStr && bStates)
+          ? (bStates[targetBIdStr] || Object.entries(bStates).find(([k, v]) => v && isTargetBranchMatch(v.branchId || k))?.[1] || null)
+          : null;
 
         if (targetBIdStr && Array.isArray(item.shifts) && item.shifts.length > 0) {
           const primaryBStr = String(empObj?.branchesDetails?.[0]?.branchId || empObj?.branchId || '').trim();
@@ -2143,6 +2194,9 @@ export function getEmployeeScheduledDayDetails(empObj, dateStr, stateData, targe
               label: 'وردية مجدولة'
             };
           }
+          if (matchedBState && (matchedBState.isNoShift || matchedBState.type === 'no_shift')) {
+            return { isOff: false, isNoShift: true, isOtherBranchShift: true, hasApprovedRoster: true, type: 'no_shift', start: '', end: '', hours: 0, label: 'ليس له وردية' };
+          }
           return {
             isOff: true,
             isNoShift: false,
@@ -2153,6 +2207,42 @@ export function getEmployeeScheduledDayDetails(empObj, dateStr, stateData, targe
             end: '',
             hours: 0,
             label: item.label || 'مجدول بفرع آخر'
+          };
+        }
+
+        if (matchedBState) {
+          if (matchedBState.isNoShift || matchedBState.type === 'no_shift') {
+            return { isOff: false, isNoShift: true, hasApprovedRoster: true, type: 'no_shift', start: '', end: '', hours: 0, label: 'ليس له وردية' };
+          }
+          if (matchedBState.isOff || matchedBState.type === 'off') {
+            return { isOff: true, isNoShift: false, isRestInTargetBranch: true, hasApprovedRoster: true, type: 'off', start: '', end: '', hours: 0, label: 'راحة أسبوعية' };
+          }
+        }
+
+        if (item.isNoShift || item.type === 'no_shift') {
+          const itemOwnerB = item.branchId || (!isUnifiedRosterRecord(r) ? r.branchId : '');
+          if (targetBIdStr && itemOwnerB && !isTargetBranchMatch(itemOwnerB)) {
+            return {
+              isOff: true,
+              isNoShift: false,
+              isRestInTargetBranch: true,
+              hasApprovedRoster: true,
+              type: 'off',
+              start: '',
+              end: '',
+              hours: 0,
+              label: 'راحة أسبوعية'
+            };
+          }
+          return {
+            isOff: false,
+            isNoShift: true,
+            hasApprovedRoster: true,
+            type: 'no_shift',
+            start: '',
+            end: '',
+            hours: 0,
+            label: 'ليس له وردية'
           };
         }
 
@@ -2273,13 +2363,14 @@ export function resolveOvernightOperationalDate({
   currentActiveShifts = {},
   targetBranchId = null
 }) {
-  const [inHour] = timePart.split(':').map(Number);
+  const [inHour, inMinRaw] = String(timePart || '00:00').split(':').map(Number);
+  const inMin = Number.isFinite(inMinRaw) ? inMinRaw : 0;
   const empId = String(empObj?.id || '');
   const empCode = String(empObj?.code || '');
   const matchEmpKeys = [empId, empCode].filter(Boolean);
 
   const hasPostMidnightShiftInSched = (sched) => {
-    if (!sched || sched.isOff || sched.isNoShift) return false;
+    if (!sched || sched.isOff || sched.isNoShift || sched.isOtherBranchShift) return false;
     if (Array.isArray(sched.shifts) && sched.shifts.some(s => s?.start && Number(String(s.start).split(':')[0]) <= 3)) {
       return true;
     }
@@ -2287,15 +2378,20 @@ export function resolveOvernightOperationalDate({
   };
 
   const hasLateEveningShiftInSched = (sched) => {
-    if (!sched || sched.isOff || sched.isNoShift) return false;
+    if (!sched || sched.isOff || sched.isNoShift || sched.isOtherBranchShift) return false;
     if (Array.isArray(sched.shifts) && sched.shifts.some(s => s?.start && Number(String(s.start).split(':')[0]) >= 18)) {
       return true;
     }
     return Boolean(sched.start && Number(String(sched.start).split(':')[0]) >= 18);
   };
 
-  // 1. الدخول قبل منتصف الليل (20:00 فصاعداً):
-  if (inHour >= 20) {
+  const isSameBranchRef = (s) => {
+    if (!targetBranchId || !s?.branchId) return true;
+    return String(s.branchId).trim() === String(targetBranchId).trim();
+  };
+
+  // 1. الدخول قبل منتصف الليل (18:00 فصاعداً — تشمل الدخول المبكر لوردية الغد 00:00..03:59 بضوابط صارمة):
+  if (inHour >= 18) {
     const nextDate = getNextDateStr(datePart);
     const todaySched = getEmployeeScheduledDayDetails(empObj, datePart, stateData, targetBranchId);
     const tmrwSched = getEmployeeScheduledDayDetails(empObj, nextDate, stateData, targetBranchId);
@@ -2303,10 +2399,11 @@ export function resolveOvernightOperationalDate({
     const hasExistingShiftToday = (currentShifts || []).some(s =>
       matchEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
       s.date === datePart &&
+      isSameBranchRef(s) &&
       parseFloat(s.hours || s.actualWorkedHours || 0) >= 1
     );
 
-    // إذا كان لليوم الحالي نفسه وردية مسائية/ليلية مجدولة (مثلاً 22:00 أو 23:00) ولم يداومها بعد، فالحضور ينسب لليوم الحالي
+    // إذا كان لليوم الحالي نفسه وردية مسائية/ليلية مجدولة (مثلاً 18:00 أو 22:00 أو 23:00) ولم يداومها بعد، فالحضور ينسب لليوم الحالي
     const todayStartsLate = hasLateEveningShiftInSched(todaySched);
     if (todayStartsLate && !hasExistingShiftToday) {
       return {
@@ -2324,14 +2421,20 @@ export function resolveOvernightOperationalDate({
       const tmrwPostMidnightStart = (Array.isArray(tmrwSched.shifts)
         ? tmrwSched.shifts.find(s => s?.start && Number(String(s.start).split(':')[0]) <= 3)?.start
         : tmrwSched.start) || '00:00';
-      const [tmrwH] = String(tmrwPostMidnightStart).split(':').map(Number);
-      if (tmrwH <= 2) {
-        // فحص هل اليوم راحة، أو أن وردية اليوم تم حضورها بالفعل، أو أن موعد الدخول أقرب بكثير لبداية وردية الغد
-        const isTodayOffOrNoSched = !todaySched || todaySched.isOff || todaySched.isNoShift || !todaySched.start;
-        const [todayStartH] = (todaySched?.start || '00:00').split(':').map(Number);
-        const isTodayDaytime = Boolean(todaySched?.start) && todayStartH < 18;
+      const [tmrwH, tmrwMinRaw] = String(tmrwPostMidnightStart).split(':').map(Number);
+      const tmrwMin = Number.isFinite(tmrwMinRaw) ? tmrwMinRaw : 0;
+      const minsBeforeTomorrowStart = (24 * 60 - (inHour * 60 + inMin)) + (tmrwH * 60 + tmrwMin);
 
-        if (isTodayOffOrNoSched || hasExistingShiftToday || isTodayDaytime || inHour === 23) {
+      if (tmrwH <= 3 && minsBeforeTomorrowStart >= 0 && minsBeforeTomorrowStart <= 360) {
+        const isTodayOffOrNoSched = !todaySched || todaySched.isOff || todaySched.isNoShift || todaySched.isOtherBranchShift || !todaySched.start;
+        const [todayStartH] = (todaySched?.start || '00:00').split(':').map(Number);
+        const isTodayDaytime = Boolean(todaySched?.start) && todayStartH < 17;
+
+        const qualifiesForEarlyCarry = inHour >= 20
+          ? (isTodayOffOrNoSched || hasExistingShiftToday || isTodayDaytime || inHour === 23)
+          : (!todayStartsLate && (hasExistingShiftToday || isTodayOffOrNoSched));
+
+        if (qualifiesForEarlyCarry) {
           return {
             operationalDate: nextDate,
             actualPunchDate: datePart,
@@ -2339,7 +2442,7 @@ export function resolveOvernightOperationalDate({
             isEarlyOvernightIn: true,
             isPostMidnightInForYesterday: false,
             scheduledDetails: tmrwSched,
-            reason: `حضور مبكر لوردية الغد المجدولة (${tmrwPostMidnightStart})`
+            reason: `حضور مبكر لوردية الغد المجدولة (${tmrwPostMidnightStart}) — قبل البداية بـ ${minsBeforeTomorrowStart} دقيقة`
           };
         }
       }
@@ -2444,10 +2547,184 @@ export function resolveOvernightOperationalDate({
   };
 }
 
+/**
+ * مصالح الإسناد الذكي عند بصمة الانصراف (Check-Out Operational Date Reconciler):
+ * إذا دخل الموظف مبكراً قبل منتصف الليل (17:00..23:59) يوم D بعد وردية مكتملة في D، ثم بصم الانصراف فجر D+1 (>= 04:00)
+ * وكان جدول D+1 وردية فجرية (00:00..03:59) دون وردية مسجلة بعد في D+1: تُنقل الوردية تشغيلياً إلى D+1 مع حفظ actualPunchDate = D.
+ */
+export function reconcileCheckOutOperationalDateServer({
+  origShift,
+  outDate,
+  outTime,
+  empObj,
+  stateData,
+  currentShifts = [],
+  targetBranchId = null
+}) {
+  if (!origShift || !outDate || !outTime) return { reassigned: false };
+  const origDate = String(origShift.date || '').slice(0, 10);
+  const actualInDate = String(origShift.actualPunchDate || origDate).slice(0, 10);
+  if (!origDate || origShift.isEarlyOvernightIn || actualInDate !== origDate) return { reassigned: false };
+  if (getNextDateStr(origDate) !== String(outDate).slice(0, 10)) return { reassigned: false };
+
+  const inHour = Number(String(origShift.timeIn || '0').split(':')[0]);
+  const outHour = Number(String(outTime || '0').split(':')[0]);
+  if (!Number.isFinite(inHour) || inHour < 17 || !Number.isFinite(outHour) || outHour < 4) {
+    return { reassigned: false };
+  }
+
+  const empId = String(empObj?.id || origShift.employeeId || '');
+  const empCode = String(empObj?.code || origShift.employeeCode || '');
+  const matchKeys = [empId, empCode].filter(Boolean);
+  const matchesEmp = (s) => matchKeys.some((k) => String(s?.employeeId) === String(k) || (s?.employeeCode && String(s.employeeCode) === String(k)));
+  const effBranchId = targetBranchId || origShift.branchId || null;
+  const sameBranch = (s) => (!effBranchId || !s?.branchId || String(s.branchId).trim() === String(effBranchId).trim());
+
+  const hasCompletedSiblingOnOrigDate = (currentShifts || []).some((s) =>
+    s && String(s.id) !== String(origShift.id) &&
+    matchesEmp(s) && sameBranch(s) &&
+    String(s.date || '').slice(0, 10) === origDate &&
+    Boolean(s.timeOut && s.timeOut !== '—' && s.timeOut !== '') &&
+    parseFloat(s.hours || s.actualWorkedHours || 0) >= 2
+  );
+  if (!hasCompletedSiblingOnOrigDate) return { reassigned: false };
+
+  const hasShiftOnOutDate = (currentShifts || []).some((s) =>
+    s && String(s.id) !== String(origShift.id) &&
+    matchesEmp(s) && sameBranch(s) &&
+    String(s.date || '').slice(0, 10) === String(outDate).slice(0, 10)
+  );
+  if (hasShiftOnOutDate) return { reassigned: false };
+
+  const origSched = getEmployeeScheduledDayDetails(empObj, origDate, stateData, effBranchId);
+  const origStartsEvening = Boolean(
+    origSched && !origSched.isOff && !origSched.isNoShift && !origSched.isOtherBranchShift &&
+    origSched.start && Number(String(origSched.start).split(':')[0]) >= 17
+  );
+  if (origStartsEvening) return { reassigned: false };
+
+  const outSched = getEmployeeScheduledDayDetails(empObj, outDate, stateData, effBranchId);
+  const outHasPostMidnight = Boolean(
+    outSched && !outSched.isOff && !outSched.isNoShift && !outSched.isOtherBranchShift &&
+    (
+      (Array.isArray(outSched.shifts) && outSched.shifts.some((sh) => sh?.start && Number(String(sh.start).split(':')[0]) <= 3)) ||
+      (outSched.start && Number(String(outSched.start).split(':')[0]) <= 3)
+    )
+  );
+  if (!outHasPostMidnight) return { reassigned: false };
+
+  return {
+    reassigned: true,
+    effectiveDate: String(outDate).slice(0, 10),
+    actualPunchDate: origDate,
+    autoReconciledToNextDay: true,
+    scheduledDetails: outSched,
+    reason: `تم ترحيل الوردية الليلية المبكرة تلقائياً عند الانصراف فجر ${outDate} (${outTime}) لمطابقة جدول (${outSched.start || '00:00'}) بعد إغلاق وردية سابقة في ${origDate}`
+  };
+}
+
+/**
+ * حارس تعدد الورديات في نفس اليوم وكشف الفجوات الشاذة (< 3 ساعات أو مجموع > 16 ساعة بنفس الفرع)
+ */
+export function evaluateSameDayShiftAnomalies({
+  shiftRecord,
+  currentShifts = [],
+  empObj,
+  branchId = null,
+  targetDate = '',
+  notifications = null,
+  nowIso = new Date().toISOString()
+}) {
+  if (!shiftRecord || !targetDate) return { hasMultiple: false, anomaly: null };
+  const dateKey = String(targetDate).slice(0, 10);
+  const effBranchId = branchId || shiftRecord.branchId || null;
+  const empId = String(empObj?.id || shiftRecord.employeeId || '');
+  const empCode = String(empObj?.code || shiftRecord.employeeCode || '');
+  const matchKeys = [empId, empCode].filter(Boolean);
+
+  const siblings = (currentShifts || []).filter((s) => {
+    if (!s || String(s.id) === String(shiftRecord.id) || s.status === 'cancelled' || s.isCancelled) return false;
+    const empMatch = matchKeys.some((k) => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k)));
+    if (!empMatch || String(s.date || '').slice(0, 10) !== dateKey) return false;
+    return !effBranchId || !s.branchId || String(s.branchId).trim() === String(effBranchId).trim();
+  });
+
+  if (siblings.length === 0) return { hasMultiple: false, anomaly: null };
+
+  shiftRecord.hasMultipleSameBranchShiftsOnDate = true;
+  const allSameDay = [...siblings, shiftRecord].sort((a, b) => String(a.timeIn || '').localeCompare(String(b.timeIn || '')));
+
+  let minGapHours = null;
+  for (let i = 1; i < allSameDay.length; i++) {
+    const prev = allSameDay[i - 1];
+    const curr = allSameDay[i];
+    if (prev?.timeOut && prev.timeOut !== '—' && prev.timeOut !== '' && curr?.timeIn) {
+      const prevOutDate = prev.timeOutDate || (prev.timeOut <= prev.timeIn ? getNextDateStr(prev.date || dateKey) : (prev.date || dateKey));
+      const currInDate = curr.actualPunchDate || curr.date || dateKey;
+      const gapMins = calculatePunchMinutesDiff(prevOutDate, prev.timeOut, currInDate, curr.timeIn);
+      if (Number.isFinite(gapMins)) {
+        const gH = Math.round((gapMins / 60) * 100) / 100;
+        if (minGapHours === null || gH < minGapHours) minGapHours = gH;
+      }
+    }
+  }
+
+  const combinedHours = Math.round(
+    allSameDay.reduce((sum, s) => sum + (parseFloat(s.hours || s.actualWorkedHours || 0) || 0), 0) * 100
+  ) / 100;
+
+  if (minGapHours !== null) shiftRecord.sameDayShiftGapHours = minGapHours;
+  shiftRecord.sameDayCombinedHours = combinedHours;
+
+  const isShortGap = minGapHours !== null && minGapHours < 3 && !shiftRecord.isCoverageShift && !shiftRecord.isSecondment;
+  const isExcessiveHours = combinedHours > 16;
+  if (!isShortGap && !isExcessiveHours) {
+    return { hasMultiple: true, anomaly: null, gapHours: minGapHours, combinedHours };
+  }
+
+  const anomaly = {
+    count: allSameDay.length,
+    gapHours: minGapHours,
+    combinedHours,
+    isShortGap,
+    isExcessiveHours
+  };
+  shiftRecord.multiShiftAnomaly = anomaly;
+
+  if (Array.isArray(notifications)) {
+    const notifId = `multishift_anomaly_${empId || empCode}_${dateKey}_${shiftRecord.id}`;
+    if (!notifications.some((n) => n && String(n.id) === notifId)) {
+      const empName = empObj?.name || shiftRecord.employeeName || 'الموظف';
+      const branchLabel = shiftRecord.branchName || effBranchId || 'الفرع';
+      const reasons = [];
+      if (isShortGap) reasons.push(`فاصل زمني قصير (${minGapHours} س أقل من 3 ساعات دون انتداب/تغطية)`);
+      if (isExcessiveHours) reasons.push(`إجمالي ساعات مجمّع ${combinedHours} س يتجاوز 16 ساعة`);
+      notifications.unshift({
+        id: notifId,
+        type: 'multi_shift_anomaly',
+        severity: 'warning',
+        employeeId: empId,
+        employeeCode: empCode,
+        employeeName: empName,
+        branchId: effBranchId,
+        date: dateKey,
+        shiftId: shiftRecord.id,
+        title: `⚠️ تنبيه تعدد ورديات في نفس اليوم — ${empName}`,
+        message: `تم تسجيل ${allSameDay.length} ورديات في نفس الفرع (${branchLabel}) بتاريخ ${dateKey}: ${reasons.join(' و ')}. يُرجى المراجعة من سجل البصمات.`,
+        read: false,
+        createdAt: nowIso
+      });
+    }
+  }
+
+  return { hasMultiple: true, anomaly, gapHours: minGapHours, combinedHours };
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // 🚀 تسجيل مسارات ADMS ومسارات الواجهة البرمجية (Routes Registration)
 // ══════════════════════════════════════════════════════════════════════════════
 export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStorage, saveSettingsToStorage, internalRecordPunch, options = {}) {
+  setBiometricOutboxContext({ db, redis });
   const STORAGE_KEY = 'pharmacy-tracker-data';
   const dispatchRequestWhatsAppAlertFn = options?.dispatchRequestWhatsAppAlert || null;
 
@@ -2657,6 +2934,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
         let shiftsList = [...(state?.shifts || [])];
         const employeesList = Array.isArray(state?.employees) ? state.employees : [];
         const sweptEmpIds = new Set();
+        const sweptShiftIds = new Set();
         const todayStr = getEgyptDate();
         const nowTimeStr = getEgyptTime();
 
@@ -2755,21 +3033,28 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             }
 
             if (shiftIdx >= 0) {
-              shiftsList[shiftIdx] = {
-                ...shiftsList[shiftIdx],
-                timeOut: (shiftsList[shiftIdx].timeOut && shiftsList[shiftIdx].timeOut !== '—' && shiftsList[shiftIdx].timeOut !== 'قيد العمل الآن')
-                  ? shiftsList[shiftIdx].timeOut
-                  : (finalOutTime || '—'),
-                timeOutDate: finalOutDate,
-                hours: (shiftsList[shiftIdx].hours && shiftsList[shiftIdx].hours > 0) ? shiftsList[shiftIdx].hours : finalHours,
-                actualWorkedHours: (shiftsList[shiftIdx].actualWorkedHours && shiftsList[shiftIdx].actualWorkedHours > 0) ? shiftsList[shiftIdx].actualWorkedHours : finalHours,
-                netHours: (shiftsList[shiftIdx].netHours && shiftsList[shiftIdx].netHours > 0) ? shiftsList[shiftIdx].netHours : finalHours,
-                regularHours: (shiftsList[shiftIdx].regularHours && shiftsList[shiftIdx].regularHours > 0) ? shiftsList[shiftIdx].regularHours : finalHours,
-                isLiveActive: false,
-                status: 'completed',
-                statusLabel: 'حضور مكتمل (صمام الأمان - 20 ساعة)',
-                notes: ((shiftsList[shiftIdx].notes || '') + ` [أغلقت بواسطة صمام الأمان لتجاوز ${maxSafetyHours} ساعة بدون انصراف - نهاية الجدول: ${finalOutTime}]`).trim()
-              };
+              const matchedShiftId = String(shiftsList[shiftIdx].id || targetShiftId || `idx_${shiftIdx}`);
+              if (!sweptShiftIds.has(matchedShiftId)) {
+                sweptShiftIds.add(matchedShiftId);
+                const baseNotes = stripSafetyValveNote(shiftsList[shiftIdx].notes);
+                const valveNote = `[أغلقت بواسطة صمام الأمان لتجاوز ${maxSafetyHours} ساعة بدون انصراف - نهاية الجدول: ${finalOutTime}]`;
+                shiftsList[shiftIdx] = {
+                  ...shiftsList[shiftIdx],
+                  timeOut: (shiftsList[shiftIdx].timeOut && shiftsList[shiftIdx].timeOut !== '—' && shiftsList[shiftIdx].timeOut !== 'قيد العمل الآن')
+                    ? shiftsList[shiftIdx].timeOut
+                    : (finalOutTime || '—'),
+                  timeOutDate: finalOutDate,
+                  hours: (shiftsList[shiftIdx].hours && shiftsList[shiftIdx].hours > 0) ? shiftsList[shiftIdx].hours : finalHours,
+                  actualWorkedHours: (shiftsList[shiftIdx].actualWorkedHours && shiftsList[shiftIdx].actualWorkedHours > 0) ? shiftsList[shiftIdx].actualWorkedHours : finalHours,
+                  netHours: (shiftsList[shiftIdx].netHours && shiftsList[shiftIdx].netHours > 0) ? shiftsList[shiftIdx].netHours : finalHours,
+                  regularHours: (shiftsList[shiftIdx].regularHours && shiftsList[shiftIdx].regularHours > 0) ? shiftsList[shiftIdx].regularHours : finalHours,
+                  isLiveActive: false,
+                  autoClosedBySafetyValve: true,
+                  status: 'completed',
+                  statusLabel: 'حضور مكتمل (صمام الأمان - 20 ساعة)',
+                  notes: baseNotes ? `${baseNotes} ${valveNote}` : valveNote
+                };
+              }
             }
 
             delete activeShiftsMap[empKey];
@@ -2898,6 +3183,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       console.warn('[Biometric Watchdog Error]:', err.message);
     }
   }, 60000);
+  if (typeof watchdogInterval?.unref === 'function') watchdogInterval.unref();
 
   // ذاكرة مؤقتة لتتبع آخر كتابة في قاعدة البيانات لكل جهاز لتقليل استهلاك موارد DB
   const deviceLastDbWrite = new Map();
@@ -2914,19 +3200,45 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const existingRes = await db.query('SELECT * FROM public.biometric_devices WHERE serial_number = $1', [sn]);
       if (existingRes.rows && existingRes.rows.length > 0) {
         const oldDevice = existingRes.rows[0];
+        const oldInfo = (oldDevice.device_info && typeof oldDevice.device_info === 'object') ? oldDevice.device_info : {};
+        const lastHwMs = oldInfo.lastHardwareHeartbeat ? new Date(oldInfo.lastHardwareHeartbeat).getTime() : 0;
+        const isHwPoll = Boolean(options.isHardwarePoll);
+
+        // 🛡️ منع الطلبات المجردة (مثل نسخ الحارس القديمة على الكمبيوتر) من تلويث IP الماكينة أو إخفاء انقطاعها
+        if (!isHwPoll && (lastHwMs === 0 || (nowMs - lastHwMs) > 60000 || (oldInfo.lastHardwareIp && clientIp && oldInfo.lastHardwareIp !== clientIp))) {
+          return { ...oldDevice, _ignoredProxyHeartbeat: true };
+        }
+
         const wasOffline = alertedOfflineDevices.has(sn) || oldDevice.status === 'OFFLINE';
 
         // نحدث قاعدة البيانات فوراً إذا كان الجهاز سابقاً OFFLINE أو مرت 20 ثانية منذ آخر كتابة أو طُلب ذلك قسراً
-        const shouldWriteDb = wasOffline || (nowMs - lastDbWrite >= 20000) || options.forceDb;
+        const shouldWriteDb = wasOffline || (nowMs - lastDbWrite >= 20000) || options.forceDb || (isHwPoll && (nowMs - lastHwMs >= 20000));
 
         if (shouldWriteDb) {
           deviceLastDbWrite.set(sn, nowMs);
-          await db.query(
-            `UPDATE public.biometric_devices 
-             SET status = 'ONLINE', last_heartbeat = $1, ip_address = COALESCE($2, ip_address), updated_at = $1 
-             WHERE serial_number = $3`,
-            [nowIso, clientIp, sn]
-          );
+          if (isHwPoll) {
+            const hwPatch = JSON.stringify({
+              lastHardwareHeartbeat: nowIso,
+              lastHardwareIp: clientIp || oldInfo.lastHardwareIp || null
+            });
+            await db.query(
+              `UPDATE public.biometric_devices 
+               SET status = 'ONLINE',
+                   last_heartbeat = $1,
+                   ip_address = COALESCE($2, ip_address),
+                   device_info = COALESCE(device_info, '{}'::jsonb) || $4::jsonb,
+                   updated_at = $1 
+               WHERE serial_number = $3`,
+              [nowIso, clientIp, sn, hwPatch]
+            );
+          } else {
+            await db.query(
+              `UPDATE public.biometric_devices 
+               SET status = 'ONLINE', last_heartbeat = $1, ip_address = COALESCE($2, ip_address), updated_at = $1 
+               WHERE serial_number = $3`,
+              [nowIso, clientIp, sn]
+            );
+          }
         }
 
         // بث فوري للحالة الحية عبر Socket.io لشاشات الإدارة والمراقبة
@@ -3502,22 +3814,26 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   const handleAdmsGetCData = async (req, res) => {
     try {
       const sn = (req.query.SN || req.query.sn || '').trim();
-      const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '127.0.0.1';
+      const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1';
       const pushver = req.query.pushver || '2.0.33';
+      const ua = String(req.headers['user-agent'] || '').toLowerCase();
+      const isHardwarePoll = ua.includes('iclock') || Boolean(req.query.options || req.query.pushver || req.query.language);
 
       if (!sn) {
         return res.status(400).send('ERROR: Missing SN');
       }
 
-      const devObj = await updateDeviceHeartbeat(sn, clientIp, { firmware: req.query.version });
+      const devObj = await updateDeviceHeartbeat(sn, clientIp, { firmware: req.query.version, isHardwarePoll });
 
-      // بث حالة الجهاز اللحظية لشاشات الإدارة والكشك
-      io.emit('biometric:device_status', {
-        serialNumber: sn,
-        status: 'ONLINE',
-        lastHeartbeat: new Date().toISOString(),
-        clientIp
-      });
+      // بث حالة الجهاز اللحظية لشاشات الإدارة والكشك (ما لم يتم تجاهل نبض وسيط قديم)
+      if (!devObj?._ignoredProxyHeartbeat) {
+        io.emit('biometric:device_status', {
+          serialNumber: sn,
+          status: 'ONLINE',
+          lastHeartbeat: new Date().toISOString(),
+          clientIp
+        });
+      }
 
       // رد المعايير القياسي الخاص بـ ZKTeco ADMS Firmware مع تتبع الـ Stamps الفعلي للجهاز
       const needsFullSync = deviceSyncStampRequests.get(sn);
@@ -3554,6 +3870,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       ].join('\r\n');
 
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Connection', 'close');
       return res.status(200).send(responseConfig);
     } catch (err) {
@@ -3839,12 +4156,30 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const sn = (req.query.SN || req.query.sn || '').trim();
       const table = (req.query.table || req.query.Table || 'ATTLOG').toUpperCase();
       const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1';
+      const isBridgeSync = String(req.headers['x-sentinel-bridge'] || req.query.bridge || '') === '1';
 
       if (!sn) {
         return res.status(400).send('ERROR: Missing SN');
       }
 
-      const devObj = await updateDeviceHeartbeat(sn, clientIp);
+      let devObj = null;
+      if (isBridgeSync) {
+        const bridgePatch = JSON.stringify({
+          lastBridgeSyncAt: new Date().toISOString(),
+          lastBridgeIp: clientIp
+        });
+        const bRes = await db.query(
+          `UPDATE public.biometric_devices
+           SET device_info = COALESCE(device_info, '{}'::jsonb) || $2::jsonb,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE serial_number = $1
+           RETURNING *`,
+          [sn, bridgePatch]
+        ).catch(() => null);
+        devObj = bRes?.rows?.[0] || null;
+      } else {
+        devObj = await updateDeviceHeartbeat(sn, clientIp, { isHardwarePoll: true });
+      }
 
       // تحديث طوابع الماكينة الفعلية (Stamp / OpStamp / PhotoStamp) لضمان عدم ضياع حركات أو تكرارها
       const qStamp = req.query.Stamp || req.query.stamp;
@@ -4351,37 +4686,61 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           matchedEmpObj?.id ? String(matchedEmpObj.id) : null
         ].filter(Boolean);
 
-        let activeShiftKey = possibleEmpKeys.find(k => currentActiveShifts[k]);
-        let activeShift = activeShiftKey ? currentActiveShifts[activeShiftKey] : null;
+        // 🛡️ الحدود الزمنية الموحدة (Anti-Bounce & Safety Valve)
+        const minCheckoutMins = parseFloat(alertConfig.minCheckoutMinutes) || 2;
+        const maxShiftHours = Math.max(20, parseFloat(alertConfig.shiftMaxHoursSafetyValve) || 20);
 
-        // فحص الورديات المفتوحة في currentShifts كصمام أمان ثانٍ
-        const openShiftIdx = currentShifts.findIndex(s =>
-          possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
-          (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive)
+        const activeShiftKey = possibleEmpKeys.find(k => currentActiveShifts[k]);
+        const activeShiftRaw = activeShiftKey ? currentActiveShifts[activeShiftKey] : null;
+        const activeShiftStartEp = activeShiftRaw ? getShiftStartEpoch(activeShiftRaw) : 0;
+        // 🛡️ حماية البصمات الاسترجاعية المتأخرة (الجسر/الأوفلاين): إذا كانت هناك وردية نشطة بدأت *بعد* وقت البصمة الحالية،
+        // فلا يجوز إقران هذه البصمة المبكرة بتلك الوردية اللاحقة أو اعتبارها CONFIRMED بفارق سالب!
+        const activeShiftIsNewer = Boolean(activeShiftRaw && activeShiftStartEp > safePunchEpoch + 60 * 1000);
+        let activeShift = activeShiftIsNewer ? null : activeShiftRaw;
+
+        const hasLaterShiftInSystem = activeShiftIsNewer || currentShifts.some(s =>
+          isEmployeeShiftMatch(s, possibleEmpKeys) &&
+          getShiftStartEpoch(s) > safePunchEpoch + 60 * 1000
         );
+
+        // فحص الورديات المفتوحة في currentShifts (التي بدأت قبل أو عند وقت البصمة فقط) كصمام أمان ثانٍ
+        const openShiftCandidates = currentShifts
+          .map((s, idx) => ({ s, idx, startEp: getShiftStartEpoch(s) }))
+          .filter(({ s, startEp }) =>
+            isEmployeeShiftMatch(s, possibleEmpKeys) &&
+            (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.timeOut === 'قيد العمل الآن' || s.isLiveActive) &&
+            (startEp <= 0 || startEp <= safePunchEpoch + 60 * 1000)
+          )
+          .sort((a, b) => b.startEp - a.startEp);
+        const openShiftIdx = openShiftCandidates.length > 0 ? openShiftCandidates[0].idx : -1;
         const openShift = openShiftIdx >= 0 ? currentShifts[openShiftIdx] : null;
 
         let actionType = 'check_in';
         let isOvernightCheckOut = false;
         let effectiveActive = activeShift || openShift;
 
-        // 🛡️ صمام الأمان الذكي الاستباقي (Intelligent Departure & Break Reconciliation):
+        // 🛡️ صمام الأمان الذكي الاستباقي (Intelligent Departure, Break & Safety-Valve Reconciliation):
         // إذا لم تكن هناك وردية مفتوحة حالياً، نفحص ما إذا كان للموظف وردية مسجلة في نفس اليوم أو الأمس (للورديات الليلية والعابرة لمنتصف الليل)
-        // تم إغلاقها بالخطأ (مثلاً عند وقت بدء الاستراحة breakStartTime أو انصراف غير مقصود بالصورة)،
+        // أُغلقت تلقائياً بصمام الأمان (20 ساعة) أو مبكراً بالخطأ (وقت الاستراحة / الصورة) قبل وصول بصمة الخروج المتأخرة عبر الجسر،
         // بينما هذه البصمة على جهاز البصمة هي الانصراف الحقيقي الطبيعي للوردية (Check-Out)!
         if (!effectiveActive) {
           const yesterdayDateStr = getPreviousDateStr(datePart);
-          const sameDayShiftIdx = currentShifts.findIndex(s =>
-            possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
-            (s.date === datePart || s.date === yesterdayDateStr || s.actualPunchDate === yesterdayDateStr) &&
-            s.timeIn && s.timeIn !== ''
-          );
+          const candMatches = currentShifts
+            .map((s, idx) => ({ s, idx, startEp: getShiftStartEpoch(s) }))
+            .filter(({ s, startEp }) =>
+              isEmployeeShiftMatch(s, possibleEmpKeys) &&
+              (s.date === datePart || s.date === yesterdayDateStr || s.actualPunchDate === yesterdayDateStr || s.actualPunchDate === datePart) &&
+              s.timeIn && s.timeIn !== '' &&
+              startEp > 0 &&
+              startEp <= safePunchEpoch - 60 * 1000
+            )
+            .sort((a, b) => b.startEp - a.startEp);
 
-          if (sameDayShiftIdx >= 0) {
-            const candShift = currentShifts[sameDayShiftIdx];
+          for (const { idx: candIdx, s: candShift } of candMatches) {
             const candDate = candShift.actualPunchDate || candShift.date || datePart;
             const candInTime = (candShift.timeIn || '09:00').slice(0, 5);
             const minsSinceIn = calculatePunchMinutesDiff(candDate, candInTime, datePart, timePart);
+            if (minsSinceIn < minCheckoutMins) continue;
 
             // هل الوردية أغلقت في وقت بدء الاستراحة تحديداً؟
             const closedAtBreakStart = Boolean(
@@ -4406,13 +4765,35 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               (candShift.note && candShift.note.includes('انصراف بالصورة') && minsSinceIn >= 240)
             );
 
-            if (isPrematureClosing && minsSinceIn >= 60 && minsSinceIn <= 20 * 60) {
-              console.log(`[Biometric Resolver] 🛡️ صمام التسوية الذكي: تم رصد انصراف فعلي للموظف ${matchedEmpName} (${timePart}) لوردية تم إغلاقها مبكراً بالخطأ في ${candShift.timeOut} - يتم تصحيحها وتسجيل الانصراف الحقيقي.`);
-              effectiveActive = candShift;
-              // نعيد فتح الوردية حتى تُغلق نظامياً كانصراف في المسار الطبيعي
-              currentShifts[sameDayShiftIdx].timeOut = '';
-              currentShifts[sameDayShiftIdx].isLiveActive = true;
-              currentShifts[sameDayShiftIdx].status = 'active';
+            const isSafetyValveClosed = Boolean(
+              isSafetyValveAutoClosedShift(candShift) &&
+              minsSinceIn >= minCheckoutMins &&
+              minsSinceIn < maxShiftHours * 60
+            );
+
+            if ((isPrematureClosing && minsSinceIn >= 60 && minsSinceIn <= maxShiftHours * 60) || isSafetyValveClosed) {
+              console.log(`[Biometric Resolver] 🛡️ صمام التسوية الذكي (${isSafetyValveClosed ? 'استرداد بعد صمام الأمان' : 'إغلاق مبكر'}): تم رصد انصراف فعلي للموظف ${matchedEmpName} (${datePart} ${timePart}) للوردية (${candShift.id}: ${candShift.timeIn}→${candShift.timeOut}) - يتم إعادة فتحها وتسجيل الانصراف الحقيقي.`);
+              const cleanedNotes = isSafetyValveClosed ? stripSafetyValveNote(candShift.notes || candShift.note) : (candShift.notes || '');
+              currentShifts[candIdx] = {
+                ...candShift,
+                timeOut: '',
+                timeOutDate: undefined,
+                ...(isSafetyValveClosed ? {
+                  hours: 0,
+                  actualWorkedHours: 0,
+                  netHours: 0,
+                  regularHours: 0,
+                  overtimeHours: 0,
+                  autoClosedBySafetyValve: false,
+                  statusLabel: 'حضور حي',
+                  notes: cleanedNotes,
+                  note: cleanedNotes
+                } : {}),
+                isLiveActive: !hasLaterShiftInSystem,
+                status: 'active'
+              };
+              effectiveActive = currentShifts[candIdx];
+              break;
             }
           }
         }
@@ -4489,20 +4870,13 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
           // ⚡ حساب الفارق الزمني الحقيقي بالدقائق بين بصمة الدخول والبصمة الحالية بدقة تامة
           let shiftDurationMins = 0;
-          if (shiftStartEpoch && safePunchEpoch && safePunchEpoch >= shiftStartEpoch) {
+          if (shiftStartEpoch && safePunchEpoch) {
             shiftDurationMins = Math.round((safePunchEpoch - shiftStartEpoch) / 60000);
           } else {
             shiftDurationMins = calculatePunchMinutesDiff(shiftStartDate, shiftStartTime, datePart, timePart);
           }
           const shiftDurationHours = shiftDurationMins / 60;
           const isDifferentDate = shiftStartDate !== datePart;
-
-          // 🛡️ الحد الأدنى لمنع البصمة المزدوجة السريعة العرضية (Anti-Bounce: دقيقتين)
-          const minCheckoutMins = parseFloat(alertConfig.minCheckoutMinutes) || 2;
-
-          // 🛡️ صمام الأمان للورديات المتروكة التي لم يغلقها الموظف إطلاقاً (20 ساعة كاملة)
-          // لا يتم إنهاء الوردية حتى بعد منتصف الليل إلا ببصمة الخروج الخاصة به؛ فقط إذا مرت 20 ساعة كاملة
-          const maxShiftHours = Math.max(20, parseFloat(alertConfig.shiftMaxHoursSafetyValve) || 20);
 
           // 1. إذا تجاوزت الوردية 20 ساعة كاملة دون أي انصراف: تغلق الوردية السابقة وتبدأ وردية حضور جديدة
           if (shiftDurationHours >= maxShiftHours) {
@@ -4529,6 +4903,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               const isCrossingMidnight = finalOutTime <= shiftStartTime;
               const finalOutDate = isCrossingMidnight ? getNextDateStr(shiftStartDate) : shiftStartDate;
 
+              const cleanBaseNotes = stripSafetyValveNote(currentShifts[openShiftIdx].notes);
+              const valveNote = `[أغلقت تلقائياً لتجاوز ${maxShiftHours} ساعة بدون تسجيل انصراف - نهاية الجدول: ${finalOutTime}]`;
               currentShifts[openShiftIdx] = {
                 ...currentShifts[openShiftIdx],
                 timeOut: (currentShifts[openShiftIdx].timeOut && currentShifts[openShiftIdx].timeOut !== '—' && currentShifts[openShiftIdx].timeOut !== 'قيد العمل الآن')
@@ -4540,20 +4916,24 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
                 netHours: currentShifts[openShiftIdx].netHours || finalHours,
                 regularHours: currentShifts[openShiftIdx].regularHours || finalHours,
                 isLiveActive: false,
+                autoClosedBySafetyValve: true,
                 status: 'completed',
                 statusLabel: 'حضور مكتمل (صمام الأمان - 24 ساعة)',
-                notes: ((currentShifts[openShiftIdx].notes || '') + ` [أغلقت تلقائياً لتجاوز ${maxShiftHours} ساعة بدون تسجيل انصراف - نهاية الجدول: ${finalOutTime}]`).trim()
+                notes: cleanBaseNotes ? `${cleanBaseNotes} ${valveNote}` : valveNote
               };
             }
             possibleEmpKeys.forEach(k => {
-              delete currentActiveShifts[k];
-              endedEmpIds.add(String(k));
+              const act = currentActiveShifts[k];
+              if (act && getShiftStartEpoch(act) <= safePunchEpoch + 60 * 1000) {
+                delete currentActiveShifts[k];
+                endedEmpIds.add(String(k));
+              }
             });
             activeShift = null;
             actionType = 'check_in';
           }
-          // 2. منع النقر المزدوج المتكرر السريع في أقل من دقيقتين (Anti-Bounce Protection)
-          else if (shiftDurationMins < minCheckoutMins && rawState !== 1) {
+          // 2. منع النقر المزدوج المتكرر السريع في أقل من دقيقتين (Anti-Bounce Protection - للفارق الموجب فقط!)
+          else if (shiftDurationMins >= 0 && shiftDurationMins < minCheckoutMins && rawState !== 1) {
             console.log(`[Biometric Resolver] 🔄 بصمة تأكيد حضور مكررة للموظف ${matchedEmpName} بعد مرور ${Math.round(shiftDurationMins)} دقيقة فقط (أقل من ${minCheckoutMins} دقيقة) - يتم تسجيلها كتأكيد حضور دون تغيير حالة الوردية.`);
             await db.query(
               `INSERT INTO public.biometric_raw_punches 
@@ -4563,6 +4943,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             );
             processedCount++;
             continue;
+          }
+          // حماية إضافية: إذا كان الفارق سالباً لأي سبب، لا يعامل كـ CONFIRMED ولا يغلق وردية لاحقة
+          else if (shiftDurationMins < 0) {
+            actionType = 'check_in';
           }
           // 3. 🌟 قاعدة صارمة وموحدة: بصمة جهاز البصمة الأولى حضور والثانية انصراف دائماً
           // (بدء وانتهاء الاستراحة محصور حصرياً في كشك البصمة الإلكتروني فقط)
@@ -4601,19 +4985,20 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           console.log(`[Biometric Resolver] 🕒 تعيين اليوم التشغيلي للموظف ${matchedEmpName}: تاريخ البصمة=${datePart} ${timePart} ➔ تاريخ الوردية=${operationalShiftDate} [${overnightRes.reason}]`);
 
           // 🛡️ درع فحص ومنع تكرار الورديات والتقاط الوردية المفتوحة (Deduplication & Open Shift Shield)
+          // لا نربط بصمة استرجاعية مبكرة بوردية بدأت *بعدها* (safePunchEpoch + 5 د)
           const yesterdayDateStr = getPreviousDateStr(datePart);
           let existingSameDayIdx = currentShifts.findIndex(s =>
-            possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k))) &&
+            isEmployeeShiftMatch(s, possibleEmpKeys) &&
             (!s.timeOut || s.timeOut === '' || s.timeOut === '—' || s.isLiveActive) &&
-            (s.date === operationalShiftDate || s.date === datePart || s.date === yesterdayDateStr || s.actualPunchDate === datePart || s.actualPunchDate === yesterdayDateStr)
+            (s.date === operationalShiftDate || s.date === datePart || s.date === yesterdayDateStr || s.actualPunchDate === datePart || s.actualPunchDate === yesterdayDateStr) &&
+            (getShiftStartEpoch(s) <= 0 || getShiftStartEpoch(s) <= safePunchEpoch + 5 * 60 * 1000)
           );
 
           if (existingSameDayIdx < 0) {
             let bestClosedIdx = -1;
             let bestClosedRank = -Infinity;
             currentShifts.forEach((s, idx) => {
-              const matchesEmp = possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k)));
-              if (!matchesEmp) return;
+              if (!isEmployeeShiftMatch(s, possibleEmpKeys)) return;
               if (s.date !== operationalShiftDate && s.date !== datePart) return;
               const sameBranch = (
                 !effectiveShiftBranchId || !s.branchId ||
@@ -4621,7 +5006,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
                 (s.branchName && effectiveBranchName && s.branchName.trim() === effectiveBranchName.trim())
               );
               if (!sameBranch) return;
-              const sEpoch = Number(s.startEpoch) || parseEgyptTimeToEpoch(`${s.actualPunchDate || s.date} ${(s.timeIn || '00:00').slice(0, 5)}:00`);
+              const sEpoch = getShiftStartEpoch(s);
+              if (sEpoch > safePunchEpoch + 5 * 60 * 1000) return;
               if (sEpoch >= bestClosedRank) {
                 bestClosedRank = sEpoch;
                 bestClosedIdx = idx;
@@ -4629,6 +5015,16 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             });
             existingSameDayIdx = bestClosedIdx;
           }
+
+          const hasSameDayAnyShift = currentShifts.some(s =>
+            isEmployeeShiftMatch(s, possibleEmpKeys) &&
+            s.date === operationalShiftDate
+          );
+          const hasSameBranchSameDayShift = currentShifts.some(s =>
+            isEmployeeShiftMatch(s, possibleEmpKeys) &&
+            s.date === operationalShiftDate &&
+            (!effectiveShiftBranchId || !s.branchId || String(s.branchId).trim() === String(effectiveShiftBranchId).trim())
+          );
 
           // 🛡️ توليد معرف جديد فريد دائماً لعدم مسح أو استبدال أي وردية سابقة
           const newShiftId = `shift_${matchedEmpId}_${punchEpoch}`;
@@ -4675,7 +5071,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             is_secondment_punch: isSecondmentPunch,
             secondmentId: matchedSec?.id || null,
             secondmentNotes: secondmentPunchNote,
-            isLiveActive: true,
+            isLiveActive: !hasLaterShiftInSystem,
             status: 'active',
             statusLabel: isOvernight ? 'حضور حي 🌙 (وردية عابرة لمنتصف الليل)' : 'حضور حي',
             punchSource: 'biometric_device',
@@ -4718,6 +5114,11 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             biometricDeviceName: devObj?.device_name || 'ZKTeco MB20'
           };
 
+          const setActiveShiftsIfNoLater = () => {
+            if (hasLaterShiftInSystem) return;
+            possibleEmpKeys.forEach(k => { currentActiveShifts[k] = activePayload; });
+          };
+
           if (existingSameDayIdx >= 0) {
             const existingSameDay = currentShifts[existingSameDayIdx];
             const candShiftDate = existingSameDay.actualPunchDate || existingSameDay.date || operationalShiftDate;
@@ -4727,7 +5128,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
             // 🛡️ صمام الأمان الفولاذي: إذا كانت الوردية القائمة مفتوحة وبدأت منذ أكثر من 30 دقيقة:
             // فهذه البصمة الحالية هي قطعاً انصراف (Check-Out) نظامي وليست حضوراً جديداً!
-            if ((!existingSameDay.timeOut || existingSameDay.timeOut === '' || existingSameDay.timeOut === '—' || existingSameDay.isLiveActive) && diffFromInMins >= 30 && diffFromInMins <= 20 * 60) {
+            if ((!existingSameDay.timeOut || existingSameDay.timeOut === '' || existingSameDay.timeOut === '—' || existingSameDay.isLiveActive) && diffFromInMins >= 30 && diffFromInMins <= maxShiftHours * 60) {
               console.log(`[Biometric Resolver] 🛡️ صمام حماية الحضور: الوردية القائمة مفتوحة منذ ${Math.round(diffFromInMins)} دقيقة (بدء: ${existingSameDay.timeIn}) - يتم تسجيل الحركة الحالية (${timePart}) كانصراف نظامي (Check-Out) بدلاً من مسح حضورها.`);
               existingSameDay.timeOut = timePart;
               existingSameDay.timeOutDate = datePart;
@@ -4761,8 +5162,11 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               }
 
               possibleEmpKeys.forEach(k => {
-                delete currentActiveShifts[k];
-                endedEmpIds.add(String(k));
+                const act = currentActiveShifts[k];
+                if (act && (String(act.shiftId || act.id || '') === String(existingSameDay.id || '') || getShiftStartEpoch(act) <= safePunchEpoch + 60 * 1000)) {
+                  delete currentActiveShifts[k];
+                  endedEmpIds.add(String(k));
+                }
               });
             }
             // 🛡️ حارس الورديات اليدوية المعتمدة من الإدارة: يحمي فقط ضمن نافذة الوردية اليدوية أو خلال 90 دقيقة من نهايتها
@@ -4777,7 +5181,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               console.log(`[Biometric Deduplication] ♻️ استبدال وردية شبحية مكررة (${existingSameDay.id}) بوردية الحضور الفعلية الجديدة.`);
               shiftRecord.id = existingSameDay.id;
               currentShifts[existingSameDayIdx] = shiftRecord;
-              possibleEmpKeys.forEach(k => { currentActiveShifts[k] = activePayload; });
+              setActiveShiftsIfNoLater();
             } else if (!exIsManualAdmin && existingSameDay.timeOut && existingSameDay.timeOut !== '—' && existingSameDay.timeOut !== 'قيد العمل الآن') {
               // 2. إذا كانت الوردية السابقة مغلقة بالفعل والبصمة قريبة جداً (أقل من 60 دقيقة من الخروج):
               const prevOutDate = existingSameDay.timeOutDate || (existingSameDay.timeOut <= existingSameDay.timeIn ? getNextDateStr(candShiftDate) : candShiftDate);
@@ -4800,23 +5204,27 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
               } else {
                 // فترة ثانية مشروعة (Split shift / Night shift): نضيفها دون استبدال
                 shiftRecord.isSplitShift = true;
+                shiftRecord.hasMultipleSameBranchShiftsOnDate = true;
                 currentShifts = [shiftRecord, ...currentShifts.filter(s => s.id !== newShiftId)];
-                possibleEmpKeys.forEach(k => { currentActiveShifts[k] = activePayload; });
+                setActiveShiftsIfNoLater();
               }
             } else if (exIsManualAdmin && existingSameDay.timeOut && existingSameDay.timeOut !== '—' && existingSameDay.timeOut !== 'قيد العمل الآن') {
               // وردية يدوية مغلقة انتهت منذ أكثر من 90 دقيقة (مثلاً وردية فجر 00:00→09:20 ثم حضور ليلة جديدة 23:52)
               console.log(`[Biometric Resolver] 🌙 بدء وردية جديدة (${timePart}) بعد انتهاء الوردية اليدوية السابقة (${existingSameDay.timeIn}→${existingSameDay.timeOut}) بأكثر من 90 دقيقة.`);
               shiftRecord.isSplitShift = true;
+              shiftRecord.hasMultipleSameBranchShiftsOnDate = true;
               currentShifts = [shiftRecord, ...currentShifts.filter(s => s.id !== newShiftId)];
-              possibleEmpKeys.forEach(k => { currentActiveShifts[k] = activePayload; });
+              setActiveShiftsIfNoLater();
             } else {
               // الوردية القائمة مفتوحة أصلاً ولكن فارق التوقيت صغير (بين 5 و 30 دقيقة): نحتفظ بالوردية الأصلية
               console.log(`[Biometric Deduplication] 🛡️ الوردية مفتوحة أصلاً (${existingSameDay.timeIn}) - الاحتفاظ بالحضور الأصلي ومنع المسح.`);
               shiftRecord = existingSameDay;
             }
           } else {
+            if (hasSameDayAnyShift) shiftRecord.isSplitShift = true;
+            if (hasSameBranchSameDayShift) shiftRecord.hasMultipleSameBranchShiftsOnDate = true;
             currentShifts = [shiftRecord, ...currentShifts.filter(s => s.id !== newShiftId)];
-            possibleEmpKeys.forEach(k => { currentActiveShifts[k] = activePayload; });
+            setActiveShiftsIfNoLater();
           }
         } else if (actionType === 'break_end') {
           // ── استئناف الوردية وإنهاء فترة الاستراحة (Break-End / Resume Shift) ──
@@ -4918,12 +5326,18 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           console.log(`[Biometric Resolver] ☕ بدء استراحة للموظف ${matchedEmpName} في ${timePart}`);
         } else {
           // ── تسجيل انصراف ذكي وإغلاق الوردية العابرة لمنتصف الليل ──
-          possibleEmpKeys.forEach(k => {
-            delete currentActiveShifts[k];
-            endedEmpIds.add(String(k));
-          });
-
           const targetShiftId = effectiveActive?.shiftId || effectiveActive?.id;
+          possibleEmpKeys.forEach(k => {
+            const act = currentActiveShifts[k];
+            if (!act) return;
+            const actId = String(act.shiftId || act.id || '');
+            const actStartEp = getShiftStartEpoch(act);
+            const matchesClosed = Boolean(targetShiftId && actId && actId === String(targetShiftId));
+            if (matchesClosed || actStartEp <= safePunchEpoch + 60 * 1000) {
+              delete currentActiveShifts[k];
+              endedEmpIds.add(String(k));
+            }
+          });
           let existIdx = -1;
           if (targetShiftId) {
             existIdx = currentShifts.findIndex(s => s.id === targetShiftId);
@@ -4939,12 +5353,28 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           }
 
           const origShift = existIdx >= 0 ? currentShifts[existIdx] : null;
-          // الحفاظ على تاريخ بدء الوردية الأصلي (مثلاً 29-09-2026 أو 03-10-2026)
-          const effectiveDate = origShift?.date || effectiveActive?.date || datePart;
-          const isOvernight = Boolean(effectiveDate && effectiveDate !== datePart);
+          // الحفاظ على تاريخ بدء الوردية الأصلي مع فحص مصالحة التاريخ التشغيلي للوردية الليلية المبكرة
+          const rawOrigDate = origShift?.date || effectiveActive?.date || datePart;
+          const outTime = timePart;
+          const checkoutReconcile = origShift
+            ? reconcileCheckOutOperationalDateServer({
+                origShift,
+                outDate: datePart,
+                outTime,
+                empObj: matchedEmpObj,
+                stateData: state,
+                currentShifts,
+                targetBranchId: origShift?.branchId || effectiveShiftBranchId
+              })
+            : { reassigned: false };
+          const effectiveDate = checkoutReconcile.reassigned ? checkoutReconcile.effectiveDate : rawOrigDate;
+          const isOvernight = Boolean(
+            (effectiveDate && effectiveDate !== datePart) ||
+            checkoutReconcile.reassigned ||
+            (origShift?.actualPunchDate && origShift.actualPunchDate !== datePart)
+          );
 
           const inTime = origShift?.timeIn || effectiveActive?.timeIn || timePart;
-          const outTime = timePart;
 
           // ⚡ فحص ما إذا كان الموظف قد نسي بصمة العودة من البريك بكشك البصمة
           const wasForgottenBreak = Boolean(
@@ -5074,9 +5504,13 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
           const isOtApproved = Boolean(origShift?.overtimeStatus === 'approved' || origShift?.adminApproved || origShift?.isAdminCreated);
           const otStatus = isFixedFullLogic1 ? 'none' : (isOtApproved ? 'approved' : (otHours > 0 ? 'pending' : 'none'));
 
-          const finalNotes = (forgottenBreakNote
+          const baseNotes = (forgottenBreakNote
             ? (origShift?.notes ? `${origShift.notes} | ${forgottenBreakNote}` : forgottenBreakNote)
             : (origShift?.notes || '')
+          ).trim();
+          const finalNotes = (checkoutReconcile.reassigned
+            ? (baseNotes ? `${baseNotes} | [🔁 ترحيل تلقائي للتاريخ التشغيلي عند الانصراف: ${checkoutReconcile.actualPunchDate} ➔ ${checkoutReconcile.effectiveDate}]` : `[🔁 ترحيل تلقائي للتاريخ التشغيلي عند الانصراف: ${checkoutReconcile.actualPunchDate} ➔ ${checkoutReconcile.effectiveDate}]`)
+            : baseNotes
           ).trim();
 
           let shiftLateMins = origShift?.lateMinutes;
@@ -5106,6 +5540,11 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             secondmentId: origShift?.secondmentId || matchedSec?.id || null,
             secondmentNotes: origShift?.secondmentNotes || secondmentPunchNote,
             date: effectiveDate,
+            ...(checkoutReconcile.reassigned ? {
+              actualPunchDate: checkoutReconcile.actualPunchDate,
+              autoReconciledToNextDay: true,
+              isEarlyOvernightIn: true
+            } : {}),
             timeIn: inTime,
             timeOut: outTime,
             timeOutDate: datePart,
@@ -5215,11 +5654,23 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
             currentShifts = [closedRecord, ...currentShifts];
           }
 
-          // 🛡️ كنس وحذف أي وردية شبحية مكررة فُتحت بالخطأ صباح اليوم بعد إغلاق الوردية الليلية بنجاح
+          evaluateSameDayShiftAnomalies({
+            shiftRecord: closedRecord,
+            currentShifts,
+            empObj: matchedEmpObj,
+            branchId: closedRecord.branchId || effectiveShiftBranchId,
+            targetDate: effectiveDate,
+            notifications: currentNotifications,
+            nowIso: closedRecord.updatedAt || new Date().toISOString()
+          });
+
+          // 🛡️ كنس وحذف أي وردية شبحية مكررة فُتحت بالخطأ صباح اليوم (خلال ±30 دقيقة من الانصراف) بعد إغلاق الوردية الليلية بنجاح
           if (isOvernight) {
             currentShifts = currentShifts.filter(s => {
-              const isMatch = possibleEmpKeys.some(k => String(s.employeeId) === String(k) || (s.employeeCode && String(s.employeeCode) === String(k)));
-              const isPhantomMorning = isMatch && s.date === datePart && s.id !== closedRecord.id &&
+              const isMatch = isEmployeeShiftMatch(s, possibleEmpKeys);
+              const sStartEp = getShiftStartEpoch(s);
+              const isCloseToCheckout = sStartEp > 0 && safePunchEpoch > 0 && Math.abs(sStartEp - safePunchEpoch) <= 30 * 60 * 1000;
+              const isPhantomMorning = isMatch && s.date === datePart && s.id !== closedRecord.id && isCloseToCheckout &&
                 (!s.timeOut || s.timeOut === '—' || s.timeOut === 'قيد العمل الآن' || parseFloat(s.hours || 0) <= 0.1);
               if (isPhantomMorning) {
                 console.log(`[Biometric Deduplication] 🧹 كنس وحذف وردية شبحية مكررة صباح اليوم (${s.id}) بعد إغلاق الوردية الليلية بنجاح.`);
@@ -5469,7 +5920,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       }
 
       // 🛰️ تسجيل نبض وحالة الجهاز فورياً مع كل طلب استعلام أوامر لضمان بقائه ONLINE دائماً
-      await updateDeviceHeartbeat(sn, clientIp);
+      await updateDeviceHeartbeat(sn, clientIp, { isHardwarePoll: true });
 
       // 1. فحص طابور الأوامر الدائم في قاعدة البيانات أولاً لضمان عدم ضياع الترحيلات
       try {
@@ -5553,7 +6004,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1';
 
       if (sn) {
-        await updateDeviceHeartbeat(sn, clientIp);
+        await updateDeviceHeartbeat(sn, clientIp, { isHardwarePoll: true });
       }
 
       let rawBody = '';
@@ -5716,15 +6167,17 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   // ────────────────────────────────────────────────────────────────────────────
   const handleAdmsQueryData = async (req, res) => {
     try {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Connection', 'close');
       const sn = (req.query.SN || req.query.sn || '').trim();
       const tablename = (req.query.tablename || req.query.table || req.query.Table || '').toUpperCase();
-      const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '127.0.0.1';
+      const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1';
 
       if (!sn) {
         return res.status(400).send('ERROR: Missing SN');
       }
 
-      const devObj = await updateDeviceHeartbeat(sn, clientIp);
+      const devObj = await updateDeviceHeartbeat(sn, clientIp, { isHardwarePoll: true });
 
       let rawBody = '';
       if (typeof req.body === 'string') {
@@ -5822,7 +6275,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const sn = (req.query.SN || req.query.sn || '').trim();
       const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1';
       if (sn) {
-        await updateDeviceHeartbeat(sn, clientIp);
+        await updateDeviceHeartbeat(sn, clientIp, { isHardwarePoll: true });
       }
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Connection', 'close');
@@ -5842,6 +6295,33 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       try { return JSON.parse(req.body); } catch { return {}; }
     }
     return {};
+  }
+
+  function getSentinelAndBridgeMeta(deviceInfo, now = Date.now()) {
+    const info = deviceInfo && typeof deviceInfo === 'object' ? deviceInfo : {};
+    const bridgeStr = info.lastBridgeSyncAt || null;
+    const lastBridgeMs = bridgeStr ? new Date(bridgeStr).getTime() : 0;
+    const bridgeActive = lastBridgeMs > 0 && (now - lastBridgeMs) < 180000;
+
+    const relayStr = info.lastSentinelRelayAt || null;
+    const lastRelayMs = relayStr ? new Date(relayStr).getTime() : 0;
+    const sentinelOnline = lastRelayMs > 0 && (now - lastRelayMs) < 45000;
+
+    const lanStr = info.lastSentinelLanOnlineAt || null;
+    const lastLanMs = lanStr ? new Date(lanStr).getTime() : 0;
+    const sentinelLanVerified = sentinelOnline && lastLanMs > 0 && (now - lastLanMs) < 60000;
+
+    return {
+      bridgeActive,
+      lastBridgeSyncAt: bridgeStr,
+      sentinelOnline,
+      sentinelLanVerified,
+      lastSentinelRelayAt: relayStr,
+      lastSentinelLanOnlineAt: lanStr,
+      sentinelVersion: info.sentinelVersion || null,
+      sentinelProxyPort: info.sentinelProxyPort || null,
+      sentinelLocalIps: Array.isArray(info.sentinelLocalIps) ? info.sentinelLocalIps : []
+    };
   }
 
   // 1. قائمة الأجهزة وحالتها
@@ -5864,16 +6344,91 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       const now = Date.now();
       const devices = (q.rows || []).map(dev => {
         const lastHb = dev.last_heartbeat ? new Date(dev.last_heartbeat).getTime() : 0;
+        const hwStr = dev.device_info?.lastHardwareHeartbeat || null;
+        const lastHw = hwStr ? new Date(hwStr).getTime() : 0;
+        const effectiveHb = lastHw > 0 ? lastHw : lastHb;
+        const meta = getSentinelAndBridgeMeta(dev.device_info, now);
         // يعتبر الجهاز متصلاً إذا أرسل نبضاً خلال آخر 150 ثانية
         const isOnline = (now - lastHb) < 150000;
+        const hardwareOnline = effectiveHb > 0 && (now - effectiveHb) < 150000;
+        const effectiveOnline = hardwareOnline || meta.sentinelLanVerified;
         return {
           ...dev,
-          status: isOnline ? 'ONLINE' : 'OFFLINE'
+          status: isOnline ? 'ONLINE' : 'OFFLINE',
+          hardwareOnline,
+          effectiveOnline,
+          ...meta,
+          lastHardwareHeartbeat: hwStr || dev.last_heartbeat || null,
+          secondsSinceHeartbeat: lastHb > 0 ? Math.round((now - lastHb) / 1000) : null,
+          secondsSinceHardwareHeartbeat: effectiveHb > 0 ? Math.round((now - effectiveHb) / 1000) : null
         };
       });
       res.json({ success: true, devices });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 1.0.1 نقطة فحص الحالة الحقيقية للجهاز دون تعديل النبض (مخصصة لحارس البصمة والتشخيص)
+  app.get('/api/biometrics/devices/:serialNumber/heartbeat-status', async (req, res) => {
+    try {
+      const sn = String(req.params.serialNumber || '').trim();
+      if (!sn) {
+        return res.status(400).json({ success: false, error: 'Serial number required' });
+      }
+      const sentinelVersion = String(req.query.ver || req.headers['x-sentinel-version'] || '').trim() || null;
+      await db.query(
+        `UPDATE public.biometric_devices
+         SET device_info = COALESCE(device_info, '{}'::jsonb) || jsonb_build_object(
+           'lastSentinelRelayAt', to_jsonb(CURRENT_TIMESTAMP::text),
+           'sentinelVersion', COALESCE(to_jsonb($2::text), COALESCE(device_info->'sentinelVersion', 'null'::jsonb))
+         )
+         WHERE serial_number = $1`,
+        [sn, sentinelVersion]
+      ).catch(() => {});
+
+      const q = await db.query(
+        `SELECT id, serial_number, device_name, branch_name, ip_address, status, last_heartbeat, device_info
+         FROM public.biometric_devices
+         WHERE serial_number = $1
+         LIMIT 1`,
+        [sn]
+      );
+      if (!q.rows || q.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Device not found', serialNumber: sn });
+      }
+      const dev = q.rows[0];
+      const now = Date.now();
+      const lastHb = dev.last_heartbeat ? new Date(dev.last_heartbeat).getTime() : 0;
+      const hwStr = dev.device_info?.lastHardwareHeartbeat || null;
+      const lastHw = hwStr ? new Date(hwStr).getTime() : 0;
+      const effectiveHb = lastHw > 0 ? lastHw : lastHb;
+      const secondsSinceHeartbeat = lastHb > 0 ? Math.round((now - lastHb) / 1000) : null;
+      const secondsSinceHardwareHeartbeat = effectiveHb > 0 ? Math.round((now - effectiveHb) / 1000) : null;
+      const online = lastHb > 0 && (now - lastHb) < 150000;
+      const hardwareOnline = effectiveHb > 0 && (now - effectiveHb) < 150000;
+      const meta = getSentinelAndBridgeMeta(dev.device_info, now);
+
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        serialNumber: dev.serial_number,
+        deviceName: dev.device_name,
+        branchName: dev.branch_name,
+        status: hardwareOnline ? 'ONLINE' : 'OFFLINE',
+        online,
+        hardwareOnline,
+        effectiveOnline: hardwareOnline || meta.sentinelLanVerified,
+        ...meta,
+        lastHeartbeat: dev.last_heartbeat,
+        lastHardwareHeartbeat: hwStr || dev.last_heartbeat || null,
+        secondsSinceHeartbeat,
+        secondsSinceHardwareHeartbeat,
+        ipAddress: dev.device_info?.lastHardwareIp || dev.ip_address || null,
+        serverTime: new Date(now).toISOString()
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
     }
   });
 
@@ -6014,15 +6569,219 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   });
 
-  // 1.3 أمر إعادة تشغيل الجهاز عن بُعد (Remote Reboot)
+  // 1.3 أمر إعادة تشغيل الجهاز عن بُعد (عبر حارس البصمة 4370 أو ADMS)
   app.post('/api/biometrics/devices/:serialNumber/reboot', async (req, res) => {
     try {
-      const { serialNumber } = req.params;
+      const sn = String(req.params.serialNumber || '').trim();
+      if (!sn) {
+        return res.status(400).json({ success: false, error: 'Serial number required' });
+      }
+      const devQ = await db.query(
+        `SELECT company_id, device_info FROM public.biometric_devices WHERE serial_number = $1 LIMIT 1`,
+        [sn]
+      );
+      const dev = devQ.rows?.[0] || null;
+      const companyId = dev?.company_id || 'comp_primary_default';
+      const meta = getSentinelAndBridgeMeta(dev?.device_info);
+
+      // تنظيف أي أوامر REBOOT قديمة غير منفذة حتى يستلم الحارس الأمر الفوري الجديد
+      await db.query(
+        `DELETE FROM public.biometric_device_commands
+         WHERE device_serial = $1 AND status IN ('PENDING', 'SENT') AND command_type = 'REBOOT'`,
+        [sn]
+      ).catch(() => {});
+
       const cmd = `C:${Date.now()}:REBOOT`;
-      queueDeviceCommand(serialNumber, cmd);
-      res.json({ success: true, message: 'تم إرسال أمر إعادة تشغيل الجهاز بنجاح' });
+      queueDeviceCommand(sn, cmd, 'REBOOT', companyId);
+
+      res.json({
+        success: true,
+        serialNumber: sn,
+        sentinelOnline: meta.sentinelOnline,
+        sentinelVersion: meta.sentinelVersion,
+        deliveryChannel: meta.sentinelOnline ? 'SENTINEL_4370' : 'ADMS_QUEUE',
+        message: meta.sentinelOnline
+          ? 'تم إرسال أمر إعادة التشغيل — سينفذه برنامج حارس البصمة عبر المنفذ 4370 خلال ثوانٍ'
+          : 'تم إدراج أمر إعادة التشغيل في طابور الماكينة (بانتظار استلام حارس البصمة أو ADMS)'
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 1.3.1 مسارات تنفيذ أوامر السيرفر ومزامنة المستخدمين عبر وكيل حارس البصمة (Sentinel 4370 Relay)
+  const SENTINEL_SUPPORTED_CMD_TYPES = [
+    'TIME_SYNC',
+    'TIME_SYNC_SERVERTIME',
+    'TIME_SYNC_RELOAD',
+    'REBOOT',
+    'CLEAR_LOG',
+    'DEVICE_CHECK',
+    'PING',
+    'QUERY_ATTLOG',
+    'USER_UPDATE',
+    'USER_DISPATCH_SINGLE',
+    'SECONDMENT_USER_ENABLE',
+    'USER_DELETE',
+    'HQ_PURGE_USER',
+    'USER_MIGRATE_DELETE_OLD',
+    'QUERY_USER',
+    'QUERY_USER_ALL',
+    'QUERY_USER_PIN'
+  ];
+
+  app.get('/api/biometrics/devices/:serialNumber/sentinel-pending-commands', async (req, res) => {
+    try {
+      const sn = String(req.params.serialNumber || '').trim();
+      if (!sn) {
+        return res.status(400).json({ success: false, error: 'Serial number required' });
+      }
+      const sentinelVersion = String(req.query.ver || req.headers['x-sentinel-version'] || '').trim() || null;
+      await db.query(
+        `UPDATE public.biometric_devices
+         SET device_info = COALESCE(device_info, '{}'::jsonb) || jsonb_build_object(
+           'lastSentinelRelayAt', to_jsonb(CURRENT_TIMESTAMP::text),
+           'sentinelVersion', COALESCE(to_jsonb($2::text), COALESCE(device_info->'sentinelVersion', 'null'::jsonb))
+         )
+         WHERE serial_number = $1`,
+        [sn, sentinelVersion]
+      ).catch(() => {});
+
+      const q = await db.query(
+        `SELECT id, command_type, command_text, created_at
+         FROM public.biometric_device_commands
+         WHERE device_serial = $1
+           AND status = 'PENDING'
+           AND command_type = ANY($2)
+         ORDER BY id ASC
+         LIMIT 15`,
+        [sn, SENTINEL_SUPPORTED_CMD_TYPES]
+      );
+      const rows = q.rows || [];
+      if (rows.length > 0) {
+        const ids = rows.map(r => r.id);
+        await db.query(
+          `UPDATE public.biometric_device_commands
+           SET status = 'SENT', sent_at = CURRENT_TIMESTAMP, retries = retries + 1
+           WHERE id = ANY($1)`,
+          [ids]
+        );
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ success: true, serialNumber: sn, commands: rows });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 1.3.2 نبض تأكيد الاتصال المحلي من حارس البصمة (يثبت استجابة الماكينة على LAN 4370 في هذه اللحظة)
+  app.post('/api/biometrics/devices/:serialNumber/sentinel-heartbeat', async (req, res) => {
+    try {
+      const sn = String(req.params.serialNumber || '').trim();
+      if (!sn) {
+        return res.status(400).json({ success: false, error: 'Serial number required' });
+      }
+      const { ver, deviceIp, devicePort, localPcIps, admsProxyPort } = req.body || {};
+      const cleanIps = Array.isArray(localPcIps) ? localPcIps.slice(0, 6).map(String) : [];
+      const payloadJson = JSON.stringify({
+        lastSentinelRelayAt: new Date().toISOString(),
+        lastSentinelLanOnlineAt: new Date().toISOString(),
+        ...(ver ? { sentinelVersion: String(ver) } : {}),
+        ...(deviceIp ? { sentinelDeviceIp: String(deviceIp) } : {}),
+        ...(devicePort ? { sentinelDevicePort: Number(devicePort) } : {}),
+        ...(admsProxyPort ? { sentinelProxyPort: Number(admsProxyPort) } : {}),
+        ...(cleanIps.length > 0 ? { sentinelLocalIps: cleanIps } : {})
+      });
+      await db.query(
+        `UPDATE public.biometric_devices
+         SET device_info = COALESCE(device_info, '{}'::jsonb) || $2::jsonb,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE serial_number = $1`,
+        [sn, payloadJson]
+      );
+      return res.json({ success: true, serialNumber: sn, sentinelLanVerified: true });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/biometrics/devices/:serialNumber/sentinel-command-ack', async (req, res) => {
+    try {
+      const sn = String(req.params.serialNumber || '').trim();
+      const { commandId, success, returnCode, message } = req.body || {};
+      const cmdId = parseInt(commandId, 10);
+      if (!sn || !cmdId) {
+        return res.status(400).json({ success: false, error: 'Invalid commandId or serial' });
+      }
+      const newStatus = success ? 'SUCCESS' : 'FAILED';
+      const codeNum = Number.isFinite(Number(returnCode)) ? Number(returnCode) : (success ? 0 : -1);
+      const payloadText = `[SENTINEL_4370] ${String(message || (success ? 'OK' : 'FAILED')).slice(0, 240)}`;
+
+      const upd = await db.query(
+        `UPDATE public.biometric_device_commands
+         SET status = $1, response_code = $2, response_payload = $3, acknowledged_at = CURRENT_TIMESTAMP
+         WHERE id = $4 AND device_serial = $5
+         RETURNING command_type, command_text`,
+        [newStatus, codeNum, payloadText, cmdId, sn]
+      );
+      const ackRow = upd.rows?.[0] || null;
+      if (ackRow && success) {
+        const cType = String(ackRow.command_type || '');
+        const cText = String(ackRow.command_text || '');
+        const pinMatch = cText.match(/(?:PIN|Pin)=(\d+)/i);
+        const targetPin = pinMatch?.[1] || null;
+        if (targetPin && (cType === 'USER_DELETE' || cType === 'HQ_PURGE_USER' || cType === 'USER_MIGRATE_DELETE_OLD' || cText.includes('DATA DELETE USERINFO'))) {
+          await db.query(
+            `UPDATE public.biometric_device_users
+             SET sync_status = 'DELETED', updated_at = CURRENT_TIMESTAMP
+             WHERE device_serial = $1 AND (device_user_pin = $2 OR trim(leading '0' from device_user_pin) = trim(leading '0' from $2))`,
+            [sn, targetPin]
+          ).catch(() => {});
+          io.emit('biometric:device_users_updated', { serialNumber: sn, deletedPin: targetPin, confirmed: true });
+        } else if (cType === 'USER_UPDATE' || cType === 'USER_DISPATCH_SINGLE' || cType === 'SECONDMENT_USER_ENABLE' || cText.includes('DATA UPDATE USERINFO')) {
+          await db.query(
+            `UPDATE public.biometric_device_users
+             SET sync_status = 'SYNCED', last_synced_at = CURRENT_TIMESTAMP
+             WHERE device_serial = $1 AND sync_status IN ('MIGRATED', 'QUEUED', 'DISPATCHED')`,
+            [sn]
+          ).catch(() => {});
+          io.emit('biometric:device_users_updated', { serialNumber: sn });
+        }
+      }
+      io.emit('biometric:command_ack', {
+        serialNumber: sn,
+        commandId: cmdId,
+        commandType: ackRow?.command_type || null,
+        status: newStatus,
+        returnCode: codeNum,
+        cmdName: 'SENTINEL_4370',
+        acknowledgedAt: new Date().toISOString()
+      });
+      return res.json({ success: true, commandId: cmdId, status: newStatus });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/biometrics/devices/:serialNumber/sentinel-users-sync', async (req, res) => {
+    try {
+      const sn = String(req.params.serialNumber || '').trim();
+      const users = Array.isArray(req.body?.users) ? req.body.users : [];
+      if (!sn) {
+        return res.status(400).json({ success: false, error: 'Serial number required' });
+      }
+      const devQ = await db.query('SELECT * FROM public.biometric_devices WHERE serial_number = $1 LIMIT 1', [sn]);
+      const devObj = devQ.rows?.[0] || null;
+      if (users.length === 0) {
+        return res.json({ success: true, synced: 0 });
+      }
+      const lines = users
+        .filter(u => u && u.pin)
+        .map(u => `PIN=${String(u.pin).trim()}\tName=${String(u.name || u.pin).replace(/[\r\n\t]/g, ' ').trim()}\tPri=${Number(u.role) || 0}\tPasswd=${String(u.password || '')}\tCard=${String(u.cardno || '')}`);
+      const count = await parseAndStoreDeviceUsers(sn, lines.join('\n'), devObj);
+      return res.json({ success: true, synced: count });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
     }
   });
 
@@ -7532,7 +8291,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
 
   // 🌙 مهمة الأرشفة والفحص التلقائي الليلي لذاكرة ماكينات البصمة (Nightly Memory Snapshot Auto-Archive)
   let lastNightlyArchiveDate = '';
-  setInterval(async () => {
+  const nightlyArchiveInterval = setInterval(async () => {
     try {
       const egyptDate = getEgyptDate();
       const egyptTime = getEgyptTime();
@@ -7552,6 +8311,7 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
       console.warn('[Biometric Nightly Archive Warn]:', archiveErr.message);
     }
   }, 60000);
+  if (typeof nightlyArchiveInterval?.unref === 'function') nightlyArchiveInterval.unref();
 
   // 5. ربط أو تحديث رقم PIN الموظف على الماكينة (وخدمة طلبات تعديل بصمة جهاز البصمة)
   const handleMapPin = async (req, res) => {
@@ -10410,8 +11170,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   }
 
-  setInterval(runSecondmentExpiryCheck, 5 * 60 * 1000); // كل 5 دقائق
-  setTimeout(runSecondmentExpiryCheck, 5000);
+  const secondmentInterval = setInterval(runSecondmentExpiryCheck, 5 * 60 * 1000); // كل 5 دقائق
+  const secondmentStartup = setTimeout(runSecondmentExpiryCheck, 5000);
+  if (typeof secondmentInterval?.unref === 'function') secondmentInterval.unref();
+  if (typeof secondmentStartup?.unref === 'function') secondmentStartup.unref();
 
   // 17.6 الفاحص الآلي لقرارات النقل المجدولة وفترات تسليم العهدة (Scheduled Transfers & Handover Watchdog)
   async function runScheduledTransfersCheck() {
@@ -10579,8 +11341,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
     }
   }
 
-  setInterval(runScheduledTransfersCheck, 5 * 60 * 1000); // كل 5 دقائق
-  setTimeout(runScheduledTransfersCheck, 6000);
+  const transfersInterval = setInterval(runScheduledTransfersCheck, 5 * 60 * 1000); // كل 5 دقائق
+  const transfersStartup = setTimeout(runScheduledTransfersCheck, 6000);
+  if (typeof transfersInterval?.unref === 'function') transfersInterval.unref();
+  if (typeof transfersStartup?.unref === 'function') transfersStartup.unref();
 
   // 17. استعلام إعدادات إشعارات واتساب للإدارة العليا والموظفين
   app.get('/api/biometrics/whatsapp-config', async (req, res) => {
@@ -11022,8 +11786,10 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   });
 
   // تشغيل الفحص الذكي عند الإقلاع ودورياً
-  setTimeout(() => { syncUnmappedPunchesToRequests(); }, 4000);
-  setInterval(() => { syncUnmappedPunchesToRequests(); }, 5 * 60 * 1000);
+  const unmappedStartup = setTimeout(() => { syncUnmappedPunchesToRequests(); }, 4000);
+  const unmappedInterval = setInterval(() => { syncUnmappedPunchesToRequests(); }, 5 * 60 * 1000);
+  if (typeof unmappedStartup?.unref === 'function') unmappedStartup.unref();
+  if (typeof unmappedInterval?.unref === 'function') unmappedInterval.unref();
 
   // ══════════════════════════════════════════════════════════════════════════════
   // ⏰ منظومة إدارة وتعديل وجدولة توقيت أجهزة البصمة (Biometric Time & Clocks API)
@@ -11453,7 +12219,8 @@ export function registerBiometricRoutes(app, db, io, redis, getSettingsFromStora
   }
 
   // تشغيل فاحص الجدولة التلقائية كل 30 ثانية
-  setInterval(() => { checkAndExecuteScheduledTimeJobs(); }, 30000);
+  const timeSchedInterval = setInterval(() => { checkAndExecuteScheduledTimeJobs(); }, 30000);
+  if (typeof timeSchedInterval?.unref === 'function') timeSchedInterval.unref();
 
   // 🛡️ تم تعطيل الترميم التلقائي الأعمى عند الإقلاع لمنع التدخل العشوائي في ورديات الموظفين
   // يمكن تشغيل الترميم يدوياً عند الحاجة عبر المسار المخصص POST /api/biometrics/repair-overnight-shifts

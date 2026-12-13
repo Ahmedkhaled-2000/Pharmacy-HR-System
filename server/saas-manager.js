@@ -182,8 +182,8 @@ export async function initSaasTables(db) {
       -- جدول إعدادات وترويسة الفاتورة الرسمية وسندات الاشتراك
       CREATE TABLE IF NOT EXISTS public.system_invoice_settings (
           id VARCHAR(50) PRIMARY KEY DEFAULT 'global_invoice_config',
-          issuer_name VARCHAR(255) NOT NULL DEFAULT 'PharmaCore SaaS Solutions',
-          issuer_email VARCHAR(150) NOT NULL DEFAULT 'support@pharmacore.site',
+          issuer_name VARCHAR(255) NOT NULL DEFAULT 'PharmaSystem SaaS Solutions',
+          issuer_email VARCHAR(150) NOT NULL DEFAULT 'support@pharmasystem.net',
           tax_number VARCHAR(100) NOT NULL DEFAULT '849-291-772',
           issuer_phone VARCHAR(50) NULL DEFAULT '',
           invoice_title VARCHAR(150) NOT NULL DEFAULT 'فاتورة اشتراك سحابية رسمية',
@@ -384,7 +384,7 @@ export async function initSaasTables(db) {
           enable_workspace_switcher BOOLEAN NOT NULL DEFAULT true,
           enable_subdomain_routing BOOLEAN NOT NULL DEFAULT true,
           enable_mobile_tenant_binding BOOLEAN NOT NULL DEFAULT true,
-          root_domain VARCHAR(100) NOT NULL DEFAULT 'pharmacore.site',
+          root_domain VARCHAR(100) NOT NULL DEFAULT 'pharmasystem.net',
           updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
 
@@ -504,7 +504,7 @@ export async function initSaasTables(db) {
           id, company_code_mode, enable_phone_global_login, enable_workspace_switcher,
           enable_subdomain_routing, enable_mobile_tenant_binding, root_domain, updated_at
         ) VALUES (
-          'global_auth_config', 'smart', true, true, true, true, 'pharmacore.site', CURRENT_TIMESTAMP
+          'global_auth_config', 'smart', true, true, true, true, 'pharmasystem.net', CURRENT_TIMESTAMP
         ) ON CONFLICT (id) DO NOTHING;
       `);
 
@@ -535,7 +535,7 @@ export async function initSaasTables(db) {
         await db.query(`
           INSERT INTO public.system_payment_methods (id, title, type, account_identifier, account_name, badge_text, instructions, is_active, sort_order)
           VALUES 
-          ('pm_instapay', 'انستاباي (InstaPay)', 'instapay', 'pharmacore@instapay', 'حساب انستاباي المعتمد', 'موصى به', 'تحويل فوري عبر تطبيق انستاباي', true, 1),
+          ('pm_instapay', 'انستاباي (InstaPay)', 'instapay', 'pharmasystem@instapay', 'حساب انستاباي المعتمد', 'موصى به', 'تحويل فوري عبر تطبيق انستاباي', true, 1),
           ('pm_vodafone', 'محفظة كاش (فودافون كاش)', 'wallet', '01000000000', 'محفظة كاش الرسمية', 'فوري', 'تحويل عبر محفظة الهاتف الذكي', true, 2),
           ('pm_bank_cib', 'تحويل بنكي رسمي', 'bank', 'EG3800020001000000123456789', 'بنك مصر / CIB', 'بنك مصر / CIB', 'تحويل بنكي مباشر عبر رقم الآيبان IBAN', true, 3)
           ON CONFLICT (id) DO NOTHING;
@@ -555,8 +555,8 @@ export async function initSaasTables(db) {
       INSERT INTO public.system_invoice_settings (id, issuer_name, issuer_email, tax_number, footer_notice, free_license_notice)
       VALUES (
         'global_invoice_config',
-        'PharmaCore SaaS Solutions',
-        'support@pharmacore.site',
+        'PharmaSystem SaaS Solutions',
+        'support@pharmasystem.net',
         '849-291-772',
         'تعتبر هذه الفاتورة سنداً إلكترونياً معتمداً ومسجلاً سحابياً.',
         'تم اعتماد هذا الاشتراك مجاناً وبشكل دائم ورسمي من إدارة المنظومة (ترخيص معتمد غير خاضع لأي مستحقات مالية).'
@@ -576,7 +576,7 @@ export async function initSaasTables(db) {
           'منظومة الصيدليات الطبية (الفرع الرئيسي)',
           'MAIN-001',
           '01000000000',
-          'primary@pharmacore.site',
+          'primary@pharmasystem.net',
           'المالك الأساسي',
           'owner',
           'owner123',
@@ -2188,7 +2188,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
       if (result.rows.length === 0) {
         await db.query(`
           INSERT INTO public.system_invoice_settings (id, issuer_name, issuer_email, tax_number, footer_notice, free_license_notice)
-          VALUES ('global_invoice_config', 'PharmaCore SaaS Solutions', 'support@pharmacore.site', '849-291-772', 'تعتبر هذه الفاتورة سنداً إلكترونياً معتمداً ومسجلاً سحابياً.', 'تم اعتماد هذا الاشتراك مجاناً وبشكل دائم ورسمي من إدارة المنظومة (ترخيص معتمد غير خاضع لأي مستحقات مالية).')
+          VALUES ('global_invoice_config', 'PharmaSystem SaaS Solutions', 'support@pharmasystem.net', '849-291-772', 'تعتبر هذه الفاتورة سنداً إلكترونياً معتمداً ومسجلاً سحابياً.', 'تم اعتماد هذا الاشتراك مجاناً وبشكل دائم ورسمي من إدارة المنظومة (ترخيص معتمد غير خاضع لأي مستحقات مالية).')
           ON CONFLICT (id) DO NOTHING;
         `);
         result = await db.query('SELECT * FROM public.system_invoice_settings WHERE id = $1', ['global_invoice_config']);
@@ -2205,7 +2205,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
       if (result.rows.length === 0) {
         await db.query(`
           INSERT INTO public.system_invoice_settings (id, issuer_name, issuer_email, tax_number, footer_notice, free_license_notice)
-          VALUES ('global_invoice_config', 'PharmaCore SaaS Solutions', 'support@pharmacore.site', '849-291-772', 'تعتبر هذه الفاتورة سنداً إلكترونياً معتمداً ومسجلاً سحابياً.', 'تم اعتماد هذا الاشتراك مجاناً وبشكل دائم ورسمي من إدارة المنظومة (ترخيص معتمد غير خاضع لأي مستحقات مالية).')
+          VALUES ('global_invoice_config', 'PharmaSystem SaaS Solutions', 'support@pharmasystem.net', '849-291-772', 'تعتبر هذه الفاتورة سنداً إلكترونياً معتمداً ومسجلاً سحابياً.', 'تم اعتماد هذا الاشتراك مجاناً وبشكل دائم ورسمي من إدارة المنظومة (ترخيص معتمد غير خاضع لأي مستحقات مالية).')
           ON CONFLICT (id) DO NOTHING;
         `);
         result = await db.query('SELECT * FROM public.system_invoice_settings WHERE id = $1', ['global_invoice_config']);
@@ -2251,8 +2251,8 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
           free_license_notice = EXCLUDED.free_license_notice,
           updated_at = NOW();
       `, [
-        issuer_name || 'PharmaCore SaaS Solutions',
-        issuer_email || 'support@pharmacore.site',
+        issuer_name || 'PharmaSystem SaaS Solutions',
+        issuer_email || 'support@pharmasystem.net',
         tax_number || '849-291-772',
         issuer_phone || '',
         invoice_title || 'فاتورة اشتراك سحابية رسمية',
@@ -3196,7 +3196,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
         .map(p => p.trim())
         .filter(p => p.length >= 8);
 
-      let rootDomain = '169-58-214-20.sslip.io';
+      let rootDomain = 'pharmasystem.net';
       try {
         const q = await db.query('SELECT root_domain FROM public.system_auth_settings WHERE id = $1', ['global_auth_config']);
         if (q.rows[0]?.root_domain) rootDomain = q.rows[0].root_domain;
@@ -3721,7 +3721,7 @@ export function registerSaasRoutes(app, db, io, JWT_SECRET, getSettingsFromStora
     const diffDays = Math.ceil((endMs - now) / (1000 * 60 * 60 * 24));
     const daysLeftText = isLifetime ? 'دائم مفتوح (مجاني)' : (diffDays > 0 ? `${diffDays} يوم` : (diffDays === 0 ? 'ينتهي اليوم' : `منتهي منذ ${Math.abs(diffDays)} يوم`));
 
-    let rootDomain = '169-58-214-20.sslip.io';
+    let rootDomain = 'pharmasystem.net';
     try {
       const q = await db.query('SELECT root_domain FROM public.system_auth_settings WHERE id = $1', ['global_auth_config']);
       if (q.rows[0]?.root_domain) rootDomain = q.rows[0].root_domain;
@@ -3896,7 +3896,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
     }
     developerAlertDebounceMap.set(fp, now);
 
-    const hostUrl = (process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io').replace(/\/+$/, '');
+    const hostUrl = (process.env.VITE_APP_URL || process.env.PUBLIC_APP_URL || 'https://pharmasystem.net').replace(/\/+$/, '');
     const errLink = `${hostUrl}/developer?tab=telemetry&err=${encodeURIComponent(errorRecord.id)}`;
 
     const isCritical = severity === 'CRITICAL';
@@ -4462,6 +4462,28 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
     res.status(500).json({ success: false, error: 'تعذر تصفير جلسة واتساب المطور' });
   });
 
+  // طلب رمز اقتران برقم الهاتف لواتساب المطور (Pairing Code)
+  app.post('/api/developer/whatsapp/pair-code', requireDeveloper, async (req, res) => {
+    const { phone, forceReset } = req.body || {};
+    const waUrls = [
+      'http://hr-whatsapp-server:3100/pair-code?sessionId=dev_master',
+      'http://127.0.0.1:3100/pair-code?sessionId=dev_master'
+    ];
+    for (const u of waUrls) {
+      try {
+        const resp = await fetch(u, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'dev_master', phone, forceReset: Boolean(forceReset) }),
+          signal: AbortSignal.timeout(22000)
+        });
+        const data = await resp.json().catch(() => ({}));
+        return res.status(resp.status).json(data);
+      } catch { }
+    }
+    res.status(500).json({ success: false, error: 'تعذر طلب رمز الاقتران من خادم واتساب المطور' });
+  });
+
   // تسجيل خروج وفك ارتباط واتساب المطور
   app.post('/api/developer/whatsapp/logout', requireDeveloper, async (req, res) => {
     const waUrls = [
@@ -4859,7 +4881,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
           INSERT INTO public.system_auth_settings (
             id, company_code_mode, enable_phone_global_login, enable_workspace_switcher,
             enable_subdomain_routing, enable_mobile_tenant_binding, root_domain
-          ) VALUES ('global_auth_config', 'smart', true, true, true, true, 'pharmacore.site')
+          ) VALUES ('global_auth_config', 'smart', true, true, true, true, 'pharmasystem.net')
           ON CONFLICT (id) DO NOTHING;
         `);
         result = await db.query('SELECT * FROM public.system_auth_settings WHERE id = $1', ['global_auth_config']);
@@ -4938,7 +4960,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
         enable_workspace_switcher = true,
         enable_subdomain_routing = true,
         enable_mobile_tenant_binding = true,
-        root_domain = 'pharmacore.site'
+        root_domain = 'pharmasystem.net'
       } = req.body;
 
       await db.query(`
@@ -4988,7 +5010,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
       }
 
       const authSettingsQ = await db.query('SELECT root_domain FROM public.system_auth_settings WHERE id = $1', ['global_auth_config']);
-      const rootDomain = authSettingsQ.rows[0]?.root_domain || 'pharmacore.site';
+      const rootDomain = authSettingsQ.rows[0]?.root_domain || 'pharmasystem.net';
 
       // 🌐 تحديد عنوان الخادم والـ VPS المستهدف للمؤسسة (Server IP / API Host)
       const detectedProto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
@@ -5013,7 +5035,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
       });
 
       const magicLink = `https://${sub}.${rootDomain}/pair?code=${shortCode}`;
-      const deepLink = `pharmacore://pair?code=${shortCode}&host=${encodeURIComponent(effectiveServerUrl.replace(/^https?:\/\//, ''))}&srv=${encodeURIComponent(effectiveServerUrl)}`;
+      const deepLink = `pharmasystem://pair?code=${shortCode}&host=${encodeURIComponent(effectiveServerUrl.replace(/^https?:\/\//, ''))}&srv=${encodeURIComponent(effectiveServerUrl)}`;
 
       res.json({
         success: true,
@@ -5171,7 +5193,7 @@ ${sourceSnippet ? `كود المصدر حول السطر المنهار (Source 
       ]);
 
       const authSettingsQ = await db.query('SELECT root_domain FROM public.system_auth_settings WHERE id = $1', ['global_auth_config']);
-      const rootDomain = authSettingsQ.rows[0]?.root_domain || 'pharmacore.site';
+      const rootDomain = authSettingsQ.rows[0]?.root_domain || 'pharmasystem.net';
 
       // جلب فروع الشركة لتهيئتها في الكشك فورياً
       let companyBranches = [];

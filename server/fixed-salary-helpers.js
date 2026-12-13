@@ -29,6 +29,80 @@ function normalizeLogicType(raw) {
   return VALID_FIXED_LOGICS.has(clean) ? clean : 'fixed_full';
 }
 
+function normalizeDateOnlyServer(raw) {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  if (s.includes('/')) {
+    const parts = s.split('/');
+    if (parts.length === 3) {
+      if (parts[0].length === 4) return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+      return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+    }
+  }
+  return s.slice(0, 10);
+}
+
+function cleanBranchKeyLocalServer(val) {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .trim()
+    .toLowerCase()
+    .replace(/^branch_/, '')
+    .replace(/^br-?/i, '')
+    .replace(/[-_\s]+/g, '');
+}
+
+function matchBranchDetailEntryServer(bd, target) {
+  if (!bd || !target) return false;
+  const cand = typeof target === 'object'
+    ? String(target.branchId || target.id || target.branchCode || target.code || target.branchName || target.name || '').trim()
+    : String(target).trim();
+  if (!cand) return false;
+  const candLow = cand.toLowerCase();
+  const candClean = cleanBranchKeyLocalServer(cand);
+  const fields = [bd.branchId, bd.id, bd.branchCode, bd.code, bd.branchName, bd.name].filter(Boolean);
+  for (const f of fields) {
+    const s = String(f).trim();
+    if (s === cand || s.toLowerCase() === candLow) return true;
+    const fc = cleanBranchKeyLocalServer(s);
+    if (fc && candClean && fc === candClean) return true;
+  }
+  return false;
+}
+
+/**
+ * استخراج تاريخ التعيين الفعلي للفرع على الخادم بعزل تام بين الفروع
+ */
+export function resolveEffectiveBranchHireDateServer(emp, branchDetailOrId = null) {
+  const globalHire = normalizeDateOnlyServer(emp?.hireDate || emp?.hiring_date || emp?.contractStartDate);
+  let bd = null;
+  if (branchDetailOrId && typeof branchDetailOrId === 'object' && ('hireDate' in branchDetailOrId || 'salary' in branchDetailOrId || 'wageMode' in branchDetailOrId)) {
+    bd = branchDetailOrId;
+  } else if (branchDetailOrId) {
+    const pool = [
+      ...(Array.isArray(emp?.branchesDetails) ? emp.branchesDetails : []),
+      ...(Array.isArray(emp?.archivedBranchesDetails) ? emp.archivedBranchesDetails : [])
+    ];
+    bd = pool.find((b) => matchBranchDetailEntryServer(b, branchDetailOrId)) || null;
+  }
+  const branchHire = normalizeDateOnlyServer(bd?.hireDate);
+  if (branchDetailOrId) {
+    if (branchHire) return branchHire;
+    return globalHire || '';
+  }
+  const candidates = [];
+  if (globalHire) candidates.push(globalHire);
+  if (Array.isArray(emp?.branchesDetails)) {
+    for (const b of emp.branchesDetails) {
+      const h = normalizeDateOnlyServer(b?.hireDate);
+      if (h) candidates.push(h);
+    }
+  }
+  if (candidates.length === 0) return '';
+  return candidates.sort()[0];
+}
+
 export function getPayrollMonthForDateServer(dateStr, orgSettings = {}) {
   const clean = String(dateStr || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return '';
@@ -146,6 +220,9 @@ function buildPolicyResultServer(source = {}, fallbackEmp = {}, overrides = {}, 
 
   const logicType = normalizeLogicType(cfg.logicType);
   const enableLatePenaltyPolicy = logicType === 'fixed_full' ? false : Boolean(cfg.enableLatePenaltyPolicy);
+  const countLeavesInFixedFull = logicType === 'fixed_full'
+    ? (cfg.countLeavesInFixedFull !== false)
+    : true;
   const requireMinHoursThreshold = Boolean(cfg.requireMinHoursThreshold);
   const thresholdMode = cfg.thresholdMode === 'fixed_hours' ? 'fixed_hours' : 'percentage';
   const parsedThresholdVal = parseFloat(cfg.thresholdValue);
@@ -167,6 +244,7 @@ function buildPolicyResultServer(source = {}, fallbackEmp = {}, overrides = {}, 
     breakHours,
     logicType,
     enableLatePenaltyPolicy,
+    countLeavesInFixedFull,
     requireMinHoursThreshold,
     thresholdMode,
     thresholdValue,
@@ -267,6 +345,155 @@ export function resolveEffectiveWagePolicyServer(emp, branchDetail = null, month
   }
 
   return currentPolicy;
+}
+
+function normalizeAllowanceItemsListServer(rawList, legacyAmount, legacyTitle, fallbackTitle, defaultPrefix) {
+  if (Array.isArray(rawList) && rawList.length > 0) {
+    return rawList
+      .filter((item) => item && typeof item === 'object')
+      .map((item, idx) => ({
+        id: item.id || `${defaultPrefix}_${idx + 1}`,
+        title: String(item.title ?? item.name ?? fallbackTitle).trim() || fallbackTitle,
+        amount: round2(Math.max(0, parseFloat(item.amount) || 0)),
+        ...(item.branchId ? { branchId: String(item.branchId) } : {}),
+        ...(item.branchName ? { branchName: String(item.branchName) } : {})
+      }));
+  }
+  const singleAmt = round2(Math.max(0, parseFloat(legacyAmount) || 0));
+  if (singleAmt > 0) {
+    return [{
+      id: `${defaultPrefix}_legacy_1`,
+      title: String(legacyTitle || fallbackTitle).trim() || fallbackTitle,
+      amount: singleAmt
+    }];
+  }
+  return [];
+}
+
+function hasAnyAllowanceValueServer(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if ((parseFloat(obj.transportAllowance) || 0) > 0) return true;
+  if ((parseFloat(obj.managementAllowance) || 0) > 0) return true;
+  if ((parseFloat(obj.dailyAllowanceAmount) || 0) > 0) return true;
+  if ((parseFloat(obj.extraAllowance) || 0) > 0) return true;
+  if (Array.isArray(obj.dailyAllowances) && obj.dailyAllowances.some((d) => (parseFloat(d?.amount) || 0) > 0)) return true;
+  if (Array.isArray(obj.extraAllowances) && obj.extraAllowances.some((e) => (parseFloat(e?.amount) || 0) > 0)) return true;
+  if (Array.isArray(obj.customAllowances) && obj.customAllowances.some((e) => (parseFloat(e?.amount) || 0) > 0)) return true;
+  return false;
+}
+
+/**
+ * تطبيع بدلات فرع محدد (بدل يومي + انتقال + إدارة + بدلات مخصصة) على الخادم
+ */
+export function normalizeBranchAllowancesHelperServer(rawAllowancesOrBranch = null, fallbackEmp = null, { allowRootFallback = false } = {}) {
+  const bd = rawAllowancesOrBranch && typeof rawAllowancesOrBranch === 'object' ? rawAllowancesOrBranch : {};
+  const explicitObj = bd.allowances && typeof bd.allowances === 'object' ? bd.allowances : null;
+  const directOnBd = !explicitObj && (
+    bd.transportAllowance !== undefined ||
+    bd.managementAllowance !== undefined ||
+    bd.dailyAllowances !== undefined ||
+    bd.dailyAllowanceAmount !== undefined ||
+    bd.extraAllowances !== undefined ||
+    bd.customAllowances !== undefined ||
+    bd.extraAllowance !== undefined
+  ) ? bd : null;
+
+  const hasExplicitConfig = Boolean(
+    explicitObj?.hasExplicitConfig === true ||
+    explicitObj ||
+    directOnBd
+  );
+
+  const src = explicitObj || directOnBd || (allowRootFallback && fallbackEmp ? fallbackEmp : {});
+
+  const dailyAllowances = normalizeAllowanceItemsListServer(
+    src.dailyAllowances,
+    src.dailyAllowanceAmount,
+    src.dailyAllowanceTitle,
+    'بدل يومي',
+    'daily'
+  );
+
+  const rawExtra = Array.isArray(src.extraAllowances) && src.extraAllowances.length > 0
+    ? src.extraAllowances
+    : src.customAllowances;
+  const extraAllowances = normalizeAllowanceItemsListServer(
+    rawExtra,
+    src.extraAllowance,
+    src.extraAllowanceTitle,
+    'أجر إضافي',
+    'extra'
+  );
+
+  const transportAllowance = round2(Math.max(0, parseFloat(src.transportAllowance) || 0));
+  const managementAllowance = round2(Math.max(0, parseFloat(src.managementAllowance) || 0));
+  const dailyAllowanceRate = round2(dailyAllowances.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0));
+  const extraAllowancesTotal = round2(extraAllowances.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0));
+  const fixedMonthlyAllowancesTotal = round2(transportAllowance + managementAllowance + extraAllowancesTotal);
+
+  return {
+    hasExplicitConfig,
+    transportAllowance,
+    managementAllowance,
+    dailyAllowances,
+    dailyAllowanceAmount: dailyAllowanceRate,
+    dailyAllowanceTitle: dailyAllowances[0]?.title || String(src.dailyAllowanceTitle || 'بدل يومي'),
+    extraAllowances,
+    customAllowances: extraAllowances.map((e) => ({ ...e })),
+    extraAllowance: extraAllowancesTotal,
+    extraAllowanceTitle: extraAllowances[0]?.title || String(src.extraAllowanceTitle || 'أجر إضافي'),
+    dailyAllowanceRate,
+    extraAllowancesTotal,
+    fixedMonthlyAllowancesTotal
+  };
+}
+
+/**
+ * استخراج بدلات فرع محدد لموظف بدقة على الخادم، مع عزل التوريث التراثي عن باقي الفروع
+ */
+export function resolveEmployeeAllowancesByBranchServer(emp, targetBranchId = null, branchIndex = null) {
+  const safeEmp = emp && typeof emp === 'object' ? emp : {};
+  const activeDetails = Array.isArray(safeEmp.branchesDetails) ? safeEmp.branchesDetails : [];
+  const archivedDetails = Array.isArray(safeEmp.archivedBranchesDetails) ? safeEmp.archivedBranchesDetails : [];
+  const allDetails = [...activeDetails, ...archivedDetails];
+
+  const anyExplicitBranchConfig = allDetails.some((b) => Boolean(b?.allowances?.hasExplicitConfig || b?.allowances));
+
+  let matchedBd = null;
+  let matchedIdx = -1;
+  if (targetBranchId) {
+    matchedIdx = activeDetails.findIndex((b) => matchBranchDetailEntryServer(b, targetBranchId));
+    if (matchedIdx >= 0) {
+      matchedBd = activeDetails[matchedIdx];
+    } else {
+      matchedBd = archivedDetails.find((b) => matchBranchDetailEntryServer(b, targetBranchId)) || null;
+    }
+  } else if (branchIndex !== null && branchIndex !== undefined && activeDetails[branchIndex]) {
+    matchedIdx = branchIndex;
+    matchedBd = activeDetails[branchIndex];
+  } else if (activeDetails.length > 0) {
+    const primaryIdx = safeEmp.branchId
+      ? activeDetails.findIndex((b) => matchBranchDetailEntryServer(b, safeEmp.branchId))
+      : 0;
+    matchedIdx = primaryIdx >= 0 ? primaryIdx : 0;
+    matchedBd = activeDetails[matchedIdx];
+  }
+
+  if (matchedBd && (matchedBd.allowances || hasAnyAllowanceValueServer(matchedBd))) {
+    return normalizeBranchAllowancesHelperServer(matchedBd, safeEmp, { allowRootFallback: false });
+  }
+
+  if (!anyExplicitBranchConfig) {
+    const primaryBranchRef = safeEmp.branchId || activeDetails[0]?.branchId || '';
+    const isPrimaryBranch = !targetBranchId
+      || (primaryBranchRef && matchBranchDetailEntryServer({ branchId: primaryBranchRef }, targetBranchId))
+      || matchedIdx === 0;
+    if (isPrimaryBranch && hasAnyAllowanceValueServer(safeEmp)) {
+      return normalizeBranchAllowancesHelperServer({}, safeEmp, { allowRootFallback: true });
+    }
+  }
+
+  return normalizeBranchAllowancesHelperServer({}, null, { allowRootFallback: false });
 }
 
 function matchBranchRef(candidateId, targetBranchId, branches = []) {

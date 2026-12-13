@@ -1044,10 +1044,19 @@ function buildRequestDetailsText(req) {
 
 function getSystemPublicBaseUrl(settings) {
   const raw = String(process.env.PUBLIC_SYSTEM_URL || settings?.orgSettings?.systemUrl || settings?.orgSettings?.gmailConfig?.systemUrl || '').trim();
-  if (raw && raw.startsWith('http') && !raw.includes('localhost') && !raw.includes('127.0.0.1') && !raw.includes('172.')) {
+  if (
+    raw &&
+    raw.startsWith('http') &&
+    !raw.includes('localhost') &&
+    !raw.includes('127.0.0.1') &&
+    !raw.includes('172.') &&
+    !raw.includes('sslip.io') &&
+    !raw.includes('169.58.214.20') &&
+    !raw.includes('pharmacore.site')
+  ) {
     return raw.replace(/\/+$/, '');
   }
-  return 'https://169-58-214-20.sslip.io';
+  return 'https://pharmasystem.net';
 }
 
 function formatServerRequestWhatsAppMessage({

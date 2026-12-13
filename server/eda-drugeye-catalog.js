@@ -1812,37 +1812,49 @@ export async function bulkUpdateMedicationPrices(db, {
       LIMIT 1
     `, matchParams);
 
-    const packSize = Math.max(1, parseInt(item.pack_size || item.packSize || item.parts || item.units_count || 1, 10));
-    const newUnitPrice = parseFloat((newPrice / packSize).toFixed(2));
+    const packSize = (item.pack_size ?? item.packSize ?? item.parts ?? item.units_count) !== undefined
+      ? Math.max(1, parseInt(item.pack_size || item.packSize || item.parts || item.units_count || 1, 10))
+      : null;
+    const newUnitPrice = newPrice > 0 ? parseFloat((newPrice / (packSize || 1)).toFixed(2)) : 0;
     const detailedName = String(item.detailed_name || item.detailedName || item.invoice_display_name || item.invoiceDisplayName || '').trim() || null;
     const supplierName = String(item.supplier_name || item.supplier || item.vendor || '').trim() || null;
-    const discountPercent = parseFloat(item.discount_percent ?? item.discount ?? 0) || 0;
-    const extraDiscountPercent = parseFloat(item.extra_discount_percent ?? item.extra_discount ?? 0) || 0;
-    const applyVat = Boolean(item.apply_vat);
-    const department = String(item.department || item.section || 'أدوية').trim();
-    const category = String(item.category || item.classification || 'أدوية علاجية').trim();
-    const isCostCalculated = item.is_cost_calculated !== undefined ? Boolean(item.is_cost_calculated) : true;
-    const lastCostPrice = parseFloat(item.last_cost_price ?? item.lastCostPrice ?? 0) || 0;
-    const maxSaleDiscount = parseFloat(item.max_sale_discount ?? item.maxSaleDiscount ?? 0) || 0;
-    const currentStock = parseFloat(item.current_stock ?? item.currentStock ?? 0) || 0;
-    const avgCostPrice = parseFloat(item.avg_cost_price ?? item.avgCostPrice ?? (lastCostPrice || 0)) || 0;
-    const profitMarginPercent = parseFloat(item.profit_margin_percent ?? item.profitMarginPercent ?? (lastCostPrice > 0 ? (((newPrice - lastCostPrice) / lastCostPrice) * 100).toFixed(1) : 0)) || 0;
-    const applyExpiryDate = item.apply_expiry_date !== undefined ? Boolean(item.apply_expiry_date) : true;
-    const printStickers = item.print_stickers !== undefined ? Boolean(item.print_stickers) : true;
-    const isImported = Boolean(item.is_imported);
+    const hasDisc = (item.discount_percent ?? item.discount) !== undefined && (item.discount_percent ?? item.discount) !== '';
+    const discountPercent = hasDisc ? parseFloat(item.discount_percent ?? item.discount ?? 0) : null;
+    const hasExtraDisc = (item.extra_discount_percent ?? item.extra_discount) !== undefined && (item.extra_discount_percent ?? item.extra_discount) !== '';
+    const extraDiscountPercent = hasExtraDisc ? parseFloat(item.extra_discount_percent ?? item.extra_discount ?? 0) : null;
+    const applyVat = item.apply_vat !== undefined ? Boolean(item.apply_vat) : null;
+    const department = (item.department || item.section) ? String(item.department || item.section).trim() : null;
+    const category = (item.category || item.classification) ? String(item.category || item.classification).trim() : null;
+    const isCostCalculated = item.is_cost_calculated !== undefined ? Boolean(item.is_cost_calculated) : null;
+    const hasLastCost = (item.last_cost_price ?? item.lastCostPrice) !== undefined && (item.last_cost_price ?? item.lastCostPrice) !== '';
+    const lastCostPrice = hasLastCost ? parseFloat(item.last_cost_price ?? item.lastCostPrice ?? 0) : null;
+    const hasMaxSaleDisc = (item.max_sale_discount ?? item.maxSaleDiscount) !== undefined && (item.max_sale_discount ?? item.maxSaleDiscount) !== '';
+    const maxSaleDiscount = hasMaxSaleDisc ? parseFloat(item.max_sale_discount ?? item.maxSaleDiscount ?? 0) : null;
+    const hasCurStock = (item.current_stock ?? item.currentStock) !== undefined && (item.current_stock ?? item.currentStock) !== '';
+    const currentStock = hasCurStock ? parseFloat(item.current_stock ?? item.currentStock ?? 0) : null;
+    const hasAvgCost = (item.avg_cost_price ?? item.avgCostPrice) !== undefined && (item.avg_cost_price ?? item.avgCostPrice) !== '';
+    const avgCostPrice = hasAvgCost ? parseFloat(item.avg_cost_price ?? item.avgCostPrice ?? 0) : (lastCostPrice !== null ? lastCostPrice : null);
+    const hasMargin = (item.profit_margin_percent ?? item.profitMarginPercent) !== undefined && (item.profit_margin_percent ?? item.profitMarginPercent) !== '';
+    const profitMarginPercent = hasMargin
+      ? parseFloat(item.profit_margin_percent ?? item.profitMarginPercent ?? 0)
+      : (lastCostPrice && lastCostPrice > 0 && newPrice > 0 ? parseFloat((((newPrice - lastCostPrice) / lastCostPrice) * 100).toFixed(1)) : null);
+    const applyExpiryDate = item.apply_expiry_date !== undefined ? Boolean(item.apply_expiry_date) : null;
+    const printStickers = item.print_stickers !== undefined ? Boolean(item.print_stickers) : null;
+    const isImported = item.is_imported !== undefined ? Boolean(item.is_imported) : null;
     const dosageForm = String(item.dosage_form || item.dosageForm || 'أقراص').trim();
-    const unitName = String(item.unit_name || item.unitName || (packSize > 1 ? 'شريط' : 'عبوة')).trim();
+    const effPackSize = packSize || 1;
+    const unitName = String(item.unit_name || item.unitName || (effPackSize > 1 ? 'شريط' : 'عبوة')).trim();
     const manufacturer = String(item.manufacturer || item.company || supplierName || '').trim();
-    const isTableDrug = Boolean(item.is_table_drug ?? item.isTableDrug);
-    const isRefrigerated = Boolean(item.is_refrigerated ?? item.isRefrigerated);
-    const itemType = normalizeOutstockItemType(item.item_type || item.itemType, category, department);
+    const isTableDrug = item.is_table_drug !== undefined || item.isTableDrug !== undefined ? Boolean(item.is_table_drug ?? item.isTableDrug) : null;
+    const isRefrigerated = item.is_refrigerated !== undefined || item.isRefrigerated !== undefined ? Boolean(item.is_refrigerated ?? item.isRefrigerated) : null;
+    const itemType = normalizeOutstockItemType(item.item_type || item.itemType, category || 'أدوية علاجية', department || 'أدوية');
 
     // إذا لم يكن الصنف موجوداً -> إضافته كصنف جديد كلياً
     if (checkRes.rows.length === 0) {
       const newId = medId || `eg-excel-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
       const edaRegNo = item.eda_reg_no || `EDA-IMP-${Date.now().toString().slice(-6)}`;
       const normalized = normalizeDrugSearchText(
-        `${tradeNameEn} ${tradeNameAr} ${detailedName || ''} ${category} ${manufacturer} ${barcode || ''} ${dosageForm}`
+        `${tradeNameEn} ${tradeNameAr} ${detailedName || ''} ${category || ''} ${manufacturer} ${barcode || ''} ${dosageForm}`
       );
 
       await db.query(`
@@ -1867,11 +1879,11 @@ export async function bulkUpdateMedicationPrices(db, {
         )
       `, [
         newId, edaRegNo, tradeNameEn || tradeNameAr, tradeNameAr || tradeNameEn, detailedName, item.generic_name || tradeNameAr, dosageForm,
-        item.strength || '', packSize, unitName, newPrice, newUnitPrice, supplierName,
-        discountPercent, extraDiscountPercent, applyVat, department, category,
-        isCostCalculated, lastCostPrice, maxSaleDiscount, currentStock,
-        avgCostPrice, profitMarginPercent, applyExpiryDate, printStickers,
-        isImported, manufacturer, isTableDrug, isRefrigerated, barcode,
+        item.strength || '', effPackSize, unitName, newPrice, newUnitPrice, supplierName,
+        discountPercent ?? 0, extraDiscountPercent ?? 0, applyVat ?? false, department || 'أدوية', category || 'أدوية علاجية',
+        isCostCalculated ?? true, lastCostPrice ?? 0, maxSaleDiscount ?? 0, currentStock ?? 0,
+        avgCostPrice ?? 0, profitMarginPercent ?? 0, applyExpiryDate ?? true, printStickers ?? true,
+        isImported ?? false, manufacturer, isTableDrug ?? false, isRefrigerated ?? false, barcode,
         itemType, normalized, detailedName
       ]);
 
@@ -1879,10 +1891,12 @@ export async function bulkUpdateMedicationPrices(db, {
       continue;
     }
 
-    // إذا كان الصنف مسجلاً مسبقاً -> تحديث أسعاره وكافة بياناته
+    // إذا كان الصنف مسجلاً مسبقاً -> تحديث أسعاره وكافة بياناته مع الحفاظ على القيم غير المرسلة
     const existing = checkRes.rows[0];
     const oldPublic = parseFloat(existing.public_price || 0);
     const oldUnit = parseFloat(existing.unit_price || 0);
+    const effectivePackForExisting = packSize || Math.max(1, parseInt(existing.pack_size || 1, 10));
+    const effectiveNewUnit = newPrice > 0 ? parseFloat((newPrice / effectivePackForExisting).toFixed(2)) : 0;
 
     if (Math.abs(oldPublic - newPrice) > 0.05 && newPrice > 0) {
       priceIncreasesCount++;
@@ -1898,7 +1912,7 @@ export async function bulkUpdateMedicationPrices(db, {
         oldPublic,
         newPrice,
         oldUnit,
-        newUnitPrice,
+        effectiveNewUnit,
         source,
         decreeNumber,
         changedBy
@@ -1910,7 +1924,7 @@ export async function bulkUpdateMedicationPrices(db, {
       SET
         public_price = CASE WHEN $1 > 0 THEN $1 ELSE public_price END,
         unit_price = CASE WHEN $1 > 0 THEN $2 ELSE unit_price END,
-        pack_size = $3,
+        pack_size = COALESCE($3, pack_size),
         detailed_name = COALESCE($4, detailed_name),
         supplier_name = COALESCE($5, supplier_name),
         discount_percent = COALESCE($6, discount_percent),
@@ -1931,7 +1945,7 @@ export async function bulkUpdateMedicationPrices(db, {
         updated_at = CURRENT_TIMESTAMP
       WHERE id = $21
     `, [
-      newPrice, newUnitPrice, packSize,
+      newPrice, effectiveNewUnit, packSize,
       detailedName,
       supplierName,
       discountPercent,
@@ -1940,11 +1954,11 @@ export async function bulkUpdateMedicationPrices(db, {
       department,
       category,
       isCostCalculated,
-      lastCostPrice > 0 ? lastCostPrice : null,
-      maxSaleDiscount > 0 ? maxSaleDiscount : null,
-      currentStock > 0 ? currentStock : null,
-      avgCostPrice > 0 ? avgCostPrice : null,
-      profitMarginPercent > 0 ? profitMarginPercent : null,
+      lastCostPrice,
+      maxSaleDiscount,
+      currentStock,
+      avgCostPrice,
+      profitMarginPercent,
       applyExpiryDate,
       printStickers,
       isImported,
@@ -2836,18 +2850,60 @@ export async function getMedicationMasterCard(db, medId) {
   };
 }
 
-// ── 15. استرجاع تحليلات التقارير المالية المركزية للمالك (Executive Financials) ──
-export async function getFinancialReportsData(db, { branchId = null, fromDate = null, toDate = null } = {}) {
-  let dateFilter = '';
-  const params = [];
+// ── 15. استرجاع تحليلات التقارير المالية المركزية للمالك (Executive Financials + Rollup Fast-Path) ──
+export async function getFinancialReportsData(db, { branchId = null, fromDate = null, toDate = null, orderType = 'customer' } = {}) {
+  const cleanFrom = fromDate ? String(fromDate).slice(0, 10) : null;
+  const cleanTo = toDate ? String(toDate).slice(0, 10) : null;
+  const normOrderType = ['customer', 'branch', 'all'].includes(String(orderType || '').toLowerCase())
+    ? String(orderType).toLowerCase()
+    : 'customer';
 
-  if (fromDate && toDate) {
-    params.push(fromDate, toDate);
-    dateFilter = ` AND o.created_at >= $${params.length - 1}::date AND o.created_at <= ($${params.length}::date + interval '1 day')`;
-  } else if (fromDate) {
-    params.push(fromDate);
-    dateFilter = ` AND o.created_at >= $${params.length}::date`;
-  }
+  const todayCairo = (() => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  })();
+
+  const orderTypeCondO = normOrderType === 'branch'
+    ? ` AND o.order_type = 'branch'`
+    : normOrderType === 'customer'
+      ? ` AND COALESCE(o.order_type, 'customer') <> 'branch'`
+      : '';
+
+  const rollupOrderTypeCond = normOrderType === 'all'
+    ? ''
+    : ` AND r.order_type = '${normOrderType === 'branch' ? 'branch' : 'customer'}'`;
+
+  const params = [];
+  const buildDateFilter = (colExpr) => {
+    if (cleanFrom && cleanTo) {
+      params.push(cleanFrom, cleanTo);
+      return ` AND ${colExpr} >= ($${params.length - 1}::date::timestamp AT TIME ZONE 'Africa/Cairo') AND ${colExpr} < (($${params.length}::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    } else if (cleanFrom) {
+      params.push(cleanFrom);
+      return ` AND ${colExpr} >= ($${params.length}::date::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    } else if (cleanTo) {
+      params.push(cleanTo);
+      return ` AND ${colExpr} < (($${params.length}::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    }
+    return '';
+  };
+
+  const createdDateFilter = buildDateFilter('o.created_at');
+  const deliveredDateFilter = (() => {
+    if (cleanFrom && cleanTo) {
+      return ` AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo') AND COALESCE(o.delivered_at, o.created_at) < (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    }
+    if (cleanFrom) {
+      return ` AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    }
+    if (cleanTo) {
+      return ` AND COALESCE(o.delivered_at, o.created_at) < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    }
+    return '';
+  })();
 
   let branchFilter = '';
   if (branchId && branchId !== 'all') {
@@ -2855,128 +2911,790 @@ export async function getFinancialReportsData(db, { branchId = null, fromDate = 
     branchFilter = ` AND o.branch_id = $${params.length}`;
   }
 
-  // 1. مبيعات الطلبات المسلمة (Delivered Revenue)
-  const deliveredSql = `
-    SELECT
-      COUNT(DISTINCT o.id) as delivered_count,
-      COALESCE(SUM(o.net_amount), 0) as delivered_sales_total,
-      COALESCE(SUM(o.paid_amount), 0) as delivered_paid_total,
-      COALESCE(SUM(o.discount_value), 0) as delivered_discounts_total
-    FROM public.outstock_orders o
-    WHERE o.order_status = 'delivered' ${dateFilter} ${branchFilter}
-  `;
-  const deliveredRes = await db.query(deliveredSql, params);
+  // محاولة القراءة الفائقة السرعة عبر جدول التجميع اليومي المسبق (للأيام السابقة) + دلتا اليوم الحالي
+  let rollupSummary = null;
+  let rollupBranchRows = null;
+  let splitRollupRows = null;
+  try {
+    const histEnd = cleanTo && cleanTo < todayCairo
+      ? cleanTo
+      : new Date(Date.parse(`${todayCairo}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+    const hasHistWindow = !cleanFrom || cleanFrom <= histEnd;
+    const includesToday = (!cleanFrom || cleanFrom <= todayCairo) && (!cleanTo || cleanTo >= todayCairo);
 
-  // 2. العربونات المحصلة مسبقاً للطلبات النشطة غير المسلمة (Advance Deposits)
+    let rollupHasData = false;
+    if (hasHistWindow) {
+      const checkParams = [];
+      let checkCond = `WHERE stat_date <= $1::date`;
+      checkParams.push(histEnd);
+      if (cleanFrom) {
+        checkParams.push(cleanFrom);
+        checkCond += ` AND stat_date >= $2::date`;
+      }
+      const chk = await db.query(`SELECT 1 AS has_rollup FROM public.outstock_daily_rollup ${checkCond} LIMIT 1`, checkParams);
+      rollupHasData = Boolean(chk.rows[0]?.has_rollup);
+    } else if (includesToday) {
+      // نطاق اليوم فقط: مسح مباشر خفيف جداً ليوم واحد
+      rollupHasData = true;
+    }
+
+    if (rollupHasData) {
+      const rParams = [todayCairo];
+      let rHistCond = `r.stat_date < $1::date`;
+      if (cleanFrom) {
+        rParams.push(cleanFrom);
+        rHistCond += ` AND r.stat_date >= $${rParams.length}::date`;
+      }
+      if (cleanTo) {
+        rParams.push(cleanTo);
+        rHistCond += ` AND r.stat_date <= $${rParams.length}::date`;
+      }
+      let rBranchCond = '';
+      let liveBranchCond = '';
+      if (branchId && branchId !== 'all') {
+        rParams.push(branchId);
+        rBranchCond = ` AND r.branch_id = $${rParams.length}`;
+        liveBranchCond = ` AND o.branch_id = $${rParams.length}`;
+      }
+
+      const todayLiveCte = includesToday ? `
+        today_ord_created AS (
+          SELECT
+            o.branch_id,
+            COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+            COUNT(*)::int AS orders_created,
+            COUNT(*) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered'))::int AS orders_active,
+            COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) AS active_deposits,
+            COALESCE(SUM(o.remaining_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) AS pending_remaining,
+            COALESCE(SUM(
+              CASE
+                WHEN o.order_status = 'partially_delivered' THEN GREATEST(COALESCE(o.paid_amount, 0) + COALESCE(o.remaining_amount, 0), 0)
+                WHEN o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup') THEN COALESCE(o.net_amount, 0)
+                ELSE 0
+              END
+            ), 0) AS pending_pipeline
+          FROM public.outstock_orders o
+          WHERE o.created_at >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')
+            AND o.created_at < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')
+            ${liveBranchCond}
+          GROUP BY 1, 2
+        ),
+        today_ord_delivered AS (
+          SELECT
+            o.branch_id,
+            COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+            COUNT(*)::int AS orders_delivered,
+            COALESCE(SUM(COALESCE(o.realized_amount, o.net_amount, 0)), 0) AS delivered_sales,
+            COALESCE(SUM(COALESCE(o.discount_value, GREATEST(0, COALESCE(o.total_amount, 0) - COALESCE(o.net_amount, 0)))), 0) AS delivered_discounts,
+            COUNT(*) FILTER (WHERE COALESCE(o.realized_amount, o.net_amount, 0) <= 0)::int AS zero_amount_delivered
+          FROM public.outstock_orders o
+          WHERE o.order_status IN ('delivered', 'partially_delivered')
+            AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')
+            AND COALESCE(o.delivered_at, o.created_at) < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')
+            ${liveBranchCond}
+          GROUP BY 1, 2
+        ),
+        today_itm_created AS (
+          SELECT
+            o.branch_id,
+            COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+            COUNT(i.id) FILTER (WHERE i.item_status <> 'cancelled_by_customer')::int AS items_created,
+            COALESCE(SUM(i.total_price) FILTER (WHERE i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled'), 0) AS lost_revenue,
+            COUNT(DISTINCT i.id) FILTER (WHERE i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled')::int AS lost_items_count
+          FROM public.outstock_order_items i
+          JOIN public.outstock_orders o ON i.order_id = o.id
+          WHERE o.created_at >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')
+            AND o.created_at < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')
+            ${liveBranchCond}
+          GROUP BY 1, 2
+        ),
+        today_itm_delivered AS (
+          SELECT
+            o.branch_id,
+            COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+            COUNT(i.id)::int AS items_delivered,
+            COALESCE(SUM(i.quantity * COALESCE(i.unit_cost_snapshot, 0)), 0) AS delivered_cost,
+            COALESCE(SUM(CASE WHEN COALESCE(i.unit_cost_snapshot, 0) > 0 THEN i.total_price ELSE 0 END), 0) AS cost_covered_sales
+          FROM public.outstock_order_items i
+          JOIN public.outstock_orders o ON i.order_id = o.id
+          WHERE o.order_status IN ('delivered', 'partially_delivered')
+            AND i.item_status = 'delivered'
+            AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')
+            AND COALESCE(o.delivered_at, o.created_at) < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')
+            ${liveBranchCond}
+          GROUP BY 1, 2
+        ),
+        today_ret AS (
+          SELECT
+            rt.branch_id,
+            COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+            COALESCE(SUM(rt.total_refund_amount), 0) AS approved_returns,
+            COUNT(*)::int AS approved_returns_count
+          FROM public.outstock_order_returns rt
+          LEFT JOIN public.outstock_orders o ON rt.order_id = o.id
+          WHERE rt.status = 'approved'
+            AND COALESCE(rt.procurement_replied_at, rt.updated_at, rt.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')
+            AND COALESCE(rt.procurement_replied_at, rt.updated_at, rt.created_at) < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')
+            ${branchId && branchId !== 'all' ? ` AND rt.branch_id = $${rParams.length}` : ''}
+          GROUP BY 1, 2
+        ),
+        today_all_keys AS (
+          SELECT branch_id, order_type FROM today_ord_created
+          UNION SELECT branch_id, order_type FROM today_ord_delivered
+          UNION SELECT branch_id, order_type FROM today_itm_created
+          UNION SELECT branch_id, order_type FROM today_itm_delivered
+          UNION SELECT branch_id, order_type FROM today_ret
+        ),
+        combined_rows AS (
+          SELECT
+            r.branch_id, r.order_type,
+            r.orders_created, r.orders_delivered, r.orders_active,
+            r.items_created, r.items_delivered,
+            r.delivered_sales, r.delivered_cost, r.cost_covered_sales, r.delivered_discounts,
+            r.active_deposits, r.pending_remaining, r.pending_pipeline,
+            r.lost_revenue, r.lost_items_count, r.approved_returns, r.approved_returns_count, r.zero_amount_delivered
+          FROM public.outstock_daily_rollup r
+          WHERE ${rHistCond} ${rBranchCond}
+          UNION ALL
+          SELECT
+            k.branch_id, k.order_type,
+            COALESCE(oc.orders_created, 0), COALESCE(od.orders_delivered, 0), COALESCE(oc.orders_active, 0),
+            COALESCE(ic.items_created, 0), COALESCE(id2.items_delivered, 0),
+            COALESCE(od.delivered_sales, 0), COALESCE(id2.delivered_cost, 0), COALESCE(id2.cost_covered_sales, 0), COALESCE(od.delivered_discounts, 0),
+            COALESCE(oc.active_deposits, 0), COALESCE(oc.pending_remaining, 0), COALESCE(oc.pending_pipeline, 0),
+            COALESCE(ic.lost_revenue, 0), COALESCE(ic.lost_items_count, 0), COALESCE(tr.approved_returns, 0), COALESCE(tr.approved_returns_count, 0), COALESCE(od.zero_amount_delivered, 0)
+          FROM today_all_keys k
+          LEFT JOIN today_ord_created oc ON k.branch_id = oc.branch_id AND k.order_type = oc.order_type
+          LEFT JOIN today_ord_delivered od ON k.branch_id = od.branch_id AND k.order_type = od.order_type
+          LEFT JOIN today_itm_created ic ON k.branch_id = ic.branch_id AND k.order_type = ic.order_type
+          LEFT JOIN today_itm_delivered id2 ON k.branch_id = id2.branch_id AND k.order_type = id2.order_type
+          LEFT JOIN today_ret tr ON k.branch_id = tr.branch_id AND k.order_type = tr.order_type
+        )
+      ` : `
+        combined_rows AS (
+          SELECT
+            r.branch_id, r.order_type,
+            r.orders_created, r.orders_delivered, r.orders_active,
+            r.items_created, r.items_delivered,
+            r.delivered_sales, r.delivered_cost, r.cost_covered_sales, r.delivered_discounts,
+            r.active_deposits, r.pending_remaining, r.pending_pipeline,
+            r.lost_revenue, r.lost_items_count, r.approved_returns, r.approved_returns_count, r.zero_amount_delivered
+          FROM public.outstock_daily_rollup r
+          WHERE ${rHistCond} ${rBranchCond}
+        )
+      `;
+
+      const [splitRes, branchRollRes] = await Promise.all([
+        db.query(`
+          WITH ${todayLiveCte}
+          SELECT
+            order_type,
+            COALESCE(SUM(orders_created), 0)::int AS total_orders,
+            COALESCE(SUM(orders_delivered), 0)::int AS delivered_orders,
+            COALESCE(SUM(orders_active), 0)::int AS active_orders,
+            COALESCE(SUM(items_created), 0)::int AS total_items,
+            COALESCE(SUM(items_delivered), 0)::int AS delivered_items,
+            COALESCE(SUM(delivered_sales), 0) AS delivered_sales,
+            COALESCE(SUM(delivered_cost), 0) AS delivered_cost,
+            COALESCE(SUM(cost_covered_sales), 0) AS cost_covered_sales,
+            COALESCE(SUM(delivered_discounts), 0) AS delivered_discounts,
+            COALESCE(SUM(active_deposits), 0) AS active_deposits,
+            COALESCE(SUM(pending_remaining), 0) AS pending_remaining,
+            COALESCE(SUM(pending_pipeline), 0) AS pending_pipeline,
+            COALESCE(SUM(lost_revenue), 0) AS lost_revenue,
+            COALESCE(SUM(lost_items_count), 0)::int AS lost_items_count,
+            COALESCE(SUM(approved_returns), 0) AS approved_returns,
+            COALESCE(SUM(approved_returns_count), 0)::int AS approved_returns_count,
+            COALESCE(SUM(zero_amount_delivered), 0)::int AS zero_amount_delivered
+          FROM combined_rows
+          GROUP BY order_type
+        `, rParams),
+        db.query(`
+          WITH ${todayLiveCte},
+          scoped AS (
+            SELECT * FROM combined_rows
+            ${normOrderType === 'all' ? '' : `WHERE order_type = '${normOrderType === 'branch' ? 'branch' : 'customer'}'`}
+          ),
+          agg AS (
+            SELECT
+              branch_id,
+              COALESCE(SUM(orders_created), 0)::int AS total_orders,
+              COALESCE(SUM(orders_delivered), 0)::int AS delivered_orders,
+              COALESCE(SUM(items_created), 0)::int AS total_items,
+              COALESCE(SUM(items_delivered), 0)::int AS delivered_items,
+              COALESCE(SUM(delivered_sales), 0) AS delivered_sales,
+              COALESCE(SUM(approved_returns), 0) AS approved_returns,
+              COALESCE(SUM(active_deposits), 0) AS active_deposits,
+              COALESCE(SUM(pending_remaining), 0) AS pending_amount,
+              COALESCE(SUM(lost_revenue), 0) AS lost_revenue
+            FROM scoped
+            GROUP BY branch_id
+          )
+          SELECT
+            b.id AS branch_id,
+            b.name AS branch_name,
+            COALESCE(a.total_orders, 0)::int AS total_orders,
+            COALESCE(a.delivered_orders, 0)::int AS delivered_orders,
+            COALESCE(a.total_items, 0)::int AS total_items,
+            COALESCE(a.delivered_items, 0)::int AS delivered_items,
+            COALESCE(a.delivered_sales, 0) AS delivered_sales,
+            GREATEST(0, COALESCE(a.delivered_sales, 0) - COALESCE(a.approved_returns, 0)) AS net_sales_after_returns,
+            COALESCE(a.approved_returns, 0) AS approved_returns,
+            COALESCE(a.active_deposits, 0) AS active_deposits,
+            COALESCE(a.pending_amount, 0) AS pending_amount,
+            COALESCE(a.lost_revenue, 0) AS lost_revenue
+          FROM public.outstock_branches b
+          LEFT JOIN agg a ON b.id = a.branch_id
+          ${branchId && branchId !== 'all' ? `WHERE b.id = $${rParams.length}` : ''}
+          ORDER BY delivered_sales DESC, total_orders DESC
+        `, rParams)
+      ]);
+
+      splitRollupRows = splitRes.rows || [];
+      rollupBranchRows = branchRollRes.rows || [];
+      const matchingScopeRows = normOrderType === 'all'
+        ? splitRollupRows
+        : splitRollupRows.filter((rw) => rw.order_type === normOrderType);
+
+      rollupSummary = matchingScopeRows.reduce((acc, rw) => {
+        acc.total_orders += parseInt(rw.total_orders || 0, 10);
+        acc.delivered_orders += parseInt(rw.delivered_orders || 0, 10);
+        acc.active_orders += parseInt(rw.active_orders || 0, 10);
+        acc.total_items += parseInt(rw.total_items || 0, 10);
+        acc.delivered_items += parseInt(rw.delivered_items || 0, 10);
+        acc.delivered_sales += parseFloat(rw.delivered_sales || 0);
+        acc.delivered_cost += parseFloat(rw.delivered_cost || 0);
+        acc.cost_covered_sales += parseFloat(rw.cost_covered_sales || 0);
+        acc.delivered_discounts += parseFloat(rw.delivered_discounts || 0);
+        acc.active_deposits += parseFloat(rw.active_deposits || 0);
+        acc.pending_remaining += parseFloat(rw.pending_remaining || 0);
+        acc.pending_pipeline += parseFloat(rw.pending_pipeline || 0);
+        acc.lost_revenue += parseFloat(rw.lost_revenue || 0);
+        acc.lost_items_count += parseInt(rw.lost_items_count || 0, 10);
+        acc.approved_returns += parseFloat(rw.approved_returns || 0);
+        acc.approved_returns_count += parseInt(rw.approved_returns_count || 0, 10);
+        acc.zero_amount_delivered += parseInt(rw.zero_amount_delivered || 0, 10);
+        return acc;
+      }, {
+        total_orders: 0, delivered_orders: 0, active_orders: 0,
+        total_items: 0, delivered_items: 0,
+        delivered_sales: 0, delivered_cost: 0, cost_covered_sales: 0, delivered_discounts: 0,
+        active_deposits: 0, pending_remaining: 0, pending_pipeline: 0,
+        lost_revenue: 0, lost_items_count: 0, approved_returns: 0, approved_returns_count: 0, zero_amount_delivered: 0
+      });
+    }
+  } catch (rollupErr) {
+    console.warn('⚠️ [Financial Rollup Fast-Path Fallback]:', rollupErr.message);
+    rollupSummary = null;
+  }
+
+  // استعلام ملخص الفصل (طلبات العملاء مقابل طلبات عجز الفروع) في حال عدم توفر الـ Rollup بعد
+  const splitFallbackSql = `
+    WITH ord_split AS (
+      SELECT
+        COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+        COUNT(o.id)::int AS total_orders,
+        COUNT(o.id) FILTER (WHERE o.order_status IN ('delivered', 'partially_delivered'))::int AS delivered_orders,
+        COUNT(o.id) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered'))::int AS active_orders,
+        COALESCE(SUM(COALESCE(o.realized_amount, o.net_amount, 0)) FILTER (WHERE o.order_status IN ('delivered', 'partially_delivered')), 0) AS delivered_sales,
+        COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) AS active_deposits,
+        COALESCE(SUM(o.remaining_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) AS pending_remaining
+      FROM public.outstock_orders o
+      WHERE 1=1 ${createdDateFilter} ${branchFilter}
+      GROUP BY 1
+    ),
+    itm_split AS (
+      SELECT
+        COALESCE(NULLIF(LOWER(TRIM(o.order_type)), ''), 'customer') AS order_type,
+        COUNT(i.id) FILTER (WHERE i.item_status <> 'cancelled_by_customer')::int AS total_items,
+        COUNT(i.id) FILTER (WHERE i.item_status = 'delivered')::int AS delivered_items
+      FROM public.outstock_order_items i
+      JOIN public.outstock_orders o ON i.order_id = o.id
+      WHERE 1=1 ${createdDateFilter} ${branchFilter}
+      GROUP BY 1
+    )
+    SELECT
+      COALESCE(os.order_type, is2.order_type) AS order_type,
+      COALESCE(os.total_orders, 0)::int AS total_orders,
+      COALESCE(os.delivered_orders, 0)::int AS delivered_orders,
+      COALESCE(os.active_orders, 0)::int AS active_orders,
+      COALESCE(is2.total_items, 0)::int AS total_items,
+      COALESCE(is2.delivered_items, 0)::int AS delivered_items,
+      COALESCE(os.delivered_sales, 0) AS delivered_sales,
+      COALESCE(os.active_deposits, 0) AS active_deposits,
+      COALESCE(os.pending_remaining, 0) AS pending_remaining
+    FROM ord_split os
+    FULL OUTER JOIN itm_split is2 ON os.order_type = is2.order_type
+  `;
+
+  // المسار الاحتياطي المُحسَّن (Sargable + Single-Pass) في حال عدم جهوزية جدول التجميع بعد
+  const deliveredSql = `
+    WITH order_realized AS (
+      SELECT
+        o.id,
+        o.branch_id,
+        o.order_status,
+        o.net_amount,
+        o.total_amount,
+        o.discount_value,
+        COALESCE(
+          o.realized_amount,
+          CASE
+            WHEN o.order_status = 'partially_delivered' THEN
+              GREATEST(
+                COALESCE((SELECT SUM(i.total_price) FROM public.outstock_order_items i WHERE i.order_id = o.id AND i.item_status = 'delivered' AND COALESCE(i.pruned_from_bill, false) = false), 0),
+                COALESCE((SELECT SUM(GREATEST(COALESCE(s.total_order_amount, 0), COALESCE(s.advance_deposit, 0) + COALESCE(s.remaining_collected, 0))) FROM public.outstock_branch_sales s WHERE s.order_id = o.id), 0)
+              )
+            ELSE
+              CASE
+                WHEN COALESCE(o.net_amount, 0) > 0 THEN o.net_amount
+                ELSE GREATEST(
+                  COALESCE((SELECT SUM(i.total_price) FROM public.outstock_order_items i WHERE i.order_id = o.id AND i.item_status = 'delivered' AND COALESCE(i.pruned_from_bill, false) = false), 0),
+                  COALESCE((SELECT SUM(GREATEST(COALESCE(s.total_order_amount, 0), COALESCE(s.advance_deposit, 0) + COALESCE(s.remaining_collected, 0))) FROM public.outstock_branch_sales s WHERE s.order_id = o.id), 0)
+                )
+              END
+          END
+        ) AS realized_amount,
+        COALESCE(o.discount_value, GREATEST(0, COALESCE(o.total_amount, 0) - COALESCE(o.net_amount, 0))) AS discount_amt
+      FROM public.outstock_orders o
+      WHERE o.order_status IN ('delivered', 'partially_delivered')
+        ${orderTypeCondO}
+        ${deliveredDateFilter} ${branchFilter}
+    )
+    SELECT
+      COUNT(*)::int AS delivered_count,
+      COALESCE(SUM(realized_amount), 0) AS delivered_sales_total,
+      COALESCE(SUM(discount_amt), 0) AS delivered_discounts_total,
+      COUNT(*) FILTER (WHERE realized_amount <= 0)::int AS zero_amount_delivered_count
+    FROM order_realized
+  `;
+
+  const returnsParams = [];
+  let retCond = `r.status = 'approved'`;
+  if (cleanFrom) {
+    returnsParams.push(cleanFrom);
+    retCond += ` AND COALESCE(r.procurement_replied_at, r.updated_at, r.created_at) >= ($${returnsParams.length}::date::timestamp AT TIME ZONE 'Africa/Cairo')`;
+  }
+  if (cleanTo) {
+    returnsParams.push(cleanTo);
+    retCond += ` AND COALESCE(r.procurement_replied_at, r.updated_at, r.created_at) < (($${returnsParams.length}::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+  }
+  if (branchId && branchId !== 'all') {
+    returnsParams.push(branchId);
+    retCond += ` AND r.branch_id = $${returnsParams.length}`;
+  }
+  if (normOrderType !== 'all') {
+    retCond += normOrderType === 'branch'
+      ? ` AND o.order_type = 'branch'`
+      : ` AND COALESCE(o.order_type, 'customer') <> 'branch'`;
+  }
+
+  const costSql = `
+    SELECT
+      COALESCE(SUM(
+        i.quantity * COALESCE(
+          NULLIF(i.unit_cost_snapshot, 0),
+          (
+            SELECT
+              CASE
+                WHEN COALESCE(m.last_cost_price, 0) > 0 THEN
+                  CASE WHEN LOWER(COALESCE(i.unit_type, 'pack')) = 'strip' THEN m.last_cost_price / GREATEST(1, COALESCE(m.pack_size, 1)) ELSE m.last_cost_price END
+                WHEN COALESCE(m.avg_cost_price, 0) > 0 THEN
+                  CASE WHEN LOWER(COALESCE(i.unit_type, 'pack')) = 'strip' THEN m.avg_cost_price / GREATEST(1, COALESCE(m.pack_size, 1)) ELSE m.avg_cost_price END
+                WHEN COALESCE(m.discount_percent, 0) > 0 THEN
+                  COALESCE(i.unit_price, 0) * (1 - LEAST(99, m.discount_percent) / 100.0)
+                ELSE 0
+              END
+            FROM public.outstock_medications m
+            WHERE (i.medication_id IS NOT NULL AND m.id = i.medication_id)
+               OR LOWER(TRIM(m.trade_name_en)) = LOWER(TRIM(i.medication_name))
+               OR LOWER(TRIM(m.trade_name_ar)) = LOWER(TRIM(i.medication_name))
+            LIMIT 1
+          ),
+          0
+        )
+      ), 0) as known_cost_total,
+      COALESCE(SUM(CASE WHEN COALESCE(i.unit_cost_snapshot, 0) > 0 THEN i.total_price ELSE 0 END), 0) as cost_covered_sales
+    FROM public.outstock_order_items i
+    JOIN public.outstock_orders o ON i.order_id = o.id
+    WHERE o.order_status IN ('delivered', 'partially_delivered')
+      ${orderTypeCondO}
+      AND i.item_status = 'delivered'
+      ${deliveredDateFilter} ${branchFilter}
+  `;
+
   const depositsSql = `
     SELECT
-      COUNT(DISTINCT o.id) as active_count,
+      COUNT(DISTINCT o.id)::int as active_count,
       COALESCE(SUM(o.paid_amount), 0) as active_deposits_total,
-      COALESCE(SUM(o.net_amount), 0) as active_pipeline_total,
+      COALESCE(SUM(
+        CASE
+          WHEN o.order_status = 'partially_delivered' THEN
+            GREATEST(COALESCE(o.paid_amount, 0) + COALESCE(o.remaining_amount, 0), 0)
+          ELSE COALESCE(o.net_amount, 0)
+        END
+      ), 0) as active_pipeline_total,
       COALESCE(SUM(o.remaining_amount), 0) as active_remaining_total
     FROM public.outstock_orders o
-    WHERE o.order_status IN ('pending_procurement', 'partially_restocked', 'ready_for_pickup')
-      ${dateFilter} ${branchFilter}
+    WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')
+      ${orderTypeCondO}
+      ${createdDateFilter} ${branchFilter}
   `;
-  const depositsRes = await db.query(depositsSql, params);
 
-  // 3. المبيعات الضائعة بسبب نواقص السوق والأصناف غير المتوفرة (Lost Revenue Opportunity)
   const lostSql = `
     SELECT
-      COUNT(DISTINCT i.id) as lost_items_count,
+      COUNT(DISTINCT i.id)::int as lost_items_count,
       COALESCE(SUM(i.total_price), 0) as lost_revenue_total
     FROM public.outstock_order_items i
     JOIN public.outstock_orders o ON i.order_id = o.id
     WHERE (i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled')
-      ${dateFilter} ${branchFilter}
+      ${orderTypeCondO}
+      ${createdDateFilter} ${branchFilter}
   `;
-  const lostRes = await db.query(lostSql, params);
 
-  // 4. مصفوفة مقارنة الفروع المالية (Branch Matrix)
+  const matrixParams = [];
+  let matrixCreatedCond = '';
+  let matrixDeliveredCond = '';
+  let matrixReturnsCond = '';
+  if (cleanFrom && cleanTo) {
+    matrixParams.push(cleanFrom, cleanTo);
+    matrixCreatedCond = ` AND o.created_at >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo') AND o.created_at < (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    matrixDeliveredCond = ` AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo') AND COALESCE(o.delivered_at, o.created_at) < (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    matrixReturnsCond = ` AND COALESCE(r.procurement_replied_at, r.updated_at, r.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo') AND COALESCE(r.procurement_replied_at, r.updated_at, r.created_at) < (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+  } else if (cleanFrom) {
+    matrixParams.push(cleanFrom);
+    matrixCreatedCond = ` AND o.created_at >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    matrixDeliveredCond = ` AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    matrixReturnsCond = ` AND COALESCE(r.procurement_replied_at, r.updated_at, r.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')`;
+  } else if (cleanTo) {
+    matrixParams.push(cleanTo);
+    matrixCreatedCond = ` AND o.created_at < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    matrixDeliveredCond = ` AND COALESCE(o.delivered_at, o.created_at) < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+    matrixReturnsCond = ` AND COALESCE(r.procurement_replied_at, r.updated_at, r.created_at) < (($1::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`;
+  }
+  let matrixBranchWhere = '';
+  if (branchId && branchId !== 'all') {
+    matrixParams.push(branchId);
+    matrixBranchWhere = `WHERE b.id = $${matrixParams.length}`;
+  }
+
   const branchMatrixSql = `
+    WITH ord_created AS (
+      SELECT
+        o.branch_id,
+        COUNT(DISTINCT o.id)::int AS total_orders,
+        COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) AS active_deposits,
+        COALESCE(SUM(o.remaining_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'in_preparation', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) AS pending_amount
+      FROM public.outstock_orders o
+      WHERE 1=1 ${orderTypeCondO} ${matrixCreatedCond}
+      GROUP BY o.branch_id
+    ),
+    ord_delivered AS (
+      SELECT
+        o.branch_id,
+        COUNT(DISTINCT o.id)::int AS delivered_orders,
+        COALESCE(SUM(COALESCE(o.realized_amount, o.net_amount, 0)), 0) AS delivered_sales
+      FROM public.outstock_orders o
+      WHERE o.order_status IN ('delivered', 'partially_delivered')
+        ${orderTypeCondO} ${matrixDeliveredCond}
+      GROUP BY o.branch_id
+    ),
+    lost_agg AS (
+      SELECT
+        o.branch_id,
+        COALESCE(SUM(i.total_price), 0) AS lost_revenue
+      FROM public.outstock_order_items i
+      JOIN public.outstock_orders o ON i.order_id = o.id
+      WHERE (i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled')
+        ${orderTypeCondO} ${matrixCreatedCond}
+      GROUP BY o.branch_id
+    ),
+    ret_agg AS (
+      SELECT
+        r.branch_id,
+        COALESCE(SUM(r.total_refund_amount), 0) AS approved_returns
+      FROM public.outstock_order_returns r
+      LEFT JOIN public.outstock_orders o ON r.order_id = o.id
+      WHERE r.status = 'approved'
+        ${normOrderType === 'all' ? '' : (normOrderType === 'branch' ? " AND o.order_type = 'branch'" : " AND COALESCE(o.order_type, 'customer') <> 'branch'")}
+        ${matrixReturnsCond}
+      GROUP BY r.branch_id
+    )
     SELECT
       b.id as branch_id,
       b.name as branch_name,
-      COUNT(DISTINCT o.id) as total_orders,
-      COUNT(DISTINCT o.id) FILTER (WHERE o.order_status = 'delivered') as delivered_orders,
-      COALESCE(SUM(o.net_amount) FILTER (WHERE o.order_status = 'delivered'), 0) as delivered_sales,
-      COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'partially_restocked', 'ready_for_pickup')), 0) as active_deposits,
-      COALESCE(SUM(o.net_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'partially_restocked', 'ready_for_pickup')), 0) as pending_amount,
-      COALESCE((
-        SELECT SUM(i2.total_price)
-        FROM public.outstock_order_items i2
-        JOIN public.outstock_orders o2 ON i2.order_id = o2.id
-        WHERE o2.branch_id = b.id AND (i2.item_status = 'unavailable' OR o2.order_status = 'cancelled')
-      ), 0) as lost_revenue
+      COALESCE(oc.total_orders, 0) as total_orders,
+      COALESCE(od.delivered_orders, 0) as delivered_orders,
+      COALESCE(od.delivered_sales, 0) as delivered_sales,
+      GREATEST(0, COALESCE(od.delivered_sales, 0) - COALESCE(ra.approved_returns, 0)) as net_sales_after_returns,
+      COALESCE(ra.approved_returns, 0) as approved_returns,
+      COALESCE(oc.active_deposits, 0) as active_deposits,
+      COALESCE(oc.pending_amount, 0) as pending_amount,
+      COALESCE(la.lost_revenue, 0) as lost_revenue
     FROM public.outstock_branches b
-    LEFT JOIN public.outstock_orders o ON b.id = o.branch_id ${dateFilter}
-    GROUP BY b.id, b.name
-    ORDER BY delivered_sales DESC
+    LEFT JOIN ord_created oc ON b.id = oc.branch_id
+    LEFT JOIN ord_delivered od ON b.id = od.branch_id
+    LEFT JOIN lost_agg la ON b.id = la.branch_id
+    LEFT JOIN ret_agg ra ON b.id = ra.branch_id
+    ${matrixBranchWhere}
+    ORDER BY delivered_sales DESC, total_orders DESC
   `;
-  const branchMatrixRes = await db.query(branchMatrixSql, params.slice(0, fromDate && toDate ? 2 : (fromDate ? 1 : 0)));
 
-  // 5. رادار أعلى 10 أصناف تسببت في نزيف الإيرادات (Top Revenue Drainers)
+  // 5. رادار أعلى 10 أصناف تسببت في نزيف الإيرادات (مع توضيح نوع الطلب)
   const topLostSql = `
     SELECT
-      i.medication_name,
-      SUM(i.quantity) as total_lost_qty,
+      MAX(TRIM(i.medication_name)) AS medication_name,
+      SUM(i.quantity)::int as total_lost_qty,
       AVG(i.unit_price) as avg_price,
       SUM(i.total_price) as total_lost_amount,
-      COUNT(DISTINCT o.branch_id) as branches_count,
-      COUNT(DISTINCT o.id) as orders_count
+      COUNT(DISTINCT o.branch_id)::int as branches_count,
+      COUNT(DISTINCT o.id)::int as orders_count,
+      COUNT(DISTINCT o.id) FILTER (WHERE COALESCE(o.order_type, 'customer') <> 'branch')::int as customer_orders_count,
+      COUNT(DISTINCT o.id) FILTER (WHERE o.order_type = 'branch')::int as branch_orders_count
     FROM public.outstock_order_items i
     JOIN public.outstock_orders o ON i.order_id = o.id
     WHERE (i.item_status IN ('unavailable', 'unavailable_in_market') OR o.order_status = 'cancelled')
-      ${dateFilter} ${branchFilter}
-    GROUP BY i.medication_name
+      ${orderTypeCondO}
+      ${createdDateFilter} ${branchFilter}
+    GROUP BY LOWER(TRIM(i.medication_name))
     ORDER BY total_lost_amount DESC
     LIMIT 10
   `;
-  const topLostRes = await db.query(topLostSql, params);
 
-  // 6. آخر عمليات التحصيل والتسليم المسجلة بالفروع
+  // 6. آخر عمليات التحصيل والتسليم المسجلة بالفروع (مع نوع الطلب)
+  const recentParams = [];
+  const recentConds = ['1=1'];
+  if (branchId && branchId !== 'all') {
+    recentParams.push(branchId);
+    recentConds.push(`s.branch_id = $${recentParams.length}`);
+  }
+  if (cleanFrom) {
+    recentParams.push(cleanFrom);
+    recentConds.push(`s.created_at >= ($${recentParams.length}::date::timestamp AT TIME ZONE 'Africa/Cairo')`);
+  }
+  if (cleanTo) {
+    recentParams.push(cleanTo);
+    recentConds.push(`s.created_at < (($${recentParams.length}::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')`);
+  }
+  if (normOrderType === 'branch') {
+    recentConds.push(`o.order_type = 'branch'`);
+  } else if (normOrderType === 'customer') {
+    recentConds.push(`COALESCE(o.order_type, 'customer') <> 'branch'`);
+  }
   const recentSalesSql = `
-    SELECT s.*, b.name as branch_name
+    SELECT s.*, b.name as branch_name, COALESCE(o.order_type, 'customer') AS order_type, o.order_number
     FROM public.outstock_branch_sales s
     LEFT JOIN public.outstock_branches b ON s.branch_id = b.id
-    ${branchId && branchId !== 'all' ? 'WHERE s.branch_id = $1' : ''}
+    LEFT JOIN public.outstock_orders o ON s.order_id = o.id
+    WHERE ${recentConds.join(' AND ')}
     ORDER BY s.created_at DESC
-    LIMIT 15
+    LIMIT 25
   `;
-  const recentSalesRes = await db.query(recentSalesSql, branchId && branchId !== 'all' ? [branchId] : []);
+
+  // إذا نجح مسار الـ Rollup المسبق، نُقلّص الاستعلامات الثقيلة من 10 إلى 4 استعلامات خفيفة جداً!
+  const useRollup = Boolean(rollupSummary);
+
+  const [
+    deliveredRes,
+    approvedReturnsRes,
+    costRes,
+    depositsRes,
+    lostRes,
+    branchMatrixRes,
+    splitResFallback,
+    topLostRes,
+    recentSalesRes,
+    prevCompRes,
+    staleRes
+  ] = await Promise.all([
+    useRollup ? Promise.resolve(null) : db.query(deliveredSql, params),
+    useRollup ? Promise.resolve(null) : db.query(`
+      SELECT COALESCE(SUM(r.total_refund_amount), 0) as approved_returns_total, COUNT(*)::int as approved_returns_count
+      FROM public.outstock_order_returns r
+      LEFT JOIN public.outstock_orders o ON r.order_id = o.id
+      WHERE ${retCond}
+    `, returnsParams).catch(() => ({ rows: [{ approved_returns_total: 0, approved_returns_count: 0 }] })),
+    useRollup ? Promise.resolve(null) : db.query(costSql, params).catch(() => ({ rows: [{ known_cost_total: 0, cost_covered_sales: 0 }] })),
+    useRollup ? Promise.resolve(null) : db.query(depositsSql, params),
+    useRollup ? Promise.resolve(null) : db.query(lostSql, params),
+    useRollup ? Promise.resolve(null) : db.query(branchMatrixSql, matrixParams),
+    useRollup ? Promise.resolve(null) : db.query(splitFallbackSql, params).catch(() => ({ rows: [] })),
+    db.query(topLostSql, params),
+    db.query(recentSalesSql, recentParams),
+    (async () => {
+      if (!fromDate || !String(fromDate).endsWith('-01')) return null;
+      try {
+        const [yStr, mStr] = String(fromDate).slice(0, 7).split('-');
+        const yr = parseInt(yStr, 10);
+        const mo = parseInt(mStr, 10);
+        if (!(yr > 2000 && mo >= 1 && mo <= 12)) return null;
+        const prevDate = new Date(Date.UTC(yr, mo - 2, 1));
+        const prevYm = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+        const lastDayPrev = new Date(Date.UTC(prevDate.getUTCFullYear(), prevDate.getUTCMonth() + 1, 0)).getUTCDate();
+        const prevFrom = `${prevYm}-01`;
+        const prevTo = `${prevYm}-${String(lastDayPrev).padStart(2, '0')}`;
+        if (useRollup) {
+          const rp = [prevFrom, prevTo];
+          let rb = '';
+          if (branchId && branchId !== 'all') {
+            rp.push(branchId);
+            rb = ` AND r.branch_id = $3`;
+          }
+          const rr = await db.query(`
+            SELECT
+              COALESCE(SUM(r.orders_delivered), 0)::int AS prev_delivered_count,
+              COALESCE(SUM(r.delivered_sales), 0) AS prev_delivered_sales
+            FROM public.outstock_daily_rollup r
+            WHERE r.stat_date >= $1::date AND r.stat_date <= $2::date
+              ${rollupOrderTypeCond} ${rb}
+          `, rp);
+          if (parseInt(rr.rows[0]?.prev_delivered_count || 0, 10) > 0 || parseFloat(rr.rows[0]?.prev_delivered_sales || 0) > 0) {
+            return { prevYm, row: rr.rows[0] };
+          }
+        }
+        const prevParams = [prevFrom, prevTo];
+        let prevBrCond = '';
+        if (branchId && branchId !== 'all') {
+          prevParams.push(branchId);
+          prevBrCond = ` AND o.branch_id = $${prevParams.length}`;
+        }
+        const prevRes = await db.query(`
+          SELECT
+            COUNT(*)::int AS prev_delivered_count,
+            COALESCE(SUM(COALESCE(o.realized_amount, CASE WHEN COALESCE(o.net_amount, 0) > 0 THEN o.net_amount ELSE 0 END)), 0) AS prev_delivered_sales
+          FROM public.outstock_orders o
+          WHERE o.order_status IN ('delivered', 'partially_delivered')
+            ${orderTypeCondO}
+            AND COALESCE(o.delivered_at, o.created_at) >= ($1::date::timestamp AT TIME ZONE 'Africa/Cairo')
+            AND COALESCE(o.delivered_at, o.created_at) < (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE 'Africa/Cairo')
+            ${prevBrCond}
+        `, prevParams);
+        return { prevYm, row: prevRes.rows[0] };
+      } catch {
+        return null;
+      }
+    })(),
+    (async () => {
+      try {
+        const staleParams = [];
+        let staleBr = '';
+        if (branchId && branchId !== 'all') {
+          staleParams.push(branchId);
+          staleBr = ` AND branch_id = $${staleParams.length}`;
+        }
+        const sr = await db.query(`
+          SELECT COUNT(*)::int AS cnt
+          FROM public.outstock_branch_stock
+          WHERE available_quantity > 0
+            AND COALESCE(last_procured_at, updated_at) < (CURRENT_TIMESTAMP - INTERVAL '7 days')
+            ${staleBr}
+        `, staleParams);
+        return parseInt(sr.rows[0]?.cnt || 0, 10);
+      } catch {
+        return 0;
+      }
+    })()
+  ]);
+
+  const deliveredSales = useRollup ? rollupSummary.delivered_sales : parseFloat(deliveredRes.rows[0]?.delivered_sales_total || 0);
+  const approvedReturnsTotal = useRollup ? rollupSummary.approved_returns : parseFloat(approvedReturnsRes.rows[0]?.approved_returns_total || 0);
+  const approvedReturnsCount = useRollup ? rollupSummary.approved_returns_count : parseInt(approvedReturnsRes.rows[0]?.approved_returns_count || 0, 10);
+  const netSalesAfterReturns = Math.max(0, deliveredSales - approvedReturnsTotal);
+  const knownCostTotal = useRollup ? rollupSummary.delivered_cost : parseFloat(costRes.rows[0]?.known_cost_total || 0);
+  const costCoveredSales = useRollup ? rollupSummary.cost_covered_sales : parseFloat(costRes.rows[0]?.cost_covered_sales || 0);
+  const grossProfitOnCovered = Math.max(0, costCoveredSales - knownCostTotal);
+  const grossMarginPct = costCoveredSales > 0 ? parseFloat(((grossProfitOnCovered / costCoveredSales) * 100).toFixed(1)) : 0;
+
+  let previousPeriodComparison = null;
+  if (prevCompRes?.row) {
+    const prevSales = parseFloat(prevCompRes.row.prev_delivered_sales || 0);
+    const prevCount = parseInt(prevCompRes.row.prev_delivered_count || 0, 10);
+    const growthPct = prevSales > 0 ? parseFloat((((deliveredSales - prevSales) / prevSales) * 100).toFixed(1)) : null;
+    previousPeriodComparison = {
+      prevMonthPeriod: prevCompRes.prevYm,
+      prevDeliveredSales: prevSales,
+      prevDeliveredCount: prevCount,
+      salesGrowthPct: growthPct
+    };
+  }
+  const staleBranchStockCount = staleRes || 0;
+
+  const rawSplitRows = useRollup ? (splitRollupRows || []) : (splitResFallback?.rows || []);
+  const splitMap = {
+    customer: { totalOrders: 0, deliveredOrders: 0, activeOrders: 0, totalItems: 0, deliveredItems: 0, deliveredSales: 0, activeDeposits: 0, pendingRemaining: 0 },
+    branch: { totalOrders: 0, deliveredOrders: 0, activeOrders: 0, totalItems: 0, deliveredItems: 0, deliveredSales: 0, activeDeposits: 0, pendingRemaining: 0 }
+  };
+  for (const sr of rawSplitRows) {
+    const key = sr.order_type === 'branch' ? 'branch' : 'customer';
+    splitMap[key].totalOrders += parseInt(sr.total_orders || 0, 10);
+    splitMap[key].deliveredOrders += parseInt(sr.delivered_orders || 0, 10);
+    splitMap[key].activeOrders += parseInt(sr.active_orders || 0, 10);
+    splitMap[key].totalItems += parseInt(sr.total_items || 0, 10);
+    splitMap[key].deliveredItems += parseInt(sr.delivered_items || 0, 10);
+    splitMap[key].deliveredSales += parseFloat(sr.delivered_sales || 0);
+    splitMap[key].activeDeposits += parseFloat(sr.active_deposits || 0);
+    splitMap[key].pendingRemaining += parseFloat(sr.pending_remaining || 0);
+  }
+
+  const finalBranchRows = useRollup ? (rollupBranchRows || []) : (branchMatrixRes?.rows || []);
 
   return {
     success: true,
+    orderType: normOrderType,
+    dataSource: useRollup ? 'daily_rollup_hybrid' : 'live_optimized',
+    splitSummary: splitMap,
     kpis: {
-      deliveredSales: parseFloat(deliveredRes.rows[0]?.delivered_sales_total || 0),
-      deliveredOrdersCount: parseInt(deliveredRes.rows[0]?.delivered_count || 0, 10),
-      deliveredDiscounts: parseFloat(deliveredRes.rows[0]?.delivered_discounts_total || 0),
-      activeDeposits: parseFloat(depositsRes.rows[0]?.active_deposits_total || 0),
-      pendingPipeline: parseFloat(depositsRes.rows[0]?.active_pipeline_total || 0),
-      pendingRemaining: parseFloat(depositsRes.rows[0]?.active_remaining_total || 0),
-      activeOrdersCount: parseInt(depositsRes.rows[0]?.active_count || 0, 10),
-      lostRevenue: parseFloat(lostRes.rows[0]?.lost_revenue_total || 0),
-      lostItemsCount: parseInt(lostRes.rows[0]?.lost_items_count || 0, 10)
+      deliveredSales,
+      netSalesAfterReturns,
+      approvedReturnsTotal,
+      approvedReturnsCount,
+      knownCostTotal: parseFloat(knownCostTotal.toFixed(2)),
+      costCoveredSales: parseFloat(costCoveredSales.toFixed(2)),
+      estimatedGrossProfit: parseFloat(grossProfitOnCovered.toFixed(2)),
+      grossMarginPct,
+      deliveredOrdersCount: useRollup ? rollupSummary.delivered_orders : parseInt(deliveredRes.rows[0]?.delivered_count || 0, 10),
+      deliveredDiscounts: useRollup ? rollupSummary.delivered_discounts : parseFloat(deliveredRes.rows[0]?.delivered_discounts_total || 0),
+      activeDeposits: useRollup ? rollupSummary.active_deposits : parseFloat(depositsRes.rows[0]?.active_deposits_total || 0),
+      pendingPipeline: useRollup ? rollupSummary.pending_pipeline : parseFloat(depositsRes.rows[0]?.active_pipeline_total || 0),
+      pendingRemaining: useRollup ? rollupSummary.pending_remaining : parseFloat(depositsRes.rows[0]?.active_remaining_total || 0),
+      activeOrdersCount: useRollup ? rollupSummary.active_orders : parseInt(depositsRes.rows[0]?.active_count || 0, 10),
+      lostRevenue: useRollup ? rollupSummary.lost_revenue : parseFloat(lostRes.rows[0]?.lost_revenue_total || 0),
+      lostItemsCount: useRollup ? rollupSummary.lost_items_count : parseInt(lostRes.rows[0]?.lost_items_count || 0, 10)
     },
-    branchMatrix: branchMatrixRes.rows.map(b => ({
-      ...b,
-      total_orders: parseInt(b.total_orders || 0, 10),
-      delivered_orders: parseInt(b.delivered_orders || 0, 10),
-      delivered_sales: parseFloat(b.delivered_sales || 0),
-      active_deposits: parseFloat(b.active_deposits || 0),
-      pending_amount: parseFloat(b.pending_amount || 0),
-      lost_revenue: parseFloat(b.lost_revenue || 0),
-      collection_rate: parseFloat(b.delivered_sales || 0) + parseFloat(b.pending_amount || 0) > 0
-        ? parseFloat(((parseFloat(b.delivered_sales || 0) / (parseFloat(b.delivered_sales || 0) + parseFloat(b.pending_amount || 0))) * 100).toFixed(1))
-        : 100
-    })),
-    topLostItems: topLostRes.rows.map(t => ({
+    previousPeriodComparison,
+    anomalies: {
+      zeroAmountDeliveredCount: useRollup ? rollupSummary.zero_amount_delivered : parseInt(deliveredRes.rows[0]?.zero_amount_delivered_count || 0, 10),
+      staleBranchStockCount
+    },
+    branchMatrix: finalBranchRows.map((b) => {
+      const ds = parseFloat(b.delivered_sales || 0);
+      const pa = parseFloat(b.pending_amount || 0);
+      return {
+        ...b,
+        total_orders: parseInt(b.total_orders || 0, 10),
+        delivered_orders: parseInt(b.delivered_orders || 0, 10),
+        total_items: parseInt(b.total_items || 0, 10),
+        delivered_items: parseInt(b.delivered_items || 0, 10),
+        delivered_sales: ds,
+        net_sales_after_returns: parseFloat(b.net_sales_after_returns || 0),
+        approved_returns: parseFloat(b.approved_returns || 0),
+        active_deposits: parseFloat(b.active_deposits || 0),
+        pending_amount: pa,
+        lost_revenue: parseFloat(b.lost_revenue || 0),
+        collection_rate: ds + pa > 0
+          ? parseFloat(((ds / (ds + pa)) * 100).toFixed(1))
+          : 100
+      };
+    }),
+    topLostItems: topLostRes.rows.map((t) => ({
       ...t,
       total_lost_qty: parseInt(t.total_lost_qty || 0, 10),
       avg_price: parseFloat(t.avg_price || 0),
       total_lost_amount: parseFloat(t.total_lost_amount || 0),
       branches_count: parseInt(t.branches_count || 0, 10),
-      orders_count: parseInt(t.orders_count || 0, 10)
+      orders_count: parseInt(t.orders_count || 0, 10),
+      customer_orders_count: parseInt(t.customer_orders_count || 0, 10),
+      branch_orders_count: parseInt(t.branch_orders_count || 0, 10)
     })),
     recentSales: recentSalesRes.rows
   };

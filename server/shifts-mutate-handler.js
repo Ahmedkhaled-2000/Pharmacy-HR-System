@@ -243,10 +243,12 @@ export async function executeShiftMutationCore({
       };
     }
 
-    // فحص حارس الدورة المجمدة لجميع التواريخ المتأثرة
+    // فحص حارس الدورة المجمدة لجميع التواريخ المتأثرة (بما فيها التاريخ السابق عند ترحيل الوردية تشغيلياً)
     const candidateDates = new Set();
     if (date) candidateDates.add(String(date).slice(0, 10));
+    if (body?.previousDate) candidateDates.add(String(body.previousDate).slice(0, 10));
     if (shiftPatch?.date) candidateDates.add(String(shiftPatch.date).slice(0, 10));
+    if (shiftPatch?.actualPunchDate) candidateDates.add(String(shiftPatch.actualPunchDate).slice(0, 10));
     if (Array.isArray(targets)) {
       targets.forEach((t) => { if (t?.date) candidateDates.add(String(t.date).slice(0, 10)); });
     }

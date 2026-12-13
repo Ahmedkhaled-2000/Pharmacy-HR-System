@@ -402,7 +402,7 @@ export function evaluateServerApprovalPolicy(request = {}, settings = {}) {
     'loan', 'advance', 'meds', 'credit_medicine', 'complaint', 'eval_edit_request',
     'profile_update', 'penalty_objection', 'disciplinary_penalty', 'bonus',
     'biometric_registration', 'biometric_reset', 'biometric_verification', 'device_punch_mapping',
-    'fixed_day_hours_approval'
+    'fixed_day_hours_approval', 'mobile_permission_unlock'
   ]);
 
   let requiresBranch = matched
@@ -413,7 +413,7 @@ export function evaluateServerApprovalPolicy(request = {}, settings = {}) {
     ? (matched.reqAdmin !== false && matched.requiresSuperAdmin !== false)
     : true;
 
-  if (normType === 'fixed_day_hours_approval') {
+  if (normType === 'fixed_day_hours_approval' || normType === 'mobile_permission_unlock') {
     requiresBranch = false;
     requiresAdmin = true;
   }
@@ -512,6 +512,14 @@ export function enforceDecisionRBAC({
       allowed: false,
       statusCode: 403,
       error: '⛔ غير مصرح: اعتماد أو رفض نقص ساعات يوم (الراتب الثابت) يقتصر على الإدارة العليا والمالك فقط.'
+    };
+  }
+
+  if (policy.normType === 'mobile_permission_unlock') {
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: '⛔ غير مصرح: اعتماد أو رفض طلب إتاحة صلاحيات تطبيق الأندرويد يقتصر على الإدارة العليا والمالك فقط.'
     };
   }
 

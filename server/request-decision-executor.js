@@ -20,6 +20,10 @@ import {
   FIXED_HOURS_DEFICIT_REJECTION_REASON,
   evaluateShiftFixedHoursDeficit
 } from './fixed-salary-helpers.js';
+import {
+  applyTimedPermissionGrantToSettings,
+  revokeTimedPermissionGrantFromSettings
+} from './mobile-rbac-core.js';
 
 const TERMINAL_STATUSES = new Set(['approved', 'rejected', 'cancelled', 'waived', 'paid', 'partial', 'modified', 'overridden']);
 
@@ -960,14 +964,30 @@ export async function applyServerRequestDecisionSideEffects({
       if (sch && typeof sch === 'object' && Object.keys(sch).length > 0) {
         const targetMonth = String(decidedRequest.month || decidedRequest.cycleMonth || (decidedRequest.fromDate ? String(decidedRequest.fromDate).slice(0, 7) : '') || nowIso.slice(0, 7)).slice(0, 7);
         const targetBranchId = decidedRequest.branchId || empObj?.branchId || null;
-        const rIdx = settings.rosters.findIndex((ros) => ros && (
-          idVariations.has(String(ros.id)) ||
-          (matchEmpItem(ros, empIdStr, empCodeStr) && (!ros.month || String(ros.month).slice(0, 7) === targetMonth) && (!targetBranchId || !ros.branchId || String(ros.branchId) === String(targetBranchId)))
-        ));
+        const isMultiB = Boolean(empObj?.isMultiBranch || (Array.isArray(empObj?.branchesDetails) && empObj.branchesDetails.length > 1));
+        const canonicalId = (isMultiB && targetBranchId)
+          ? `roster_${resolvedEmpId}_${targetMonth}_b_${targetBranchId}`
+          : (String(decidedRequest.id).startsWith('roster_') ? decidedRequest.id : `roster_${resolvedEmpId}_${targetMonth}`);
+        const rIdx = settings.rosters.findIndex((ros) => {
+          if (!ros) return false;
+          if (idVariations.has(String(ros.id)) || String(ros.id) === canonicalId) return true;
+          if (!matchEmpItem(ros, empIdStr, empCodeStr)) return false;
+          const rosMonth = ros.month ? String(ros.month).slice(0, 7) : '';
+          if (rosMonth && rosMonth !== targetMonth) return false;
+          const isUni = Boolean(ros.isUnifiedMaster || String(ros.id || '').includes('unified'));
+          if (isMultiB && targetBranchId) {
+            return !isUni && ros.branchId && String(ros.branchId) === String(targetBranchId);
+          }
+          return !targetBranchId || !ros.branchId || String(ros.branchId) === String(targetBranchId);
+        });
         if (rIdx >= 0) {
           const prevRos = settings.rosters[rIdx];
           settings.rosters[rIdx] = {
             ...prevRos,
+            id: isMultiB && targetBranchId ? canonicalId : prevRos.id,
+            branchId: targetBranchId || prevRos.branchId,
+            isMultiBranch: isMultiB,
+            isUnifiedMaster: !isMultiB || !targetBranchId ? prevRos.isUnifiedMaster : false,
             schedule: decidedRequest.type === 'shift_adjustment' ? { ...(prevRos.schedule || {}), ...sch } : sch,
             status: 'approved',
             adminApproved: true,
@@ -979,12 +999,14 @@ export async function applyServerRequestDecisionSideEffects({
           };
         } else {
           settings.rosters.unshift({
-            id: String(decidedRequest.id).startsWith('roster_') ? decidedRequest.id : `roster_${decidedRequest.id}`,
+            id: canonicalId,
             employeeId: resolvedEmpId,
             employeeCode: resolvedEmpCode,
             employeeName: resolvedEmpName,
             branchId: targetBranchId,
             branchName: decidedRequest.branchName || empObj?.branchName || '',
+            isMultiBranch: isMultiB,
+            isUnifiedMaster: !isMultiB || !targetBranchId,
             month: targetMonth,
             schedule: sch,
             status: 'approved',
@@ -1381,15 +1403,34 @@ export async function applyServerRequestDecisionSideEffects({
       }
     }
 
-    // 13. تحديث البيانات الشخصية
+    // 13. تحديث البيانات الشخصية (تُعتمد وتُطبق في ملف الموظف فقط عند موافقة الإدارة العليا)
     if (normType === 'profile_update') {
       const proposed = decidedRequest.proposedChanges || decidedRequest.proposed || {};
+      const normalizedPhones = Array.isArray(proposed.phones)
+        ? proposed.phones
+            .map((p, idx) => typeof p === 'object' && p
+              ? { id: String(p.id || idx + 1), number: String(p.number || '').replace(/\D/g, ''), type: p.type || 'mobile' }
+              : { id: String(idx + 1), number: String(p || '').replace(/\D/g, ''), type: 'mobile' })
+            .filter((p) => p.number.length > 0)
+        : null;
+      const primaryPhoneFromProposed = (proposed.phone && String(proposed.phone).trim())
+        ? String(proposed.phone).replace(/\D/g, '')
+        : (normalizedPhones && normalizedPhones.length > 0 ? normalizedPhones[0].number : undefined);
+
       settings.employees = employees.map((e) => {
         if (e && String(e.id) === String(resolvedEmpId)) {
           const nextEmp = {
             ...e,
-            ...(proposed.address !== undefined ? { address: proposed.address } : {}),
-            ...(proposed.maritalStatus ? { maritalStatus: proposed.maritalStatus } : {}),
+            ...(proposed.name !== undefined && String(proposed.name).trim() ? { name: String(proposed.name).trim(), displayName: String(proposed.name).trim() } : {}),
+            ...(proposed.nickname !== undefined ? { nickname: String(proposed.nickname || '').trim() } : {}),
+            ...(primaryPhoneFromProposed !== undefined && primaryPhoneFromProposed ? { phone: primaryPhoneFromProposed } : {}),
+            ...(normalizedPhones && normalizedPhones.length > 0 ? { phones: normalizedPhones } : {}),
+            ...(proposed.email !== undefined ? { email: String(proposed.email || '').trim() } : {}),
+            ...(proposed.relativePhone !== undefined ? { relativePhone: String(proposed.relativePhone || '').replace(/\D/g, '') } : {}),
+            ...(proposed.nationalId !== undefined && String(proposed.nationalId).trim() ? { nationalId: String(proposed.nationalId).replace(/\D/g, '') } : {}),
+            ...(proposed.dob !== undefined ? { dob: String(proposed.dob || '').trim() } : {}),
+            ...(proposed.address !== undefined ? { address: String(proposed.address || '').trim() } : {}),
+            ...(proposed.maritalStatus ? { maritalStatus: String(proposed.maritalStatus).trim() } : {}),
             ...(proposed.photoUrl ? { photoUrl: proposed.photoUrl, photo: proposed.photoUrl } : {}),
             updatedAt: nowIso
           };
@@ -1430,6 +1471,35 @@ export async function applyServerRequestDecisionSideEffects({
         return nextFdhShift;
       });
       if (shiftChanged) touchedSlices.add('shifts');
+    }
+
+    // 15. اعتماد طلب إتاحة صلاحية تطبيق الأندرويد (mobile_permission_unlock) لهذا الموظف فقط
+    if (normType === 'mobile_permission_unlock') {
+      const grantOutcome = applyTimedPermissionGrantToSettings({
+        settings,
+        decidedRequest,
+        grantSpec: {
+          permissionKey: overrides.permissionKey || overrides.permKey || decidedRequest.permissionKey || decidedRequest.permKey,
+          durationMode: overrides.durationMode || overrides.unlockMode || decidedRequest.durationMode || (overrides.permanent ? 'permanent' : 'hours'),
+          durationValue: overrides.durationValue ?? decidedRequest.durationValue,
+          startsAt: overrides.startsAt || decidedRequest.startsAt,
+          expiresAt: overrides.expiresAt || decidedRequest.expiresAt,
+          permanent: overrides.permanent === true || overrides.durationMode === 'permanent',
+          note: overrides.adminNotes || overrides.reason || decidedRequest.adminNotes || decidedRequest.reason || ''
+        },
+        actorName,
+        nowIso
+      });
+      if (grantOutcome?.applied && grantOutcome.grant) {
+        decidedRequest.grantedPermission = grantOutcome.grant;
+        decidedRequest.unlockDurationMode = grantOutcome.grant.durationMode;
+        decidedRequest.unlockDurationValue = grantOutcome.grant.durationValue;
+        decidedRequest.unlockDurationDesc = grantOutcome.durationDesc;
+        decidedRequest.unlockStartsAt = grantOutcome.grant.startsAt;
+        decidedRequest.unlockExpiresAt = grantOutcome.grant.expiresAt;
+        decidedRequest.unlockPermanent = grantOutcome.grant.permanent;
+        touchedSlices.add('orgSettings');
+      }
     }
   } else if (isReject || isCancel) {
     // آثار الرفض أو الإلغاء
@@ -1660,6 +1730,18 @@ export async function applyServerRequestDecisionSideEffects({
         deltaResult.removedAdjustmentIds.push(...removedIds.map(String));
         touchedSlices.add('adjustments');
         touchedSlices.add('_deletedIds');
+      }
+    } else if (isCancel && normType === 'mobile_permission_unlock') {
+      const revokeRes = revokeTimedPermissionGrantFromSettings({
+        settings,
+        empIdentifier: empCodeStr || empIdStr,
+        permKey: decidedRequest.permissionKey || decidedRequest.permKey,
+        grantId: decidedRequest.grantedPermission?.grantId,
+        actorName,
+        nowIso
+      });
+      if (revokeRes?.revoked) {
+        touchedSlices.add('orgSettings');
       }
     }
   }
@@ -1981,6 +2063,9 @@ export async function executeServerRequestDecision({
             source: 'whatsapp_decision'
           });
         }
+      }
+      if (lockResult.touchedSlices.includes('orgSettings') && lockResult.settingsSnapshot?.orgSettings?.mobileAppPermissions) {
+        io.emit('mobile_permissions:updated', lockResult.settingsSnapshot.orgSettings.mobileAppPermissions);
       }
     } catch (ioErr) {
       console.warn('[DecisionExecutor] Socket emit warning:', ioErr.message);

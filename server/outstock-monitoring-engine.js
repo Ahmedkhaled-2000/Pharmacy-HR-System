@@ -99,17 +99,22 @@ function formatSlaDurationServer(totalMinutes) {
   return remHours > 0 ? `${days} يوم و ${remHours} س` : `${days} يوم`;
 }
 
+function toCairoPseudoDate(dateInput) {
+  const parts = getEgyptParts(dateInput instanceof Date ? dateInput : new Date(dateInput));
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second || 0));
+}
+
 /**
- * مطابقة 100% لمحرك SLA في الواجهة الأمامية (outstockSlaEngine.js)
+ * مطابقة 100% لمحرك SLA في الواجهة الأمامية بتوقيت القاهرة (Africa/Cairo)
  */
 export function calculateNetBusinessMinutesServer(startDate, endDate, customConfig = {}) {
   const config = { ...DEFAULT_SLA_WORKING_HOURS, ...customConfig };
-  const start = new Date(startDate);
-  const end = endDate ? new Date(endDate) : new Date();
-  if (isNaN(start.getTime()) || isNaN(end.getTime()) || start >= end) return 0;
+  const rawStart = new Date(startDate);
+  const rawEnd = endDate ? new Date(endDate) : new Date();
+  if (isNaN(rawStart.getTime()) || isNaN(rawEnd.getTime()) || rawStart >= rawEnd) return 0;
 
   if (!config.useWorkingHoursOnly) {
-    return Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000));
+    return Math.max(1, Math.round((rawEnd.getTime() - rawStart.getTime()) / 60000));
   }
 
   const excludedDays = Array.isArray(config.excludedDays) ? config.excludedDays : [5];
@@ -117,49 +122,51 @@ export function calculateNetBusinessMinutesServer(startDate, endDate, customConf
   const endMinDay = (config.workEndHour ?? 18) * 60 + (config.workEndMinute ?? 0);
   const isFullDay = endMinDay <= startMinDay;
 
-  let current = new Date(start);
+  // تحويل الأوقات إلى إحداثيات القاهرة الثابتة (UTC representation of Africa/Cairo clock)
+  let current = toCairoPseudoDate(rawStart);
+  const end = toCairoPseudoDate(rawEnd);
   let totalNetMinutes = 0;
   let guard = 0;
 
   while (current < end && guard < 4000) {
     guard++;
-    const dayOfWeek = current.getDay();
+    const dayOfWeek = current.getUTCDay();
     if (excludedDays.includes(dayOfWeek)) {
       const nextDay = new Date(current);
-      nextDay.setDate(nextDay.getDate() + 1);
-      nextDay.setHours(0, 0, 0, 0);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      nextDay.setUTCHours(0, 0, 0, 0);
       current = nextDay < end ? nextDay : new Date(end);
       continue;
     }
 
     if (isFullDay) {
       const nextDay = new Date(current);
-      nextDay.setDate(nextDay.getDate() + 1);
-      nextDay.setHours(0, 0, 0, 0);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      nextDay.setUTCHours(0, 0, 0, 0);
       const stepEnd = nextDay < end ? nextDay : end;
       totalNetMinutes += Math.round((stepEnd.getTime() - current.getTime()) / 60000);
       current = stepEnd;
       continue;
     }
 
-    const curMinDay = current.getHours() * 60 + current.getMinutes();
+    const curMinDay = current.getUTCHours() * 60 + current.getUTCMinutes();
     if (curMinDay < startMinDay) {
-      current.setHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
+      current.setUTCHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
       if (current >= end) break;
     } else if (curMinDay >= endMinDay) {
       const nextDay = new Date(current);
-      nextDay.setDate(nextDay.getDate() + 1);
-      nextDay.setHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      nextDay.setUTCHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
       current = nextDay < end ? nextDay : new Date(end);
     } else {
       const endOfToday = new Date(current);
-      endOfToday.setHours(config.workEndHour ?? 18, config.workEndMinute ?? 0, 0, 0);
+      endOfToday.setUTCHours(config.workEndHour ?? 18, config.workEndMinute ?? 0, 0, 0);
       const stepEnd = endOfToday < end ? endOfToday : end;
       totalNetMinutes += Math.round((stepEnd.getTime() - current.getTime()) / 60000);
       current = stepEnd;
       if (current.getTime() === endOfToday.getTime()) {
-        current.setDate(current.getDate() + 1);
-        current.setHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
+        current.setUTCDate(current.getUTCDate() + 1);
+        current.setUTCHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
       }
     }
   }
@@ -336,9 +343,18 @@ export async function compileOutstockMonitoringReport(db, {
   toDate = null,
   rangeMode = 'today',
   branchId = 'all',
+  orderType = 'all',
   includedSections = DEFAULT_MONITORING_SECTIONS,
   getSettingsFromStorage = null
 } = {}) {
+  const cleanOrderType = ['all', 'customer', 'branch'].includes(String(orderType || 'all').toLowerCase())
+    ? String(orderType || 'all').toLowerCase()
+    : 'all';
+  const orderTypeSqlCondO = cleanOrderType === 'branch'
+    ? ` AND o.order_type = 'branch'`
+    : cleanOrderType === 'customer'
+      ? ` AND COALESCE(o.order_type, 'customer') <> 'branch'`
+      : '';
   const resolvedRange = resolveDateRangeFromMode(
     (fromDate && toDate) ? 'custom' : rangeMode,
     fromDate,
@@ -418,34 +434,44 @@ export async function compileOutstockMonitoringReport(db, {
     db.query(`
       SELECT
         COUNT(o.id) as total_orders,
-        COUNT(o.id) FILTER (WHERE o.order_status = 'delivered') as delivered_orders,
+        COUNT(o.id) FILTER (WHERE o.order_status IN ('delivered', 'partially_delivered')) as delivered_orders,
         COUNT(o.id) FILTER (WHERE o.order_status = 'pending_procurement') as pending_procurement_orders,
         COUNT(o.id) FILTER (WHERE o.order_status = 'partially_restocked') as partially_restocked_orders,
         COUNT(o.id) FILTER (WHERE o.order_status = 'ready_for_pickup') as ready_orders,
         COUNT(o.id) FILTER (WHERE o.order_status = 'partially_delivered') as partially_delivered_orders,
         COUNT(o.id) FILTER (WHERE o.order_status = 'cancelled') as cancelled_orders,
-        COUNT(o.id) FILTER (WHERE o.order_status = 'returned') as returned_orders,
+        COUNT(o.id) FILTER (WHERE o.order_status IN ('returned', 'all_returned')) as returned_orders,
         COUNT(o.id) FILTER (WHERE o.order_type = 'branch') as branch_stock_orders,
         COUNT(o.id) FILTER (WHERE COALESCE(o.order_type, 'customer') <> 'branch') as customer_orders,
+        (SELECT COUNT(i_c.id)::int FROM public.outstock_order_items i_c JOIN public.outstock_orders o_c ON i_c.order_id = o_c.id WHERE COALESCE(o_c.order_type, 'customer') <> 'branch' AND i_c.item_status <> 'cancelled_by_customer' AND (o_c.created_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date ${effectiveBranch ? ' AND o_c.branch_id = $3 ' : ''}) as customer_items_count,
+        (SELECT COUNT(i_b.id)::int FROM public.outstock_order_items i_b JOIN public.outstock_orders o_b ON i_b.order_id = o_b.id WHERE o_b.order_type = 'branch' AND i_b.item_status <> 'cancelled_by_customer' AND (o_b.created_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date ${effectiveBranch ? ' AND o_b.branch_id = $3 ' : ''}) as branch_items_count,
         COUNT(o.id) FILTER (WHERE o.delivery_type = 'other_branch_pickup') as transferred_orders,
-        COALESCE(SUM(o.net_amount) FILTER (WHERE o.order_status = 'delivered'), 0) as delivered_sales,
-        COALESCE(SUM(o.discount_value) FILTER (WHERE o.order_status = 'delivered'), 0) as delivered_discounts,
-        COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status NOT IN ('cancelled', 'returned')), 0) as total_deposits,
-        COALESCE(SUM(o.remaining_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'partially_restocked', 'ready_for_pickup', 'partially_delivered')), 0) as pending_receivables
+        COALESCE(SUM(o.net_amount) FILTER (WHERE o.order_status IN ('delivered', 'partially_delivered') AND COALESCE(o.order_type, 'customer') <> 'branch'), 0) as delivered_sales,
+        COALESCE(SUM(COALESCE(o.discount_value, GREATEST(0, COALESCE(o.total_amount, 0) - COALESCE(o.net_amount, 0)))) FILTER (WHERE o.order_status IN ('delivered', 'partially_delivered') AND COALESCE(o.order_type, 'customer') <> 'branch'), 0) as delivered_discounts,
+        COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status NOT IN ('cancelled', 'returned', 'all_returned') AND COALESCE(o.order_type, 'customer') <> 'branch'), 0) as total_deposits,
+        COALESCE(SUM(o.remaining_amount) FILTER (WHERE o.order_status IN ('pending_procurement', 'partially_restocked', 'ready_for_pickup', 'partially_delivered') AND COALESCE(o.order_type, 'customer') <> 'branch'), 0) as pending_receivables,
+        COALESCE((
+          SELECT SUM(i_lost.total_price)
+          FROM public.outstock_order_items i_lost
+          JOIN public.outstock_orders o_lost ON i_lost.order_id = o_lost.id
+          WHERE (i_lost.item_status IN ('unavailable', 'unavailable_in_market') OR o_lost.order_status = 'cancelled')
+            AND (i_lost.created_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+            ${effectiveBranch ? ' AND o_lost.branch_id = $3 ' : ''}
+        ), 0) as exact_lost_revenue_total
       FROM public.outstock_orders o
       WHERE (o.created_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
-      ${branchClauseO}
+      ${branchClauseO} ${orderTypeSqlCondO}
     `, params).catch(() => ({ rows: [{}] })),
 
     // 2. مقارنة الفترة السابقة (Delta)
     db.query(`
       SELECT
         COUNT(o.id) as total_orders,
-        COALESCE(SUM(o.net_amount) FILTER (WHERE o.order_status = 'delivered'), 0) as delivered_sales,
-        COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status NOT IN ('cancelled', 'returned')), 0) as total_deposits
+        COALESCE(SUM(o.net_amount) FILTER (WHERE o.order_status IN ('delivered', 'partially_delivered') AND COALESCE(o.order_type, 'customer') <> 'branch'), 0) as delivered_sales,
+        COALESCE(SUM(o.paid_amount) FILTER (WHERE o.order_status NOT IN ('cancelled', 'returned', 'all_returned') AND COALESCE(o.order_type, 'customer') <> 'branch'), 0) as total_deposits
       FROM public.outstock_orders o
       WHERE (o.created_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
-      ${branchClauseO}
+      ${branchClauseO} ${orderTypeSqlCondO}
     `, prevParams).catch(() => ({ rows: [{}] })),
 
     // 3. مبيعات وتحصيلات الفروع الفعلية
@@ -502,7 +528,7 @@ export async function compileOutstockMonitoringReport(db, {
         (i.created_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
         OR (i.procurement_replied_at IS NOT NULL AND (i.procurement_replied_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date)
       )
-      ${branchClauseO}
+      ${branchClauseO} ${orderTypeSqlCondO}
       ORDER BY COALESCE(i.procurement_replied_at, i.created_at) DESC
       LIMIT 800
     `, params).catch(() => ({ rows: [] })),
@@ -757,8 +783,8 @@ export async function compileOutstockMonitoringReport(db, {
   const employeeSales = employeeSalesRes.rows || [];
   const marginAlerts = marginAlertsRes.rows || [];
 
-  // حساب إجمالي المبيعات الضائعة خلال الفترة
-  const lostRevenueTotal = topLostMeds.reduce((acc, r) => acc + Number(r.total_lost_amount || 0), 0);
+  // حساب إجمالي المبيعات الضائعة خلال الفترة بالكامل بدون حد الـ 10 أصناف
+  const lostRevenueTotal = Number(ord.exact_lost_revenue_total ?? topLostMeds.reduce((acc, r) => acc + Number(r.total_lost_amount || 0), 0));
   const deliveredSales = Number(ord.delivered_sales || 0);
   const pendingReceivables = Number(ord.pending_receivables || 0);
   const totalDeposits = Number(ord.total_deposits || 0);
@@ -880,7 +906,9 @@ export async function compileOutstockMonitoringReport(db, {
       const avgM = e.minsSamples > 0 ? Math.round(e.totalMins / e.minsSamples) : 0;
       return {
         ...e,
-        fulfillmentRate: e.totalHandled > 0 ? Math.round((e.fulfilled / e.totalHandled) * 100) : 0,
+        fulfillmentRate: (e.fulfilled + e.unavailable) > 0
+          ? Math.round((e.fulfilled / (e.fulfilled + e.unavailable)) * 100)
+          : (e.totalHandled > 0 ? Math.round((e.fulfilled / e.totalHandled) * 100) : 100),
         avgResponseMinutes: avgM,
         avgResponseFormatted: avgM > 0 ? formatSlaDurationServer(avgM) : '—'
       };
@@ -998,8 +1026,11 @@ export async function compileOutstockMonitoringReport(db, {
     },
     branches: {
       totalBranches: branches.length,
+      orderTypeFilter: cleanOrderType,
       branchStockOrders: Number(ord.branch_stock_orders || 0),
+      branchStockItems: Number(ord.branch_items_count || 0),
       customerOrdersCount: Number(ord.customer_orders || 0),
+      customerItemsCount: Number(ord.customer_items_count || 0),
       transferredOrdersCount: Number(ord.transferred_orders || 0),
       pendingOrdersCount: Number(ord.pending_procurement_orders || 0) + Number(ord.partially_restocked_orders || 0),
       readyOrdersCount: Number(ord.ready_orders || 0),
@@ -1045,7 +1076,8 @@ export async function compileOutstockMonitoringReport(db, {
         pendingCount: pendingReturns.length,
         approvedCount: approvedReturns.length,
         rejectedCount: rejectedReturns.length,
-        totalRefunded: returns.reduce((s, r) => s + Number(r.total_refund_amount || 0), 0),
+        totalRefunded: approvedReturns.reduce((s, r) => s + Number(r.total_refund_amount || 0), 0),
+        pendingRefundAmount: pendingReturns.reduce((s, r) => s + Number(r.total_refund_amount || 0), 0),
         list: returns.slice(0, 25)
       }
     },
@@ -1123,7 +1155,7 @@ export function formatOutstockMonitoringWhatsAppMessage(reportData, templatesCon
     : '_تم استبعاد هذا القسم من التقرير_';
 
   const deficiencies_summary = inc.deficiencies
-    ? `• نواقص السوق النشطة: *${fmtInt(deficiencies.activeShortages)} صنف* (أدوية: ${fmtInt(deficiencies.medShortages)} | تجميل: ${fmtInt(deficiencies.cosmShortages)})\n` +
+    ? `• نواقص السوق النشطة: *${fmtInt(deficiencies.activeShortages)} صنف* (أدوية: ${fmtInt(deficiencies.medShortages)} | تجميل: ${fmtInt(deficiencies.cosmShortages)} | مستلزمات: ${fmtInt(deficiencies.suppliesShortages || 0)})\n` +
       `• أُعيد توفيره بانتظار إبلاغ العملاء: *${fmtInt(deficiencies.restockedWaitingContact)}* | تم إبلاغهم: *${fmtInt(deficiencies.restockedContacted)}*`
     : '_تم استبعاد هذا القسم من التقرير_';
 

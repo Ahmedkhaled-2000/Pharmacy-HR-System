@@ -42,7 +42,7 @@ export const SERVER_REQUEST_TYPE_GROUPS = [
   {
     id: 'admin_operations',
     title: 'الإدارة والطوارئ والمالية والتوظيف',
-    types: ['emergency_cover', 'secondment', 'branch_transfer', 'recruitment_need', 'recruitment', 'expense', 'income', 'profile_update', 'eval_edit_request', 'evaluation_response', 'complaint', 'general']
+    types: ['emergency_cover', 'secondment', 'branch_transfer', 'recruitment_need', 'recruitment', 'expense', 'income', 'profile_update', 'eval_edit_request', 'evaluation_response', 'mobile_permission_unlock', 'complaint', 'general']
   }
 ];
 
@@ -97,6 +97,7 @@ export const SERVER_TYPE_LABELS = {
   profile_update: '👤 طلب تحديث بيانات شخصية',
   eval_edit_request: '⭐ طلب مراجعة تقييم الأداء',
   evaluation_response: '📊 رد / تحفظ الموظف على التقييم',
+  mobile_permission_unlock: '🔑 طلب إتاحة صلاحية تطبيق الأندرويد',
   complaint: '📋 شكوى / مقترح للإدارة',
   general: '📌 طلب إداري عام'
 };
@@ -178,6 +179,7 @@ export function normalizeServerRequestTypeKey(reqOrType) {
   if (['profile_update', 'profile_edit', 'profile_update_request'].includes(rawType) || rawType.includes('profile')) return 'profile_update';
   if (['evaluation_response', 'eval_response'].includes(rawType)) return 'evaluation_response';
   if (['eval_edit_request', 'evaluation', 'emp_evaluation', 'manager_eval'].includes(rawType)) return 'eval_edit_request';
+  if (['mobile_permission_unlock', 'permission_unlock', 'mobile_unlock', 'unlock_permission', 'طلب إتاحة صلاحية'].includes(rawType)) return 'mobile_permission_unlock';
   if (['complaint', 'grievance', 'شكوى'].includes(rawType)) return 'complaint';
 
   return SERVER_TYPE_LABELS[rawType] ? rawType : 'general';

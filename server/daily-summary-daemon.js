@@ -23,6 +23,7 @@ import {
   fetchOutstockDailySummaryData
 } from './daily-summary-engine.js';
 import { sendWhatsAppMessageDirect } from './biometric-manager.js';
+import { renderPdfWithRedisCache, enqueueWhatsAppOutbox, callWhatsAppGateway } from './whatsapp-outbox.js';
 import falconSentinel from './error-sentinel.js';
 
 // 🛡️ صمام أمان ذاكرة المعالج ومزلاج التنفيذ اللحظي لمنع التزامن
@@ -151,6 +152,7 @@ export async function dispatchDailySummaryNow({
   STORAGE_KEY,
   saveSettingsToStorage,
   db = null,
+  redis = null,
   dispatchType = 'manual'
 }) {
   if (!state) throw new Error('بيانات المنظومة غير متاحة.');
@@ -173,6 +175,15 @@ export async function dispatchDailySummaryNow({
   const pdfHtml = attachPdf ? generateDailySummaryPdfHtml(summaryData) : null;
   const fileName = `Executive_Daily_Summary_${dateStr}.pdf`;
 
+  // توليد PDF مرة واحدة فقط ومشاركته لكل المستلمين مع كاش Redis
+  let sharedPdfBase64 = null;
+  if (attachPdf && pdfHtml) {
+    const rendered = await renderPdfWithRedisCache(redis, pdfHtml, `daily_summary_${dateStr}`);
+    if (rendered.ok && rendered.pdfBase64) {
+      sharedPdfBase64 = rendered.pdfBase64;
+    }
+  }
+
   // 3. تحديد أرقام الهواتف المستلمة
   const config = state?.orgSettings?.dailySummaryConfig || {};
   let targetPhones = [];
@@ -194,10 +205,47 @@ export async function dispatchDailySummaryNow({
     try {
       console.log(`[Daily Summary Dispatcher] 📤 جاري إرسال الملخص اليومي (${dateStr}) إلى هاتف ${phone}...`);
       const sent = await sendWhatsAppMessageDirect(phone, textMessage, {
-        pdfHtml,
-        fileName
+        ...(sharedPdfBase64 ? { pdfBase64: sharedPdfBase64 } : { pdfHtml }),
+        fileName,
+        sourceModule: 'daily_summary',
+        dedupeKey: `daily_summary_${dateStr}_${phone}`,
+        expiresInHours: 18,
+        skipOutbox: true // نتعامل مع الإدراج هنا مع تفاصيل أدق
       });
-      results.push({ phone, success: sent });
+
+      let detailReason = null;
+      let queued = false;
+      if (!sent) {
+        // فحص ما إذا كان الرقم مسجلاً على واتساب إذا فشلت رسالة فردية
+        const probe = await callWhatsAppGateway('/check-number', { sessionId: 'hr_main', phone }, { timeoutMs: 4000 }).catch(() => null);
+        if (probe?.ok && probe.data && probe.data.exists === false) {
+          detailReason = 'الرقم غير مسجل على WhatsApp';
+        } else {
+          detailReason = probe?.status === 503 ? 'جلسة الواتساب غير متصلة' : (probe?.error || 'تعذر الإرسال عبر البوابة');
+          if (db) {
+            const qRow = await enqueueWhatsAppOutbox(db, {
+              sessionId: 'hr_main',
+              recipientPhone: phone,
+              recipientName: 'تقرير الملخص اليومي',
+              message: textMessage,
+              pdfBase64: sharedPdfBase64,
+              pdfHtml: sharedPdfBase64 ? null : pdfHtml,
+              fileName,
+              cacheKey: `daily_summary_${dateStr}`,
+              sourceModule: 'daily_summary',
+              dedupeKey: `daily_summary_${dateStr}_${phone}`,
+              priority: 2,
+              expiresInHours: 18,
+              unpaired: probe?.status === 503,
+              lastError: detailReason,
+              metadata: { reportDate: dateStr, dispatchType }
+            });
+            queued = Boolean(qRow);
+          }
+        }
+      }
+
+      results.push({ phone, success: sent, ...(detailReason ? { error: detailReason } : {}), ...(queued ? { queued: true } : {}) });
       // مهلة أمان قصيرة بين الأرقام
       await new Promise((r) => setTimeout(r, 600));
     } catch (err) {
@@ -353,17 +401,22 @@ export function startDailySummarySchedulerDaemon(STORAGE_KEY, getSettingsFromSto
         dispatchType: 'scheduled'
       });
 
-      // توثيق فوري في الذاكرة الحية (RAM)
+      // توثيق في الذاكرة الحية فقط عند نجاح الإرسال أو تسجيل محاولة فاشلة بدون إغلاق التعويض كـ "مكتمل"
       inMemoryDispatchedCalendarDays.add(currentCairoDate);
       inMemoryDispatchedReportDates.add(reportDateStr);
 
       const nowIso = new Date().toISOString();
       const updatedConfig = {
         ...config,
-        lastDispatchedDate: currentCairoDate,
-        lastDispatchedReportDate: reportDateStr,
-        lastDispatchedAt: nowIso,
-        lastStatus: dispatchResult.success ? 'success' : 'failed',
+        ...(dispatchResult.success ? {
+          lastDispatchedDate: currentCairoDate,
+          lastDispatchedReportDate: reportDateStr,
+          lastDispatchedAt: nowIso
+        } : {
+          lastAttemptDate: currentCairoDate,
+          lastAttemptAt: nowIso
+        }),
+        lastStatus: dispatchResult.success ? 'success' : 'failed_queued',
         updatedAt: nowIso
       };
 
@@ -396,11 +449,16 @@ export function startDailySummarySchedulerDaemon(STORAGE_KEY, getSettingsFromSto
         io.emit('daily_summary:dispatched', {
           date: reportDateStr,
           dispatchedAt: nowIso,
+          success: dispatchResult.success,
           results: dispatchResult.results
         });
       }
 
-      console.log(`✅ [Daily Summary Daemon] تم إرسال وتوثيق الملخص التنفيذي الشامل بنجاح ليوم (${reportDateStr}) بنظام الأقفال الثلاثية.`);
+      if (dispatchResult.success) {
+        console.log(`✅ [Daily Summary Daemon] تم إرسال وتوثيق الملخص التنفيذي الشامل بنجاح ليوم (${reportDateStr}) بنظام الأقفال الثلاثية.`);
+      } else {
+        console.warn(`⚠️ [Daily Summary Daemon] تعذر إرسال الملخص التنفيذي ليوم (${reportDateStr}) — تم حفظه تلقائياً في whatsapp_outbox_queue لإعادة الإرسال فور الاقتران.`);
+      }
     } catch (err) {
       console.error('❌ [Daily Summary Daemon Error]:', err.message);
     } finally {

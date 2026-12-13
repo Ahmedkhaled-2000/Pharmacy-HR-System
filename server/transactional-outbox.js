@@ -175,13 +175,19 @@ export class TransactionalOutboxManager {
         }
       }
 
-      // 2. إرسال تنبيهات الواتساب غير المتزامنة إن وجدت
+      // 2. إرسال تنبيهات الواتساب غير المتزامنة إن وجدت (بدون ابتلاع الأخطاء بصمت)
       if (payload.whatsappNotification && typeof this.customSendWhatsApp === 'function') {
-        const { recipient, message, mediaUrl } = payload.whatsappNotification;
+        const { recipient, message, mediaUrl, sessionId, sourceModule, dedupeKey } = payload.whatsappNotification;
         if (recipient && message) {
-          await this.customSendWhatsApp(recipient, message, mediaUrl).catch((waErr) => {
-            console.warn(`[Outbox WA Alert Warn evt ${id}]:`, waErr.message);
+          const waOutcome = await this.customSendWhatsApp(recipient, message, mediaUrl, {
+            sessionId: sessionId || 'hr_main',
+            sourceModule: sourceModule || 'transactional_outbox',
+            dedupeKey: dedupeKey || `tx_outbox_${id}`
           });
+          // إذا فشل الإرسال ولم يُحفظ في صندوق الواتساب الموحد، نرفع استثناءً لإعادة المحاولة في Outbox
+          if (waOutcome && waOutcome.success === false && !waOutcome.queued) {
+            throw new Error(waOutcome.error || 'WhatsApp dispatch failed without outbox queue');
+          }
         }
       }
 

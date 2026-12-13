@@ -612,7 +612,7 @@ class FalconHealthAuditor {
         top3.map((iss, i) => ` ${i + 1}. [${iss.severity}] ${iss.description}`).join('\n') + '\n';
     }
 
-    const hostUrl = (process.env.VITE_APP_URL || 'https://169-58-214-20.sslip.io').replace(/\/+$/, '');
+    const hostUrl = (process.env.VITE_APP_URL || process.env.PUBLIC_APP_URL || 'https://pharmasystem.net').replace(/\/+$/, '');
     const link = `${hostUrl}/developer?tab=telemetry&sub=audits`;
 
     return (

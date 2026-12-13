@@ -37,6 +37,8 @@ export const NON_COSMETICS_CATEGORIES = ['medication', 'medical_supplies', 'pape
 
 export function normalizeProcurementItemStatus(status, prunedFromBill = false) {
   const s = String(status || '').toLowerCase().trim();
+  if (s === 'cancelled' || s === 'cancelled_by_customer') return 'cancelled';
+  if (s === 'returned') return 'returned';
   if (s === 'delivered') return 'delivered';
   if (s === 'available' || s === 'available_by_procurement') return 'available_by_procurement';
   if (s === 'in_preparation') return 'in_preparation';
@@ -127,7 +129,7 @@ export function splitTextIntoSafeChunks(text, maxLen = 3500) {
  */
 export async function compileProcurementBranchOrdersReport(db, filters = {}, actorScope = null) {
   const params = [];
-  const conditions = [`COALESCE(o.order_status, '') <> 'cancelled'`];
+  const conditions = [`COALESCE(o.order_status, '') NOT IN ('cancelled', 'returned', 'all_returned')`];
 
   // 1. نطاق الفروع (تداخل الطلب مع صلاحية المستلم)
   let requestedBranchIds = [];
@@ -166,18 +168,18 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
     conditions.push(`COALESCE(NULLIF(LOWER(i.item_type), ''), 'medication') = ANY($${params.length})`);
   }
 
-  // 3. فلترة التواريخ
+  // 3. فلترة التواريخ ووقت القطع بتوقيت القاهرة شاملةً ليوم الانتهاء بالكامل
   if (filters.dateFrom) {
-    params.push(filters.dateFrom);
-    conditions.push(`o.created_at >= $${params.length}::timestamptz`);
+    params.push(String(filters.dateFrom).slice(0, 10));
+    conditions.push(`(o.created_at AT TIME ZONE 'Africa/Cairo')::date >= $${params.length}::date`);
   }
   if (filters.dateTo) {
-    params.push(filters.dateTo);
-    conditions.push(`o.created_at <= $${params.length}::timestamptz`);
+    params.push(String(filters.dateTo).slice(0, 10));
+    conditions.push(`(o.created_at AT TIME ZONE 'Africa/Cairo')::date <= $${params.length}::date`);
   }
   if (filters.cutoffTime && String(filters.cutoffTime).includes(':')) {
-    params.push(filters.cutoffTime);
-    conditions.push(`(o.created_at::time <= $${params.length}::time)`);
+    params.push(String(filters.cutoffTime).trim());
+    conditions.push(`((o.created_at AT TIME ZONE 'Africa/Cairo')::time <= $${params.length}::time)`);
   }
 
   // 4. تطبيع الحالات المطلوبة وتطبيقها داخل SQL قبل LIMIT لمنع إسقاط السجلات الأقدم
@@ -198,6 +200,8 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
                 : new Set(['pending', 'in_preparation']));
 
   const normalizedStatusSql = `(CASE
+    WHEN LOWER(COALESCE(i.item_status, '')) IN ('cancelled', 'cancelled_by_customer') THEN 'cancelled'
+    WHEN LOWER(COALESCE(i.item_status, '')) = 'returned' THEN 'returned'
     WHEN LOWER(COALESCE(i.item_status, '')) = 'delivered' THEN 'delivered'
     WHEN LOWER(COALESCE(i.item_status, '')) IN ('available', 'available_by_procurement') THEN 'available_by_procurement'
     WHEN LOWER(COALESCE(i.item_status, '')) = 'in_preparation' THEN 'in_preparation'
@@ -208,6 +212,8 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
   if (requestedStatuses.size > 0 && requestedStatuses.size < 5) {
     params.push(Array.from(requestedStatuses));
     conditions.push(`${normalizedStatusSql} = ANY($${params.length})`);
+  } else {
+    conditions.push(`${normalizedStatusSql} NOT IN ('cancelled', 'returned')`);
   }
 
   const itemsQuery = `
@@ -249,14 +255,14 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
   const itemsRes = await db.query(itemsQuery, params);
   const rawRows = itemsRes.rows || [];
 
-  // مطابقة أفضل مورد وأعلى خصم
-  const medNames = [...new Set(rawRows.map((r) => String(r.medication_name || '').trim()).filter(Boolean))];
+  // مطابقة أفضل مورد وأعلى خصم (غير حساس لحالة الأحرف)
+  const medNames = [...new Set(rawRows.map((r) => String(r.medication_name || '').trim().toLowerCase()).filter(Boolean))];
   const bestSuppliersMap = new Map();
   if (medNames.length > 0) {
     try {
       const suppRes = await db.query(`
-        SELECT DISTINCT ON (TRIM(itm.medication_name))
-          TRIM(itm.medication_name) as medication_name,
+        SELECT DISTINCT ON (LOWER(TRIM(itm.medication_name)))
+          LOWER(TRIM(itm.medication_name)) as med_key,
           s.id as supplier_id,
           s.name as supplier_name,
           itm.discount_percent,
@@ -264,11 +270,11 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
         FROM public.outstock_supplier_invoice_items itm
         JOIN public.outstock_supplier_invoices inv ON itm.invoice_id = inv.id
         JOIN public.outstock_suppliers s ON inv.supplier_id = s.id
-        WHERE TRIM(itm.medication_name) = ANY($1) AND itm.discount_percent > 0
-        ORDER BY TRIM(itm.medication_name), itm.discount_percent DESC
+        WHERE LOWER(TRIM(itm.medication_name)) = ANY($1) AND itm.discount_percent > 0
+        ORDER BY LOWER(TRIM(itm.medication_name)), itm.discount_percent DESC
       `, [medNames]);
       suppRes.rows.forEach((s) => {
-        bestSuppliersMap.set(s.medication_name.toLowerCase(), {
+        bestSuppliersMap.set(s.med_key, {
           supplierId: s.supplier_id,
           supplierName: s.supplier_name,
           discountPercent: Number(Number(s.discount_percent || 0).toFixed(2)),
@@ -330,8 +336,8 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
         unitType: it.unitType,
         itemType: it.itemType,
         totalQuantity: 0,
-        priceSum: 0,
-        priceCount: 0,
+        weightedPriceSum: 0,
+        weightedPriceQty: 0,
         branchQtyMap: new Map(),
         shortCodes: [],
         itemIds: [],
@@ -340,9 +346,9 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
     }
     const g = aggMap.get(key);
     g.totalQuantity += it.quantity;
-    if (it.unitPrice > 0) {
-      g.priceSum += it.unitPrice;
-      g.priceCount += 1;
+    if (it.unitPrice > 0 && it.quantity > 0) {
+      g.weightedPriceSum += it.unitPrice * it.quantity;
+      g.weightedPriceQty += it.quantity;
     }
     g.branchQtyMap.set(it.branchName, (g.branchQtyMap.get(it.branchName) || 0) + it.quantity);
     g.itemIds.push(it.itemId);
@@ -353,7 +359,7 @@ export async function compileProcurementBranchOrdersReport(db, filters = {}, act
     unitType: g.unitType,
     itemType: g.itemType,
     totalQuantity: g.totalQuantity,
-    avgUnitPrice: g.priceCount > 0 ? g.priceSum / g.priceCount : 0,
+    avgUnitPrice: g.weightedPriceQty > 0 ? Number((g.weightedPriceSum / g.weightedPriceQty).toFixed(2)) : 0,
     branchesSummary: Array.from(g.branchQtyMap.entries()).map(([b, q]) => `${b} (${q})`).join(' | '),
     itemIds: g.itemIds,
     shortCodes: g.shortCodes,

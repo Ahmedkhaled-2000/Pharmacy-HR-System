@@ -8,7 +8,10 @@ import {
   FIXED_HOURS_DEFICIT_REJECTION_REASON,
   FIXED_HOURS_DEFICIT_PENDING_REASON,
   calculateFixedSalaryRatesServer,
-  resolveEffectiveWagePolicyServer
+  resolveEffectiveWagePolicyServer,
+  resolveEffectiveBranchHireDateServer,
+  normalizeBranchAllowancesHelperServer,
+  resolveEmployeeAllowancesByBranchServer
 } from './fixed-salary-helpers.js';
 import {
   calculateRatesAndSalariesServer,
@@ -441,7 +444,9 @@ export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, target
   const empIdStr = String(emp.id || '').trim();
   const empCodeStr = String(emp.code || '').trim();
 
-  const hireDate = normalizeDateStr(emp.hireDate || emp.hiring_date || emp.contractStartDate);
+  const hireDate = targetBranchId
+    ? resolveEffectiveBranchHireDateServer(emp, targetBranchId)
+    : normalizeDateStr(emp.hireDate || emp.hiring_date || emp.contractStartDate);
   if (hireDate && dateStr < hireDate) {
     return { type: 'off', isOff: true, isPreHire: true, hireDate, start: '', end: '', hours: 0, isFallback: false };
   }
@@ -518,7 +523,7 @@ export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, target
     }
   }
 
-  // 3. Approved rosters
+  // 3. Approved rosters (عزل صارم لجداول الفروع ومنع تسرب جدول فرع أو أختام isPreHire منتهية)
   const rosters = Array.isArray(settings?.rosters)
     ? settings.rosters
     : (Array.isArray(settings?.monthlyRoster) ? settings.monthlyRoster : []);
@@ -526,21 +531,49 @@ export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, target
   const targetCycleMonth = getPayrollMonthForDate(dateStr, normOrg);
   const targetCalMonth = normalizeDateStr(dateStr).slice(0, 7);
   const targetB = targetBranchId || null;
+  const isMultiBranch = Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 1;
+
+  const rosterExplicitlyTargetsBranch = (schedMap, bId) => {
+    if (!schedMap || typeof schedMap !== 'object' || !bId) return false;
+    return Object.values(schedMap).some((cell) => {
+      if (!cell || typeof cell !== 'object') return false;
+      if (cell.branchStates && typeof cell.branchStates === 'object') {
+        if (Object.entries(cell.branchStates).some(([bk, bv]) => bv && isBranchMatch(bv.branchId || bk, bId))) return true;
+      }
+      if (Array.isArray(cell.shifts) && cell.shifts.some((sh) => sh?.branchId && isBranchMatch(sh.branchId, bId))) return true;
+      return Boolean(!isOffDayItem(cell) && !isNoShiftDayItem(cell) && cell.branchId && isBranchMatch(cell.branchId, bId));
+    });
+  };
+
+  const isUnifiedRosterServer = (r) =>
+    Boolean(r && (r.isUnifiedMaster || String(r.id || '').includes('unified') || (r.isMultiBranch && !String(r.id || '').includes('_b_'))));
+
+  const findBranchStateServer = (branchStates, bId) => {
+    if (!branchStates || typeof branchStates !== 'object' || !bId) return null;
+    if (branchStates[String(bId)] && typeof branchStates[String(bId)] === 'object') {
+      return branchStates[String(bId)];
+    }
+    for (const [k, v] of Object.entries(branchStates)) {
+      if (v && typeof v === 'object' && isBranchMatch(v.branchId || k, bId)) return v;
+    }
+    return null;
+  };
 
   const approvedRosters = rosters.filter((r) => {
     if (!r || r.isFallback || r.isCancelled || r.isDeleted) return false;
     const isApp = r.status === 'approved' || r.status === 'active' || r.status === 'معتمد' || r.adminApproved === true || r.isApproved === true || r.branchApproved === true || !r.status;
     if (!isApp) return false;
     if (!doesMatchEmp(r, empIdStr, empCodeStr)) return false;
-    if (
-      targetB &&
-      r.branchId &&
-      r.branchId !== 'all' &&
-      r.branchId !== 'all_branches' &&
-      !r.isUnifiedMaster &&
-      !isBranchMatch(r.branchId, targetB)
-    ) {
-      return false;
+    const schedMap = r.schedule || r.dailySchedule || r.days;
+    if (!schedMap) return false;
+    if (targetB) {
+      if (r.isUnifiedMaster) {
+        if (isMultiBranch && !rosterExplicitlyTargetsBranch(schedMap, targetB)) return false;
+      } else if (!r.branchId || r.branchId === 'all' || r.branchId === 'all_branches') {
+        if (isMultiBranch) return false;
+      } else if (!isBranchMatch(r.branchId, targetB)) {
+        return false;
+      }
     }
     const rMonth = normalizeRosterMonthStr(r.month || r.cycleMonth);
     if (rMonth && rMonth !== targetCycleMonth && rMonth !== targetCalMonth) {
@@ -552,7 +585,7 @@ export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, target
         return false;
       }
     }
-    return Boolean(r.schedule || r.dailySchedule || r.days);
+    return true;
   });
 
   const scoredRosters = approvedRosters
@@ -570,8 +603,14 @@ export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, target
       } else {
         score += 500;
       }
-      if (targetB && r.branchId && isBranchMatch(r.branchId, targetB)) score += 200;
-      if (!targetB && r.isUnifiedMaster) score += 50;
+      const isUnifiedItem = isUnifiedRosterServer(r);
+      if (targetB && r.branchId && isBranchMatch(r.branchId, targetB)) {
+        score += isUnifiedItem ? 150 : 350;
+      }
+      if (targetB && !isUnifiedItem && String(r.id || '').includes(`_b_${targetB}`)) {
+        score += 350;
+      }
+      if (!targetB && isUnifiedItem) score += 50;
       if (hasExactDate) score += 50;
       else if (hasDayItem) score += 20;
       return { r, score, idx };
@@ -582,19 +621,95 @@ export function getEmployeeDayScheduleServer(emp, dateStr, settings = {}, target
 
   if (matchedRoster) {
     const schedMap = matchedRoster.schedule || matchedRoster.dailySchedule || matchedRoster.days;
-    const rawItem = getScheduleItemFromMapServer(schedMap, dateStr);
+    let rawItem = getScheduleItemFromMapServer(schedMap, dateStr);
     if (rawItem) {
+      const effectiveHireForLookup = targetB
+        ? resolveEffectiveBranchHireDateServer(emp, targetB)
+        : (rawItem.branchId ? resolveEffectiveBranchHireDateServer(emp, rawItem.branchId) : hireDate);
+      if (rawItem.isPreHire && (!effectiveHireForLookup || dateStr >= effectiveHireForLookup)) {
+        const { isPreHire: _dropPre, disabled: _dropDis, ...cleanRaw } = rawItem;
+        const hasInnerShifts = Array.isArray(cleanRaw.shifts) && cleanRaw.shifts.length > 0;
+        rawItem = {
+          ...cleanRaw,
+          ...(hasInnerShifts ? { type: 'shift', isOff: false } : {}),
+          ...(typeof cleanRaw.label === 'string' && cleanRaw.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
+        };
+      }
+
+      const rawShiftsArr = Array.isArray(rawItem.shifts) && rawItem.shifts.length > 0 ? rawItem.shifts : null;
+      const explicitBranchState = targetB ? findBranchStateServer(rawItem.branchStates, targetB) : null;
+
+      if (targetB && rawShiftsArr) {
+        const branchMatchedShifts = rawShiftsArr.filter((s) => s?.branchId && isBranchMatch(s.branchId, targetB));
+        const unbranchedShifts = rawShiftsArr.filter((s) => !s?.branchId);
+        const primaryBId = emp?.branchesDetails?.[0]?.branchId || emp?.branchId;
+        const usableShifts = branchMatchedShifts.length > 0
+          ? branchMatchedShifts
+          : (primaryBId && isBranchMatch(primaryBId, targetB) && isBranchMatch(matchedRoster.branchId || rawItem.branchId, targetB) ? unbranchedShifts : []);
+        if (usableShifts.length > 0) {
+          const firstS = usableShifts[0];
+          const calcH = usableShifts.reduce((acc, s) => acc + (parseFloat(s?.hours) || 0), 0);
+          return {
+            ...rawItem,
+            branchId: targetB,
+            shifts: usableShifts,
+            start: firstS.start ? String(firstS.start).slice(0, 5) : '',
+            end: firstS.end ? String(firstS.end).slice(0, 5) : '',
+            hours: calcH || 8,
+            type: 'shift',
+            isOff: false,
+            isNoShift: false,
+            isFallback: false
+          };
+        }
+        if (explicitBranchState && isNoShiftDayItem(explicitBranchState)) {
+          return {
+            ...explicitBranchState,
+            type: 'no_shift',
+            isNoShift: true,
+            isOff: false,
+            isOtherBranchShift: true,
+            branchId: targetB,
+            start: '',
+            end: '',
+            hours: 0,
+            isFallback: false
+          };
+        }
+        return { type: 'other_branch', isOff: true, isRestInTargetBranch: true, isOtherBranchShift: true, start: '', end: '', hours: 0, isFallback: false, branchId: rawItem.branchId || matchedRoster.branchId };
+      }
+
+      if (explicitBranchState) {
+        if (isNoShiftDayItem(explicitBranchState)) {
+          return { ...explicitBranchState, type: 'no_shift', isNoShift: true, isOff: false, branchId: targetB, start: '', end: '', hours: 0, isFallback: false };
+        }
+        if (isOffDayItem(explicitBranchState)) {
+          return { ...explicitBranchState, type: 'off', isOff: true, isNoShift: false, isRestInTargetBranch: true, branchId: targetB, start: '', end: '', hours: 0, isFallback: false };
+        }
+      }
+
       if (isNoShiftDayItem(rawItem)) {
+        const noShiftOwnerB = rawItem.branchId || (isUnifiedRosterServer(matchedRoster) ? '' : matchedRoster.branchId);
+        if (targetB && noShiftOwnerB && !isBranchMatch(noShiftOwnerB, targetB)) {
+          return { type: 'off', isOff: true, isNoShift: false, isRestInTargetBranch: true, branchId: targetB, start: '', end: '', hours: 0, isFallback: false };
+        }
         return { ...rawItem, type: 'no_shift', isNoShift: true, isOff: false, start: '', end: '', hours: 0, isFallback: false };
       }
+
       if (isOffDayItem(rawItem)) {
         return { ...rawItem, type: 'off', isOff: true, isNoShift: false, start: '', end: '', hours: 0, isFallback: false };
       }
       const itemBId = rawItem.branchId || matchedRoster.branchId;
       if (targetB && itemBId && !isBranchMatch(itemBId, targetB)) {
-        return { type: 'other_branch', isOff: true, isOtherBranchShift: true, start: '', end: '', hours: 0, isFallback: false, branchId: itemBId };
+        return { type: 'other_branch', isOff: true, isRestInTargetBranch: true, isOtherBranchShift: true, start: '', end: '', hours: 0, isFallback: false, branchId: itemBId };
       }
-      const shiftsArr = Array.isArray(rawItem.shifts) && rawItem.shifts.length > 0 ? rawItem.shifts : null;
+      if (itemBId) {
+        const itemBranchHire = resolveEffectiveBranchHireDateServer(emp, itemBId);
+        if (itemBranchHire && dateStr < itemBranchHire) {
+          return { type: 'off', isOff: true, isPreHire: true, hireDate: itemBranchHire, branchId: itemBId, start: '', end: '', hours: 0, isFallback: false };
+        }
+      }
+      const shiftsArr = rawShiftsArr;
       const firstShift = shiftsArr?.[0] || rawItem;
       const calcH = shiftsArr
         ? shiftsArr.reduce((acc, s) => acc + (parseFloat(s?.hours) || 0), 0)
@@ -625,6 +740,7 @@ function hasApprovedRosterForEmp(emp, dateStr, settings = {}, targetBranchId = n
   const normOrg = normalizeOrgSettings(settings?.orgSettings);
   const targetCycleMonth = getPayrollMonthForDate(dateStr, normOrg);
   const targetCalMonth = normalizeDateStr(dateStr).slice(0, 7);
+  const isMultiBranch = Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 1;
   const rosters = Array.isArray(settings?.rosters)
     ? settings.rosters
     : (Array.isArray(settings?.monthlyRoster) ? settings.monthlyRoster : []);
@@ -633,19 +749,30 @@ function hasApprovedRosterForEmp(emp, dateStr, settings = {}, targetBranchId = n
     const isApp = r.status === 'approved' || r.status === 'active' || r.status === 'معتمد' || r.adminApproved === true || r.isApproved === true || r.branchApproved === true || !r.status;
     if (!isApp) return false;
     if (!doesMatchEmp(r, empIdStr, empCodeStr)) return false;
-    if (
-      targetBranchId &&
-      r.branchId &&
-      r.branchId !== 'all' &&
-      r.branchId !== 'all_branches' &&
-      !r.isUnifiedMaster &&
-      !isBranchMatch(r.branchId, targetBranchId)
-    ) {
-      return false;
+    const schedMap = r.schedule || r.dailySchedule || r.days;
+    if (!schedMap) return false;
+    if (targetBranchId) {
+      if (r.isUnifiedMaster) {
+        if (isMultiBranch) {
+          const hasBranchCell = Object.values(schedMap).some((cell) => {
+            if (!cell || typeof cell !== 'object') return false;
+            if (cell.branchStates && typeof cell.branchStates === 'object') {
+              if (Object.entries(cell.branchStates).some(([bk, bv]) => bv && isBranchMatch(bv.branchId || bk, targetBranchId))) return true;
+            }
+            if (Array.isArray(cell.shifts) && cell.shifts.some((sh) => sh?.branchId && isBranchMatch(sh.branchId, targetBranchId))) return true;
+            return Boolean(!isOffDayItem(cell) && !isNoShiftDayItem(cell) && cell.branchId && isBranchMatch(cell.branchId, targetBranchId));
+          });
+          if (!hasBranchCell) return false;
+        }
+      } else if (!r.branchId || r.branchId === 'all' || r.branchId === 'all_branches') {
+        if (isMultiBranch) return false;
+      } else if (!isBranchMatch(r.branchId, targetBranchId)) {
+        return false;
+      }
     }
     const rMonth = normalizeRosterMonthStr(r.month || r.cycleMonth);
     if (rMonth && rMonth !== targetCycleMonth && rMonth !== targetCalMonth) return false;
-    return Boolean(r.schedule || r.dailySchedule || r.days);
+    return true;
   });
 }
 
@@ -891,8 +1018,9 @@ function calculateShiftMetricsServer(shift, emp, settings, permsByDate = null) {
   }
 
   const daySched = getEmployeeDayScheduleServer(emp, dateStr, settings, shift.branchId);
-  const isRestDay = Boolean(daySched && isOffDayItem(daySched));
-  const isNoShiftDay = Boolean(daySched && isNoShiftDayItem(daySched));
+  const isPreHireSchedDay = Boolean(daySched && daySched.isPreHire);
+  const isNoShiftDay = Boolean(daySched && !isPreHireSchedDay && !daySched.isOtherBranchShift && isNoShiftDayItem(daySched));
+  const isRestDay = Boolean(daySched && !isPreHireSchedDay && !isNoShiftDay && (isOffDayItem(daySched) || daySched.isRestInTargetBranch === true));
 
   let schedHours = parseFloat(shift.scheduledHours);
   if (!Number.isFinite(schedHours) || schedHours <= 0) {
@@ -1194,51 +1322,90 @@ function resolveDayEffectiveScheduleFixed({
   targetBranchId = null,
   policy = null,
   hasWorkedHere = false,
-  otherBranchActiveDates = null
+  otherBranchActiveDates = null,
+  isSecondaryOverlay = false
 }) {
-  const isOtherBranchDate = !hasWorkedHere && otherBranchActiveDates && otherBranchActiveDates.has(dateStr);
-  const daySchedule = emp?.id
-    ? getEmployeeDayScheduleServer(emp, dateStr, settings, targetBranchId)
-    : null;
-
-  if (daySchedule && !daySchedule.isFallback) {
-    if (daySchedule.isPreHire) {
-      return { dayType: 'out_of_contract', isOff: true, isNoShift: false, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
-    }
-    if (!hasWorkedHere && (daySchedule.isOtherBranchShift || isOtherBranchDate)) {
-      return { dayType: 'other_branch', isOff: true, isNoShift: false, isOtherBranch: true, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
-    }
-    if (hasWorkedHere && daySchedule.isOtherBranchShift) {
-      return { dayType: 'workday', isOff: false, isNoShift: false, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: policy?.workHoursPerDay || 8, shifts: [] };
-    }
-    if (isNoShiftDayItem(daySchedule)) {
-      return { dayType: 'no_shift', isOff: false, isNoShift: true, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
-    }
-    if (isOffDayItem(daySchedule)) {
-      return { dayType: 'rest', isOff: true, isNoShift: false, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
-    }
-
-    const schedShifts = getDayShiftsList(daySchedule, targetBranchId);
-    const isVariableDay = Boolean(
-      daySchedule.variable || daySchedule.isVariable || emp?.noMonthlySchedule || emp?.isVariableHours || emp?.variableHours || emp?.hasNoRoster
-    );
-    const totalSchedHours = isVariableDay && policy?.workHoursPerDay
-      ? policy.workHoursPerDay
-      : (schedShifts.length > 0
-        ? round2(schedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0))
-        : (parseFloat(daySchedule.hours) || policy?.workHoursPerDay || 8));
-
+  const isFixedFullContracted = policy?.logicType === 'fixed_full' && !isSecondaryOverlay;
+  if (isFixedFullContracted && policy?.countLeavesInFixedFull === false) {
     return {
       dayType: 'workday',
       isOff: false,
       isNoShift: false,
       isOtherBranch: false,
       isFallbackSchedule: false,
-      start: daySchedule.start || schedShifts[0]?.start || '',
-      end: daySchedule.end || schedShifts[0]?.end || '',
-      hours: totalSchedHours,
-      shifts: schedShifts
+      isRosterSkipped: true,
+      start: '',
+      end: '',
+      hours: policy?.workHoursPerDay || 8,
+      shifts: []
     };
+  }
+  const isOtherBranchDate = !hasWorkedHere && otherBranchActiveDates && otherBranchActiveDates.has(dateStr);
+  const daySchedule = emp?.id
+    ? getEmployeeDayScheduleServer(emp, dateStr, settings, targetBranchId)
+    : null;
+
+  const actualBranchHire = resolveEffectiveBranchHireDateServer(emp, branchDetail || targetBranchId);
+  const isActualPreHire = Boolean(
+    (actualBranchHire && dateStr < actualBranchHire) ||
+    (!actualBranchHire && daySchedule?.isPreHire)
+  );
+
+  if (daySchedule && !daySchedule.isFallback) {
+    if (isActualPreHire) {
+      if (!isFixedFullContracted) {
+        return { dayType: 'out_of_contract', isOff: true, isNoShift: false, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
+      }
+    }
+
+    if (!hasWorkedHere && (daySchedule.isOtherBranchShift || isOtherBranchDate)) {
+      if (!isFixedFullContracted) {
+        return { dayType: 'other_branch', isOff: true, isNoShift: false, isOtherBranch: true, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
+      }
+    }
+
+    if (hasWorkedHere && daySchedule.isOtherBranchShift) {
+      return { dayType: 'workday', isOff: false, isNoShift: false, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: policy?.workHoursPerDay || 8, shifts: [] };
+    }
+
+    if (isNoShiftDayItem(daySchedule)) {
+      if (!isFixedFullContracted) {
+        return { dayType: 'no_shift', isOff: false, isNoShift: true, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
+      }
+      return { dayType: 'no_shift', isOff: false, isNoShift: true, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: policy?.workHoursPerDay || 8, shifts: [] };
+    }
+
+    if (isOffDayItem(daySchedule) && !daySchedule.isPreHire && !daySchedule.isOtherBranchShift) {
+      const isMatchedTargetOff = !targetBranchId || !daySchedule.branchId || isBranchMatch(daySchedule.branchId, { id: targetBranchId });
+      if (!isFixedFullContracted || isMatchedTargetOff) {
+        return { dayType: 'rest', isOff: true, isNoShift: false, isOtherBranch: false, isFallbackSchedule: false, start: '', end: '', hours: 0, shifts: [] };
+      }
+    }
+
+    const schedShifts = getDayShiftsList(daySchedule, targetBranchId);
+    const hasExplicitWorkday = !isOffDayItem(daySchedule) && !isNoShiftDayItem(daySchedule) && (schedShifts.length > 0 || (daySchedule.start && daySchedule.end));
+    if (hasExplicitWorkday || isFixedFullContracted) {
+      const isVariableDay = Boolean(
+        daySchedule.variable || daySchedule.isVariable || emp?.noMonthlySchedule || emp?.isVariableHours || emp?.variableHours || emp?.hasNoRoster
+      );
+      const totalSchedHours = isVariableDay && policy?.workHoursPerDay
+        ? policy.workHoursPerDay
+        : (schedShifts.length > 0
+          ? round2(schedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0))
+          : (parseFloat(daySchedule.hours) || policy?.workHoursPerDay || 8));
+
+      return {
+        dayType: 'workday',
+        isOff: false,
+        isNoShift: false,
+        isOtherBranch: false,
+        isFallbackSchedule: false,
+        start: daySchedule.start || schedShifts[0]?.start || '',
+        end: daySchedule.end || schedShifts[0]?.end || '',
+        hours: totalSchedHours,
+        shifts: schedShifts
+      };
+    }
   }
 
   const arDay = normalizeArabicDayName(arabicWeekday(dateStr));
@@ -1253,7 +1420,7 @@ function resolveDayEffectiveScheduleFixed({
   if (isProfileRest) {
     return { dayType: 'rest', isOff: true, isNoShift: false, isOtherBranch: false, isFallbackSchedule: true, start: '', end: '', hours: 0, shifts: [] };
   }
-  if (isOtherBranchDate) {
+  if (!isFixedFullContracted && isOtherBranchDate) {
     return { dayType: 'other_branch', isOff: true, isNoShift: false, isOtherBranch: true, isFallbackSchedule: true, start: '', end: '', hours: 0, shifts: [] };
   }
 
@@ -1345,7 +1512,7 @@ function computeFixedSalaryBranchCycleServer({
   const enableLatePenaltyPolicy = logicType === 'fixed_full' ? false : Boolean(policy.enableLatePenaltyPolicy);
 
   const cycleDateSet = new Set(cycleDates);
-  const hireDate = safeEmp.hireDate || safeEmp.hiring_date || safeEmp.contractStartDate || branchDetail?.hireDate || null;
+  const hireDate = resolveEffectiveBranchHireDateServer(safeEmp, branchDetail || targetBranchId) || null;
   const termDate = branchDetail?.terminationDate || safeEmp.terminationDate || safeEmp.resignationDate || null;
   const span = evaluateCycleSpan({ sortedDates: cycleDates, todayStr, hireDate, termDate });
 
@@ -1359,12 +1526,16 @@ function computeFixedSalaryBranchCycleServer({
 
   const shiftsByDateRaw = new Map();
   const branchAllShifts = [];
+  const anyBranchWorkedDates = new Set();
   for (const s of shifts) {
     if (!s || !s.date) continue;
     if (isShiftCancelledOrRejected(s)) continue;
     if (!doesMatchEmp(s, empIdStr, empCodeStr)) continue;
     const cleanD = normalizeDateStr(s.date);
     if (!cycleDateSet.has(cleanD)) continue;
+    if (hasCompletedShiftPunch(s)) {
+      anyBranchWorkedDates.add(cleanD);
+    }
     if (targetBranchId && s.branchId && !isBranchMatch(s.branchId, { id: targetBranchId, branchName: branchDetail?.branchName })) continue;
     const normalizedShift = s.date === cleanD ? s : { ...s, date: cleanD };
     branchAllShifts.push(normalizedShift);
@@ -1382,10 +1553,22 @@ function computeFixedSalaryBranchCycleServer({
   const leaveFinancialPolicies = settings?.orgSettings?.leaveFinancialPolicies || {};
   const leavesByDate = new Map();
   for (const l of leaveSources) {
-    if (targetBranchId && Array.isArray(l.cancelledBranchIds) && l.cancelledBranchIds.some((cb) => isBranchMatch(cb, { id: targetBranchId }))) {
+    if (targetBranchId && Array.isArray(l.cancelledBranchIds) && l.cancelledBranchIds.some((cb) => isBranchMatch(cb, { id: targetBranchId, branchName: branchDetail?.branchName }))) {
       continue;
     }
-    if (targetBranchId && l.branchId && l.branchId !== 'all' && !isBranchMatch(l.branchId, { id: targetBranchId, branchName: branchDetail?.branchName })) {
+    const isExplicitAllBranches = Boolean(
+      !l.isSingleBranchOnly &&
+      l.leaveScope !== 'branch_only' &&
+      (!l.branchId || l.branchId === 'all' || l.leaveScope === 'all_branches')
+    );
+    const isBranchSpecificMatch = Boolean(
+      targetBranchId &&
+      l.branchId &&
+      l.branchId !== 'all' &&
+      isBranchMatch(l.branchId, { id: targetBranchId, branchName: branchDetail?.branchName })
+    );
+    const isDirectBranchMatch = !targetBranchId || isExplicitAllBranches || isBranchSpecificMatch;
+    if (!isDirectBranchMatch) {
       continue;
     }
     const lStart = normalizeDateStr(l.startDate || l.date);
@@ -1402,12 +1585,16 @@ function computeFixedSalaryBranchCycleServer({
     const cur = new Date(`${lStart}T12:00:00Z`);
     const end = new Date(`${(lEnd || lStart)}T12:00:00Z`);
     if (Number.isNaN(cur.getTime()) || Number.isNaN(end.getTime())) {
-      if (cycleDateSet.has(lStart) && !leavesByDate.has(lStart)) leavesByDate.set(lStart, { leave: l, isUnpaid });
+      if (cycleDateSet.has(lStart) && !leavesByDate.has(lStart) && (!isExplicitAllBranches || !anyBranchWorkedDates.has(lStart))) {
+        leavesByDate.set(lStart, { leave: l, isUnpaid, isAllBranchesLeave: isExplicitAllBranches });
+      }
       continue;
     }
     while (cur <= end) {
       const ds = cur.toISOString().slice(0, 10);
-      if (cycleDateSet.has(ds) && !leavesByDate.has(ds)) leavesByDate.set(ds, { leave: l, isUnpaid });
+      if (cycleDateSet.has(ds) && !leavesByDate.has(ds) && (!isExplicitAllBranches || !anyBranchWorkedDates.has(ds))) {
+        leavesByDate.set(ds, { leave: l, isUnpaid, isAllBranchesLeave: isExplicitAllBranches });
+      }
       cur.setUTCDate(cur.getUTCDate() + 1);
     }
   }
@@ -1428,10 +1615,14 @@ function computeFixedSalaryBranchCycleServer({
     : { tieredLateDeduction: 0, tieredLateMinutes: 0, lateIncidentsList: [], byDate: new Map() };
 
   let accomplishedWorkDaysCount = 0;
+  let elapsedCalendarDaysCount = 0;
+  const cycleTotalDaysCount = Math.max(1, cycleDates.length || 30);
+  const proRataDailyRate = round2(rates.monthlySalary / cycleTotalDaysCount);
   let absenceDaysCount = 0;
   let absenceDeduction = 0;
   let unpaidLeaveDaysCount = 0;
   let unpaidLeaveDeduction = 0;
+  let scheduledRestDaysCount = 0;
   let paidLeaveDaysCount = 0;
   let hoursDeficitDaysCount = 0;
   let fixedHoursDeficitDeduction = 0;
@@ -1456,7 +1647,8 @@ function computeFixedSalaryBranchCycleServer({
       targetBranchId,
       policy,
       hasWorkedHere,
-      otherBranchActiveDates
+      otherBranchActiveDates,
+      isSecondaryOverlay
     });
 
     const inEffectiveSpan = Boolean(
@@ -1492,7 +1684,9 @@ function computeFixedSalaryBranchCycleServer({
       unpaidLeaveDeduction: 0,
       totalDayDeduction: 0,
       earnedBase: 0,
-      permissionStatus: 'none'
+      permissionStatus: 'none',
+      leaveBranchId: leaveEntry?.leave?.branchId || null,
+      isAllBranchesLeave: Boolean(leaveEntry?.isAllBranchesLeave)
     };
 
     if (!inEffectiveSpan || daySched.dayType === 'out_of_contract') {
@@ -1528,10 +1722,16 @@ function computeFixedSalaryBranchCycleServer({
     baseRow.pendingOtHours = dayPendingOt;
     baseRow.actualWorkedHours = round2(shiftMetricsList.reduce((acc, m) => acc + (m?.actualWorkedHours || 0), 0));
 
-    if (daySched.dayType === 'rest' || daySched.dayType === 'no_shift' || daySched.dayType === 'other_branch') {
-      baseRow.status = daySched.dayType;
-      dailyBreakdownByDate[dateStr] = baseRow;
-      continue;
+    if (inEffectiveSpan && dateStr <= span.effectiveToday) {
+      elapsedCalendarDaysCount += 1;
+    }
+
+    if (logicType !== 'fixed_full' || isSecondaryOverlay) {
+      if (daySched.dayType === 'rest' || daySched.dayType === 'no_shift' || daySched.dayType === 'other_branch') {
+        baseRow.status = daySched.dayType;
+        dailyBreakdownByDate[dateStr] = baseRow;
+        continue;
+      }
     }
 
     if (isSecondaryOverlay && !hasWorkedHere) {
@@ -1543,8 +1743,14 @@ function computeFixedSalaryBranchCycleServer({
 
     if (logicType === 'fixed_full') {
       accomplishedWorkDaysCount += 1;
-      baseRow.earnedBase = rates.dailyRate;
-      if (!hasWorkedHere && leaveEntry) {
+      baseRow.earnedBase = isSecondaryOverlay ? rates.dailyRate : proRataDailyRate;
+      const countLeavesInFixedFull = policy.countLeavesInFixedFull !== false;
+      const isRosterLinkedRestDay = Boolean(countLeavesInFixedFull && daySched.dayType === 'rest' && !daySched.isRosterSkipped);
+      if (isRosterLinkedRestDay) {
+        scheduledRestDaysCount += 1;
+        baseRow.isScheduledOff = true;
+      }
+      if (countLeavesInFixedFull && !hasWorkedHere && leaveEntry && !isRosterLinkedRestDay) {
         if (leaveEntry.isUnpaid) {
           unpaidLeaveDaysCount += 1;
           unpaidLeaveDeduction += rates.dailyRate;
@@ -1556,6 +1762,12 @@ function computeFixedSalaryBranchCycleServer({
           baseRow.status = 'paid_leave';
         }
       } else {
+        if (leaveEntry && (!countLeavesInFixedFull || isRosterLinkedRestDay)) {
+          baseRow.ignoredLeaveForPayroll = true;
+          if (isRosterLinkedRestDay && leaveEntry.isUnpaid) {
+            baseRow.paidRestOverride = true;
+          }
+        }
         baseRow.status = hasWorkedHere ? 'worked' : 'full_salary_day';
       }
       dailyBreakdownByDate[dateStr] = baseRow;
@@ -1699,6 +1911,10 @@ function computeFixedSalaryBranchCycleServer({
   if (isSecondaryOverlay) {
     const cap = Number.isFinite(Number(remainingFixedCap)) ? Math.max(0, Number(remainingFixedCap)) : 0;
     baseEarnings = Math.min(cap, round2(accomplishedWorkDaysCount * rates.dailyRate));
+  } else if (logicType === 'fixed_full') {
+    baseEarnings = span.completedCycle
+      ? rates.monthlySalary
+      : Math.min(rates.monthlySalary, round2((rates.monthlySalary * accomplishedWorkDaysCount) / cycleTotalDaysCount));
   } else {
     baseEarnings = span.completedCycle
       ? rates.monthlySalary
@@ -1707,6 +1923,13 @@ function computeFixedSalaryBranchCycleServer({
 
   const roundedAbsenceDeduction = round2(absenceDeduction);
   const roundedUnpaidLeaveDeduction = round2(unpaidLeaveDeduction);
+  const paidWorkDaysCount = Math.max(
+    0,
+    accomplishedWorkDaysCount -
+      (logicType === 'fixed_full' && policy.countLeavesInFixedFull === false ? 0 : unpaidLeaveDaysCount) -
+      absenceDaysCount
+  );
+  const netBaseEarnings = round2(Math.max(0, baseEarnings - roundedUnpaidLeaveDeduction - roundedAbsenceDeduction));
   const roundedHoursDeficitDeduction = round2(fixedHoursDeficitDeduction);
   const roundedStrictTimeDeduction = round2(fixedStrictTimeDeduction);
   const tieredLateDeduction = tieredSummary.tieredLateDeduction;
@@ -1720,13 +1943,21 @@ function computeFixedSalaryBranchCycleServer({
     wageMode: 'fixed_salary',
     logicType,
     enableLatePenaltyPolicy,
+    countLeavesInFixedFull: policy.countLeavesInFixedFull !== false,
+    isRosterLinked: logicType === 'fixed_full' ? (policy.countLeavesInFixedFull !== false) : true,
+    scheduledRestDaysCount,
     monthlySalary: rates.monthlySalary,
     dailyRate: rates.dailyRate,
     hourlyRate: rates.hourlyRate,
     minuteRate: rates.minuteRate,
     accomplishedWorkDaysCount,
+    paidWorkDaysCount,
+    elapsedCalendarDaysCount,
+    cycleTotalDaysCount,
+    proRataDailyRate,
     completedCycle: span.completedCycle,
     baseEarnings,
+    netBaseEarnings,
     absenceDaysCount,
     absenceDeduction: roundedAbsenceDeduction,
     unpaidLeaveDaysCount,
@@ -2032,14 +2263,23 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
       perBranch[bId] = {
         branchId: bId,
         branchName: bName,
+        hireDate: resolveEffectiveBranchHireDateServer(emp, b) || null,
         wageMode: 'fixed_salary',
         fixedLogicType: fixedRes.logicType,
         enableLatePenaltyPolicy: fixedRes.enableLatePenaltyPolicy,
+        countLeavesInFixedFull: fixedRes.countLeavesInFixedFull !== false,
+        isRosterLinked: fixedRes.isRosterLinked !== false,
+        scheduledRestDaysCount: fixedRes.scheduledRestDaysCount || 0,
         accomplishedWorkDaysCount: fixedRes.accomplishedWorkDaysCount,
+        paidWorkDaysCount: fixedRes.paidWorkDaysCount,
+        elapsedCalendarDaysCount: fixedRes.elapsedCalendarDaysCount,
+        cycleTotalDaysCount: fixedRes.cycleTotalDaysCount,
+        proRataDailyRate: fixedRes.proRataDailyRate,
         completedCycle: fixedRes.completedCycle,
         hours: round2(bActualWorkedHours + bPaidLeaveHours),
         actualWorkedHours: bActualWorkedHours,
         baseEarnings: fixedRes.baseEarnings,
+        netBaseEarnings: fixedRes.netBaseEarnings,
         rate: fixedRes.hourlyRate,
         dailyRate: fixedRes.dailyRate,
         hourlyRate: fixedRes.hourlyRate,
@@ -2161,11 +2401,17 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
     perBranch[bId] = {
       branchId: bId,
       branchName: bName,
+      hireDate: resolveEffectiveBranchHireDateServer(emp, b) || null,
       wageMode: 'monthly_hourly',
       fixedLogicType: null,
       hours: bHours,
       actualWorkedHours: bHours,
+      actualWorkedEarnings: bBaseEarn,
       baseEarnings: bBaseEarn,
+      paidLeaveDaysCount: 0,
+      paidLeaveHours: 0,
+      paidLeaveEarnings: 0,
+      unpaidLeaveDaysCount: 0,
       rate,
       dailyRate,
       hourlyRate: rate,
@@ -2193,35 +2439,78 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
   let mhPaidLeaveEarnings = 0;
   let mhUnpaidLeaveDays = 0;
 
-  const workedDatesSet = new Set(empShiftsInPeriod.filter(hasCompletedShiftPunch).map((s) => normalizeDateStr(s.date)));
+  const workedDatesSet = new Set();
+  const workedBranchDatesSet = new Set();
   const primaryBranchId = branches[0]?.branchId || emp.branchId || 'main';
+  for (const s of empShiftsInPeriod) {
+    if (!hasCompletedShiftPunch(s)) continue;
+    const cleanD = normalizeDateStr(s.date);
+    if (!cleanD) continue;
+    workedDatesSet.add(cleanD);
+    const matchedB = s.branchId
+      ? (Object.values(perBranch).find((pb) => isBranchMatch(pb.branchId, { id: s.branchId, name: s.branchName })) || { branchId: s.branchId })
+      : { branchId: primaryBranchId };
+    workedBranchDatesSet.add(`${cleanD}__${String(matchedB.branchId || primaryBranchId)}`);
+  }
   const branchRateInfo = perBranch[primaryBranchId] || Object.values(perBranch)[0] || { rate: 0, dailyRate: 0 };
 
+  const fixedHandledAllBranchLeaveDates = new Set(
+    Object.entries(fixedDailyBreakdown || {})
+      .filter(([, row]) => row && row.isAllBranchesLeave && (row.status === 'unpaid_leave' || row.status === 'paid_leave' || row.ignoredLeaveForPayroll === true))
+      .map(([ds]) => ds)
+  );
+  const countedMhLeaveKeys = new Set();
   for (const l of empApprovedLeaves) {
     const lStart = normalizeDateStr(l.startDate || l.date);
     const lEnd = normalizeDateStr(l.endDate || l.date || lStart);
     if (!lStart) continue;
     const lTypeClean = String(l.leaveType || l.type || 'annual').trim().toLowerCase();
     const isUnpaid = Boolean(
-      lTypeClean === 'unpaid' || l.type === 'unpaid_leave' || l.isUnpaid === true || leaveFinancialPolicies[lTypeClean] === 'unpaid'
+      lTypeClean === 'unpaid' || l.type === 'unpaid_leave' || l.leaveType === 'unpaid_leave' || l.isUnpaid === true || leaveFinancialPolicies[lTypeClean] === 'unpaid'
     );
+    const isExplicitAllBranches = Boolean(
+      !l.isSingleBranchOnly &&
+      l.leaveScope !== 'branch_only' &&
+      (!l.branchId || l.branchId === 'all' || l.leaveScope === 'all_branches')
+    );
+    const targetBranchEntry = !isExplicitAllBranches && l.branchId && l.branchId !== 'all'
+      ? Object.values(perBranch).find((pb) => isBranchMatch(pb.branchId, { id: l.branchId, name: l.branchName }))
+      : null;
+    const lBranchId = isExplicitAllBranches ? primaryBranchId : (targetBranchEntry?.branchId || l.branchId || primaryBranchId);
+    if (Array.isArray(l.cancelledBranchIds) && l.cancelledBranchIds.some((cb) => isBranchMatch(cb, { id: lBranchId }))) {
+      continue;
+    }
     const cur = new Date(`${lStart}T12:00:00Z`);
     const end = new Date(`${(lEnd || lStart)}T12:00:00Z`);
     while (!Number.isNaN(cur.getTime()) && cur <= end) {
       const ds = cur.toISOString().slice(0, 10);
-      if (cycleDateSet.has(ds) && !leavesByDateTimeline.has(ds)) {
-        leavesByDateTimeline.set(ds, { ...l, isUnpaid });
-        if ((!hasFixedSalaryBranch || hasMonthlyHourlyBranch) && !workedDatesSet.has(ds)) {
-          const lBranchId = l.branchId && l.branchId !== 'all' ? l.branchId : primaryBranchId;
-          const bEntry = Object.values(perBranch).find((pb) => isBranchMatch(pb.branchId, lBranchId)) || branchRateInfo;
+      if (cycleDateSet.has(ds)) {
+        if (!leavesByDateTimeline.has(ds)) {
+          leavesByDateTimeline.set(ds, { ...l, isUnpaid });
+        }
+        const dedupKey = `${ds}__${String(lBranchId)}`;
+        const workedInSameBranch = workedBranchDatesSet.has(dedupKey);
+        const blockedByAllBranches = isExplicitAllBranches && (workedDatesSet.has(ds) || fixedHandledAllBranchLeaveDates.has(ds));
+        if ((!hasFixedSalaryBranch || hasMonthlyHourlyBranch) && !countedMhLeaveKeys.has(dedupKey) && !workedInSameBranch && !blockedByAllBranches) {
+          const bEntry = targetBranchEntry || Object.values(perBranch).find((pb) => isBranchMatch(pb.branchId, { id: lBranchId })) || branchRateInfo;
           if (bEntry?.wageMode !== 'fixed_salary') {
-            if (isUnpaid) mhUnpaidLeaveDays += 1;
-            else {
+            countedMhLeaveKeys.add(dedupKey);
+            if (isUnpaid) {
+              mhUnpaidLeaveDays += 1;
+              if (bEntry) bEntry.unpaidLeaveDaysCount = (bEntry.unpaidLeaveDaysCount || 0) + 1;
+            } else {
               mhPaidLeaveDays += 1;
               const dHours = parseFloat(emp.workHoursPerDay || emp.workHours) || 8;
               const dEarn = bEntry.dailyRate > 0 ? bEntry.dailyRate : round2(dHours * (bEntry.rate || 0));
               mhPaidLeaveHours = round2(mhPaidLeaveHours + dHours);
               mhPaidLeaveEarnings = round2(mhPaidLeaveEarnings + dEarn);
+              if (bEntry) {
+                bEntry.paidLeaveDaysCount = (bEntry.paidLeaveDaysCount || 0) + 1;
+                bEntry.paidLeaveHours = round2((bEntry.paidLeaveHours || 0) + dHours);
+                bEntry.paidLeaveEarnings = round2((bEntry.paidLeaveEarnings || 0) + dEarn);
+                bEntry.hours = round2((bEntry.hours || 0) + dHours);
+                bEntry.baseEarnings = round2((bEntry.baseEarnings || 0) + dEarn);
+              }
             }
           }
         }
@@ -2345,19 +2634,75 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
   const loansBreakdown = loanCalculation?.items || [];
   const deferredLoansBreakdown = loanCalculation?.deferredItems || [];
 
-  // Allowances
-  const managementAllowance = parseFloat(emp.managementAllowance) || 0;
-  const transportAllowance = parseFloat(emp.transportAllowance) || 0;
-  let extraAllowance = parseFloat(emp.extraAllowance) || 0;
-  if (Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0) {
-    const sumList = emp.extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
-    if (sumList > 0 || extraAllowance === 0) extraAllowance = sumList;
-  }
-  const attendedDaysSet = new Set(empShiftsInPeriod.filter((s) => !s.excludeDailyAllowance && hasCompletedShiftPunch(s)).map((s) => normalizeDateStr(s.date)));
-  const dailyAllowanceRate = Array.isArray(emp.dailyAllowances) && emp.dailyAllowances.length > 0
-    ? emp.dailyAllowances.reduce((sum, a) => sum + (parseFloat(a.amount) || 0), 0)
-    : (parseFloat(emp.dailyAllowanceAmount || emp.dailyAttendanceAllowance) || 0);
-  const dailyAllowanceTotal = round2(attendedDaysSet.size * dailyAllowanceRate);
+  // Per-Branch Allowances Attribution (aligned with payrollSummaryEngine.js)
+  const anyExplicitBranchAllowances = Array.isArray(emp.branchesDetails)
+    && emp.branchesDetails.some((bd) => Boolean(bd?.allowances?.hasExplicitConfig || bd?.allowances));
+  const eligibleShiftsForDaily = empShiftsInPeriod.filter((s) => !s.excludeDailyAllowance && hasCompletedShiftPunch(s));
+  const attendedDaysSet = new Set();
+
+  let managementAllowance = 0;
+  let transportAllowance = 0;
+  let extraAllowance = 0;
+  let dailyAllowanceTotal = 0;
+  let dailyAllowanceRate = 0;
+
+  orderedBranches.forEach((b, bIdx) => {
+    const bId = b.branchId || emp.branchId || 'main';
+    const bObj = allBranchesList.find((br) => isBranchMatch(bId, br)) || { id: bId, branchId: bId, name: b.branchName || bId };
+    const pb = perBranch[bId];
+    const isEligibleContractBranch = !b.isRoaming && !(b.isSecondment && !b._isContractedBranch);
+    const bAllow = isEligibleContractBranch
+      ? resolveEmployeeAllowancesByBranchServer(emp, bId, bIdx)
+      : normalizeBranchAllowancesHelperServer({}, null);
+
+    const bMgmt = bAllow.managementAllowance || 0;
+    const bTrans = bAllow.transportAllowance || 0;
+    const bExtra = bAllow.extraAllowancesTotal || 0;
+    const bDailyRate = round2(bAllow.dailyAllowanceRate || 0);
+    const bSecondment = round2(parseFloat(b.secondmentAllowance) || 0);
+    const bAttendedSet = new Set();
+
+    eligibleShiftsForDaily.forEach((s) => {
+      const ds = normalizeDateStr(s.date);
+      if (!ds) return;
+      const sBranchId = s.branchId || orderedBranches[0]?.branchId || emp.branchId;
+      if (anyExplicitBranchAllowances) {
+        if (isBranchMatch(sBranchId, bObj)) {
+          bAttendedSet.add(ds);
+          attendedDaysSet.add(ds);
+        }
+      } else if (bDailyRate > 0) {
+        bAttendedSet.add(ds);
+        attendedDaysSet.add(ds);
+      } else if (isBranchMatch(sBranchId, bObj)) {
+        attendedDaysSet.add(ds);
+      }
+    });
+
+    const bAttendedDaysCount = bAttendedSet.size;
+    const bDailyTotal = round2(bAttendedDaysCount * bDailyRate);
+
+    if (pb) {
+      pb.managementAllowance = round2(bMgmt);
+      pb.transportAllowance = round2(bTrans);
+      pb.extraAllowance = round2(bExtra);
+      pb.extraAllowances = bAllow.extraAllowances || [];
+      pb.dailyAllowanceRate = bDailyRate;
+      pb.dailyAllowances = bAllow.dailyAllowances || [];
+      pb.attendedDaysCount = bAttendedDaysCount;
+      pb.dailyAllowanceTotal = bDailyTotal;
+      pb.secondmentAllowance = bSecondment;
+      pb.totalAllowances = round2(bMgmt + bTrans + bExtra + bDailyTotal + bSecondment);
+      pb.branchTotalCost = round2((pb.baseEarnings || 0) + (pb.otEarnings || 0) + pb.totalAllowances);
+    }
+
+    managementAllowance = round2(managementAllowance + bMgmt);
+    transportAllowance = round2(transportAllowance + bTrans);
+    extraAllowance = round2(extraAllowance + bExtra);
+    dailyAllowanceTotal = round2(dailyAllowanceTotal + bDailyTotal);
+    dailyAllowanceRate = round2(dailyAllowanceRate + bDailyRate);
+  });
+
   const totalSecondmentAllowance = round2(branches.reduce((acc, b) => acc + (parseFloat(b.secondmentAllowance) || 0), 0));
   const totalAllowances = round2(managementAllowance + transportAllowance + extraAllowance + dailyAllowanceTotal + totalSecondmentAllowance);
 
@@ -2368,7 +2713,26 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
 
   const totalEarnings = round2(totalBaseEarnings + totalOvertimeEarnings);
   const netSalary = round2(totalEarnings + totalBonus + totalAllowances - totalDeduction);
-  const contractualMonthlySalary = round2(Object.values(perBranch).reduce((acc, b) => acc + (b.contractualMonthlySalary || 0), 0));
+  const perBranchValues = Object.values(perBranch);
+  const fixedContractualMonthlySalary = round2(
+    perBranchValues.reduce((acc, b2) => acc + (b2?.wageMode === 'fixed_salary' ? (b2.contractualMonthlySalary || 0) : 0), 0)
+  );
+  const hourlyContractualMonthlySalary = round2(
+    perBranchValues.reduce((acc, b2) => acc + (b2?.wageMode !== 'fixed_salary' ? (b2.contractualMonthlySalary || 0) : 0), 0)
+  );
+  const fixedBaseEarnings = round2(
+    perBranchValues.reduce((acc, b2) => acc + (b2?.wageMode === 'fixed_salary' ? (b2.baseEarnings || 0) : 0), 0)
+  );
+  const hourlyBaseEarnings = round2(
+    perBranchValues.reduce((acc, b2) => acc + (b2?.wageMode !== 'fixed_salary' ? (b2.baseEarnings || 0) : 0), 0)
+  );
+  const fixedHours = round2(
+    perBranchValues.reduce((acc, b2) => acc + (b2?.wageMode === 'fixed_salary' ? (b2.hours || 0) : 0), 0)
+  );
+  const hourlyHours = round2(
+    perBranchValues.reduce((acc, b2) => acc + (b2?.wageMode !== 'fixed_salary' ? (b2.hours || 0) : 0), 0)
+  );
+  const contractualMonthlySalary = round2(perBranchValues.reduce((acc, b) => acc + (b.contractualMonthlySalary || 0), 0));
   const summaryWageMode = hasFixedSalaryBranch && hasMonthlyHourlyBranch
     ? 'mixed'
     : (hasFixedSalaryBranch ? 'fixed_salary' : 'monthly_hourly');
@@ -2440,8 +2804,14 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
         const isRejPhoto = Boolean(s.isRejectedPhoto || s.status === 'rejected_photo');
         const m = calculateShiftMetricsServer(s, emp, safeSettings, empPerms.byDate);
         const bId = s.branchId || primaryBranchId;
+        const shiftBranchSched = s.branchId ? (getEmployeeDayScheduleServer(emp, dateStr, safeSettings, s.branchId) || daySched) : daySched;
         const shiftFixedCycle = fixedCycleByBranchId.get(String(bId)) || (!hasMonthlyHourlyBranch ? primaryFixedCycle : null);
-        const shiftFixedRow = shiftFixedCycle?.dailyBreakdownByDate?.[dateStr] || dayFixedRow;
+        const shiftFixedRow = shiftFixedCycle?.dailyBreakdownByDate?.[dateStr] || null;
+        const shiftIsRestDay = Boolean(
+          shiftFixedRow
+            ? shiftFixedRow.isScheduledOff
+            : (shiftBranchSched ? (!shiftBranchSched.isPreHire && !isNoShiftDayItem(shiftBranchSched) && (isOffDayItem(shiftBranchSched) || shiftBranchSched.isRestInTargetBranch === true)) : isScheduledOff)
+        );
         const isLogic1 = shiftFixedCycle?.logicType === 'fixed_full';
         const effH = isRejPhoto ? 0 : round2(m.regularHours + m.permissionHours);
         let otH = isLogic1 ? 0 : m.overtimeHours;
@@ -2463,12 +2833,12 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
         const shiftEarn = shiftFixedCycle ? round2(dailyEarned + otEarn) : round2(totalShiftH * sRate);
 
         stats.workedShiftsCount += 1;
-        if (isScheduledOff) stats.restDaysWorkCount += 1;
+        if (shiftIsRestDay) stats.restDaysWorkCount += 1;
         stats.totalRegularHours = round2(stats.totalRegularHours + effH);
         if (isOtApp && !isLogic1) stats.totalOvertimeHours = round2(stats.totalOvertimeHours + otH);
         stats.totalPayableHours = round2(stats.totalPayableHours + totalShiftH);
 
-        let statusLabel = isScheduledOff ? 'وردية في يوم راحة أسبوعية' : 'وردية عمل عادية';
+        let statusLabel = shiftIsRestDay ? 'وردية في يوم راحة أسبوعية' : 'وردية عمل عادية';
         let financialStatus = isRejPhoto ? '0.00 ج.م (رفض الصورة)' : `+${fmt(shiftEarn)} ج.م`;
         let reasonText = s.notes || s.details || '';
         const fixedMeta = shiftFixedCycle
@@ -2509,6 +2879,7 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
           date: dateStr,
           dayName,
           type: 'shift',
+          isRestDayWork: shiftIsRestDay,
           branchId: bId,
           branchName: s.branchName || bEntry.branchName || '',
           timeIn: s.timeIn || '—',
@@ -2549,8 +2920,31 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
     }
 
     if (dayLeave) {
+      const leaveBranchObj = dayLeave.branchId && dayLeave.branchId !== 'all' ? { id: dayLeave.branchId, name: dayLeave.branchName } : null;
+      const isExplicitAllLeave = Boolean(
+        !dayLeave.isSingleBranchOnly &&
+        dayLeave.leaveScope !== 'branch_only' &&
+        (!dayLeave.branchId || dayLeave.branchId === 'all' || dayLeave.leaveScope === 'all_branches')
+      );
+      let leaveFixedCycle = null;
+      if (isExplicitAllLeave) {
+        leaveFixedCycle = primaryFixedCycle;
+      } else if (leaveBranchObj) {
+        for (const [fBId, fRes] of fixedCycleByBranchId.entries()) {
+          if (isBranchMatch(fBId, leaveBranchObj)) {
+            leaveFixedCycle = fRes;
+            break;
+          }
+        }
+      }
+      const leaveFixedRow = leaveFixedCycle?.dailyBreakdownByDate?.[dateStr] || null;
+      const isFixedFullIgnoreLeaves = Boolean(
+        leaveFixedCycle?.logicType === 'fixed_full' && leaveFixedCycle?.countLeavesInFixedFull === false
+      );
+      const isUnpaidRaw = Boolean(dayLeave.isUnpaid);
+      const isUnpaidEff = isFixedFullIgnoreLeaves ? false : isUnpaidRaw;
       stats.leavesCount += 1;
-      if (dayLeave.isUnpaid) stats.unpaidLeavesCount += 1;
+      if (isUnpaidEff) stats.unpaidLeavesCount += 1;
       else stats.paidLeavesCount += 1;
       timelineRows.push({
         id: `leave_${dayLeave.id || dateStr}_${dateStr}`,
@@ -2558,21 +2952,53 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
         date: dateStr,
         dayName,
         type: 'leave',
-        isUnpaid: Boolean(dayLeave.isUnpaid),
+        branchId: dayLeave.branchId || null,
+        branchName: dayLeave.branchName || null,
+        isUnpaid: isUnpaidEff,
         timeIn: '—',
         timeOut: '—',
-        regularHours: dayLeave.isUnpaid ? 0 : (parseFloat(emp.workHoursPerDay) || 8),
+        regularHours: isUnpaidEff ? 0 : (parseFloat(emp.workHoursPerDay) || 8),
         overtimeHours: 0,
-        totalHours: dayLeave.isUnpaid ? 0 : (parseFloat(emp.workHoursPerDay) || 8),
-        earnings: dayLeave.isUnpaid ? 0 : (dayFixedRow?.earnedBase ?? dailyRate),
-        unpaidLeaveDeduction: dayLeave.isUnpaid ? (dayFixedRow?.unpaidLeaveDeduction || 0) : 0,
-        statusLabel: dayLeave.isUnpaid ? 'إجازة بدون أجر' : 'إجازة معتمدة'
+        totalHours: isUnpaidEff ? 0 : (parseFloat(emp.workHoursPerDay) || 8),
+        earnings: isUnpaidEff ? 0 : (leaveFixedRow?.earnedBase ?? dailyRate),
+        unpaidLeaveDeduction: isUnpaidEff ? (leaveFixedRow?.unpaidLeaveDeduction || 0) : 0,
+        statusLabel: (isUnpaidRaw && isFixedFullIgnoreLeaves)
+          ? 'إجازة (المنطق 1: صرف كامل بدون خصم)'
+          : (isUnpaidEff ? 'إجازة بدون أجر' : 'إجازة معتمدة')
       });
       return;
     }
 
-    if ((hireDate && dateStr < hireDate) || daySched?.isPreHire) {
+    const effDayHireDate = daySched?.branchId ? resolveEffectiveBranchHireDateServer(emp, daySched.branchId) : hireDate;
+    const isGenuinePreHire = Boolean(
+      (effDayHireDate && dateStr < effDayHireDate) ||
+      (!effDayHireDate && daySched?.isPreHire)
+    );
+    if (isGenuinePreHire && dayFixedRow?.status !== 'full_salary_day') {
       timelineRows.push({ id: `prehire_${dateStr}`, seq, date: dateStr, dayName, type: 'pre_hire', timeIn: '—', timeOut: '—', regularHours: 0, overtimeHours: 0, totalHours: 0, earnings: 0, statusLabel: 'خارج العمل (قبل التعيين)' });
+      return;
+    }
+    if (primaryFixedCycle?.logicType === 'fixed_full' && dayFixedRow?.status === 'full_salary_day') {
+      const isRestWithinLogic1 = Boolean(isScheduledOff || dayFixedRow?.isScheduledOff);
+      timelineRows.push({
+        id: `fixed_full_${dateStr}`,
+        seq,
+        date: dateStr,
+        dayName,
+        type: 'full_salary_day',
+        wageMode: 'fixed_salary',
+        fixedLogicType: 'fixed_full',
+        timeIn: '—',
+        timeOut: '—',
+        regularHours: 0,
+        overtimeHours: 0,
+        totalHours: 0,
+        earnings: dayFixedRow.earnedBase,
+        earnedBase: dayFixedRow.earnedBase,
+        statusLabel: isRestWithinLogic1
+          ? '✅ راحة مدفوعة (المنطق 1: راتب كامل ثابت)'
+          : '✅ يوم محسوب بالراتب الثابت الكامل'
+      });
       return;
     }
     if (isScheduledOff) {
@@ -2586,26 +3012,6 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
       return;
     }
     if (dateStr < today || (primaryFixedCycle?.logicType === 'fixed_full' && dateStr <= today)) {
-      if (primaryFixedCycle?.logicType === 'fixed_full' && dayFixedRow?.status === 'full_salary_day') {
-        timelineRows.push({
-          id: `fixed_full_${dateStr}`,
-          seq,
-          date: dateStr,
-          dayName,
-          type: 'full_salary_day',
-          wageMode: 'fixed_salary',
-          fixedLogicType: 'fixed_full',
-          timeIn: '—',
-          timeOut: '—',
-          regularHours: 0,
-          overtimeHours: 0,
-          totalHours: 0,
-          earnings: dayFixedRow.earnedBase,
-          earnedBase: dayFixedRow.earnedBase,
-          statusLabel: '✅ يوم محسوب بالراتب الثابت الكامل'
-        });
-        return;
-      }
       stats.absenceDaysCount += 1;
       timelineRows.push({
         id: `abs_${dateStr}`,
@@ -2642,6 +3048,11 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
     });
   });
 
+  const totalPaidWorkDaysCount = Object.values(perBranch).reduce(
+    (acc, pb) => acc + (pb?.wageMode === 'fixed_salary' ? (pb.paidWorkDaysCount ?? pb.accomplishedWorkDaysCount ?? 0) : 0),
+    0
+  );
+
   const authoritativePayrollSummary = {
     month: targetMonth,
     cycleRange,
@@ -2649,6 +3060,8 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
     fixedLogicType: hasFixedSalaryBranch ? firstFixedLogicType : null,
     enableLatePenaltyPolicy: hasFixedSalaryBranch ? anyFixedLatePolicyEnabled : false,
     accomplishedWorkDaysCount: hasFixedSalaryBranch ? totalAccomplishedWorkDaysCount : 0,
+    paidWorkDaysCount: hasFixedSalaryBranch ? totalPaidWorkDaysCount : 0,
+    cycleTotalDaysCount: cycleDates.length || 30,
     completedCycle: hasFixedSalaryBranch ? allFixedCompleted : false,
     hours: totalHours,
     totalHours: round2(totalHours + totalApprovedOvertimeHours),
@@ -2667,6 +3080,12 @@ export function buildAuthoritativeEmployeeSnapshotPayroll({
     hourlyRate: rate,
     monthlySalary: contractualMonthlySalary,
     contractualMonthlySalary,
+    fixedContractualMonthlySalary,
+    hourlyContractualMonthlySalary,
+    fixedBaseEarnings,
+    hourlyBaseEarnings,
+    fixedHours,
+    hourlyHours,
     salary: contractualMonthlySalary,
     baseEarnings: totalBaseEarnings,
     totalEarnings,
