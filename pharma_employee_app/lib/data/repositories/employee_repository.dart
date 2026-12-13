@@ -63,6 +63,8 @@ class EmployeeDataSnapshot {
   final String? authoritativePayrollMonth;
   final Map<String, dynamic>? authoritativePayrollSummary;
   final Map<String, dynamic>? authoritativeTimeline;
+  final Map<String, dynamic>? pendingProfileUpdate;
+  final List<String> acknowledgedPayslipMonths;
 
   EmployeeDataSnapshot copyWith({
     UserModel? user,
@@ -109,6 +111,8 @@ class EmployeeDataSnapshot {
     String? authoritativePayrollMonth,
     Map<String, dynamic>? authoritativePayrollSummary,
     Map<String, dynamic>? authoritativeTimeline,
+    Map<String, dynamic>? pendingProfileUpdate,
+    List<String>? acknowledgedPayslipMonths,
   }) {
     return EmployeeDataSnapshot(
       user: user ?? this.user,
@@ -169,6 +173,9 @@ class EmployeeDataSnapshot {
           authoritativePayrollSummary ?? this.authoritativePayrollSummary,
       authoritativeTimeline:
           authoritativeTimeline ?? this.authoritativeTimeline,
+      pendingProfileUpdate: pendingProfileUpdate ?? this.pendingProfileUpdate,
+      acknowledgedPayslipMonths:
+          acknowledgedPayslipMonths ?? this.acknowledgedPayslipMonths,
     );
   }
 
@@ -322,6 +329,8 @@ class EmployeeDataSnapshot {
     this.authoritativePayrollMonth,
     this.authoritativePayrollSummary,
     this.authoritativeTimeline,
+    this.pendingProfileUpdate,
+    this.acknowledgedPayslipMonths = const [],
   });
 }
 
@@ -499,10 +508,7 @@ class EmployeeRepository {
       final res = await _apiClient
           .get(
             '/employee/payroll-summary',
-            queryParameters: {
-              'employeeCode': cleanCode,
-              'month': cleanMonth,
-            },
+            queryParameters: {'employeeCode': cleanCode, 'month': cleanMonth},
           )
           .timeout(const Duration(milliseconds: 5000));
       if (res.statusCode == 200 && res.data is Map) {
@@ -541,7 +547,6 @@ class EmployeeRepository {
   Future<EmployeeDataSnapshot> _fetchEmployeeDataInternal(
     String cleanCode,
   ) async {
-
     // ⚡ 1. صمام الأمان الفوري فائق السرعة في وضع عدم الاتصال (Instant Offline Bailout)
     // إذا كان الهاتف غير متصل بالإنترنت، لا ننتظر مهلة انتهاء الاتصال (8 ثوانٍ) ونرجع الكاش المحلي في أقل من 2ms!
     if (!NetworkConnectivityService.instance.isOnline) {
@@ -641,11 +646,7 @@ class EmployeeRepository {
               cleanCode,
               val,
             );
-            final liveSnapshot = _parseLiveSnapshot(
-              val,
-              cleanCode,
-              snapFaces,
-            );
+            final liveSnapshot = _parseLiveSnapshot(val, cleanCode, snapFaces);
 
             final localShift = ShiftPersistenceService.instance
                 .getShiftStateSync(liveSnapshot.user.id, cleanCode);
@@ -929,16 +930,60 @@ class EmployeeRepository {
         ? Map<String, dynamic>.from(val['ipRestrictions'] as Map)
         : {};
 
-    // تجميع وتوحيد كافة الطلبات من كافة المصفوفات المعتمدة بالسيرفر لمنع اختفاء أي طلب
+    // تجميع وتوحيد كافة الطلبات من كافة المصفوفات المعتمدة بالسيرفر باختيار النسخة الأحدث دوماً
     final List<dynamic> rawRequests = [];
-    final seenReqIds = <String>{};
+    final Map<String, int> reqIndexById = {};
+    bool shouldReplaceReq(Map prev, Map next) {
+      final revA =
+          int.tryParse(prev['decisionRevision']?.toString() ?? '0') ?? 0;
+      final revB =
+          int.tryParse(next['decisionRevision']?.toString() ?? '0') ?? 0;
+      if (revB != revA) return revB > revA;
+      final tA =
+          DateTime.tryParse(
+            (prev['decisionUpdatedAt'] ??
+                    prev['cancelledAt'] ??
+                    prev['updatedAt'] ??
+                    prev['createdAt'] ??
+                    '')
+                .toString(),
+          )?.millisecondsSinceEpoch ??
+          0;
+      final tB =
+          DateTime.tryParse(
+            (next['decisionUpdatedAt'] ??
+                    next['cancelledAt'] ??
+                    next['updatedAt'] ??
+                    next['createdAt'] ??
+                    '')
+                .toString(),
+          )?.millisecondsSinceEpoch ??
+          0;
+      if (tB != tA) return tB > tA;
+      final stA = prev['status']?.toString().toLowerCase() ?? '';
+      final stB = next['status']?.toString().toLowerCase() ?? '';
+      if ((stB == 'cancelled' || next['isCancelled'] == true) &&
+          stA != 'cancelled' &&
+          prev['isCancelled'] != true) {
+        return true;
+      }
+      return false;
+    }
+
     void addRequestsFrom(dynamic source) {
       if (source is List) {
         for (final item in source) {
           if (item is Map) {
             final rId = item['id']?.toString() ?? '';
-            if (rId.isNotEmpty && seenReqIds.contains(rId)) continue;
-            if (rId.isNotEmpty) seenReqIds.add(rId);
+            if (rId.isNotEmpty && reqIndexById.containsKey(rId)) {
+              final existingIdx = reqIndexById[rId]!;
+              final prev = rawRequests[existingIdx] as Map;
+              if (shouldReplaceReq(prev, item)) {
+                rawRequests[existingIdx] = item;
+              }
+              continue;
+            }
+            if (rId.isNotEmpty) reqIndexById[rId] = rawRequests.length;
             rawRequests.add(item);
           }
         }
@@ -974,7 +1019,8 @@ class EmployeeRepository {
           : null;
       final topT = DateTime.tryParse(topPol['updatedAt']?.toString() ?? '');
       final orgT = DateTime.tryParse(orgPol?['updatedAt']?.toString() ?? '');
-      if (orgPol == null || (topT != null && (orgT == null || !topT.isBefore(orgT)))) {
+      if (orgPol == null ||
+          (topT != null && (orgT == null || !topT.isBefore(orgT)))) {
         orgSettings['permissionPolicy'] = topPol;
       }
     }
@@ -1084,7 +1130,7 @@ class EmployeeRepository {
           } else if (entry.value is String) {
             normalizedBdList.add({
               'branchId': entry.key.toString(),
-              'branchName': entry.value.toString()
+              'branchName': entry.value.toString(),
             });
           }
         }
@@ -1099,34 +1145,38 @@ class EmployeeRepository {
           (b) =>
               b is Map &&
               (b['id']?.toString() == bId ||
-                  b['branchCode']?.toString() == (bd['branchCode'] ?? bId).toString()),
+                  b['branchCode']?.toString() ==
+                      (bd['branchCode'] ?? bId).toString()),
           orElse: () => null,
         );
         final resolvedName = (bName.isNotEmpty && bName != bId)
             ? bName
-            : (matchRaw?['name']?.toString() ?? (bName.isNotEmpty ? bName : 'فرع'));
+            : (matchRaw?['name']?.toString() ??
+                  (bName.isNotEmpty ? bName : 'فرع'));
 
         if (bId.isNotEmpty && !branchList.any((x) => x.id == bId)) {
           branchList.add(
             BranchModel(
               id: bId,
               name: resolvedName,
-              code: bd['branchCode']?.toString() ??
+              code:
+                  bd['branchCode']?.toString() ??
                   matchRaw?['branchCode']?.toString() ??
                   'BR',
-              address: matchRaw?['address']?.toString() ??
+              address:
+                  matchRaw?['address']?.toString() ??
                   matchRaw?['locationUrl']?.toString(),
               phone: matchRaw?['phone']?.toString(),
               latitude: matchRaw?['latitude'] != null
                   ? double.tryParse(matchRaw!['latitude'].toString())
                   : (matchRaw?['lat'] != null
-                      ? double.tryParse(matchRaw!['lat'].toString())
-                      : null),
+                        ? double.tryParse(matchRaw!['lat'].toString())
+                        : null),
               longitude: matchRaw?['longitude'] != null
                   ? double.tryParse(matchRaw!['longitude'].toString())
                   : (matchRaw?['lng'] != null
-                      ? double.tryParse(matchRaw!['lng'].toString())
-                      : null),
+                        ? double.tryParse(matchRaw!['lng'].toString())
+                        : null),
             ),
           );
         }
@@ -1142,14 +1192,16 @@ class EmployeeRepository {
                 b['branchCode']?.toString() == primaryBranchId),
         orElse: () => null,
       );
-      if (matchPrimaryRaw != null && !branchList.any((x) => x.id == primaryBranchId)) {
+      if (matchPrimaryRaw != null &&
+          !branchList.any((x) => x.id == primaryBranchId)) {
         branchList.insert(
           0,
           BranchModel(
             id: primaryBranchId,
             name: matchPrimaryRaw['name']?.toString() ?? 'الفرع المعتمد',
             code: matchPrimaryRaw['branchCode']?.toString() ?? 'BR',
-            address: matchPrimaryRaw['address']?.toString() ??
+            address:
+                matchPrimaryRaw['address']?.toString() ??
                 matchPrimaryRaw['locationUrl']?.toString(),
             phone: matchPrimaryRaw['phone']?.toString(),
           ),
@@ -1173,13 +1225,13 @@ class EmployeeRepository {
               latitude: b['latitude'] != null
                   ? double.tryParse(b['latitude'].toString())
                   : (b['lat'] != null
-                      ? double.tryParse(b['lat'].toString())
-                      : null),
+                        ? double.tryParse(b['lat'].toString())
+                        : null),
               longitude: b['longitude'] != null
                   ? double.tryParse(b['longitude'].toString())
                   : (b['lng'] != null
-                      ? double.tryParse(b['lng'].toString())
-                      : null),
+                        ? double.tryParse(b['lng'].toString())
+                        : null),
             ),
           );
         }
@@ -1213,8 +1265,7 @@ class EmployeeRepository {
       }
     }
 
-    // 3. استخراج الصلاحيات الحقيقية
-    final canStartEnd = empJson['canStartEnd'] == true;
+    // 3. استخراج البيانات المالية والوظيفية الحقيقية
     final photoUrl =
         empJson['photoUrl']?.toString() ??
         empJson['photo']?.toString() ??
@@ -1223,12 +1274,12 @@ class EmployeeRepository {
         empJson['image']?.toString();
     final String parsedWageMode =
         empJson['wageMode']?.toString().trim() == 'fixed_salary'
-            ? 'fixed_salary'
-            : 'monthly_hourly';
+        ? 'fixed_salary'
+        : 'monthly_hourly';
     final Map<String, dynamic>? parsedFixedSalaryConfig =
         empJson['fixedSalaryConfig'] is Map
-            ? Map<String, dynamic>.from(empJson['fixedSalaryConfig'] as Map)
-            : null;
+        ? Map<String, dynamic>.from(empJson['fixedSalaryConfig'] as Map)
+        : null;
     final List<Map<String, dynamic>> parsedWageHistory = [];
     if (empJson['wageHistory'] is List) {
       for (final wh in (empJson['wageHistory'] as List)) {
@@ -1241,17 +1292,16 @@ class EmployeeRepository {
             parsedFixedSalaryConfig['monthlyBaseSalary']?.toString() ?? '',
           )
         : null;
-    final rawEmpSal =
-        double.tryParse(
-          empJson['monthlySalary']?.toString() ??
-              empJson['salary']?.toString() ??
-              empJson['baseSalary']?.toString() ??
-              '',
-        );
+    final rawEmpSal = double.tryParse(
+      empJson['monthlySalary']?.toString() ??
+          empJson['salary']?.toString() ??
+          empJson['baseSalary']?.toString() ??
+          '',
+    );
     final double parsedMonthlySalary = parsedWageMode == 'fixed_salary'
         ? ((cfgBaseSal != null && cfgBaseSal > 0)
-            ? cfgBaseSal
-            : (rawEmpSal ?? 0.0))
+              ? cfgBaseSal
+              : (rawEmpSal ?? 0.0))
         : (rawEmpSal ?? 5200.0);
     final double parsedWorkHours =
         double.tryParse(
@@ -1273,8 +1323,8 @@ class EmployeeRepository {
         double.tryParse(empJson['hourlyRate']?.toString() ?? '') ??
         (parsedMonthlySalary > 0
             ? (parsedWageMode == 'fixed_salary'
-                ? ((parsedMonthlySalary / parsedWorkDays) / parsedWorkHours)
-                : (parsedMonthlySalary / 208.0))
+                  ? ((parsedMonthlySalary / parsedWorkDays) / parsedWorkHours)
+                  : (parsedMonthlySalary / 208.0))
             : 25.0);
     final parsedDayRate =
         double.tryParse(empJson['dayRate']?.toString() ?? '') ??
@@ -1329,40 +1379,136 @@ class EmployeeRepository {
 
     final rawOrgUnified = orgSettings['employeeUnifiedAccess'] is Map
         ? orgSettings['employeeUnifiedAccess'] as Map
-        : (val['employeeUnifiedAccess'] is Map ? val['employeeUnifiedAccess'] as Map : {});
+        : (val['employeeUnifiedAccess'] is Map
+              ? val['employeeUnifiedAccess'] as Map
+              : {});
 
-    final Map<String, dynamic>? resolvedUnifiedAccess = rawUnified ??
+    final Map<String, dynamic>? resolvedUnifiedAccess =
+        rawUnified ??
         (rawOrgUnified[empId] is Map
             ? Map<String, dynamic>.from(rawOrgUnified[empId] as Map)
             : (rawOrgUnified[empCode] is Map
-                ? Map<String, dynamic>.from(rawOrgUnified[empCode] as Map)
-                : (rawOrgUnified[employeeCode] is Map
-                    ? Map<String, dynamic>.from(rawOrgUnified[employeeCode] as Map)
-                    : null)));
+                  ? Map<String, dynamic>.from(rawOrgUnified[empCode] as Map)
+                  : (rawOrgUnified[employeeCode] is Map
+                        ? Map<String, dynamic>.from(
+                            rawOrgUnified[employeeCode] as Map,
+                          )
+                        : null)));
 
-    final bool isOutstockExplicitlyEnabled = resolvedUnifiedAccess != null &&
+    final bool isOutstockExplicitlyEnabled =
+        resolvedUnifiedAccess != null &&
         resolvedUnifiedAccess['isEnabled'] != false &&
         resolvedUnifiedAccess['isEnabled']?.toString() != 'false' &&
         resolvedUnifiedAccess['permissions'] is Map &&
         resolvedUnifiedAccess['permissions']['outstockHandling'] is Map &&
-        (resolvedUnifiedAccess['permissions']['outstockHandling']['enabled'] == true ||
-            resolvedUnifiedAccess['permissions']['outstockHandling']['enabled']?.toString() == 'true');
+        (resolvedUnifiedAccess['permissions']['outstockHandling']['enabled'] ==
+                true ||
+            resolvedUnifiedAccess['permissions']['outstockHandling']['enabled']
+                    ?.toString() ==
+                'true');
 
     final String? resolvedOutstockRole = isOutstockExplicitlyEnabled
-        ? resolvedUnifiedAccess['permissions']['outstockHandling']['role']?.toString()
+        ? resolvedUnifiedAccess['permissions']['outstockHandling']['role']
+              ?.toString()
         : null;
 
-    final bool resolvedIsOwner = empJson['isOwner'] == true ||
+    final bool resolvedIsOwner =
+        empJson['isOwner'] == true ||
         empJson['is_owner'] == true ||
         empJson['role']?.toString() == 'owner' ||
         empCode == 'saif' ||
         empJson['username']?.toString() == 'saif';
+
+    final Map<String, dynamic>? resolvedEffectivePerms =
+        val['effectivePermissions'] is Map
+        ? Map<String, dynamic>.from(val['effectivePermissions'] as Map)
+        : (empJson['effectivePermissions'] is Map
+              ? Map<String, dynamic>.from(
+                  empJson['effectivePermissions'] as Map,
+                )
+              : null);
+
+    final mobCfgMap = orgSettings['mobileAppPermissions'] is Map
+        ? Map<String, dynamic>.from(orgSettings['mobileAppPermissions'] as Map)
+        : null;
+
+    final String resolvedDisplayMode =
+        val['mobileDisplayMode']?.toString() ??
+        empJson['mobileDisplayMode']?.toString() ??
+        mobCfgMap?['displayMode']?.toString() ??
+        'hidden';
+
+    final Map<String, String> resolvedScreenBlockModes =
+        PermissionModel.resolveScreenBlockModes(
+          empJson: empJson,
+          orgSettings: orgSettings,
+          serverScreenBlockModes: val['screenBlockModes'] is Map
+              ? Map<String, dynamic>.from(val['screenBlockModes'] as Map)
+              : (empJson['screenBlockModes'] is Map
+                    ? Map<String, dynamic>.from(
+                        empJson['screenBlockModes'] as Map,
+                      )
+                    : null),
+        );
+
+    final List<Map<String, dynamic>> resolvedActiveTimedGrants =
+        val['activeTimedGrants'] is List
+        ? (val['activeTimedGrants'] as List)
+              .whereType<Map>()
+              .map((g) => Map<String, dynamic>.from(g))
+              .toList()
+        : (empJson['activeTimedGrants'] is List
+              ? (empJson['activeTimedGrants'] as List)
+                    .whereType<Map>()
+                    .map((g) => Map<String, dynamic>.from(g))
+                    .toList()
+              : PermissionModel.extractActiveTimedGrants(
+                  empJson: empJson,
+                  orgSettings: orgSettings,
+                ));
+
+    final String? resolvedPermsHash =
+        val['permissionsHash']?.toString() ??
+        empJson['permissionsHash']?.toString();
+
+    final bool resolvedIsSuperAdmin =
+        resolvedIsOwner ||
+        empJson['isSuperAdmin'] == true ||
+        empJson['isAdmin'] == true ||
+        empCode == '00' ||
+        empCode == '0';
+
+    final resolvedPermissions = PermissionModel.resolveHierarchical(
+      empJson: empJson,
+      orgSettings: orgSettings,
+      effectivePermissionsOverride: resolvedEffectivePerms,
+    );
+
+    final parsedUserMeta = UserModel.fromMap(
+      Map<String, dynamic>.from(empJson as Map),
+    );
 
     final user = UserModel(
       id: empId,
       code: empCode,
       name: empName,
       jobTitle: empJob,
+      nickname: parsedUserMeta.nickname,
+      phone: parsedUserMeta.phone,
+      phones: parsedUserMeta.phones,
+      email: parsedUserMeta.email,
+      relativePhone: parsedUserMeta.relativePhone,
+      nationalId: parsedUserMeta.nationalId,
+      dob: parsedUserMeta.dob,
+      address: parsedUserMeta.address,
+      maritalStatus: parsedUserMeta.maritalStatus,
+      department: parsedUserMeta.department,
+      hireDate: parsedUserMeta.hireDate,
+      contractType: parsedUserMeta.contractType,
+      weeklyRestDays: parsedUserMeta.weeklyRestDays,
+      employmentStatus: parsedUserMeta.employmentStatus,
+      documents: parsedUserMeta.documents,
+      driveFolderUrl: parsedUserMeta.driveFolderUrl,
       branchId: finalPrimaryBranchId.isNotEmpty
           ? finalPrimaryBranchId
           : (branchList.isNotEmpty ? branchList.first.id : null),
@@ -1383,6 +1529,14 @@ class EmployeeRepository {
       outstockRole: resolvedOutstockRole,
       unifiedAccess: resolvedUnifiedAccess,
       isOwner: resolvedIsOwner,
+      isAdminFlag: empJson['isAdmin'] is bool
+          ? empJson['isAdmin'] as bool
+          : null,
+      isSuperAdminFlag: resolvedIsSuperAdmin,
+      mobileDisplayMode: resolvedDisplayMode,
+      screenBlockModes: resolvedScreenBlockModes,
+      activeTimedGrants: resolvedActiveTimedGrants,
+      permissionsHash: resolvedPermsHash,
       wageMode: parsedWageMode,
       fixedSalaryConfig: parsedFixedSalaryConfig,
       wageHistory: parsedWageHistory,
@@ -1398,24 +1552,7 @@ class EmployeeRepository {
           empJson['preferred_biometric']?.toString() ??
           empJson['preferredBiometric']?.toString() ??
           'face',
-      permissions: PermissionModel(
-        canStartEnd: canStartEnd,
-        canLivePunch: empJson['canLivePunch'] != false,
-        canAccessKiosk: empJson['canAccessKiosk'] != false,
-        canViewSalary: empJson['canViewSalary'] != false,
-        canApplyLoan: empJson['canApplyLoan'] != false,
-        canApplyLeave: empJson['canApplyLeave'] != false,
-        canApplySwap: empJson['canApplySwap'] != false,
-        canViewBylaws: empJson['canViewBylaws'] != false,
-        canManualShift: empJson['canManualShift'] == true,
-        canViewShifts: empJson['canViewShifts'] != false,
-        canViewRoster: empJson['canViewRoster'] != false,
-        canApplyPermission: empJson['canApplyPermission'] != false,
-        canApplyResignation: empJson['canApplyResignation'] != false,
-        canViewAdjustments: empJson['canViewAdjustments'] != false,
-        canViewEvaluations: empJson['canViewEvaluations'] != false,
-        canViewAddresses: empJson['canViewAddresses'] != false,
-      ),
+      permissions: resolvedPermissions,
     );
 
     // 4. استخراج طلبات الموظف الفعلية الحقيقية (بدون أي بيانات وهمية)
@@ -1426,6 +1563,7 @@ class EmployeeRepository {
     final missed = <MissedPunchRequest>[];
     final resigns = <ResignationRequest>[];
     final complaints = <Map<String, dynamic>>[];
+    Map<String, dynamic>? pendingProfileUpdate;
 
     for (final req in rawRequests) {
       if (req == null) continue;
@@ -1461,8 +1599,10 @@ class EmployeeRepository {
       final status = isCancelled
           ? RequestStatus.cancelled
           : (isApproved
-              ? RequestStatus.approved
-              : (isRejected ? RequestStatus.rejected : RequestStatus.pending));
+                ? RequestStatus.approved
+                : (isRejected
+                      ? RequestStatus.rejected
+                      : RequestStatus.pending));
       final id =
           req['id']?.toString() ??
           'req_${DateTime.now().millisecondsSinceEpoch}';
@@ -1497,7 +1637,8 @@ class EmployeeRepository {
         final rawLType = (req['leaveType']?.toString() ?? type).toLowerCase();
         if (rawLType.contains('sick')) {
           lType = LeaveType.sick;
-        } else if (rawLType.contains('casual') || rawLType.contains('emergency')) {
+        } else if (rawLType.contains('casual') ||
+            rawLType.contains('emergency')) {
           lType = LeaveType.casual;
         } else if (rawLType.contains('unpaid')) {
           lType = LeaveType.unpaid;
@@ -1553,29 +1694,56 @@ class EmployeeRepository {
                   '0',
             ) ??
             (months > 0 ? (amount / months) : amount);
+        final rawLt = req['loanType']?.toString().toLowerCase() ?? '';
         final isMed =
+            req['isMedicine'] == true ||
             type == 'credit_medicine' ||
             type == 'meds' ||
-            req['loanType']?.toString().toLowerCase() == 'medicine';
+            type == 'medication' ||
+            rawLt == 'medicine' ||
+            rawLt == 'meds';
+        final isInst =
+            req['isInstallment'] == true ||
+            rawLt == 'installment' ||
+            rawLt == 'installments' ||
+            months > 1 ||
+            (monthlyDed > 0 && monthlyDed < amount);
         final paid =
             double.tryParse(req['paidAmount']?.toString() ?? '0') ?? 0.0;
         final remaining =
             double.tryParse(req['remainingAmount']?.toString() ?? '') ??
             (amount - paid);
         final startMonth =
+            req['dueMonth']?.toString() ??
             req['firstInstallmentMonth']?.toString() ??
             req['startMonth']?.toString() ??
             PeriodCycleService.getPayrollMonthForDate(
               req['date']?.toString() ?? createdAt.toIso8601String(),
               orgSettings,
             );
+        final paymentsHistory = (req['paymentsHistory'] is List)
+            ? (req['paymentsHistory'] as List)
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList()
+            : const <Map<String, dynamic>>[];
+        final deferralsLog = (req['deferralsLog'] is List)
+            ? (req['deferralsLog'] as List)
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList()
+            : const <Map<String, dynamic>>[];
 
         loans.add(
           LoanRequest(
             id: id,
             employeeId: empId,
+            branchId: req['branchId']?.toString(),
+            branchName: req['branchName']?.toString(),
             amount: amount,
             loanType: isMed ? LoanType.medicine : LoanType.cash,
+            rawType: isMed ? 'meds' : 'loan',
+            isInstallment: isInst,
             installmentsCount: months,
             monthlyDeduction: monthlyDed,
             paidAmount: paid,
@@ -1584,6 +1752,9 @@ class EmployeeRepository {
             reason: reason,
             status: status,
             adminNote: adminNote,
+            isPaid: req['isPaid'] == true || statusStr == 'paid',
+            paymentsHistory: paymentsHistory,
+            deferralsLog: deferralsLog,
             createdAt: createdAt,
           ),
         );
@@ -1596,12 +1767,13 @@ class EmployeeRepository {
             ) ??
             1.0;
         final isExc =
-            req['isExceptional'] == true ||
-            reason.startsWith('[إذن استثنائي]');
+            req['isExceptional'] == true || reason.startsWith('[إذن استثنائي]');
         perms.add(
           PermissionRequest(
             id: id,
             employeeId: empId,
+            branchId: req['branchId']?.toString(),
+            branchName: req['branchName']?.toString(),
             date: pDate,
             exitTime:
                 req['startTime']?.toString() ??
@@ -1612,11 +1784,26 @@ class EmployeeRepository {
                 req['returnTime']?.toString() ??
                 '09:00',
             hours: hrs,
+            isDeducted:
+                req['isUnpaid'] == true ||
+                req['compensationType'] == 'unpaid' ||
+                req['isDeducted'] == true,
             isExceptional: isExc,
             permType: req['permType']?.toString(),
+            compensationType: req['compensationType']?.toString(),
             reason: reason,
             status: status,
             adminNote: adminNote,
+            cancellationReason: req['cancellationReason']?.toString(),
+            cancellationMode: req['cancellationMode']?.toString(),
+            decisionRevision:
+                int.tryParse(req['decisionRevision']?.toString() ?? '0') ?? 0,
+            updatedAt: DateTime.tryParse(
+              (req['decisionUpdatedAt'] ?? req['updatedAt'] ?? '').toString(),
+            ),
+            cancelledAt: DateTime.tryParse(
+              (req['cancelledAt'] ?? '').toString(),
+            ),
             createdAt: createdAt,
           ),
         );
@@ -1705,6 +1892,12 @@ class EmployeeRepository {
         );
       } else if (type == 'complaint' || type == 'grievance') {
         complaints.add(Map<String, dynamic>.from(req));
+      } else if ((type == 'profile_update' ||
+              type == 'profile_edit' ||
+              type == 'profile_update_request' ||
+              type.contains('profile')) &&
+          status == RequestStatus.pending) {
+        pendingProfileUpdate ??= Map<String, dynamic>.from(req);
       }
     }
 
@@ -1943,15 +2136,38 @@ class EmployeeRepository {
                   '0',
             ) ??
             0;
-        if (dedMins > 0 || lateMins > 0 || amt > 0) {
+        final bool isGraceOrWaivedLi =
+            li['actionType']?.toString().toLowerCase() == 'grace' ||
+            li['waived'] == true ||
+            li['isCancelled'] == true ||
+            li['isExempted'] == true ||
+            li['status']?.toString().toLowerCase() == 'exempted' ||
+            li['status']?.toString().toLowerCase() ==
+                'approved_permission_exempt' ||
+            li['status']?.toString().toLowerCase() == 'cancelled';
+        if (dedMins > 0 || lateMins > 0 || amt > 0 || isGraceOrWaivedLi) {
           if (!penalties.any(
             (p) => p['id']?.toString() == li['id']?.toString(),
           )) {
             final penMap = Map<String, dynamic>.from(li);
             penMap['categoryType'] = 'lateness';
             penMap['ruleTitle'] ??= 'تأخير عن الشيفت ($lateMins دقيقة)';
-            penMap['actionTitle'] ??=
-                'خصم $dedMins دقيقة (${amt.toStringAsFixed(1)} ج.م)';
+            if (penMap['actionTitle'] == null) {
+              if (li['waived'] == true ||
+                  li['isCancelled'] == true ||
+                  li['isExempted'] == true) {
+                penMap['actionTitle'] =
+                    'معفى من الخصم بقرار الإدارة / إذن معتمد (0 ج.م)';
+              } else if (li['actionType']?.toString().toLowerCase() ==
+                      'grace' ||
+                  (dedMins <= 0 && amt <= 0)) {
+                penMap['actionTitle'] =
+                    'سماح تلقائي ضمن حد السماح المعتمد (0 ج.م)';
+              } else {
+                penMap['actionTitle'] =
+                    'خصم $dedMins دقيقة (${amt.toStringAsFixed(1)} ج.م)';
+              }
+            }
             penalties.add(penMap);
           }
         }
@@ -1960,17 +2176,17 @@ class EmployeeRepository {
 
     final deduplicatedPenalties =
         PayrollCalculationService.deduplicateAndNormalizePenalties(
-      penalties,
-      financialOnly: false,
-    );
+          penalties,
+          financialOnly: false,
+          includeGraceAndWaived: true,
+        );
     final deduplicatedLateIncidents =
-        PayrollCalculationService.deduplicateAndNormalizePenalties(
-      [
-        ...employeeLateIncidents,
-        ...deduplicatedPenalties.where((p) => p['categoryType'] == 'lateness'),
-      ],
-      financialOnly: true,
-    );
+        PayrollCalculationService.deduplicateAndNormalizePenalties([
+          ...employeeLateIncidents,
+          ...deduplicatedPenalties.where(
+            (p) => p['categoryType'] == 'lateness',
+          ),
+        ], financialOnly: true);
 
     // 7.ب استخراج سجل المكافآت والخصومات الشهرية للموظف مع منع التكرار 1:1
     final List<dynamic> rawAdjustments =
@@ -2002,10 +2218,11 @@ class EmployeeRepository {
         }
       }
     }
-    final employeeAdjustments = PayrollCalculationService.deduplicateAdjustments(
-      empDirectAdjustments,
-      extraRequests: empAdjustmentRequests,
-    );
+    final employeeAdjustments =
+        PayrollCalculationService.deduplicateAdjustments(
+          empDirectAdjustments,
+          extraRequests: empAdjustmentRequests,
+        );
 
     // 7.ج استخراج تقييمات الأداء الشهرية المعتمدة من مدير الفرع (Evaluations)
     final List<dynamic> rawEvaluations =
@@ -2064,8 +2281,22 @@ class EmployeeRepository {
       if (r is! Map) return null;
       final keysToCheck = preferApproval
           ? (avoidBulkUpdatedAt
-              ? ['approvedAt', 'decisionDate', 'actionDate', 'resolvedAt', 'createdAt', 'date', 'updatedAt']
-              : ['approvedAt', 'decisionDate', 'actionDate', 'updatedAt', 'resolvedAt'])
+                ? [
+                    'approvedAt',
+                    'decisionDate',
+                    'actionDate',
+                    'resolvedAt',
+                    'createdAt',
+                    'date',
+                    'updatedAt',
+                  ]
+                : [
+                    'approvedAt',
+                    'decisionDate',
+                    'actionDate',
+                    'updatedAt',
+                    'resolvedAt',
+                  ])
           : ['createdAt', 'date', 'decisionDate', 'actionDate', 'updatedAt'];
       for (final key in keysToCheck) {
         final s = r[key]?.toString();
@@ -2596,13 +2827,19 @@ class EmployeeRepository {
               ? val['authoritativePayrollSummary']['month']?.toString()
               : null),
       authoritativePayrollSummary: val['authoritativePayrollSummary'] is Map
-          ? Map<String, dynamic>.from(
-              val['authoritativePayrollSummary'] as Map,
-            )
+          ? Map<String, dynamic>.from(val['authoritativePayrollSummary'] as Map)
           : null,
       authoritativeTimeline: val['authoritativeTimeline'] is Map
           ? Map<String, dynamic>.from(val['authoritativeTimeline'] as Map)
           : null,
+      pendingProfileUpdate: pendingProfileUpdate,
+      acknowledgedPayslipMonths: (empJson['payslipAcknowledgments'] is List)
+          ? (empJson['payslipAcknowledgments'] as List)
+                .whereType<Map>()
+                .map((a) => a['month']?.toString() ?? '')
+                .where((m) => m.isNotEmpty)
+                .toList()
+          : const [],
     );
   }
 
@@ -2696,6 +2933,97 @@ class EmployeeRepository {
     } catch (e) {
       debugPrint('[ProfilePhoto] Error uploading profile photo: $e');
       return null;
+    }
+  }
+
+  /// 📝 إرسال طلب تغيير البيانات الشخصية للإدارة العليا (لا يُعدّل ملف الموظف إلا عند الموافقة)
+  Future<bool> submitProfileChangeRequest({
+    required UserModel user,
+    required Map<String, dynamic> currentData,
+    required Map<String, dynamic> proposedChanges,
+    String reason = 'طلب تحديث البيانات الشخصية من تطبيق الموظف',
+  }) async {
+    final reqId =
+        'req_prof_${user.code}_${DateTime.now().millisecondsSinceEpoch}';
+    final changedKeys = proposedChanges.keys.join('، ');
+    return submitRequestToServer(
+      user: user,
+      requestType: 'profile_update',
+      reqId: reqId,
+      reason: reason,
+      details: 'طلب تغيير بيانات شخصية ($changedKeys)',
+      extraPayload: {
+        'type': 'profile_update',
+        'requestType': 'profile_update',
+        'typeLabel': 'تغيير بيانات شخصية',
+        'targetApproval': 'admin_only',
+        'isDirectToAdmin': true,
+        'currentData': currentData,
+        'proposedChanges': proposedChanges,
+      },
+    );
+  }
+
+  /// 📁 رفع مستند شخصي للموظف في ملفه بالنظام وعلى Google Drive
+  Future<Map<String, dynamic>> uploadEmployeeDocument({
+    required UserModel user,
+    required String title,
+    required String fileName,
+    required String mimeType,
+    required Uint8List bytes,
+    String? expiryDate,
+    String? docId,
+  }) async {
+    final base64Str = base64Encode(bytes);
+    final res = await _apiClient.post(
+      '/employee/documents/upload',
+      data: {
+        'key': _storageKey,
+        'employeeId': user.id,
+        'employeeCode': user.code,
+        if (docId != null && docId.isNotEmpty) 'docId': docId,
+        'title': title.trim(),
+        'fileName': fileName.trim(),
+        'mimeType': mimeType,
+        'fileData': 'data:$mimeType;base64,$base64Str',
+        if (expiryDate != null && expiryDate.trim().isNotEmpty)
+          'expiryDate': expiryDate.trim(),
+      },
+    );
+    if (res.statusCode == 200 &&
+        res.data is Map &&
+        res.data['success'] == true) {
+      return Map<String, dynamic>.from(res.data as Map);
+    }
+    final err = (res.data is Map && res.data['error'] != null)
+        ? res.data['error'].toString()
+        : 'تعذر رفع المستند';
+    throw Exception(err);
+  }
+
+  /// 📑 إقرار الموظف الرقمي باستلام ومراجعة كشف الراتب
+  Future<bool> acknowledgePayslip({
+    required UserModel user,
+    required String month,
+    required double netSalary,
+    String? branchId,
+  }) async {
+    try {
+      final res = await _apiClient.post(
+        '/employee/payslip-ack',
+        data: {
+          'key': _storageKey,
+          'employeeId': user.id,
+          'employeeCode': user.code,
+          'month': month,
+          'netSalary': netSalary,
+          'branchId': branchId ?? '',
+          'method': 'app_confirm',
+        },
+      );
+      return res.statusCode == 200 && res.data?['success'] == true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -2933,7 +3261,9 @@ class EmployeeRepository {
       'requestedLastWorkingDate',
     ]) {
       final dv = cleanedPayload[dk];
-      if (dv is String && dv.length > 10 && RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(dv)) {
+      if (dv is String &&
+          dv.length > 10 &&
+          RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(dv)) {
         cleanedPayload[dk] = dv.substring(0, 10);
       }
     }
@@ -2944,7 +3274,9 @@ class EmployeeRepository {
         cleanedPayload['submissionDate'] ??
         DateTime.now().toIso8601String().split('T')[0];
 
-    final normType = (cleanedPayload['type']?.toString() ?? requestType).toLowerCase().trim();
+    final normType = (cleanedPayload['type']?.toString() ?? requestType)
+        .toLowerCase()
+        .trim();
     const adminOnlyTypes = {
       'loan',
       'advance',
@@ -2957,6 +3289,7 @@ class EmployeeRepository {
       'penalty_objection',
       'biometric_registration',
       'biometric_reset',
+      'mobile_permission_unlock',
     };
     final jt = user.jobTitle.trim().toLowerCase();
     final isAdminOrMgr =
@@ -3049,25 +3382,45 @@ class EmployeeRepository {
   }
 
   /// 🛡️ جلب سريع ومباشر لصلاحيات الموظف المعتمدة من الخادم
-  Future<({PermissionModel permissions, String displayMode, String? hash})?>
-      fetchAuthoritativePermissions(String employeeCode) async {
+  Future<
+    ({
+      PermissionModel permissions,
+      String displayMode,
+      Map<String, String> screenBlockModes,
+      List<Map<String, dynamic>> activeTimedGrants,
+      String? hash,
+    })?
+  >
+  fetchAuthoritativePermissions(String employeeCode) async {
     final code = employeeCode.trim();
     if (code.isEmpty) return null;
     try {
       final res = await _apiClient
-          .get(
-            '/employee/permissions',
-            queryParameters: {'employeeCode': code},
-          )
+          .get('/employee/permissions', queryParameters: {'employeeCode': code})
           .timeout(const Duration(seconds: 4));
-      if (res.statusCode == 200 && res.data is Map && res.data['success'] == true) {
+      if (res.statusCode == 200 &&
+          res.data is Map &&
+          res.data['success'] == true) {
         final data = Map<String, dynamic>.from(res.data as Map);
         final permsMap = data['permissions'] is Map
             ? Map<String, dynamic>.from(data['permissions'] as Map)
             : <String, dynamic>{};
+        final blockModesRaw = data['screenBlockModes'] is Map
+            ? (data['screenBlockModes'] as Map).map(
+                (k, v) => MapEntry(k.toString(), v?.toString() ?? 'stealth'),
+              )
+            : <String, String>{};
+        final grantsRaw = data['activeTimedGrants'] is List
+            ? (data['activeTimedGrants'] as List)
+                  .whereType<Map>()
+                  .map((g) => Map<String, dynamic>.from(g))
+                  .toList()
+            : <Map<String, dynamic>>[];
         return (
           permissions: PermissionModel.fromMap(permsMap),
           displayMode: data['displayMode']?.toString() ?? 'hidden',
+          screenBlockModes: blockModesRaw,
+          activeTimedGrants: grantsRaw,
           hash: data['permissionsHash']?.toString(),
         );
       }

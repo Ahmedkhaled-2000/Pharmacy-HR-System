@@ -8,12 +8,17 @@ import '../../../core/services/app_update_service.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../providers/requests_provider.dart';
 import '../../widgets/dialogs/app_update_dialog.dart';
+import '../../widgets/permission_gate.dart';
+import 'print_bridge_settings_screen.dart';
 
 class AppSettingsScreen extends ConsumerWidget {
   const AppSettingsScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (!resolveLivePermissions(ref).canViewSettings) {
+      return const AccessDeniedScaffold(screenTitle: 'إعدادات التطبيق والمظهر');
+    }
     final themeSettings = ref.watch(themeSettingsProvider);
     final themeNotifier = ref.read(themeSettingsProvider.notifier);
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -518,6 +523,53 @@ class AppSettingsScreen extends ConsumerWidget {
                       icon: const Icon(Icons.sync, size: 18),
                       label: const Text(
                         'مزامنة فورية الآن مع السيرفر',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            // 🖨️ ربط طابعة الكاشير عبر الشبكة المحلية والسيرفر السحابي
+            _buildContainer(
+              context,
+              title: 'جسر طابعة الكاشير (LAN + السيرفر)',
+              icon: Icons.print_rounded,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'اربط الهاتف بطابعة الكاشير الموصلة بكمبيوتر الفرع لطباعة طلبات العملاء فوراً عبر الواي فاي أو السيرفر:',
+                    style: TextStyle(fontSize: 11.5, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 44,
+                    child: ElevatedButton.icon(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const PrintBridgeSettingsScreen(),
+                          ),
+                        );
+                      },
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF0284C7),
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        elevation: 0,
+                      ),
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: const Text(
+                        'إعدادات وربط طابعة الكاشير 🖨️',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 13,

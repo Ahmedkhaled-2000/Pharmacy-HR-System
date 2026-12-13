@@ -11,6 +11,21 @@ class UserModel {
   final String? branchName;
   final String? photoUrl;
   final String? phone;
+  final String? nickname;
+  final List<Map<String, dynamic>> phones;
+  final String? email;
+  final String? relativePhone;
+  final String? nationalId;
+  final String? dob;
+  final String? address;
+  final String? maritalStatus;
+  final String? department;
+  final String? hireDate;
+  final String? contractType;
+  final List<String> weeklyRestDays;
+  final String? employmentStatus;
+  final List<Map<String, dynamic>> documents;
+  final String? driveFolderUrl;
   final bool isMultiBranch;
   final List<BranchModel> branches;
   final int annualLeaveBalance;
@@ -25,6 +40,8 @@ class UserModel {
   final double fixedAllowances;
   final PermissionModel permissions;
   final String mobileDisplayMode;
+  final Map<String, String> screenBlockModes;
+  final List<Map<String, dynamic>> activeTimedGrants;
   final String? permissionsHash;
   final String? explicitRole;
   final bool? isAdminFlag;
@@ -373,6 +390,21 @@ class UserModel {
     this.branchName,
     this.photoUrl,
     this.phone,
+    this.nickname,
+    this.phones = const [],
+    this.email,
+    this.relativePhone,
+    this.nationalId,
+    this.dob,
+    this.address,
+    this.maritalStatus,
+    this.department,
+    this.hireDate,
+    this.contractType,
+    this.weeklyRestDays = const [],
+    this.employmentStatus,
+    this.documents = const [],
+    this.driveFolderUrl,
     this.isMultiBranch = false,
     this.branches = const [],
     this.annualLeaveBalance = 21,
@@ -387,6 +419,8 @@ class UserModel {
     this.fixedAllowances = 0.0,
     this.permissions = const PermissionModel(),
     this.mobileDisplayMode = 'hidden',
+    this.screenBlockModes = const {},
+    this.activeTimedGrants = const [],
     this.permissionsHash,
     String? role,
     String? explicitRole,
@@ -593,6 +627,36 @@ class UserModel {
           map['phone']?.toString() ??
           map['phoneNumber']?.toString() ??
           map['mobile']?.toString(),
+      nickname: map['nickname']?.toString(),
+      phones: map['phones'] is List
+          ? (map['phones'] as List)
+              .map((p) {
+                if (p is Map) return Map<String, dynamic>.from(p);
+                return <String, dynamic>{'id': p.toString(), 'number': p.toString(), 'type': 'mobile'};
+              })
+              .where((p) => (p['number']?.toString().trim() ?? '').isNotEmpty)
+              .toList()
+          : const [],
+      email: map['email']?.toString(),
+      relativePhone: (map['relativePhone'] ?? map['emergencyPhone'])?.toString(),
+      nationalId: map['nationalId']?.toString(),
+      dob: map['dob']?.toString(),
+      address: map['address']?.toString(),
+      maritalStatus: map['maritalStatus']?.toString(),
+      department: map['department']?.toString(),
+      hireDate: map['hireDate']?.toString(),
+      contractType: map['contractType']?.toString(),
+      weeklyRestDays: map['weeklyRestDays'] is List
+          ? (map['weeklyRestDays'] as List).map((e) => e.toString()).toList()
+          : const [],
+      employmentStatus: map['status']?.toString(),
+      documents: map['documents'] is List
+          ? (map['documents'] as List)
+              .whereType<Map>()
+              .map((d) => Map<String, dynamic>.from(d))
+              .toList()
+          : const [],
+      driveFolderUrl: map['driveFolderUrl']?.toString(),
       isMultiBranch: map['isMultiBranch'] == true || parsedBranches.length > 1,
       branches: parsedBranches,
       annualLeaveBalance: map['annualLeaveBalance'] != null
@@ -633,6 +697,17 @@ class UserModel {
             : null,
       ),
       mobileDisplayMode: map['mobileDisplayMode']?.toString() ?? 'hidden',
+      screenBlockModes: map['screenBlockModes'] is Map
+          ? (map['screenBlockModes'] as Map).map(
+              (k, v) => MapEntry(k.toString(), v?.toString() ?? 'stealth'),
+            )
+          : const {},
+      activeTimedGrants: map['activeTimedGrants'] is List
+          ? (map['activeTimedGrants'] as List)
+              .whereType<Map>()
+              .map((g) => Map<String, dynamic>.from(g))
+              .toList()
+          : const [],
       permissionsHash: map['permissionsHash']?.toString(),
       explicitRole: map['role']?.toString(),
       isAdminFlag: map['isAdmin'] is bool ? map['isAdmin'] as bool : null,
@@ -727,6 +802,21 @@ class UserModel {
     String? branchName,
     String? photoUrl,
     String? phone,
+    String? nickname,
+    List<Map<String, dynamic>>? phones,
+    String? email,
+    String? relativePhone,
+    String? nationalId,
+    String? dob,
+    String? address,
+    String? maritalStatus,
+    String? department,
+    String? hireDate,
+    String? contractType,
+    List<String>? weeklyRestDays,
+    String? employmentStatus,
+    List<Map<String, dynamic>>? documents,
+    String? driveFolderUrl,
     bool? isMultiBranch,
     List<BranchModel>? branches,
     int? annualLeaveBalance,
@@ -741,6 +831,8 @@ class UserModel {
     double? fixedAllowances,
     PermissionModel? permissions,
     String? mobileDisplayMode,
+    Map<String, String>? screenBlockModes,
+    List<Map<String, dynamic>>? activeTimedGrants,
     String? permissionsHash,
     String? explicitRole,
     bool? isAdminFlag,
@@ -764,6 +856,21 @@ class UserModel {
       branchName: branchName ?? this.branchName,
       photoUrl: photoUrl ?? this.photoUrl,
       phone: phone ?? this.phone,
+      nickname: nickname ?? this.nickname,
+      phones: phones ?? this.phones,
+      email: email ?? this.email,
+      relativePhone: relativePhone ?? this.relativePhone,
+      nationalId: nationalId ?? this.nationalId,
+      dob: dob ?? this.dob,
+      address: address ?? this.address,
+      maritalStatus: maritalStatus ?? this.maritalStatus,
+      department: department ?? this.department,
+      hireDate: hireDate ?? this.hireDate,
+      contractType: contractType ?? this.contractType,
+      weeklyRestDays: weeklyRestDays ?? this.weeklyRestDays,
+      employmentStatus: employmentStatus ?? this.employmentStatus,
+      documents: documents ?? this.documents,
+      driveFolderUrl: driveFolderUrl ?? this.driveFolderUrl,
       isMultiBranch: isMultiBranch ?? this.isMultiBranch,
       branches: branches ?? this.branches,
       annualLeaveBalance: annualLeaveBalance ?? this.annualLeaveBalance,
@@ -779,6 +886,8 @@ class UserModel {
       fixedAllowances: fixedAllowances ?? this.fixedAllowances,
       permissions: permissions ?? this.permissions,
       mobileDisplayMode: mobileDisplayMode ?? this.mobileDisplayMode,
+      screenBlockModes: screenBlockModes ?? this.screenBlockModes,
+      activeTimedGrants: activeTimedGrants ?? this.activeTimedGrants,
       permissionsHash: permissionsHash ?? this.permissionsHash,
       explicitRole: explicitRole ?? this.explicitRole,
       isAdminFlag: isAdminFlag ?? this.isAdminFlag,
@@ -805,11 +914,28 @@ class UserModel {
       'branchName': branchName,
       'photoUrl': photoUrl,
       'phone': phone,
+      'nickname': nickname,
+      'phones': phones,
+      'email': email,
+      'relativePhone': relativePhone,
+      'nationalId': nationalId,
+      'dob': dob,
+      'address': address,
+      'maritalStatus': maritalStatus,
+      'department': department,
+      'hireDate': hireDate,
+      'contractType': contractType,
+      'weeklyRestDays': weeklyRestDays,
+      'status': employmentStatus,
+      'documents': documents,
+      'driveFolderUrl': driveFolderUrl,
       'role': explicitRole ?? role,
       'isAdmin': isAdminFlag,
       'isSuperAdmin': isSuperAdminFlag,
       'isMultiBranch': isMultiBranch,
       'mobileDisplayMode': mobileDisplayMode,
+      'screenBlockModes': screenBlockModes,
+      'activeTimedGrants': activeTimedGrants,
       'permissionsHash': permissionsHash,
       'permissions': permissions.toMap(),
       'branches': branches

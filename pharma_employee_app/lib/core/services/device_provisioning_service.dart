@@ -129,7 +129,13 @@ class DeviceProvisioningService {
       final subdomain = await _securityService.read(keyCompanySubdomain, scope: scope);
       final brandColor =
           await _securityService.read(keyBrandColor, scope: scope) ?? '#0d9488';
-      final apiBaseUrl = await _securityService.read(keyApiBaseUrl, scope: scope);
+      final rawApiBaseUrl = await _securityService.read(keyApiBaseUrl, scope: scope);
+      final apiBaseUrl = (rawApiBaseUrl != null && rawApiBaseUrl.trim().isNotEmpty)
+          ? ApiClient.migrateLegacyOrigin(rawApiBaseUrl)
+          : rawApiBaseUrl;
+      if (rawApiBaseUrl != null && apiBaseUrl != null && apiBaseUrl != rawApiBaseUrl.trim()) {
+        await _securityService.write(keyApiBaseUrl, apiBaseUrl);
+      }
       final rawPolicies = await _securityService.read(keyPoliciesJson, scope: scope);
 
       Map<String, dynamic>? policies;

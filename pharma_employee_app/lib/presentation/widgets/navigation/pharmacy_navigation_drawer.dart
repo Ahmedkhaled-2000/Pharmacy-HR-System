@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/cashier_print_bridge_service.dart';
 import '../../../main.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/outstock/outstock_workspace_provider.dart';
 import '../../screens/workspace/workspace_selection_screen.dart';
+import '../pharma_brand_mark.dart';
 
 class PharmacyNavigationDrawer extends ConsumerWidget {
   final String activeSection;
@@ -89,6 +91,8 @@ class PharmacyNavigationDrawer extends ConsumerWidget {
         (workspaceState.hasMultipleWorkspaces || user?.isHumanEmployee == true) &&
         user?.isDirectBranchTerminal != true;
 
+    CashierPrintBridgeService.instance.loadConfig();
+
     return Drawer(
       backgroundColor: isDark ? const Color(0xFF0F172A) : Colors.white,
       child: SafeArea(
@@ -113,22 +117,11 @@ class PharmacyNavigationDrawer extends ConsumerWidget {
               ),
               child: Row(
                 children: [
-                  Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(14),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.1),
-                          blurRadius: 6,
-                        ),
-                      ],
-                    ),
-                    child: const Center(
-                      child: Text('🏥', style: TextStyle(fontSize: 24)),
-                    ),
+                  const PharmaBrandMark(
+                    size: 48,
+                    borderRadius: 14,
+                    padding: 5,
+                    showBorder: false,
                   ),
                   const SizedBox(width: 14),
                   Expanded(
@@ -272,6 +265,25 @@ class PharmacyNavigationDrawer extends ConsumerWidget {
                     icon: Icons.chat_rounded,
                     color: const Color(0xFF25D366),
                     isDark: isDark,
+                  ),
+                  ValueListenableBuilder<PrintBridgeConfig>(
+                    valueListenable:
+                        CashierPrintBridgeService.instance.configNotifier,
+                    builder: (context, printCfg, _) {
+                      final activePrinter = printCfg.activePrinter;
+                      final count = printCfg.savedPrinters.length;
+                      final subtitle = activePrinter != null
+                          ? 'المحددة: ${activePrinter.displayTitle}${count > 1 ? ' ($count ماكينات)' : ''}'
+                          : 'ربط وتحديد ماكينات طابعات الكاشير (LAN + السيرفر)';
+                      return _buildDrawerItem(
+                        key: 'print_bridge',
+                        title: 'إعدادات طابعة الكاشير 🖨️',
+                        subtitle: subtitle,
+                        icon: Icons.print_rounded,
+                        color: const Color(0xFF0284C7),
+                        isDark: isDark,
+                      );
+                    },
                   ),
 
                   if (canShowWorkspaceSwitcher) ...[

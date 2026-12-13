@@ -1,11 +1,13 @@
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
 import '../../data/models/outstock/outstock_order_model.dart';
+import 'cashier_print_bridge_service.dart';
 
 /// 🖨️ خدمة طباعة إيصال الكاشير الحراري المزدوج (Thermal Cashier Receipt Engine)
 class ThermalBluetoothPrintService {
@@ -13,13 +15,145 @@ class ThermalBluetoothPrintService {
   static final ThermalBluetoothPrintService instance =
       ThermalBluetoothPrintService._();
 
-  /// طباعة الفاتورة الحرارية المزدوجة (نسخة العميل + نسخة الصيدلية)
+  void _showResultSnack(
+    BuildContext? context,
+    CashierPrintResult result, {
+    ScaffoldMessengerState? messenger,
+  }) {
+    final targetMessenger =
+        messenger ??
+        (context != null && context.mounted
+            ? ScaffoldMessenger.maybeOf(context)
+            : null);
+    if (targetMessenger == null) return;
+    targetMessenger.showSnackBar(
+      SnackBar(
+        content: Text(result.message),
+        backgroundColor:
+            result.success ? const Color(0xFF0D9488) : const Color(0xFFDC2626),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+  Future<CashierPrinterProfile?> _resolveTargetPrinter(
+    BuildContext? context,
+  ) async {
+    final cfg = await CashierPrintBridgeService.instance.loadConfig();
+    if (cfg.mode == PrintBridgeMode.androidPdf ||
+        !cfg.askBeforePrinting ||
+        cfg.savedPrinters.length <= 1 ||
+        context == null ||
+        !context.mounted) {
+      return cfg.activePrinter;
+    }
+
+    return showModalBottomSheet<CashierPrinterProfile>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetCtx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.print_rounded, color: Color(0xFF0284C7)),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'اختر طابعة الكاشير لإرسال الفاتورة إليها',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ...cfg.savedPrinters.map((p) {
+                  final isActive = p.id == cfg.activePrinterId;
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    child: ListTile(
+                      leading: Icon(
+                        Icons.print_rounded,
+                        color: isActive
+                            ? const Color(0xFF0D9488)
+                            : const Color(0xFF0284C7),
+                      ),
+                      title: Text(
+                        p.displayTitle,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                      subtitle: Text(
+                        p.displaySubtitle,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      trailing: isActive
+                          ? const Chip(
+                              label: Text(
+                                'الافتراضية',
+                                style: TextStyle(fontSize: 10.5),
+                              ),
+                            )
+                          : const Icon(Icons.chevron_left_rounded),
+                      onTap: () => Navigator.of(sheetCtx).pop(p),
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// طباعة الفاتورة الحرارية المزدوجة (جسر طابعة الكاشير أولاً + PDF كخيار احتياطي)
   Future<void> printDualOrderReceipt({
     required OutstockOrderModel order,
     String pharmacyName = 'صيدليات مداواة',
     String? branchPhone,
     String? branchAddress,
+    BuildContext? context,
+    ScaffoldMessengerState? messenger,
+    CashierPrinterProfile? targetPrinter,
   }) async {
+    final cfg = await CashierPrintBridgeService.instance.loadConfig();
+    CashierPrinterProfile? chosenPrinter = targetPrinter;
+    if (chosenPrinter == null &&
+        cfg.askBeforePrinting &&
+        cfg.savedPrinters.length > 1 &&
+        context != null &&
+        context.mounted) {
+      chosenPrinter = await _resolveTargetPrinter(context);
+      if (chosenPrinter == null) return; // ألغى المستخدم الاختيار
+    }
+
+    final bridgeRes = await CashierPrintBridgeService.instance.printOrderReceipt(
+      order: order,
+      pharmacyName: pharmacyName,
+      branchPhone: branchPhone,
+      branchAddress: branchAddress,
+      targetPrinter: chosenPrinter,
+    );
+
+    if (!bridgeRes.shouldFallbackToLocalPdf) {
+      _showResultSnack(context, bridgeRes, messenger: messenger);
+      if (bridgeRes.success) return;
+      // في حال فشل الجسر والسيرفر تماماً، نتيح للمستخدم طباعة PDF المحلية كطوارئ
+    }
+
     final pdfBytes = await generateDualReceiptPdf(
       order: order,
       pharmacyName: pharmacyName,
@@ -525,7 +659,26 @@ class ThermalBluetoothPrintService {
     required String customerPhone,
     required String medicationName,
     required double depositAmount,
+    String? branchId,
+    BuildContext? context,
+    ScaffoldMessengerState? messenger,
   }) async {
+    final bridgeRes =
+        await CashierPrintBridgeService.instance.printInquiryReceipt(
+      branchName: branchName,
+      pharmacistName: pharmacistName,
+      customerName: customerName,
+      customerPhone: customerPhone,
+      medicationName: medicationName,
+      depositAmount: depositAmount,
+      branchId: branchId,
+    );
+
+    if (!bridgeRes.shouldFallbackToLocalPdf) {
+      _showResultSnack(context, bridgeRes, messenger: messenger);
+      if (bridgeRes.success) return;
+    }
+
     final doc = pw.Document();
     final fontCairo = await PdfGoogleFonts.cairoRegular();
     final fontCairoBold = await PdfGoogleFonts.cairoBold();

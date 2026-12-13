@@ -7,6 +7,7 @@ import 'package:pharma_employee_app/presentation/providers/outstock/outstock_wor
 import 'package:pharma_employee_app/presentation/screens/dashboard_screen.dart';
 import 'package:pharma_employee_app/presentation/screens/outstock/pharmacy/pharmacy_orders_hub_screen.dart';
 import 'package:pharma_employee_app/presentation/screens/outstock/procurement/procurement_manager_hub_screen.dart';
+import 'package:pharma_employee_app/presentation/widgets/pharma_brand_mark.dart';
 import 'package:pharma_employee_app/presentation/widgets/update_download_top_bar.dart';
 import '../../../main.dart';
 
@@ -175,6 +176,12 @@ class WorkspaceSelectionScreen extends ConsumerWidget {
                       ),
                       child: Column(
                         children: [
+                          const PharmaBrandMark(
+                            size: 56,
+                            borderRadius: 16,
+                            padding: 6,
+                          ),
+                          const SizedBox(height: 10),
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 12,

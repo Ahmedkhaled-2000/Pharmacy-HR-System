@@ -7,6 +7,7 @@ class ModernBottomBar extends StatelessWidget {
   final ValueChanged<int> onIndexChanged;
   final PermissionModel permissions;
   final String displayMode;
+  final Map<String, String> screenBlockModes;
 
   const ModernBottomBar({
     super.key,
@@ -14,6 +15,7 @@ class ModernBottomBar extends StatelessWidget {
     required this.onIndexChanged,
     this.permissions = const PermissionModel(),
     this.displayMode = 'hidden',
+    this.screenBlockModes = const {},
   });
 
   bool _isAllowed(int index) {
@@ -33,20 +35,26 @@ class ModernBottomBar extends StatelessWidget {
     }
   }
 
+  bool _isLockedVisible(String permKey) {
+    final m = screenBlockModes[permKey]?.trim().toLowerCase();
+    if (m == 'locked') return true;
+    if (m == 'stealth' || m == 'hidden') return false;
+    return displayMode == 'locked';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final allTabs = <({int index, String label, IconData icon})>[
-      (index: 0, label: 'الرئيسية', icon: Icons.dashboard_rounded),
-      (index: 1, label: 'سجل البصمات', icon: Icons.fingerprint_rounded),
-      (index: 2, label: 'الطلبات', icon: Icons.inbox_rounded),
-      (index: 3, label: 'الرواتب', icon: Icons.payments_rounded),
-      (index: 4, label: 'الملف', icon: Icons.person_rounded),
+    final allTabs = <({int index, String permKey, String label, IconData icon})>[
+      (index: 0, permKey: 'canViewDashboard', label: 'الرئيسية', icon: Icons.dashboard_rounded),
+      (index: 1, permKey: 'canViewShifts', label: 'سجل البصمات', icon: Icons.fingerprint_rounded),
+      (index: 2, permKey: 'canAccessRequestsHub', label: 'الطلبات', icon: Icons.inbox_rounded),
+      (index: 3, permKey: 'canViewSalary', label: 'الرواتب', icon: Icons.payments_rounded),
+      (index: 4, permKey: 'canViewProfile', label: 'الملف', icon: Icons.person_rounded),
     ];
-    final showLocked = displayMode == 'locked';
-    final visibleTabs = showLocked
-        ? allTabs
-        : allTabs.where((t) => _isAllowed(t.index)).toList();
+    final visibleTabs = allTabs
+        .where((t) => _isAllowed(t.index) || _isLockedVisible(t.permKey))
+        .toList();
 
     return SafeArea(
       top: false,

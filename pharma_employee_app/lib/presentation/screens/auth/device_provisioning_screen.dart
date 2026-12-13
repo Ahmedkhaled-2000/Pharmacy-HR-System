@@ -4,6 +4,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../../core/constants/app_colors.dart';
 import '../../../core/services/device_provisioning_service.dart';
+import '../../widgets/pharma_brand_mark.dart';
 
 class DeviceProvisioningScreen extends StatefulWidget {
   final VoidCallback onProvisioned;
@@ -290,17 +291,10 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen>
               ),
               child: Row(
                 children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: AppColors.primary.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(
-                      Icons.phonelink_setup_rounded,
-                      color: AppColors.primary,
-                    ),
+                  const PharmaBrandMark(
+                    size: 42,
+                    borderRadius: 12,
+                    padding: 4,
                   ),
                   const SizedBox(width: 12),
                   Expanded(
@@ -579,7 +573,7 @@ class _DeviceProvisioningScreenState extends State<DeviceProvisioningScreen>
                 fontWeight: FontWeight.w600,
               ),
               decoration: InputDecoration(
-                hintText: 'مثال: https://169-58-214-20.sslip.io أو عنوان IP',
+                hintText: 'مثال: https://pharmasystem.net',
                 hintStyle: const TextStyle(
                   fontSize: 11.5,
                   fontFamily: 'sans-serif',

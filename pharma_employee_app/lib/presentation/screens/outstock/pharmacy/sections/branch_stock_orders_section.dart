@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:pharma_employee_app/core/network/api_client.dart';
 import 'package:pharma_employee_app/data/models/outstock/outstock_order_model.dart';
 import 'package:pharma_employee_app/presentation/providers/auth_provider.dart';
 import 'package:pharma_employee_app/presentation/providers/outstock/pharmacy_orders_provider.dart';
@@ -42,6 +43,132 @@ class _BranchStockOrdersSectionState
         ),
       ),
     );
+  }
+
+  Future<void> _showBranchComplaintDialog(OutstockOrderModel ord) async {
+    final notesController = TextEditingController();
+    String selectedType = 'delayed_response';
+    final user = ref.read(authProvider).user;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: const Row(
+            children: [
+              Icon(Icons.report_problem_rounded, color: Color(0xFFDC2626), size: 22),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'شكوى طلب فرع للمالك والمشتريات 🚨',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'طلب فرع #${ord.orderNumber} (${ord.items.length} صنف)',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'سبب الشكوى:',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('⏱️ تأخر الرد', style: TextStyle(fontSize: 11)),
+                      selected: selectedType == 'delayed_response',
+                      onSelected: (_) => setDialogState(() => selectedType = 'delayed_response'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('🚚 لم يصل رغم التأكيد', style: TextStyle(fontSize: 11)),
+                      selected: selectedType == 'available_but_not_arrived',
+                      onSelected: (_) => setDialogState(() => selectedType = 'available_but_not_arrived'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('📦 نقص بالكمية', style: TextStyle(fontSize: 11)),
+                      selected: selectedType == 'wrong_quantity',
+                      onSelected: (_) => setDialogState(() => selectedType = 'wrong_quantity'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('🚨 احتياج عاجل', style: TextStyle(fontSize: 11)),
+                      selected: selectedType == 'urgent_branch_need',
+                      onSelected: (_) => setDialogState(() => selectedType = 'urgent_branch_need'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: notesController,
+                  maxLines: 3,
+                  decoration: InputDecoration(
+                    labelText: 'تفاصيل الشكوى للمالك وإدارة المشتريات *',
+                    hintText: 'اكتب سبب التصعيد أو الأصناف المتأخرة بالتفصيل...',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (notesController.text.trim().isEmpty) return;
+                Navigator.pop(ctx, true);
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('إرسال للمالك والمشتريات 🚨'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed == true && notesController.text.trim().isNotEmpty) {
+      try {
+        await ApiClient.instance.post(
+          'outstock/orders/${ord.id}/complaint',
+          data: {
+            'complaintType': selectedType,
+            'notes': notesController.text.trim(),
+            'pharmacistName': user?.name ?? 'صيدلي الفرع',
+          },
+        );
+        if (mounted) {
+          ref.read(pharmacyOrdersProvider.notifier).loadOrders(silent: true);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('🚨 تم إرسال شكوى طلب الفرع للمالك وإدارة المشتريات بنجاح'),
+              backgroundColor: Color(0xFFDC2626),
+            ),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تعذر إرسال الشكوى: $e'), backgroundColor: Colors.red),
+          );
+        }
+      }
+    }
   }
 
   Future<void> _receiveOrderAtBranch(OutstockOrderModel order) async {
@@ -562,6 +689,62 @@ class _BranchStockOrdersSectionState
                   ],
                 ),
               ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  if (!ord.isDelivered &&
+                      ord.items.any(
+                        (i) => i.status == OutstockItemStatus.available,
+                      ))
+                    ElevatedButton.icon(
+                      onPressed: _isActionLoading
+                          ? null
+                          : () => _receiveOrderAtBranch(ord),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF16A34A),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      icon: const Icon(Icons.inventory_rounded, size: 14),
+                      label: const Text(
+                        'تأكيد استلام الفرع 📦',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  OutlinedButton.icon(
+                    onPressed: () => _showBranchComplaintDialog(ord),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFFBE123C),
+                      side: const BorderSide(color: Color(0xFFFDA4AF)),
+                      backgroundColor: const Color(0xFFFFF1F2),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                    icon: const Icon(Icons.report_problem_rounded, size: 14),
+                    label: const Text(
+                      'رفع شكوى للمالك والمشتريات 🚨',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         ],

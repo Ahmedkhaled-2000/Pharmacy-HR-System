@@ -25,6 +25,9 @@ class PayslipPdfPreviewScreen extends ConsumerWidget {
   final List<Map<String, dynamic>>? secondments;
   final List<Map<String, dynamic>>? absenceRecords;
   final Map<String, dynamic>? orgSettings;
+  final Map<String, dynamic>? authoritativeSummary;
+  final String? selectedBranchId;
+  final String? selectedBranchName;
 
   const PayslipPdfPreviewScreen({
     super.key,
@@ -39,6 +42,9 @@ class PayslipPdfPreviewScreen extends ConsumerWidget {
     this.secondments,
     this.absenceRecords,
     this.orgSettings,
+    this.authoritativeSummary,
+    this.selectedBranchId,
+    this.selectedBranchName,
   });
 
   Future<Uint8List> _buildPdf(PdfPageFormat _) {
@@ -54,6 +60,9 @@ class PayslipPdfPreviewScreen extends ConsumerWidget {
       secondments: secondments,
       absenceRecords: absenceRecords,
       orgSettings: orgSettings,
+      authoritativeSummary: authoritativeSummary,
+      selectedBranchId: selectedBranchId,
+      selectedBranchName: selectedBranchName,
     );
   }
 
@@ -87,6 +96,9 @@ class PayslipPdfPreviewScreen extends ConsumerWidget {
                 secondments: secondments,
                 absenceRecords: absenceRecords,
                 orgSettings: orgSettings,
+                authoritativeSummary: authoritativeSummary,
+                selectedBranchId: selectedBranchId,
+                selectedBranchName: selectedBranchName,
               );
               if (context.mounted && path != null) {
                 ScaffoldMessenger.of(context).showSnackBar(

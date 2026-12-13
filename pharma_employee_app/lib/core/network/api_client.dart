@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../services/security_service.dart';
 
 class ApiClient {
-  static const String defaultOrigin = 'https://169-58-214-20.sslip.io';
+  static const String defaultOrigin = 'https://pharmasystem.net';
   static const String defaultBaseUrl = '$defaultOrigin/api/';
 
   static String _activeOrigin = defaultOrigin;
@@ -30,6 +31,8 @@ class ApiClient {
 
   static final Map<String, String?> _cachedHeaders = {};
   static bool _memoryCacheWarmed = false;
+  static final ValueNotifier<String?> serverPermissionsHashNotifier =
+      ValueNotifier<String?>(null);
 
   /// قراءة القيمة المخزنة في الذاكرة السريعة بدون استدعاء Keystore
   static String? cachedHeaderValue(String key) => _cachedHeaders[key];
@@ -41,9 +44,36 @@ class ApiClient {
     } else {
       _cachedHeaders[key] = value.trim();
       if (key == 'provisioned_api_base_url') {
-        updateBaseUrl(_normalizeHttpsUrl(value.trim()));
+        final migrated = migrateLegacyOrigin(value.trim());
+        _cachedHeaders[key] = migrated;
+        updateBaseUrl(migrated);
       }
     }
+  }
+
+  static String migrateLegacyOrigin(String url) {
+    var clean = url.trim();
+    if (clean.isEmpty) return clean;
+    final legacyIpOrSslip = RegExp(
+      r'^https?://(?:169[\.\-]58[\.\-]214[\.\-]20|63[\.\-]183[\.\-]147[\.\-]199)(?:\.sslip\.io)?(?::\d+)?',
+      caseSensitive: false,
+    );
+    if (legacyIpOrSslip.hasMatch(clean)) {
+      clean = clean.replaceFirst(legacyIpOrSslip, defaultOrigin);
+    }
+    final legacyPharmacore = RegExp(
+      r'^https?://(?:([a-z0-9-]+)\.)?pharmacore\.site(?::\d+)?',
+      caseSensitive: false,
+    );
+    final m = legacyPharmacore.firstMatch(clean);
+    if (m != null) {
+      final sub = m.group(1);
+      final host = (sub != null && sub.isNotEmpty && sub.toLowerCase() != 'www')
+          ? '$sub.pharmasystem.net'
+          : 'pharmasystem.net';
+      clean = clean.replaceRange(m.start, m.end, 'https://$host');
+    }
+    return _normalizeHttpsUrl(clean);
   }
 
   static String _normalizeHttpsUrl(String url) {
@@ -135,7 +165,10 @@ class ApiClient {
           final savedApiUrl = _cachedHeaders['provisioned_api_base_url'] ??
               await _readKeySafe('provisioned_api_base_url');
           if (savedApiUrl != null && savedApiUrl.trim().isNotEmpty) {
-            final sanitized = _normalizeHttpsUrl(savedApiUrl);
+            final sanitized = migrateLegacyOrigin(savedApiUrl);
+            if (sanitized != savedApiUrl.trim()) {
+              unawaited(SecurityService.instance.write('provisioned_api_base_url', sanitized));
+            }
             _cachedHeaders['provisioned_api_base_url'] = sanitized;
             updateBaseUrl(sanitized);
           }
@@ -178,6 +211,15 @@ class ApiClient {
 
           return handler.next(options);
         },
+        onResponse: (response, handler) {
+          final srvHash = response.headers.value('x-permissions-hash');
+          if (srvHash != null &&
+              srvHash.trim().isNotEmpty &&
+              serverPermissionsHashNotifier.value != srvHash.trim()) {
+            serverPermissionsHashNotifier.value = srvHash.trim();
+          }
+          return handler.next(response);
+        },
         onError: (DioException error, handler) async {
           if (error.response?.statusCode == 401) {
             await invalidateSessionMemoryCache();
@@ -208,9 +250,15 @@ class ApiClient {
       final k = _warmKeys[i];
       final v = values[i];
       if (v != null && v.trim().isNotEmpty) {
-        _cachedHeaders[k] = k == 'provisioned_api_base_url'
-            ? _normalizeHttpsUrl(v)
-            : v.trim();
+        if (k == 'provisioned_api_base_url') {
+          final migrated = migrateLegacyOrigin(v);
+          _cachedHeaders[k] = migrated;
+          if (migrated != v.trim()) {
+            unawaited(SecurityService.instance.write(k, migrated));
+          }
+        } else {
+          _cachedHeaders[k] = v.trim();
+        }
       }
     }
     final apiUrl = _cachedHeaders['provisioned_api_base_url'];

@@ -14,8 +14,10 @@ class LoanLineItem {
   final int monthsCount;
   final int currentInstallmentNumber;
   final String installmentLabel;
+  final String typeLabel;
   final String date;
   final String startMonth;
+  final bool alreadySettled;
 
   const LoanLineItem({
     required this.id,
@@ -28,12 +30,64 @@ class LoanLineItem {
     required this.monthsCount,
     required this.currentInstallmentNumber,
     required this.installmentLabel,
+    this.typeLabel = '',
     this.date = '',
     this.startMonth = '',
+    this.alreadySettled = false,
   });
 
   bool get isMedicine => category == 'monthly_meds' || category == 'installment_meds';
   bool get isInstallment => category == 'installment_cash' || category == 'installment_meds';
+}
+
+/// ⏳ تفصيل سلفة أو قسط مؤجل خارج الدورة الحالية
+class DeferredLoanItem {
+  final String id;
+  final String loanId;
+  final String category;
+  final String typeLabel;
+  final String reason;
+  final double totalAmount;
+  final double remainingBalance;
+  final int currentInstallmentNumber;
+  final int monthsCount;
+  final String deferredFrom;
+  final String deferredTo;
+  final String deferralReason;
+
+  const DeferredLoanItem({
+    required this.id,
+    required this.loanId,
+    required this.category,
+    required this.typeLabel,
+    required this.reason,
+    required this.totalAmount,
+    required this.remainingBalance,
+    this.currentInstallmentNumber = 1,
+    this.monthsCount = 1,
+    required this.deferredFrom,
+    required this.deferredTo,
+    this.deferralReason = '',
+  });
+}
+
+/// 📅 عنصر من جدول الأقساط المستقبلية المتوقعة
+class FutureLoanScheduleMonth {
+  final String month;
+  final double monthlyCashTotal;
+  final double installmentCashTotal;
+  final double creditMedicineTotal;
+  final double totalAmount;
+  final List<LoanLineItem> items;
+
+  const FutureLoanScheduleMonth({
+    required this.month,
+    required this.monthlyCashTotal,
+    required this.installmentCashTotal,
+    required this.creditMedicineTotal,
+    required this.totalAmount,
+    required this.items,
+  });
 }
 
 /// 📊 نتيجة تصنيف كافة السلف الشهرية والمقسطة والأدوية الآجل للدورة
@@ -63,12 +117,23 @@ class LoanBreakdownResult {
   double get creditMedicineTotal =>
       double.parse((monthlyMedicineTotal + installmentMedicineTotal).toStringAsFixed(2));
 
+  double get cashLoanTotal =>
+      double.parse((monthlyCashTotal + installmentCashTotal).toStringAsFixed(2));
+
+  List<LoanLineItem> get creditMedicineItems => [
+        ...monthlyMedicineItems,
+        ...installmentMedicineItems,
+      ];
+
   List<LoanLineItem> get allItems => [
         ...monthlyCashItems,
         ...installmentCashItems,
         ...monthlyMedicineItems,
         ...installmentMedicineItems,
       ];
+
+  bool get isEmpty => allItems.isEmpty;
+  bool get isNotEmpty => allItems.isNotEmpty;
 }
 
 /// 🏛️ مقاييس احتساب الأجر وسعر الساعة لفرع محدد
@@ -133,6 +198,9 @@ class CalculatedPayrollResult {
   final int totalAbsenceDays;
   final double totalAdvances;
   final LoanBreakdownResult loanBreakdown;
+  final List<DeferredLoanItem> deferredLoans;
+  final List<Map<String, dynamic>> lateIncidents;
+  final List<Map<String, dynamic>> manualDeductions;
   final double grossSalary;
   final double netSalary;
   final List<BranchRateResult> branchRates;
@@ -170,6 +238,9 @@ class CalculatedPayrollResult {
     this.totalAbsenceDays = 0,
     required this.totalAdvances,
     this.loanBreakdown = const LoanBreakdownResult(),
+    this.deferredLoans = const [],
+    this.lateIncidents = const [],
+    this.manualDeductions = const [],
     required this.grossSalary,
     required this.netSalary,
     required this.branchRates,
@@ -306,6 +377,152 @@ class PayrollCalculationService {
       double.parse((grossSalary - totalDed).toStringAsFixed(2)),
     );
 
+    final List<LoanLineItem> authMonthlyCash = [];
+    final List<LoanLineItem> authInstCash = [];
+    final List<LoanLineItem> authMonthlyMeds = [];
+    final List<LoanLineItem> authInstMeds = [];
+    double authMonthlyCashSum = 0.0;
+    double authInstCashSum = 0.0;
+    double authMonthlyMedsSum = 0.0;
+    double authInstMedsSum = 0.0;
+
+    final rawLoansBreakdown = summary['loansBreakdown'];
+    if (rawLoansBreakdown is List) {
+      for (final rawItem in rawLoansBreakdown) {
+        if (rawItem is! Map) continue;
+        final m = Map<String, dynamic>.from(rawItem);
+        final ded = asDouble(m['deductedThisMonth']);
+        if (ded <= 0) continue;
+        final rawType = (m['type'] ?? '').toString().toLowerCase().trim();
+        final rawLt = (m['loanType'] ?? '').toString().toLowerCase().trim();
+        final isMeds = rawType == 'meds' ||
+            rawType == 'credit_medicine' ||
+            rawType == 'medication' ||
+            rawLt == 'meds' ||
+            rawLt == 'medicine';
+        final monthsCount = asInt(
+          m['installmentsCount'] ?? m['totalInstallments'] ?? m['monthsCount'],
+          1,
+        ).clamp(1, 120);
+        final isInst = m['isInstallment'] == true ||
+            rawLt == 'installment' ||
+            rawLt == 'installments' ||
+            monthsCount > 1;
+        final instNum = asInt(
+          m['currentInstallmentNumber'] ?? m['currentInstallmentNum'],
+          1,
+        ).clamp(1, monthsCount);
+        final cat = isMeds
+            ? (isInst ? 'installment_meds' : 'monthly_meds')
+            : (isInst ? 'installment_cash' : 'monthly_cash');
+        final totalAmt = asDouble(m['totalAmount'] ?? m['amount'], ded);
+        final paidPrev = asDouble(m['previouslyPaid'] ?? m['paidAmount']);
+        final remAfter = asDouble(
+          m['remainingBalance'] ?? m['remainingAfterMonth'],
+          (totalAmt - paidPrev - ded).clamp(0.0, totalAmt),
+        );
+        final instLabel = isInst ? 'قسط $instNum من $monthsCount' : 'سداد دورة واحدة';
+        final reasonStr = (m['notes'] ?? m['reason'] ?? '').toString().trim();
+        final typeLbl = (m['typeLabel'] ?? '').toString().trim();
+        final line = LoanLineItem(
+          id: (m['id'] ?? m['loanId'] ?? 'loan_${authMonthlyCash.length + authInstCash.length + authMonthlyMeds.length + authInstMeds.length}').toString(),
+          category: cat,
+          reason: reasonStr.isNotEmpty && reasonStr != '—'
+              ? reasonStr
+              : (isMeds
+                  ? (isInst ? 'أدوية آجل مقسطة' : 'مشتريات أدوية بالآجل')
+                  : (isInst ? 'سلفة مقسطة' : 'سلفة نقدية شهرية')),
+          totalAmount: double.parse(totalAmt.toStringAsFixed(2)),
+          paidAmount: double.parse(paidPrev.toStringAsFixed(2)),
+          deductedThisMonth: double.parse(ded.toStringAsFixed(2)),
+          remainingBalance: double.parse(remAfter.toStringAsFixed(2)),
+          monthsCount: isInst ? monthsCount : 1,
+          currentInstallmentNumber: instNum,
+          installmentLabel: instLabel,
+          typeLabel: typeLbl,
+          date: (m['date'] ?? '').toString().split('T').first,
+          startMonth: (m['dueMonth'] ?? m['startMonth'] ?? '').toString(),
+          alreadySettled: m['alreadySettledInRecord'] == true,
+        );
+        if (cat == 'monthly_cash') {
+          authMonthlyCash.add(line);
+          authMonthlyCashSum += ded;
+        } else if (cat == 'installment_cash') {
+          authInstCash.add(line);
+          authInstCashSum += ded;
+        } else if (cat == 'monthly_meds') {
+          authMonthlyMeds.add(line);
+          authMonthlyMedsSum += ded;
+        } else {
+          authInstMeds.add(line);
+          authInstMedsSum += ded;
+        }
+      }
+    }
+
+    final authLoanBreakdown = LoanBreakdownResult(
+      monthlyCashItems: authMonthlyCash,
+      installmentCashItems: authInstCash,
+      monthlyMedicineItems: authMonthlyMeds,
+      installmentMedicineItems: authInstMeds,
+      monthlyCashTotal: double.parse(authMonthlyCashSum.toStringAsFixed(2)),
+      installmentCashTotal: double.parse(authInstCashSum.toStringAsFixed(2)),
+      monthlyMedicineTotal: double.parse(authMonthlyMedsSum.toStringAsFixed(2)),
+      installmentMedicineTotal: double.parse(authInstMedsSum.toStringAsFixed(2)),
+      totalDeduction: double.parse(
+        (authMonthlyCashSum + authInstCashSum + authMonthlyMedsSum + authInstMedsSum)
+            .toStringAsFixed(2),
+      ),
+    );
+
+    final List<DeferredLoanItem> authDeferred = [];
+    final rawDeferred = summary['deferredLoansBreakdown'];
+    if (rawDeferred is List) {
+      for (final d in rawDeferred) {
+        if (d is! Map) continue;
+        final m = Map<String, dynamic>.from(d);
+        final rawType = (m['type'] ?? '').toString().toLowerCase();
+        final isMeds = rawType == 'meds' || rawType == 'credit_medicine' || rawType == 'medication';
+        final isInst = m['isInstallment'] == true;
+        authDeferred.add(
+          DeferredLoanItem(
+            id: (m['id'] ?? '').toString(),
+            loanId: (m['loanId'] ?? m['id'] ?? '').toString(),
+            category: isMeds
+                ? (isInst ? 'installment_meds' : 'monthly_meds')
+                : (isInst ? 'installment_cash' : 'monthly_cash'),
+            typeLabel: (m['typeLabel'] ?? 'سلفة مؤجلة').toString(),
+            reason: (m['notes'] ?? m['reason'] ?? '—').toString(),
+            totalAmount: asDouble(m['totalAmount']),
+            remainingBalance: asDouble(m['remainingBalance']),
+            currentInstallmentNumber: asInt(m['currentInstallmentNumber'], 1),
+            monthsCount: asInt(m['installmentsCount'], 1),
+            deferredFrom: (m['deferredFrom'] ?? '').toString(),
+            deferredTo: (m['deferredTo'] ?? '').toString(),
+            deferralReason: (m['deferralReason'] ?? '').toString(),
+          ),
+        );
+      }
+    }
+
+    final List<Map<String, dynamic>> authLateIncidents = summary['lateIncidentsList'] is List
+        ? (summary['lateIncidentsList'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : const [];
+    final List<Map<String, dynamic>> authManualDeds = summary['manualDeductionsList'] is List
+        ? (summary['manualDeductionsList'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : const [];
+    final authLateSum = asDouble(summary['lateDeduction']);
+    final authAdminSum = asDouble(summary['manualDeduction']) +
+        asDouble(summary['absenceDeduction']) +
+        asDouble(summary['unpaidLeaveDeduction']) +
+        asDouble(summary['fixedHoursDeficitDeduction']);
+
     final List<BranchRateResult> branchResults = [];
     final rawPerBranch = summary['perBranch'];
     if (rawPerBranch is Map) {
@@ -351,9 +568,17 @@ class PayrollCalculationService {
       totalBaseEarnings: baseEarnings,
       totalOvertimeEarnings: otEarnings,
       totalAllowances: allowances,
+      dailyAttendanceAllowanceTotal: asDouble(summary['dailyAllowanceTotal']),
       totalBonuses: bonuses,
       totalPenalties: nonLoanPenalties,
+      totalLatenessDeductions: authLateSum,
+      totalAdminPenalties: authAdminSum > 0 ? authAdminSum : (nonLoanPenalties - authLateSum).clamp(0.0, nonLoanPenalties),
+      totalAbsenceDays: asInt(summary['absenceDaysCount']),
       totalAdvances: loanDed,
+      loanBreakdown: authLoanBreakdown,
+      deferredLoans: authDeferred,
+      lateIncidents: authLateIncidents,
+      manualDeductions: authManualDeds,
       grossSalary: grossSalary,
       netSalary: netSalary,
       branchRates: branchResults,
@@ -741,7 +966,7 @@ class PayrollCalculationService {
     final cleanAdminPen = double.parse(totalAdminPen.toStringAsFixed(2));
     final totalPenalties = double.parse((cleanLateness + cleanAdminPen).toStringAsFixed(2));
 
-    // 6. تصنيف السلف الشهرية والمقسطة والأدوية الآجل عبر classifyLoans
+    // 6. تصنيف السلف الشهرية والمقسطة والأدوية الآجل عبر classifyLoans (بدون أي Fallback عشوائي)
     final resolvedMonth =
         targetMonth ?? PeriodCycleService.getActivePayrollMonth(orgSettings);
     final loanBreakdown = classifyLoans(
@@ -749,23 +974,7 @@ class PayrollCalculationService {
       targetMonth: resolvedMonth,
       orgSettings: orgSettings,
     );
-    double totalLoanDeductions = loanBreakdown.totalDeduction;
-    if (totalLoanDeductions <= 0 && loans != null && loans.isNotEmpty) {
-      for (final l in loans) {
-        final status = l['status']?.toString().toLowerCase() ?? '';
-        final isApproved = status == 'approved' || status == 'completed';
-        if (isApproved) {
-          final ded = double.tryParse(
-                l['monthlyDeduction']?.toString() ??
-                    l['deductionAmount']?.toString() ??
-                    '',
-              ) ??
-              0.0;
-          totalLoanDeductions += ded;
-        }
-      }
-    }
-    final totalAdvances = double.parse(totalLoanDeductions.toStringAsFixed(2));
+    final totalAdvances = double.parse(loanBreakdown.totalDeduction.toStringAsFixed(2));
 
     // 7. الراتب الإجمالي وصافي الصرف
     final grossSalary = double.parse(
@@ -840,10 +1049,9 @@ class PayrollCalculationService {
       if (!seenIds.add(id)) continue;
 
       final status = raw['status']?.toString().toLowerCase() ?? 'approved';
-      if (status == 'rejected' || status == 'cancelled' || status == 'paid') {
+      if (status == 'rejected' || status == 'cancelled') {
         continue;
       }
-      if (raw['isPaid'] == true) continue;
 
       final totalAmount = double.tryParse(
             raw['totalAmount']?.toString() ?? raw['amount']?.toString() ?? '0',
@@ -851,18 +1059,63 @@ class PayrollCalculationService {
           0.0;
       if (totalAmount <= 0) continue;
 
+      final List<Map<String, dynamic>> paymentsHistory = (raw['paymentsHistory'] is List)
+          ? (raw['paymentsHistory'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : const [];
+
+      // التحقق مما إذا كان هناك استقطاع آلي مسجل لهذه الدورة تحديداً (مهم عند استعراض دورات سابقة مسددة!)
+      Map<String, dynamic>? autoPayrollRecord;
+      for (final p in paymentsHistory) {
+        final pId = p['id']?.toString() ?? '';
+        final pMonth = p['month']?.toString() ??
+            (p['date'] != null
+                ? PeriodCycleService.getPayrollMonthForDate(p['date'].toString(), orgSettings)
+                : '');
+        final isAuto = p['isAutoPayroll'] == true ||
+            p['type']?.toString() == 'auto_payroll' ||
+            pId.startsWith('pay_auto_');
+        if (isAuto && pMonth == activeMonth) {
+          autoPayrollRecord = p;
+          break;
+        }
+      }
+
+      // فحص التأجيل من هذه الدورة إلى دورة أخرى
+      final List<Map<String, dynamic>> deferralsLog = (raw['deferralsLog'] is List)
+          ? (raw['deferralsLog'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : const [];
+      final deferredOut = deferralsLog.any(
+        (d) =>
+            d['fromMonth']?.toString() == activeMonth &&
+            (d['toMonth']?.toString().isNotEmpty ?? false) &&
+            d['toMonth']?.toString() != activeMonth,
+      );
+      if (deferredOut && autoPayrollRecord == null) {
+        continue;
+      }
+
       final paidAmount = double.tryParse(raw['paidAmount']?.toString() ?? '0') ?? 0.0;
       final remaining = raw['remainingAmount'] != null
           ? (double.tryParse(raw['remainingAmount'].toString()) ?? (totalAmount - paidAmount))
           : (totalAmount - paidAmount);
       final clampedRemaining = remaining < 0 ? 0.0 : remaining;
-      if (clampedRemaining <= 0 && paidAmount > 0) continue;
+      if (autoPayrollRecord == null &&
+          (status == 'paid' || raw['isPaid'] == true || (clampedRemaining <= 0 && paidAmount > 0))) {
+        continue;
+      }
 
       final loanType = raw['loanType']?.toString().toLowerCase() ?? '';
       final rawType = (raw['type'] ?? raw['category'] ?? '').toString().toLowerCase();
       final isMeds = rawType == 'meds' ||
           rawType == 'credit_medicine' ||
           rawType == 'medicine' ||
+          rawType == 'medication' ||
           loanType == 'medicine' ||
           loanType == 'meds' ||
           raw['isMedicine'] == true;
@@ -883,7 +1136,8 @@ class PayrollCalculationService {
           ) ??
           0.0;
 
-      final isInstallment = loanType == 'installment' ||
+      final isInstallment = raw['isInstallment'] == true ||
+          loanType == 'installment' ||
           loanType == 'installments' ||
           monthsCount > 1 ||
           (monthlyDedInput > 0 && monthlyDedInput < totalAmount);
@@ -893,7 +1147,7 @@ class PayrollCalculationService {
           : (isInstallment ? (totalAmount / monthsCount).ceilToDouble() : totalAmount);
 
       final dateStr = raw['date']?.toString() ?? raw['createdAt']?.toString() ?? '';
-      final startMonth = (raw['firstInstallmentMonth'] ?? raw['startMonth'])
+      final startMonth = (raw['dueMonth'] ?? raw['firstInstallmentMonth'] ?? raw['startMonth'])
               ?.toString()
               .trim() ??
           (dateStr.isNotEmpty
@@ -901,19 +1155,38 @@ class PayrollCalculationService {
               : activeMonth);
 
       final diff = PeriodCycleService.getMonthDiff(startMonth, activeMonth);
-      if (diff < 0) continue;
-      if (!isInstallment && diff != 0) continue;
-      if (isInstallment && diff >= monthsCount) continue;
+      if (autoPayrollRecord == null) {
+        if (diff < 0) continue;
+        if (!isInstallment && diff != 0) continue;
+        if (isInstallment && diff >= monthsCount) continue;
+      }
 
-      final effectiveRemaining = clampedRemaining > 0 ? clampedRemaining : totalAmount;
-      final deductedThisMonth = isInstallment
-          ? (installmentAmount < effectiveRemaining ? installmentAmount : effectiveRemaining)
-          : effectiveRemaining;
+      final double deductedThisMonth;
+      final double prevPaid;
+      if (autoPayrollRecord != null) {
+        deductedThisMonth = double.tryParse(autoPayrollRecord['amount']?.toString() ?? '0') ?? 0.0;
+        prevPaid = paymentsHistory
+            .where((p) => p != autoPayrollRecord)
+            .where((p) {
+              final pm = p['month']?.toString() ??
+                  (p['date'] != null
+                      ? PeriodCycleService.getPayrollMonthForDate(p['date'].toString(), orgSettings)
+                      : '');
+              return pm.isNotEmpty && PeriodCycleService.getMonthDiff(pm, activeMonth) > 0;
+            })
+            .fold<double>(0.0, (s, p) => s + (double.tryParse(p['amount']?.toString() ?? '0') ?? 0.0));
+      } else {
+        final effectiveRemaining = clampedRemaining > 0 ? clampedRemaining : totalAmount;
+        deductedThisMonth = isInstallment
+            ? (installmentAmount < effectiveRemaining ? installmentAmount : effectiveRemaining)
+            : effectiveRemaining;
+        prevPaid = paidAmount;
+      }
 
       if (deductedThisMonth <= 0) continue;
 
       final instNum = isInstallment ? (diff + 1).clamp(1, monthsCount) : 1;
-      final label = isInstallment ? 'قسط $instNum من $monthsCount' : 'سداد شهر واحد';
+      final label = isInstallment ? 'قسط $instNum من $monthsCount' : 'سداد دورة واحدة';
       final reason = (raw['reason'] ?? raw['description'] ?? raw['notes'] ?? '')
           .toString()
           .trim();
@@ -922,6 +1195,8 @@ class PayrollCalculationService {
           ? (isInstallment ? 'installment_meds' : 'monthly_meds')
           : (isInstallment ? 'installment_cash' : 'monthly_cash');
 
+      final remAfter = (totalAmount - prevPaid - deductedThisMonth).clamp(0.0, totalAmount);
+
       final line = LoanLineItem(
         id: id,
         category: category,
@@ -929,16 +1204,16 @@ class PayrollCalculationService {
             ? reason
             : (isMeds ? 'أدوية آجل معتمدة' : (isInstallment ? 'سلفة مقسطة' : 'سلفة شهرية')),
         totalAmount: double.parse(totalAmount.toStringAsFixed(2)),
-        paidAmount: double.parse(paidAmount.toStringAsFixed(2)),
+        paidAmount: double.parse(prevPaid.toStringAsFixed(2)),
         deductedThisMonth: double.parse(deductedThisMonth.toStringAsFixed(2)),
-        remainingBalance: double.parse(
-          (effectiveRemaining - deductedThisMonth).clamp(0.0, effectiveRemaining).toStringAsFixed(2),
-        ),
+        remainingBalance: double.parse(remAfter.toStringAsFixed(2)),
         monthsCount: isInstallment ? monthsCount : 1,
         currentInstallmentNumber: instNum,
         installmentLabel: label,
+        typeLabel: raw['typeLabel']?.toString() ?? '',
         date: dateStr.split('T').first,
         startMonth: startMonth,
+        alreadySettled: autoPayrollRecord != null,
       );
 
       if (category == 'monthly_cash') {
@@ -972,6 +1247,46 @@ class PayrollCalculationService {
       installmentMedicineTotal: double.parse(installmentMedsSum.toStringAsFixed(2)),
       totalDeduction: totalDeduction,
     );
+  }
+
+  /// 📅 بناء جدول الأقساط والمديونيات المستقبلية للـ 6 أشهر القادمة بعد الدورة الحالية
+  static List<FutureLoanScheduleMonth> buildFutureLoanSchedule({
+    required List<Map<String, dynamic>> loans,
+    required String fromMonth,
+    Map<String, dynamic>? orgSettings,
+    int horizonMonths = 6,
+  }) {
+    if (loans.isEmpty || fromMonth.trim().length < 7) return const [];
+    final parts = fromMonth.trim().substring(0, 7).split('-');
+    final baseY = int.tryParse(parts[0]) ?? DateTime.now().year;
+    final baseM = int.tryParse(parts[1]) ?? DateTime.now().month;
+
+    final List<FutureLoanScheduleMonth> result = [];
+    for (int offset = 1; offset <= horizonMonths; offset++) {
+      final totalMonths = baseY * 12 + (baseM - 1) + offset;
+      final y = totalMonths ~/ 12;
+      final m = (totalMonths % 12) + 1;
+      final monthStr = '$y-${m.toString().padLeft(2, '0')}';
+
+      final breakdown = classifyLoans(
+        loans: loans,
+        targetMonth: monthStr,
+        orgSettings: orgSettings,
+      );
+      if (breakdown.totalDeduction > 0 && breakdown.allItems.isNotEmpty) {
+        result.add(
+          FutureLoanScheduleMonth(
+            month: monthStr,
+            monthlyCashTotal: breakdown.monthlyCashTotal,
+            installmentCashTotal: breakdown.installmentCashTotal,
+            creditMedicineTotal: breakdown.creditMedicineTotal,
+            totalAmount: breakdown.totalDeduction,
+            items: breakdown.allItems,
+          ),
+        );
+      }
+    }
+    return result;
   }
 
   /// إزالة التكرار بالكامل بين جدول التسويات (adjustments) وطلبات المكافآت/الخصومات المعتمدة (requests) 1:1 مع الويب
@@ -1094,31 +1409,43 @@ class PayrollCalculationService {
   }
 
   /// توحيد وإزالة التكرار من وقائع التأخير والجزاءات وإسقاط السجلات المعفاة أو الصفرية (Grace) عند المطابقة المالية
+  /// وعند [includeGraceAndWaived] = true يتم الإبقاء على حالات السماح الآلي والإعفاء الإداري لعرضها للموظف بأثر مالي صفري
   static List<Map<String, dynamic>> deduplicateAndNormalizePenalties(
     List<dynamic> rawPenalties, {
     bool financialOnly = false,
+    bool includeGraceAndWaived = false,
   }) {
     final normalized = <Map<String, dynamic>>[];
     final indexByKey = <String, int>{};
 
-    bool isInactiveIncident(Map<String, dynamic> p) {
+    bool isWaivedIncident(Map<String, dynamic> p) {
       final st = p['status']?.toString().trim().toLowerCase() ?? '';
       if (st == 'cancelled' ||
           st == 'canceled' ||
-          st == 'rejected' ||
+          st == 'waived' ||
           st == 'objected' ||
           st == 'exempted' ||
           st == 'permission_exempt' ||
+          st == 'approved_permission_exempt' ||
           st == 'excused') {
         return true;
       }
       if (p['isCancelled'] == true ||
           p['isExempted'] == true ||
+          p['waived'] == true ||
+          p['latePenaltyWaived'] == true ||
+          p['latePenaltyExempt'] == true ||
           p['isObjected'] == true ||
           p['hasPermission'] == true) {
         return true;
       }
       return false;
+    }
+
+    bool isInactiveIncident(Map<String, dynamic> p) {
+      final st = p['status']?.toString().trim().toLowerCase() ?? '';
+      if (st == 'rejected') return true;
+      return isWaivedIncident(p);
     }
 
     String stripIncPrefixes(String rawId) {
@@ -1197,7 +1524,10 @@ class PayrollCalculationService {
     for (final raw in rawPenalties) {
       if (raw == null || raw is! Map) continue;
       final entry = Map<String, dynamic>.from(raw);
-      if (isInactiveIncident(entry)) continue;
+      final bool waivedHit = isWaivedIncident(entry);
+      final String stLower = entry['status']?.toString().trim().toLowerCase() ?? '';
+      if (stLower == 'rejected') continue;
+      if (waivedHit && (!includeGraceAndWaived || financialOnly)) continue;
 
       final cat = entry['categoryType']?.toString().toLowerCase() ?? '';
       final type = entry['type']?.toString().toLowerCase() ?? '';
@@ -1219,6 +1549,9 @@ class PayrollCalculationService {
           ) ??
           0.0;
       final actionType = entry['actionType']?.toString().toLowerCase() ?? '';
+      final bool isGraceHit = isLateness &&
+          !waivedHit &&
+          (actionType == 'grace' || (amt <= 0 && dedMins <= 0 && days <= 0));
 
       if (financialOnly && isLateness && amt <= 0 && dedMins <= 0 && days <= 0) {
         continue;
@@ -1226,9 +1559,22 @@ class PayrollCalculationService {
       if (financialOnly && !isLateness && amt <= 0 && days <= 0) {
         continue;
       }
-      if (isLateness &&
-          (actionType == 'grace' || (amt <= 0 && dedMins <= 0 && days <= 0))) {
+      if (isGraceHit && (!includeGraceAndWaived || financialOnly)) {
         continue;
+      }
+      if (waivedHit) {
+        entry['isWaived'] = true;
+        entry['financialAmount'] = 0.0;
+        entry['penaltyAmount'] = 0.0;
+        entry['amount'] = 0.0;
+        entry['deductionMinutes'] = 0;
+        entry['deductionDays'] = 0;
+      }
+      if (isGraceHit) {
+        entry['isGraceAllowed'] = true;
+        entry['financialAmount'] = 0.0;
+        entry['penaltyAmount'] = 0.0;
+        entry['amount'] = 0.0;
       }
 
       final occ = parseOcc(entry);

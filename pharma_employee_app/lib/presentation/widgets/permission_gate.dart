@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/services/mobile_permission_service.dart';
 import '../../data/models/permission_model.dart';
 import '../../data/models/user_model.dart';
 import '../providers/auth_provider.dart';
 import '../providers/employee_data_provider.dart';
+import 'dialogs/access_denied_dialog.dart';
 
 PermissionModel resolveLivePermissions(
   WidgetRef ref, {
@@ -18,11 +20,13 @@ PermissionModel resolveLivePermissions(
 
 class AccessDeniedScaffold extends StatelessWidget {
   final String screenTitle;
+  final String? permissionKey;
   final bool showAppBar;
 
   const AccessDeniedScaffold({
     super.key,
     required this.screenTitle,
+    this.permissionKey,
     this.showAppBar = true,
   });
 
@@ -59,18 +63,37 @@ class AccessDeniedScaffold extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, color: Color(0xFF7F1D1D), height: 1.5),
               ),
-              if (Navigator.of(context).canPop()) ...[
-                const SizedBox(height: 16),
-                ElevatedButton.icon(
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.arrow_back_rounded, size: 18),
-                  label: const Text('العودة للوحة الرئيسية'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFFDC2626),
-                    foregroundColor: Colors.white,
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => AccessDeniedDialog.showUnlockRequestSheet(
+                      context,
+                      screenKey: permissionKey ?? screenTitle,
+                      customTitle: screenTitle,
+                    ),
+                    icon: const Icon(Icons.vpn_key_rounded, size: 17),
+                    label: const Text('طلب إتاحة الصلاحية'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF059669),
+                      side: const BorderSide(color: Color(0xFF059669), width: 1.3),
+                    ),
                   ),
-                ),
-              ],
+                  if (Navigator.of(context).canPop())
+                    ElevatedButton.icon(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                      label: const Text('العودة للوحة الرئيسية'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFDC2626),
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                ],
+              ),
             ],
           ),
         ),
@@ -197,18 +220,37 @@ class PermissionScreenGuard extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, color: Color(0xFF7F1D1D), height: 1.5),
               ),
-              if (Navigator.of(context).canPop()) ...[
-                const SizedBox(height: 16),
-                ElevatedButton.icon(
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.arrow_back_rounded, size: 18),
-                  label: const Text('العودة للوحة الرئيسية'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFFDC2626),
-                    foregroundColor: Colors.white,
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => AccessDeniedDialog.showUnlockRequestSheet(
+                      context,
+                      screenKey: permission,
+                      customTitle: MobilePermissionService.getScreenTitle(permission),
+                    ),
+                    icon: const Icon(Icons.vpn_key_rounded, size: 17),
+                    label: const Text('طلب إتاحة الصلاحية'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF059669),
+                      side: const BorderSide(color: Color(0xFF059669), width: 1.3),
+                    ),
                   ),
-                ),
-              ],
+                  if (Navigator.of(context).canPop())
+                    ElevatedButton.icon(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                      label: const Text('العودة للوحة الرئيسية'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFDC2626),
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                ],
+              ),
             ],
           ),
         ),

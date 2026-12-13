@@ -100,7 +100,20 @@ class CategoryRequestsScreen extends ConsumerStatefulWidget {
 
 class _CategoryRequestsScreenState
     extends ConsumerState<CategoryRequestsScreen> {
-  String _statusFilter = 'all'; // 'all' | 'pending' | 'approved' | 'rejected'
+  String _statusFilter = 'all'; // 'all' | 'pending' | 'approved' | 'rejected' | 'cancelled'
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final user = ref.read(authProvider).user;
+      if (user != null) {
+        ref.read(requestsProvider.notifier).forceReloadServerRequests(user.code);
+        ref.read(employeeDataProvider.notifier).refresh(force: true);
+      }
+    });
+  }
 
   void _openNewRequestModal(UserModel user) {
     Widget modal;
@@ -165,17 +178,35 @@ class _CategoryRequestsScreenState
     final reqState = ref.watch(requestsProvider);
     final empDataState = ref.watch(employeeDataProvider);
 
-    // دمج طلبات الذاكرة مع طلبات السيرفر المحدثة لمنع اختفاء أي طلب
+    // دمج طلبات الذاكرة مع طلبات السيرفر المحدثة باختيار النسخة الأحدث لمنع رجوع حالة قديمة
     List<dynamic> getMerged(
       List<dynamic> localItems,
       List<dynamic> serverItems,
     ) {
       final map = <String, dynamic>{};
+      dynamic pickNewer(dynamic prev, dynamic next) {
+        if (prev == null) return next;
+        if (prev is PermissionRequest && next is PermissionRequest) {
+          if (next.decisionRevision != prev.decisionRevision) {
+            return next.decisionRevision > prev.decisionRevision ? next : prev;
+          }
+          final tA = (prev.cancelledAt ?? prev.updatedAt ?? prev.createdAt).millisecondsSinceEpoch;
+          final tB = (next.cancelledAt ?? next.updatedAt ?? next.createdAt).millisecondsSinceEpoch;
+          if (tB != tA) return tB > tA ? next : prev;
+          if (next.status == RequestStatus.cancelled && prev.status != RequestStatus.cancelled) {
+            return next;
+          }
+        }
+        return next;
+      }
+
       for (final it in localItems) {
         if (it != null) map[it.id] = it;
       }
       for (final it in serverItems) {
-        if (it != null) map[it.id] = it; // تحديث السيرفر يسبق الحالة المحلية
+        if (it != null) {
+          map[it.id] = pickNewer(map[it.id], it);
+        }
       }
       final list = map.values.toList();
       list.sort(
@@ -221,9 +252,8 @@ class _CategoryRequestsScreenState
       RequestStatus st = it.status as RequestStatus;
       if (_statusFilter == 'pending') return st == RequestStatus.pending;
       if (_statusFilter == 'approved') return st == RequestStatus.approved;
-      if (_statusFilter == 'rejected') {
-        return st == RequestStatus.rejected || st == RequestStatus.cancelled;
-      }
+      if (_statusFilter == 'rejected') return st == RequestStatus.rejected;
+      if (_statusFilter == 'cancelled') return st == RequestStatus.cancelled;
       return true;
     }).toList();
 
@@ -244,8 +274,8 @@ class _CategoryRequestsScreenState
               if (user != null) {
                 ref
                     .read(requestsProvider.notifier)
-                    .loadServerRequests(user.code);
-                ref.read(employeeDataProvider.notifier).refresh();
+                    .forceReloadServerRequests(user.code);
+                ref.read(employeeDataProvider.notifier).refresh(force: true);
               }
             },
           ),
@@ -271,20 +301,26 @@ class _CategoryRequestsScreenState
         children: [
           // شريط الفلاتر السريعة
           Container(
+            width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             color:
                 Theme.of(context).cardTheme.color ??
                 (isDark ? AppColors.darkSurface : Colors.white),
-            child: Row(
-              children: [
-                _buildFilterChip('الكل', 'all', isDark),
-                const SizedBox(width: 8),
-                _buildFilterChip('قيد المراجعة', 'pending', isDark),
-                const SizedBox(width: 8),
-                _buildFilterChip('المعتمدة', 'approved', isDark),
-                const SizedBox(width: 8),
-                _buildFilterChip('المرفوضة', 'rejected', isDark),
-              ],
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _buildFilterChip('الكل', 'all', isDark),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('قيد المراجعة', 'pending', isDark),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('المعتمدة', 'approved', isDark),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('المرفوضة', 'rejected', isDark),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('الملغاة', 'cancelled', isDark),
+                ],
+              ),
             ),
           ),
           Divider(
@@ -401,11 +437,17 @@ class _CategoryRequestsScreenState
       adminNote = item.adminNote;
       status = item.status;
     } else if (item is PermissionRequest) {
-      title = 'طلب إذن خروج / استئذان مؤقت';
+      final compText = item.compensationType == 'unpaid' || item.isDeducted
+          ? 'غير مدفوع'
+          : (item.compensationType == 'paid' ? 'مدفوع الأجر' : '');
+      final excTag = item.isExceptional ? '🌟 إذن استثنائي' : 'طلب إذن خروج / استئذان مؤقت';
+      title = compText.isNotEmpty ? '$excTag ($compText)' : excTag;
       subTitle =
           'التاريخ: ${DateFormat('yyyy/MM/dd').format(item.date)} • الساعات: ${item.hours} س (${item.exitTime} - ${item.returnTime})\nالسبب: ${item.reason}';
-      dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.createdAt);
-      adminNote = item.adminNote;
+      dateStr = DateFormat('yyyy/MM/dd HH:mm').format(item.updatedAt ?? item.createdAt);
+      adminNote = item.status == RequestStatus.cancelled
+          ? (item.cancellationReason?.isNotEmpty == true ? item.cancellationReason : item.adminNote)
+          : item.adminNote;
       status = item.status;
     } else if (item is LoanRequest) {
       title =

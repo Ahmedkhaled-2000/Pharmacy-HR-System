@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -315,8 +316,15 @@ class ApkUpdateDownloadService : Service() {
             (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         val pi = PendingIntent.getActivity(this, 0, launchIntent, pendingFlags)
 
+        val largeLogo = try {
+            BitmapFactory.decodeResource(resources, R.drawable.ic_launcher_foreground)
+        } catch (_: Exception) {
+            null
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_pharma)
+            .apply { if (largeLogo != null) setLargeIcon(largeLogo) }
             .setContentTitle("تحديث بوابة الموظف الذكية")
             .setContentText(text)
             .setOngoing(indeterminate || progress < 100)

@@ -177,7 +177,7 @@ void main() {
     });
 
     test('EmployeeRepository.fetchEmployeeData deduplicates concurrent in-flight calls', () async {
-      final dio = Dio(BaseOptions(baseUrl: 'https://169-58-214-20.sslip.io/api/'));
+      final dio = Dio(BaseOptions(baseUrl: 'https://pharmasystem.net/api/'));
       final countingAdapter = _CountingDioAdapter();
       dio.httpClientAdapter = countingAdapter;
 

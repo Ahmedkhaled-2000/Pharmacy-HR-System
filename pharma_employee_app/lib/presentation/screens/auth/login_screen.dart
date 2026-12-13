@@ -316,7 +316,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                 controller: _codeController,
                                 keyboardType: TextInputType.text,
                                 textInputAction: TextInputAction.next,
-                                autofillHints: const [AutofillHints.username],
+                                enableSuggestions: false,
+                                autocorrect: false,
+                                autofillHints: null,
                                 style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
                                 decoration: InputDecoration(
                                   hintText: 'كود الموظف، هاتف، أو يوزر الصيدلية المباشر',
@@ -353,7 +355,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                 controller: _passwordController,
                                 obscureText: _obscurePassword,
                                 textInputAction: TextInputAction.done,
-                                autofillHints: const [AutofillHints.password],
+                                enableSuggestions: false,
+                                autocorrect: false,
+                                autofillHints: null,
                                 onSubmitted: (_) => _submitLogin(),
                                 style: TextStyle(color: isDark ? Colors.white : const Color(0xFF0F172A)),
                                 decoration: InputDecoration(

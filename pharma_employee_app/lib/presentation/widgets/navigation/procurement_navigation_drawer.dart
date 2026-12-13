@@ -4,6 +4,7 @@ import '../../../main.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/outstock/outstock_workspace_provider.dart';
 import '../../screens/workspace/workspace_selection_screen.dart';
+import '../pharma_brand_mark.dart';
 
 class ProcurementNavigationDrawer extends ConsumerWidget {
   final String activeSection;
@@ -107,22 +108,11 @@ class ProcurementNavigationDrawer extends ConsumerWidget {
               ),
               child: Row(
                 children: [
-                  Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(14),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.1),
-                          blurRadius: 6,
-                        ),
-                      ],
-                    ),
-                    child: const Center(
-                      child: Text('💊', style: TextStyle(fontSize: 24)),
-                    ),
+                  const PharmaBrandMark(
+                    size: 48,
+                    borderRadius: 14,
+                    padding: 5,
+                    showBorder: false,
                   ),
                   const SizedBox(width: 14),
                   Expanded(

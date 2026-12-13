@@ -20,7 +20,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
 
   @override
   Widget build(BuildContext context) {
-    if (!resolveLivePermissions(ref).canViewBylaws) {
+    if (!resolveLivePermissions(ref).canViewPenalties) {
       return const AccessDeniedScaffold(screenTitle: 'سجل الجزاءات والمخالفات');
     }
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -37,6 +37,7 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
     final penalties = PayrollCalculationService.deduplicateAndNormalizePenalties(
       snapshot?.penalties ?? const [],
       financialOnly: false,
+      includeGraceAndWaived: true,
     );
 
     // تصفية الجزاءات حسب دورة الشهر المحددة
@@ -47,7 +48,22 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
             return cycleRange != null && cycleRange.containsDateStr(dateStr);
           }).toList();
 
-    // تصنيف الجزاءات: قرارات إدارية مقابل جزاءات التأخير التلقائية
+    bool isPenaltyGraceOrWaived(Map<String, dynamic> p) {
+      final st = p['status']?.toString().trim().toLowerCase() ?? '';
+      return p['isGraceAllowed'] == true ||
+          p['isWaived'] == true ||
+          p['waived'] == true ||
+          p['isCancelled'] == true ||
+          p['isExempted'] == true ||
+          p['actionType']?.toString().toLowerCase() == 'grace' ||
+          st == 'waived' ||
+          st == 'cancelled' ||
+          st == 'exempted' ||
+          st == 'permission_exempt' ||
+          st == 'approved_permission_exempt';
+    }
+
+    // تصنيف الجزاءات: قرارات إدارية مقابل جزاءات التأخير التلقائية مقابل السماح والإعفاء
     final adminPenalties = cyclePenalties.where((p) {
       final cat = p['categoryType']?.toString().toLowerCase();
       final type = p['type']?.toString().toLowerCase();
@@ -62,15 +78,22 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
       return cat == 'lateness' || type == 'lateness' || id.startsWith('req_late_');
     }).toList();
 
+    final graceAndWaivedPenalties = cyclePenalties.where(isPenaltyGraceOrWaived).toList();
+
     // تصفية السجلات حسب التبويب النشط
     final filteredPenalties = _selectedFilter == 'admin'
         ? adminPenalties
-        : (_selectedFilter == 'lateness' ? latenessPenalties : cyclePenalties);
+        : (_selectedFilter == 'lateness'
+            ? latenessPenalties
+            : (_selectedFilter == 'exempt_grace'
+                ? graceAndWaivedPenalties
+                : cyclePenalties));
 
-    // حساب إجمالي الخصم المالي
+    // حساب إجمالي الخصم المالي الفعلي (دون احتساب حالات السماح الآلي أو الإعفاء الإداري)
     double totalDeductionAmount = 0.0;
     int totalDeductionDays = 0;
     for (final p in cyclePenalties) {
+      if (isPenaltyGraceOrWaived(p)) continue;
       final amount = double.tryParse(p['financialAmount']?.toString() ?? p['penaltyAmount']?.toString() ?? p['amount']?.toString() ?? '0') ?? 0.0;
       final days = int.tryParse(p['deductionDays']?.toString() ?? p['days']?.toString() ?? '0') ?? 0;
       totalDeductionAmount += amount;
@@ -215,7 +238,9 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                   const SizedBox(width: 8),
                   _buildFilterChip('admin', '⚖️ قرارات وجزاءات الإدارة (${adminPenalties.length})'),
                   const SizedBox(width: 8),
-                  _buildFilterChip('lateness', '⏱️ جزاءات وخصومات التأخير (${latenessPenalties.length})'),
+                  _buildFilterChip('lateness', '⏱️ وقائع التأخير (${latenessPenalties.length})'),
+                  const SizedBox(width: 8),
+                  _buildFilterChip('exempt_grace', '🛡️ سماح وإعفاء (${graceAndWaivedPenalties.length})'),
                 ],
               ),
             ),
@@ -492,7 +517,23 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
     final lateMinutes = pen['lateMinutes']?.toString() ?? pen['delayMinutes']?.toString() ?? '';
     final dedMinutes = pen['deductionMinutes']?.toString() ?? '';
 
-    final isFinancial = amount > 0 || days > 0;
+    final isGraceAllowed = pen['isGraceAllowed'] == true ||
+        pen['actionType']?.toString().toLowerCase() == 'grace';
+    final statusLower = status.toLowerCase();
+    final isWaivedPenalty = pen['isWaived'] == true ||
+        pen['waived'] == true ||
+        pen['isCancelled'] == true ||
+        pen['isExempted'] == true ||
+        statusLower == 'waived' ||
+        statusLower == 'cancelled' ||
+        statusLower == 'exempted' ||
+        statusLower == 'permission_exempt' ||
+        statusLower == 'approved_permission_exempt';
+    final isFinancial = !isWaivedPenalty && !isGraceAllowed && (amount > 0 || days > 0);
+    final waiverReason = pen['cancellationReason']?.toString() ??
+        pen['waiveReason']?.toString() ??
+        pen['reason']?.toString() ??
+        '';
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -501,11 +542,15 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
         color: isDark ? AppColors.darkSurface : Colors.white,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: isLateness
-              ? AppColors.warning.withValues(alpha: isDark ? 0.35 : 0.25)
-              : (isFinancial
-                  ? AppColors.danger.withValues(alpha: isDark ? 0.35 : 0.25)
-                  : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0))),
+          color: isWaivedPenalty
+              ? const Color(0xFF10B981).withValues(alpha: 0.4)
+              : isGraceAllowed
+                  ? const Color(0xFF0D9488).withValues(alpha: 0.35)
+                  : isLateness
+                      ? AppColors.warning.withValues(alpha: isDark ? 0.35 : 0.25)
+                      : (isFinancial
+                          ? AppColors.danger.withValues(alpha: isDark ? 0.35 : 0.25)
+                          : (isDark ? AppColors.darkBorder : const Color(0xFFE2E8F0))),
           width: 1.2,
         ),
         boxShadow: isDark
@@ -526,7 +571,13 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                  color: (isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1)))
+                  color: (isWaivedPenalty
+                          ? const Color(0xFF10B981)
+                          : isGraceAllowed
+                              ? const Color(0xFF0D9488)
+                              : (isLateness
+                                  ? AppColors.warning
+                                  : (isFinancial ? AppColors.danger : const Color(0xFF6366F1))))
                       .withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
                 ),
@@ -534,19 +585,37 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      isLateness
-                          ? Icons.timer_outlined
-                          : (isFinancial ? Icons.monetization_on_outlined : Icons.gavel_rounded),
+                      isWaivedPenalty
+                          ? Icons.verified_user_rounded
+                          : isGraceAllowed
+                              ? Icons.check_circle_outline_rounded
+                              : isLateness
+                                  ? Icons.timer_outlined
+                                  : (isFinancial ? Icons.monetization_on_outlined : Icons.gavel_rounded),
                       size: 13,
-                      color: isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1)),
+                      color: isWaivedPenalty
+                          ? const Color(0xFF047857)
+                          : isGraceAllowed
+                              ? const Color(0xFF0F766E)
+                              : (isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1))),
                     ),
                     const SizedBox(width: 4),
                     Text(
-                      isLateness ? 'تأخير دوام ⏱️' : (isFinancial ? 'قرار إداري مالي ⚖️' : 'إنذار وتنبيه ⚠️'),
+                      isWaivedPenalty
+                          ? 'إعفاء إداري / إذن معتمد 🛡️'
+                          : isGraceAllowed
+                              ? 'سماح آلي من النظام ✅'
+                              : (isLateness
+                                  ? 'تأخير دوام ⏱️'
+                                  : (isFinancial ? 'قرار إداري مالي ⚖️' : 'إنذار وتنبيه ⚠️')),
                       style: TextStyle(
                         fontSize: 10.5,
                         fontWeight: FontWeight.bold,
-                        color: isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1)),
+                        color: isWaivedPenalty
+                            ? const Color(0xFF047857)
+                            : isGraceAllowed
+                                ? const Color(0xFF0F766E)
+                                : (isLateness ? AppColors.warning : (isFinancial ? AppColors.danger : const Color(0xFF6366F1))),
                       ),
                     ),
                   ],
@@ -649,7 +718,23 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                         ),
                       ),
                     ),
-                    if (isFinancial)
+                    if (isWaivedPenalty || isGraceAllowed)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFECFDF5),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          isWaivedPenalty ? '0 ج.م (معفى)' : '0 ج.م (سماح)',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF047857),
+                          ),
+                        ),
+                      )
+                    else if (isFinancial)
                       Text(
                         amount > 0 ? '-${amount.toStringAsFixed(2)} ج.م' : '-$days يوم',
                         style: const TextStyle(
@@ -669,6 +754,28 @@ class _EmployeePenaltiesScreenState extends ConsumerState<EmployeePenaltiesScree
                       ),
                   ],
                 ),
+                if (isWaivedPenalty && waiverReason.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'سبب الإعفاء: $waiverReason',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF047857),
+                    ),
+                  ),
+                ],
+                if (isGraceAllowed) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    'تم السماح تلقائياً من النظام ضمن حد مرات السماح الشهرية بدون خصم مالي.',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F766E),
+                    ),
+                  ),
+                ],
                 if (notes.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text(

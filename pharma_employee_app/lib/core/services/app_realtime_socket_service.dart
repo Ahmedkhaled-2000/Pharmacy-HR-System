@@ -69,6 +69,10 @@ class AppRealtimeSocketService {
           'branchId': user.branchId ?? '',
           'role': normalizedRole,
         });
+        _notifyListeners('socket:connected', {
+          'employeeId': user.id,
+          'employeeCode': user.code,
+        });
       });
 
       _socket!.onDisconnect((_) {
@@ -94,6 +98,8 @@ class AppRealtimeSocketService {
         'kiosk:punch',
         'mobile_permissions:updated',
         'permissions:employee_access_updated',
+        'print_bridge:job_status',
+        'print_bridge:status',
       ];
 
       for (final event in events) {

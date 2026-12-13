@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_flutter/hive_flutter.dart';
@@ -30,6 +31,14 @@ import 'presentation/widgets/video_splash_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // توحيد عنوان ولون نافذة التطبيق في مبدل المهام (Android Recents)
+  SystemChrome.setApplicationSwitcherDescription(
+    const ApplicationSwitcherDescription(
+      label: 'بوابة الموظف - إدارة الصيدليات',
+      primaryColor: 0xFF0D9488,
+    ),
+  );
 
   // 🧠 تقنين استهلاك ذاكرة الصور في الذاكرة العشوائية (LRU Memory Cap) لمنع التسريب والـ OOM
   PaintingBinding.instance.imageCache.maximumSize = 100;

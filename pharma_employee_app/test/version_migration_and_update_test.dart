@@ -36,7 +36,7 @@ class _FakeUpdateManifestAdapter implements HttpClientAdapter {
       'latest_version': '1.2.71',
       'latest_version_code': 53,
       'min_supported_code': 40,
-      'download_url': 'https://169-58-214-20.sslip.io/downloads/latest.apk',
+      'download_url': 'https://pharmasystem.net/downloads/latest.apk',
       'sha256_checksum': apkSha256,
       'file_size': apkSize,
       'mandatory_update': false,
@@ -137,7 +137,7 @@ void main() {
       final cachedApkFile = File('${tempDir.path}/update_v53.apk')
         ..writeAsBytesSync(apkBytes);
 
-      final dio = Dio(BaseOptions(baseUrl: 'https://169-58-214-20.sslip.io/api/'));
+      final dio = Dio(BaseOptions(baseUrl: 'https://pharmasystem.net/api/'));
       dio.httpClientAdapter = _FakeUpdateManifestAdapter(
         apkSha256: shaHex,
         apkSize: apkBytes.length,

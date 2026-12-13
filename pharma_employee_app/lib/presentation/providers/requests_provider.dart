@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/services/app_realtime_socket_service.dart';
 import '../../core/services/network_connectivity_service.dart';
 import '../../core/services/offline_sync_engine.dart';
 import '../../core/services/shift_persistence_service.dart';
@@ -54,12 +55,17 @@ class RequestsState {
 
 class RequestsNotifier extends Notifier<RequestsState> {
   EmployeeRepository get _employeeRepo => ref.read(employeeRepositoryProvider);
+  bool _isFetching = false;
+  DateTime? _lastFetchAt;
 
   @override
   RequestsState build() {
     ref.watch(employeeRepositoryProvider);
-    final authState = ref.watch(authProvider);
-    if (!authState.isAuthenticated || authState.user == null) {
+    final authKey = ref.watch(
+      authProvider.select((s) => (s.isAuthenticated, s.user?.id ?? '', s.user?.code ?? '')),
+    );
+    final authState = ref.read(authProvider);
+    if (!authKey.$1 || !authState.isAuthenticated || authState.user == null) {
       return const RequestsState();
     }
 
@@ -96,13 +102,66 @@ class RequestsNotifier extends Notifier<RequestsState> {
     final subNet = NetworkConnectivityService.instance.onConnectivityChanged
         .listen((isOnline) {
           if (isOnline) {
-            loadServerRequests(user.code);
+            forceReloadServerRequests(user.code);
           }
         });
+
+    void onSocketEvent(String eventName, dynamic data) {
+      if (!ref.mounted) return;
+      bool matchesMe(Map m) {
+        final eId = m['employeeId']?.toString().trim() ?? '';
+        final eCode = m['employeeCode']?.toString().trim() ?? '';
+        if (eId.isEmpty && eCode.isEmpty) return true;
+        return eId == user.id || eCode == user.code;
+      }
+
+      if (eventName == 'request:updated' || eventName == 'request:created') {
+        if (data is Map) {
+          final m = Map<String, dynamic>.from(data);
+          final reqObj = m['request'] is Map
+              ? Map<String, dynamic>.from(m['request'] as Map)
+              : m;
+          if (matchesMe(reqObj)) {
+            _patchIncomingRequestIfApplicable(reqObj);
+            forceReloadServerRequests(user.code);
+          }
+        } else {
+          forceReloadServerRequests(user.code);
+        }
+      } else if (eventName == 'entity:changed' && data is Map) {
+        final eType = data['entityType']?.toString() ?? '';
+        if (const {
+          'requests',
+          'permissionRequests',
+          'permissions',
+          'leaveRequests',
+          'loans',
+          'shiftSwaps',
+          'resignationRequests',
+        }.contains(eType)) {
+          final rawData = data['data'];
+          if (rawData is Map) {
+            final dm = Map<String, dynamic>.from(rawData);
+            if (matchesMe(dm)) {
+              _patchIncomingRequestIfApplicable(dm);
+              forceReloadServerRequests(user.code);
+            }
+          } else {
+            forceReloadServerRequests(user.code);
+          }
+        }
+      } else if (eventName == 'requests:batch_saved' ||
+          eventName == 'state:updated') {
+        forceReloadServerRequests(user.code);
+      }
+    }
+
+    AppRealtimeSocketService.instance.addListener(onSocketEvent);
 
     ref.onDispose(() {
       sub.cancel();
       subNet.cancel();
+      AppRealtimeSocketService.instance.removeListener(onSocketEvent);
     });
 
     Future.microtask(() => loadServerRequests(user.code));
@@ -110,15 +169,59 @@ class RequestsNotifier extends Notifier<RequestsState> {
     return initialState;
   }
 
+  void _patchIncomingRequestIfApplicable(Map<String, dynamic> raw) {
+    final id = raw['id']?.toString() ?? '';
+    if (id.isEmpty) return;
+    final type = (raw['type'] ?? raw['requestType'] ?? '').toString().toLowerCase();
+    final isPerm = type == 'permission' ||
+        type.contains('perm') ||
+        raw.containsKey('permType') ||
+        id.startsWith('perm_');
+    if (isPerm) {
+      try {
+        final parsed = PermissionRequest.fromJson({
+          ...raw,
+          'reason': raw['reason'] ?? raw['details'] ?? '',
+          'adminNote': raw['rejectionReason'] ?? raw['adminNotes'] ?? raw['adminNote'] ?? raw['comment'],
+        });
+        final idx = state.permissions.indexWhere((p) => p.id == id);
+        if (idx >= 0) {
+          final updated = [...state.permissions];
+          updated[idx] = parsed;
+          state = state.copyWith(permissions: updated);
+        } else {
+          state = state.copyWith(permissions: [parsed, ...state.permissions]);
+        }
+      } catch (_) {}
+    }
+  }
+
   void clearState() {
+    _isFetching = false;
+    _lastFetchAt = null;
     state = const RequestsState();
   }
 
   Future<void> loadServerRequests([String? employeeCode]) async {
+    await _loadServerRequestsInternal(employeeCode, false);
+  }
+
+  Future<void> forceReloadServerRequests([String? employeeCode]) async {
+    await _loadServerRequestsInternal(employeeCode, true);
+  }
+
+  Future<void> _loadServerRequestsInternal([String? employeeCode, bool force = false]) async {
     final code = (employeeCode != null && employeeCode.trim().isNotEmpty)
         ? employeeCode.trim()
         : (ref.read(authProvider).user?.code ?? '');
     if (code.isEmpty) return;
+    if (_isFetching) return;
+    if (!force &&
+        _lastFetchAt != null &&
+        DateTime.now().difference(_lastFetchAt!) < const Duration(seconds: 12)) {
+      return;
+    }
+    _isFetching = true;
 
     if (state.leaves.isEmpty &&
         state.permissions.isEmpty &&
@@ -130,6 +233,7 @@ class RequestsNotifier extends Notifier<RequestsState> {
       final snapshot = await _employeeRepo.fetchEmployeeData(
         employeeCode: code,
       );
+      _lastFetchAt = DateTime.now();
       if (!ref.mounted) return;
       state = state.copyWith(
         leaves: snapshot.leaves,
@@ -143,6 +247,8 @@ class RequestsNotifier extends Notifier<RequestsState> {
     } catch (_) {
       if (!ref.mounted) return;
       state = state.copyWith(isLoading: false);
+    } finally {
+      _isFetching = false;
     }
   }
 

@@ -2485,8 +2485,9 @@ class _NewCustomerOrderSheetState extends ConsumerState<NewCustomerOrderSheet> {
                               );
 
                           if (order != null && mounted) {
+                            final messenger = ScaffoldMessenger.maybeOf(context);
                             Navigator.of(context).pop();
-                            ScaffoldMessenger.of(context).showSnackBar(
+                            messenger?.showSnackBar(
                               SnackBar(
                                 content: Text(
                                   widget.orderToEdit != null
@@ -2502,6 +2503,7 @@ class _NewCustomerOrderSheetState extends ConsumerState<NewCustomerOrderSheet> {
                                   order: order,
                                   pharmacyName:
                                       user?.branchName ?? 'صيدليات مداواة',
+                                  messenger: messenger,
                                 );
                           }
                         },

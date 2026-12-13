@@ -44,7 +44,7 @@ class AppUpdateManifest {
       latestVersion:
           map['latest_version']?.toString() ??
           map['latestVersion']?.toString() ??
-          '1.2.85',
+          '1.2.88',
       latestVersionCode:
           int.tryParse(
             (map['latest_version_code'] ?? map['versionCode'] ?? '0')
@@ -146,9 +146,9 @@ class AppUpdateService {
     ),
   );
 
-  // الإصدار الحالي للتطبيق المحمول الموحد (v1.2.85 Build 68)
-  static const int currentVersionCode = 68;
-  static const String currentVersionName = '1.2.85';
+  // الإصدار الحالي للتطبيق المحمول الموحد (v1.2.89 Build 72)
+  static const int currentVersionCode = 72;
+  static const String currentVersionName = '1.2.89';
 
   AppUpdateManifest? _lastManifest;
   AppUpdateManifest? get lastManifest => _lastManifest;

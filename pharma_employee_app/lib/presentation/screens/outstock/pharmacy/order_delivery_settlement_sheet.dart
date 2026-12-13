@@ -320,8 +320,9 @@ class _OrderDeliverySettlementSheetState
                           if (mounted) {
                             setState(() => _isDelivering = false);
                             if (success) {
+                              final messenger = ScaffoldMessenger.maybeOf(context);
                               Navigator.of(context).pop();
-                              ScaffoldMessenger.of(context).showSnackBar(
+                              messenger?.showSnackBar(
                                 const SnackBar(content: Text('✅ تم تسليم الأصناف وتسوية الحساب بنجاح')),
                               );
 
@@ -330,6 +331,7 @@ class _OrderDeliverySettlementSheetState
                               ThermalBluetoothPrintService.instance.printDualOrderReceipt(
                                 order: widget.order,
                                 pharmacyName: currentUser?.branchName ?? 'صيدليات مداواة',
+                                messenger: messenger,
                               );
                             }
                           }

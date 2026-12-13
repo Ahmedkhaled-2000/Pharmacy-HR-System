@@ -4,6 +4,8 @@ import '../../data/models/permission_model.dart';
 
 class BentoActionGrid extends StatelessWidget {
   final PermissionModel permissions;
+  final String displayMode;
+  final Map<String, String> screenBlockModes;
   final VoidCallback? onApplyLeave;
   final VoidCallback? onApplySwap;
   final VoidCallback? onApplyLoan;
@@ -14,6 +16,8 @@ class BentoActionGrid extends StatelessWidget {
   const BentoActionGrid({
     super.key,
     required this.permissions,
+    this.displayMode = 'hidden',
+    this.screenBlockModes = const {},
     this.onApplyLeave,
     this.onApplySwap,
     this.onApplyLoan,
@@ -22,65 +26,95 @@ class BentoActionGrid extends StatelessWidget {
     this.onViewBylaws,
   });
 
+  bool _isLockedVisible(String permKey) {
+    final m = screenBlockModes[permKey]?.trim().toLowerCase();
+    if (m == 'locked') return true;
+    if (m == 'stealth' || m == 'hidden') return false;
+    return displayMode == 'locked';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final visibleCards = <Widget>[
-      if (permissions.canApplyLeave)
+    final visibleCards = <Widget>[];
+
+    void addCard({
+      required bool allowed,
+      required String permKey,
+      required String title,
+      required String subtitle,
+      required IconData icon,
+      required Color color,
+      required VoidCallback? onTap,
+    }) {
+      if (!allowed && !_isLockedVisible(permKey)) return;
+      visibleCards.add(
         _buildBentoCard(
           context,
-          title: 'طلب إجازة',
-          subtitle: 'سنوية / مرضية',
-          icon: Icons.beach_access,
-          color: AppColors.primary,
-          onTap: onApplyLeave,
+          title: title,
+          subtitle: allowed ? subtitle : 'مقيد من الإدارة 🔒',
+          icon: icon,
+          color: color,
+          isLocked: !allowed,
+          onTap: onTap,
         ),
-      if (permissions.canApplySwap)
-        _buildBentoCard(
-          context,
-          title: 'تبديل شيفت',
-          subtitle: 'مع زملاء الفرع',
-          icon: Icons.swap_horiz,
-          color: AppColors.accentCyan,
-          onTap: onApplySwap,
-        ),
-      if (permissions.canApplyLoan)
-        _buildBentoCard(
-          context,
-          title: 'سلفة / علاج',
-          subtitle: 'نقدية أو علاج آجل',
-          icon: Icons.account_balance_wallet,
-          color: AppColors.eveningShift,
-          onTap: onApplyLoan,
-        ),
-      if (permissions.canViewSalary)
-        _buildBentoCard(
-          context,
-          title: 'مفردات الراتب',
-          subtitle: 'كشف المستحقات',
-          icon: Icons.receipt_long,
-          color: AppColors.morningShift,
-          onTap: onViewSalary,
-        ),
-      if (permissions.canManualShift)
-        _buildBentoCard(
-          context,
-          title: 'بصمة منسية',
-          subtitle: 'توثيق يدوي',
-          icon: Icons.history_toggle_off,
-          color: AppColors.warning,
-          onTap: onMissedPunch,
-        ),
-      if (permissions.canViewBylaws)
-        _buildBentoCard(
-          context,
-          title: 'لائحة العمل',
-          subtitle: 'الجزاءات والسياسات',
-          icon: Icons.gavel,
-          color: AppColors.dayOff,
-          onTap: onViewBylaws,
-        ),
-    ];
+      );
+    }
+
+    addCard(
+      allowed: permissions.canApplyLeave,
+      permKey: 'canApplyLeave',
+      title: 'طلب إجازة',
+      subtitle: 'سنوية / مرضية',
+      icon: Icons.beach_access,
+      color: AppColors.primary,
+      onTap: onApplyLeave,
+    );
+    addCard(
+      allowed: permissions.canApplySwap,
+      permKey: 'canApplySwap',
+      title: 'تبديل شيفت',
+      subtitle: 'مع زملاء الفرع',
+      icon: Icons.swap_horiz,
+      color: AppColors.accentCyan,
+      onTap: onApplySwap,
+    );
+    addCard(
+      allowed: permissions.canApplyLoan,
+      permKey: 'canApplyLoan',
+      title: 'سلفة / علاج',
+      subtitle: 'نقدية أو علاج آجل',
+      icon: Icons.account_balance_wallet,
+      color: AppColors.eveningShift,
+      onTap: onApplyLoan,
+    );
+    addCard(
+      allowed: permissions.canViewSalary,
+      permKey: 'canViewSalary',
+      title: 'مفردات الراتب',
+      subtitle: 'كشف المستحقات',
+      icon: Icons.receipt_long,
+      color: AppColors.morningShift,
+      onTap: onViewSalary,
+    );
+    addCard(
+      allowed: permissions.canManualShift,
+      permKey: 'canManualShift',
+      title: 'بصمة منسية',
+      subtitle: 'توثيق يدوي',
+      icon: Icons.history_toggle_off,
+      color: AppColors.warning,
+      onTap: onMissedPunch,
+    );
+    addCard(
+      allowed: permissions.canViewBylaws,
+      permKey: 'canViewBylaws',
+      title: 'لائحة العمل',
+      subtitle: 'الجزاءات والسياسات',
+      icon: Icons.gavel,
+      color: AppColors.dayOff,
+      onTap: onViewBylaws,
+    );
 
     if (visibleCards.isEmpty) return const SizedBox.shrink();
 
@@ -117,9 +151,11 @@ class BentoActionGrid extends StatelessWidget {
     required String subtitle,
     required IconData icon,
     required Color color,
+    bool isLocked = false,
     VoidCallback? onTap,
   }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final effectiveColor = isLocked ? const Color(0xFF94A3B8) : color;
 
     return Material(
       color: Colors.transparent,
@@ -129,11 +165,11 @@ class BentoActionGrid extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: isDark ? color.withValues(alpha: 0.1) : Colors.white,
+            color: isDark ? effectiveColor.withValues(alpha: 0.1) : Colors.white,
             borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: isDark
-                  ? color.withValues(alpha: 0.28)
+                  ? effectiveColor.withValues(alpha: 0.28)
                   : const Color(0xFFE2E8F0),
               width: 1.2,
             ),
@@ -157,17 +193,19 @@ class BentoActionGrid extends StatelessWidget {
                   Container(
                     padding: const EdgeInsets.all(6),
                     decoration: BoxDecoration(
-                      color: color.withValues(alpha: isDark ? 0.2 : 0.12),
+                      color: effectiveColor.withValues(alpha: isDark ? 0.2 : 0.12),
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    child: Icon(icon, color: color, size: 18),
+                    child: Icon(icon, color: effectiveColor, size: 18),
                   ),
                   Icon(
-                    Icons.arrow_forward_ios,
-                    size: 11,
-                    color: isDark
-                        ? color.withValues(alpha: 0.6)
-                        : const Color(0xFF94A3B8),
+                    isLocked ? Icons.lock_rounded : Icons.arrow_forward_ios,
+                    size: isLocked ? 14 : 11,
+                    color: isLocked
+                        ? const Color(0xFFEF4444)
+                        : (isDark
+                            ? effectiveColor.withValues(alpha: 0.6)
+                            : const Color(0xFF94A3B8)),
                   ),
                 ],
               ),

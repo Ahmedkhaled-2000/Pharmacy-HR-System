@@ -190,7 +190,11 @@ void main() {
         canManualShift: false,
         canApplyResignation: false,
         canViewBylaws: false,
+        canViewPenalties: false,
+        canViewEvaluations: false,
         canViewProfile: false,
+        canViewSettings: false,
+        canAccessRequestsHub: false,
       ),
     );
 
@@ -370,7 +374,8 @@ void main() {
           ),
         ),
       );
-      expect(find.textContaining('مقيد من الإدارة العليا'), findsOneWidget);
+      expect(find.textContaining('تسجيل الحضور عبر الهاتف مقيد من الإدارة العليا'), findsOneWidget);
+      expect(find.textContaining('كشك البصمة ببصمة الوجه مقيد من الإدارة العليا'), findsOneWidget);
     });
 
     testWidgets('EmployeePenaltiesScreen renders AccessDeniedScaffold when canViewBylaws is false', (tester) async {

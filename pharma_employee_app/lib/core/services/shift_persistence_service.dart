@@ -285,13 +285,48 @@ class ShiftPersistenceService {
     return getCachedEmployeeSnapshotSync(employeeCode);
   }
 
-  /// 🧹 مسح كاش الجلسة المشتركة فوراً عند تسجيل الخروج مع الحفاظ على بيانات ربط الصيدلية
+  static const String _explicitLogoutKey = 'session_explicitly_logged_out';
+
+  Future<void> setExplicitlyLoggedOut(bool loggedOut) async {
+    await initialize();
+    try {
+      await _cacheBox?.put(_explicitLogoutKey, loggedOut ? 'true' : 'false');
+      await _cacheBox?.flush();
+    } catch (e) {
+      debugPrint('⚠️ [ShiftPersistenceService] تعذر تحديث حالة الخروج: $e');
+    }
+  }
+
+  bool isExplicitlyLoggedOutSync() {
+    try {
+      return _cacheBox?.get(_explicitLogoutKey) == 'true';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isExplicitlyLoggedOut() async {
+    await initialize();
+    return isExplicitlyLoggedOutSync();
+  }
+
+  /// 🧹 مسح كاش الجلسة المشتركة بالكامل عند تسجيل الخروج الصريح مع الحفاظ على بيانات ربط الصيدلية
   Future<void> clearSessionCacheOnLogout() async {
     await initialize();
     try {
+      await _cacheBox?.put(_explicitLogoutKey, 'true');
       await _shiftBox?.delete('current_active_shift');
-      await _cacheBox?.delete('snapshot_last_active');
-      debugPrint('🧹 [ShiftPersistenceService] تم تطهير كاش الجلسة النشطة عند تسجيل الخروج.');
+      if (_cacheBox != null) {
+        final snapshotKeys = _cacheBox!.keys
+            .where((k) => k.toString().startsWith('snapshot_'))
+            .toList();
+        if (snapshotKeys.isNotEmpty) {
+          await _cacheBox!.deleteAll(snapshotKeys);
+        }
+      }
+      await _shiftBox?.flush();
+      await _cacheBox?.flush();
+      debugPrint('🧹 [ShiftPersistenceService] تم تطهير كاش الجلسة النشطة بالكامل وتفعيل قفل الخروج الصريح.');
     } catch (e) {
       debugPrint('⚠️ [ShiftPersistenceService] تعذر مسح كاش الجلسة عند الخروج: $e');
     }

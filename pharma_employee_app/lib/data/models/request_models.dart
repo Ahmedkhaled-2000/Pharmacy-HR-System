@@ -133,9 +133,15 @@ class PermissionRequest {
   final bool isDeducted;
   final bool isExceptional;
   final String? permType;
+  final String? compensationType;
   final String reason;
   final RequestStatus status;
   final String? adminNote;
+  final String? cancellationReason;
+  final String? cancellationMode;
+  final int decisionRevision;
+  final DateTime? updatedAt;
+  final DateTime? cancelledAt;
   final DateTime createdAt;
 
   const PermissionRequest({
@@ -150,9 +156,15 @@ class PermissionRequest {
     this.isDeducted = false,
     this.isExceptional = false,
     this.permType,
+    this.compensationType,
     required this.reason,
     this.status = RequestStatus.pending,
     this.adminNote,
+    this.cancellationReason,
+    this.cancellationMode,
+    this.decisionRevision = 0,
+    this.updatedAt,
+    this.cancelledAt,
     required this.createdAt,
   });
 
@@ -165,6 +177,7 @@ class PermissionRequest {
       'branchName': branchName,
       'type': 'permission',
       if (permType != null) 'permType': permType,
+      if (compensationType != null) 'compensationType': compensationType,
       'date': cleanDate,
       'exitTime': exitTime,
       'returnTime': returnTime,
@@ -176,13 +189,18 @@ class PermissionRequest {
       'reason': reason,
       'status': status.name,
       'adminNote': adminNote,
+      if (cancellationReason != null) 'cancellationReason': cancellationReason,
+      if (cancellationMode != null) 'cancellationMode': cancellationMode,
+      if (decisionRevision > 0) 'decisionRevision': decisionRevision,
+      if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
+      if (cancelledAt != null) 'cancelledAt': cancelledAt!.toIso8601String(),
       'createdAt': createdAt.toIso8601String(),
     };
   }
 
   factory PermissionRequest.fromJson(Map<String, dynamic> json) =>
       PermissionRequest(
-        id: json['id'] as String,
+        id: json['id'] as String? ?? '',
         employeeId: json['employeeId'] as String? ?? '',
         branchId: json['branchId'] as String?,
         branchName: json['branchName'] as String?,
@@ -193,12 +211,20 @@ class PermissionRequest {
         isDeducted: json['isDeducted'] as bool? ?? false,
         isExceptional: json['isExceptional'] as bool? ?? false,
         permType: json['permType']?.toString(),
+        compensationType: json['compensationType']?.toString(),
         reason: json['reason'] as String? ?? '',
-        status: RequestStatus.values.firstWhere(
-          (e) => e.name == json['status'],
-          orElse: () => RequestStatus.pending,
-        ),
+        status: (json['isCancelled'] == true || json['status'] == 'cancelled' || json['status'] == 'waived')
+            ? RequestStatus.cancelled
+            : RequestStatus.values.firstWhere(
+                (e) => e.name == json['status'],
+                orElse: () => RequestStatus.pending,
+              ),
         adminNote: json['adminNote'] as String?,
+        cancellationReason: json['cancellationReason']?.toString(),
+        cancellationMode: json['cancellationMode']?.toString(),
+        decisionRevision: (json['decisionRevision'] as num?)?.toInt() ?? 0,
+        updatedAt: DateTime.tryParse((json['decisionUpdatedAt'] ?? json['updatedAt'] ?? '').toString()),
+        cancelledAt: DateTime.tryParse((json['cancelledAt'] ?? '').toString()),
         createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ?? DateTime.now(),
       );
 }
@@ -218,6 +244,8 @@ class LoanRequest {
   final String? branchName;
   final double amount;
   final LoanType loanType;
+  final String rawType; // 'loan' | 'meds'
+  final bool isInstallment;
   final int installmentsCount;
   final double monthlyDeduction;
   final double paidAmount;
@@ -226,6 +254,9 @@ class LoanRequest {
   final String reason;
   final RequestStatus status;
   final String? adminNote;
+  final bool isPaid;
+  final List<Map<String, dynamic>> paymentsHistory;
+  final List<Map<String, dynamic>> deferralsLog;
   final DateTime createdAt;
 
   const LoanRequest({
@@ -235,6 +266,8 @@ class LoanRequest {
     this.branchName,
     required this.amount,
     required this.loanType,
+    this.rawType = 'loan',
+    bool? isInstallment,
     required this.installmentsCount,
     required this.monthlyDeduction,
     this.paidAmount = 0.0,
@@ -243,33 +276,63 @@ class LoanRequest {
     required this.reason,
     this.status = RequestStatus.pending,
     this.adminNote,
+    this.isPaid = false,
+    this.paymentsHistory = const [],
+    this.deferralsLog = const [],
     required this.createdAt,
-  }) : remainingAmount = remainingAmount ?? (amount - paidAmount);
+  }) : remainingAmount = remainingAmount ?? (amount - paidAmount),
+       isInstallment = isInstallment ?? (installmentsCount > 1);
 
   Map<String, dynamic> toJson() => {
     'id': id,
     'employeeId': employeeId,
     'branchId': branchId,
     'branchName': branchName,
-    'type': loanType == LoanType.medicine ? 'meds' : 'loan',
+    'type': loanType == LoanType.medicine ? 'meds' : (rawType.isNotEmpty ? rawType : 'loan'),
     'date': createdAt.toIso8601String().split('T')[0],
     'amount': amount,
-    'loanType': loanType.name,
+    'totalAmount': amount,
+    'loanType': isInstallment ? 'installment' : 'monthly',
+    'isMedicine': loanType == LoanType.medicine,
+    'isInstallment': isInstallment,
     'installmentsCount': installmentsCount,
+    'monthsCount': installmentsCount,
     'monthlyDeduction': monthlyDeduction,
     'paidAmount': paidAmount,
     'remainingAmount': remainingAmount,
     'startMonth': startMonth,
+    'dueMonth': startMonth,
     'reason': reason,
+    'notes': reason,
     'status': status.name,
+    'isPaid': isPaid,
+    if (paymentsHistory.isNotEmpty) 'paymentsHistory': paymentsHistory,
+    if (deferralsLog.isNotEmpty) 'deferralsLog': deferralsLog,
     'adminNote': adminNote,
     'createdAt': createdAt.toIso8601String(),
   };
 
   factory LoanRequest.fromJson(Map<String, dynamic> json) {
-    final amt = (json['amount'] as num?)?.toDouble() ?? 0.0;
+    final amt = (json['amount'] as num?)?.toDouble() ??
+        (json['totalAmount'] as num?)?.toDouble() ??
+        0.0;
     final paid = (json['paidAmount'] as num?)?.toDouble() ?? 0.0;
     final rem = (json['remainingAmount'] as num?)?.toDouble() ?? (amt - paid);
+    final months = (json['monthsCount'] as num?)?.toInt() ??
+        (json['installmentsCount'] as num?)?.toInt() ??
+        1;
+    final rawType = (json['type'] ?? json['requestType'] ?? 'loan').toString().toLowerCase();
+    final rawLt = (json['loanType'] ?? '').toString().toLowerCase();
+    final isMed = json['isMedicine'] == true ||
+        rawType == 'meds' ||
+        rawType == 'credit_medicine' ||
+        rawType == 'medication' ||
+        rawLt == 'medicine' ||
+        rawLt == 'meds';
+    final isInst = json['isInstallment'] == true ||
+        rawLt == 'installment' ||
+        rawLt == 'installments' ||
+        months > 1;
 
     return LoanRequest(
       id: json['id'] as String? ?? '',
@@ -277,21 +340,33 @@ class LoanRequest {
       branchId: json['branchId'] as String?,
       branchName: json['branchName'] as String?,
       amount: amt,
-      loanType: LoanType.values.firstWhere(
-        (e) => e.name == json['loanType'],
-        orElse: () => LoanType.cash,
-      ),
-      installmentsCount: (json['installmentsCount'] as num?)?.toInt() ?? 1,
+      loanType: isMed ? LoanType.medicine : LoanType.cash,
+      rawType: isMed ? 'meds' : 'loan',
+      isInstallment: isInst,
+      installmentsCount: months,
       monthlyDeduction: (json['monthlyDeduction'] as num?)?.toDouble() ?? amt,
       paidAmount: paid,
       remainingAmount: rem,
-      startMonth: json['startMonth'] as String?,
-      reason: json['reason'] as String? ?? '',
+      startMonth: (json['dueMonth'] ?? json['firstInstallmentMonth'] ?? json['startMonth']) as String?,
+      reason: (json['reason'] ?? json['notes'] ?? '') as String,
       status: RequestStatus.values.firstWhere(
         (e) => e.name == json['status'],
         orElse: () => RequestStatus.pending,
       ),
       adminNote: json['adminNote'] as String?,
+      isPaid: json['isPaid'] == true || json['status']?.toString().toLowerCase() == 'paid',
+      paymentsHistory: (json['paymentsHistory'] is List)
+          ? (json['paymentsHistory'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : const [],
+      deferralsLog: (json['deferralsLog'] is List)
+          ? (json['deferralsLog'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : const [],
       createdAt: json['createdAt'] != null
           ? DateTime.tryParse(json['createdAt'].toString()) ?? DateTime.now()
           : DateTime.now(),

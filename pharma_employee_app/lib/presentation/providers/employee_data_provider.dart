@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/services/app_realtime_socket_service.dart';
 import '../../core/services/network_connectivity_service.dart';
 import '../../core/services/offline_sync_engine.dart';
 import '../../core/services/shift_persistence_service.dart';
+import '../../data/models/permission_model.dart';
 import '../../data/repositories/employee_repository.dart';
 import 'auth_provider.dart';
 
@@ -32,15 +35,21 @@ class EmployeeDataState {
 
 class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
   EmployeeRepository get _repo => ref.read(employeeRepositoryProvider);
+  bool _isFetching = false;
+  DateTime? _lastFetchAt;
+  Timer? _timedGrantExpiryTimer;
 
   @override
   EmployeeDataState build() {
     ref.watch(employeeRepositoryProvider);
-    final authState = ref.watch(authProvider);
+    final authKey = ref.watch(
+      authProvider.select((s) => (s.isAuthenticated, s.user?.id ?? '', s.user?.code ?? '')),
+    );
+    final authState = ref.read(authProvider);
 
     EmployeeDataSnapshot? initialSnapshot;
 
-    if (authState.isAuthenticated && authState.user != null) {
+    if (authKey.$1 && authState.isAuthenticated && authState.user != null) {
       final user = authState.user!;
       // 🚀 1. استرجاع فوري لحظي متزامن (0ms Synchronous Hydration) من الكاش المشفر
       final cachedMap = ShiftPersistenceService.instance.getCachedEmployeeSnapshotSync(user.code);
@@ -95,25 +104,113 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
       }
     });
 
-    // ⚡ الاستماع لتحديثات سياسة الأذونات والحالة الفورية من السيرفر
+    // ⚡ الاستماع اللحظي الفوري لكافة تحديثات الصلاحيات وحالة المنظومة من السيرفر (< 1ms)
     void onSocketEvent(String eventName, dynamic data) {
       if (eventName == 'permission_policy:updated' && data is Map) {
         updatePermissionPolicyInstant(Map<String, dynamic>.from(data));
+      } else if (eventName == 'mobile_permissions:updated') {
+        if (data is Map &&
+            (data.containsKey('global') ||
+                data.containsKey('branches') ||
+                data.containsKey('employees') ||
+                data.containsKey('displayMode'))) {
+          updateMobilePermissionsInstant(Map<String, dynamic>.from(data));
+        } else {
+          unawaited(syncAuthoritativePermissionsOnly());
+        }
+      } else if (eventName == 'permissions:employee_access_updated' ||
+          eventName == 'socket:connected') {
+        unawaited(syncAuthoritativePermissionsOnly());
+      } else if (eventName == 'entity:changed' && data is Map) {
+        if (data['entityType'] == 'orgSettings' && data['data'] is Map) {
+          final orgMap = Map<String, dynamic>.from(data['data'] as Map);
+          if (orgMap['mobileAppPermissions'] is Map) {
+            updateMobilePermissionsInstant(
+              Map<String, dynamic>.from(orgMap['mobileAppPermissions'] as Map),
+            );
+          }
+          if (orgMap['permissionPolicy'] is Map) {
+            updatePermissionPolicyInstant(
+              Map<String, dynamic>.from(orgMap['permissionPolicy'] as Map),
+            );
+          }
+        } else if (const {
+          'requests',
+          'permissionRequests',
+          'permissions',
+          'employees',
+          'loans',
+          'leaveRequests',
+          'adjustments',
+        }.contains(data['entityType']?.toString())) {
+          final rawData = data['data'];
+          final curUser = state.snapshot?.user;
+          if (rawData is Map && curUser != null) {
+            final eId = rawData['employeeId']?.toString().trim() ?? rawData['id']?.toString().trim() ?? '';
+            final eCode = rawData['employeeCode']?.toString().trim() ?? rawData['code']?.toString().trim() ?? '';
+            if (eId.isEmpty || eId == curUser.id || eCode == curUser.code) {
+              unawaited(refresh(force: true));
+            }
+          } else {
+            unawaited(refresh(force: true));
+          }
+        }
+      } else if (eventName == 'request:updated' || eventName == 'requests:batch_saved') {
+        final curUser = state.snapshot?.user;
+        if (data is Map && curUser != null) {
+          final reqObj = data['request'] is Map ? (data['request'] as Map) : data;
+          final eId = reqObj['employeeId']?.toString().trim() ?? '';
+          final eCode = reqObj['employeeCode']?.toString().trim() ?? '';
+          if (eId.isEmpty || eId == curUser.id || eCode == curUser.code) {
+            unawaited(refresh(force: true));
+          }
+        } else {
+          unawaited(refresh(force: true));
+        }
       } else if (eventName == 'state:updated') {
         if (data is Map && data['value'] is Map) {
           final valMap = data['value'] as Map;
-          final rawPol = valMap['permissionPolicy'] ?? (valMap['orgSettings'] is Map ? (valMap['orgSettings'] as Map)['permissionPolicy'] : null);
+          final orgMap = valMap['orgSettings'] is Map ? (valMap['orgSettings'] as Map) : null;
+          final rawPol = valMap['permissionPolicy'] ?? orgMap?['permissionPolicy'];
           if (rawPol is Map) {
             updatePermissionPolicyInstant(Map<String, dynamic>.from(rawPol));
+          }
+          final rawMob = orgMap?['mobileAppPermissions'];
+          if (rawMob is Map) {
+            updateMobilePermissionsInstant(Map<String, dynamic>.from(rawMob));
           }
         }
       }
     }
     AppRealtimeSocketService.instance.addListener(onSocketEvent);
 
+    _timedGrantExpiryTimer?.cancel();
+    _timedGrantExpiryTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      final snap = state.snapshot;
+      if (snap == null || snap.user.activeTimedGrants.isEmpty) return;
+      final nowDt = DateTime.now();
+      bool hasExpired = false;
+      for (final g in snap.user.activeTimedGrants) {
+        if (g['permanent'] == true || g['expiresAt'] == null) continue;
+        final expDt = DateTime.tryParse(g['expiresAt'].toString());
+        if (expDt != null && !expDt.isAfter(nowDt)) {
+          hasExpired = true;
+          break;
+        }
+      }
+      if (!hasExpired) return;
+      final mobCfg = snap.orgSettings['mobileAppPermissions'] is Map
+          ? Map<String, dynamic>.from(snap.orgSettings['mobileAppPermissions'] as Map)
+          : <String, dynamic>{};
+      updateMobilePermissionsInstant(mobCfg);
+      unawaited(syncAuthoritativePermissionsOnly());
+    });
+
     ref.onDispose(() {
       subSync.cancel();
       subNet.cancel();
+      _timedGrantExpiryTimer?.cancel();
+      _timedGrantExpiryTimer = null;
       AppRealtimeSocketService.instance.removeListener(onSocketEvent);
     });
 
@@ -121,16 +218,32 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
   }
 
   Future<void> loadData(String code) async {
+    await _loadDataInternal(code, force: false);
+  }
+
+  Future<void> _loadDataInternal(String code, {bool force = false}) async {
+    if (_isFetching) return;
+    if (!force &&
+        state.snapshot != null &&
+        _lastFetchAt != null &&
+        DateTime.now().difference(_lastFetchAt!) < const Duration(seconds: 12)) {
+      return;
+    }
+    _isFetching = true;
     // استراتيجية Stale-While-Revalidate: الحفاظ على البيانات السابقة وتحديثها بالخلفية بسلاسة
     if (state.snapshot == null) {
       state = state.copyWith(isLoading: true, error: null);
     }
     try {
       final snap = await _repo.fetchEmployeeData(employeeCode: code);
+      _lastFetchAt = DateTime.now();
       state = state.copyWith(
         snapshot: snap,
         isLoading: false,
       );
+      if (snap.user.id.isNotEmpty) {
+        ref.read(authProvider.notifier).updateUser(snap.user);
+      }
     } catch (e) {
       // 🛡️ صمام أمان فائق: إذا تعذر جلب البيانات وكان الـ snapshot فارغاً، نبني كائناً احتياطياً فورياً من بيانات الموظف الموثقة محلياً
       if (state.snapshot == null) {
@@ -160,13 +273,15 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
         isLoading: false,
         error: e.toString().replaceAll('Exception: ', ''),
       );
+    } finally {
+      _isFetching = false;
     }
   }
 
-  Future<void> refresh() async {
+  Future<void> refresh({bool force = false}) async {
     final user = ref.read(authProvider).user;
     if (user != null) {
-      await loadData(user.code);
+      await _loadDataInternal(user.code, force: force);
     }
   }
 
@@ -182,17 +297,80 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
     ShiftPersistenceService.instance.updateCachedOrgSettingsSync(code, currentOrg);
   }
 
-  /// ⚡ تحديث فوري لحظي (0ms Instant Live Update) لصلاحيات شاشات الموبايل بدون أي انتظار شبكي
+  /// ⚡ تحديث فوري لحظي (0ms Instant Live Update) لصلاحيات شاشات الموبايل + إعادة حساب PermissionModel وتحديث الجلسة
   void updateMobilePermissionsInstant(Map<String, dynamic> mobilePermissions) {
     if (state.snapshot == null) return;
-    final currentOrg = Map<String, dynamic>.from(state.snapshot!.orgSettings);
+    final currentSnap = state.snapshot!;
+    final currentOrg = Map<String, dynamic>.from(currentSnap.orgSettings);
     currentOrg['mobileAppPermissions'] = mobilePermissions;
-    final updatedSnap = state.snapshot!.copyWith(orgSettings: currentOrg);
+
+    final currentUser = currentSnap.user;
+    final resolvedMode =
+        mobilePermissions['displayMode']?.toString() ??
+        currentUser.mobileDisplayMode;
+    final empMapForResolve = {
+      ...currentUser.toMap(),
+      'isSuperAdmin': currentUser.isSuperAdmin,
+      'isOwner': currentUser.isOwner,
+    };
+    final updatedPermissions = PermissionModel.resolveHierarchical(
+      empJson: empMapForResolve,
+      orgSettings: currentOrg,
+    );
+    final updatedBlockModes = PermissionModel.resolveScreenBlockModes(
+      empJson: empMapForResolve,
+      orgSettings: currentOrg,
+    );
+    final updatedGrants = PermissionModel.extractActiveTimedGrants(
+      empJson: empMapForResolve,
+      orgSettings: currentOrg,
+    );
+    final updatedUser = currentUser.copyWith(
+      permissions: updatedPermissions,
+      mobileDisplayMode: resolvedMode,
+      screenBlockModes: updatedBlockModes,
+      activeTimedGrants: updatedGrants,
+    );
+
+    final updatedSnap = currentSnap.copyWith(
+      user: updatedUser,
+      orgSettings: currentOrg,
+    );
     state = state.copyWith(snapshot: updatedSnap);
 
-    // حفظ فوري في صندوق Hive المشفر
-    final code = state.snapshot!.user.code;
-    ShiftPersistenceService.instance.updateCachedOrgSettingsSync(code, currentOrg);
+    // مزامنة الجلسة الحية فوراً لضمان انعكاس التعديل في كل الشاشات دون إعادة تشغيل
+    ref.read(authProvider.notifier).updateUser(updatedUser);
+
+    // حفظ غير حاجز في صندوق Hive المشفر
+    final code = updatedUser.code;
+    unawaited(Future.microtask(() {
+      ShiftPersistenceService.instance.updateCachedOrgSettingsSync(code, currentOrg);
+    }));
+  }
+
+  /// 🔄 مزامنة خفيفة وفورية (< 20ms) للصلاحيات المعتمدة من السيرفر عند تغير الهاش أو إعادة الاتصال
+  Future<void> syncAuthoritativePermissionsOnly() async {
+    final currentUser = state.snapshot?.user ?? ref.read(authProvider).user;
+    if (currentUser == null || currentUser.isDirectBranchTerminal) return;
+    final code = currentUser.code.isNotEmpty ? currentUser.code : currentUser.id;
+    if (code.trim().isEmpty) return;
+    try {
+      final authPerms = await _repo.fetchAuthoritativePermissions(code.trim());
+      if (authPerms == null) return;
+      final updatedUser = currentUser.copyWith(
+        permissions: authPerms.permissions,
+        mobileDisplayMode: authPerms.displayMode,
+        screenBlockModes: authPerms.screenBlockModes,
+        activeTimedGrants: authPerms.activeTimedGrants,
+        permissionsHash: authPerms.hash,
+      );
+      if (state.snapshot != null) {
+        state = state.copyWith(
+          snapshot: state.snapshot!.copyWith(user: updatedUser),
+        );
+      }
+      ref.read(authProvider.notifier).updateUser(updatedUser);
+    } catch (_) {}
   }
 
   /// ⚡ تحديث فوري لحظي (0ms Optimistic UI) لبدء الوردية مع حفظ مستدام
@@ -326,10 +504,14 @@ class EmployeeDataNotifier extends Notifier<EmployeeDataState> {
   }
 
   void clearState() {
+    _isFetching = false;
+    _lastFetchAt = null;
+    _timedGrantExpiryTimer?.cancel();
+    _timedGrantExpiryTimer = null;
     state = const EmployeeDataState();
   }
 
-  Future<void> loadAllData() => refresh();
+  Future<void> loadAllData({bool force = false}) => refresh(force: force);
 }
 
 final employeeDataProvider = NotifierProvider<EmployeeDataNotifier, EmployeeDataState>(EmployeeDataNotifier.new);

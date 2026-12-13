@@ -1744,6 +1744,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(employeeDataProvider);
+    ref.watch(authProvider);
     final themeSettings = ref.watch(themeSettingsProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final currentUser = _effectiveUser;
@@ -1913,6 +1915,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         currentIndex: _bottomNavIndex,
         permissions: currentUser.permissions,
         displayMode: currentUser.mobileDisplayMode,
+        screenBlockModes: currentUser.screenBlockModes,
         onIndexChanged: (idx) {
           final empState = ref.read(employeeDataProvider);
           final orgSettings = empState.snapshot?.orgSettings;
@@ -2411,6 +2414,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         canAccessKiosk: canAccessKiosk,
                         permissions: currentUser.permissions,
                         displayMode: currentUser.mobileDisplayMode,
+                        screenBlockModes: currentUser.screenBlockModes,
                         isMultiBranch: currentUser.isMultiBranch,
                         activeBranches: currentUser.branches,
                         selectedBranchId: _selectedBranchId,
@@ -2441,6 +2445,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                 screenKey: 'kiosk',
                               )
                             : null,
+                        onLockedClockIn: () => AccessDeniedDialog.show(
+                          context,
+                          screenKey: 'canStartEnd',
+                        ),
+                        onLockedKiosk: () => AccessDeniedDialog.show(
+                          context,
+                          screenKey: 'kiosk',
+                        ),
                       );
                     },
                   ),
@@ -2486,6 +2498,55 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     ),
                   ),
 
+                  // 🔑 شارة المنح الزمنية المؤقتة النشطة (إن وجدت)
+                  if (currentUser.activeTimedGrants.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: const Color(0xFF6EE7B7),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.vpn_key_rounded,
+                            size: 16,
+                            color: Color(0xFF047857),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'صلاحية متاحة لك مؤقتاً: ${currentUser.activeTimedGrants.map((g) {
+                                final title = MobilePermissionService.getScreenTitle(g['permKey']?.toString() ?? '');
+                                final expStr = g['expiresAt']?.toString();
+                                final expDt = expStr != null ? DateTime.tryParse(expStr) : null;
+                                if (g['permanent'] == true || expDt == null) return '$title (دائمة)';
+                                final remMins = expDt.difference(DateTime.now()).inMinutes;
+                                final remTxt = remMins >= 60 ? '${remMins ~/ 60} س ${remMins % 60} د' : '${remMins.clamp(1, 59)} د';
+                                return '$title (متبقي $remTxt)';
+                              }).join(' • ')}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF065F46),
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+
                   const SizedBox(height: 12),
 
                   // 🎯 حلقات الأنشطة والمؤشرات الحيوية الشهرية الحقيقية
@@ -2522,6 +2583,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   // ⚡ شبكة الخدمات والطلبات السريعة (Bento Grid)
                   BentoActionGrid(
                     permissions: currentUser.permissions,
+                    displayMode: currentUser.mobileDisplayMode,
+                    screenBlockModes: currentUser.screenBlockModes,
                     onApplyLeave: () => _navigate(
                       CategoryRequestsScreen(category: 'leaves'),
                       screenKey: 'leaves',

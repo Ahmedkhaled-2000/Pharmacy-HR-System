@@ -18,6 +18,7 @@ import 'package:pharma_employee_app/presentation/providers/employee_data_provide
 import 'package:pharma_employee_app/presentation/providers/outstock/outstock_workspace_provider.dart';
 import 'package:pharma_employee_app/presentation/providers/outstock/pharmacy_orders_provider.dart';
 import 'package:pharma_employee_app/presentation/screens/dashboard_screen.dart';
+import 'package:pharma_employee_app/presentation/screens/settings/print_bridge_settings_screen.dart';
 import 'package:pharma_employee_app/presentation/screens/workspace/workspace_selection_screen.dart';
 import 'package:pharma_employee_app/presentation/widgets/navigation/pharmacy_navigation_drawer.dart';
 import 'package:pharma_employee_app/presentation/widgets/update_download_top_bar.dart';
@@ -575,6 +576,13 @@ class _PharmacyOrdersHubScreenState
   void _handleSectionSelected(String sectionKey) {
     Navigator.of(context).pop(); // Close drawer
 
+    if (sectionKey == 'print_bridge') {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const PrintBridgeSettingsScreen()),
+      );
+      return;
+    }
+
     if (sectionKey == 'hr_portal_switch') {
       final user = ref.read(authProvider).user;
       final hrWs = ref
@@ -1080,35 +1088,6 @@ class _PharmacyOrdersHubScreenState
           ],
         ),
         actions: [
-          if (_activeSection == 'customer_orders')
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 2),
-              child: FilledButton.icon(
-                onPressed: () {
-                  HapticFeedback.lightImpact();
-                  _openNewCustomerOrder();
-                },
-                icon: const Icon(Icons.add_circle_outline_rounded, size: 15),
-                label: const Text(
-                  'طلب جديد +',
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: AppColors.primary,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 0,
-                  ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  elevation: 1.5,
-                ),
-              ),
-            ),
           if (canShowWorkspaceSwitcher)
             IconButton(
               tooltip: 'تبديل مسار العمل / مساحات العمل',
@@ -1128,6 +1107,18 @@ class _PharmacyOrdersHubScreenState
               onPressed: _openWorkspaceSwitcher,
             ),
           IconButton(
+            tooltip: 'ربط وإعدادات طابعة الكاشير',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.print_rounded, color: Color(0xFF0284C7)),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => const PrintBridgeSettingsScreen(),
+                ),
+              );
+            },
+          ),
+          IconButton(
             tooltip: 'تحديث البيانات',
             visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.refresh_rounded),
@@ -1138,6 +1129,22 @@ class _PharmacyOrdersHubScreenState
           ),
         ],
       ),
+      floatingActionButton: _activeSection == 'customer_orders'
+          ? FloatingActionButton.extended(
+              onPressed: () {
+                HapticFeedback.mediumImpact();
+                _openNewCustomerOrder();
+              },
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              elevation: 4,
+              icon: const Icon(Icons.add_circle_outline_rounded, size: 22),
+              label: const Text(
+                'طلب جديد +',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+              ),
+            )
+          : null,
       body: _buildActiveSectionBody(ordersState, isDark),
     );
   }
@@ -1178,6 +1185,9 @@ class _PharmacyOrdersHubScreenState
         // 1. شريط الـ KPIs الإحصائي
         _buildMetricsHeader(ordersState, isDark),
 
+        // 1.5 زر طلب جديد بارز وواضح بمقاس مريح
+        _buildNewOrderPrimaryCta(isDark),
+
         // 2. شريط البحث والتبويبات
         _buildSearchBar(isDark),
         _buildCategoryTabs(ordersState, isDark),
@@ -1193,7 +1203,7 @@ class _PharmacyOrdersHubScreenState
                   onRefresh: () =>
                       ref.read(pharmacyOrdersProvider.notifier).loadOrders(),
                   child: ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 80),
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
                     itemCount: ordersState.filteredOrders.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 12),
                     itemBuilder: (context, index) {
@@ -1204,6 +1214,40 @@ class _PharmacyOrdersHubScreenState
                 ),
         ),
       ],
+    );
+  }
+
+  Widget _buildNewOrderPrimaryCta(bool isDark) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+      child: SizedBox(
+        width: double.infinity,
+        height: 48,
+        child: FilledButton.icon(
+          onPressed: () {
+            HapticFeedback.mediumImpact();
+            _openNewCustomerOrder();
+          },
+          icon: const Icon(Icons.add_circle_rounded, size: 22),
+          label: const Text(
+            'تسجيل طلب عميل جديد +',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.1,
+            ),
+          ),
+          style: FilledButton.styleFrom(
+            backgroundColor: AppColors.primary,
+            foregroundColor: Colors.white,
+            elevation: 2,
+            shadowColor: AppColors.primary.withValues(alpha: 0.35),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -2081,6 +2125,7 @@ class _PharmacyOrdersHubScreenState
                               order: ord,
                               pharmacyName:
                                   user?.branchName ?? 'صيدليات مداواة',
+                              context: context,
                             );
                       },
                       style: OutlinedButton.styleFrom(

@@ -512,8 +512,35 @@ class _ProcurementBranchComplaintsScreenState
                               const SizedBox(height: 6),
 
                               // نوع الشكوى ورقم الطلب
-                              Row(
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: c['order_type'] == 'branch'
+                                          ? const Color(0xFFE0F2FE)
+                                          : const Color(0xFFF1F5F9),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      c['order_type'] == 'branch'
+                                          ? '📦 طلب فرع'
+                                          : '👤 طلب عميل',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.bold,
+                                        color: c['order_type'] == 'branch'
+                                            ? const Color(0xFF0369A1)
+                                            : const Color(0xFF475569),
+                                      ),
+                                    ),
+                                  ),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 6,
@@ -528,7 +555,11 @@ class _ProcurementBranchComplaintsScreenState
                                     child: Text(
                                       c['complaint_type'] == 'delayed_response'
                                           ? '⏳ تأخر الرد على الطلب'
-                                          : '⚠️ الصنف لم يتوفر بعد الموافقة',
+                                          : c['complaint_type'] == 'wrong_quantity'
+                                              ? '📦 نقص أو اختلاف الكمية'
+                                              : c['complaint_type'] == 'urgent_branch_need'
+                                                  ? '🚨 احتياج عاجل للفرع'
+                                                  : '⚠️ الصنف لم يتوفر بعد الموافقة',
                                       style: const TextStyle(
                                         fontSize: 10,
                                         fontWeight: FontWeight.bold,
@@ -536,8 +567,7 @@ class _ProcurementBranchComplaintsScreenState
                                       ),
                                     ),
                                   ),
-                                  if (c['order_number'] != null) ...[
-                                    const SizedBox(width: 8),
+                                  if (c['order_number'] != null)
                                     Text(
                                       'طلب #${c['order_number']}',
                                       style: const TextStyle(
@@ -546,9 +576,28 @@ class _ProcurementBranchComplaintsScreenState
                                         color: Color(0xFF0284C7),
                                       ),
                                     ),
-                                  ],
-                                  if (c['pharmacist_name'] != null) ...[
-                                    const Spacer(),
+                                  if (hasOwnerReply &&
+                                      c['procurement_seen_owner_reply_at'] ==
+                                          null)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF7C3AED),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: const Text(
+                                        '👑 رد جديد من المالك',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  if (c['pharmacist_name'] != null)
                                     Text(
                                       'الصيدلي: ${c['pharmacist_name']}',
                                       style: const TextStyle(
@@ -556,7 +605,6 @@ class _ProcurementBranchComplaintsScreenState
                                         color: Colors.blueGrey,
                                       ),
                                     ),
-                                  ],
                                 ],
                               ),
 
@@ -791,6 +839,39 @@ class _ProcurementBranchComplaintsScreenState
                                           fontWeight: FontWeight.w600,
                                         ),
                                       ),
+                                      if (c['procurement_seen_owner_reply_at'] ==
+                                              null &&
+                                          canProcurementReply &&
+                                          !canOwnerReply) ...[
+                                        const SizedBox(height: 6),
+                                        Align(
+                                          alignment: Alignment.centerLeft,
+                                          child: TextButton.icon(
+                                            onPressed: () async {
+                                              try {
+                                                await ApiClient.instance.post(
+                                                  'outstock/procurement/complaints/${c["id"]}/ack-owner-reply',
+                                                  data: {},
+                                                );
+                                                _loadComplaints();
+                                              } catch (_) {}
+                                            },
+                                            icon: const Icon(
+                                              Icons.done_all_rounded,
+                                              size: 14,
+                                              color: Color(0xFF7C3AED),
+                                            ),
+                                            label: const Text(
+                                              'تم الاطلاع على رد المالك ✅',
+                                              style: TextStyle(
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF7C3AED),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),

@@ -271,9 +271,12 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(tester.takeException(), isNull);
 
-    // Verify Image 5 header, action button, KPI cards, search & tabs
+    // Verify Image 5 header, prominent CTA action button, KPI cards, search & tabs
     expect(find.text('طلبات عملاء الصيدلية 📦'), findsOneWidget);
     expect(find.text('طلب جديد +'), findsOneWidget);
+    expect(find.text('تسجيل طلب عميل جديد +'), findsOneWidget);
+    final ctaRect = tester.getRect(find.text('تسجيل طلب عميل جديد +'));
+    expect(ctaRect.height, greaterThan(15.0));
     expect(find.text('بانتظار الرد'), findsOneWidget);
     expect(find.text('جاهز للتسليم'), findsOneWidget);
     expect(find.text('قيد التجهيز'), findsOneWidget);

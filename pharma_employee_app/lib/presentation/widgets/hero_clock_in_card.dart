@@ -13,6 +13,7 @@ class HeroClockInCard extends StatelessWidget {
   final ValueListenable<String>? activeElapsedNotifier;
   final PermissionModel permissions;
   final String displayMode;
+  final Map<String, String> screenBlockModes;
   final bool isMultiBranch;
   final List<BranchModel> activeBranches;
   final String selectedBranchId;
@@ -21,6 +22,8 @@ class HeroClockInCard extends StatelessWidget {
   final VoidCallback? onClockOut;
   final VoidCallback? onTakeBreak;
   final VoidCallback? onOpenBiometrics;
+  final VoidCallback? onLockedClockIn;
+  final VoidCallback? onLockedKiosk;
   final bool canAccessKiosk;
 
   const HeroClockInCard({
@@ -32,6 +35,7 @@ class HeroClockInCard extends StatelessWidget {
     this.activeElapsedNotifier,
     required this.permissions,
     this.displayMode = 'hidden',
+    this.screenBlockModes = const {},
     required this.isMultiBranch,
     required this.activeBranches,
     required this.selectedBranchId,
@@ -40,8 +44,17 @@ class HeroClockInCard extends StatelessWidget {
     this.onClockOut,
     this.onTakeBreak,
     this.onOpenBiometrics,
+    this.onLockedClockIn,
+    this.onLockedKiosk,
     this.canAccessKiosk = true,
   });
+
+  bool _isLockedVisible(String permKey) {
+    final m = screenBlockModes[permKey]?.trim().toLowerCase();
+    if (m == 'locked') return true;
+    if (m == 'stealth' || m == 'hidden') return false;
+    return displayMode == 'locked';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -231,38 +244,9 @@ class HeroClockInCard extends StatelessWidget {
 
           const SizedBox(height: 14),
 
-          // If shift is NOT active: Enforce canAccessKiosk & canStartEnd RBAC with displayMode
+          // If shift is NOT active: Enforce canStartEnd & canAccessKiosk RBAC independently with per-permission block modes
           if (!isShiftActive) ...[
-            if (canAccessKiosk && permissions.canAccessKiosk && onOpenBiometrics != null)
-              SizedBox(
-                width: double.infinity,
-                height: 48,
-                child: ElevatedButton.icon(
-                  onPressed: onOpenBiometrics,
-                  icon: const Icon(
-                    Icons.fingerprint_rounded,
-                    size: 22,
-                    color: Colors.white,
-                  ),
-                  label: const Text(
-                    'الانتقال إلى كشك البصمة والدوام الذكي 📟',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13.5,
-                      color: Colors.white,
-                    ),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
-                    elevation: 2,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                ),
-              )
-            else if (permissions.canStartEnd && onClockIn != null)
+            if (permissions.canStartEnd && onClockIn != null)
               SizedBox(
                 width: double.infinity,
                 height: 48,
@@ -291,36 +275,112 @@ class HeroClockInCard extends StatelessWidget {
                   ),
                 ),
               )
-            else if (displayMode == 'locked')
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                decoration: BoxDecoration(
-                  color: isDark ? Colors.white.withValues(alpha: 0.05) : const Color(0xFFF1F5F9),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1),
+            else if (!permissions.canStartEnd && _isLockedVisible('canStartEnd'))
+              InkWell(
+                onTap: onLockedClockIn,
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: isDark ? Colors.white.withValues(alpha: 0.05) : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1),
+                    ),
                   ),
-                ),
-                child: const Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.lock_outline_rounded, size: 18, color: Color(0xFF64748B)),
-                    SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        'تسجيل الحضور عبر الهاتف مقيد من الإدارة العليا 🔒',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF64748B),
+                  child: const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.lock_outline_rounded, size: 18, color: Color(0xFF64748B)),
+                      SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'تسجيل الحضور عبر الهاتف مقيد من الإدارة العليا 🔒',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF64748B),
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
+            if (canAccessKiosk && permissions.canAccessKiosk && onOpenBiometrics != null) ...[
+              if ((permissions.canStartEnd && onClockIn != null) ||
+                  (!permissions.canStartEnd && _isLockedVisible('canStartEnd')))
+                const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: OutlinedButton.icon(
+                  onPressed: onOpenBiometrics,
+                  icon: const Icon(
+                    Icons.face_retouching_natural_rounded,
+                    size: 21,
+                    color: Color(0xFF0F766E),
+                  ),
+                  label: const Text(
+                    'تسجيل الحضور ببصمة الوجه (كشك البصمة) 📸',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 13,
+                      color: Color(0xFF0F766E),
+                    ),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: isDark
+                        ? const Color(0xFF0F766E).withValues(alpha: 0.16)
+                        : const Color(0xFFF0FDFA),
+                    side: const BorderSide(color: Color(0xFF14B8A6), width: 1.4),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                ),
+              ),
+            ] else if (!(canAccessKiosk && permissions.canAccessKiosk) &&
+                _isLockedVisible('canAccessKiosk')) ...[
+              if ((permissions.canStartEnd && onClockIn != null) ||
+                  (!permissions.canStartEnd && _isLockedVisible('canStartEnd')))
+                const SizedBox(height: 10),
+              InkWell(
+                onTap: onLockedKiosk,
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: isDark ? Colors.white.withValues(alpha: 0.05) : const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: isDark ? AppColors.darkBorder : const Color(0xFFCBD5E1),
+                    ),
+                  ),
+                  child: const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.lock_outline_rounded, size: 17, color: Color(0xFF64748B)),
+                      SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'كشك البصمة ببصمة الوجه مقيد من الإدارة العليا 🔒',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF64748B),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ],
 
           // If shift IS active: Show Break and End Shift buttons only when canStartEnd is enabled!

@@ -138,7 +138,7 @@ public class BackgroundNotificationService extends Service {
         HttpURLConnection conn = null;
         try {
             // الاستعلام من خادم VPS السحابي الجديد مباشرة عبر HTTPS
-            URL url = new URL("https://169-58-214-20.sslip.io/api/settings?key=pharmacy-tracker-data");
+            URL url = new URL("https://pharmasystem.net/api/settings?key=pharmacy-tracker-data");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(8000);

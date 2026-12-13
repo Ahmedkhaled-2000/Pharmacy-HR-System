@@ -1,5 +1,6 @@
 package com.pharma.employee.pharma_employee_app
 
+import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
@@ -9,21 +10,26 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Base64
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.HashMap
 
-class MainActivity : FlutterFragmentActivity() {
+class MainActivity : FlutterActivity() {
 
     private val legacyInstallerChannel = "com.pharma.employee/package_installer"
     private val updaterMethodChannel = "com.pharma.employee/updater"
     private val updaterEventChannel = "com.pharma.employee/updater_progress"
+    private val docPickerChannel = "com.pharma.employee/document_picker"
+    private val docPickerRequestCode = 9412
+    private var pendingDocResult: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var eventSink: EventChannel.EventSink? = null
 
@@ -114,12 +120,12 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                         result.success(
                             mapOf(
-                                "versionName" to (pInfo.versionName ?: "1.2.85"),
+                                "versionName" to (pInfo.versionName ?: "1.2.87"),
                                 "versionCode" to vCode
                             )
                         )
                     } catch (e: Exception) {
-                        result.success(mapOf("versionName" to "1.2.85", "versionCode" to 68))
+                        result.success(mapOf("versionName" to "1.2.87", "versionCode" to 70))
                     }
                 }
 
@@ -236,6 +242,70 @@ class MainActivity : FlutterFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // 3. Native Storage Access Framework (SAF) Document Picker for PDFs & Images
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, docPickerChannel).setMethodCallHandler { call, result ->
+            if (call.method == "pickDocument") {
+                if (pendingDocResult != null) {
+                    result.error("PICKER_BUSY", "منتقي الملفات مفتوح بالفعل", null)
+                    return@setMethodCallHandler
+                }
+                pendingDocResult = result
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/pdf", "image/jpeg", "image/png", "image/webp"))
+                }
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, docPickerRequestCode)
+            } else {
+                result.notImplemented()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == docPickerRequestCode) {
+            val res = pendingDocResult
+            pendingDocResult = null
+            if (res == null) return
+            if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                res.success(null)
+                return
+            }
+            val uri = data.data!!
+            try {
+                val mimeType = contentResolver.getType(uri) ?: "application/pdf"
+                var fileName = "document"
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && cursor.moveToFirst()) {
+                        fileName = cursor.getString(nameIdx) ?: fileName
+                    }
+                }
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null || bytes.isEmpty()) {
+                    res.error("EMPTY_FILE", "تعذر قراءة محتوى الملف", null)
+                    return
+                }
+                if (bytes.size > 8 * 1024 * 1024) {
+                    res.error("FILE_TOO_LARGE", "حجم الملف يتجاوز 8 ميجابايت", null)
+                    return
+                }
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                res.success(mapOf(
+                    "fileName" to fileName,
+                    "mimeType" to mimeType,
+                    "base64" to b64,
+                    "sizeBytes" to bytes.size
+                ))
+            } catch (e: Exception) {
+                res.error("PICK_ERROR", e.localizedMessage, e.message)
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun launchApkInstall(apkPath: String, result: MethodChannel.Result) {

@@ -105,6 +105,9 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? secondments,
     List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
+    Map<String, dynamic>? authoritativeSummary,
+    String? selectedBranchId,
+    String? selectedBranchName,
   }) async {
     final fonts = await _loadBundledCairoFonts();
     final pdf = pw.Document();
@@ -112,27 +115,52 @@ class AttendancePdfService {
     final cycleRange = PeriodCycleService.getCycleDateRange(month, orgSettings);
     final nowStr = _fmtDateTime(DateTime.now());
 
-    final calc = PayrollCalculationService.computePayroll(
-      user: user,
-      records: records,
-      rawShifts: rawShifts,
-      loans: loans,
-      penalties: penalties,
-      adjustments: adjustments,
-      targetMonth: month,
-      orgSettings: orgSettings,
-      absenceRecords: absenceRecords,
-    );
+    final bool isBranchFiltered = selectedBranchId != null &&
+        selectedBranchId.trim().isNotEmpty &&
+        selectedBranchId.trim() != 'all';
+    final List<AttendanceRecord> effectiveRecords = isBranchFiltered
+        ? records.where((r) => r.branchId == selectedBranchId).toList()
+        : records;
+
+    final CalculatedPayrollResult calc;
+    if (!isBranchFiltered && authoritativeSummary != null) {
+      calc = PayrollCalculationService.fromAuthoritativeSummary(
+        authoritativeSummary,
+        user,
+      );
+    } else {
+      final UserModel calcUser = isBranchFiltered
+          ? user.copyWith(
+              branches: user.branches.where((b) => b.id == selectedBranchId).toList(),
+              rawBranchesDetails: user.rawBranchesDetails
+                  .where((bd) => (bd['branchId'] ?? bd['id'])?.toString() == selectedBranchId)
+                  .toList(),
+            )
+          : user;
+      calc = PayrollCalculationService.computePayroll(
+        user: calcUser,
+        records: effectiveRecords,
+        rawShifts: rawShifts,
+        loans: isBranchFiltered ? const [] : loans,
+        penalties: penalties,
+        adjustments: isBranchFiltered ? const [] : adjustments,
+        targetMonth: month,
+        orgSettings: orgSettings,
+        absenceRecords: absenceRecords,
+      );
+    }
 
     final Map<String, List<AttendanceRecord>> branchRecordsMap = {};
-    for (final r in records) {
+    for (final r in effectiveRecords) {
       final bId = r.branchId.isNotEmpty ? r.branchId : (user.branchId ?? 'main');
       branchRecordsMap.putIfAbsent(bId, () => []).add(r);
     }
 
-    final branchNames = calc.branchRates.isNotEmpty
-        ? calc.branchRates.map((b) => b.branchName).join(' + ')
-        : (user.branchName ?? 'الفرع المعتمد');
+    final branchNames = isBranchFiltered
+        ? (selectedBranchName ?? selectedBranchId)
+        : (calc.branchRates.isNotEmpty
+            ? calc.branchRates.map((b) => b.branchName).join(' + ')
+            : (user.branchName ?? 'الفرع المعتمد'));
 
     final normalizedPenalties = penalties != null
         ? PayrollCalculationService.deduplicateAndNormalizePenalties(
@@ -156,6 +184,12 @@ class AttendancePdfService {
         adminPenaltiesList.add(p);
       }
     }
+    if (lateIncidentsList.isEmpty && calc.lateIncidents.isNotEmpty) {
+      lateIncidentsList.addAll(calc.lateIncidents);
+    }
+    if (adminPenaltiesList.isEmpty && calc.manualDeductions.isNotEmpty) {
+      adminPenaltiesList.addAll(calc.manualDeductions);
+    }
     final totalLateDedMins = lateIncidentsList.fold<int>(
       0,
       (sum, li) =>
@@ -164,36 +198,47 @@ class AttendancePdfService {
     );
 
     final restDayRecords =
-        records.where((r) => r.status == AttendanceStatus.dayOff).toList();
+        effectiveRecords.where((r) => r.status == AttendanceStatus.dayOff).toList();
     final workRecordsByBranch = <String, List<AttendanceRecord>>{};
     for (final entry in branchRecordsMap.entries) {
       workRecordsByBranch[entry.key] =
           entry.value.where((r) => r.status != AttendanceStatus.dayOff).toList();
     }
 
-    final double effectiveBase = calc.totalBaseEarnings > 0
+    final double effectiveBase = (!isBranchFiltered && authoritativeSummary != null)
         ? calc.totalBaseEarnings
-        : salarySlip.baseSalary;
-    final double effectiveOvertime = calc.totalOvertimeEarnings > 0
+        : (calc.totalBaseEarnings > 0 ? calc.totalBaseEarnings : salarySlip.baseSalary);
+    final double effectiveOvertime = (!isBranchFiltered && authoritativeSummary != null)
         ? calc.totalOvertimeEarnings
-        : salarySlip.overtimeEarnings;
-    final double effectiveAllowances =
-        (calc.totalAllowances + calc.totalBonuses) > 0
+        : (calc.totalOvertimeEarnings > 0
+            ? calc.totalOvertimeEarnings
+            : salarySlip.overtimeEarnings);
+    final double effectiveAllowances = isBranchFiltered
+        ? calc.totalAllowances
+        : ((!isBranchFiltered && authoritativeSummary != null)
             ? (calc.totalAllowances + calc.totalBonuses)
-            : salarySlip.allowances;
-    final double effectivePenalties =
-        calc.totalPenalties > 0 ? calc.totalPenalties : salarySlip.penalties;
-    final double effectiveAdvances =
-        calc.totalAdvances > 0 ? calc.totalAdvances : salarySlip.advances;
+            : ((calc.totalAllowances + calc.totalBonuses) > 0
+                ? (calc.totalAllowances + calc.totalBonuses)
+                : salarySlip.allowances));
+    final double effectivePenalties = (!isBranchFiltered && authoritativeSummary != null)
+        ? calc.totalPenalties
+        : (calc.totalPenalties > 0 ? calc.totalPenalties : salarySlip.penalties);
+    final double effectiveAdvances = isBranchFiltered
+        ? 0.0
+        : ((!isBranchFiltered && authoritativeSummary != null)
+            ? calc.totalAdvances
+            : calc.totalAdvances);
     final double effectiveGross = double.parse(
       (effectiveBase + effectiveOvertime + effectiveAllowances).toStringAsFixed(2),
     );
-    final double effectiveNet = salarySlip.netSalary != 0 && records.isEmpty
-        ? salarySlip.netSalary
-        : double.parse(
-            (effectiveGross - effectivePenalties - effectiveAdvances)
-                .toStringAsFixed(2),
-          );
+    final double effectiveNet = (!isBranchFiltered && authoritativeSummary != null)
+        ? calc.netSalary
+        : ((salarySlip.netSalary != 0 && effectiveRecords.isEmpty && !isBranchFiltered)
+            ? salarySlip.netSalary
+            : double.parse(
+                (effectiveGross - effectivePenalties - effectiveAdvances)
+                    .toStringAsFixed(2),
+              ));
 
     pw.TextStyle tReg(double size, {PdfColor color = _slateText}) =>
         pw.TextStyle(font: fonts.regular, fontSize: size, color: color);
@@ -431,11 +476,11 @@ class AttendancePdfService {
 
                 // 4. أولاً: سجلات وبصمات الحضور والإجازات والراحات المفصلة لكل فرع
                 pw.Text(
-                  'أولاً: سجلات وبصمات الحضور والإجازات والراحات (${records.length} سجل)',
+                  'أولاً: سجلات وبصمات الحضور والإجازات والراحات (${effectiveRecords.length} سجل)',
                   style: tBold(9.5, color: _tealPrimary),
                 ),
                 pw.SizedBox(height: 4),
-                if (records.isEmpty)
+                if (effectiveRecords.isEmpty)
                   pw.Container(
                     padding: const pw.EdgeInsets.all(8),
                     decoration: pw.BoxDecoration(
@@ -562,7 +607,7 @@ class AttendancePdfService {
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     children: [
                       pw.Text(
-                        'إجمالي البصمات والراحات: ${records.length} سجل | ساعات أساسية: ${calc.totalRegularHours.toStringAsFixed(2)} س | إضافي معتمد: ${calc.totalApprovedOvertimeHours.toStringAsFixed(2)} س',
+                        'إجمالي البصمات والراحات: ${effectiveRecords.length} سجل | ساعات أساسية: ${calc.totalRegularHours.toStringAsFixed(2)} س | إضافي معتمد: ${calc.totalApprovedOvertimeHours.toStringAsFixed(2)} س',
                         style: tBold(7.8, color: PdfColors.white),
                       ),
                       pw.Text(
@@ -688,54 +733,110 @@ class AttendancePdfService {
                   ),
                 pw.SizedBox(height: 8),
 
-                // 6. ثالثاً: السلف الشهرية والمقسطة والأدوية الآجل
+                // 6. ثالثاً: السلف الشهرية والمقسطة والأدوية الآجل (مفصلة لـ 3 فئات مستقلة)
                 pw.Text(
-                  'ثالثاً: السلف الشهرية، السلف المقسطة، والأدوية الآجل — الإجمالي المخصوم: -${effectiveAdvances.toStringAsFixed(2)} ج.م',
+                  isBranchFiltered
+                      ? 'ثالثاً: السلف الشهرية، السلف المقسطة، والأدوية الآجل (تُخصم على المسير الموحد)'
+                      : 'ثالثاً: السلف الشهرية، السلف المقسطة، والأدوية الآجل — الإجمالي المخصوم: -${effectiveAdvances.toStringAsFixed(2)} ج.م',
                   style: tBold(8.8, color: _amberAccent),
                 ),
                 pw.SizedBox(height: 3),
-                if (calc.loanBreakdown.allItems.isEmpty)
+                if (!isBranchFiltered && calc.loanBreakdown.isNotEmpty) ...[
+                  pw.Container(
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    margin: const pw.EdgeInsets.only(bottom: 4),
+                    decoration: pw.BoxDecoration(
+                      color: _amberBg,
+                      borderRadius: pw.BorderRadius.circular(4),
+                      border: pw.Border.all(color: _amberAccent, width: 0.5),
+                    ),
+                    child: pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text(
+                          'السلف الشهرية: -${calc.loanBreakdown.monthlyCashTotal.toStringAsFixed(2)} ج.م',
+                          style: tBold(7.5, color: _slateText),
+                        ),
+                        pw.Text(
+                          'السلف المقسطة: -${calc.loanBreakdown.installmentCashTotal.toStringAsFixed(2)} ج.م',
+                          style: tBold(7.5, color: _slateText),
+                        ),
+                        pw.Text(
+                          'الأدوية الآجل: -${calc.loanBreakdown.creditMedicineTotal.toStringAsFixed(2)} ج.م',
+                          style: tBold(7.5, color: _slateText),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (isBranchFiltered)
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(6),
+                    decoration: pw.BoxDecoration(color: _surfaceLight, border: pw.Border.all(color: _borderLight, width: 0.5)),
+                    child: pw.Text('ملاحظة: كشف فرع محدد يعرض ساعات ومستحقات هذا الفرع فقط؛ السلف والأدوية الآجل تُحتسب في الكشف الموحد لجميع الفروع.', style: tReg(7.6, color: _mutedText)),
+                  )
+                else if (calc.loanBreakdown.allItems.isEmpty)
                   pw.Container(
                     padding: const pw.EdgeInsets.all(6),
                     decoration: pw.BoxDecoration(color: _surfaceLight, border: pw.Border.all(color: _borderLight, width: 0.5)),
                     child: pw.Text('لا توجد سلف أو أدوية آجل مستحقة للخصم في هذه الدورة.', style: tReg(7.8, color: _mutedText)),
                   )
                 else
-                  pw.Table(
-                    border: pw.TableBorder.all(color: _borderLight, width: 0.5),
-                    children: [
-                      pw.TableRow(
-                        decoration: const pw.BoxDecoration(color: _amberBg),
-                        children: [
-                          cellText('التصنيف', bold: true),
-                          cellText('البيان', bold: true),
-                          cellText('القسط', bold: true),
-                          cellText('الأصل', bold: true),
-                          cellText('مخصوم الدورة', bold: true),
-                          cellText('المتبقي بعد الخصم', bold: true),
-                        ],
+                  ...[
+                    if (calc.loanBreakdown.monthlyCashItems.isNotEmpty) ...[
+                      pw.Padding(
+                        padding: const pw.EdgeInsets.only(top: 3, bottom: 2),
+                        child: pw.Text(
+                          '1) السلف الشهرية النقدية (خصم دورة واحدة) — الإجمالي: -${calc.loanBreakdown.monthlyCashTotal.toStringAsFixed(2)} ج.م',
+                          style: tBold(7.8, color: _amberAccent),
+                        ),
                       ),
-                      ...calc.loanBreakdown.allItems.map((item) {
-                        final catAr = item.category == 'monthly_cash'
-                            ? 'سلفة شهرية'
-                            : item.category == 'installment_cash'
-                                ? 'سلفة مقسطة'
-                                : item.category == 'monthly_meds'
-                                    ? 'أدوية آجل'
-                                    : 'أدوية مقسطة';
-                        return pw.TableRow(
-                          children: [
-                            cellText(catAr, bold: true),
-                            cellText(item.reason, align: pw.TextAlign.right),
-                            cellText(item.installmentLabel),
-                            cellText('${item.totalAmount.toStringAsFixed(0)} ج.م'),
-                            cellText('-${item.deductedThisMonth.toStringAsFixed(2)} ج.م', bold: true, color: _amberAccent),
-                            cellText('${item.remainingBalance.toStringAsFixed(2)} ج.م'),
-                          ],
-                        );
-                      }),
+                      _buildLoansCategoryPdfTable(fonts, calc.loanBreakdown.monthlyCashItems, 'سلفة شهرية', cellText),
                     ],
+                    if (calc.loanBreakdown.installmentCashItems.isNotEmpty) ...[
+                      pw.Padding(
+                        padding: const pw.EdgeInsets.only(top: 4, bottom: 2),
+                        child: pw.Text(
+                          '2) السلف المقسطة وتفاصيل الأقساط — الإجمالي: -${calc.loanBreakdown.installmentCashTotal.toStringAsFixed(2)} ج.م',
+                          style: tBold(7.8, color: _amberAccent),
+                        ),
+                      ),
+                      _buildLoansCategoryPdfTable(fonts, calc.loanBreakdown.installmentCashItems, 'سلفة مقسطة', cellText),
+                    ],
+                    if (calc.loanBreakdown.creditMedicineItems.isNotEmpty) ...[
+                      pw.Padding(
+                        padding: const pw.EdgeInsets.only(top: 4, bottom: 2),
+                        child: pw.Text(
+                          '3) الأدوية الآجل — الإجمالي: -${calc.loanBreakdown.creditMedicineTotal.toStringAsFixed(2)} ج.م',
+                          style: tBold(7.8, color: _amberAccent),
+                        ),
+                      ),
+                      _buildLoansCategoryPdfTable(fonts, calc.loanBreakdown.creditMedicineItems, 'أدوية آجل', cellText),
+                    ],
+                  ],
+                if (!isBranchFiltered && calc.deferredLoans.isNotEmpty) ...[
+                  pw.SizedBox(height: 4),
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(6),
+                    decoration: pw.BoxDecoration(
+                      color: _surfaceLight,
+                      borderRadius: pw.BorderRadius.circular(4),
+                      border: pw.Border.all(color: _borderLight, width: 0.5),
+                    ),
+                    child: pw.Column(
+                      crossAxisAlignment: pw.CrossAxisAlignment.start,
+                      children: [
+                        pw.Text('أقساط / سلف مؤجلة خارج هذه الدورة (غير مخصومة هذا الشهر):', style: tBold(7.5, color: _slateText)),
+                        ...calc.deferredLoans.map(
+                          (d) => pw.Text(
+                            '• ${d.typeLabel} (${d.reason}) — مؤجلة من ${d.deferredFrom} إلى ${d.deferredTo}',
+                            style: tReg(7.2, color: _mutedText),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
+                ],
                 pw.SizedBox(height: 8),
 
                 // 7. رابعاً: أيام الغياب غير المبرر
@@ -887,6 +988,51 @@ class AttendancePdfService {
     );
   }
 
+  static pw.Widget _buildLoansCategoryPdfTable(
+    _CairoPdfFonts fonts,
+    List<LoanLineItem> items,
+    String fallbackCatLabel,
+    pw.Widget Function(String text, {double size, bool bold, PdfColor color, pw.TextAlign align}) cellText,
+  ) {
+    return pw.Table(
+      border: pw.TableBorder.all(color: _borderLight, width: 0.5),
+      children: [
+        pw.TableRow(
+          decoration: const pw.BoxDecoration(color: _amberBg),
+          children: [
+            cellText('النوع', size: 7.2, bold: true),
+            cellText('البيان / السبب', size: 7.2, bold: true),
+            cellText('تفاصيل القسط', size: 7.2, bold: true),
+            cellText('الأصل', size: 7.2, bold: true),
+            cellText('المسدد سابقاً', size: 7.2, bold: true),
+            cellText('مخصوم الدورة', size: 7.2, bold: true),
+            cellText('المتبقي', size: 7.2, bold: true),
+          ],
+        ),
+        ...items.map((item) {
+          final catAr = item.category == 'monthly_cash'
+              ? 'سلفة شهرية'
+              : item.category == 'installment_cash'
+                  ? 'سلفة مقسطة'
+                  : item.category == 'monthly_meds'
+                      ? 'أدوية آجل'
+                      : (item.category == 'installment_meds' ? 'أدوية مقسطة' : fallbackCatLabel);
+          return pw.TableRow(
+            children: [
+              cellText(catAr, size: 7.0, bold: true),
+              cellText(item.reason, size: 7.0, align: pw.TextAlign.right),
+              cellText(item.installmentLabel, size: 7.0),
+              cellText('${item.totalAmount.toStringAsFixed(0)} ج.م', size: 7.0),
+              cellText('${item.paidAmount.toStringAsFixed(0)} ج.م', size: 7.0),
+              cellText('-${item.deductedThisMonth.toStringAsFixed(2)} ج.م', size: 7.0, bold: true, color: _amberAccent),
+              cellText('${item.remainingBalance.toStringAsFixed(2)} ج.م', size: 7.0),
+            ],
+          );
+        }),
+      ],
+    );
+  }
+
   static pw.Widget _sigCard(_CairoPdfFonts fonts, String title) {
     return pw.Container(
       width: 155,
@@ -919,6 +1065,9 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? secondments,
     List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
+    Map<String, dynamic>? authoritativeSummary,
+    String? selectedBranchId,
+    String? selectedBranchName,
   }) {
     return generateOfficialPayslipPdf(
       user: user,
@@ -932,6 +1081,9 @@ class AttendancePdfService {
       secondments: secondments,
       absenceRecords: absenceRecords,
       orgSettings: orgSettings,
+      authoritativeSummary: authoritativeSummary,
+      selectedBranchId: selectedBranchId,
+      selectedBranchName: selectedBranchName,
     );
   }
 
@@ -948,6 +1100,9 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? secondments,
     List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
+    Map<String, dynamic>? authoritativeSummary,
+    String? selectedBranchId,
+    String? selectedBranchName,
   }) {
     return printOrExportPdf(
       user: user,
@@ -961,6 +1116,9 @@ class AttendancePdfService {
       secondments: secondments,
       absenceRecords: absenceRecords,
       orgSettings: orgSettings,
+      authoritativeSummary: authoritativeSummary,
+      selectedBranchId: selectedBranchId,
+      selectedBranchName: selectedBranchName,
     );
   }
 
@@ -977,6 +1135,9 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? secondments,
     List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
+    Map<String, dynamic>? authoritativeSummary,
+    String? selectedBranchId,
+    String? selectedBranchName,
   }) async {
     final pdfBytes = await generateOfficialPayslipPdf(
       user: user,
@@ -990,6 +1151,9 @@ class AttendancePdfService {
       secondments: secondments,
       absenceRecords: absenceRecords,
       orgSettings: orgSettings,
+      authoritativeSummary: authoritativeSummary,
+      selectedBranchId: selectedBranchId,
+      selectedBranchName: selectedBranchName,
     );
 
     await Printing.sharePdf(
@@ -1011,6 +1175,9 @@ class AttendancePdfService {
     List<Map<String, dynamic>>? secondments,
     List<Map<String, dynamic>>? absenceRecords,
     Map<String, dynamic>? orgSettings,
+    Map<String, dynamic>? authoritativeSummary,
+    String? selectedBranchId,
+    String? selectedBranchName,
   }) async {
     await AppNotificationService.requestStoragePermission();
 
@@ -1026,6 +1193,9 @@ class AttendancePdfService {
       secondments: secondments,
       absenceRecords: absenceRecords,
       orgSettings: orgSettings,
+      authoritativeSummary: authoritativeSummary,
+      selectedBranchId: selectedBranchId,
+      selectedBranchName: selectedBranchName,
     );
 
     Directory? targetDir;

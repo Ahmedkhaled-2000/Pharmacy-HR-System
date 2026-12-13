@@ -7,7 +7,6 @@ import '../../../core/services/mobile_permission_service.dart';
 import '../../../data/models/user_model.dart';
 import '../../providers/outstock/outstock_workspace_provider.dart';
 import '../../screens/workspace/workspace_selection_screen.dart';
-import '../permission_gate.dart';
 
 class EnterpriseDrawer extends ConsumerWidget {
   final UserModel user;
@@ -217,65 +216,50 @@ class EnterpriseDrawer extends ConsumerWidget {
                   const SizedBox(height: 6),
                 ],
                 _buildSectionHeader(context, 'الرئيسية والدوام'),
-                _buildDrawerItem(
+                _buildGuardedDrawerItem(
                   context,
-                  'dashboard',
-                  'لوحة التحكم والمؤشرات',
-                  Icons.dashboard_rounded,
+                  allowed: user.permissions.canViewDashboard,
+                  tabId: 'dashboard',
+                  title: 'لوحة التحكم والمؤشرات',
+                  icon: Icons.dashboard_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canViewShifts',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'shifts',
-                    'سجل البصمات وتفاصيل الدوام',
-                    Icons.access_time_filled,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewShifts,
+                  tabId: 'shifts',
+                  title: 'سجل البصمات وتفاصيل الدوام',
+                  icon: Icons.access_time_filled,
                 ),
-                PermissionGate(
-                  permission: 'canViewRoster',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'roster',
-                    'الجدول الشهري لورديات الفروع',
-                    Icons.calendar_month_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewRoster,
+                  tabId: 'roster',
+                  title: 'الجدول الشهري لورديات الفروع',
+                  icon: Icons.calendar_month_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canManualShift',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'shift-adjustment',
-                    'تسجيل وردية يدوية وتوثيق الدوام',
-                    Icons.edit_calendar_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canManualShift,
+                  tabId: 'shift-adjustment',
+                  title: 'تسجيل وردية يدوية وتوثيق الدوام',
+                  icon: Icons.edit_calendar_rounded,
                 ),
-                if (user.permissions.canLivePunch ||
-                    user.permissions.canEnrollBiometric)
-                  _buildDrawerItem(
-                    context,
-                    'biometric',
-                    'البصمة الإلكترونية (بصمة الوجه)',
-                    Icons.face_rounded,
-                  )
-                else if (user.mobileDisplayMode == 'locked')
-                  _buildDrawerItem(
-                    context,
-                    'biometric',
-                    'البصمة الإلكترونية (بصمة الوجه)',
-                    Icons.face_rounded,
-                    forceDenied: true,
-                  ),
-                if (user.permissions.canAccessKiosk)
-                  _buildDrawerItem(
-                    context,
-                    'kiosk',
-                    'كشك البصمة والدوام الذكي (Kiosk)',
-                    Icons.desktop_windows_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed:
+                      user.permissions.canLivePunch ||
+                      user.permissions.canEnrollBiometric,
+                  tabId: 'biometric',
+                  title: 'البصمة الإلكترونية (بصمة الوجه)',
+                  icon: Icons.face_rounded,
+                ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canAccessKiosk,
+                  tabId: 'kiosk',
+                  title: 'كشك البصمة والدوام الذكي (Kiosk)',
+                  icon: Icons.desktop_windows_rounded,
+                ),
 
                 Divider(
                   height: 24,
@@ -291,55 +275,40 @@ class EnterpriseDrawer extends ConsumerWidget {
                   title: 'مركز الطلبات الشامل',
                   icon: Icons.inbox_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canApplyLeave',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'leaves',
-                    'تقديم ومتابعة الإجازات (21 يوم)',
-                    Icons.beach_access_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canApplyLeave,
+                  tabId: 'leaves',
+                  title: 'تقديم ومتابعة الإجازات (21 يوم)',
+                  icon: Icons.beach_access_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canApplyPermission',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'permissions',
-                    'أذونات الاستئذان وساعات الخروج',
-                    Icons.exit_to_app_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canApplyPermission,
+                  tabId: 'permissions',
+                  title: 'أذونات الاستئذان وساعات الخروج',
+                  icon: Icons.exit_to_app_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canApplyLoan',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'loans',
-                    'سلف مالية ومشتريات علاج آجل',
-                    Icons.payments_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canApplyLoan,
+                  tabId: 'loans',
+                  title: 'سلف مالية ومشتريات علاج آجل',
+                  icon: Icons.payments_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canApplySwap',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'swaps',
-                    'طلبات تبديل ونقل الورديات',
-                    Icons.swap_horiz_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canApplySwap,
+                  tabId: 'swaps',
+                  title: 'طلبات تبديل ونقل الورديات',
+                  icon: Icons.swap_horiz_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canApplyResignation',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'resignations',
-                    'طلب استقالة وإخلاء طرف',
-                    Icons.assignment_return_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canApplyResignation,
+                  tabId: 'resignations',
+                  title: 'طلب استقالة وإخلاء طرف',
+                  icon: Icons.assignment_return_rounded,
                 ),
 
                 Divider(
@@ -349,29 +318,23 @@ class EnterpriseDrawer extends ConsumerWidget {
                       : const Color(0xFFE2E8F0),
                 ),
                 _buildSectionHeader(context, 'الرواتب والمالية'),
-                PermissionGate(
-                  permission: 'canViewSalary',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'salary',
-                    'كشف الراتب ومسير الأجور',
-                    Icons.monetization_on_rounded,
-                  ),
-                ),
-                PermissionGate(
-                  permission: 'canViewAdjustments',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'adjustments',
-                    'سجل المكافآت والخصومات',
-                    Icons.receipt_long_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewSalary,
+                  tabId: 'salary',
+                  title: 'كشف الراتب ومسير الأجور',
+                  icon: Icons.monetization_on_rounded,
                 ),
                 _buildGuardedDrawerItem(
                   context,
-                  allowed: user.permissions.canViewBylaws,
+                  allowed: user.permissions.canViewAdjustments,
+                  tabId: 'adjustments',
+                  title: 'سجل المكافآت والخصومات',
+                  icon: Icons.receipt_long_rounded,
+                ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewPenalties,
                   tabId: 'penalties',
                   title: 'سجل الجزاءات والمخالفات',
                   icon: Icons.gavel_rounded,
@@ -384,35 +347,26 @@ class EnterpriseDrawer extends ConsumerWidget {
                       : const Color(0xFFE2E8F0),
                 ),
                 _buildSectionHeader(context, 'اللائحة والتقييمات'),
-                PermissionGate(
-                  permission: 'canViewBylaws',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'bylaws',
-                    'لائحة العمل وجدول الجزاءات',
-                    Icons.gavel_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewBylaws,
+                  tabId: 'bylaws',
+                  title: 'لائحة العمل وجدول الجزاءات',
+                  icon: Icons.gavel_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canViewEvaluations',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'evaluations',
-                    'تقييمات الأداء الشهرية والشكاوى',
-                    Icons.stars_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewEvaluations,
+                  tabId: 'evaluations',
+                  title: 'تقييمات الأداء الشهرية والشكاوى',
+                  icon: Icons.stars_rounded,
                 ),
-                PermissionGate(
-                  permission: 'canViewAddresses',
-                  permissions: user.permissions,
-                  child: _buildDrawerItem(
-                    context,
-                    'addresses',
-                    'دليل الفروع وعناوين GPS',
-                    Icons.map_rounded,
-                  ),
+                _buildGuardedDrawerItem(
+                  context,
+                  allowed: user.permissions.canViewBranchAddresses,
+                  tabId: 'addresses',
+                  title: 'دليل الفروع وعناوين GPS',
+                  icon: Icons.map_rounded,
                 ),
 
                 Divider(
@@ -429,11 +383,12 @@ class EnterpriseDrawer extends ConsumerWidget {
                   title: 'الملف الشخصي وبيانات التعاقد',
                   icon: Icons.person_rounded,
                 ),
-                _buildDrawerItem(
+                _buildGuardedDrawerItem(
                   context,
-                  'settings',
-                  'إعدادات التطبيق والمظهر',
-                  Icons.settings_rounded,
+                  allowed: user.permissions.canViewSettings,
+                  tabId: 'settings',
+                  title: 'إعدادات التطبيق والمظهر',
+                  icon: Icons.settings_rounded,
                 ),
                 _buildDrawerItem(
                   context,
@@ -499,18 +454,16 @@ class EnterpriseDrawer extends ConsumerWidget {
     required IconData icon,
   }) {
     final bool stealth =
-        MobilePermissionService.isStealthMode(orgSettings) ||
-        user.mobileDisplayMode == 'stealth';
+        MobilePermissionService.blockModeFor(
+          tabId,
+          user: user,
+          orgSettings: orgSettings,
+        ) !=
+        'locked';
     if (!allowed && stealth) {
       return const SizedBox.shrink();
     }
-    return _buildDrawerItem(
-      context,
-      tabId,
-      title,
-      icon,
-      forceDenied: !allowed,
-    );
+    return _buildDrawerItem(context, tabId, title, icon, forceDenied: !allowed);
   }
 
   Widget _buildDrawerItem(
@@ -529,8 +482,12 @@ class EnterpriseDrawer extends ConsumerWidget {
         );
     final bool isAllowed = !forceDenied && canService;
     final bool stealth =
-        MobilePermissionService.isStealthMode(orgSettings) ||
-        user.mobileDisplayMode == 'stealth';
+        MobilePermissionService.blockModeFor(
+          tabId,
+          user: user,
+          orgSettings: orgSettings,
+        ) !=
+        'locked';
     if (!isAllowed && stealth) {
       return const SizedBox.shrink();
     }

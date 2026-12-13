@@ -340,5 +340,83 @@ void main() {
       expect(cosmeticsUser.isCosmeticsOfficer, isTrue);
       expect(cosmeticsUser.isProcurementManager, isFalse);
     });
+
+    test('11. Stealth/hidden normalization and canonical/legacy parity', () {
+      expect(
+        MobilePermissionService.isStealthMode({
+          'mobileAppPermissions': {'displayMode': 'hidden'}
+        }),
+        isTrue,
+      );
+      expect(
+        MobilePermissionService.isStealthModeValue('hidden'),
+        isTrue,
+      );
+      expect(
+        MobilePermissionService.isStealthModeValue('stealth'),
+        isTrue,
+      );
+      expect(
+        MobilePermissionService.isStealthModeValue('locked'),
+        isFalse,
+      );
+
+      final canonicalCfg = {
+        'mobileAppPermissions': {
+          'displayMode': 'stealth',
+          'global': {
+            'canViewSalary': false,
+            'canViewPenalties': false,
+            'canAccessRequestsHub': false,
+            'canViewDashboard': false,
+            'canViewSettings': false,
+          },
+          'employees': {
+            '101': {'canViewSalary': true}
+          },
+        }
+      };
+
+      expect(
+        MobilePermissionService.canAccess(
+          'salary',
+          user: normalUser,
+          orgSettings: canonicalCfg,
+        ),
+        isTrue,
+      );
+      expect(
+        MobilePermissionService.canAccess(
+          'penalties',
+          user: normalUser,
+          orgSettings: canonicalCfg,
+        ),
+        isFalse,
+      );
+      expect(
+        MobilePermissionService.canAccess(
+          'requests',
+          user: normalUser,
+          orgSettings: canonicalCfg,
+        ),
+        isFalse,
+      );
+      expect(
+        MobilePermissionService.canAccess(
+          'dashboard',
+          user: normalUser,
+          orgSettings: canonicalCfg,
+        ),
+        isFalse,
+      );
+      expect(
+        MobilePermissionService.canAccess(
+          'settings',
+          user: normalUser,
+          orgSettings: canonicalCfg,
+        ),
+        isFalse,
+      );
+    });
   });
 }

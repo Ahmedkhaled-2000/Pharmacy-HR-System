@@ -154,6 +154,13 @@ class BranchModel {
     'code': code,
     'address': address,
     'phone': phone,
+    'phones': phones
+        .map((p) => {'number': p.number, 'type': p.type, 'label': p.label})
+        .toList(),
+    'whatsappPhone': phones
+        .where((p) => p.type == 'whatsapp')
+        .map((p) => p.number)
+        .firstOrNull ?? '',
     'latitude': latitude,
     'longitude': longitude,
     'geofenceRadiusMeters': geofenceRadiusMeters,

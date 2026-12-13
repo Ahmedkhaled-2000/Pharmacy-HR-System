@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/network/api_client.dart';
 import '../../core/services/app_realtime_socket_service.dart';
@@ -31,8 +32,35 @@ class AuthRepository {
   static const String _keyToken = 'app_auth_token';
   static const String _keyUserCode = 'app_user_code';
   static const String _keyUserPass = 'app_user_pass';
-  static const String _keyBiometricsEnabled = 'app_biometrics_enabled';
   static const String _keyCachedUserProfile = 'app_cached_user_profile';
+  static const String _keyExplicitLogout = 'session_explicitly_logged_out';
+
+  Future<void> _setExplicitLogoutFlag(bool loggedOut) async {
+    try {
+      await ShiftPersistenceService.instance.setExplicitlyLoggedOut(loggedOut);
+    } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(milliseconds: 800));
+      await prefs.setBool(_keyExplicitLogout, loggedOut);
+    } catch (_) {}
+  }
+
+  Future<bool> _isExplicitlyLoggedOut() async {
+    try {
+      if (await ShiftPersistenceService.instance.isExplicitlyLoggedOut()) {
+        return true;
+      }
+    } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(milliseconds: 800));
+      if (prefs.getBool(_keyExplicitLogout) == true) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
 
   /// فك تشفير بيانات الموظف المحفوظة محلياً بسرعة فائقة دون انتظار الشبكة
   static UserModel? parseCachedUser(String? raw) {
@@ -68,6 +96,17 @@ class AuthRepository {
 
   /// استعادة الجلسة والملف الشخصي فورياً من الذاكرة المحلية (< 10ms)
   Future<UserModel?> tryRestoreSessionFast({SecurityTimeoutScope? scope}) async {
+    if (await _isExplicitlyLoggedOut()) {
+      return null;
+    }
+    try {
+      final jwt = (await _readSafe('jwt_token', scope: scope))?.trim() ?? '';
+      final appTok = (await _readSafe(_keyToken, scope: scope))?.trim() ?? '';
+      if (jwt.isEmpty && appTok.isEmpty) {
+        return null;
+      }
+    } catch (_) {}
+
     try {
       final cachedJson = await _readSafe(_keyCachedUserProfile, scope: scope);
       final user = parseCachedUser(cachedJson);
@@ -225,6 +264,7 @@ class AuthRepository {
 
     await _writeSafe(_keyUserCode, userCode);
     await _writeSafe(_keyUserPass, userPass);
+    await _setExplicitLogoutFlag(false);
 
     if (authenticatedUser != null && authenticatedUser.id.isNotEmpty) {
       try {
@@ -290,6 +330,9 @@ class AuthRepository {
   }
 
   Future<UserModel?> tryRestoreSession({SecurityTimeoutScope? scope}) async {
+    if (await _isExplicitlyLoggedOut()) {
+      return null;
+    }
     // 1. استعادة سريعة وفورية من الكاش المحلي (Instant Restore < 10ms)
     final cached = await tryRestoreSessionFast(scope: scope);
     if (cached != null || scope?.isCancelled == true) return cached;
@@ -331,6 +374,8 @@ class AuthRepository {
       final updated = current.copyWith(
         permissions: authPerms.permissions,
         mobileDisplayMode: authPerms.displayMode,
+        screenBlockModes: authPerms.screenBlockModes,
+        activeTimedGrants: authPerms.activeTimedGrants,
         permissionsHash: authPerms.hash,
       );
       await _writeSafe(
@@ -344,6 +389,8 @@ class AuthRepository {
   }
 
   Future<void> logout() async {
+    // 1. تثبيت قفل الخروج الصريح قبل أي عمليات حذف غير متزامنة لمنع عودة الجلسة
+    await _setExplicitLogoutFlag(true);
     try {
       AppRealtimeSocketService.instance.disconnect(clearSession: true);
     } catch (_) {}
@@ -353,19 +400,21 @@ class AuthRepository {
     try {
       await _apiClient.invalidateSessionMemoryCache();
     } catch (_) {}
+    try {
+      await ShiftPersistenceService.instance.clearSessionCacheOnLogout();
+    } catch (_) {}
 
     try {
       await Future.wait([
-        _deleteSafe(_keyToken),
-        _deleteSafe('jwt_token'),
-        _deleteSafe(_keyUserCode),
-        _deleteSafe(_keyUserPass),
-        _deleteSafe(_keyCachedUserProfile),
-        ShiftPersistenceService.instance.clearSessionCacheOnLogout(),
+        _deleteSafe(_keyToken).catchError((_) {}),
+        _deleteSafe('jwt_token').catchError((_) {}),
+        _deleteSafe(_keyUserCode).catchError((_) {}),
+        _deleteSafe(_keyUserPass).catchError((_) {}),
+        _deleteSafe(_keyCachedUserProfile).catchError((_) {}),
       ]).timeout(
-        const Duration(milliseconds: 2000),
+        const Duration(milliseconds: 2500),
         onTimeout: () {
-          debugPrint('⏱️ [AuthRepo] Logout cleanup safely timed out');
+          debugPrint('⏱️ [AuthRepo] Logout KeyStore cleanup timed out cleanly (logout lock retained)');
           return [];
         },
       );
@@ -380,18 +429,6 @@ class AuthRepository {
 
   Future<String?> getStoredUserPassword() async {
     return await _securityService.read(_keyUserPass);
-  }
-
-  Future<bool> isBiometricsEnabled() async {
-    final val = await _securityService.read(_keyBiometricsEnabled);
-    return val == 'true';
-  }
-
-  Future<void> setBiometricsEnabled(bool enabled) async {
-    await _securityService.write(
-      _keyBiometricsEnabled,
-      enabled ? 'true' : 'false',
-    );
   }
 
   Future<void> saveCachedUser(UserModel user) async {
