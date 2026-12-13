@@ -1,963 +1,1199 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
-  Award,
   Users,
-  Search,
-  Calendar,
-  Filter,
+  ShoppingBag,
+  CheckCircle2,
   DollarSign,
   TrendingUp,
-  PackageCheck,
-  Clock,
-  Building2,
-  Phone,
-  FileSpreadsheet,
-  Printer,
-  ChevronDown,
-  Sparkles,
+  TrendingDown,
+  Wallet,
+  Search,
   RefreshCw,
-  CheckCircle2,
-  XCircle,
-  AlertTriangle,
-  Gift,
-  HelpCircle,
+  FileSpreadsheet,
+  Building2,
   Eye,
-  X
+  X,
+  UserCheck,
+  Package,
+  Truck,
+  ChevronRight,
+  ChevronLeft,
+  GitCompare,
+  Award
 } from 'lucide-react';
-import { outstockGetOrders, outstockGetBranches } from '../../../utils/outstockApiClient';
+import { outstockGetOwnerEmployeeSales, outstockGetBranches } from '../../../utils/outstockApiClient';
+import {
+  getCairoCurrentMonthStr,
+  shiftYearMonth,
+  formatYearMonthAr,
+  buildRecentMonthsList,
+  formatCairoShortDateTime
+} from '../../../utils/outstockDateUtils';
+import { getOutstockItemTypeMeta } from '../../../utils/outstockItemTypeHelper';
+import { getOutstockOrderTypeMeta, ORDER_TYPE_FILTER_PILLS } from '../../../utils/outstockOrderTypeHelper';
 
-/**
- * OwnerEmployeeSalesReportTab.jsx
- * تقرير مبيعات وحجوزات موظفي وصيادلة الفروع - بوابة المالك والمشرف العام
- * - متابعة عدد وتفاصيل الطلبات المحجوزة لكل موظف بكوده (order_receiver_code)
- * - تتبع مبيعات وتسليمات الموظفين (delivered_by_code)
- * - إمكانية البحث بالكود، اسم الموظف، اسم العميل، والهاتف
- * - محرك حوافز وعمولات النواقص التفاعلي (Incentive Engine)
- * - لوحة شرف أفضل الصيادلة (Top Performers Leaderboard)
- */
+function renderDeltaPill(delta, { suffix = '' } = {}) {
+  if (delta === null || delta === undefined || Number.isNaN(delta) || delta === 0) {
+    return (
+      <span style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', background: '#f1f5f9', padding: '2px 7px', borderRadius: '99px' }}>
+        مطابق
+      </span>
+    );
+  }
+  const isPos = delta > 0;
+  return (
+    <span style={{
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '3px',
+      fontSize: '11px',
+      fontWeight: 800,
+      color: isPos ? '#15803d' : '#b91c1c',
+      background: isPos ? '#dcfce7' : '#fee2e2',
+      padding: '2px 8px',
+      borderRadius: '99px'
+    }}>
+      {isPos ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
+      <span>{isPos ? `+${delta}` : delta}{suffix}</span>
+    </span>
+  );
+}
+
 export default function OwnerEmployeeSalesReportTab({ showToast = alert }) {
-  const [orders, setOrders] = useState([]);
+  const currentCairoMonth = useMemo(() => getCairoCurrentMonthStr(), []);
+  const monthOptions = useMemo(() => buildRecentMonthsList(15, currentCairoMonth), [currentCairoMonth]);
+
   const [branches, setBranches] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isFetching, setIsFetching] = useState(false);
 
-  // ── الفلاتر والبحث ──
-  const [searchEmployeeQuery, setSearchEmployeeQuery] = useState('');
-  const [searchCustomerQuery, setSearchCustomerQuery] = useState('');
+  // البيانات المجمعة من الخادم
+  const [overallStats, setOverallStats] = useState({
+    totalBooked: 0,
+    totalAvailableOrders: 0,
+    totalDelivered: 0,
+    totalBookedItems: 0,
+    totalAvailableItems: 0,
+    totalDeliveredItems: 0,
+    totalSales: 0,
+    deliveredSales: 0,
+    totalDeposits: 0,
+    overallFulfillmentRate: 0,
+    orderFulfillmentRate: 0,
+    itemFulfillmentRate: 0
+  });
+  const [splitSummary, setSplitSummary] = useState({
+    customer: { orders: 0, items: 0 },
+    branch: { orders: 0, items: 0 }
+  });
+  const [employees, setEmployees] = useState([]);
+  const [top3BookedEmployees, setTop3BookedEmployees] = useState([]);
+  const [comparison, setComparison] = useState(null);
+  const [orders, setOrders] = useState([]);
+  const [pagination, setPagination] = useState({ page: 1, pageSize: 50, totalCount: 0, totalPages: 1 });
+
+  // الفلاتر الموحدة والاحترافية
   const [selectedBranch, setSelectedBranch] = useState('all');
-  const [selectedStatusFilter, setSelectedStatusFilter] = useState('all'); // 'all' | 'delivered' | 'pending' | 'cancelled'
-  const [dateRangeType, setDateRangeType] = useState('month'); // 'today' | 'week' | 'month' | 'all' | 'custom'
+  const [orderTypeFilter, setOrderTypeFilter] = useState('customer'); // 'customer' | 'branch' | 'all'
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [dateRangeType, setDateRangeType] = useState('month'); // 'today' | 'week' | 'month' | 'month_pick' | 'custom' | 'all'
+  const [selectedMonth, setSelectedMonth] = useState(currentCairoMonth);
+  const [compareMonth, setCompareMonth] = useState('prev'); // 'prev' | 'current' | 'none' | 'YYYY-MM'
   const [customFromDate, setCustomFromDate] = useState('');
   const [customToDate, setCustomToDate] = useState('');
+  const [smartSearch, setSmartSearch] = useState('');
+  const [debouncedSmartSearch, setDebouncedSmartSearch] = useState('');
+  const [page, setPage] = useState(1);
 
-  // ── محرك العمولات والحوافز المخصص للمالك ──
-  const [commissionType, setCommissionType] = useState('fixed'); // 'fixed' (مبلغ ثابت للطلب) | 'percentage' (نسبة من الإجمالي)
-  const [commissionValue, setCommissionValue] = useState(5); // 5 ج.م افتراضياً لكل طلب مسلم
-  const [showIncentivesPanel, setShowIncentivesPanel] = useState(false);
-
-  // ── نافذة تفاصيل الطلب المحدد ──
+  // نوافذ التفاصيل
   const [selectedOrderDetails, setSelectedOrderDetails] = useState(null);
+  const [selectedEmpOrdersModal, setSelectedEmpOrdersModal] = useState(null);
 
-  // جلب الطلبات والفروع
-  const fetchReportData = async () => {
-    setIsLoading(true);
-    try {
-      const [ordersRes, branchRes] = await Promise.all([
-        outstockGetOrders({ limit: 1000 }),
-        outstockGetBranches().catch(() => null)
-      ]);
-
-      if (ordersRes?.success && Array.isArray(ordersRes.orders)) {
-        setOrders(ordersRes.orders);
-      }
-      if (branchRes?.success && Array.isArray(branchRes.branches)) {
-        setBranches(branchRes.branches);
-      }
-    } catch (e) {
-      console.warn('Fetch employee sales report error:', e);
-      showToast?.(`⚠️ خطأ في جلب بيانات التقرير: ${e.message}`);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const abortRef = useRef(null);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
-    fetchReportData();
+    outstockGetBranches().then((res) => {
+      if (res?.success && Array.isArray(res.branches)) setBranches(res.branches);
+    }).catch(() => {});
   }, []);
 
-  // تصفية الطلبات بناءً على التاريخ
-  const dateFilteredOrders = useMemo(() => {
-    const today = new Date();
-    const todayStr = today.toISOString().slice(0, 10);
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSmartSearch(smartSearch.trim());
+      setPage(1);
+    }, 280);
+    return () => clearTimeout(t);
+  }, [smartSearch]);
 
-    return orders.filter((o) => {
-      const orderDateStr = (o.created_at || '').slice(0, 10);
-      if (!orderDateStr) return true;
-
-      if (dateRangeType === 'today') {
-        return orderDateStr === todayStr;
+  useEffect(() => {
+    if (!selectedOrderDetails && !selectedEmpOrdersModal) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (selectedOrderDetails) setSelectedOrderDetails(null);
+        else if (selectedEmpOrdersModal) setSelectedEmpOrdersModal(null);
       }
-      if (dateRangeType === 'week') {
-        const past = new Date();
-        past.setDate(past.getDate() - 7);
-        const pastStr = past.toISOString().slice(0, 10);
-        return orderDateStr >= pastStr && orderDateStr <= todayStr;
-      }
-      if (dateRangeType === 'month') {
-        const firstDay = new Date(today.getFullYear(), today.getMonth(), 1).toISOString().slice(0, 10);
-        return orderDateStr >= firstDay && orderDateStr <= todayStr;
-      }
-      if (dateRangeType === 'custom') {
-        if (customFromDate && orderDateStr < customFromDate) return false;
-        if (customToDate && orderDateStr > customToDate) return false;
-      }
-      return true;
-    });
-  }, [orders, dateRangeType, customFromDate, customToDate]);
-
-  // تطبيق باقي الفلاتر (الفرع، الحالة، كود الموظف، واسم العميل)
-  const filteredOrders = useMemo(() => {
-    return dateFilteredOrders.filter((o) => {
-      // فلتر الفرع
-      if (selectedBranch !== 'all' && o.branch_id !== selectedBranch) {
-        return false;
-      }
-
-      // فلتر الحالة
-      const status = String(o.order_status || o.orderStatus || '').toLowerCase();
-      if (selectedStatusFilter === 'delivered' && status !== 'delivered') return false;
-      if (selectedStatusFilter === 'cancelled' && status !== 'cancelled') return false;
-      if (selectedStatusFilter === 'pending' && (status === 'delivered' || status === 'cancelled')) return false;
-
-      // بحث بالموظف (كود الموظف أو اسمه)
-      if (searchEmployeeQuery && String(searchEmployeeQuery).trim()) {
-        const q = String(searchEmployeeQuery).trim().toLowerCase();
-        const code = String(o.order_receiver_code || '').toLowerCase();
-        const name = String(o.order_receiver_name || o.responsible_pharmacist || '').toLowerCase();
-        const delCode = String(o.delivered_by_code || '').toLowerCase();
-        const delName = String(o.delivered_by_name || '').toLowerCase();
-
-        const match = code.includes(q) || name.includes(q) || delCode.includes(q) || delName.includes(q);
-        if (!match) return false;
-      }
-
-      // بحث بالعميل (الاسم، الهاتف، رقم الطلب)
-      if (searchCustomerQuery && String(searchCustomerQuery).trim()) {
-        const q = String(searchCustomerQuery).trim().toLowerCase();
-        const cName = String(o.customer_name || '').toLowerCase();
-        const cPhone = String(o.customer_phone || '').toLowerCase();
-        const ordNum = String(o.order_number || '').toLowerCase();
-
-        const match = cName.includes(q) || cPhone.includes(q) || ordNum.includes(q);
-        if (!match) return false;
-      }
-
-      return true;
-    });
-  }, [dateFilteredOrders, selectedBranch, selectedStatusFilter, searchEmployeeQuery, searchCustomerQuery]);
-
-  // ── التجميع الإحصائي لمبيعات وأداء كل موظف ──
-  const employeePerformanceList = useMemo(() => {
-    const map = new Map();
-
-    filteredOrders.forEach((o) => {
-      // المفتاح هو كود الموظف أو اسمه
-      const empCode = o.order_receiver_code || 'بدون كود';
-      const empName = o.order_receiver_name || o.responsible_pharmacist || 'صيدلي الفرع';
-      const key = `${empCode}___${empName}`;
-
-      if (!map.has(key)) {
-        map.set(key, {
-          code: empCode,
-          name: empName,
-          branchName: o.branch_name || 'الفرع',
-          totalOrders: 0,
-          deliveredOrders: 0,
-          pendingOrders: 0,
-          cancelledOrders: 0,
-          totalSalesAmount: 0,
-          totalDepositAmount: 0,
-          deliveredSalesAmount: 0,
-          itemsCount: 0,
-          orders: []
-        });
-      }
-
-      const entry = map.get(key);
-      entry.totalOrders += 1;
-      entry.orders.push(o);
-
-      const netAmt = parseFloat(o.net_amount || o.total_amount || 0);
-      const paidAmt = parseFloat(o.paid_amount || 0);
-      const itemsLen = Array.isArray(o.items) ? o.items.length : 1;
-
-      entry.totalSalesAmount += netAmt;
-      entry.totalDepositAmount += paidAmt;
-      entry.itemsCount += itemsLen;
-
-      const st = String(o.order_status || o.orderStatus || '').toLowerCase();
-      if (st === 'delivered') {
-        entry.deliveredOrders += 1;
-        entry.deliveredSalesAmount += netAmt;
-      } else if (st === 'cancelled') {
-        entry.cancelledOrders += 1;
-      } else {
-        entry.pendingOrders += 1;
-      }
-    });
-
-    const list = Array.from(map.values()).map((emp) => {
-      const conversionRate = emp.totalOrders > 0 ? Math.round((emp.deliveredOrders / emp.totalOrders) * 100) : 0;
-      const avgOrderValue = emp.totalOrders > 0 ? Math.round(emp.totalSalesAmount / emp.totalOrders) : 0;
-
-      // احتساب العمولة المستحقة
-      let commissionEarned = 0;
-      if (commissionType === 'fixed') {
-        commissionEarned = emp.deliveredOrders * (parseFloat(commissionValue) || 0);
-      } else {
-        commissionEarned = (emp.deliveredSalesAmount * (parseFloat(commissionValue) || 0)) / 100;
-      }
-
-      return {
-        ...emp,
-        conversionRate,
-        avgOrderValue,
-        commissionEarned
-      };
-    });
-
-    // الترتيب حسب أعلى عدد طلبات محجوزة ثم أعلى مبيعات
-    return list.sort((a, b) => b.deliveredOrders - a.deliveredOrders || b.totalSalesAmount - a.totalSalesAmount);
-  }, [filteredOrders, commissionType, commissionValue]);
-
-  // إجمالي الإحصائيات العامة
-  const overallStats = useMemo(() => {
-    let totalBooked = filteredOrders.length;
-    let totalDelivered = 0;
-    let totalSales = 0;
-    let totalDeposits = 0;
-
-    filteredOrders.forEach((o) => {
-      const net = parseFloat(o.net_amount || o.total_amount || 0);
-      const paid = parseFloat(o.paid_amount || 0);
-      totalSales += net;
-      totalDeposits += paid;
-      if (String(o.order_status || o.orderStatus || '').toLowerCase() === 'delivered') {
-        totalDelivered += 1;
-      }
-    });
-
-    const overallFulfillmentRate = totalBooked > 0 ? Math.round((totalDelivered / totalBooked) * 100) : 0;
-
-    return {
-      totalBooked,
-      totalDelivered,
-      totalSales,
-      totalDeposits,
-      overallFulfillmentRate
     };
-  }, [filteredOrders]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedOrderDetails, selectedEmpOrdersModal]);
 
-  // تصدير التقرير كملف CSV
+  const computeDateBounds = useCallback(() => {
+    if (dateRangeType === 'all' || dateRangeType === 'month_pick') return { fromDate: '', toDate: '' };
+    const toCairoYmd = (d = new Date()) => {
+      try {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(d);
+      } catch {
+        return d.toISOString().slice(0, 10);
+      }
+    };
+    const todayStr = toCairoYmd(new Date());
+    if (dateRangeType === 'today') return { fromDate: todayStr, toDate: todayStr };
+    if (dateRangeType === 'week') {
+      return { fromDate: toCairoYmd(new Date(Date.now() - 6 * 86400000)), toDate: todayStr };
+    }
+    if (dateRangeType === 'month') {
+      return { fromDate: `${todayStr.slice(0, 7)}-01`, toDate: todayStr };
+    }
+    return { fromDate: customFromDate || '', toDate: customToDate || '' };
+  }, [dateRangeType, customFromDate, customToDate]);
+
+  const fetchSalesReport = useCallback(async (forceRefresh = false) => {
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
+
+    if (employees.length === 0 && orders.length === 0) setIsLoading(true);
+    else setIsFetching(true);
+
+    try {
+      const { fromDate, toDate } = computeDateBounds();
+      const res = await outstockGetOwnerEmployeeSales({
+        branchId: selectedBranch,
+        orderType: orderTypeFilter,
+        statusFilter,
+        smartSearch: debouncedSmartSearch,
+        month: dateRangeType === 'month_pick' ? selectedMonth : (dateRangeType === 'all' ? 'all' : undefined),
+        compareMonth,
+        fromDate,
+        toDate,
+        page,
+        pageSize: 50,
+        signal: controller.signal
+      }, forceRefresh);
+
+      if (res?.aborted || seq !== reqSeqRef.current) return;
+
+      if (res?.success) {
+        setOverallStats(res.overallStats || {
+          totalBooked: 0, totalAvailableOrders: 0, totalDelivered: 0,
+          totalBookedItems: 0, totalAvailableItems: 0, totalDeliveredItems: 0,
+          totalSales: 0, deliveredSales: 0, totalDeposits: 0,
+          overallFulfillmentRate: 0, orderFulfillmentRate: 0, itemFulfillmentRate: 0
+        });
+        if (res.splitSummary) setSplitSummary(res.splitSummary);
+        setEmployees(res.employees || []);
+        setTop3BookedEmployees(Array.isArray(res.top3BookedEmployees) ? res.top3BookedEmployees : []);
+        setComparison(res.comparison || null);
+        setOrders(res.orders || []);
+        setPagination(res.pagination || { page: 1, pageSize: 50, totalCount: 0, totalPages: 1 });
+      } else {
+        showToast?.(`⚠️ ${res?.error || 'تعذر جلب تقارير مبيعات الموظفين'}`);
+      }
+    } catch (err) {
+      if (seq === reqSeqRef.current) {
+        showToast?.(`❌ خطأ: ${err.message}`);
+      }
+    } finally {
+      if (seq === reqSeqRef.current) {
+        setIsLoading(false);
+        setIsFetching(false);
+      }
+    }
+  }, [
+    selectedBranch, orderTypeFilter, statusFilter, debouncedSmartSearch,
+    dateRangeType, selectedMonth, compareMonth,
+    page, computeDateBounds, showToast
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    fetchSalesReport(false);
+    return () => abortRef.current?.abort();
+  }, [fetchSalesReport]);
+
+  const handleOpenEmployeeOrders = (emp) => {
+    const matched = orders.filter((o) =>
+      (emp.code && emp.code !== 'بدون كود' && o.order_receiver_code === emp.code) ||
+      (o.order_receiver_name || o.responsible_pharmacist) === emp.name
+    );
+    setSelectedEmpOrdersModal({ ...emp, orders: matched });
+  };
+
   const handleExportCSV = () => {
-    if (employeePerformanceList.length === 0) {
+    if (employees.length === 0) {
       showToast?.('⚠️ لا توجد بيانات للتصدير في هذا التقرير');
       return;
     }
-
     const headers = [
-      'كود الموظف',
-      'اسم الموظف / الصيدلي',
-      'الفرع',
-      'إجمالي المحجوز',
-      'الطلبات المسلمة',
-      'الطلبات قيد التنفيذ',
-      'الطلبات الملغاة',
-      'نسبة التسليم %',
-      'إجمالي المبيعات (ج.م)',
-      'العربونات المحصلة (ج.م)',
-      'العمولة المستحقة (ج.م)'
+      'كود الموظف', 'اسم الصيدلي', 'الفرع', 'الطلبات المسجلة', 'الطلبات المسلمة',
+      'نسبة التسليم', 'إجمالي المبيعات', 'المبيعات المسلمة', 'متوسط قيمة الطلب', 'العربونات المحصلة'
     ];
-
-    const rows = employeePerformanceList.map((emp) => [
-      emp.code,
-      `"${emp.name}"`,
-      `"${emp.branchName}"`,
-      emp.totalOrders,
-      emp.deliveredOrders,
-      emp.pendingOrders,
-      emp.cancelledOrders,
-      `${emp.conversionRate}%`,
-      emp.totalSalesAmount.toFixed(2),
-      emp.totalDepositAmount.toFixed(2),
-      emp.commissionEarned.toFixed(2)
-    ]);
-
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `تقرير_مبيعات_الموظفين_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const rows = employees.map((e) => [
+      `"${e.code || ''}"`,
+      `"${String(e.name || '').replace(/"/g, '""')}"`,
+      `"${e.branchName || ''}"`,
+      e.totalOrders || 0,
+      e.deliveredOrders || 0,
+      `${e.fulfillmentRate ?? e.conversionRate ?? 0}%`,
+      (e.totalSalesAmount || 0).toFixed(2),
+      (e.deliveredSalesAmount || 0).toFixed(2),
+      (e.avgOrderValue || 0).toFixed(2),
+      (e.totalDepositAmount || 0).toFixed(2)
+    ].join(','));
+    const csv = `\uFEFF${[headers.join(','), ...rows].join('\n')}`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `outstock-employee-sales-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    showToast?.('✅ تم تصدير تقرير مبيعات الموظفين بنجاح');
   };
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      {/* ── لوحة الشرف: أفضل 3 صيادلة حجزاً ومبيعات للنواقص ── */}
-      {employeePerformanceList.length > 0 && (
-        <div
-          style={{
-            background: 'linear-gradient(135deg, #042f2e 0%, #0f766e 100%)',
-            borderRadius: '16px',
-            padding: '20px 24px',
-            color: '#ffffff',
-            boxShadow: '0 10px 25px -5px rgba(15, 118, 110, 0.25)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '16px'
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{ background: 'rgba(255,255,255,0.15)', padding: '8px', borderRadius: '10px' }}>
-                <Award size={24} color="#fef08a" />
-              </div>
-              <div>
-                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 800 }}>
-                  🏆 لوحة الشرف وأبطال مبيعات النواقص بالمجموعة
-                </h3>
-                <p style={{ margin: 0, fontSize: '12px', color: '#ccfbf1', marginTop: '2px' }}>
-                  ترتيب صيادلة وكاشير الفروع الأكثر إنقاذاً لبيعات الأدوية الناقصة وتحقيقاً للأرباح
-                </p>
-              </div>
-            </div>
+  const getOrderItemsSummary = (ord) => {
+    const list = Array.isArray(ord?.items) ? ord.items : [];
+    if (list.length === 0) return { primaryName: 'بدون أصناف مسجلة', extraCount: 0 };
+    const first = list[0]?.medicationName || list[0]?.medication_name || 'صنف دوائي';
+    return { primaryName: first, extraCount: Math.max(0, list.length - 1) };
+  };
 
+  const renderOrderStatusBadge = (status) => {
+    const s = String(status || '').toLowerCase();
+    if (s === 'delivered') {
+      return <span className="outstock-badge available">✅ تم التسليم للعميل</span>;
+    }
+    if (s === 'partially_delivered') {
+      return <span className="outstock-badge partial">📦 تسليم جزئي</span>;
+    }
+    if (s === 'ready_for_pickup') {
+      return <span className="outstock-badge available">🏪 تم التوفير (جاهز للاستلام)</span>;
+    }
+    if (s === 'partially_available') {
+      return <span className="outstock-badge partial">✂️ تم التوفير جزئياً</span>;
+    }
+    if (s === 'in_preparation') {
+      return <span className="outstock-badge partial">🚚 قيد التجهيز بالمشتريات</span>;
+    }
+    if (['all_unavailable', 'unavailable_in_market', 'unavailable'].includes(s)) {
+      return <span className="outstock-badge unavailable">❌ غير متوفر (عجز سوقي)</span>;
+    }
+    if (['pending', 'pending_procurement'].includes(s)) {
+      return <span className="outstock-badge pending">⏳ بانتظار رد المشتريات</span>;
+    }
+    if (['cancelled', 'returned', 'all_returned'].includes(s)) {
+      return <span className="outstock-badge unavailable">🚫 ملغي / مرتجع</span>;
+    }
+    return <span className="outstock-badge pending">⏳ قيد المتابعة</span>;
+  };
+
+  const renderItemStatusBadge = (itemStatus) => {
+    const st = String(itemStatus || '').toLowerCase();
+    if (st === 'delivered') {
+      return <span className="outstock-badge available" style={{ fontSize: '11px' }}>✅ تم التسليم</span>;
+    }
+    if (['available_by_procurement', 'available', 'ready_for_pickup'].includes(st)) {
+      return <span className="outstock-badge available" style={{ fontSize: '11px' }}>✅ تم التوفير</span>;
+    }
+    if (['unavailable_in_market', 'unavailable'].includes(st)) {
+      return <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>❌ غير متوفر (عجز سوقي)</span>;
+    }
+    if (st === 'in_preparation') {
+      return <span className="outstock-badge partial" style={{ fontSize: '11px' }}>🚚 قيد التجهيز</span>;
+    }
+    if (st === 'cancelled_by_customer' || st === 'cancelled') {
+      return <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>🚫 ملغي بطلب العميل</span>;
+    }
+    if (st === 'returned') {
+      return <span className="outstock-badge unavailable" style={{ fontSize: '11px' }}>↩️ مرتجع</span>;
+    }
+    return <span className="outstock-badge pending" style={{ fontSize: '11px' }}>⏳ بانتظار المشتريات</span>;
+  };
+
+  const activePeriodLabel = dateRangeType === 'month_pick'
+    ? formatYearMonthAr(selectedMonth)
+    : dateRangeType === 'month'
+    ? formatYearMonthAr(currentCairoMonth)
+    : dateRangeType === 'today'
+    ? 'اليوم'
+    : dateRangeType === 'week'
+    ? 'آخر 7 أيام'
+    : dateRangeType === 'all'
+    ? 'كافة الفترات'
+    : `${customFromDate || '—'} إلى ${customToDate || '—'}`;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', direction: 'rtl' }}>
+      {/* الترويسة الاحترافية العلوية + لوحة البحث الذكي والفلاتر */}
+      <div
+        className="outstock-card"
+        style={{
+          padding: 0,
+          overflow: 'hidden',
+          border: '1px solid #e2e8f0',
+          boxShadow: '0 6px 20px -6px rgba(15, 23, 42, 0.08)'
+        }}
+      >
+        {/* شريط الترويسة الداكن الموحد */}
+        <div style={{
+          background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 55%, #0f172a 100%)',
+          color: '#ffffff',
+          padding: '16px 20px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '12px'
+        }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Users size={20} style={{ color: '#a5b4fc' }} />
+              <span>تقارير مبيعات الموظفين والحجوزات</span>
+            </h3>
+            <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: '#cbd5e1' }}>
+              الفترة: <strong style={{ color: '#fff' }}>{activePeriodLabel}</strong>
+              {comparison?.compareMonth ? ` • مقارنة بـ ${formatYearMonthAr(comparison.compareMonth)}` : ''}
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             <button
               type="button"
-              className="outstock-btn"
-              style={{
-                background: showIncentivesPanel ? '#fef08a' : 'rgba(255,255,255,0.2)',
-                color: showIncentivesPanel ? '#0f766e' : '#ffffff',
-                border: '1px solid rgba(255,255,255,0.3)',
-                fontSize: '12px',
-                fontWeight: 800,
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-              onClick={() => setShowIncentivesPanel((prev) => !prev)}
+              className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+              onClick={() => fetchSalesReport(true)}
+              disabled={isFetching}
+              style={{ background: 'rgba(255,255,255,0.14)', color: '#fff', borderColor: 'rgba(255,255,255,0.25)' }}
             >
-              <Gift size={14} />
-              <span>{showIncentivesPanel ? 'إخفاء حاسبة الحوافز' : '⚙️ ضبط حوافز وعمولات النواقص'}</span>
+              <RefreshCw size={14} className={isFetching ? 'outstock-spin' : ''} />
+              <span>{isFetching ? 'تحديث...' : 'تحديث'}</span>
+            </button>
+            <button
+              type="button"
+              className="outstock-btn outstock-btn-primary outstock-btn-sm"
+              onClick={handleExportCSV}
+              title="تصدير التقرير لملف Excel / CSV"
+              style={{ background: '#10b981', borderColor: '#059669' }}
+            >
+              <FileSpreadsheet size={14} />
+              <span>تصدير Excel</span>
             </button>
           </div>
+        </div>
 
-          {/* أفضل 3 موظفين */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px' }}>
-            {employeePerformanceList.slice(0, 3).map((topEmp, idx) => {
-              const medalColor = idx === 0 ? '#fef08a' : idx === 1 ? '#e2e8f0' : '#fed7aa';
-              const rankLabel = idx === 0 ? '🥇 المركز الأول' : idx === 1 ? '🥈 المركز الثاني' : '🥉 المركز الثالث';
+        {/* شريط البحث الذكي الشامل + الفلاتر المرتبة */}
+        <div style={{ padding: '14px 18px', background: '#f8fafc', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          {/* البحث الذكي الشامل الموحد */}
+          <div style={{ position: 'relative' }}>
+            <Search size={16} style={{ position: 'absolute', right: '14px', top: '50%', transform: 'translateY(-50%)', color: '#4f46e5', pointerEvents: 'none' }} />
+            <input
+              type="text"
+              className="outstock-input"
+              placeholder="🔍 بحث ذكي شامل: ابحث باسم الصيدلي أو الكود، رقم الطلب، اسم العميل أو الهاتف، أو اسم الدواء..."
+              value={smartSearch}
+              onChange={(e) => setSmartSearch(e.target.value)}
+              style={{
+                width: '100%',
+                paddingRight: '40px',
+                paddingLeft: smartSearch ? '36px' : '14px',
+                height: '44px',
+                fontSize: '13.5px',
+                fontWeight: 600,
+                background: '#ffffff',
+                border: '1.5px solid #c7d2fe',
+                borderRadius: '12px',
+                boxShadow: '0 2px 6px rgba(79, 70, 229, 0.06)'
+              }}
+            />
+            {smartSearch && (
+              <button
+                type="button"
+                onClick={() => setSmartSearch('')}
+                aria-label="مسح البحث"
+                style={{
+                  position: 'absolute',
+                  left: '10px',
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: '#e2e8f0',
+                  border: 'none',
+                  borderRadius: '99px',
+                  width: '24px',
+                  height: '24px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  color: '#475569'
+                }}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+
+          {/* شبكة الفلاتر النظيفة */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', alignItems: 'end' }}>
+            <div>
+              <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>🎯 نوع الطلب</label>
+              <select className="outstock-select" value={orderTypeFilter} onChange={(e) => { setOrderTypeFilter(e.target.value); setPage(1); }} style={{ background: '#fff', fontWeight: 800 }}>
+                <option value="customer">👤 طلبات العملاء فقط ({splitSummary.customer.orders} طلب • {splitSummary.customer.items} صنف)</option>
+                <option value="branch">📦 عجز الفروع فقط ({splitSummary.branch.orders} طلب • {splitSummary.branch.items} صنف)</option>
+                <option value="all">🌐 الكل معاً ({splitSummary.customer.orders + splitSummary.branch.orders} طلب)</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>🏥 الفرع</label>
+              <select className="outstock-select" value={selectedBranch} onChange={(e) => { setSelectedBranch(e.target.value); setPage(1); }} style={{ background: '#fff' }}>
+                <option value="all">جميع الفروع ({branches.length})</option>
+                {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </div>
+
+            <div>
+              <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>📌 حالة الطلب</label>
+              <select className="outstock-select" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }} style={{ background: '#fff' }}>
+                <option value="all">كافة الحالات</option>
+                <option value="delivered">✅ الطلبات المسلمة للعميل</option>
+                <option value="ready_for_pickup">🏪 تم التوفير (جاهز للاستلام)</option>
+                <option value="in_preparation">🚚 قيد التجهيز بالمشتريات</option>
+                <option value="pending_procurement">⏳ بانتظار رد المشتريات فقط</option>
+                <option value="unavailable">❌ غير متوفر (عجز سوقي)</option>
+                <option value="pending">📋 كافة الطلبات غير المسلمة</option>
+                <option value="cancelled">🚫 الملغاة / المرتجعة</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>📅 الفترة الزمنية</label>
+              <select className="outstock-select" value={dateRangeType} onChange={(e) => { setDateRangeType(e.target.value); setPage(1); }} style={{ background: '#fff' }}>
+                <option value="month">هذا الشهر</option>
+                <option value="month_pick">تحديد شهر معين 📅</option>
+                <option value="today">اليوم</option>
+                <option value="week">آخر 7 أيام</option>
+                <option value="custom">نطاق تاريخ مخصص</option>
+                <option value="all">كل الأوقات</option>
+              </select>
+            </div>
+
+            {dateRangeType === 'month_pick' && (
+              <div>
+                <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>🗓️ الشهر المحدد</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+                    onClick={() => { setSelectedMonth(shiftYearMonth(selectedMonth, -1)); setPage(1); }}
+                    style={{ padding: '7px 9px', background: '#fff' }}
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                  <select className="outstock-select" value={selectedMonth} onChange={(e) => { setSelectedMonth(e.target.value); setPage(1); }} style={{ flex: 1, background: '#fff' }}>
+                    {monthOptions.map((m) => <option key={m.value} value={m.value}>{m.label} ({m.value})</option>)}
+                  </select>
+                  <button
+                    type="button"
+                    className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+                    onClick={() => { setSelectedMonth(shiftYearMonth(selectedMonth, 1)); setPage(1); }}
+                    disabled={selectedMonth >= currentCairoMonth}
+                    style={{ padding: '7px 9px', background: '#fff' }}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {dateRangeType === 'custom' && (
+              <>
+                <div>
+                  <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>من تاريخ</label>
+                  <input type="date" className="outstock-input" value={customFromDate} onChange={(e) => { setCustomFromDate(e.target.value); setPage(1); }} style={{ background: '#fff' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>إلى تاريخ</label>
+                  <input type="date" className="outstock-input" value={customToDate} onChange={(e) => { setCustomToDate(e.target.value); setPage(1); }} style={{ background: '#fff' }} />
+                </div>
+              </>
+            )}
+
+            <div>
+              <label style={{ fontSize: '11.5px', color: '#475569', fontWeight: 700, display: 'block', marginBottom: '4px' }}>📡 رادار المقارنة بالشهر</label>
+              <select className="outstock-select" value={compareMonth} onChange={(e) => setCompareMonth(e.target.value)} style={{ background: '#fff' }}>
+                <option value="prev">الشهر السابق للفترة المختارة</option>
+                <option value="current">الشهر الحالي ({formatYearMonthAr(currentCairoMonth)})</option>
+                <option value="none">إخفاء المقارنة</option>
+                {monthOptions.map((m) => <option key={`cmp_${m.value}`} value={m.value}>مقارنة بـ {m.label}</option>)}
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* بطاقات الفصل السريع: طلبات وأصناف العملاء مقابل طلبات وأصناف عجز الفرع */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
+        {ORDER_TYPE_FILTER_PILLS.filter(p => p.id !== 'all').map((pill) => {
+          const isCust = pill.id === 'customer';
+          const info = isCust ? splitSummary.customer : splitSummary.branch;
+          const active = orderTypeFilter === pill.id;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => { setOrderTypeFilter(active ? 'all' : pill.id); setPage(1); }}
+              style={{
+                textAlign: 'right',
+                cursor: 'pointer',
+                background: active ? (isCust ? '#f0f9ff' : '#fffbeb') : '#ffffff',
+                border: active ? `2px solid ${isCust ? '#0284c7' : '#d97706'}` : '1px solid #e2e8f0',
+                borderRight: `4px solid ${isCust ? '#0284c7' : '#d97706'}`,
+                borderRadius: '12px',
+                padding: '10px 14px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center'
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '11.5px', fontWeight: 800, color: isCust ? '#0369a1' : '#92400e' }}>{pill.label}</div>
+                <div style={{ fontSize: '16px', fontWeight: 900, color: '#0f172a', marginTop: '2px' }}>
+                  {info.orders} طلب <span style={{ fontSize: '12.5px', fontWeight: 700, color: '#475569' }}>• {info.items} صنف</span>
+                </div>
+              </div>
+              <span style={{ fontSize: '11px', fontWeight: 800, color: active ? '#15803d' : '#64748b' }}>
+                {active ? '✓ نشط' : 'اضغط للفلترة'}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* بانر أبطال الحجز: أعلى 3 موظفين في حجز طلبات العملاء ومتابعة تسليمها (مربوط بالمتوفر + الطلبات والأصناف معاً) */}
+      {top3BookedEmployees.length > 0 && (
+        <div
+          className="outstock-card"
+          style={{
+            padding: '16px',
+            background: 'linear-gradient(135deg, #fffbeb 0%, #fef3c7 35%, #f8fafc 100%)',
+            border: '1.5px solid #fcd34d',
+            borderRadius: '16px',
+            boxShadow: '0 6px 18px -6px rgba(217, 119, 6, 0.16)'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
+            <div>
+              <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 900, color: '#78350f', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Award size={19} style={{ color: '#d97706' }} />
+                <span>أعلى 3 موظفين في حجز طلبات العملاء ومتابعة تسليمها</span>
+              </h4>
+              <div style={{ fontSize: '11.5px', color: '#92400e', fontWeight: 700, marginTop: '2px' }}>
+                يُقاس الإنجاز الفعلي بنسبة تسليم الطلبات والأصناف التي تم توافرها من المشتريات (وليس المرسلة فقط)
+              </div>
+            </div>
+            <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#92400e', background: '#fef3c7', padding: '3px 10px', borderRadius: '99px', border: '1px solid #fde68a' }}>
+              {activePeriodLabel}
+            </span>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px' }}>
+            {top3BookedEmployees.map((emp, idx) => {
+              const medalCfg = idx === 0
+                ? { icon: '🥇', title: 'المركز الأول', border: '#f59e0b', bg: 'linear-gradient(135deg, #ffffff 0%, #fef3c7 100%)', pillBg: '#fef3c7', pillColor: '#92400e', barColor: '#d97706' }
+                : idx === 1
+                ? { icon: '🥈', title: 'المركز الثاني', border: '#94a3b8', bg: 'linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%)', pillBg: '#f1f5f9', pillColor: '#334155', barColor: '#475569' }
+                : { icon: '🥉', title: 'المركز الثالث', border: '#fb923c', bg: 'linear-gradient(135deg, #ffffff 0%, #ffedd5 100%)', pillBg: '#ffedd5', pillColor: '#9a3412', barColor: '#ea580c' };
+
+              const sentOrd = emp.sentToProcurementOrders || emp.totalOrders || 0;
+              const availOrd = emp.availableOrders ?? 0;
+              const delOrd = emp.deliveredOrders || 0;
+              const ordRate = emp.orderDeliveryRate ?? (availOrd > 0 ? Math.min(100, Math.round((delOrd / availOrd) * 100)) : 0);
+
+              const bookedItm = emp.bookedItems ?? 0;
+              const availItm = emp.availableItems ?? 0;
+              const delItm = emp.deliveredItems ?? 0;
+              const itmRate = emp.itemDeliveryRate ?? (availItm > 0 ? Math.min(100, Math.round((delItm / availItm) * 100)) : 0);
 
               return (
                 <div
-                  key={idx}
+                  key={`top3_${emp.code}_${emp.name}_${idx}`}
+                  onClick={() => setSmartSearch(emp.code && emp.code !== 'بدون كود' ? emp.code : emp.name)}
+                  title="اضغط لعرض حجوزات هذا الصيدلي"
                   style={{
-                    background: 'rgba(255, 255, 255, 0.1)',
-                    backdropFilter: 'blur(8px)',
-                    border: '1px solid rgba(255, 255, 255, 0.2)',
-                    borderRadius: '12px',
-                    padding: '14px',
+                    background: medalCfg.bg,
+                    border: `1.5px solid ${medalCfg.border}`,
+                    borderRadius: '14px',
+                    padding: '13px 15px',
+                    cursor: 'pointer',
                     display: 'flex',
                     flexDirection: 'column',
-                    gap: '8px'
+                    gap: '8px',
+                    boxShadow: '0 3px 10px rgba(15, 23, 42, 0.05)'
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 800, color: medalColor }}>
-                      {rankLabel}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 900, background: medalCfg.pillBg, color: medalCfg.pillColor, padding: '2px 9px', borderRadius: '99px' }}>
+                      {medalCfg.icon} {medalCfg.title}
                     </span>
-                    <span style={{ background: 'rgba(0,0,0,0.25)', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold' }}>
-                      كود: {topEmp.code}
-                    </span>
+                    <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                      <span style={{ fontSize: '10.5px', fontWeight: 800, color: '#15803d', background: '#dcfce7', padding: '2px 7px', borderRadius: '99px' }}>
+                        أصناف {itmRate}%
+                      </span>
+                      <span style={{ fontSize: '10.5px', fontWeight: 800, color: '#0369a1', background: '#e0f2fe', padding: '2px 7px', borderRadius: '99px' }}>
+                        طلبات {ordRate}%
+                      </span>
+                    </div>
                   </div>
 
-                  <strong style={{ fontSize: '15px' }}>{topEmp.name}</strong>
-                  <span style={{ fontSize: '11.5px', color: '#ccfbf1' }}>🏢 {topEmp.branchName}</span>
+                  <div>
+                    <div style={{ fontWeight: 900, fontSize: '14px', color: '#0f172a', lineHeight: 1.35 }}>
+                      {emp.name}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '2px' }}>
+                      {emp.branchName} • كود: {emp.code}
+                    </div>
+                  </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '4px', fontSize: '12px', borderTop: '1px solid rgba(255,255,255,0.15)', paddingTop: '6px' }}>
-                    <span>سلم: <strong>{topEmp.deliveredOrders}</strong> من {topEmp.totalOrders}</span>
-                    <span>المبيعات: <strong>{topEmp.deliveredSalesAmount.toFixed(0)} ج.م</strong></span>
+                  {/* تسليم الأصناف والطلبات المرتبطة بما تم توافره */}
+                  <div style={{ background: 'rgba(255,255,255,0.9)', borderRadius: '10px', padding: '8px 10px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                    <div>
+                      <div style={{ fontSize: '11.5px', fontWeight: 800, color: '#1e293b', display: 'flex', justifyContent: 'space-between', gap: '4px', flexWrap: 'wrap' }}>
+                        <span>
+                          💊 تسليم <strong style={{ color: '#15803d', fontSize: '13.5px' }}>{delItm}</strong> صنف من أصل{' '}
+                          <strong style={{ color: '#0369a1', fontSize: '13.5px' }}>{availItm}</strong> صنف متوفر
+                        </span>
+                        <span style={{ fontSize: '10.5px', color: '#64748b' }}>({bookedItm} محجوز)</span>
+                      </div>
+                      <div style={{ height: '5px', background: '#e2e8f0', borderRadius: '99px', overflow: 'hidden', marginTop: '4px' }}>
+                        <div style={{ width: `${Math.min(100, itmRate)}%`, height: '100%', background: '#16a34a' }} />
+                      </div>
+                    </div>
+
+                    <div style={{ borderTop: '1px dashed #e2e8f0', paddingTop: '6px' }}>
+                      <div style={{ fontSize: '11.5px', fontWeight: 800, color: '#1e293b', display: 'flex', justifyContent: 'space-between', gap: '4px', flexWrap: 'wrap' }}>
+                        <span>
+                          🧾 تسليم <strong style={{ color: '#15803d', fontSize: '13.5px' }}>{delOrd}</strong> طلب من أصل{' '}
+                          <strong style={{ color: '#1d4ed8', fontSize: '13.5px' }}>{availOrd}</strong> طلب متوفر
+                        </span>
+                        <span style={{ fontSize: '10.5px', color: '#64748b' }}>({sentOrd} مرسل)</span>
+                      </div>
+                      <div style={{ height: '5px', background: '#e2e8f0', borderRadius: '99px', overflow: 'hidden', marginTop: '4px' }}>
+                        <div style={{ width: `${Math.min(100, ordRate)}%`, height: '100%', background: medalCfg.barColor }} />
+                      </div>
+                    </div>
                   </div>
                 </div>
               );
             })}
           </div>
-
-          {/* لوحة ضبط محرك الحوافز المنسدلة */}
-          {showIncentivesPanel && (
-            <div
-              style={{
-                background: '#ffffff',
-                borderRadius: '12px',
-                padding: '16px',
-                color: '#0f172a',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: '14px'
-              }}
-            >
-              <div>
-                <strong style={{ fontSize: '14px', display: 'block', color: '#0f766e' }}>
-                  💡 محرك احتساب حوافز وعمولات النواقص للصيادلة
-                </strong>
-                <p style={{ margin: 0, fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
-                  خصص مكافأة أو عمولة لكل طلب دواء ناقص ينجح الصيدلي في حجزه وتسليمه لتحفيز عدم خروج أي عميل بدون تلبية دوائه
-                </p>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <select
-                  value={commissionType}
-                  onChange={(e) => setCommissionType(e.target.value)}
-                  className="outstock-form-select"
-                  style={{ height: '36px', fontSize: '12.5px' }}
-                >
-                  <option value="fixed">مبلغ ثابت لكل طلب مسلم (ج.م)</option>
-                  <option value="percentage">نسبة مئوية من قيمة المبيعات (%)</option>
-                </select>
-
-                <input
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={commissionValue}
-                  onChange={(e) => setCommissionValue(e.target.value)}
-                  className="outstock-form-input"
-                  style={{ width: '90px', height: '36px', fontWeight: 'bold' }}
-                />
-
-                <span style={{ fontSize: '13px', fontWeight: 'bold', color: '#0f766e' }}>
-                  {commissionType === 'fixed' ? 'ج.م / طلب' : '%'}
-                </span>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
-      {/* ── بطاقات المؤشرات الرقمية العامة ── */}
-      <div className="outstock-stats-grid">
-        <div className="outstock-stat-card">
+      {/* بطاقات الأداء الإجمالي (4 بطاقات متناسقة بدون عمولات مصطنعة) */}
+      <div className="outstock-stats-grid" style={{ opacity: isFetching ? 0.7 : 1, transition: 'opacity 0.2s ease' }}>
+        <div className="outstock-stat-card" style={{ borderRight: '4px solid #2563eb' }}>
+          <div className="outstock-stat-icon" style={{ background: '#eff6ff', color: '#2563eb' }}><ShoppingBag size={20} /></div>
           <div className="outstock-stat-info">
-            <p>إجمالي الطلبات المحجوزة</p>
-            <h3 style={{ color: '#0d9488' }}>{overallStats.totalBooked} طلب</h3>
-          </div>
-          <div className="outstock-stat-icon" style={{ background: '#ccfbf1', color: '#0f766e' }}>
-            <Calendar size={22} />
+            <span className="outstock-stat-label">إجمالي المحجوز (طلبات / أصناف)</span>
+            <strong className="outstock-stat-value">{overallStats.totalBooked} طلب • {overallStats.totalBookedItems || 0} صنف</strong>
+            {comparison && <div style={{ marginTop: '4px' }}>{renderDeltaPill(comparison.deltas.bookedDelta)}</div>}
           </div>
         </div>
 
-        <div className="outstock-stat-card">
+        <div className="outstock-stat-card" style={{ borderRight: '4px solid #16a34a' }}>
+          <div className="outstock-stat-icon" style={{ background: '#dcfce7', color: '#16a34a' }}><CheckCircle2 size={20} /></div>
           <div className="outstock-stat-info">
-            <p>طلبات تم تسليمها بنجاح للعميل</p>
-            <h3 style={{ color: '#16a34a' }}>{overallStats.totalDelivered} طلب</h3>
-          </div>
-          <div className="outstock-stat-icon" style={{ background: '#dcfce7', color: '#16a34a' }}>
-            <PackageCheck size={22} />
+            <span className="outstock-stat-label">المسلّم من المتوفر (طلبات + أصناف)</span>
+            <strong className="outstock-stat-value" style={{ color: '#15803d' }}>
+              {overallStats.totalDelivered}/{overallStats.totalAvailableOrders || 0} طلب • {overallStats.totalDeliveredItems || 0}/{overallStats.totalAvailableItems || 0} صنف ({overallStats.overallFulfillmentRate}%)
+            </strong>
+            {comparison && <div style={{ marginTop: '4px' }}>{renderDeltaPill(comparison.deltas.deliveredDelta)}</div>}
           </div>
         </div>
 
-        <div className="outstock-stat-card">
+        <div className="outstock-stat-card" style={{ borderRight: '4px solid #059669' }}>
+          <div className="outstock-stat-icon" style={{ background: '#ecfdf5', color: '#059669' }}><DollarSign size={20} /></div>
           <div className="outstock-stat-info">
-            <p>إجمالي قيمة المبيعات المحققة</p>
-            <h3 style={{ color: '#0284c7' }}>{overallStats.totalSales.toFixed(2)} ج.م</h3>
-          </div>
-          <div className="outstock-stat-icon" style={{ background: '#e0f2fe', color: '#0284c7' }}>
-            <DollarSign size={22} />
-          </div>
-        </div>
-
-        <div className="outstock-stat-card">
-          <div className="outstock-stat-info">
-            <p>معدل التسليم والتحويل (Fulfillment)</p>
-            <h3 style={{ color: overallStats.overallFulfillmentRate >= 70 ? '#16a34a' : '#d97706' }}>
-              {overallStats.overallFulfillmentRate}%
-            </h3>
-          </div>
-          <div className="outstock-stat-icon" style={{ background: '#fef3c7', color: '#d97706' }}>
-            <TrendingUp size={22} />
-          </div>
-        </div>
-      </div>
-
-      {/* ── شريط الفلاتر والبحث المتقدم ── */}
-      <div className="outstock-card" style={{ padding: '16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: '320px', flexWrap: 'wrap' }}>
-            {/* بحث بكود أو اسم الموظف */}
-            <div className="outstock-search-bar" style={{ flex: '1 1 200px' }}>
-              <Search size={16} className="outstock-search-icon" />
-              <input
-                type="text"
-                placeholder="ابحث بكود الموظف أو اسم الصيدلي..."
-                value={searchEmployeeQuery}
-                onChange={(e) => setSearchEmployeeQuery(e.target.value)}
-                className="outstock-search-input"
-              />
-            </div>
-
-            {/* بحث باسم العميل أو هاتفه أو رقم الطلب */}
-            <div className="outstock-search-bar" style={{ flex: '1 1 200px' }}>
-              <Search size={16} className="outstock-search-icon" style={{ color: '#0284c7' }} />
-              <input
-                type="text"
-                placeholder="ابحث باسم العميل أو الهاتف أو رقم الطلب..."
-                value={searchCustomerQuery}
-                onChange={(e) => setSearchCustomerQuery(e.target.value)}
-                className="outstock-search-input"
-              />
-            </div>
-
-            {/* فلتر الفرع */}
-            <select
-              value={selectedBranch}
-              onChange={(e) => setSelectedBranch(e.target.value)}
-              className="outstock-form-select"
-              style={{ minWidth: '150px', height: '40px' }}
-            >
-              <option value="all">🏢 جميع الفروع ({branches.length})</option>
-              {branches.map((b) => (
-                <option key={b.id} value={b.id}>{b.name}</option>
-              ))}
-            </select>
-
-            {/* فلتر حالة الطلب */}
-            <select
-              value={selectedStatusFilter}
-              onChange={(e) => setSelectedStatusFilter(e.target.value)}
-              className="outstock-form-select"
-              style={{ minWidth: '140px', height: '40px' }}
-            >
-              <option value="all">كل حالات الطلبات</option>
-              <option value="delivered">تم التسليم بنجاح ✅</option>
-              <option value="pending">قيد التوريد والتنفيذ ⏳</option>
-              <option value="cancelled">طلبات ملغاة ❌</option>
-            </select>
-
-            {/* فلتر الفترة الزمنية */}
-            <select
-              value={dateRangeType}
-              onChange={(e) => setDateRangeType(e.target.value)}
-              className="outstock-form-select"
-              style={{ minWidth: '130px', height: '40px' }}
-            >
-              <option value="today">طلبات اليوم</option>
-              <option value="week">آخر 7 أيام</option>
-              <option value="month">الشهر الحالي</option>
-              <option value="all">كل الأوقات</option>
-              <option value="custom">نطاق مخصص...</option>
-            </select>
-
-            {dateRangeType === 'custom' && (
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                <input
-                  type="date"
-                  value={customFromDate}
-                  onChange={(e) => setCustomFromDate(e.target.value)}
-                  className="outstock-form-input"
-                  style={{ height: '40px', fontSize: '12px' }}
-                />
-                <span style={{ fontSize: '12px' }}>إلى</span>
-                <input
-                  type="date"
-                  value={customToDate}
-                  onChange={(e) => setCustomToDate(e.target.value)}
-                  className="outstock-form-input"
-                  style={{ height: '40px', fontSize: '12px' }}
-                />
+            <span className="outstock-stat-label">إجمالي قيمة المبيعات</span>
+            <strong className="outstock-stat-value" style={{ color: '#047857' }}>
+              {(overallStats.totalSales || 0).toLocaleString('ar-EG', { minimumFractionDigits: 2 })} ج.م
+            </strong>
+            {comparison && (
+              <div style={{ marginTop: '4px' }}>
+                {renderDeltaPill(comparison.deltas.salesPct !== null ? comparison.deltas.salesPct : comparison.deltas.salesDelta, { suffix: comparison.deltas.salesPct !== null ? '%' : ' ج.م' })}
               </div>
             )}
           </div>
+        </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <button
-              type="button"
-              className="outstock-btn outstock-btn-secondary"
-              onClick={fetchReportData}
-              title="تحديث البيانات اللحظية"
-            >
-              <RefreshCw size={14} className={isLoading ? 'outstock-spin' : ''} />
-              <span>تحديث</span>
-            </button>
-
-            <button
-              type="button"
-              className="outstock-btn outstock-btn-secondary"
-              onClick={handleExportCSV}
-              style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
-              title="تصدير التقرير لملف Excel / CSV"
-            >
-              <FileSpreadsheet size={15} color="#16a34a" />
-              <span>تصدير Excel</span>
-            </button>
+        <div className="outstock-stat-card" style={{ borderRight: '4px solid #0284c7' }}>
+          <div className="outstock-stat-icon" style={{ background: '#f0f9ff', color: '#0284c7' }}><Wallet size={20} /></div>
+          <div className="outstock-stat-info">
+            <span className="outstock-stat-label">المبيعات المسلمة والعربونات</span>
+            <strong className="outstock-stat-value" style={{ color: '#0369a1' }}>
+              {(overallStats.deliveredSales || 0).toLocaleString('ar-EG', { minimumFractionDigits: 2 })} ج.م
+            </strong>
+            <span style={{ fontSize: '11.5px', color: '#64748b', fontWeight: 700 }}>
+              عربونات محصلة: {(overallStats.totalDeposits || 0).toLocaleString('ar-EG', { minimumFractionDigits: 0 })} ج.م
+            </span>
           </div>
         </div>
       </div>
 
-      {/* ── جدول أداء ومبيعات الموظفين المجمع ── */}
-      <div className="outstock-card">
-        <div className="outstock-card-header">
-          <h3 className="outstock-card-title">
-            <span>👥 مصفوفة مبيعات وحجوزات الصيادلة والموظفين (حسب كود الموظف)</span>
-            <span style={{ fontSize: '13px', color: '#0d9488', fontWeight: 800 }}>
-              ({employeePerformanceList.length} موظف مسجل)
-            </span>
-          </h3>
+      {/* رادار مقارنة مبيعات الموظفين */}
+      {comparison && comparison.compareOverallStats && (
+        <div className="outstock-card" style={{ padding: '14px 16px', background: 'linear-gradient(135deg, #f8fafc 0%, #eef2ff 100%)', border: '1px solid #c7d2fe' }}>
+          <h4 style={{ margin: '0 0 10px', fontSize: '14px', fontWeight: 800, color: '#1e1b4b', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <GitCompare size={16} style={{ color: '#4f46e5' }} />
+            <span>رادار مقارنة مبيعات الموظفين: {activePeriodLabel} مقابل {formatYearMonthAr(comparison.compareMonth)}</span>
+          </h4>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
+            <div style={{ background: '#fff', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+              <div style={{ fontSize: '11px', color: '#64748b' }}>الطلبات المسجلة</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px' }}>
+                <strong>{overallStats.totalBooked} <span style={{ fontSize: '11px', color: '#94a3b8' }}>(كان {comparison.compareOverallStats.totalBooked})</span></strong>
+                {renderDeltaPill(comparison.deltas.bookedDelta)}
+              </div>
+            </div>
+            <div style={{ background: '#fff', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+              <div style={{ fontSize: '11px', color: '#64748b' }}>الطلبات المسلمة</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px' }}>
+                <strong>{overallStats.totalDelivered} <span style={{ fontSize: '11px', color: '#94a3b8' }}>(كان {comparison.compareOverallStats.totalDelivered})</span></strong>
+                {renderDeltaPill(comparison.deltas.deliveredDelta)}
+              </div>
+            </div>
+            <div style={{ background: '#fff', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+              <div style={{ fontSize: '11px', color: '#64748b' }}>نسبة إتمام التسليم</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px' }}>
+                <strong>{overallStats.overallFulfillmentRate}% <span style={{ fontSize: '11px', color: '#94a3b8' }}>(كان {comparison.compareOverallStats.overallFulfillmentRate}%)</span></strong>
+                {renderDeltaPill(comparison.deltas.fulfillmentDelta, { suffix: '%' })}
+              </div>
+            </div>
+            <div style={{ background: '#fff', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+              <div style={{ fontSize: '11px', color: '#64748b' }}>قيمة المبيعات</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px' }}>
+                <strong>{(overallStats.totalSales || 0).toFixed(0)} ج.م</strong>
+                {renderDeltaPill(comparison.deltas.salesPct ?? comparison.deltas.salesDelta, { suffix: comparison.deltas.salesPct !== null ? '%' : ' ج.م' })}
+              </div>
+            </div>
+          </div>
         </div>
+      )}
 
+      {/* مؤشر أداء الصيادلة (متجاوب بجدول لسطح المكتب وبطاقات للجوال) */}
+      <div className="outstock-card" style={{ padding: '16px' }}>
+        <h4 style={{ margin: '0 0 12px', fontSize: '15px', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <UserCheck size={17} style={{ color: '#059669' }} />
+          <span>مؤشر أداء الصيادلة ({employees.length} موظف)</span>
+        </h4>
         {isLoading ? (
-          <div style={{ textAlign: 'center', padding: '50px', color: '#64748b' }}>
-            <RefreshCw size={24} className="outstock-spin" style={{ margin: '0 auto 12px auto' }} />
-            <p>جاري تجميع وتحليل سجلات مبيعات وحجوزات الموظفين...</p>
+          <div style={{ textAlign: 'center', padding: '28px', color: '#64748b' }}>
+            <RefreshCw size={24} className="outstock-spin" />
+            <p>جاري تحميل بيانات الصيادلة...</p>
           </div>
-        ) : employeePerformanceList.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '50px', color: '#64748b' }}>
-            <Users size={36} style={{ opacity: 0.3, margin: '0 auto 10px auto' }} />
-            <p style={{ fontWeight: 'bold' }}>لا توجد طلبات تطابق خيارات البحث والفلترة المحددة</p>
-          </div>
+        ) : employees.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '24px', color: '#64748b' }}>لا توجد حجوزات أو مبيعات مطابقة للفلاتر</div>
         ) : (
-          <div className="outstock-table-wrap">
-            <table className="outstock-table">
-              <thead>
-                <tr>
-                  <th>كود الموظف</th>
-                  <th>اسم الموظف / الصيدلي</th>
-                  <th>الفرع</th>
-                  <th>إجمالي المحجوز</th>
-                  <th>تم التسليم</th>
-                  <th>قيد التنفيذ</th>
-                  <th>ملغي</th>
-                  <th>نسبة الإغلاق %</th>
-                  <th>إجمالي المبيعات</th>
-                  <th>العربونات المحصلة</th>
-                  <th>العمولة المستحقة</th>
-                  <th>الطلبات</th>
-                </tr>
-              </thead>
-              <tbody>
-                {employeePerformanceList.map((emp, idx) => (
-                  <tr key={idx}>
-                    <td>
-                      <span style={{
-                        background: '#f1f5f9',
-                        padding: '3px 8px',
-                        borderRadius: '6px',
-                        fontWeight: 'bold',
-                        fontSize: '12px',
-                        color: '#0f172a'
-                      }}>
-                        {emp.code}
-                      </span>
-                    </td>
+          <>
+            <div className="outstock-desktop-only outstock-table-wrap">
+              <table className="outstock-table" style={{ minWidth: '720px' }}>
+                <thead>
+                  <tr>
+                    <th>الصيدلي / الكود</th>
+                    <th>الفرع</th>
+                    <th>الطلبات (مسلّم / متوفر)</th>
+                    <th>الأصناف (مسلّم / متوفر)</th>
+                    <th>نسبة تسليم المتوفر</th>
+                    <th>مبيعات مسلّمة</th>
+                    <th>العربونات</th>
+                    <th style={{ textAlign: 'center' }}>الطلبات</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {employees.map((emp, idx) => {
+                    const rate = emp.itemDeliveryRate ?? emp.fulfillmentRate ?? emp.conversionRate ?? 0;
+                    return (
+                      <tr key={`${emp.code}_${emp.name}_${idx}`}>
+                        <td>
+                          <strong style={{ color: '#0f172a' }}>{emp.name}</strong>
+                          <div style={{ fontSize: '11px', color: '#64748b' }}>كود: {emp.code}</div>
+                        </td>
+                        <td>{emp.branchName}</td>
+                        <td>
+                          <strong style={{ color: '#15803d' }}>{emp.deliveredOrders}</strong>
+                          {' / '}
+                          <span style={{ color: '#1d4ed8', fontWeight: 700 }}>{emp.availableOrders ?? emp.totalOrders}</span>
+                          <div style={{ fontSize: '10.5px', color: '#64748b' }}>من {emp.totalOrders} محجوز</div>
+                        </td>
+                        <td>
+                          <strong style={{ color: '#15803d' }}>{emp.deliveredItems ?? 0}</strong>
+                          {' / '}
+                          <span style={{ color: '#0369a1', fontWeight: 700 }}>{emp.availableItems ?? 0}</span>
+                          <div style={{ fontSize: '10.5px', color: '#64748b' }}>من {emp.bookedItems ?? 0} محجوز</div>
+                        </td>
+                        <td>
+                          <span className={`outstock-badge ${rate >= 75 ? 'available' : rate >= 45 ? 'pending' : 'unavailable'}`}>
+                            {rate}%
+                          </span>
+                        </td>
+                        <td style={{ fontWeight: 800, color: '#047857' }}>{(emp.deliveredSalesAmount || 0).toFixed(2)} ج.م</td>
+                        <td style={{ fontWeight: 700, color: '#0284c7' }}>{(emp.totalDepositAmount || 0).toFixed(2)} ج.م</td>
+                        <td style={{ textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+                            onClick={() => handleOpenEmployeeOrders(emp)}
+                            title="عرض طلبات هذا الصيدلي"
+                            style={{ padding: '5px 9px' }}
+                          >
+                            <Eye size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
 
-                    <td>
-                      <strong style={{ fontSize: '13.5px', color: '#0f172a' }}>{emp.name}</strong>
-                    </td>
-
-                    <td>
-                      <span style={{ fontSize: '12px', color: '#0f766e', fontWeight: 'bold' }}>
-                        {emp.branchName}
-                      </span>
-                    </td>
-
-                    <td>
-                      <strong style={{ fontSize: '13px' }}>{emp.totalOrders}</strong>
-                    </td>
-
-                    <td>
-                      <span style={{ color: '#16a34a', fontWeight: 'bold' }}>
-                        {emp.deliveredOrders}
-                      </span>
-                    </td>
-
-                    <td>
-                      <span style={{ color: '#d97706', fontWeight: 'bold' }}>
-                        {emp.pendingOrders}
-                      </span>
-                    </td>
-
-                    <td>
-                      <span style={{ color: '#dc2626' }}>
-                        {emp.cancelledOrders}
-                      </span>
-                    </td>
-
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <div style={{ width: '45px', height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
-                          <div style={{ width: `${emp.conversionRate}%`, height: '100%', background: emp.conversionRate >= 70 ? '#16a34a' : '#d97706' }} />
-                        </div>
-                        <span style={{ fontSize: '12px', fontWeight: 'bold' }}>{emp.conversionRate}%</span>
+            <div className="outstock-mobile-only outstock-mobile-card-list">
+              {employees.map((emp, idx) => {
+                const rate = emp.fulfillmentRate ?? emp.conversionRate ?? 0;
+                return (
+                  <div key={`mob_emp_${emp.code}_${emp.name}_${idx}`} className="outstock-mobile-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                      <div>
+                        <strong style={{ color: '#0f172a', fontSize: '13.5px' }}>{emp.name}</strong>
+                        <div style={{ fontSize: '11.5px', color: '#64748b' }}>{emp.branchName} • كود: {emp.code}</div>
                       </div>
-                    </td>
-
-                    <td>
-                      <strong style={{ color: '#0284c7' }}>{emp.totalSalesAmount.toFixed(2)} ج.م</strong>
-                    </td>
-
-                    <td>
-                      <span style={{ color: '#16a34a', fontWeight: 'bold' }}>{emp.totalDepositAmount.toFixed(2)} ج.م</span>
-                    </td>
-
-                    <td>
-                      <span style={{
-                        background: '#ecfdf5',
-                        border: '1px solid #a7f3d0',
-                        color: '#065f46',
-                        padding: '2px 8px',
-                        borderRadius: '6px',
-                        fontWeight: '800',
-                        fontSize: '12px'
-                      }}>
-                        {emp.commissionEarned.toFixed(2)} ج.م
-                      </span>
-                    </td>
-
-                    <td>
                       <button
                         type="button"
-                        className="outstock-btn outstock-btn-secondary"
-                        style={{ padding: '3px 8px', fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '3px' }}
-                        onClick={() => {
-                          if (emp.orders.length > 0) {
-                            setSelectedOrderDetails(emp.orders[0]);
-                          }
-                        }}
+                        className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+                        onClick={() => handleOpenEmployeeOrders(emp)}
+                        style={{ padding: '5px 8px', flexShrink: 0 }}
+                        aria-label="عرض طلبات الصيدلي"
                       >
-                        <Eye size={12} />
-                        <span>كشف الطلبات</span>
+                        <Eye size={14} />
                       </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', fontSize: '12px' }}>
+                      <span className={`outstock-badge ${rate >= 75 ? 'available' : rate >= 45 ? 'pending' : 'unavailable'}`}>
+                        أصناف: {emp.deliveredItems ?? 0}/{emp.availableItems ?? 0} • طلبات: {emp.deliveredOrders}/{emp.availableOrders ?? emp.totalOrders} ({rate}%)
+                      </span>
+                      <strong style={{ color: '#047857' }}>مسلّم: {(emp.deliveredSalesAmount || 0).toFixed(0)} ج.م</strong>
+                      <span style={{ color: '#0284c7', fontWeight: 700 }}>عربون: {(emp.totalDepositAmount || 0).toFixed(0)} ج.م</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
 
-      {/* ── كشف سجل الطلبات التفصيلي الفردي ── */}
-      <div className="outstock-card">
-        <div className="outstock-card-header">
-          <h3 className="outstock-card-title">
-            <span>📋 السجل التفصيلي لحجوزات العملاء المنسوبة للموظفين</span>
-            <span style={{ fontSize: '13px', color: '#64748b' }}>
-              ({filteredOrders.length} طلب مطابق للبحث)
-            </span>
-          </h3>
+      {/* السجل التفصيلي المدمج (رقم الطلب | اسم الصنف | اسم الصيدلي الحاجز | زر أيقوني للتفاصيل الكاملة) */}
+      <div className="outstock-card" style={{ padding: '16px' }}>
+        <div className="outstock-card-header" style={{ marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+          <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#0f172a' }}>
+            📋 السجل التفصيلي للحجوزات والمبيعات ({pagination.totalCount} طلب)
+          </h4>
+          {pagination.totalPages > 1 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <button
+                type="button"
+                className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                <ChevronRight size={14} /> السابق
+              </button>
+              <span style={{ fontSize: '12px', fontWeight: 700 }}>
+                صفحة {page} من {pagination.totalPages}
+              </span>
+              <button
+                type="button"
+                className="outstock-btn outstock-btn-secondary outstock-btn-sm"
+                disabled={page >= pagination.totalPages}
+                onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+              >
+                التالي <ChevronLeft size={14} />
+              </button>
+            </div>
+          )}
         </div>
 
-        <div className="outstock-table-wrap">
-          <table className="outstock-table">
-            <thead>
-              <tr>
-                <th>رقم الطلب</th>
-                <th>كود الموظف الحاجز</th>
-                <th>اسم الصيدلي الحاجز</th>
-                <th>العميل والهاتف</th>
-                <th>الفرع</th>
-                <th>الأصناف المحجوزة</th>
-                <th>المبلغ الإجمالي</th>
-                <th>العربون</th>
-                <th>الحالة</th>
-                <th>تاريخ الحجز</th>
-                <th>الموظف المسلّم</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredOrders.slice(0, 100).map((ord) => (
-                <tr
-                  key={ord.id}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setSelectedOrderDetails(ord)}
-                >
-                  <td>
-                    <span style={{ fontWeight: 'bold', color: '#0f172a' }}>
-                      {ord.order_number}
-                    </span>
-                  </td>
+        {orders.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '24px', color: '#64748b' }}>لا توجد طلبات مسجلة ضمن هذا النطاق</div>
+        ) : (
+          <>
+            {/* عرض سطح المكتب المدمج بدون تداخل الأعمدة */}
+            <div className="outstock-desktop-only outstock-table-wrap">
+              <table className="outstock-table" style={{ minWidth: '740px', width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th style={{ minWidth: '175px' }}>رقم الطلب</th>
+                    <th style={{ minWidth: '250px' }}>اسم الصنف</th>
+                    <th style={{ minWidth: '200px' }}>اسم الصيدلي الحاجز</th>
+                    <th style={{ width: '74px', textAlign: 'center' }}>التفاصيل</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {orders.map((ord) => {
+                    const { primaryName, extraCount } = getOrderItemsSummary(ord);
+                    const otMeta = getOutstockOrderTypeMeta(ord.order_type);
+                    return (
+                      <tr key={ord.id}>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <strong style={{ color: '#0369a1', fontSize: '12.5px' }}>#{ord.order_number}</strong>
+                          <div style={{ marginTop: '3px' }}>
+                            <span style={{ fontSize: '10.5px', fontWeight: 800, padding: '1px 6px', borderRadius: '6px', background: otMeta.bg, color: otMeta.color, border: `1px solid ${otMeta.border}` }}>
+                              {otMeta.badgeLabel}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                            {formatCairoShortDateTime(ord.created_at)}
+                          </div>
+                        </td>
+                        <td style={{ maxWidth: '300px' }}>
+                          <div style={{
+                            fontWeight: 800,
+                            color: '#0f172a',
+                            fontSize: '13px',
+                            lineHeight: 1.4,
+                            display: '-webkit-box',
+                            WebkitLineClamp: 2,
+                            WebkitBoxOrient: 'vertical',
+                            overflow: 'hidden',
+                            overflowWrap: 'anywhere'
+                          }}>
+                            {primaryName}
+                          </div>
+                          {extraCount > 0 && (
+                            <span style={{ fontSize: '11px', color: '#4f46e5', fontWeight: 700 }}>
+                              +{extraCount} أصناف أخرى بالطلب
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          <strong style={{ color: '#1e293b', fontSize: '12.5px', display: 'block', marginBottom: '3px' }}>
+                            {ord.order_receiver_name || ord.responsible_pharmacist || 'صيدلي الفرع'}
+                          </strong>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                            <span className="outstock-badge ready" style={{ fontSize: '10.5px', padding: '1px 6px' }}>
+                              <Building2 size={10} /> {ord.branch_name || 'الفرع'}
+                            </span>
+                            {renderOrderStatusBadge(ord.order_status)}
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedOrderDetails(ord)}
+                            title="عرض كامل تفاصيل الطلب والعميل والأصناف والمبالغ"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              width: '34px',
+                              height: '34px',
+                              borderRadius: '9px',
+                              background: '#eef2ff',
+                              color: '#4338ca',
+                              border: '1px solid #c7d2fe',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <Eye size={16} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
 
-                  <td>
-                    <span style={{ background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold', fontSize: '12px' }}>
-                      {ord.order_receiver_code || '—'}
-                    </span>
-                  </td>
-
-                  <td>
-                    <span style={{ color: '#0f766e', fontWeight: 'bold' }}>
-                      {ord.order_receiver_name || ord.responsible_pharmacist || 'صيدلي الفرع'}
-                    </span>
-                  </td>
-
-                  <td>
-                    <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      <span style={{ fontWeight: 'bold', color: '#0f172a' }}>{ord.customer_name}</span>
-                      <span style={{ fontSize: '11px', color: '#0284c7', direction: 'ltr', textAlign: 'right' }}>
-                        {ord.customer_phone}
-                      </span>
+            {/* عرض البطاقات للجوال */}
+            <div className="outstock-mobile-only outstock-mobile-card-list">
+              {orders.map((ord) => {
+                const { primaryName, extraCount } = getOrderItemsSummary(ord);
+                const otMeta = getOutstockOrderTypeMeta(ord.order_type);
+                return (
+                  <div key={`mob_ord_${ord.id}`} className="outstock-mobile-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                          <strong style={{ color: '#0369a1', fontSize: '13px', overflowWrap: 'anywhere' }}>#{ord.order_number}</strong>
+                          <span style={{ fontSize: '10.5px', fontWeight: 800, padding: '1px 6px', borderRadius: '6px', background: otMeta.bg, color: otMeta.color, border: `1px solid ${otMeta.border}` }}>
+                            {otMeta.badgeLabel}
+                          </span>
+                        </div>
+                        <div style={{ fontWeight: 800, fontSize: '13.5px', color: '#0f172a', marginTop: '3px', overflowWrap: 'anywhere' }}>
+                          {primaryName}
+                          {extraCount > 0 && <span style={{ color: '#4f46e5', fontSize: '11.5px' }}> (+{extraCount} آخر)</span>}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedOrderDetails(ord)}
+                        style={{ padding: '6px 9px', borderRadius: '9px', background: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', cursor: 'pointer', flexShrink: 0 }}
+                        aria-label="تفاصيل الطلب"
+                      >
+                        <Eye size={15} />
+                      </button>
                     </div>
-                  </td>
-
-                  <td>{ord.branch_name}</td>
-
-                  <td>
-                    <span style={{ fontSize: '12px' }}>
-                      {Array.isArray(ord.items) && ord.items.length > 0
-                        ? ord.items.map((i) => i.medication_name || i.medicationName).join(' ، ')
-                        : '—'}
-                    </span>
-                  </td>
-
-                  <td>
-                    <strong style={{ color: '#0f172a' }}>{parseFloat(ord.net_amount || ord.total_amount || 0).toFixed(2)} ج.م</strong>
-                  </td>
-
-                  <td>
-                    <span style={{ color: '#16a34a', fontWeight: 'bold' }}>
-                      {parseFloat(ord.paid_amount || 0).toFixed(2)} ج.م
-                    </span>
-                  </td>
-
-                  <td>
-                    <span className={`outstock-badge ${ord.order_status === 'delivered' ? 'success' : ord.order_status === 'cancelled' ? 'danger' : 'info'}`}>
-                      {ord.order_status === 'delivered' ? 'تم التسليم' : ord.order_status === 'cancelled' ? 'ملغي' : 'قيد التوريد'}
-                    </span>
-                  </td>
-
-                  <td>{new Date(ord.created_at).toLocaleDateString('ar-EG')}</td>
-
-                  <td>
-                    <span style={{ fontSize: '12px', color: '#64748b' }}>
-                      {ord.delivered_by_code ? `${ord.delivered_by_name || 'مسلّم'} (${ord.delivered_by_code})` : '—'}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', fontSize: '12px' }}>
+                      <span style={{ fontWeight: 700, color: '#334155' }}>
+                        👤 الحاجز: {ord.order_receiver_name || ord.responsible_pharmacist || 'صيدلي الفرع'}
+                      </span>
+                      {renderOrderStatusBadge(ord.order_status)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
 
-      {/* ── نافذة استعراض تفاصيل الطلب والأصناف ── */}
-      {selectedOrderDetails && (
-        <div className="outstock-modal-backdrop" onClick={() => setSelectedOrderDetails(null)}>
-          <div className="outstock-modal-panel" style={{ maxWidth: '640px' }} onClick={(e) => e.stopPropagation()}>
+      {/* نافذة كشف طلبات موظف محدد */}
+      {selectedEmpOrdersModal && (
+        <div className="outstock-modal-backdrop" onClick={() => setSelectedEmpOrdersModal(null)}>
+          <div className="outstock-modal-panel modal-xl" onClick={(e) => e.stopPropagation()}>
+            <div className="outstock-modal-drag-handle" />
             <div className="outstock-modal-header">
               <h3>
-                🔍 تفاصيل الطلب #{selectedOrderDetails.order_number}
+                📋 كشف طلبات الصيدلي: {selectedEmpOrdersModal.name} ({selectedEmpOrdersModal.orders?.length || 0} طلب بالصفحة الحالية)
               </h3>
-              <button className="outstock-modal-close" onClick={() => setSelectedOrderDetails(null)}>
+              <button type="button" className="outstock-modal-close" onClick={() => setSelectedEmpOrdersModal(null)}>
                 <X size={18} />
               </button>
             </div>
-
-            <div className="outstock-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div style={{
-                background: '#f8fafc',
-                border: '1px solid #e2e8f0',
-                borderRadius: '10px',
-                padding: '12px 14px',
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: '10px'
-              }}>
-                <div>
-                  <span style={{ fontSize: '11px', color: '#64748b' }}>الموظف الحاجز للطلب:</span>
-                  <div style={{ fontWeight: 'bold', color: '#0f766e' }}>
-                    {selectedOrderDetails.order_receiver_name || selectedOrderDetails.responsible_pharmacist || 'صيدلي الفرع'}
-                    {selectedOrderDetails.order_receiver_code && ` (كود: ${selectedOrderDetails.order_receiver_code})`}
-                  </div>
-                </div>
-
-                <div>
-                  <span style={{ fontSize: '11px', color: '#64748b' }}>الفرع:</span>
-                  <div style={{ fontWeight: 'bold' }}>{selectedOrderDetails.branch_name}</div>
-                </div>
-
-                <div>
-                  <span style={{ fontSize: '11px', color: '#64748b' }}>اسم العميل:</span>
-                  <div style={{ fontWeight: 'bold' }}>{selectedOrderDetails.customer_name} ({selectedOrderDetails.customer_phone})</div>
-                </div>
-
-                <div>
-                  <span style={{ fontSize: '11px', color: '#64748b' }}>تاريخ ووقت الحجز:</span>
-                  <div style={{ fontWeight: 'bold' }}>{new Date(selectedOrderDetails.created_at).toLocaleString('ar-EG')}</div>
-                </div>
-
-                {selectedOrderDetails.delivered_at && (
-                  <div>
-                    <span style={{ fontSize: '11px', color: '#16a34a' }}>تم التسليم بواسطة:</span>
-                    <div style={{ fontWeight: 'bold', color: '#16a34a' }}>
-                      {selectedOrderDetails.delivered_by_name || 'صيدلي الفرع'} ({selectedOrderDetails.delivered_by_code || 'مسلّم'})
+            <div className="outstock-modal-body" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {(selectedEmpOrdersModal.orders || []).length === 0 ? (
+                <p style={{ textAlign: 'center', color: '#64748b' }}>لا توجد طلبات لهذا الصيدلي في هذه الصفحة من السجل</p>
+              ) : (
+                selectedEmpOrdersModal.orders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    onClick={() => setSelectedOrderDetails(ord)}
+                    style={{ border: '1px solid #e2e8f0', borderRadius: '10px', padding: '10px 12px', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}
+                  >
+                    <div>
+                      <strong style={{ color: '#0369a1' }}>#{ord.order_number}</strong>
+                      <div style={{ fontSize: '12px', color: '#334155' }}>{getOrderItemsSummary(ord).primaryName}</div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {renderOrderStatusBadge(ord.order_status)}
+                      <strong>{parseFloat(ord.net_amount ?? ord.total_amount ?? 0).toFixed(2)} ج.م</strong>
+                      <Eye size={15} color="#4f46e5" />
                     </div>
                   </div>
-                )}
-              </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
-              {/* جدول بنود الأدوية */}
+      {/* نافذة تفاصيل الطلب الكاملة عند الضغط على الزر الأيقوني */}
+      {selectedOrderDetails && (
+        <div className="outstock-modal-backdrop" onClick={() => setSelectedOrderDetails(null)}>
+          <div className="outstock-modal-panel modal-xl" onClick={(e) => e.stopPropagation()}>
+            <div className="outstock-modal-drag-handle" />
+            <div className="outstock-modal-header" style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 100%)', color: '#fff' }}>
               <div>
-                <strong style={{ fontSize: '13px', display: 'block', marginBottom: '8px' }}>
-                  الأصناف المسجلة بالطلب:
-                </strong>
-                <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', overflow: 'hidden' }}>
-                  <table className="outstock-table" style={{ margin: 0 }}>
-                    <thead>
-                      <tr>
-                        <th>اسم الصنف</th>
-                        <th>الكمية</th>
-                        <th>سعر الوحدة</th>
-                        <th>الإجمالي</th>
-                        <th>الحالة</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(selectedOrderDetails.items || []).map((it, idx) => (
-                        <tr key={idx}>
-                          <td><strong>{it.medicationName || it.medication_name}</strong></td>
-                          <td>{it.quantity} علبة</td>
-                          <td>{it.unitPrice || it.unit_price} ج.م</td>
-                          <td>{it.totalPrice || it.total_price} ج.م</td>
-                          <td>
-                            <span className={`outstock-badge ${it.itemStatus === 'available' || it.itemStatus === 'delivered' ? 'success' : 'info'}`}>
-                              {it.itemStatus || 'معلق'}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <h3 style={{ margin: 0, color: '#fff' }}>🔍 التفاصيل الكاملة للطلب #{selectedOrderDetails.order_number}</h3>
+                <span style={{ fontSize: '11.5px', color: '#c7d2fe' }}>
+                  {selectedOrderDetails.branch_name || 'الفرع'} • {formatCairoShortDateTime(selectedOrderDetails.created_at)}
+                </span>
+              </div>
+              <button type="button" className="outstock-modal-close" onClick={() => setSelectedOrderDetails(null)} style={{ background: 'rgba(255,255,255,0.16)', color: '#fff' }}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="outstock-modal-body" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px', background: '#f8fafc', padding: '12px', borderRadius: '12px', border: '1px solid #e2e8f0', fontSize: '12.5px' }}>
+                <div>
+                  <span style={{ color: '#64748b', display: 'block', fontSize: '11px' }}>الصيدلي الحاجز</span>
+                  <strong>{selectedOrderDetails.order_receiver_name || selectedOrderDetails.responsible_pharmacist || '—'}</strong>
+                </div>
+                <div>
+                  <span style={{ color: '#64748b', display: 'block', fontSize: '11px' }}>الصيدلي المسلم</span>
+                  <strong>{selectedOrderDetails.delivered_by_name || '—'}</strong>
+                </div>
+                <div>
+                  <span style={{ color: '#64748b', display: 'block', fontSize: '11px' }}>العميل</span>
+                  <strong>{selectedOrderDetails.customer_name || 'عميل نقدي'}</strong>
+                  {selectedOrderDetails.customer_phone && <div style={{ fontSize: '11px', color: '#64748b' }}>{selectedOrderDetails.customer_phone}</div>}
+                </div>
+                <div>
+                  <span style={{ color: '#64748b', display: 'block', fontSize: '11px' }}>صافي المبلغ / العربون / المتبقي</span>
+                  <strong>
+                    {parseFloat(selectedOrderDetails.net_amount ?? selectedOrderDetails.total_amount ?? 0).toFixed(2)} ج.م
+                    {' '}
+                    (<span style={{ color: '#0284c7' }}>{parseFloat(selectedOrderDetails.paid_amount || 0).toFixed(2)}</span> / <span style={{ color: '#d97706' }}>{parseFloat(selectedOrderDetails.remaining_amount || 0).toFixed(2)}</span>)
+                  </strong>
+                </div>
+                <div>
+                  <span style={{ color: '#64748b', display: 'block', fontSize: '11px' }}>وقت الحجز / وقت التسليم</span>
+                  <strong>{formatCairoShortDateTime(selectedOrderDetails.created_at)}</strong>
+                  <div style={{ fontSize: '11px', color: '#15803d' }}>تسليم: {formatCairoShortDateTime(selectedOrderDetails.delivered_at)}</div>
+                </div>
+                <div>
+                  <span style={{ color: '#64748b', display: 'block', fontSize: '11px' }}>حالة الطلب</span>
+                  <div style={{ marginTop: '2px' }}>{renderOrderStatusBadge(selectedOrderDetails.order_status)}</div>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed #cbd5e1', paddingTop: '10px' }}>
-                <span>الإجمالي الصافي: <strong>{selectedOrderDetails.net_amount || selectedOrderDetails.total_amount} ج.م</strong></span>
-                <span>العربون المدفوع: <strong style={{ color: '#16a34a' }}>{selectedOrderDetails.paid_amount || 0} ج.م</strong></span>
-                <span>المتبقي: <strong style={{ color: '#dc2626' }}>{selectedOrderDetails.remaining_amount || 0} ج.م</strong></span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <h4 style={{ margin: 0, fontSize: '14px', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Package size={16} color="#4f46e5" />
+                  <span>الأصناف داخل الطلب وأوقات ردود المشتريات ({(selectedOrderDetails.items || []).length}):</span>
+                </h4>
+                {(selectedOrderDetails.items || []).map((it, idx) => {
+                  const otMeta = getOutstockOrderTypeMeta(selectedOrderDetails.order_type);
+                  const itMeta = getOutstockItemTypeMeta(it.itemType || 'medication');
+                  return (
+                  <div key={it.id || idx} style={{ border: '1px solid #e2e8f0', borderRadius: '10px', padding: '10px 12px', background: '#fff' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
+                      <div>
+                        <strong style={{ fontSize: '13.5px', color: '#0f172a' }}>{it.medicationName || it.medication_name}</strong>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', marginTop: '4px' }}>
+                          <span style={{ fontSize: '10.5px', fontWeight: 800, padding: '1px 6px', borderRadius: '6px', background: otMeta.bg, color: otMeta.color, border: `1px solid ${otMeta.border}` }}>
+                            {otMeta.itemBadgeLabel}
+                          </span>
+                          <span style={{ fontSize: '10.5px', fontWeight: 800, padding: '1px 6px', borderRadius: '6px', background: itMeta.bg, color: itMeta.darkText, border: `1px solid ${itMeta.border}` }}>
+                            {itMeta.badgeLabel}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '3px' }}>
+                          الكمية: <strong>{it.quantity} {it.unitType === 'strip' ? 'شريط' : 'علبة'}</strong>
+                          {' • '} الإجمالي: <strong>{parseFloat(it.totalPrice ?? ((it.unitPrice || 0) * (it.quantity || 1))).toFixed(2)} ج.م</strong>
+                          {it.procurementRepliedBy ? ` • رد المشتريات: ${it.procurementRepliedBy}` : ''}
+                        </div>
+                      </div>
+                      {renderItemStatusBadge(it.itemStatus)}
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', marginTop: '6px', fontSize: '11px', color: '#475569', background: '#f8fafc', padding: '6px 9px', borderRadius: '8px' }}>
+                      <span>📤 إرسال: <strong>{formatCairoShortDateTime(it.sentToProcurementAt)}</strong></span>
+                      <span style={{ color: '#0369a1' }}><Truck size={11} style={{ verticalAlign: 'middle' }} /> تجهيز: <strong>{it.inPreparationAt ? formatCairoShortDateTime(it.inPreparationAt) : (it.finalDecisionAt ? '⚡ حسم مباشر' : '—')}</strong></span>
+                      <span style={{ color: '#15803d' }}>⚖️ الحسم: <strong>{it.finalDecisionAt ? formatCairoShortDateTime(it.finalDecisionAt) : 'بانتظار الحسم'}</strong></span>
+                    </div>
+                  </div>
+                  );
+                })}
               </div>
             </div>
-
             <div className="outstock-modal-footer">
-              <button
-                type="button"
-                className="outstock-btn outstock-btn-secondary"
-                onClick={() => setSelectedOrderDetails(null)}
-              >
-                إغلاق
-              </button>
+              <button type="button" className="outstock-btn outstock-btn-secondary" onClick={() => setSelectedOrderDetails(null)}>إغلاق</button>
             </div>
           </div>
         </div>

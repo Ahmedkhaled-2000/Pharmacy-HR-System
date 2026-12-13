@@ -1078,11 +1078,11 @@ export function recalculateEmployeeCycleLateness({
       Boolean(shift.latePenaltyExempt === true && !shift.isReactivated)
     );
 
-    // استخراج بداية الشيفت المجدول مع مطابقة فرع الوردية الفعلي
+    // استخراج بداية الشيفت المجدول مع مطابقة فرع الوردية الفعلي وعدم سحب وردية فرع آخر فوق يوم راحة هذا الفرع
     let sched = getScheduledShiftForDate(emp.id, shift.date, state, shift.branchId);
-    if (!sched || isOffDayItem(sched) || isNoShiftDayItem(sched) || !sched.start) {
+    if (!sched) {
       const fallbackSched = getScheduledShiftForDate(emp.id, shift.date, state, null);
-      if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start) {
+      if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start && (!fallbackSched.branchId || !shift.branchId || isBranchMatch(fallbackSched.branchId, { id: shift.branchId }))) {
         sched = fallbackSched;
       }
     }
@@ -1752,9 +1752,9 @@ export function recalculateEmployeeCycleLateness({
 
     // إذا لم تكن هناك واقعة جديدة للشفت، فإما أنه يوم راحة / بدون وردية أو حضر مبكراً
     let sched = getScheduledShiftForDate(emp.id, s.date, state, s.branchId);
-    if (!sched || isOffDayItem(sched) || isNoShiftDayItem(sched) || !sched.start) {
+    if (!sched) {
       const fallbackSched = getScheduledShiftForDate(emp.id, s.date, state, null);
-      if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start) {
+      if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start && (!fallbackSched.branchId || !s.branchId || isBranchMatch(fallbackSched.branchId, { id: s.branchId }))) {
         sched = fallbackSched;
       }
     }
@@ -3256,9 +3256,9 @@ export function reconcileEmployeeScheduleOrPunchChange({
 
     try {
       let daySched = getEmployeeDaySchedule(emp.id, s.date, state, s.branchId);
-      if (!daySched || isOffDayItem(daySched) || isNoShiftDayItem(daySched) || !daySched.start) {
+      if (!daySched) {
         const fallbackSched = getEmployeeDaySchedule(emp.id, s.date, state, null);
-        if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start) {
+        if (fallbackSched && !isOffDayItem(fallbackSched) && !isNoShiftDayItem(fallbackSched) && fallbackSched.start && (!fallbackSched.branchId || !s.branchId || isBranchMatch(fallbackSched.branchId, { id: s.branchId }))) {
           daySched = fallbackSched;
         }
       }

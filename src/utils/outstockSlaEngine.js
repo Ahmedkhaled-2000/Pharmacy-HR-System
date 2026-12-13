@@ -25,8 +25,31 @@ export const WEEK_DAYS_NAMES_AR = [
   { id: 6, name: 'السبت' }
 ];
 
+function toCairoWallClockDate(dateInput) {
+  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (isNaN(dt.getTime())) return new Date(NaN);
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    });
+    const parts = {};
+    fmt.formatToParts(dt).forEach((p) => { parts[p.type] = p.value; });
+    const h = Number(parts.hour) === 24 ? 0 : Number(parts.hour);
+    return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), h, Number(parts.minute), Number(parts.second)));
+  } catch {
+    return dt;
+  }
+}
+
 /**
- * حساب صافي دقائق العمل الفعلية بين تاريخين مستبعداً العطلات الأسبوعية وخارج أوقات العمل
+ * حساب صافي دقائق العمل الفعلية بين تاريخين بتوقيت القاهرة (Africa/Cairo) مستبعداً العطلات الأسبوعية وخارج أوقات العمل
  * @param {Date|string|number} startDate - تاريخ رفع الطلب للمشتريات
  * @param {Date|string|number} endDate - تاريخ رد المشتريات (أو اللحظة الحالية للطلب المعلق)
  * @param {object} customConfig - إعدادات ساعات العمل والعطلات
@@ -35,16 +58,16 @@ export const WEEK_DAYS_NAMES_AR = [
 export function calculateNetBusinessMinutes(startDate, endDate, customConfig = {}) {
   const config = { ...DEFAULT_SLA_WORKING_HOURS_CONFIG, ...customConfig };
 
-  const start = new Date(startDate);
-  const end = endDate ? new Date(endDate) : new Date();
+  const rawStart = new Date(startDate);
+  const rawEnd = endDate ? new Date(endDate) : new Date();
 
-  if (isNaN(start.getTime()) || isNaN(end.getTime()) || start >= end) {
+  if (isNaN(rawStart.getTime()) || isNaN(rawEnd.getTime()) || rawStart >= rawEnd) {
     return 0;
   }
 
   // إذا لم يتم تفعيل حصر ساعات العمل، يتم الحساب التقويمي المطلق
   if (!config.useWorkingHoursOnly) {
-    const totalMs = end.getTime() - start.getTime();
+    const totalMs = rawEnd.getTime() - rawStart.getTime();
     return Math.max(1, Math.round(totalMs / 60000));
   }
 
@@ -55,28 +78,28 @@ export function calculateNetBusinessMinutes(startDate, endDate, customConfig = {
   // إذا كانت ساعات البداية والنهاية متطابقة أو غير منطقية، نفترض دوام كامل اليوم ما عدا العطلات
   const isFullDayWork = endMinuteOfDay <= startMinuteOfDay;
 
-  let current = new Date(start);
+  let current = toCairoWallClockDate(rawStart);
+  const end = toCairoWallClockDate(rawEnd);
   let totalNetMinutes = 0;
+  let guard = 0;
 
-  // لتسريع الحساب إذا كانت الفترة تمتد لأيام طويلة، نقوم بالعد باليوم ثم الساعات
-  while (current < end) {
-    const dayOfWeek = current.getDay();
+  while (current < end && guard < 4000) {
+    guard++;
+    const dayOfWeek = current.getUTCDay();
     const isExcluded = excludedDays.includes(dayOfWeek);
 
     if (isExcluded) {
-      // قفز إلى بداية اليوم التالي الساعة 00:00
       const nextDay = new Date(current);
-      nextDay.setDate(nextDay.getDate() + 1);
-      nextDay.setHours(0, 0, 0, 0);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      nextDay.setUTCHours(0, 0, 0, 0);
       current = nextDay < end ? nextDay : new Date(end);
       continue;
     }
 
     if (isFullDayWork) {
-      // دوام 24 ساعة في أيام العمل فقط
       const nextDay = new Date(current);
-      nextDay.setDate(nextDay.getDate() + 1);
-      nextDay.setHours(0, 0, 0, 0);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      nextDay.setUTCHours(0, 0, 0, 0);
       const stepEnd = nextDay < end ? nextDay : end;
       const ms = stepEnd.getTime() - current.getTime();
       totalNetMinutes += Math.round(ms / 60000);
@@ -84,36 +107,30 @@ export function calculateNetBusinessMinutes(startDate, endDate, customConfig = {
       continue;
     }
 
-    // دوام بنطاق ساعات محدد: فحص وقت اليوم الحالي
-    const curHour = current.getHours();
-    const curMin = current.getMinutes();
+    const curHour = current.getUTCHours();
+    const curMin = current.getUTCMinutes();
     const curMinuteOfDay = curHour * 60 + curMin;
 
     if (curMinuteOfDay < startMinuteOfDay) {
-      // قبل بداية الدوام: قفز إلى بداية الدوام لهذا اليوم
-      current.setHours(config.workStartHour, config.workStartMinute, 0, 0);
+      current.setUTCHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
       if (current >= end) break;
     } else if (curMinuteOfDay >= endMinuteOfDay) {
-      // بعد نهاية الدوام: قفز إلى بداية اليوم التالي
       const nextDay = new Date(current);
-      nextDay.setDate(nextDay.getDate() + 1);
-      nextDay.setHours(config.workStartHour, config.workStartMinute, 0, 0);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      nextDay.setUTCHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
       current = nextDay < end ? nextDay : new Date(end);
     } else {
-      // نحن داخل ساعات العمل: نحسب الفترة حتى نهاية الدوام أو نهاية الوقت المستهدف
       const endOfTodayWork = new Date(current);
-      endOfTodayWork.setHours(config.workEndHour, config.workEndMinute, 0, 0);
+      endOfTodayWork.setUTCHours(config.workEndHour ?? 18, config.workEndMinute ?? 0, 0, 0);
 
       const stepEnd = endOfTodayWork < end ? endOfTodayWork : end;
       const ms = stepEnd.getTime() - current.getTime();
       totalNetMinutes += Math.round(ms / 60000);
 
-      // تقدم إلى الخطوة التالية
       current = stepEnd;
       if (current.getTime() === endOfTodayWork.getTime()) {
-        // انتهى دوام اليوم: تقدم لبداية اليوم التالي
-        current.setDate(current.getDate() + 1);
-        current.setHours(config.workStartHour, config.workStartMinute, 0, 0);
+        current.setUTCDate(current.getUTCDate() + 1);
+        current.setUTCHours(config.workStartHour ?? 9, config.workStartMinute ?? 0, 0, 0);
       }
     }
   }

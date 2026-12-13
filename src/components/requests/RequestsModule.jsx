@@ -42,7 +42,7 @@ import {
   resolveAdjustmentUnitValue,
   buildAdjustmentPayrollDescription
 } from '../../utils/adjustmentCalculationEngine';
-import { dispatchAtomicRequestDecision } from '../../utils/requestDecisionDispatcher';
+import { dispatchAtomicRequestDecision, dispatchBatchRequestDecisions } from '../../utils/requestDecisionDispatcher';
 import {
   FIXED_HOURS_DEFICIT_REJECTION_TEXT,
   buildFixedHoursRequestCardViewModel
@@ -181,6 +181,9 @@ export function getFormattedRequestBadge(type, leaveType, targetAction, fullReq 
   }
   if (cleanType === 'fixed_day_hours_approval' || cleanType === 'fixed_day_hours' || cleanType === 'fixed_hours_approval' || cleanType === 'اعتماد نقص ساعات يوم') {
     return <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fcd34d', fontWeight: 800, padding: '4px 8px', borderRadius: '6px' }}>⏳ اعتماد نقص ساعات يوم (راتب ثابت)</span>;
+  }
+  if (cleanType === 'mobile_permission_unlock' || cleanType === 'permission_unlock' || cleanType === 'mobile_unlock' || cleanType === 'طلب إتاحة صلاحية') {
+    return <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #6ee7b7', fontWeight: 800, padding: '4px 8px', borderRadius: '6px' }}>🔑 طلب إتاحة صلاحية أندرويد</span>;
   }
   if (cleanType === 'schedule_deviation' || cleanType === 'deviation' || cleanType === 'عدم الالتزام بالجدول') {
     return <span className="badge" style={{ background: '#f59e0b', color: '#fff', fontWeight: 700, padding: '4px 8px', borderRadius: '6px' }}>⚠️ عدم الالتزام بالجدول</span>;
@@ -428,6 +431,13 @@ function RequestsModule({
   const [previewAdjAdminNoteChoice, setPreviewAdjAdminNoteChoice] = useState('');
   const [isSavingPreviewAttr, setIsSavingPreviewAttr] = useState(false);
 
+  // Mobile Permission Unlock Request interactive duration state (Admin / Owner only)
+  const [previewUnlockMode, setPreviewUnlockMode] = useState('hours'); // 'minutes' | 'hours' | 'days' | 'date_range' | 'permanent'
+  const [previewUnlockValue, setPreviewUnlockValue] = useState('24');
+  const [previewUnlockStart, setPreviewUnlockStart] = useState('');
+  const [previewUnlockEnd, setPreviewUnlockEnd] = useState('');
+  const [previewUnlockNote, setPreviewUnlockNote] = useState('');
+
   const isHigherMgmtOrOwner = !isBranch && (
     effectiveRole === 'admin' ||
     effectiveRole === 'owner' ||
@@ -437,6 +447,7 @@ function RequestsModule({
 
   const [showHiddenAdminRequests, setShowHiddenAdminRequests] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [pendingDecisionMap, setPendingDecisionMap] = useState({}); // { [reqId]: 'approving' | 'rejecting' }
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
@@ -511,6 +522,12 @@ function RequestsModule({
       setPreviewPermSyncTimeRange(true);
 
       setPreviewLeaveTypeChoice(normalizeLeaveTypeKey(req));
+      const todayIsoDate = new Date().toISOString().slice(0, 10);
+      setPreviewUnlockMode(req.requestedDurationMode || req.durationMode || 'hours');
+      setPreviewUnlockValue(String(req.requestedDurationValue || req.durationValue || (req.requestedDurationMode === 'minutes' ? '30' : (req.requestedDurationMode === 'days' ? '1' : '24'))));
+      setPreviewUnlockStart(String(req.startsAt || todayIsoDate).slice(0, 10));
+      setPreviewUnlockEnd(String(req.expiresAt || todayIsoDate).slice(0, 10));
+      setPreviewUnlockNote(req.adminNotes || '');
       const lStart = String(req.startDate || req.date || '').slice(0, 10);
       const lEnd = String(req.endDate || lStart).slice(0, 10);
       setPreviewLeaveStartChoice(lStart);
@@ -1021,6 +1038,7 @@ function RequestsModule({
     long_leave: 'طلبات الإجازات',
     schedule_deviation: 'عدم الالتزام بالجدول',
     fixed_day_hours_approval: 'اعتماد نقص ساعات يوم (راتب ثابت)',
+    mobile_permission_unlock: 'طلبات إتاحة صلاحيات الأندرويد',
     manual_punch: 'تسجيل البصمة اليدوية',
     overtime: 'الساعات الإضافية',
     permission: 'الأذونات وساعات الاستئذان',
@@ -1037,6 +1055,7 @@ function RequestsModule({
     recruitment_need: 'طلبات احتياج التوظيف للفروع',
     evaluation_response: 'ردود وتحفظات التقييم',
     complaint: 'الشكاوى والتظلمات الإدارية',
+    profile_update: 'تغيير بيانات شخصية',
     penalty: 'الجزاءات والمخالفات'
   };
 
@@ -1068,6 +1087,10 @@ function RequestsModule({
     fixed_day_hours_approval: {
       title: '⏳ إدارة طلبات اعتماد نقص ساعات يوم (الراتب الثابت)',
       desc: 'مراجعة أيام نقص الساعات لموظفي الراتب الثابت (المنطق 2) والبت في استحقاق أجر اليوم أو تطبيق الخصم'
+    },
+    mobile_permission_unlock: {
+      title: '🔑 إدارة طلبات إتاحة صلاحيات تطبيق الأندرويد',
+      desc: 'معاينة طلبات فتح الشاشات أو الميزات المقيدة للموظف وتحديد مدة الإتاحة (دقائق، ساعات، أيام، فترة، أو دائمة) لهذا الموظف فقط'
     },
     manual_punch: {
       title: '🖐️ إدارة طلبات تسجيل البصمة اليدوية',
@@ -1121,6 +1144,10 @@ function RequestsModule({
       title: '📢 إدارة الشكاوى والتظلمات الإدارية',
       desc: 'متابعة شكاوى الكادر وملاحظات التقييم الإداري وسير العمل بالمنشأة'
     },
+    profile_update: {
+      title: '👤 إدارة طلبات تغيير البيانات الشخصية',
+      desc: 'معاينة ومقارنة البيانات القديمة مع الجديدة وتحديث ملف الموظف فور اعتماد الإدارة العليا'
+    },
     penalty: {
       title: '⚠️ إدارة الجزاءات والمخالفات اللائحية',
       desc: 'متابعة وتدقيق الجزاءات والخصومات اللائحية المطبقة على المخالفات'
@@ -1157,6 +1184,13 @@ function RequestsModule({
         r.requestType === 'fixed_day_hours_approval' ||
         r.type === 'fixed_day_hours' ||
         r.type === 'fixed_hours_approval'
+      );
+    } else if (type === 'mobile_permission_unlock') {
+      return (
+        r.type === 'mobile_permission_unlock' ||
+        r.requestType === 'mobile_permission_unlock' ||
+        r.type === 'permission_unlock' ||
+        r.type === 'mobile_unlock'
       );
     } else if (type === 'schedule_deviation') {
       return (
@@ -1211,6 +1245,8 @@ function RequestsModule({
       return r.type === 'expense' || r.type === 'financial_expense' || r.type === 'invoice' || r.type === 'financial_alert' || r.subType === 'invoice';
     } else if (type === 'recruitment_need' || type === 'recruitment') {
       return r.type === 'recruitment_need' || r.type === 'staff_recruitment_request' || r.subType === 'recruitment_need';
+    } else if (type === 'profile_update') {
+      return ['profile_update', 'profile_edit', 'profile_update_request'].includes(r.type) || String(r.type || '').includes('profile');
     }
     return r.type === type;
   };
@@ -1778,6 +1814,16 @@ function RequestsModule({
       if (customLoanData && (approvedTargetReq.type === 'device_punch_mapping' || approvedTargetReq.type === 'تعديل بصمه جهاز البصمه' || approvedTargetReq.type === 'تعديل بصمة جهاز البصمة')) {
         if (customLoanData.mappingEmpId) approvedTargetReq.selectedEmployeeId = customLoanData.mappingEmpId;
         if (customLoanData.mappingAction) approvedTargetReq.actionType = customLoanData.mappingAction;
+      }
+
+      // Apply mobile permission unlock duration overrides
+      if (customLoanData?.isMobileUnlockOverride || approvedTargetReq.type === 'mobile_permission_unlock' || approvedTargetReq.requestType === 'mobile_permission_unlock') {
+        if (customLoanData?.durationMode) approvedTargetReq.durationMode = customLoanData.durationMode;
+        if (customLoanData?.durationValue !== undefined) approvedTargetReq.durationValue = customLoanData.durationValue;
+        if (customLoanData?.startsAt) approvedTargetReq.startsAt = customLoanData.startsAt;
+        if (customLoanData?.expiresAt) approvedTargetReq.expiresAt = customLoanData.expiresAt;
+        if (customLoanData?.permanent !== undefined) approvedTargetReq.permanent = Boolean(customLoanData.permanent);
+        if (customLoanData?.adminNotes !== undefined) approvedTargetReq.adminNotes = customLoanData.adminNotes;
       }
 
       let updatedRequests = [...(state.requests || [])];
@@ -3412,7 +3458,26 @@ function RequestsModule({
             updatedAt: fdhNowIso
           };
         });
-      } else if (approvedTargetReq && approvedTargetReq.employeeId && approvedTargetReq.type !== 'loan' && approvedTargetReq.type !== 'advance') {
+      } else if (approvedTargetReq && approvedTargetReq.employeeId && [
+        'punch_correction',
+        'manual_punch',
+        'attendance_punch',
+        'schedule_deviation',
+        'permission',
+        'permission_request',
+        'late_permission',
+        'early_leave',
+        'roster_update',
+        'roster_edit',
+        'roster_edit_request',
+        'swap',
+        'shift_swap',
+        'shift_adjustment',
+        'forgotten_break',
+        'biometric_verification',
+        'تأكيد بصمة الوجه',
+        'تأكيد بصمة اليد'
+      ].includes(String(approvedTargetReq.type || '').trim())) {
         try {
           const { updatedState: reconState } = reconcileEmployeeScheduleOrPunchChange({
             employeeId: approvedTargetReq.employeeId,
@@ -3539,6 +3604,48 @@ function RequestsModule({
         deleteHandDescriptor(empId).catch(() => { });
       }
 
+      // ── Profile Update Approval Integration (Strict Maker-Checker) ──
+      if (
+        ['profile_update', 'profile_edit', 'profile_update_request'].includes(approvedTargetReq.type) ||
+        String(approvedTargetReq.type || '').includes('profile')
+      ) {
+        const proposed = approvedTargetReq.proposedChanges || approvedTargetReq.proposed || {};
+        const empId = approvedTargetReq.employeeId;
+        const targetCode = approvedTargetReq.employeeCode;
+        const normalizedPhones = Array.isArray(proposed.phones)
+          ? proposed.phones
+              .map((p, idx) => typeof p === 'object' && p
+                ? { id: String(p.id || idx + 1), number: String(p.number || '').replace(/\D/g, ''), type: p.type || 'mobile' }
+                : { id: String(idx + 1), number: String(p || '').replace(/\D/g, ''), type: 'mobile' })
+              .filter((p) => p.number.length > 0)
+          : null;
+        const primaryPhone = (proposed.phone && String(proposed.phone).trim())
+          ? String(proposed.phone).replace(/\D/g, '')
+          : (normalizedPhones && normalizedPhones.length > 0 ? normalizedPhones[0].number : undefined);
+
+        updatedEmployees = updatedEmployees.map((e) => {
+          const isMatch = String(e.id) === String(empId) ||
+            (targetCode && String(e.code) === String(targetCode)) ||
+            (e.code && String(e.code) === String(empId));
+          if (!isMatch) return e;
+          return {
+            ...e,
+            ...(proposed.name !== undefined && String(proposed.name).trim() ? { name: String(proposed.name).trim(), displayName: String(proposed.name).trim() } : {}),
+            ...(proposed.nickname !== undefined ? { nickname: String(proposed.nickname || '').trim() } : {}),
+            ...(primaryPhone !== undefined && primaryPhone ? { phone: primaryPhone } : {}),
+            ...(normalizedPhones && normalizedPhones.length > 0 ? { phones: normalizedPhones } : {}),
+            ...(proposed.email !== undefined ? { email: String(proposed.email || '').trim() } : {}),
+            ...(proposed.relativePhone !== undefined ? { relativePhone: String(proposed.relativePhone || '').replace(/\D/g, '') } : {}),
+            ...(proposed.nationalId !== undefined && String(proposed.nationalId).trim() ? { nationalId: String(proposed.nationalId).replace(/\D/g, '') } : {}),
+            ...(proposed.dob !== undefined ? { dob: String(proposed.dob || '').trim() } : {}),
+            ...(proposed.address !== undefined ? { address: String(proposed.address || '').trim() } : {}),
+            ...(proposed.maritalStatus ? { maritalStatus: String(proposed.maritalStatus).trim() } : {}),
+            ...(proposed.photoUrl ? { photoUrl: proposed.photoUrl, photo: proposed.photoUrl } : {}),
+            updatedAt: new Date().toISOString()
+          };
+        });
+      }
+
       const decisionNotif = createRequestDecisionNotification({
         requestId: approvedTargetReq.id,
         employeeId: approvedTargetReq.employeeId,
@@ -3547,12 +3654,16 @@ function RequestsModule({
         approverRole: 'admin',
         title: approvedTargetReq.type === 'penalty_objection' ? '✅ تم قبول تظلمك وإلغاء الجزاء' :
           (approvedTargetReq.type === 'fixed_day_hours_approval' ? '✅ تم اعتماد أجر اليوم رغم نقص الساعات' :
-            (approvedTargetReq.type === 'biometric_registration' ? '🎉 تم اعتماد وتفعيل بصمتك الذكية' :
-              (approvedTargetReq.type === 'biometric_reset' ? '🔄 تمت الموافقة على إعادة تسجيل بصمتك' : undefined))),
+            (approvedTargetReq.type === 'mobile_permission_unlock' ? '🔑 تمت إتاحة الصلاحية المطلوبة لحسابك' :
+              (['profile_update', 'profile_edit', 'profile_update_request'].includes(approvedTargetReq.type) ? '👤 تم اعتماد وتحديث بياناتك الشخصية' :
+                (approvedTargetReq.type === 'biometric_registration' ? '🎉 تم اعتماد وتفعيل بصمتك الذكية' :
+                  (approvedTargetReq.type === 'biometric_reset' ? '🔄 تمت الموافقة على إعادة تسجيل بصمتك' : undefined))))),
         message: approvedTargetReq.type === 'penalty_objection' ? 'تم قبول تظلمك من قِبل الإدارة العليا وإلغاء الجزاء والخصم المالي' :
           (approvedTargetReq.type === 'fixed_day_hours_approval' ? 'وافقت الإدارة العليا على اعتماد استحقاق أجر اليوم كاملاً بالراتب الثابت' :
-            (approvedTargetReq.type === 'biometric_registration' ? 'تمت مراجعة بصمتك واعتمادها بنجاح، يمكنك الآن تسجيل الحضور والانصراف بها عبر الكشك الذكي' :
-              (approvedTargetReq.type === 'biometric_reset' ? 'تمت الموافقة على طلبك ومسح البصمة القديمة، يرجى تسجيل بصمتك الجديدة الآن' : undefined))),
+            (approvedTargetReq.type === 'mobile_permission_unlock' ? `وافقت الإدارة العليا على إتاحة (${approvedTargetReq.permissionLabel || approvedTargetReq.permissionKey || 'الصلاحية المطلوبة'}) لحسابك في تطبيق الأندرويد.` :
+              (['profile_update', 'profile_edit', 'profile_update_request'].includes(approvedTargetReq.type) ? 'وافقت الإدارة العليا على طلب تغيير بياناتك الشخصية وتم تحديث ملفك الوظيفي بالبيانات المعتمدة.' :
+                (approvedTargetReq.type === 'biometric_registration' ? 'تمت مراجعة بصمتك واعتمادها بنجاح، يمكنك الآن تسجيل الحضور والانصراف بها عبر الكشك الذكي' :
+                  (approvedTargetReq.type === 'biometric_reset' ? 'تمت الموافقة على طلبك ومسح البصمة القديمة، يرجى تسجيل بصمتك الجديدة الآن' : undefined))))),
         details: approvedTargetReq.details || approvedTargetReq.reason || (approvedTargetReq.amount ? `${approvedTargetReq.amount} ج.م` : '')
       });
 
@@ -3653,44 +3764,47 @@ function RequestsModule({
         ? updatedLeaveHistory.filter((lh) => lh && !(state.leaveHistory || []).includes(lh))
         : undefined;
 
-      const dispatchApproveRes = await dispatchAtomicRequestDecision({
-        currentState: state,
-        nextState: updatedState,
-        setState,
-        payload: {
-          requestId: reqId,
-          decision: 'approve',
-          newStatus: 'approved',
-          role: effectiveRole,
-          actorName: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || '',
-          actorRole: approvedTargetReq.approverRole || effectiveRole,
-          approvedAt: approvedTargetReq.approvedAt || new Date().toISOString(),
-          adminNotes: approvedTargetReq.adminNotes || '',
-          request: approvedTargetReq,
-          ...(changedShiftsForDecision?.length ? { shifts: changedShiftsForDecision } : {}),
-          ...(changedIncidentsForDecision?.length ? { lateIncidents: changedIncidentsForDecision } : {}),
-          ...(changedAdjustmentsForDecision?.length ? { adjustments: changedAdjustmentsForDecision } : {}),
-          ...(changedLeaveHistoryForDecision?.length ? { leaveHistory: changedLeaveHistoryForDecision } : {})
-        },
-        offlineOutboxMeta: {
-          requestId: reqId,
-          decision: 'approve',
-          newStatus: 'approved',
-          actor_name: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا',
-          reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin', name: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا' },
-          branchId: approvedTargetReq.branchId || approvedTargetReq.branch_id
-        },
-        showToast,
-        onServerSuccess: (srvRes) => {
-          emitLiveRequestUpdated({
-            request: srvRes?.request || approvedTargetReq,
-            notification: decisionNotif,
-            decision: 'approve',
+      setPendingDecisionMap((prev) => ({ ...prev, [String(reqId)]: 'approving' }));
+      let dispatchApproveRes;
+      try {
+        dispatchApproveRes = await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState: updatedState,
+          setState,
+          payload: {
             requestId: reqId,
-            newStatus: srvRes?.status || 'approved'
-          });
-        }
-      });
+            decision: 'approve',
+            newStatus: 'approved',
+            role: effectiveRole,
+            actorName: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || '',
+            actorRole: approvedTargetReq.approverRole || effectiveRole,
+            approvedAt: approvedTargetReq.approvedAt || new Date().toISOString(),
+            adminNotes: approvedTargetReq.adminNotes || '',
+            request: approvedTargetReq,
+            ...(customLoanData && typeof customLoanData === 'object' ? { overrides: customLoanData } : {}),
+            ...(changedShiftsForDecision?.length ? { shifts: changedShiftsForDecision } : {}),
+            ...(changedIncidentsForDecision?.length ? { lateIncidents: changedIncidentsForDecision } : {}),
+            ...(changedAdjustmentsForDecision?.length ? { adjustments: changedAdjustmentsForDecision } : {}),
+            ...(changedLeaveHistoryForDecision?.length ? { leaveHistory: changedLeaveHistoryForDecision } : {})
+          },
+          offlineOutboxMeta: {
+            requestId: reqId,
+            decision: 'approve',
+            newStatus: 'approved',
+            actor_name: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا',
+            reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin', name: approvedTargetReq.approvedBy || resolvedCurrentUser?.name || 'الإدارة العليا' },
+            branchId: approvedTargetReq.branchId || approvedTargetReq.branch_id
+          },
+          showToast
+        });
+      } finally {
+        setPendingDecisionMap((prev) => {
+          if (!prev[String(reqId)]) return prev;
+          const next = { ...prev };
+          delete next[String(reqId)];
+          return next;
+        });
+      }
 
       if (!dispatchApproveRes.ok) return;
       if (dispatchApproveRes.mode === 'offline_queued') return;
@@ -4211,14 +4325,16 @@ function RequestsModule({
         approverRole: 'admin',
         title: rejectedTargetReq?.type === 'penalty_objection' ? '❌ تم رفض التظلم وتثبيت الجزاء' :
           (rejectedTargetReq?.type === 'fixed_day_hours_approval' ? `❌ ${FIXED_HOURS_DEFICIT_REJECTION_TEXT}` :
-            ((rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? '❌ تم رفض توثيق البصمة بالصورة وإلغاء الوردية' :
-              (rejectedTargetReq?.type === 'biometric_registration' ? '❌ تم رفض طلب اعتماد البصمة' :
-                (rejectedTargetReq?.type === 'biometric_reset' ? '❌ تم رفض طلب إعادة تسجيل البصمة' : undefined)))),
+            (rejectedTargetReq?.type === 'mobile_permission_unlock' ? '❌ تم رفض طلب إتاحة الصلاحية' :
+              ((rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? '❌ تم رفض توثيق البصمة بالصورة وإلغاء الوردية' :
+                (rejectedTargetReq?.type === 'biometric_registration' ? '❌ تم رفض طلب اعتماد البصمة' :
+                  (rejectedTargetReq?.type === 'biometric_reset' ? '❌ تم رفض طلب إعادة تسجيل البصمة' : undefined))))),
         message: rejectedTargetReq?.type === 'penalty_objection' ? 'تمت دراسة التظلم ورؤي عدم كفاية المبررات وتثبيت القرار التأديبي' :
           (rejectedTargetReq?.type === 'fixed_day_hours_approval' ? `${FIXED_HOURS_DEFICIT_REJECTION_TEXT} — تم خصم أجر اليوم عن تاريخ ${rejectedTargetReq?.date || ''}` :
-            ((rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? 'تم رفض طلب اعتماد البصمة بالصورة من قِبل الإدارة، وبناءً عليه تم إلغاء الوردية وشطبها نهائياً من سجل البصمات ونظام الأجور.' :
-              (rejectedTargetReq?.type === 'biometric_registration' ? 'تم رفض اعتماد البصمة الملتقطة، يرجى إعادة تسجيل بصمة أوضح وفق الإرشادات' :
-                (rejectedTargetReq?.type === 'biometric_reset' ? 'تم رفض طلب مسح البصمة من قِبل الإدارة العليا' : undefined)))),
+            (rejectedTargetReq?.type === 'mobile_permission_unlock' ? `تم رفض طلب إتاحة (${rejectedTargetReq?.permissionLabel || rejectedTargetReq?.permissionKey || 'الصلاحية'}) من قِبل الإدارة العليا.` :
+              ((rejectedTargetReq?.type === 'biometric_verification' || rejectedTargetReq?.type === 'تأكيد بصمة الوجه' || rejectedTargetReq?.type === 'تأكيد بصمة اليد' || rejectedTargetReq?.requestType === 'biometric_verification') ? 'تم رفض طلب اعتماد البصمة بالصورة من قِبل الإدارة، وبناءً عليه تم إلغاء الوردية وشطبها نهائياً من سجل البصمات ونظام الأجور.' :
+                (rejectedTargetReq?.type === 'biometric_registration' ? 'تم رفض اعتماد البصمة الملتقطة، يرجى إعادة تسجيل بصمة أوضح وفق الإرشادات' :
+                  (rejectedTargetReq?.type === 'biometric_reset' ? 'تم رفض طلب مسح البصمة من قِبل الإدارة العليا' : undefined))))),
         details: rejectedTargetReq?.reason || rejectedTargetReq?.details || ''
       });
 
@@ -4312,38 +4428,41 @@ function RequestsModule({
         ? updatedShifts.filter((s) => s && !(state.shifts || []).includes(s))
         : undefined;
 
-      const dispatchRejectRes = await dispatchAtomicRequestDecision({
-        currentState: state,
-        nextState: updatedState,
-        setState,
-        payload: {
-          requestId: rejectedTargetReq?.id || reqId,
-          decision: 'reject',
-          newStatus: isBranchActing ? (rejectedTargetReq?.status || 'pending_admin') : 'rejected',
-          role: isBranchActing ? 'branch' : effectiveRole,
-          actorName: isBranchActing ? (rejectedTargetReq?.branchApproverName || '') : rejectorName,
-          actorRole: isBranchActing ? (rejectedTargetReq?.branchApproverRole || 'branch') : rejectorRole,
-          rejectedAt: rejectedTargetReq?.rejectedAt || nowIso,
-          request: rejectedTargetReq || targetReq,
-          ...(changedShiftsForReject?.length ? { shifts: changedShiftsForReject } : {})
-        },
-        offlineOutboxMeta: {
-          requestId: reqId,
-          decision: 'reject',
-          newStatus: 'rejected',
-          reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
-          branchId: rejectedTargetReq?.branchId || rejectedTargetReq?.branch_id
-        },
-        showToast,
-        onServerSuccess: (srvRes) => {
-          emitLiveRequestUpdated({
-            request: srvRes?.request || rejectedTargetReq || targetReq,
+      setPendingDecisionMap((prev) => ({ ...prev, [String(reqId)]: 'rejecting' }));
+      let dispatchRejectRes;
+      try {
+        dispatchRejectRes = await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState: updatedState,
+          setState,
+          payload: {
+            requestId: rejectedTargetReq?.id || reqId,
             decision: 'reject',
+            newStatus: isBranchActing ? (rejectedTargetReq?.status || 'pending_admin') : 'rejected',
+            role: isBranchActing ? 'branch' : effectiveRole,
+            actorName: isBranchActing ? (rejectedTargetReq?.branchApproverName || '') : rejectorName,
+            actorRole: isBranchActing ? (rejectedTargetReq?.branchApproverRole || 'branch') : rejectorRole,
+            rejectedAt: rejectedTargetReq?.rejectedAt || nowIso,
+            request: rejectedTargetReq || targetReq,
+            ...(changedShiftsForReject?.length ? { shifts: changedShiftsForReject } : {})
+          },
+          offlineOutboxMeta: {
             requestId: reqId,
-            newStatus: srvRes?.status || 'rejected'
-          });
-        }
-      });
+            decision: 'reject',
+            newStatus: 'rejected',
+            reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
+            branchId: rejectedTargetReq?.branchId || rejectedTargetReq?.branch_id
+          },
+          showToast
+        });
+      } finally {
+        setPendingDecisionMap((prev) => {
+          if (!prev[String(reqId)]) return prev;
+          const next = { ...prev };
+          delete next[String(reqId)];
+          return next;
+        });
+      }
 
       if (!dispatchRejectRes.ok) return;
       if (dispatchRejectRes.mode === 'offline_queued') return;
@@ -4373,17 +4492,54 @@ function RequestsModule({
   };
 
   const handleWaive = async (reqId) => {
-    const updatedRequests = requests.map((r) => {
-      if (r.id === reqId) {
-        return { ...r, status: 'waived', adminApproved: true, details: `${r.details || ''} (🛡️ تم إعفاء الموظف من الخصم)` };
-      }
-      return r;
-    });
+    const nowIso = new Date().toISOString();
+    const targetReq = requests.find((r) => r && String(r.id) === String(reqId));
+    if (!targetReq) return;
+    const waivedReq = {
+      ...targetReq,
+      status: 'waived',
+      waived: true,
+      adminApproved: true,
+      waivedAt: nowIso,
+      decisionRevision: nextDecisionRevision(targetReq),
+      decisionUpdatedAt: nowIso,
+      updatedAt: nowIso,
+      details: `${targetReq.details || ''} (🛡️ تم إعفاء الموظف من الخصم)`
+    };
+    const updatedRequests = (state.requests || []).map((r) => (String(r.id) === String(reqId) ? waivedReq : r));
     const updatedState = { ...state, requests: updatedRequests };
-    if (setState) setState(updatedState);
-    showToast?.('🛡️ تم إعفاء الموظف من الخصم المالي بنجاح');
-    if (saveState) {
-      saveState(updatedState).catch(err => console.error('Background save error:', err));
+    setPendingDecisionMap((prev) => ({ ...prev, [String(reqId)]: 'approving' }));
+    try {
+      const res = await dispatchAtomicRequestDecision({
+        currentState: state,
+        nextState: updatedState,
+        setState,
+        payload: {
+          requestId: reqId,
+          decision: 'cancel',
+          newStatus: 'waived',
+          role: effectiveRole,
+          actorName: resolvedCurrentUser?.name || 'الإدارة العليا',
+          request: waivedReq
+        },
+        offlineOutboxMeta: {
+          requestId: reqId,
+          decision: 'cancel',
+          newStatus: 'waived',
+          reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
+          branchId: targetReq.branchId || targetReq.branch_id
+        },
+        showToast
+      });
+      if (res?.ok) {
+        showToast?.('🛡️ تم إعفاء الموظف من الخصم المالي بنجاح');
+      }
+    } finally {
+      setPendingDecisionMap((prev) => {
+        const next = { ...prev };
+        delete next[String(reqId)];
+        return next;
+      });
     }
   };
 
@@ -4593,50 +4749,43 @@ function RequestsModule({
         adjustments: updatedAdjustments,
         _deletedIds: Array.from(deletedIds)
       };
-      if (setState) setState(updatedState);
 
       const finalReqObj = updatedRequests.find(r => r && String(r.id) === String(reqId));
+      setPendingDecisionMap((prev) => ({ ...prev, [String(reqId)]: 'approving' }));
       try {
-        const decideRes = await apiSubmitRequestDecision({
-          requestId: reqId,
-          decision: 'cancel',
-          newStatus: 'cancelled',
-          role: effectiveRole,
-          actorRole: effectiveRole,
-          approvedAt: nowIso,
-          request: finalReqObj,
-          shifts: changedShifts.length > 0 ? changedShifts : undefined,
-          lateIncidents: changedIncidents.length > 0 ? changedIncidents : undefined,
-          deletedIds: updatedState._deletedIds
-        }, { keepalive: true });
-        if (decideRes && decideRes.success === false) {
-          showToast?.(decideRes.error || '⛔ غير مصرح بتنفيذ هذا القرار');
-        }
-      } catch (err) {
-        if (err?.message) showToast?.(err.message);
-      }
-
-      if (saveState) {
-        await saveState(updatedState, { entityType: 'request', entityId: reqId, immediate: true, keepalive: true }, {
-          requests: updatedRequests,
-          lateIncidents: updatedLateIncidents,
-          shifts: updatedShifts,
-          adjustments: updatedAdjustments,
-          _deletedIds: updatedState._deletedIds
-        }, { immediate: true, keepalive: true }).catch(() => { });
-      } else {
-        try {
-          await apiSaveSettingsSlice({
-            requests: updatedRequests,
-            lateIncidents: updatedLateIncidents,
-            shifts: updatedShifts,
-            adjustments: updatedAdjustments,
-            _deletedIds: updatedState._deletedIds
-          }, null, { keepalive: true });
-        } catch (err) { }
-        try {
-          await saveStateLocally(updatedState);
-        } catch (err) { }
+        const dispatchObjRes = await dispatchAtomicRequestDecision({
+          currentState: state,
+          nextState: updatedState,
+          setState,
+          payload: {
+            requestId: reqId,
+            decision: 'cancel',
+            newStatus: 'cancelled',
+            role: effectiveRole,
+            actorRole: effectiveRole,
+            actorName: resolvedCurrentUser?.name || 'الإدارة العليا',
+            approvedAt: nowIso,
+            request: finalReqObj,
+            shifts: changedShifts.length > 0 ? changedShifts : undefined,
+            lateIncidents: changedIncidents.length > 0 ? changedIncidents : undefined,
+            deletedIds: updatedState._deletedIds
+          },
+          offlineOutboxMeta: {
+            requestId: reqId,
+            decision: 'cancel',
+            newStatus: 'cancelled',
+            reviewer: { role: effectiveRole, id: state.currentUser?.id || 'admin' },
+            branchId: finalReqObj?.branchId || finalReqObj?.branch_id
+          },
+          showToast
+        });
+        if (!dispatchObjRes.ok) return;
+      } finally {
+        setPendingDecisionMap((prev) => {
+          const next = { ...prev };
+          delete next[String(reqId)];
+          return next;
+        });
       }
 
       const approvedObjectionReq = (requests || []).find(r => r.id === reqId);
@@ -5179,44 +5328,89 @@ function RequestsModule({
     }
   };
 
-  // Batch Operations Handlers
-  const handleBatchApprove = async () => {
+  // Batch Operations Handlers (Atomic Single-Roundtrip + Zero Stale Closure)
+  const runBatchDecision = async (mode) => {
     if (selectedIds.size === 0) return;
+    const isApproveMode = mode === 'approve';
     const isConfirmed = await showConfirm({
-      title: 'اعتماد جماعي للطلبات',
-      message: `هل أنت متأكد من اعتماد وموافقة جميع الطلبات المحددة (${selectedIds.size} طلب) دفعة واحدة؟`,
-      confirmText: 'تأكيد الاعتماد الجماعي',
+      title: isApproveMode ? 'اعتماد جماعي للطلبات' : 'رفض جماعي للطلبات',
+      message: isApproveMode
+        ? `هل أنت متأكد من اعتماد وموافقة جميع الطلبات المحددة (${selectedIds.size} طلب) دفعة واحدة؟`
+        : `هل أنت متأكد من رفض جميع الطلبات المحددة (${selectedIds.size} طلب)؟`,
+      confirmText: isApproveMode ? 'تأكيد الاعتماد الجماعي' : 'تأكيد الرفض',
       cancelText: 'إلغاء',
-      type: 'primary',
-      icon: '✓'
+      type: isApproveMode ? 'primary' : 'danger',
+      icon: isApproveMode ? '✓' : '✕'
     });
     if (!isConfirmed) return;
+
     const targetIds = Array.from(selectedIds);
-    for (const id of targetIds) {
-      await handleApprove(id);
+    const idSet = new Set(targetIds.map(String));
+    const pendingMark = {};
+    targetIds.forEach((id) => { pendingMark[String(id)] = isApproveMode ? 'approving' : 'rejecting'; });
+    setPendingDecisionMap((prev) => ({ ...prev, ...pendingMark }));
+
+    try {
+      const nowIso = new Date().toISOString();
+      const actorName = resolvedCurrentUser?.name || 'الإدارة العليا (د/ سيف)';
+      const batchItems = targetIds.map((id) => {
+        const targetReq = allRequests.find((r) => r && String(r.id) === String(id));
+        return {
+          requestId: id,
+          decision: mode,
+          newStatus: isApproveMode ? 'approved' : 'rejected',
+          request: targetReq ? {
+            ...targetReq,
+            status: isApproveMode ? 'approved' : 'rejected',
+            adminApproved: isApproveMode,
+            ...(isApproveMode ? { approvedAt: targetReq.approvedAt || nowIso, approvedBy: targetReq.approvedBy || actorName } : { rejectedAt: nowIso, rejectedBy: actorName }),
+            updatedAt: nowIso
+          } : undefined
+        };
+      });
+
+      const updatedReqs = (state.requests || []).map((r) => {
+        if (!r || !idSet.has(String(r.id))) return r;
+        return {
+          ...r,
+          status: isApproveMode ? 'approved' : 'rejected',
+          adminApproved: isApproveMode,
+          ...(isApproveMode ? { approvedAt: r.approvedAt || nowIso, approvedBy: r.approvedBy || actorName } : { rejectedAt: nowIso, rejectedBy: actorName }),
+          updatedAt: nowIso
+        };
+      });
+
+      const batchRes = await dispatchBatchRequestDecisions({
+        currentState: state,
+        nextState: { ...state, requests: updatedReqs },
+        setState,
+        items: batchItems,
+        decision: mode,
+        actorName,
+        showToast
+      });
+
+      if (batchRes?.ok) {
+        setSelectedIds(new Set());
+        showToast?.(isApproveMode ? `✅ تم اعتماد (${batchRes.response?.processedCount || targetIds.length}) طلب في معاملة واحدة` : `❌ تم رفض (${batchRes.response?.processedCount || targetIds.length}) طلب في معاملة واحدة`);
+      } else if (batchRes?.mode === 'error') {
+        for (const id of targetIds) {
+          if (isApproveMode) await handleApprove(id);
+          else await handleReject(id);
+        }
+        setSelectedIds(new Set());
+      }
+    } finally {
+      setPendingDecisionMap((prev) => {
+        const next = { ...prev };
+        targetIds.forEach((id) => delete next[String(id)]);
+        return next;
+      });
     }
-    setSelectedIds(new Set());
-    showToast?.(`✅ تم اعتماد (${targetIds.length}) طلب بنجاح`);
   };
 
-  const handleBatchReject = async () => {
-    if (selectedIds.size === 0) return;
-    const isConfirmed = await showConfirm({
-      title: 'رفض جماعي للطلبات',
-      message: `هل أنت متأكد من رفض جميع الطلبات المحددة (${selectedIds.size} طلب)؟`,
-      confirmText: 'تأكيد الرفض',
-      cancelText: 'إلغاء',
-      type: 'danger',
-      icon: '✕'
-    });
-    if (!isConfirmed) return;
-    const targetIds = Array.from(selectedIds);
-    for (const id of targetIds) {
-      await handleReject(id);
-    }
-    setSelectedIds(new Set());
-    showToast?.(`❌ تم رفض (${targetIds.length}) طلب`);
-  };
+  const handleBatchApprove = () => runBatchDecision('approve');
+  const handleBatchReject = () => runBatchDecision('reject');
 
   const handleBatchDelete = async () => {
     if (selectedIds.size === 0) return;
@@ -5570,6 +5764,7 @@ function RequestsModule({
             <option value="leave">🏖️ طلبات الإجازات (كافة الأنواع)</option>
             <option value="schedule_deviation">⚠️ عدم الالتزام بالجدول</option>
             <option value="fixed_day_hours_approval">⏳ اعتماد نقص ساعات يوم (راتب ثابت)</option>
+            <option value="mobile_permission_unlock">🔑 طلبات إتاحة صلاحيات الأندرويد</option>
             <option value="manual_punch">🖐️ طلب تسجيل بصمة يدوي</option>
             <option value="overtime">⭐ ساعات إضافية</option>
             <option value="permission">⏰ أذونات وساعات الاستئذان</option>
@@ -5586,6 +5781,7 @@ function RequestsModule({
             <option value="comp_off">🛋️ إجازات بدل الراحة والتشغيل</option>
             <option value="evaluation_response">📊 ردود وتحفظات التقييم</option>
             <option value="complaint">📢 الشكاوى والتظلمات الإدارية</option>
+            <option value="profile_update">👤 طلبات تغيير البيانات الشخصية</option>
             <option value="penalty">⚠️ جزاءات ومخالفات لائحية</option>
           </select>
         </div>
@@ -6144,24 +6340,29 @@ function RequestsModule({
                         </button>
 
                         {/* Hide approve and reject buttons if request is already approved or rejected or cancelled */}
-                        {!(req.status === 'approved' || req.status === 'paid' || req.status === 'partial' || req.adminApproved || req.status === 'rejected' || req.status === 'cancelled') && (
-                          <>
-                            <button
-                              className="btn btn-start"
-                              style={{ padding: '4px 10px', fontSize: '12px' }}
-                              onClick={() => handleApprove(req.id)}
-                            >
-                              ✓ موافقة
-                            </button>
-                            <button
-                              className="btn btn-ghost"
-                              style={{ padding: '4px 10px', fontSize: '12px', color: 'var(--danger)' }}
-                              onClick={() => handleReject(req.id)}
-                            >
-                              ✕ رفض
-                            </button>
-                          </>
-                        )}
+                        {!(req.status === 'approved' || req.status === 'paid' || req.status === 'partial' || req.adminApproved || req.status === 'rejected' || req.status === 'cancelled') && (() => {
+                          const rowPendingAction = pendingDecisionMap[String(req.id)];
+                          return (
+                            <>
+                              <button
+                                className="btn btn-start"
+                                disabled={Boolean(rowPendingAction)}
+                                style={{ padding: '4px 10px', fontSize: '12px', opacity: rowPendingAction ? 0.7 : 1 }}
+                                onClick={() => handleApprove(req.id)}
+                              >
+                                {rowPendingAction === 'approving' ? '⏳ جاري...' : '✓ موافقة'}
+                              </button>
+                              <button
+                                className="btn btn-ghost"
+                                disabled={Boolean(rowPendingAction)}
+                                style={{ padding: '4px 10px', fontSize: '12px', color: 'var(--danger)', opacity: rowPendingAction ? 0.7 : 1 }}
+                                onClick={() => handleReject(req.id)}
+                              >
+                                {rowPendingAction === 'rejecting' ? '⏳ جاري...' : '✕ رفض'}
+                              </button>
+                            </>
+                          );
+                        })()}
 
                         <button
                           className="del-btn"
@@ -6295,6 +6496,7 @@ function RequestsModule({
         const isOvertime = previewModalReq.type === 'overtime' || previewModalReq.type === 'overtime_request' || previewModalReq.type === 'إضافي';
         const isScheduleDeviation = previewModalReq.type === 'schedule_deviation' || previewModalReq.type === 'عدم الالتزام بالجدول';
         const isFixedDayHoursApproval = previewModalReq.type === 'fixed_day_hours_approval' || previewModalReq.requestType === 'fixed_day_hours_approval';
+        const isMobilePermissionUnlock = previewModalReq.type === 'mobile_permission_unlock' || previewModalReq.requestType === 'mobile_permission_unlock';
         const isExpense = ['expense', 'financial_expense', 'financial_alert', 'invoice'].includes(previewModalReq.type) ||
           previewModalReq.subType === 'invoice' ||
           Boolean(previewModalReq.transactionId) ||
@@ -6320,6 +6522,7 @@ function RequestsModule({
             isPenaltyObjection ||
             isProfileUpdate ||
             isFixedDayHoursApproval ||
+            isMobilePermissionUnlock ||
             previewModalReq.branchNotRequired ||
             previewModalReq.isDirectToAdmin ||
             shouldRouteDirectToAdmin(empObj, effectiveReqBranchId, state, previewModalReq)
@@ -8009,7 +8212,13 @@ function RequestsModule({
                 {isProfileUpdate && (() => {
                   const proposed = previewModalReq.proposedChanges || previewModalReq.proposed || {};
                   const current = previewModalReq.currentData || {
+                    name: empObj?.name || '',
+                    nickname: empObj?.nickname || '',
                     phones: empObj?.phones || (empObj?.phone ? [empObj.phone] : []),
+                    email: empObj?.email || '',
+                    relativePhone: empObj?.relativePhone || empObj?.emergencyPhone || '',
+                    nationalId: empObj?.nationalId || '',
+                    dob: empObj?.dob || '',
                     address: empObj?.address || '',
                     maritalStatus: empObj?.maritalStatus || 'أعزب',
                     photoUrl: empObj?.photoUrl || empObj?.photo || ''
@@ -8028,31 +8237,34 @@ function RequestsModule({
                     return [];
                   };
 
-                  const prevPhones = normalizePhonesList(current.phones);
+                  const prevPhones = normalizePhonesList(current.phones?.length ? current.phones : (current.phone ? [current.phone] : []));
                   const newPhones = normalizePhonesList(proposed.phones || proposed.phone);
                   const hasPhonesChange = JSON.stringify(prevPhones) !== JSON.stringify(newPhones) && newPhones.length > 0;
 
-                  const prevAddress = current.address || empObj?.address || '—';
-                  const newAddress = proposed.address !== undefined ? proposed.address : '—';
-                  const hasAddressChange = newAddress !== '—' && newAddress !== prevAddress;
-
-                  const prevMarital = current.maritalStatus || empObj?.maritalStatus || 'أعزب';
-                  const newMarital = proposed.maritalStatus || '—';
-                  const hasMaritalChange = newMarital !== '—' && newMarital !== prevMarital;
+                  const diffFields = [
+                    { key: 'name', icon: '🪪', label: 'الاسم الكامل', oldVal: current.name || empObj?.name || '—', newVal: proposed.name },
+                    { key: 'nickname', icon: '🏷️', label: 'اللقب / اسم الشهرة', oldVal: current.nickname || empObj?.nickname || '—', newVal: proposed.nickname },
+                    { key: 'email', icon: '📧', label: 'البريد الإلكتروني', oldVal: current.email || empObj?.email || '—', newVal: proposed.email },
+                    { key: 'relativePhone', icon: '🆘', label: 'هاتف الطوارئ / قريب', oldVal: current.relativePhone || empObj?.relativePhone || empObj?.emergencyPhone || '—', newVal: proposed.relativePhone },
+                    { key: 'nationalId', icon: '🆔', label: 'الرقم القومي', oldVal: current.nationalId || empObj?.nationalId || '—', newVal: proposed.nationalId },
+                    { key: 'dob', icon: '🎂', label: 'تاريخ الميلاد', oldVal: current.dob || empObj?.dob || '—', newVal: proposed.dob },
+                    { key: 'address', icon: '📍', label: 'محل الإقامة / العنوان', oldVal: current.address || empObj?.address || '—', newVal: proposed.address },
+                    { key: 'maritalStatus', icon: '💍', label: 'الحالة الاجتماعية', oldVal: current.maritalStatus || empObj?.maritalStatus || 'أعزب', newVal: proposed.maritalStatus },
+                  ];
 
                   return (
                     <div style={{ background: 'var(--surface-muted)', padding: '18px', borderRadius: '14px', border: '1.5px solid #0d9488' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
                         <h4 style={{ margin: 0, color: '#0f766e', fontSize: '15px', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800 }}>
                           <span>👤</span>
-                          <span>مقارنة البيانات الشخصية المطلوبة (البيانات السابقة ⬅️ البيانات الجديدة):</span>
+                          <span>مقارنة البيانات الشخصية المطلوبة (البيانات القديمة ⬅️ البيانات الجديدة):</span>
                         </h4>
                         <span style={{ fontSize: '12px', background: '#ccfbf1', color: '#0f766e', padding: '3px 10px', borderRadius: '6px', fontWeight: 700 }}>
-                          تحديث ملف شخصي
+                          تغيير بيانات شخصية (يُطبق عند الموافقة)
                         </span>
                       </div>
 
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
 
                         {/* 1. Profile Photo Comparison */}
                         <div style={{ background: hasPhotoChange ? '#f0fdf4' : 'var(--surface)', border: hasPhotoChange ? '1.5px solid #86efac' : '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px' }}>
@@ -8070,9 +8282,8 @@ function RequestsModule({
                           </div>
 
                           <div style={{ display: 'flex', alignItems: 'center', gap: '24px', flexWrap: 'wrap' }}>
-                            {/* Old Photo */}
                             <div style={{ textAlign: 'center' }}>
-                              <span style={{ display: 'block', fontSize: '11px', color: 'var(--muted)', marginBottom: '4px' }}>الصورة السابقة (الحالية)</span>
+                              <span style={{ display: 'block', fontSize: '11px', color: 'var(--muted)', marginBottom: '4px' }}>الصورة القديمة (الحالية)</span>
                               <div style={{ width: '65px', height: '65px', borderRadius: '50%', overflow: 'hidden', border: '2px solid #cbd5e1', background: '#f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto' }}>
                                 {prevPhoto ? (
                                   <img src={prevPhoto} alt="السابقة" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -8084,7 +8295,6 @@ function RequestsModule({
 
                             <div style={{ fontSize: '20px', color: '#0d9488', fontWeight: 'bold' }}>➔</div>
 
-                            {/* New Photo */}
                             <div style={{ textAlign: 'center' }}>
                               <span style={{ display: 'block', fontSize: '11px', color: hasPhotoChange ? '#15803d' : 'var(--muted)', fontWeight: 700, marginBottom: '4px' }}>
                                 الصورة الجديدة المقترحة
@@ -8109,19 +8319,6 @@ function RequestsModule({
                                   <span style={{ fontSize: '11px', color: '#94a3b8' }}>بدون تعديل</span>
                                 )}
                               </div>
-                              {newPhoto && (
-                                <span
-                                  style={{ fontSize: '10.5px', color: '#0d9488', display: 'block', marginTop: '3px', cursor: 'pointer' }}
-                                  onClick={() => setLightboxPhoto({
-                                    url: newPhoto,
-                                    title: `الصورة الشخصية الجديدة المقترحة - ${previewModalReq.employeeName || ''}`,
-                                    compareUrl: prevPhoto || null,
-                                    compareTitle: 'الصورة الحالية المسجلة'
-                                  })}
-                                >
-                                  🔍 تكبير ومقارنة الصورة
-                                </span>
-                              )}
                             </div>
                           </div>
                         </div>
@@ -8142,13 +8339,13 @@ function RequestsModule({
                           </div>
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', fontSize: '12.5px' }}>
                             <div style={{ background: 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
-                              <span style={{ color: 'var(--muted)', display: 'block', fontSize: '11px' }}>الأرقام السابقة:</span>
+                              <span style={{ color: 'var(--muted)', display: 'block', fontSize: '11px' }}>البيانات القديمة:</span>
                               <strong style={{ color: '#64748b' }}>
                                 {prevPhones.length > 0 ? prevPhones.join(' ، ') : 'لا يوجد أرقام مسجلة'}
                               </strong>
                             </div>
                             <div style={{ background: hasPhonesChange ? '#dcfce7' : 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
-                              <span style={{ color: hasPhonesChange ? '#166534' : 'var(--muted)', display: 'block', fontSize: '11px', fontWeight: 700 }}>الأرقام الجديدة:</span>
+                              <span style={{ color: hasPhonesChange ? '#166534' : 'var(--muted)', display: 'block', fontSize: '11px', fontWeight: 700 }}>البيانات الجديدة:</span>
                               <strong style={{ color: hasPhonesChange ? '#15803d' : 'var(--text)' }}>
                                 {newPhones.length > 0 ? newPhones.join(' ، ') : (prevPhones.join(' ، ') || '—')}
                               </strong>
@@ -8156,57 +8353,40 @@ function RequestsModule({
                           </div>
                         </div>
 
-                        {/* 3. Address Comparison */}
-                        <div style={{ background: hasAddressChange ? '#f0fdf4' : 'var(--surface)', border: hasAddressChange ? '1.5px solid #86efac' : '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                            <span style={{ fontWeight: 700, fontSize: '13px', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <span>📍</span> محل الإقامة / العنوان:
-                            </span>
-                            {hasAddressChange ? (
-                              <span style={{ fontSize: '11px', background: '#dcfce7', color: '#166534', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
-                                ⚡ تم تعديل العنوان
-                              </span>
-                            ) : (
-                              <span style={{ fontSize: '11px', color: 'var(--muted)' }}>مطابق</span>
-                            )}
-                          </div>
-                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', fontSize: '12.5px' }}>
-                            <div style={{ background: 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
-                              <span style={{ color: 'var(--muted)', display: 'block', fontSize: '11px' }}>العنوان السابق:</span>
-                              <strong style={{ color: '#64748b' }}>{prevAddress}</strong>
+                        {/* 3. All Personal Data Fields Comparison */}
+                        {diffFields.map((f) => {
+                          const newStr = f.newVal !== undefined && f.newVal !== null && String(f.newVal).trim() !== ''
+                            ? String(f.newVal).trim()
+                            : null;
+                          const oldStr = f.oldVal && String(f.oldVal).trim() !== '' ? String(f.oldVal).trim() : '—';
+                          const changed = Boolean(newStr !== null && newStr !== oldStr);
+                          return (
+                            <div key={f.key} style={{ background: changed ? '#f0fdf4' : 'var(--surface)', border: changed ? '1.5px solid #86efac' : '1px solid var(--border)', borderRadius: '10px', padding: '10px 14px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                                <span style={{ fontWeight: 700, fontSize: '13px', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <span>{f.icon}</span> {f.label}:
+                                </span>
+                                {changed ? (
+                                  <span style={{ fontSize: '11px', background: '#dcfce7', color: '#166534', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
+                                    ⚡ تم التعديل
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: '11px', color: 'var(--muted)' }}>مطابق</span>
+                                )}
+                              </div>
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', fontSize: '12.5px' }}>
+                                <div style={{ background: 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
+                                  <span style={{ color: 'var(--muted)', display: 'block', fontSize: '11px' }}>البيانات القديمة:</span>
+                                  <strong style={{ color: '#64748b' }}>{oldStr}</strong>
+                                </div>
+                                <div style={{ background: changed ? '#dcfce7' : 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
+                                  <span style={{ color: changed ? '#166534' : 'var(--muted)', display: 'block', fontSize: '11px', fontWeight: 700 }}>البيانات الجديدة:</span>
+                                  <strong style={{ color: changed ? '#15803d' : 'var(--text)' }}>{newStr !== null ? newStr : oldStr}</strong>
+                                </div>
+                              </div>
                             </div>
-                            <div style={{ background: hasAddressChange ? '#dcfce7' : 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
-                              <span style={{ color: hasAddressChange ? '#166534' : 'var(--muted)', display: 'block', fontSize: '11px', fontWeight: 700 }}>العنوان الجديد:</span>
-                              <strong style={{ color: hasAddressChange ? '#15803d' : 'var(--text)' }}>{newAddress !== '—' ? newAddress : prevAddress}</strong>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* 4. Marital Status Comparison */}
-                        <div style={{ background: hasMaritalChange ? '#f0fdf4' : 'var(--surface)', border: hasMaritalChange ? '1.5px solid #86efac' : '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                            <span style={{ fontWeight: 700, fontSize: '13px', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <span>💍</span> الحالة الاجتماعية:
-                            </span>
-                            {hasMaritalChange ? (
-                              <span style={{ fontSize: '11px', background: '#dcfce7', color: '#166534', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
-                                ⚡ تم تعديل الحالة الاجتماعية
-                              </span>
-                            ) : (
-                              <span style={{ fontSize: '11px', color: 'var(--muted)' }}>مطابق</span>
-                            )}
-                          </div>
-                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', fontSize: '12.5px' }}>
-                            <div style={{ background: 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
-                              <span style={{ color: 'var(--muted)', display: 'block', fontSize: '11px' }}>الحالة السابقة:</span>
-                              <strong style={{ color: '#64748b' }}>{prevMarital}</strong>
-                            </div>
-                            <div style={{ background: hasMaritalChange ? '#dcfce7' : 'var(--surface-muted)', padding: '8px 12px', borderRadius: '6px' }}>
-                              <span style={{ color: hasMaritalChange ? '#166534' : 'var(--muted)', display: 'block', fontSize: '11px', fontWeight: 700 }}>الحالة الجديدة:</span>
-                              <strong style={{ color: hasMaritalChange ? '#15803d' : 'var(--text)' }}>{newMarital !== '—' ? newMarital : prevMarital}</strong>
-                            </div>
-                          </div>
-                        </div>
+                          );
+                        })}
 
                       </div>
                     </div>
@@ -8283,6 +8463,166 @@ function RequestsModule({
                         </div>
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {/* ── MOBILE PERMISSION UNLOCK DETAILS (طلب إتاحة صلاحية تطبيق الأندرويد لهذا الموظف فقط) ── */}
+                {isMobilePermissionUnlock && (
+                  <div style={{ background: '#ffffff', padding: '18px', borderRadius: '14px', border: '1.5px solid #10b981', boxShadow: '0 2px 10px rgba(16, 185, 129, 0.08)', fontFamily: "'Cairo', sans-serif" }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
+                      <h4 style={{ margin: 0, color: '#065f46', fontSize: '15.5px', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800 }}>
+                        <span>🔑</span>
+                        <span>طلب إتاحة صلاحية تطبيق الأندرويد (حصرياً لهذا الموظف):</span>
+                      </h4>
+                      <span style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #6ee7b7', padding: '3px 10px', borderRadius: '8px', fontSize: '12px', fontWeight: 800 }}>
+                        🎯 تطبيق فردي على {previewModalReq.employeeName || previewModalReq.employeeCode}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', marginBottom: '14px' }}>
+                      <div style={{ background: '#f8fafc', padding: '12px 14px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
+                        <span style={{ fontSize: '12px', color: '#475569', fontWeight: 700 }}>🛡️ الشاشة / الصلاحية المطلوبة:</span>
+                        <div style={{ fontWeight: 900, color: '#0f172a', fontSize: '15px', marginTop: '4px' }}>
+                          {previewModalReq.permissionLabel || previewModalReq.permissionKey || 'صلاحية غير محددة'}
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px', direction: 'ltr', textAlign: 'right' }}>
+                          {previewModalReq.permissionKey}
+                        </div>
+                      </div>
+                      <div style={{ background: '#fffbeb', padding: '12px 14px', borderRadius: '10px', border: '1px solid #fde68a' }}>
+                        <span style={{ fontSize: '12px', color: '#92400e', fontWeight: 700 }}>📝 مبرر الموظف / التفاصيل:</span>
+                        <div style={{ fontWeight: 700, color: '#78350f', fontSize: '13px', marginTop: '4px', lineHeight: 1.5 }}>
+                          {previewModalReq.reason || previewModalReq.details || 'لا يوجد سبب إضافي مرفق'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {isHigherMgmtOrOwner && (previewModalReq.status === 'pending' || previewModalReq.status === 'pending_admin') && (
+                      <div style={{ background: '#f0fdf4', padding: '14px', borderRadius: '12px', border: '1px solid #bbf7d0' }}>
+                        <div style={{ fontSize: '13px', fontWeight: 800, color: '#065f46', marginBottom: '10px' }}>
+                          ⏱️ تحديد مدة إتاحة الصلاحية لهذا الموظف فقط:
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
+                          {[
+                            { id: 'minutes', label: '⏱️ دقائق' },
+                            { id: 'hours', label: '🕒 ساعات' },
+                            { id: 'days', label: '📅 عدد أيام' },
+                            { id: 'date_range', label: '🗓️ فترة من - إلى' },
+                            { id: 'permanent', label: '♾️ إتاحة دائمة' }
+                          ].map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                setPreviewUnlockMode(opt.id);
+                                if (opt.id === 'minutes' && (!previewUnlockValue || Number(previewUnlockValue) > 180)) setPreviewUnlockValue('30');
+                                if (opt.id === 'hours' && (!previewUnlockValue || Number(previewUnlockValue) < 1)) setPreviewUnlockValue('24');
+                                if (opt.id === 'days' && (!previewUnlockValue || Number(previewUnlockValue) < 1)) setPreviewUnlockValue('3');
+                              }}
+                              style={{
+                                border: previewUnlockMode === opt.id ? '1.5px solid #059669' : '1px solid #cbd5e1',
+                                background: previewUnlockMode === opt.id ? '#059669' : '#ffffff',
+                                color: previewUnlockMode === opt.id ? '#ffffff' : '#334155',
+                                padding: '6px 12px',
+                                borderRadius: '8px',
+                                fontSize: '12px',
+                                fontWeight: 800,
+                                cursor: 'pointer'
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {(previewUnlockMode === 'minutes' || previewUnlockMode === 'hours' || previewUnlockMode === 'days') && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                            <label style={{ fontSize: '12.5px', fontWeight: 700, color: '#334155' }}>
+                              {previewUnlockMode === 'minutes' ? 'المدة بالدقائق:' : previewUnlockMode === 'hours' ? 'المدة بالساعات:' : 'عدد الأيام:'}
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              value={previewUnlockValue}
+                              onChange={(e) => setPreviewUnlockValue(e.target.value)}
+                              style={{ width: '90px', padding: '6px 10px', borderRadius: '8px', border: '1px solid #94a3b8', fontSize: '13px', fontWeight: 800 }}
+                            />
+                            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                              {(previewUnlockMode === 'minutes'
+                                ? [15, 30, 60, 120]
+                                : previewUnlockMode === 'hours'
+                                  ? [1, 2, 6, 12, 24, 48]
+                                  : [1, 3, 7, 14, 30]
+                              ).map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => setPreviewUnlockValue(String(preset))}
+                                  style={{
+                                    border: '1px solid #a7f3d0',
+                                    background: Number(previewUnlockValue) === preset ? '#10b981' : '#ffffff',
+                                    color: Number(previewUnlockValue) === preset ? '#ffffff' : '#047857',
+                                    padding: '4px 9px',
+                                    borderRadius: '6px',
+                                    fontSize: '11.5px',
+                                    fontWeight: 700,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  {preset} {previewUnlockMode === 'minutes' ? 'د' : previewUnlockMode === 'hours' ? 'س' : 'ي'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {previewUnlockMode === 'date_range' && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                            <div>
+                              <label style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginInlineEnd: '6px' }}>من تاريخ:</label>
+                              <input
+                                type="date"
+                                value={previewUnlockStart}
+                                onChange={(e) => setPreviewUnlockStart(e.target.value)}
+                                style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #94a3b8', fontSize: '12.5px', fontWeight: 700 }}
+                              />
+                            </div>
+                            <div>
+                              <label style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginInlineEnd: '6px' }}>إلى نهاية يوم:</label>
+                              <input
+                                type="date"
+                                value={previewUnlockEnd}
+                                onChange={(e) => setPreviewUnlockEnd(e.target.value)}
+                                style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #94a3b8', fontSize: '12.5px', fontWeight: 700 }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {previewUnlockMode === 'permanent' && (
+                          <div style={{ fontSize: '12px', color: '#047857', fontWeight: 700, marginBottom: '10px', background: '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #a7f3d0' }}>
+                            ♾️ سيتم منح هذه الصلاحية لهذا الموظف بشكل دائم حتى تقوم الإدارة العليا بسحبها يدوياً من لوحة صلاحيات الأندرويد.
+                          </div>
+                        )}
+
+                        <input
+                          type="text"
+                          value={previewUnlockNote}
+                          onChange={(e) => setPreviewUnlockNote(e.target.value)}
+                          placeholder="ملاحظة إدارية للموظف (اختياري)..."
+                          style={{ width: '100%', padding: '7px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
+                        />
+                      </div>
+                    )}
+
+                    {previewModalReq.grantedPermission && (
+                      <div style={{ marginTop: '10px', background: '#ecfdf5', padding: '10px 12px', borderRadius: '8px', border: '1px solid #a7f3d0', fontSize: '12px', color: '#065f46', fontWeight: 700 }}>
+                        ✅ الصلاحية الممنوحة: {previewModalReq.unlockDurationDesc || previewModalReq.grantedPermission.durationUnit}
+                        {previewModalReq.grantedPermission.expiresAt
+                          ? ` • تنتهي في ${new Date(previewModalReq.grantedPermission.expiresAt).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' })}`
+                          : ''}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -8804,6 +9144,46 @@ function RequestsModule({
                       }}
                     >
                       ❌ رفض الطلب
+                    </button>
+                  </div>
+                ) : isMobilePermissionUnlock && (previewModalReq.status === 'pending' || previewModalReq.status === 'pending_admin') ? (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-start"
+                      style={{ padding: '8px 20px', fontSize: '13px', background: '#059669' }}
+                      onClick={() => {
+                        handleApprove(previewModalReq.id, {
+                          isMobileUnlockOverride: true,
+                          permissionKey: previewModalReq.permissionKey,
+                          durationMode: previewUnlockMode,
+                          durationValue: previewUnlockMode === 'permanent' || previewUnlockMode === 'date_range'
+                            ? null
+                            : Math.max(1, Number(previewUnlockValue) || 1),
+                          startsAt: previewUnlockMode === 'date_range' ? previewUnlockStart : undefined,
+                          expiresAt: previewUnlockMode === 'date_range' ? previewUnlockEnd : undefined,
+                          permanent: previewUnlockMode === 'permanent',
+                          adminNotes: previewUnlockNote || ''
+                        });
+                        setPreviewModalReq(null);
+                      }}
+                    >
+                      🔑 إتاحة الصلاحية للموظف ({previewUnlockMode === 'permanent'
+                        ? 'دائمة'
+                        : previewUnlockMode === 'date_range'
+                          ? `${previewUnlockStart || ''} ← ${previewUnlockEnd || ''}`
+                          : `${Math.max(1, Number(previewUnlockValue) || 1)} ${previewUnlockMode === 'minutes' ? 'دقيقة' : previewUnlockMode === 'hours' ? 'ساعة' : 'يوم'}`})
+                    </button>
+                    <button
+                      type="button"
+                      className="del-btn"
+                      style={{ padding: '8px 18px', fontSize: '13px' }}
+                      onClick={() => {
+                        handleReject(previewModalReq.id);
+                        setPreviewModalReq(null);
+                      }}
+                    >
+                      ❌ رفض طلب الإتاحة
                     </button>
                   </div>
                 ) : isFixedDayHoursApproval && (previewModalReq.status === 'pending' || previewModalReq.status === 'pending_admin') ? (

@@ -27,7 +27,7 @@ export default function AndroidFleetControlModal({
   const [localQrDataUrl, setLocalQrDataUrl] = useState('');
 
   // النطاق الجذري الفعال
-  const activeRootDomain = provisionData?.root_domain || rootDomain || 'pharmacore.site';
+  const activeRootDomain = provisionData?.root_domain || rootDomain || 'pharmasystem.net';
 
   // إعدادات الدومين والهوية والخادم
   const [subdomain, setSubdomain] = useState('');
@@ -456,7 +456,7 @@ export default function AndroidFleetControlModal({
                     type="text"
                     value={vpsServerUrl}
                     onChange={(e) => setVpsServerUrl(e.target.value)}
-                    placeholder="مثال: https://169-58-214-20.sslip.io أو https://[IP-Address]"
+                    placeholder="مثال: https://pharmasystem.net"
                     className="dev-input-light"
                     style={{ flex: 1, minWidth: '260px', direction: 'ltr', textAlign: 'left', fontFamily: 'monospace', fontWeight: 700 }}
                   />

@@ -2846,8 +2846,8 @@ export default function ProcurementSuppliersTab({ showToast = alert, initialSubT
           نافذة تسوية مطالبة مالية / سداد دفعة
       ══════════════════════════════════════════════════════════════════════════ */}
       {isSettlementModalOpen && settlementSupplier && (
-        <div className="outstock-modal-overlay">
-          <div className="outstock-modal-card" style={{ maxWidth: '480px', width: '92%' }}>
+        <div className="outstock-modal-overlay" onClick={() => setIsSettlementModalOpen(false)}>
+          <div className="outstock-modal-card modal-lg" style={{ maxWidth: '660px', width: '95%', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
             <div
               style={{
                 display: 'flex',
@@ -3087,10 +3087,10 @@ export default function ProcurementSuppliersTab({ showToast = alert, initialSubT
       {isManualWithdrawalModalOpen && selectedSupplierForWithdrawals && (
         <div className="outstock-modal-overlay" style={{ zIndex: 1100 }}>
           <div
-            className="outstock-modal-card"
+            className="outstock-modal-card modal-2xl"
             style={{
-              maxWidth: '720px',
-              width: '95%',
+              maxWidth: '940px',
+              width: '96%',
               maxHeight: '92vh',
               overflowY: 'auto',
               borderRadius: '16px',
@@ -3755,14 +3755,15 @@ export default function ProcurementSuppliersTab({ showToast = alert, initialSubT
                 );
               })()}
 
-              {/* صف إدخال صنف يدوي سريع مع الصلاحية والتشغيلة وتحديث السعر */}
+              {/* صف إدخال صنف يدوي سريع مع الصلاحية والتشغيلة وتحديث السعر (قابل للتمرير الأفقي بدون قص) */}
+              <div style={{ overflowX: 'auto', width: '100%', marginBottom: '12px' }}>
               <div
                 style={{
                   display: 'grid',
                   gridTemplateColumns: 'minmax(280px, 3.2fr) 75px 115px 85px 110px 135px 120px 120px 48px',
+                  minWidth: '1080px',
                   gap: '10px',
                   alignItems: 'end',
-                  marginBottom: '12px',
                   background: '#fafafa',
                   padding: '12px 14px',
                   borderRadius: '10px',
@@ -3952,6 +3953,7 @@ export default function ProcurementSuppliersTab({ showToast = alert, initialSubT
                     <Plus size={18} />
                   </button>
                 )}
+              </div>
               </div>
 
               {/* جدول بنود الفاتورة المدخلة الاحترافي */}
@@ -4374,8 +4376,8 @@ export default function ProcurementSuppliersTab({ showToast = alert, initialSubT
           نافذة تسجيل مسحوب فرع إضافي
       ══════════════════════════════════════════════════════════════════════════ */}
       {isExtraWithdrawalModalOpen && (
-        <div className="outstock-modal-overlay">
-          <div className="outstock-modal-card" style={{ maxWidth: '480px', width: '92%' }}>
+        <div className="outstock-modal-overlay" onClick={() => { setIsExtraWithdrawalModalOpen(false); setEditingWithdrawalId(null); }}>
+          <div className="outstock-modal-card modal-lg" style={{ maxWidth: '660px', width: '95%', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
             <div
               style={{
                 display: 'flex',

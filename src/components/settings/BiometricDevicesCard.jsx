@@ -332,8 +332,9 @@ export default function BiometricDevicesCard({ state, showToast }) {
   const [reEnrollFingerId, setReEnrollFingerId] = useState(0);
   const [isSubmittingReEnroll, setIsSubmittingReEnroll] = useState(false);
 
-  // إلغاء وتفريغ الأوامر المعلقة وفك تعليق الماكينة
+  // إلغاء وتفريغ الأوامر المعلقة وفك تعليق الماكينة + إعادة التشغيل عبر الحارس
   const [isClearingCommands, setIsClearingCommands] = useState({});
+  const [rebootingDevices, setRebootingDevices] = useState({});
 
   // حذف بصمات/مستخدم الماكينة بنطاق محدد
   const [deleteUserModalData, setDeleteUserModalData] = useState(null);
@@ -801,6 +802,15 @@ export default function BiometricDevicesCard({ state, showToast }) {
           fetchDispatchLogs();
           fetchDeviceCommands();
           const cmdType = String(data.commandType || '');
+          if (cmdType === 'REBOOT' && data.serialNumber) {
+            setRebootingDevices(prev => ({ ...prev, [data.serialNumber]: false }));
+            const viaSentinel = data.cmdName === 'SENTINEL_4370';
+            if (data.status === 'SUCCESS') {
+              showToast?.(`✅ تم تأكيد إعادة تشغيل جهاز البصمة (${data.serialNumber})${viaSentinel ? ' عبر حارس البصمة (4370)' : ''} بنجاح!`);
+            } else {
+              showToast?.(`⚠️ تعذر إعادة تشغيل جهاز البصمة (${data.serialNumber}) عبر ${viaSentinel ? 'الحارس' : 'السيرفر'}`);
+            }
+          }
           const isEnrollAck = cmdType.startsWith('ENROLL_') || cmdType.startsWith('RE_ENROLL_');
           if (isEnrollAck || data.serialNumber === hqDevSerial) {
             setHqEnrollStatus(prev => {
@@ -1085,18 +1095,37 @@ export default function BiometricDevicesCard({ state, showToast }) {
     }
   };
 
-  // إعادة تشغيل الجهاز عن بُعد
+  // إعادة تشغيل الجهاز عن بُعد عبر حارس البصمة (4370) أو ADMS
   const handleRebootDevice = async (serialNumber) => {
-    if (!window.confirm(`هل ترغب في إرسال أمر إعادة تشغيل (Reboot) لجهاز البصمة (${serialNumber})؟`)) return;
+    const devObj = devices.find(d => d.serial_number === serialNumber);
+    const channelHint = devObj?.sentinelOnline
+      ? 'سيتم التنفيذ فوراً عبر برنامج حارس البصمة المتصل بالفرع (TCP 4370).'
+      : 'سيتم إدراج الأمر في الطابور لينفذه حارس البصمة عند الاتصال أو عبر السيرفر.';
+    if (!window.confirm(`هل ترغب في إرسال أمر إعادة تشغيل (Reboot) لجهاز البصمة (${serialNumber})؟\n${channelHint}`)) return;
+
+    setRebootingDevices(prev => ({ ...prev, [serialNumber]: true }));
     try {
       const res = await bioFetch(`/api/biometrics/devices/${encodeURIComponent(serialNumber)}/reboot`, {
-        method: 'POST'
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ via: 'sentinel' })
       });
       const data = await res.json();
       if (data.success) {
-        showToast?.('🔄 تم إرسال أمر إعادة التشغيل للجهاز');
+        if (data.sentinelOnline) {
+          showToast?.(`🛡️ ${data.message || 'تم إرسال أمر إعادة التشغيل — سينفذه حارس البصمة خلال ثوانٍ...'}`);
+        } else {
+          showToast?.(`🔄 ${data.message || 'تم إرسال أمر إعادة التشغيل للجهاز'}`);
+        }
+        setTimeout(() => {
+          setRebootingDevices(prev => ({ ...prev, [serialNumber]: false }));
+        }, 18000);
+      } else {
+        setRebootingDevices(prev => ({ ...prev, [serialNumber]: false }));
+        showToast?.(`⚠️ ${data.error || 'تعذر إرسال أمر إعادة التشغيل'}`);
       }
     } catch {
+      setRebootingDevices(prev => ({ ...prev, [serialNumber]: false }));
       showToast?.('❌ تعذر إرسال أمر إعادة التشغيل');
     }
   };
@@ -2694,7 +2723,9 @@ export default function BiometricDevicesCard({ state, showToast }) {
                 const branchNameDisplay = devBranch?.name || dev.branch_name || 'غير محدد';
 
                 const lastHbTime = dev.last_heartbeat ? new Date(dev.last_heartbeat).getTime() : 0;
-                const isDevOnline = dev.status === 'ONLINE' && (Date.now() - lastHbTime < 150000);
+                const isDirectOnline = dev.status === 'ONLINE' && (Date.now() - lastHbTime < 150000);
+                const isTunnelOnline = !isDirectOnline && Boolean(dev.sentinelOnline && (dev.sentinelLanVerified || dev.bridgeActive));
+                const isDevOnline = isDirectOnline || isTunnelOnline;
 
                 return (
                   <div
@@ -2721,19 +2752,54 @@ export default function BiometricDevicesCard({ state, showToast }) {
                             SN: {dev.serial_number}
                           </span>
                         </div>
-                        <span
-                          style={{
-                            padding: '4px 10px',
-                            borderRadius: '20px',
-                            fontSize: '0.78rem',
-                            fontWeight: 800,
-                            background: isDevOnline ? '#ecfdf5' : '#fef2f2',
-                            color: isDevOnline ? '#059669' : '#dc2626',
-                            border: `1px solid ${isDevOnline ? '#a7f3d0' : '#fecaca'}`
-                          }}
-                        >
-                          {isDevOnline ? '🟢 متصل (Online)' : '🔴 غير متصل (Offline)'}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                          <span
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: '20px',
+                              fontSize: '0.78rem',
+                              fontWeight: 800,
+                              background: isDirectOnline ? '#ecfdf5' : (isTunnelOnline ? '#e0f2fe' : '#fef2f2'),
+                              color: isDirectOnline ? '#059669' : (isTunnelOnline ? '#0369a1' : '#dc2626'),
+                              border: `1px solid ${isDirectOnline ? '#a7f3d0' : (isTunnelOnline ? '#7dd3fc' : '#fecaca')}`
+                            }}
+                          >
+                            {isDirectOnline
+                              ? '🟢 متصل مباشر (ADMS)'
+                              : (isTunnelOnline ? '🛡️🟢 متصل عبر نفق الحارس (4370 ➔ 443)' : '🔴 غير متصل (Offline)')}
+                          </span>
+                          {dev.sentinelOnline && (
+                            <span
+                              title={dev.lastSentinelRelayAt ? `آخر اتصال لحارس البصمة: ${new Date(dev.lastSentinelRelayAt).toLocaleTimeString('ar-EG')}` : 'حارس البصمة متصل'}
+                              style={{
+                                padding: '2px 8px',
+                                borderRadius: '14px',
+                                fontSize: '0.7rem',
+                                fontWeight: 800,
+                                background: '#eff6ff',
+                                color: '#1d4ed8',
+                                border: '1px solid #bfdbfe'
+                              }}
+                            >
+                              🛡️ حارس البصمة متصل{dev.sentinelVersion ? ` (v${dev.sentinelVersion})` : ''}
+                            </span>
+                          )}
+                          {!dev.sentinelOnline && dev.bridgeActive && (
+                            <span
+                              style={{
+                                padding: '2px 8px',
+                                borderRadius: '14px',
+                                fontSize: '0.7rem',
+                                fontWeight: 800,
+                                background: '#ecfeff',
+                                color: '#0e7490',
+                                border: '1px solid #a5f3fc'
+                              }}
+                            >
+                              🌉 جسر 4370 نشط
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       <div style={{ fontSize: '0.85rem', color: '#475569', marginBottom: '14px', lineHeight: '1.8', background: '#f8fafc', padding: '10px 12px', borderRadius: '10px' }}>
@@ -2741,6 +2807,17 @@ export default function BiometricDevicesCard({ state, showToast }) {
                         <div>🌐 <strong>عنوان الـ IP:</strong> {dev.ip_address || '127.0.0.1'}</div>
                         <div>📡 <strong>البروتوكول:</strong> {dev.protocol || 'ADMS'} ({dev.device_type || 'MB20'})</div>
                         <div>⏱️ <strong>آخر نبض (Heartbeat):</strong> {dev.last_heartbeat ? new Date(dev.last_heartbeat).toLocaleTimeString('ar-EG') : 'غير متوفر'}</div>
+
+                        {isTunnelOnline && (
+                          <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '10px', background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0369a1', fontSize: '0.78rem', lineHeight: '1.6' }}>
+                            <div>🛡️ <strong>نفق الحارس المشفّر نشط (4370 ➔ HTTPS 443):</strong> مزامنة البصمات والأوامر تعمل تلقائياً بأمان لتجاوز قطع مزود الإنترنت للمنفذين 80 و5000.</div>
+                            {Array.isArray(dev.sentinelLocalIps) && dev.sentinelLocalIps[0] && (
+                              <div style={{ marginTop: '4px', color: '#0c4a6e' }}>
+                                🚇 نفق ADMS المحلي المباشر متاح على كمبيوتر الفرع: <strong dir="ltr">{dev.sentinelLocalIps[0]}:{dev.sentinelProxyPort || 5080}</strong>
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         {!isDevOnline && (
                           <div style={{ marginTop: '10px', padding: '12px 14px', borderRadius: '10px', background: '#fffbeb', border: '1px solid #fef3c7', color: '#92400e', fontSize: '0.8rem', lineHeight: '1.6' }}>
@@ -2839,24 +2916,49 @@ export default function BiometricDevicesCard({ state, showToast }) {
                         </button>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleSyncTime(dev.serial_number)}
-                        style={{
-                          width: '100%',
-                          padding: '7px',
-                          borderRadius: '8px',
-                          background: '#f0f9ff',
-                          color: '#0284c7',
-                          border: '1px solid #bae6fd',
-                          fontWeight: 700,
-                          fontSize: '0.8rem',
-                          cursor: 'pointer',
-                          fontFamily: 'Cairo'
-                        }}
-                      >
-                        🕒 مزامنة التوقيت الذري مع السيرفر
-                      </button>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleSyncTime(dev.serial_number)}
+                          style={{
+                            width: '100%',
+                            padding: '7px 8px',
+                            borderRadius: '8px',
+                            background: '#f0f9ff',
+                            color: '#0284c7',
+                            border: '1px solid #bae6fd',
+                            fontWeight: 700,
+                            fontSize: '0.78rem',
+                            cursor: 'pointer',
+                            fontFamily: 'Cairo'
+                          }}
+                        >
+                          🕒 مزامنة التوقيت الذري
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={rebootingDevices[dev.serial_number]}
+                          onClick={() => handleRebootDevice(dev.serial_number)}
+                          style={{
+                            width: '100%',
+                            padding: '7px 8px',
+                            borderRadius: '8px',
+                            background: dev.sentinelOnline ? '#fffbeb' : '#f8fafc',
+                            color: dev.sentinelOnline ? '#b45309' : '#475569',
+                            border: `1px solid ${dev.sentinelOnline ? '#fcd34d' : '#cbd5e1'}`,
+                            fontWeight: 800,
+                            fontSize: '0.78rem',
+                            cursor: rebootingDevices[dev.serial_number] ? 'not-allowed' : 'pointer',
+                            fontFamily: 'Cairo'
+                          }}
+                          title="إرسال أمر إعادة تشغيل لماكينة البصمة عبر برنامج حارس البصمة (4370) أو السيرفر"
+                        >
+                          {rebootingDevices[dev.serial_number]
+                            ? '⏳ جاري الإرسال للحارس...'
+                            : (dev.sentinelOnline ? '🔄 إعادة تشغيل عبر الحارس' : '🔄 إعادة تشغيل الجهاز')}
+                        </button>
+                      </div>
 
                       <button
                         type="button"
@@ -7042,7 +7144,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
                 <button
                   type="button"
-                  onClick={() => handleDownloadUsbFile('zkhost.cfg', usbConfigData?.files?.['zkhost.cfg'] || `[ADMS_SERVER]\r\nServerURL=http://169-58-214-20.sslip.io:5000\r\nServerIP=169.58.214.20\r\nServerPort=5000\r\nServerPath=/iclock/cdata\r\nPushEnabled=1\r\nDeviceSerial=${selectedDeviceSnForUsers}\r\nHeartbeatInterval=5\r\n`)}
+                  onClick={() => handleDownloadUsbFile('zkhost.cfg', usbConfigData?.files?.['zkhost.cfg'] || `[ADMS_SERVER]\r\nServerURL=http://169.58.214.20:5000\r\nServerIP=169.58.214.20\r\nServerPort=5000\r\nServerPath=/iclock/cdata\r\nPushEnabled=1\r\nDeviceSerial=${selectedDeviceSnForUsers}\r\nHeartbeatInterval=5\r\n`)}
                   style={{
                     padding: '8px 12px',
                     borderRadius: '8px',
@@ -7096,7 +7198,7 @@ export default function BiometricDevicesCard({ state, showToast }) {
 
                 <button
                   type="button"
-                  onClick={() => handleDownloadUsbFile('adms_config.ini', usbConfigData?.files?.['adms_config.ini'] || `[ADMS_SERVER]\r\nServerURL=http://169-58-214-20.sslip.io:5000\r\nServerIP=169.58.214.20\r\nServerPort=5000\r\nServerPath=/iclock/cdata\r\nPushEnabled=1\r\nDeviceSerial=${selectedDeviceSnForUsers}\r\nHeartbeatInterval=5\r\n`)}
+                  onClick={() => handleDownloadUsbFile('adms_config.ini', usbConfigData?.files?.['adms_config.ini'] || `[ADMS_SERVER]\r\nServerURL=http://169.58.214.20:5000\r\nServerIP=169.58.214.20\r\nServerPort=5000\r\nServerPath=/iclock/cdata\r\nPushEnabled=1\r\nDeviceSerial=${selectedDeviceSnForUsers}\r\nHeartbeatInterval=5\r\n`)}
                   style={{
                     padding: '8px 12px',
                     borderRadius: '8px',

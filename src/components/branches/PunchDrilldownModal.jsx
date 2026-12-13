@@ -225,11 +225,15 @@ export default function PunchDrilldownModal({
               </div>
             </div>
 
-            {carryOverSegments.length > 0 && (
+            {carryOverSegments.length > 0 ? (
               <div style={{ marginTop: '8px', fontSize: '11.5px', color: '#b45309', fontWeight: 700 }}>
                 🌙 يشمل امتداد وردية ليلية من اليوم السابق: {carryOverSegments.map((s) => s.label).join('، ')}
               </div>
-            )}
+            ) : rowDetails?.prevDayCarryOverEndTime ? (
+              <div style={{ marginTop: '8px', fontSize: '11.5px', color: '#64748b', fontWeight: 700 }}>
+                🌙 ملاحظة غير مالية: سُجل خروج وردية الأمس الساعة {rowDetails.prevDayCarryOverEndTime} فجراً (محسوبة في يوم الأمس — بدون بصمة دخول اليوم).
+              </div>
+            ) : null}
           </div>
 
           {/* حالة التداخل الوظيفي */}

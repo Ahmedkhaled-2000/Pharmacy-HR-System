@@ -1,17 +1,33 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { AlertTriangle, Clock, CheckCircle2, MessageSquare, Send, RefreshCw, Package, User, Building2, ChevronDown, Check, Pill } from 'lucide-react';
-import { outstockGetOwnerComplaints, outstockReplyComplaintProcurement, outstockListenBroadcast, listenToOutstockLocalMessages } from '../../../utils/outstockApiClient';
+import { AlertTriangle, CheckCircle2, MessageSquare, Send, RefreshCw, Package, Check, Pill, Bell } from 'lucide-react';
+import {
+  outstockGetOwnerComplaints,
+  outstockReplyComplaintProcurement,
+  outstockAckOwnerReplyProcurement,
+  outstockListenBroadcast,
+  listenToOutstockLocalMessages
+} from '../../../utils/outstockApiClient';
 import { getSocket } from '../../../utils/socketClient';
+
+const COMPLAINT_TYPE_META = {
+  delayed_response: { label: '⏳ تأخر الرد على الطلب', bg: '#fee2e2', color: '#991b1b' },
+  available_but_not_arrived: { label: '🚚 لم يصل رغم تأكيد التوفر', bg: '#fef3c7', color: '#92400e' },
+  not_available_despite_approval: { label: '⚠️ غير متوفر رغم الموافقة', bg: '#fef3c7', color: '#92400e' },
+  wrong_quantity: { label: '📦 نقص / اختلاف الكمية', bg: '#ffedd5', color: '#9a3412' },
+  urgent_branch_need: { label: '🚨 احتياج عاجل للفرع', bg: '#ffe4e6', color: '#9f1239' },
+  other: { label: '📝 شكوى إدارية', bg: '#f1f5f9', color: '#334155' }
+};
 
 /**
  * ProcurementComplaintsTab.jsx
  * تبويبة "شكاوى الفروع" في بوابة إدارة المشتريات
- * تم تصحيح الفلاتر لمنع التذبذب والتحميل المتكرر مع الفلترة الفورية في الواجهة
+ * تدعم طلبات العملاء وطلبات الفروع، وتنبيهات ردود المالك الجديدة وإمكانية التعقيب والاطلاع
  */
 export default function ProcurementComplaintsTab({ currentUser, showToast, categoryScope = null }) {
   const [allComplaints, setAllComplaints] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [filterStatus, setFilterStatus] = useState('pending_procurement'); // default: 'pending_procurement'
+  const [filterStatus, setFilterStatus] = useState('pending_procurement'); // 'pending_procurement' | 'owner_replied' | 'pending_owner' | 'resolved' | 'all'
+  const [orderTypeFilter, setOrderTypeFilter] = useState('all'); // 'all' | 'customer' | 'branch'
   const [replyingId, setReplyingId] = useState(null);
   const [replyText, setReplyText] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -49,10 +65,16 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
       }, 500);
     };
 
+    const handleOwnerReply = (payload) => {
+      if (payload?.message) showToast?.(payload.message);
+      handleUpdate();
+    };
+
     const socket = getSocket();
     if (socket) {
       socket.on('outstock:complaint_updated', handleUpdate);
       socket.on('outstock:procurement_alert', handleUpdate);
+      socket.on('outstock:owner_replied_complaint', handleOwnerReply);
       socket.on('outstock:owner_complaint_escalation', handleUpdate);
     }
     const unsubLocal = (typeof outstockListenBroadcast === 'function' ? outstockListenBroadcast : listenToOutstockLocalMessages)(() => {
@@ -64,11 +86,12 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
       if (socket) {
         socket.off('outstock:complaint_updated', handleUpdate);
         socket.off('outstock:procurement_alert', handleUpdate);
+        socket.off('outstock:owner_replied_complaint', handleOwnerReply);
         socket.off('outstock:owner_complaint_escalation', handleUpdate);
       }
       unsubLocal?.();
     };
-  }, [fetchComplaints]);
+  }, [fetchComplaints, showToast]);
 
   const handleSendReply = async (complaintId) => {
     if (!replyText.trim()) {
@@ -96,25 +119,51 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
     }
   };
 
-  // عزل الشكاوى لمسؤول التجميل لاستبعاد أي شكوى تخص صنف دوائي
-  const scopedComplaints = useMemo(() => {
-    if (categoryScope !== 'cosmetics') return allComplaints;
-    return allComplaints.filter((c) => {
-      if (c.item_type === 'cosmetics') return true;
-      if (Array.isArray(c.order_items) && c.order_items.length > 0) {
-        if (c.item_id) {
-          const matchedItem = c.order_items.find(it => String(it.id) === String(c.item_id));
-          if (matchedItem) return matchedItem.item_type === 'cosmetics';
-        }
-        return c.order_items.some(it => it.item_type === 'cosmetics');
+  const handleAckOwnerReply = async (complaintId) => {
+    try {
+      const res = await outstockAckOwnerReplyProcurement(complaintId);
+      if (res?.success) {
+        showToast?.('✅ تم تسجيل اطلاع إدارة المشتريات على توجيه المالك');
+        fetchComplaints(false);
       }
-      return false;
-    });
-  }, [allComplaints, categoryScope]);
+    } catch {
+      showToast?.('⚠️ تعذر تأكيد الاطلاع');
+    }
+  };
+
+  // عزل الشكاوى لمسؤول التجميل + فلتر نوع الطلب (عميل / طلب فرع)
+  const scopedComplaints = useMemo(() => {
+    let base = allComplaints;
+    if (categoryScope === 'cosmetics') {
+      base = base.filter((c) => {
+        if (c.item_type === 'cosmetics') return true;
+        if (Array.isArray(c.order_items) && c.order_items.length > 0) {
+          if (c.item_id) {
+            const matchedItem = c.order_items.find(it => String(it.id) === String(c.item_id));
+            if (matchedItem) return matchedItem.item_type === 'cosmetics';
+          }
+          return c.order_items.some(it => it.item_type === 'cosmetics');
+        }
+        return false;
+      });
+    }
+    if (orderTypeFilter !== 'all') {
+      base = base.filter(c => (c.order_type || 'customer') === orderTypeFilter);
+    }
+    return base;
+  }, [allComplaints, categoryScope, orderTypeFilter]);
 
   // إحصائيات ثابتة ومستقرة تماماً لا تتذبذب باختيار الفلتر
   const pendingProcurementCount = useMemo(() => {
     return scopedComplaints.filter(c => !c.procurement_reply && c.status !== 'resolved').length;
+  }, [scopedComplaints]);
+
+  const ownerRepliesUnreadCount = useMemo(() => {
+    return scopedComplaints.filter(c => c.owner_reply && !c.procurement_seen_owner_reply_at).length;
+  }, [scopedComplaints]);
+
+  const ownerRepliedTotalCount = useMemo(() => {
+    return scopedComplaints.filter(c => Boolean(c.owner_reply)).length;
   }, [scopedComplaints]);
 
   const pendingOwnerCount = useMemo(() => {
@@ -131,6 +180,9 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
   const displayedComplaints = useMemo(() => {
     if (filterStatus === 'pending_procurement') {
       return scopedComplaints.filter(c => !c.procurement_reply && c.status !== 'resolved');
+    }
+    if (filterStatus === 'owner_replied') {
+      return scopedComplaints.filter(c => Boolean(c.owner_reply));
     }
     if (filterStatus === 'pending_owner') {
       return scopedComplaints.filter(c => c.procurement_reply && c.status !== 'resolved');
@@ -194,6 +246,36 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
             <span style={{ color: '#9a3412', fontSize: '13px' }}>⏳ بانتظار رد المشتريات</span>
             <span style={{ background: '#ffedd5', color: '#c2410c', padding: '2px 8px', borderRadius: '12px', fontSize: '12px', fontWeight: 900 }}>
               {pendingProcurementCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFilterStatus('owner_replied')}
+            style={{
+              padding: '10px 14px',
+              borderRadius: '10px',
+              border: filterStatus === 'owner_replied' ? '2.5px solid #7c3aed' : '1px solid #ddd6fe',
+              background: filterStatus === 'owner_replied' ? '#f5f3ff' : '#ffffff',
+              cursor: 'pointer',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              fontWeight: 800,
+              boxShadow: filterStatus === 'owner_replied' ? '0 2px 8px rgba(124, 58, 237, 0.15)' : 'none',
+              transition: 'all 0.15s ease'
+            }}
+          >
+            <span style={{ color: '#6d28d9', fontSize: '13px' }}>👑 ردود المالك</span>
+            <span style={{
+              background: ownerRepliesUnreadCount > 0 ? '#7c3aed' : '#ede9fe',
+              color: ownerRepliesUnreadCount > 0 ? '#ffffff' : '#6d28d9',
+              padding: '2px 8px',
+              borderRadius: '12px',
+              fontSize: '12px',
+              fontWeight: 900
+            }}>
+              {ownerRepliesUnreadCount > 0 ? `${ownerRepliesUnreadCount} جديد` : ownerRepliedTotalCount}
             </span>
           </button>
 
@@ -266,6 +348,34 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
             </span>
           </button>
         </div>
+
+        {/* فلتر نوع الطلب */}
+        <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <span style={{ fontSize: '12px', fontWeight: 800, color: '#9a3412' }}>تصنيف الطلب:</span>
+          {[
+            { id: 'all', label: 'الكل' },
+            { id: 'customer', label: '👤 طلبات عملاء' },
+            { id: 'branch', label: '📦 طلبات أرصدة الفروع' }
+          ].map(t => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setOrderTypeFilter(t.id)}
+              style={{
+                padding: '5px 12px',
+                borderRadius: '99px',
+                fontSize: '11.5px',
+                fontWeight: 800,
+                cursor: 'pointer',
+                border: orderTypeFilter === t.id ? '2px solid #ea580c' : '1px solid #fed7aa',
+                background: orderTypeFilter === t.id ? '#fff7ed' : '#ffffff',
+                color: orderTypeFilter === t.id ? '#9a3412' : '#475569'
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* قائمة الشكاوى */}
@@ -312,9 +422,29 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
                       <span style={{ background: '#f1f5f9', color: '#475569', fontSize: '11.5px', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
                         طلب رقم #{c.order_number}
                       </span>
-                      <span style={{ background: c.complaint_type === 'delayed_response' ? '#fee2e2' : '#fef3c7', color: c.complaint_type === 'delayed_response' ? '#991b1b' : '#92400e', fontSize: '11.5px', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
-                        {c.complaint_type === 'delayed_response' ? '⏳ تأخر الرد على الطلب' : '⚠️ الصنف غير متوفر رغم الموافقة'}
+                      <span style={{
+                        background: c.order_type === 'branch' ? '#e0f2fe' : '#f1f5f9',
+                        color: c.order_type === 'branch' ? '#0369a1' : '#475569',
+                        fontSize: '11px',
+                        padding: '2px 8px',
+                        borderRadius: '6px',
+                        fontWeight: 900
+                      }}>
+                        {c.order_type === 'branch' ? '📦 طلب فرع' : '👤 طلب عميل'}
                       </span>
+                      {c.owner_reply && !c.procurement_seen_owner_reply_at && (
+                        <span style={{ background: '#7c3aed', color: '#ffffff', fontSize: '11px', padding: '2px 8px', borderRadius: '99px', fontWeight: 900, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                          <Bell size={11} /> رد جديد من المالك
+                        </span>
+                      )}
+                      {(() => {
+                        const meta = COMPLAINT_TYPE_META[c.complaint_type] || { label: '⚠️ شكوى طلب', bg: '#fef3c7', color: '#92400e' };
+                        return (
+                          <span style={{ background: meta.bg, color: meta.color, fontSize: '11.5px', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
+                            {meta.label}
+                          </span>
+                        );
+                      })()}
                       {c.medication_name && (
                         <span style={{ background: '#ede9fe', color: '#6d28d9', fontSize: '11.5px', padding: '2px 9px', borderRadius: '6px', fontWeight: 900, display: 'inline-flex', alignItems: 'center', gap: '4px', border: '1px solid #ddd6fe' }}>
                           <Pill size={12} /> الصنف المعني: {c.medication_name}
@@ -478,6 +608,27 @@ export default function ProcurementComplaintsTab({ currentUser, showToast, categ
                     <div style={{ fontSize: '13.5px', color: '#0f172a', fontWeight: 700, lineHeight: '1.5', whiteSpace: 'pre-wrap' }}>
                       {c.owner_reply}
                     </div>
+                    {!c.procurement_seen_owner_reply_at && (
+                      <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleAckOwnerReply(c.id)}
+                          className="outstock-btn"
+                          style={{
+                            fontSize: '11.5px',
+                            padding: '4px 12px',
+                            background: '#7c3aed',
+                            color: '#ffffff',
+                            border: 'none',
+                            borderRadius: '8px',
+                            fontWeight: 800,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          ✅ تم الاطلاع على توجيه المالك
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 

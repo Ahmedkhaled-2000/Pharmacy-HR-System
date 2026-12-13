@@ -54,6 +54,7 @@ import {
   getAllLocalRequests,
   putRequestsBatch
 } from '../utils/localDatabase';
+import { isRequestMutationProtected } from '../utils/requestDecisionDispatcher';
 import { emitEntityChange, subscribeToPunchRecorded, subscribeToBatchPunches, joinSyncRoom } from '../utils/socketClient';
 import { listenToLocalKioskPunches } from '../utils/kioskOutbox';
 import { checkAndAutoSettleExpiredPayrollLoans } from '../utils/loansEngine';
@@ -1106,6 +1107,10 @@ export function DataProvider({ children, showToast = () => { } }) {
                 const idStr = String(lr.id);
                 const current = map.get(idStr);
                 if (current) {
+                  if (isRequestMutationProtected(idStr, lr)) {
+                    map.set(idStr, current);
+                    return;
+                  }
                   const curRev = Number(current.decisionRevision || 0);
                   const lrRev = Number(lr.decisionRevision || 0);
                   if (curRev > lrRev) {

@@ -168,8 +168,10 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
 
       filteredCustomers.forEach((c, i) => {
         const branchName = branches.find(b => b.id === c.primary_branch_id)?.name || c.primary_branch_id || 'الفرع الرئيسي';
-        const discountLabel = c.custom_discount_type && c.custom_discount_type !== 'none'
-          ? `${c.custom_discount_value} ${c.custom_discount_type === 'percentage' ? '%' : 'ج.م'}`
+        const dType = c.discount_type || c.custom_discount_type;
+        const dVal = c.discount_value ?? c.custom_discount_value ?? 0;
+        const discountLabel = dType && dType !== 'none'
+          ? `${dVal} ${dType === 'percentage' ? '%' : 'ج.م'}`
           : 'بدون خصم';
 
         const row = ws.addRow([
@@ -292,10 +294,12 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
     setFormAddress(cust.address || '');
     setFormNotes(cust.notes || '');
 
-    const dType = cust.custom_discount_type || 'none';
+    const dType = cust.discount_type || cust.custom_discount_type || 'none';
     setFormDiscountType(dType);
-    setFormDiscountValue(cust.custom_discount_value ? String(cust.custom_discount_value) : '');
-    setFormMinOrderAmount(cust.discount_min_order_amount ? String(cust.discount_min_order_amount) : '');
+    const rawDVal = cust.discount_value ?? cust.custom_discount_value;
+    setFormDiscountValue(rawDVal ? String(rawDVal) : '');
+    const rawMinOrder = cust.min_order_amount ?? cust.discount_min_order_amount;
+    setFormMinOrderAmount(rawMinOrder ? String(rawMinOrder) : '');
     setFormDiscountScope(cust.discount_scope || 'all');
     setFormError('');
     setIsEditModalOpen(true);
@@ -350,9 +354,9 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
         zone: formZone || null,
         address: formAddress ? String(formAddress).trim() : null,
         notes: formNotes ? String(formNotes).trim() : null,
-        customDiscountType: formDiscountType,
-        customDiscountValue: parsedDiscVal,
-        discountMinOrderAmount: formMinOrderAmount ? parseFloat(formMinOrderAmount) : null,
+        discountType: formDiscountType,
+        discountValue: parsedDiscVal || 0,
+        minOrderAmount: formMinOrderAmount ? parseFloat(formMinOrderAmount) : 0,
         discountScope: formDiscountScope
       };
 
@@ -454,7 +458,7 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
     const total = customers.length;
     const totalWithOrders = customers.filter(c => (c.real_orders_count || c.total_orders_count || 0) > 0).length;
     const totalWallet = customers.reduce((sum, c) => sum + (parseFloat(c.wallet_balance) || 0), 0);
-    const totalDiscountCusts = customers.filter(c => c.custom_discount_type && c.custom_discount_type !== 'none').length;
+    const totalDiscountCusts = customers.filter(c => (c.discount_type || c.custom_discount_type) && (c.discount_type || c.custom_discount_type) !== 'none').length;
     return { total, totalWithOrders, totalWallet, totalDiscountCusts };
   }, [customers]);
 
@@ -651,7 +655,9 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
               </thead>
               <tbody>
                 {filteredCustomers.map((cust) => {
-                  const hasDiscount = cust.custom_discount_type && cust.custom_discount_type !== 'none';
+                  const effDiscType = cust.discount_type || cust.custom_discount_type;
+                  const effDiscVal = cust.discount_value ?? cust.custom_discount_value ?? 0;
+                  const hasDiscount = effDiscType && effDiscType !== 'none';
                   const walletVal = parseFloat(cust.wallet_balance || 0);
 
                   return (
@@ -752,7 +758,7 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
                             fontSize: '11px',
                             fontWeight: '800'
                           }}>
-                            {cust.custom_discount_type === 'percentage' ? `${cust.custom_discount_value}%` : `${cust.custom_discount_value} ج.م`}
+                            {effDiscType === 'percentage' ? `${effDiscVal}%` : `${effDiscVal} ج.م`}
                           </span>
                         ) : (
                           <span style={{ color: '#94a3b8', fontSize: '11px' }}>—</span>
@@ -873,7 +879,7 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
                   </div>
                 )}
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
                   <div>
                     <label className="outstock-form-label">
                       اسم العميل بالكامل <span style={{ color: '#dc2626' }}>*</span>
@@ -906,7 +912,7 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
                   <div>
                     <label className="outstock-form-label">الهاتف الأرضي (اختياري)</label>
                     <input
@@ -936,7 +942,7 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
                   <div>
                     <label className="outstock-form-label">المنطقة / الحي المعتمد</label>
                     <select
@@ -1255,7 +1261,7 @@ export default function OwnerCustomersDirectoryTab({ showToast = alert }) {
             setWalletCustomer(null);
             setWalletTargetCustomer(null);
           }}
-          onSuccess={() => {
+          onBalanceUpdated={() => {
             setWalletCustomer(null);
             setWalletTargetCustomer(null);
             fetchCustomers();

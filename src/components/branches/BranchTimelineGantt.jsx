@@ -1,6 +1,10 @@
 import React, { useState, useRef } from 'react';
 import { AlertTriangle, ArrowRight, ArrowLeft, User, Clock } from 'lucide-react';
-import { minutesToTime, formatRosterScheduledLabel } from '../../utils/branchTimelineEngine';
+import {
+  minutesToTime,
+  formatRosterScheduledLabel,
+  packTimelineSegmentsIntoLanes
+} from '../../utils/branchTimelineEngine';
 
 /**
  * ⏱️ BranchTimelineGantt
@@ -27,6 +31,7 @@ export default function BranchTimelineGantt({
   // حالة مؤشر الماوس التفاعلي والوقت المقابل لموقع المؤشر
   const [hoverPosition, setHoverPosition] = useState(null); // { xPercent: number, timeStr: string, clientX: number, clientY: number }
   const [hoveredRowData, setHoveredRowData] = useState(null);
+  const [hoveredShiftId, setHoveredShiftId] = useState(null);
 
   // معالجة حركة الماوس لحساب الوقت اللحظي عند موضع المؤشر بدقة مع دعم RTL و LTR
   const handleTimelineMouseMove = (e) => {
@@ -126,7 +131,7 @@ export default function BranchTimelineGantt({
                           fontWeight: isSelected ? 900 : 700,
                           color: isSelected ? '#0284c7' : isInBranchHours ? '#0f172a' : '#94a3b8',
                           background: isSelected ? '#bae6fd' : isInBranchHours ? 'transparent' : '#e2e8f0',
-                          padding: '8px 0',
+                          padding: '14px 0 6px',
                           borderLeft: isRTL ? '1px solid #cbd5e1' : 'none',
                           borderRight: isRTL ? 'none' : '1px solid #cbd5e1',
                           position: 'relative',
@@ -139,13 +144,14 @@ export default function BranchTimelineGantt({
                             style={{
                               position: 'absolute',
                               [isRTL ? 'left' : 'right']: '2px',
-                              top: '2px',
-                              fontSize: '9px',
+                              top: '1px',
+                              fontSize: '8.5px',
                               fontWeight: 800,
                               color: '#dc2626',
                               background: '#fee2e2',
-                              padding: '1px 3px',
-                              borderRadius: '4px'
+                              padding: '0px 3px',
+                              borderRadius: '4px',
+                              lineHeight: '12px'
                             }}
                             title="نهاية اليوم 23:59"
                           >
@@ -324,7 +330,7 @@ export default function BranchTimelineGantt({
                           <div
                             style={{
                               position: 'absolute',
-                              top: '-3px',
+                              top: '1px',
                               [isRTL ? 'right' : 'left']: '-4px',
                               width: '10px',
                               height: '10px',
@@ -344,17 +350,34 @@ export default function BranchTimelineGantt({
                             top: 0,
                             bottom: 0,
                             [isRTL ? 'right' : 'left']: `${hoverPosition.xPercent}%`,
-                            width: '1px',
-                            background: '#0284c7',
-                            borderLeft: '1px dashed #0284c7',
+                            width: '0px',
+                            borderLeft: '1.5px dashed #0284c7',
                             zIndex: 20,
                             pointerEvents: 'none'
                           }}
                         />
                       )}
 
-                      {/* أشرطة الحضور الأفقية مع Ghost Roster Overlay وامتداد اليوم السابق (Cyclic Wrap-Around) */}
-                      <div style={{ position: 'relative', height: '38px', width: '100%', overflow: 'hidden' }}>
+                      {/* أشرطة الحضور الأفقية مع Ghost Roster Overlay وامتداد اليوم السابق وباقي خط منتصف الليل (Cyclic Wrap-Around + Lane Packing) */}
+                      {(() => {
+                        const segmentsToRender = hasAttendance
+                          ? (row.segments && row.segments.length > 0
+                            ? row.segments
+                            : intervals.map((inv, invIdx) => ({
+                                segmentId: `fallback_${invIdx}`,
+                                startMin: inv.startMin,
+                                endMin: inv.endMin,
+                                firstPunch: inv.firstPunch,
+                                lastPunch: inv.lastPunch,
+                                isActive: inv.isActive,
+                                isOvernight: inv.isOvernight
+                              })))
+                          : [];
+                        const packedResult = packTimelineSegmentsIntoLanes(segmentsToRender);
+                        const trackHeightPx = packedResult.laneCount <= 1 ? 38 : Math.max(38, packedResult.laneCount * 32 + 6);
+
+                        return (
+                      <div style={{ position: 'relative', height: `${trackHeightPx}px`, width: '100%', overflow: 'hidden' }}>
                         {/* طبقة الروستر المجدول الشبحية (Ghost Roster Overlay Bar) */}
                         {rosterIntervals.map((rInv, rIdx) => {
                           const gStart = Math.max(0, Number(rInv.startMin) || 0);
@@ -369,8 +392,8 @@ export default function BranchTimelineGantt({
                                 position: 'absolute',
                                 [isRTL ? 'right' : 'left']: `${gPos}%`,
                                 width: `${gWidth}%`,
-                                top: '1px',
-                                bottom: '1px',
+                                top: '2px',
+                                bottom: '2px',
                                 border: '1.5px dashed #64748b',
                                 background: 'rgba(148, 163, 184, 0.14)',
                                 borderRadius: '10px',
@@ -383,56 +406,21 @@ export default function BranchTimelineGantt({
                         })}
 
                         {hasAttendance ? (
-                          (() => {
-                            const segmentsToRender = row.segments && row.segments.length > 0
-                              ? row.segments
-                              : intervals.map((inv, idx) => ({
-                                  segmentId: `fallback_${idx}`,
-                                  startMin: inv.startMin,
-                                  endMin: inv.endMin,
-                                  firstPunch: inv.firstPunch,
-                                  lastPunch: inv.lastPunch,
-                                  isActive: inv.isActive,
-                                  isOvernight: inv.isOvernight
-                                }));
-
-                            const normalizedSegments = segmentsToRender.map((seg) => {
-                              const startMin = Math.max(0, seg.startMin);
-                              const endMin = Math.min(1440, seg.endMin);
-                              const durationMin = Math.max(0, endMin - startMin);
-                              const barPosPercent = (startMin / 1440) * 100;
-                              const rawWidth = (durationMin / 1440) * 100;
-                              const minVisualWidth = seg.type === 'overnight_morning' ? 0.9 : 1.4;
-                              const maxAvailableWidth = Math.max(0.4, 100 - barPosPercent);
-                              const barWidthPercent = Math.min(maxAvailableWidth, Math.max(minVisualWidth, rawWidth));
-                              return {
-                                seg,
-                                startMin,
-                                endMin,
-                                barPosPercent,
-                                barWidthPercent
-                              };
-                            });
-
-                            return normalizedSegments.map(({ seg, startMin, endMin, barPosPercent, barWidthPercent }, segIdx) => {
-                              const isCompact = barWidthPercent < 9;
-                              const isTiny = barWidthPercent < 5;
+                          packedResult.items.map(({ seg, startMin, barPosPercent, barWidthPercent, laneIndex, hasCloseAfter, hasCloseBefore }, segIdx) => {
+                              const isCompact = barWidthPercent < 13;
+                              const isTiny = barWidthPercent < 5.5;
                               const segSimOt = seg.simultaneousOvertime !== undefined
                                 ? seg.simultaneousOvertime
-                                : (!seg.isCarryOverFromPrevDay ? simOt : null);
-
-                              // فحص خلو المساحة المجاورة لوضع وسم توضيحي للمقاطع القصيرة جداً (مثل امتداد ما بعد منتصف الليل)
-                              const hasCloseAfter = normalizedSegments.some(
-                                (other, oIdx) => oIdx !== segIdx && other.startMin >= endMin && other.startMin < endMin + 145
-                              );
-                              const hasCloseBefore = normalizedSegments.some(
-                                (other, oIdx) => oIdx !== segIdx && other.endMin <= startMin && other.endMin > startMin - 145
-                              );
+                                : (!seg.isCarryOverFromPrevDay && !seg.isNextDayWrapAround ? simOt : null);
 
                               const showAfterMicroTag = isTiny && seg.type === 'overnight_morning' && !hasCloseAfter;
                               const showBeforeMicroTag = isTiny && seg.type !== 'overnight_morning' && startMin >= 1360 && !hasCloseBefore;
+                              const laneTopPx = packedResult.laneCount <= 1 ? 5 : laneIndex * 32 + 4;
+                              const tagTopPx = packedResult.laneCount <= 1 ? 9 : laneIndex * 32 + 8;
+                              const segLinkKey = seg.pairGroupId || seg.shiftId || null;
+                              const isLinkedHover = Boolean(hoveredShiftId && segLinkKey && hoveredShiftId === segLinkKey);
 
-                              // تحديد ألوان وتدرج الشريط
+                              // تحديد ألوان وتدرج الشريط (لون عنبري موحد للورديات الليلية وما بعد منتصف الليل — بدون أي أشرطة بنفسجية)
                               let pillBg = 'linear-gradient(135deg, #10b981 0%, #059669 100%)';
                               let pillBorder = '#047857';
                               let pillShadow = '0 2px 6px rgba(16, 185, 129, 0.3)';
@@ -445,7 +433,7 @@ export default function BranchTimelineGantt({
                                 pillBg = 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)';
                                 pillBorder = '#0369a1';
                                 pillShadow = '0 2px 8px rgba(14, 165, 233, 0.4)';
-                              } else if (seg.isOvernight || seg.type?.startsWith('overnight')) {
+                              } else if (seg.isNextDayWrapAround || seg.isOvernight || seg.type?.startsWith('overnight')) {
                                 pillBg = 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)';
                                 pillBorder = '#b45309';
                                 pillShadow = '0 2px 6px rgba(245, 158, 11, 0.3)';
@@ -454,15 +442,18 @@ export default function BranchTimelineGantt({
                                 pillBorder = '#be123c';
                                 pillShadow = '0 2px 6px rgba(244, 63, 94, 0.3)';
                               }
+                              if (isLinkedHover) {
+                                pillShadow = '0 0 0 2.5px #38bdf8, 0 4px 12px rgba(56, 189, 248, 0.45)';
+                              }
 
                               // استدارة الحواف للورديات الممتدة
-                              let bRadius = '15px';
+                              let bRadius = '14px';
                               if (seg.type === 'overnight_evening') {
-                                bRadius = isRTL ? '4px 15px 15px 4px' : '15px 4px 4px 15px';
+                                bRadius = isRTL ? '4px 14px 14px 4px' : '14px 4px 4px 14px';
                               } else if (seg.type === 'overnight_morning') {
                                 bRadius = isRTL
-                                  ? (isTiny ? '6px 0 0 6px' : '15px 4px 4px 15px')
-                                  : (isTiny ? '0 6px 6px 0' : '4px 15px 15px 4px');
+                                  ? (isTiny ? '6px 0 0 6px' : '14px 4px 4px 14px')
+                                  : (isTiny ? '0 6px 6px 0' : '4px 14px 14px 4px');
                               } else if (isTiny && startMin >= 1360) {
                                 bRadius = isRTL ? '0 8px 8px 0' : '8px 0 0 8px';
                               }
@@ -470,12 +461,18 @@ export default function BranchTimelineGantt({
                               return (
                                 <React.Fragment key={seg.segmentId || segIdx}>
                                   <div
+                                    onMouseEnter={() => {
+                                      if (segLinkKey) setHoveredShiftId(segLinkKey);
+                                    }}
+                                    onMouseLeave={() => {
+                                      if (segLinkKey) setHoveredShiftId(null);
+                                    }}
                                     style={{
                                       position: 'absolute',
                                       [isRTL ? 'right' : 'left']: `${barPosPercent}%`,
                                       width: `${barWidthPercent}%`,
-                                      height: '30px',
-                                      top: '3px',
+                                      height: '28px',
+                                      top: `${laneTopPx}px`,
                                       background: pillBg,
                                       border: `1px solid ${pillBorder}`,
                                       borderRadius: bRadius,
@@ -484,23 +481,27 @@ export default function BranchTimelineGantt({
                                       direction: isRTL ? 'rtl' : 'ltr',
                                       alignItems: 'center',
                                       justifyContent: isCompact ? 'center' : 'space-between',
-                                      padding: isTiny ? '0 1px' : '0 6px',
+                                      padding: isTiny ? '0 1px' : '0 5px',
                                       boxShadow: pillShadow,
-                                      zIndex: 8,
+                                      zIndex: isLinkedHover ? 12 : 8,
                                       overflow: 'hidden',
-                                      transition: 'transform 0.15s ease'
+                                      transition: 'transform 0.15s ease, box-shadow 0.15s ease'
                                     }}
                                     title={seg.label || `${seg.firstPunch} - ${seg.lastPunch}`}
                                   >
                                     {isTiny ? (
                                       barWidthPercent >= 1.6 ? (
                                         <span style={{ fontSize: '9px', fontWeight: 900, lineHeight: 1 }}>
-                                          {seg.type === 'overnight_morning' ? (isRTL ? '◀' : '▶') : '•'}
+                                          {seg.isNextDayWrapAround ? '↪' : (seg.type === 'overnight_morning' ? (isRTL ? '◀' : '▶') : '•')}
                                         </span>
                                       ) : null
                                     ) : isCompact ? (
-                                      <span style={{ fontSize: '10px', fontWeight: 900, direction: 'ltr' }}>
-                                        {seg.type === 'overnight_morning' ? (isRTL ? `${seg.lastPunch} ◀` : `◀ ${seg.lastPunch}`) : seg.firstPunch}
+                                      <span style={{ fontSize: '9.5px', fontWeight: 900, direction: 'ltr', whiteSpace: 'nowrap' }}>
+                                        {seg.isNextDayWrapAround
+                                          ? `↪ ${seg.lastPunch}`
+                                          : (seg.type === 'overnight_morning'
+                                              ? (isRTL ? `${seg.lastPunch} ◀` : `◀ ${seg.lastPunch}`)
+                                              : seg.firstPunch)}
                                       </span>
                                     ) : (
                                     <>
@@ -509,18 +510,21 @@ export default function BranchTimelineGantt({
                                         style={{
                                           background: 'rgba(0, 0, 0, 0.3)',
                                           color: '#ffffff',
-                                          padding: '2px 6px',
-                                          borderRadius: '8px',
-                                          fontSize: '10.5px',
+                                          padding: '1px 5px',
+                                          borderRadius: '7px',
+                                          fontSize: '10px',
                                           fontWeight: 900,
                                           direction: 'ltr',
                                           display: 'inline-flex',
                                           alignItems: 'center',
                                           gap: '3px',
-                                          whiteSpace: 'nowrap'
+                                          whiteSpace: 'nowrap',
+                                          flexShrink: 0
                                         }}
                                       >
-                                        {seg.type === 'overnight_morning' ? (
+                                        {seg.isNextDayWrapAround ? (
+                                          <span style={{ fontSize: '9px' }}>↪ بعد منتصف الليل</span>
+                                        ) : seg.type === 'overnight_morning' ? (
                                           <>
                                             <span style={{ fontSize: '9px' }}>{isRTL ? 'الأمس ◀' : '◀ الأمس'}</span>
                                           </>
@@ -532,8 +536,8 @@ export default function BranchTimelineGantt({
                                         )}
                                       </span>
 
-                                      {/* شارة الوسط (جاري أو إضافي متزامن) */}
-                                      {seg.isActive && (
+                                      {/* شارة الوسط (جاري أو إضافي متزامن - تظهر فقط عند اتساع المساحة لمنع التداخل) */}
+                                      {seg.isActive && barWidthPercent >= 18 && (
                                         <span
                                           style={{
                                             fontSize: '9.5px',
@@ -545,7 +549,8 @@ export default function BranchTimelineGantt({
                                             display: 'inline-flex',
                                             alignItems: 'center',
                                             gap: '3px',
-                                            whiteSpace: 'nowrap'
+                                            whiteSpace: 'nowrap',
+                                            flexShrink: 0
                                           }}
                                         >
                                           <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#0284c7' }} />
@@ -553,7 +558,7 @@ export default function BranchTimelineGantt({
                                         </span>
                                       )}
 
-                                      {simOt && segSimOt && highlightSimultaneousOvertime && !seg.isActive && barWidthPercent > 18 && (
+                                      {simOt && segSimOt && highlightSimultaneousOvertime && !seg.isActive && barWidthPercent > 20 && (
                                         <span
                                           style={{
                                             fontSize: '9.5px',
@@ -565,7 +570,8 @@ export default function BranchTimelineGantt({
                                             display: 'inline-flex',
                                             alignItems: 'center',
                                             gap: '3px',
-                                            whiteSpace: 'nowrap'
+                                            whiteSpace: 'nowrap',
+                                            flexShrink: 0
                                           }}
                                         >
                                           <AlertTriangle size={10} />
@@ -578,15 +584,16 @@ export default function BranchTimelineGantt({
                                         style={{
                                           background: 'rgba(0, 0, 0, 0.3)',
                                           color: '#ffffff',
-                                          padding: '2px 6px',
-                                          borderRadius: '8px',
-                                          fontSize: '10.5px',
+                                          padding: '1px 5px',
+                                          borderRadius: '7px',
+                                          fontSize: '10px',
                                           fontWeight: 900,
                                           direction: 'ltr',
                                           display: 'inline-flex',
                                           alignItems: 'center',
                                           gap: '3px',
-                                          whiteSpace: 'nowrap'
+                                          whiteSpace: 'nowrap',
+                                          flexShrink: 0
                                         }}
                                       >
                                         {seg.type === 'overnight_evening' ? (
@@ -606,10 +613,16 @@ export default function BranchTimelineGantt({
                                   </div>
                                   {showAfterMicroTag && (
                                     <span
+                                      onMouseEnter={() => {
+                                        if (segLinkKey) setHoveredShiftId(segLinkKey);
+                                      }}
+                                      onMouseLeave={() => {
+                                        if (segLinkKey) setHoveredShiftId(null);
+                                      }}
                                       style={{
                                         position: 'absolute',
                                         [isRTL ? 'right' : 'left']: `calc(${barPosPercent + barWidthPercent}% + 4px)`,
-                                        top: '8px',
+                                        top: `${tagTopPx}px`,
                                         height: '20px',
                                         display: 'inline-flex',
                                         alignItems: 'center',
@@ -623,11 +636,13 @@ export default function BranchTimelineGantt({
                                         border: `1px solid ${segSimOt ? '#fdba74' : '#fde68a'}`,
                                         whiteSpace: 'nowrap',
                                         zIndex: 7,
-                                        pointerEvents: 'none'
+                                        pointerEvents: 'auto'
                                       }}
-                                      title={seg.label || `امتداد من الأمس حتى ${seg.lastPunch}`}
+                                      title={seg.label || `امتداد حتى ${seg.lastPunch}`}
                                     >
-                                      {isRTL ? `${seg.lastPunch} الأمس ◀` : `◀ الأمس ${seg.lastPunch}`}
+                                      {seg.isNextDayWrapAround
+                                        ? `↪ بعد منتصف الليل ${seg.lastPunch}`
+                                        : (isRTL ? `${seg.lastPunch} الأمس ◀` : `◀ الأمس ${seg.lastPunch}`)}
                                     </span>
                                   )}
                                   {showBeforeMicroTag && (
@@ -635,7 +650,7 @@ export default function BranchTimelineGantt({
                                       style={{
                                         position: 'absolute',
                                         [isRTL ? 'left' : 'right']: `calc(${100 - barPosPercent}% + 4px)`,
-                                        top: '8px',
+                                        top: `${tagTopPx}px`,
                                         height: '20px',
                                         display: 'inline-flex',
                                         alignItems: 'center',
@@ -658,8 +673,7 @@ export default function BranchTimelineGantt({
                                   )}
                                 </React.Fragment>
                               );
-                            });
-                          })()
+                            })
                         ) : (
                           <div
                             style={{
@@ -680,29 +694,17 @@ export default function BranchTimelineGantt({
                               : row.rosterInfo?.status === 'off'
                               ? 'راحة مجدولة بالروستر الشهري'
                               : 'لم تسجل بصمات لهذا اليوم'}
+                            {row.prevDayCarryOverEndTime ? ` • (خروج وردية الأمس: ${row.prevDayCarryOverEndTime} — بدون بصمة دخول اليوم)` : ''}
                           </div>
                         )}
                       </div>
+                        );
+                      })()}
                     </td>
 
                     {/* أول بصمة (يسار) */}
                     <td style={{ textAlign: 'center', fontWeight: 800, color: hasAttendance ? '#0f172a' : '#94a3b8', borderLeft: '1px solid #e2e8f0', direction: 'ltr' }}>
                       <div>{row.firstPunch}</div>
-                      {row.intervals?.length > 0 && row.carryOverSegments?.length > 0 && (
-                        <div
-                          style={{
-                            fontSize: '9.5px',
-                            fontWeight: 700,
-                            color: '#b45309',
-                            direction: 'rtl',
-                            marginTop: '1px',
-                            whiteSpace: 'nowrap'
-                          }}
-                          title={`امتداد وردية الأمس حتى ${row.carryOverEndTime || row.carryOverSegments[row.carryOverSegments.length - 1].lastPunch}`}
-                        >
-                          + الأمس ({row.carryOverEndTime || row.carryOverSegments[row.carryOverSegments.length - 1].lastPunch})
-                        </div>
-                      )}
                     </td>
 
                     {/* آخر بصمة (يسار) */}

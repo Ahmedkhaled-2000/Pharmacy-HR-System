@@ -34,7 +34,7 @@ import AccountingSystemGuideCard from './AccountingSystemGuideCard';
 import KeyboardShortcutsSettingsCard from './KeyboardShortcutsSettingsCard';
 import EnterpriseHeaderSettingsCard from './EnterpriseHeaderSettingsCard';
 import AndroidAppDownloadCard from './AndroidAppDownloadCard';
-import MobileAppPermissionsPanel from './MobileAppPermissionsPanel';
+import AndroidPermissionsManager from './AndroidPermissionsManager';
 import BiometricDevicesCard from './BiometricDevicesCard';
 import SubscriptionBillingCard from './SubscriptionBillingCard';
 import SupportTicketsCard from './SupportTicketsCard';
@@ -2113,29 +2113,21 @@ export default function SettingsModule({
         })}
       </div>
 
-      {/* Tab: Android Mobile App APK + Permissions */}
+      {/* Tab: Android Mobile App APK + Unified Permissions */}
       {activeTab === 'mobile_app' && (
-        <>
-          <AndroidAppDownloadCard
-            showToast={showToast}
-            isCompact={false}
-            state={state}
-            setState={setState}
-            saveState={saveState}
-          />
-          <MobileAppPermissionsPanel
-            state={state}
-            setState={setState}
-            saveState={saveState}
-            showToast={showToast}
-            executeWithOwnerGuard={executeWithOwnerGuard}
-          />
-        </>
+        <AndroidAppDownloadCard
+          showToast={showToast}
+          isCompact={false}
+          state={state}
+          setState={setState}
+          saveState={saveState}
+          executeWithOwnerGuard={executeWithOwnerGuard}
+        />
       )}
 
-      {/* Tab: Android App Permissions (Dedicated Quick Access) */}
+      {/* Tab: Android App Permissions (Dedicated Quick Access — Unified with mobile_app) */}
       {activeTab === 'mobile_permissions' && (
-        <MobileAppPermissionsPanel
+        <AndroidPermissionsManager
           state={state}
           setState={setState}
           saveState={saveState}

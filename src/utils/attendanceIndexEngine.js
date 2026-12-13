@@ -399,6 +399,92 @@ export function buildScopedPartitionedState(partition, targetMonth) {
   };
 }
 
+function timeToMinsSimple(tStr) {
+  if (!tStr || typeof tStr !== 'string' || !tStr.includes(':')) return null;
+  const [h, m] = tStr.slice(0, 5).split(':').map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+  return h * 60 + m;
+}
+
+/**
+ * حساب ميتاداتا تعدد الورديات في نفس اليوم والفرع ومؤشرات ورديات الفروع الأخرى (بدون أي أعباء أثناء Render)
+ */
+export function computeSameDayAndCrossBranchMeta(shiftsList = [], branchesByKey = null) {
+  const metaMap = new Map();
+  const list = (Array.isArray(shiftsList) ? shiftsList : []).filter((s) => s && s.status !== 'cancelled' && !s.isCancelled);
+  if (list.length === 0) return metaMap;
+
+  const byDate = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    const dStr = String(s.date || '').slice(0, 10);
+    if (!dStr) continue;
+    if (!byDate.has(dStr)) byDate.set(dStr, []);
+    byDate.get(dStr).push(s);
+  }
+
+  for (const [dStr, dateShifts] of byDate.entries()) {
+    const byBranch = new Map();
+    for (const s of dateShifts) {
+      const bKey = resolveBranchCanonicalKeyFast(s, branchesByKey);
+      if (!byBranch.has(bKey)) byBranch.set(bKey, []);
+      byBranch.get(bKey).push(s);
+    }
+
+    for (const [bKey, bShifts] of byBranch.entries()) {
+      const sorted = [...bShifts].sort((a, b) => String(a.timeIn || a.checkIn || '').localeCompare(String(b.timeIn || b.checkIn || '')));
+      const otherBranchCoverageHints = [];
+      for (const [otherBKey, otherShifts] of byBranch.entries()) {
+        if (otherBKey === bKey) continue;
+        for (const os of otherShifts) {
+          otherBranchCoverageHints.push({
+            branchId: os.branchId || otherBKey,
+            branchName: resolveBranchNameFast(os.branchId, branchesByKey, os.branchName),
+            timeIn: (os.timeIn || os.checkIn || '—').slice(0, 5),
+            timeOut: (os.timeOut || os.checkOut || '—').slice(0, 5)
+          });
+        }
+      }
+
+      for (let idx = 0; idx < sorted.length; idx++) {
+        const s = sorted[idx];
+        let sameDaySiblingMeta = null;
+        if (sorted.length >= 2) {
+          const prev = idx > 0 ? sorted[idx - 1] : null;
+          let gapHours = null;
+          if (prev) {
+            const pInM = timeToMinsSimple(prev.timeIn || prev.checkIn);
+            const pOutM = timeToMinsSimple(prev.timeOut || prev.checkOut);
+            const cInM = timeToMinsSimple(s.timeIn || s.checkIn);
+            if (pOutM !== null && cInM !== null) {
+              let effectivePrevOutM = pOutM;
+              if (pInM !== null && pOutM <= pInM) effectivePrevOutM += 1440;
+              let effectiveCurrInM = cInM;
+              if (effectiveCurrInM < effectivePrevOutM) effectiveCurrInM += 1440;
+              const diffM = effectiveCurrInM - effectivePrevOutM;
+              if (diffM >= 0 && diffM <= 1440) {
+                gapHours = Math.round((diffM / 60) * 100) / 100;
+              }
+            }
+          }
+          sameDaySiblingMeta = {
+            order: idx + 1,
+            total: sorted.length,
+            prevTimeIn: prev ? (prev.timeIn || prev.checkIn || '—').slice(0, 5) : null,
+            prevTimeOut: prev ? (prev.timeOut || prev.checkOut || '—').slice(0, 5) : null,
+            gapHours
+          };
+        }
+        const payload = { sameDaySiblingMeta, otherBranchCoverageHints };
+        if (s.id) metaMap.set(String(s.id), payload);
+        metaMap.set(`${dStr}_${(s.timeIn || s.checkIn || '').slice(0, 5)}`, payload);
+      }
+    }
+  }
+
+  return metaMap;
+}
+
 /**
  * حساب نموذج العرض الكامل لصف البصمة (Row ViewModel) مرة واحدة في useMemo بدلاً من Render Loop
  */
@@ -407,7 +493,8 @@ export function buildShiftRowViewModel(p, {
   stateWithPartition,
   employee,
   getBranchRate,
-  branchObjOverride = null
+  branchObjOverride = null,
+  sameDayMetaMap = null
 }) {
   const dateStr = p.date || new Date(p.timestamp || Date.now()).toISOString().slice(0, 10);
   const dayName = arabicWeekday(dateStr);
@@ -531,6 +618,20 @@ export function buildShiftRowViewModel(p, {
   const punchMethod = getPunchMethodDetails(p);
   const branchDisplayName = resolveBranchNameFast(p.branchId, partition.branchesByKey, p.branchName);
   const isManualPunch = isShiftManualPunch(p);
+  const extraShiftMeta = (p.id && sameDayMetaMap?.get(String(p.id)))
+    || sameDayMetaMap?.get(`${dateStr}_${(p.timeIn || p.checkIn || '').slice(0, 5)}`)
+    || null;
+  const sameDaySiblingMeta = extraShiftMeta?.sameDaySiblingMeta || null;
+  const otherBranchCoverageHints = Array.isArray(extraShiftMeta?.otherBranchCoverageHints)
+    ? extraShiftMeta.otherBranchCoverageHints
+    : [];
+  const operationalShiftDateBadge = (p.actualPunchDate && String(p.actualPunchDate).slice(0, 10) !== dateStr)
+    ? {
+        actualPunchDate: String(p.actualPunchDate).slice(0, 10),
+        operationalDate: dateStr,
+        autoReconciled: Boolean(p.autoReconciledToNextDay)
+      }
+    : null;
 
   const detailsPayload = {
     punch: p,
@@ -588,6 +689,9 @@ export function buildShiftRowViewModel(p, {
     punchMethod,
     branchDisplayName,
     isManualPunch,
+    sameDaySiblingMeta,
+    otherBranchCoverageHints,
+    operationalShiftDateBadge,
     detailsPayload
   };
 }

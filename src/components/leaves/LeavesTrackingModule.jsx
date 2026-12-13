@@ -499,7 +499,8 @@ export default function LeavesTrackingModule({
     const targetId = emp ? emp.id : (activeEmps[0]?.id || '');
     const empObj = emp || (state.employees || []).find(e => String(e.id) === String(targetId));
     setGrantEmpId(String(targetId || ''));
-    setGrantBranchId(empObj?.branchId || empObj?.primaryBranchId || '');
+    const defaultGrantBranch = empObj?.branchId || empObj?.primaryBranchId || empObj?.branchesDetails?.[0]?.branchId || '';
+    setGrantBranchId(String(defaultGrantBranch));
     setGrantLeaveType('annual');
     setGrantStartDate(today);
     setGrantEndDate(today);
@@ -555,6 +556,7 @@ export default function LeavesTrackingModule({
       : (targetEmpBranch?.name || targetEmp.branchName || 'الفرع الرئيسي');
     const leaveTypeInfo = LEAVE_TYPES.find(t => t.key === grantLeaveType);
 
+    const isMultiEmp = Boolean(targetEmp.isMultiBranch || (Array.isArray(targetEmp.branchesDetails) && targetEmp.branchesDetails.length > 1));
     const newLeaveReq = {
       id: leaveId,
       type: 'leave',
@@ -566,6 +568,8 @@ export default function LeavesTrackingModule({
       employeeCode: targetEmp.code || '',
       branchId: effectiveBranchId,
       branchName: effectiveBranchName,
+      isSingleBranchOnly: Boolean(isMultiEmp && effectiveBranchId && effectiveBranchId !== 'all'),
+      leaveScope: isMultiEmp && (!effectiveBranchId || effectiveBranchId === 'all') ? 'all_branches' : 'branch_only',
       startDate: grantStartDate,
       endDate: effectiveEnd,
       date: grantStartDate,
@@ -1951,7 +1955,13 @@ export default function LeavesTrackingModule({
                   </label>
                   <select
                     value={grantEmpId}
-                    onChange={(e) => setGrantEmpId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setGrantEmpId(nextId);
+                      const pickedEmp = (state.employees || []).find((emp) => String(emp.id) === String(nextId));
+                      const nextBranch = pickedEmp?.branchId || pickedEmp?.primaryBranchId || pickedEmp?.branchesDetails?.[0]?.branchId || '';
+                      setGrantBranchId(String(nextBranch));
+                    }}
                     style={{
                       width: '100%',
                       padding: '10px 14px',

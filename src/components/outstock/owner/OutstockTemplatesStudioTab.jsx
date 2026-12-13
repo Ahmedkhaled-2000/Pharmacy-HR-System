@@ -358,7 +358,7 @@ export default function OutstockTemplatesStudioTab({ showToast, ownerPhones = []
       {/* ── شبكة الاستوديو المقسومة (قائمة القوالب + المحرر والمعاينة) ── */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'minmax(290px, 0.95fr) minmax(380px, 1.45fr)',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
         gap: '16px',
         alignItems: 'start'
       }}>

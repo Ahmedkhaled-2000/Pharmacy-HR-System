@@ -215,7 +215,7 @@ export async function downloadAndInstallNativeUpdate({ downloadUrl, sha256Checks
   }
 }
 
-export const DEFAULT_SERVER_ORIGIN = 'https://169-58-214-20.sslip.io';
+export const DEFAULT_SERVER_ORIGIN = 'https://pharmasystem.net';
 export const LATEST_ANDROID_APK_FILENAME = 'pharmacy-employee-portal.apk';
 export const LATEST_ANDROID_VERSION = '1.2.81';
 export const LATEST_ANDROID_BUILD = 63;
@@ -249,7 +249,7 @@ export const GITHUB_LATEST_APK_URL = 'https://github.com/Ahmedkhaled-2000/Pharma
       if (clean.startsWith('/')) {
         if (typeof window !== 'undefined' && window.location) {
           const { hostname, origin } = window.location;
-          if (hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname.includes('sslip.io') || hostname === 'pharmacore.site' || hostname.endsWith('.pharmacore.site')) {
+          if (hostname === 'pharmasystem.net' || hostname.endsWith('.pharmasystem.net') || hostname.includes('169-58-214-20') || hostname.includes('sslip.io')) {
             return `${origin}${clean}`;
           }
         }
@@ -260,7 +260,7 @@ export const GITHUB_LATEST_APK_URL = 'https://github.com/Ahmedkhaled-2000/Pharma
 
     if (typeof window !== 'undefined' && window.location) {
       const { hostname, origin } = window.location;
-      if (hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname.includes('sslip.io') || hostname === 'pharmacore.site' || hostname.endsWith('.pharmacore.site')) {
+      if (hostname === 'pharmasystem.net' || hostname.endsWith('.pharmasystem.net') || hostname.includes('169-58-214-20') || hostname.includes('sslip.io')) {
         return `${origin}/downloads/${LATEST_ANDROID_APK_FILENAME}`;
       }
     }

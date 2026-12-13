@@ -10,7 +10,7 @@
  *    المدفوعة وغير المدفوعة والملغاة، وسقف خصم يومي <= أجر اليوم، وتراكم لائحة التأخيرات عند تفعيلها.
  */
 
-import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from './wagePolicyHelper.js';
+import { resolveEffectiveWagePolicy, calculateFixedSalaryRates, resolveEffectiveBranchHireDate } from './wagePolicyHelper.js';
 import { calculateShiftMetrics } from './workHoursEngine.js';
 import {
   getEmployeeDaySchedule,
@@ -506,40 +506,71 @@ export function resolveDayEffectiveSchedule({
   targetBranchId = null,
   policy = null,
   hasWorkedHere = false,
-  otherBranchActiveDates = null
+  otherBranchActiveDates = null,
+  isSecondaryOverlay = false
 }) {
+  const isFixedFullContracted = policy?.logicType === 'fixed_full' && !isSecondaryOverlay;
+  // عند تعطيل احتساب الإجازات والراحات في المنطق الأول: تجاهل تام للجدول الشهري
+  if (isFixedFullContracted && policy?.countLeavesInFixedFull === false) {
+    return {
+      dayType: 'workday',
+      isOff: false,
+      isNoShift: false,
+      isOtherBranch: false,
+      isFallbackSchedule: false,
+      isRosterSkipped: true,
+      start: '',
+      end: '',
+      hours: policy?.workHoursPerDay || 8,
+      shifts: []
+    };
+  }
   const isOtherBranchDate = !hasWorkedHere && hasDateInCollection(otherBranchActiveDates, dateStr);
   const daySchedule = emp?.id
     ? getEmployeeDaySchedule(emp.id, dateStr, state, targetBranchId)
     : null;
 
+  const actualBranchHire = resolveEffectiveBranchHireDate(emp, branchDetail || targetBranchId);
+  const isActualPreHire = Boolean(
+    (actualBranchHire && dateStr < actualBranchHire) ||
+    (!actualBranchHire && daySchedule?.isPreHire)
+  );
+
   if (daySchedule && !daySchedule.isFallback) {
-    if (daySchedule.isPreHire) {
-      return {
-        dayType: 'out_of_contract',
-        isOff: true,
-        isNoShift: false,
-        isOtherBranch: false,
-        isFallbackSchedule: false,
-        start: '',
-        end: '',
-        hours: 0,
-        shifts: []
-      };
+    if (isActualPreHire) {
+      if (!isFixedFullContracted) {
+        return {
+          dayType: 'out_of_contract',
+          isOff: true,
+          isNoShift: false,
+          isOtherBranch: false,
+          isFallbackSchedule: false,
+          start: '',
+          end: '',
+          hours: 0,
+          shifts: []
+        };
+      }
+      // المنطق 1 (راتب كامل ثابت): الحماية التعاقدية تُحسم عبر span (effectiveStart..effectiveEnd)؛ نتجاهل الختم القديم أو نستكمل
     }
+
     if (!hasWorkedHere && (daySchedule.isOtherBranchShift || isOtherBranchDate)) {
-      return {
-        dayType: 'other_branch',
-        isOff: true,
-        isNoShift: false,
-        isOtherBranch: true,
-        isFallbackSchedule: false,
-        start: '',
-        end: '',
-        hours: 0,
-        shifts: []
-      };
+      if (!isFixedFullContracted) {
+        return {
+          dayType: 'other_branch',
+          isOff: true,
+          isNoShift: false,
+          isOtherBranch: true,
+          isFallbackSchedule: false,
+          start: '',
+          end: '',
+          hours: 0,
+          shifts: []
+        };
+      }
+      // المنطق 1 (راتب كامل ثابت): لا يُسقط تداخل فرع آخر شفت هذا الفرع ولا يرميه للجدول الافتراضي
     }
+
     if (hasWorkedHere && daySchedule.isOtherBranchShift) {
       return {
         dayType: 'workday',
@@ -553,7 +584,22 @@ export function resolveDayEffectiveSchedule({
         shifts: []
       };
     }
+
     if (isNoShiftDayItem(daySchedule)) {
+      if (!isFixedFullContracted) {
+        return {
+          dayType: 'no_shift',
+          isOff: false,
+          isNoShift: true,
+          isOtherBranch: false,
+          isFallbackSchedule: false,
+          start: '',
+          end: '',
+          hours: 0,
+          shifts: []
+        };
+      }
+      // المنطق 1: عدم جدولة ورديات (no_shift) لا يوقف الراتب الثابت الكامل لهذا الفرع
       return {
         dayType: 'no_shift',
         isOff: false,
@@ -562,50 +608,57 @@ export function resolveDayEffectiveSchedule({
         isFallbackSchedule: false,
         start: '',
         end: '',
-        hours: 0,
+        hours: policy?.workHoursPerDay || 8,
         shifts: []
       };
     }
-    if (isOffDayItem(daySchedule)) {
-      return {
-        dayType: 'rest',
-        isOff: true,
-        isNoShift: false,
-        isOtherBranch: false,
-        isFallbackSchedule: false,
-        start: '',
-        end: '',
-        hours: 0,
-        shifts: []
-      };
+
+    if (isOffDayItem(daySchedule) && !daySchedule.isPreHire && !daySchedule.isOtherBranchShift) {
+      const isMatchedTargetOff = !targetBranchId || !daySchedule.branchId || isBranchMatch(daySchedule.branchId, { id: targetBranchId });
+      if (!isFixedFullContracted || (isMatchedTargetOff && !daySchedule.isSynthesizedWeekdayPattern)) {
+        return {
+          dayType: 'rest',
+          isOff: true,
+          isNoShift: false,
+          isOtherBranch: false,
+          isFallbackSchedule: false,
+          start: '',
+          end: '',
+          hours: 0,
+          shifts: []
+        };
+      }
     }
 
     const schedShifts = getDayShiftsList(daySchedule, targetBranchId);
-    const isVariableDay = Boolean(
-      daySchedule.variable ||
-      daySchedule.isVariable ||
-      emp?.noMonthlySchedule ||
-      emp?.isVariableHours ||
-      emp?.variableHours ||
-      emp?.hasNoRoster
-    );
-    const totalSchedHours = isVariableDay && policy?.workHoursPerDay
-      ? policy.workHoursPerDay
-      : (schedShifts.length > 0
-        ? round2(schedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0))
-        : (parseFloat(daySchedule.hours) || policy?.workHoursPerDay || 8));
+    const hasExplicitWorkday = !isOffDayItem(daySchedule) && !isNoShiftDayItem(daySchedule) && (schedShifts.length > 0 || (daySchedule.start && daySchedule.end));
+    if (hasExplicitWorkday || isFixedFullContracted) {
+      const isVariableDay = Boolean(
+        daySchedule.variable ||
+        daySchedule.isVariable ||
+        emp?.noMonthlySchedule ||
+        emp?.isVariableHours ||
+        emp?.variableHours ||
+        emp?.hasNoRoster
+      );
+      const totalSchedHours = isVariableDay && policy?.workHoursPerDay
+        ? policy.workHoursPerDay
+        : (schedShifts.length > 0
+          ? round2(schedShifts.reduce((acc, s) => acc + (parseFloat(s.hours) || 0), 0))
+          : (parseFloat(daySchedule.hours) || policy?.workHoursPerDay || 8));
 
-    return {
-      dayType: 'workday',
-      isOff: false,
-      isNoShift: false,
-      isOtherBranch: false,
-      isFallbackSchedule: false,
-      start: daySchedule.start || schedShifts[0]?.start || '',
-      end: daySchedule.end || schedShifts[0]?.end || '',
-      hours: totalSchedHours,
-      shifts: schedShifts
-    };
+      return {
+        dayType: 'workday',
+        isOff: false,
+        isNoShift: false,
+        isOtherBranch: false,
+        isFallbackSchedule: false,
+        start: daySchedule.start || schedShifts[0]?.start || '',
+        end: daySchedule.end || schedShifts[0]?.end || '',
+        hours: totalSchedHours,
+        shifts: schedShifts
+      };
+    }
   }
 
   // Fallback for fixed_salary employees without an approved monthly roster
@@ -632,7 +685,7 @@ export function resolveDayEffectiveSchedule({
     };
   }
 
-  if (isOtherBranchDate) {
+  if (!isFixedFullContracted && isOtherBranchDate) {
     return {
       dayType: 'other_branch',
       isOff: true,
@@ -1039,7 +1092,7 @@ export function computeFixedSalaryBranchCycle({
   const sortedDates = resolveCycleDatesList(cycleDates, monthStr, state?.orgSettings);
   const cycleDateSet = new Set(sortedDates);
 
-  const hireDate = safeEmp.hireDate || safeEmp.hiring_date || safeEmp.contractStartDate || branchDetail?.hireDate || null;
+  const hireDate = resolveEffectiveBranchHireDate(safeEmp, branchDetail || targetBranchId) || null;
   const termDate = branchDetail?.terminationDate || safeEmp.terminationDate || safeEmp.resignationDate || null;
   const span = evaluateCycleSpan({ sortedDates, todayStr, hireDate, termDate });
 
@@ -1075,15 +1128,19 @@ export function computeFixedSalaryBranchCycle({
     };
   }
 
-  // Group completed shifts by date for this employee & branch
+  // Group completed shifts by date for this employee & branch, and track dates worked in ANY branch
   const shiftsByDateRaw = new Map();
   const branchAllShifts = [];
+  const anyBranchWorkedDates = new Set();
   for (const s of rawShiftsSource) {
     if (!s || !s.date) continue;
     if (isShiftCancelledOrRejected(s)) continue;
     if (!doesMatchEmployee(s, empIdStr, empCodeStr)) continue;
     const cleanD = normalizeDateStr(s.date);
     if (!cycleDateSet.has(cleanD)) continue;
+    if (hasCompletedShiftPunch(s)) {
+      anyBranchWorkedDates.add(cleanD);
+    }
     if (targetBranchId && s.branchId && !isBranchMatch(s.branchId, { id: targetBranchId, branchName: branchDetail?.branchName })) {
       continue;
     }
@@ -1127,16 +1184,24 @@ export function computeFixedSalaryBranchCycle({
     if (
       targetBranchId &&
       Array.isArray(l.cancelledBranchIds) &&
-      l.cancelledBranchIds.some((cb) => isBranchMatch(cb, { id: targetBranchId }))
+      l.cancelledBranchIds.some((cb) => isBranchMatch(cb, { id: targetBranchId, branchName: branchDetail?.branchName }))
     ) {
       continue;
     }
-    if (
+    const isExplicitAllBranches = Boolean(
+      !l.isSingleBranchOnly &&
+      l.leaveScope !== 'branch_only' &&
+      (!l.branchId || l.branchId === 'all' || l.leaveScope === 'all_branches')
+    );
+    const isBranchSpecificMatch = Boolean(
       targetBranchId &&
       l.branchId &&
       l.branchId !== 'all' &&
-      !isBranchMatch(l.branchId, { id: targetBranchId, branchName: branchDetail?.branchName })
-    ) {
+      isBranchMatch(l.branchId, { id: targetBranchId, branchName: branchDetail?.branchName })
+    );
+    const isDirectBranchMatch = !targetBranchId || isExplicitAllBranches || isBranchSpecificMatch;
+
+    if (!isDirectBranchMatch) {
       continue;
     }
 
@@ -1155,8 +1220,8 @@ export function computeFixedSalaryBranchCycle({
     const cur = new Date(lStart + 'T00:00:00');
     const end = new Date((lEnd || lStart) + 'T00:00:00');
     if (Number.isNaN(cur.getTime()) || Number.isNaN(end.getTime())) {
-      if (cycleDateSet.has(lStart) && !leavesByDate.has(lStart)) {
-        leavesByDate.set(lStart, { leave: l, isUnpaid });
+      if (cycleDateSet.has(lStart) && !leavesByDate.has(lStart) && (!isExplicitAllBranches || !anyBranchWorkedDates.has(lStart))) {
+        leavesByDate.set(lStart, { leave: l, isUnpaid, isAllBranchesLeave: isExplicitAllBranches });
       }
       continue;
     }
@@ -1165,8 +1230,8 @@ export function computeFixedSalaryBranchCycle({
       const m = String(cur.getMonth() + 1).padStart(2, '0');
       const d = String(cur.getDate()).padStart(2, '0');
       const dateStr = `${y}-${m}-${d}`;
-      if (cycleDateSet.has(dateStr) && !leavesByDate.has(dateStr)) {
-        leavesByDate.set(dateStr, { leave: l, isUnpaid });
+      if (cycleDateSet.has(dateStr) && !leavesByDate.has(dateStr) && (!isExplicitAllBranches || !anyBranchWorkedDates.has(dateStr))) {
+        leavesByDate.set(dateStr, { leave: l, isUnpaid, isAllBranchesLeave: isExplicitAllBranches });
       }
       cur.setDate(cur.getDate() + 1);
     }
@@ -1195,6 +1260,10 @@ export function computeFixedSalaryBranchCycle({
     : { tieredLateDeduction: 0, tieredLateMinutes: 0, lateIncidentsList: [], byDate: new Map() };
 
   let accomplishedWorkDaysCount = 0;
+  let elapsedCalendarDaysCount = 0;
+  let scheduledRestDaysCount = 0;
+  const cycleTotalDaysCount = Math.max(1, sortedDates.length || 30);
+  const proRataDailyRate = round2(rates.monthlySalary / cycleTotalDaysCount);
   let absenceDaysCount = 0;
   let absenceDeduction = 0;
   let unpaidLeaveDaysCount = 0;
@@ -1223,7 +1292,8 @@ export function computeFixedSalaryBranchCycle({
       targetBranchId,
       policy,
       hasWorkedHere,
-      otherBranchActiveDates
+      otherBranchActiveDates,
+      isSecondaryOverlay
     });
 
     const inEffectiveSpan = Boolean(
@@ -1262,7 +1332,9 @@ export function computeFixedSalaryBranchCycle({
       unpaidLeaveDeduction: 0,
       totalDayDeduction: 0,
       earnedBase: 0,
-      permissionStatus: 'none'
+      permissionStatus: 'none',
+      leaveBranchId: leaveEntry?.leave?.branchId || null,
+      isAllBranchesLeave: Boolean(leaveEntry?.isAllBranchesLeave)
     };
 
     if (!inEffectiveSpan || daySched.dayType === 'out_of_contract') {
@@ -1301,11 +1373,17 @@ export function computeFixedSalaryBranchCycle({
       shiftMetricsList.reduce((acc, m) => acc + (m?.actualWorkedHours || 0), 0)
     );
 
-    // Non-working days (rest / no_shift / other_branch) do not accrue base days and are never deducted
-    if (daySched.dayType === 'rest' || daySched.dayType === 'no_shift' || daySched.dayType === 'other_branch') {
-      baseRow.status = daySched.dayType;
-      dailyBreakdownByDate[dateStr] = baseRow;
-      continue;
+    if (inEffectiveSpan && dateStr <= span.effectiveToday) {
+      elapsedCalendarDaysCount += 1;
+    }
+
+    // Non-working days (rest / no_shift / other_branch) do not accrue base days in Logic 2/3 or secondary overlays
+    if (logicType !== 'fixed_full' || isSecondaryOverlay) {
+      if (daySched.dayType === 'rest' || daySched.dayType === 'no_shift' || daySched.dayType === 'other_branch') {
+        baseRow.status = daySched.dayType;
+        dailyBreakdownByDate[dateStr] = baseRow;
+        continue;
+      }
     }
 
     // Secondary roaming / rate-inheriting-secondment overlays never accrue unworked days, leaves, or absences
@@ -1316,12 +1394,19 @@ export function computeFixedSalaryBranchCycle({
       continue;
     }
 
-    // ── Logic 1 (fixed_full) ──
+    // ── Logic 1 (fixed_full): Elapsed Calendar Pro-Rata + ربط الجدول الشهري عند تفعيل احتساب الإجازات والراحات ──
     if (logicType === 'fixed_full') {
       accomplishedWorkDaysCount += 1;
-      baseRow.earnedBase = rates.dailyRate;
+      baseRow.earnedBase = isSecondaryOverlay ? rates.dailyRate : proRataDailyRate;
+      const countLeavesInFixedFull = policy.countLeavesInFixedFull !== false;
+      const isRosterLinkedRestDay = Boolean(countLeavesInFixedFull && daySched.dayType === 'rest' && !daySched.isRosterSkipped);
+      if (isRosterLinkedRestDay) {
+        scheduledRestDaysCount += 1;
+        baseRow.isScheduledOff = true;
+      }
 
-      if (!hasWorkedHere && leaveEntry) {
+      // الخيار (1): أيام الراحة الأسبوعية المجدولة بالجدول الشهري مدفوعة الأجر؛ ولا تُخصم إجازة بدون أجر إذا وقعت على يوم راحة مجدول
+      if (countLeavesInFixedFull && !hasWorkedHere && leaveEntry && !isRosterLinkedRestDay) {
         if (leaveEntry.isUnpaid) {
           unpaidLeaveDaysCount += 1;
           unpaidLeaveDeduction += rates.dailyRate;
@@ -1333,6 +1418,12 @@ export function computeFixedSalaryBranchCycle({
           baseRow.status = 'paid_leave';
         }
       } else {
+        if (leaveEntry && (!countLeavesInFixedFull || isRosterLinkedRestDay)) {
+          baseRow.ignoredLeaveForPayroll = true;
+          if (isRosterLinkedRestDay && leaveEntry.isUnpaid) {
+            baseRow.paidRestOverride = true;
+          }
+        }
         baseRow.status = hasWorkedHere ? 'worked' : 'full_salary_day';
       }
       dailyBreakdownByDate[dateStr] = baseRow;
@@ -1431,6 +1522,10 @@ export function computeFixedSalaryBranchCycle({
   if (isSecondaryOverlay) {
     const cap = Number.isFinite(Number(remainingFixedCap)) ? Math.max(0, Number(remainingFixedCap)) : 0;
     baseEarnings = Math.min(cap, round2(accomplishedWorkDaysCount * rates.dailyRate));
+  } else if (logicType === 'fixed_full') {
+    baseEarnings = span.completedCycle
+      ? rates.monthlySalary
+      : Math.min(rates.monthlySalary, round2((rates.monthlySalary * accomplishedWorkDaysCount) / cycleTotalDaysCount));
   } else {
     baseEarnings = span.completedCycle
       ? rates.monthlySalary
@@ -1439,6 +1534,13 @@ export function computeFixedSalaryBranchCycle({
 
   const roundedAbsenceDeduction = round2(absenceDeduction);
   const roundedUnpaidLeaveDeduction = round2(unpaidLeaveDeduction);
+  const paidWorkDaysCount = Math.max(
+    0,
+    accomplishedWorkDaysCount -
+      (logicType === 'fixed_full' && policy.countLeavesInFixedFull === false ? 0 : unpaidLeaveDaysCount) -
+      absenceDaysCount
+  );
+  const netBaseEarnings = round2(Math.max(0, baseEarnings - roundedUnpaidLeaveDeduction - roundedAbsenceDeduction));
   const roundedHoursDeficitDeduction = round2(fixedHoursDeficitDeduction);
   const roundedStrictTimeDeduction = round2(fixedStrictTimeDeduction);
   const tieredLateDeduction = tieredSummary.tieredLateDeduction;
@@ -1453,13 +1555,21 @@ export function computeFixedSalaryBranchCycle({
     wageMode: 'fixed_salary',
     logicType,
     enableLatePenaltyPolicy,
+    countLeavesInFixedFull: policy.countLeavesInFixedFull !== false,
+    isRosterLinked: logicType === 'fixed_full' ? (policy.countLeavesInFixedFull !== false) : true,
+    scheduledRestDaysCount,
     monthlySalary: rates.monthlySalary,
     dailyRate: rates.dailyRate,
     hourlyRate: rates.hourlyRate,
     minuteRate: rates.minuteRate,
     accomplishedWorkDaysCount,
+    paidWorkDaysCount,
+    elapsedCalendarDaysCount,
+    cycleTotalDaysCount,
+    proRataDailyRate,
     completedCycle: span.completedCycle,
     baseEarnings,
+    netBaseEarnings,
     absenceDaysCount,
     absenceDeduction: roundedAbsenceDeduction,
     unpaidLeaveDaysCount,

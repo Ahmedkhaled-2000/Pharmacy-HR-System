@@ -254,6 +254,8 @@ export default function EmployeeLeaveModule({
       branchName: effectiveBranchName,
       targetBranchId: effectiveBranchId,
       applyOnlyToBranch: effectiveBranchId !== 'all',
+      isSingleBranchOnly: effectiveBranchId !== 'all',
+      leaveScope: effectiveBranchId === 'all' ? 'all_branches' : 'branch_only',
       type: 'leave',
       leaveType, // 'annual' or 'unpaid'
       startDate,

@@ -5,6 +5,8 @@ import { compressImage } from '../../utils/imageCompressor';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { triggerDirectPrint } from '../../utils/printHelper';
 import { generateSalaryIncreaseCertificateHtml } from '../../utils/whatsappTemplates';
+import { getActivePayrollMonth } from '../../utils/periodEngine';
+import { buildEmployeeFinancialProfileViewModel } from '../../utils/wageFormHelper';
 
 export default function EmployeeProfileModule({
   emp,
@@ -147,106 +149,20 @@ export default function EmployeeProfileModule({
   };
 
   // Branches details breakdown
-  const branchesList = Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 0
-    ? emp.branchesDetails
-    : [
-        {
-          branchId: emp.branchId || '',
-          salary: emp.salary || 0,
-          workHours: emp.workHours || emp.workHoursPerDay || 8,
-          workDays: emp.workDays || emp.workDaysPerMonth || 26,
-          breakHours: emp.breakHours || emp.defaultBreakHours || 0
-        }
-      ];
+  const activeCycleMonth = getActivePayrollMonth(state?.orgSettings || {});
+  const financialProfile = buildEmployeeFinancialProfileViewModel(emp, branches, activeCycleMonth);
+  const computedBranches = financialProfile.branches;
+  const totalBasicSalary = financialProfile.totalBasicSalary;
 
-  // Calculations per branch according to the approved formula:
-  const computedBranches = branchesList.map((bd, idx) => {
-    const bObj = branches.find((b) => String(b.id) === String(bd.branchId));
-    const bName = bObj ? bObj.name : (bd.branchName || (idx === 0 && mainBranch ? mainBranch.name : `فرع ${idx + 1}`));
-    const hourlyRateInput = parseFloat(bd.salary) || 0; // سعر الساعة الشهري المدخل
-    const workHours = parseFloat(bd.workHours) || 8;
-    const workDays = parseFloat(bd.workDays) || 26;
-    const breakHours = parseFloat(bd.breakHours) || 0;
-    const netHours = Math.max(0, workHours - breakHours);
-    const effectiveHours = netHours > 0 ? netHours : workHours;
+  const mgmtAllowance = financialProfile.managementAllowance;
+  const transportAllowance = financialProfile.transportAllowance;
+  const extraAllowancesList = financialProfile.extraAllowancesList;
+  const dailyAllowancesList = financialProfile.dailyAllowancesList;
+  const dailyAllowanceTitle = dailyAllowancesList.map((a) => a.title).join(' + ') || 'بدل الحضور اليومي (بالبصمة)';
+  const totalDailyAllowanceRate = financialProfile.dailyAllowanceRate;
 
-    // تطبيق نفس معادلة تفاصيل الراتب في الإدارة:
-    // 1. سعر اليوم = (سعر الساعة الشهري * ساعات العمل) / أيام العمل
-    const dayRate = workDays > 0 ? Math.round(((hourlyRateInput * workHours) / workDays) * 100) / 100 : 0;
-    // 2. سعر الساعة اليومي الصافي = سعر اليوم / صافي ساعات العمل الفعلية
-    const hourRate = effectiveHours > 0 ? Math.round((dayRate / effectiveHours) * 100) / 100 : 0;
-    // 3. الراتب الأساسي الشهري = سعر الساعة الشهري * ساعات العمل
-    const basicSalary = Math.round(hourlyRateInput * workHours * 100) / 100;
-
-    return {
-      branchId: bd.branchId,
-      branchName: bName,
-      branchCode: bObj?.branchCode || bd.branchCode || '',
-      hourlyRateInput,
-      basicSalary,
-      workHours,
-      workDays,
-      breakHours,
-      netHours,
-      dayRate,
-      hourRate
-    };
-  });
-
-  const totalBasicSalary = computedBranches.reduce((acc, b) => acc + b.basicSalary, 0);
-
-  const mgmtAllowance = parseFloat(emp.managementAllowance || emp.managementBonus) || 0;
-  const transportAllowance = parseFloat(emp.transportAllowance) || 0;
-  const dailyAttendanceAllowance = parseFloat(emp.dailyAllowanceAmount !== undefined ? emp.dailyAllowanceAmount : (emp.dailyAttendanceAllowance || 0)) || 0;
-  const dailyAllowanceTitle = emp.dailyAllowanceTitle?.trim() || 'بدل الحضور اليومي (بالبصمة)';
-
-  // Extra / Custom Allowances (حوافز / بدلات مخصصة)
-  let extraAllowancesList = [];
-  if (Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0) {
-    extraAllowancesList = emp.extraAllowances
-      .map((a) => ({
-        id: a.id || Math.random().toString(),
-        title: a.title?.trim() || 'أجر إضافي / بدل مخصص',
-        amount: parseFloat(a.amount) || 0
-      }))
-      .filter((a) => a.amount > 0 || a.title);
-  } else if (Array.isArray(emp.customAllowances) && emp.customAllowances.length > 0) {
-    extraAllowancesList = emp.customAllowances
-      .map((a) => ({
-        id: a.id || Math.random().toString(),
-        title: a.title?.trim() || 'أجر إضافي / بدل مخصص',
-        amount: parseFloat(a.amount) || 0
-      }))
-      .filter((a) => a.amount > 0 || a.title);
-  } else if ((parseFloat(emp.extraAllowance) || 0) > 0 || (emp.extraAllowanceTitle && emp.extraAllowanceTitle.trim())) {
-    extraAllowancesList = [{
-      id: '1',
-      title: emp.extraAllowanceTitle?.trim() || 'أجر إضافي / بدل مخصص',
-      amount: parseFloat(emp.extraAllowance) || 0
-    }];
-  }
-
-  const totalExtraAllowances = extraAllowancesList.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
-
-  // Daily attendance allowances list
-  const dailyAllowancesList = Array.isArray(emp.dailyAllowances) && emp.dailyAllowances.length > 0
-    ? emp.dailyAllowances
-        .map((a) => ({
-          id: a.id || Math.random().toString(),
-          title: a.title?.trim() || 'بدل يومي بالبصمة',
-          amount: parseFloat(a.amount) || 0
-        }))
-        .filter((a) => a.amount > 0 || a.title)
-    : (dailyAttendanceAllowance > 0 ? [{
-        id: 'daily_1',
-        title: dailyAllowanceTitle,
-        amount: dailyAttendanceAllowance
-      }] : []);
-
-  const totalDailyAllowanceRate = dailyAllowancesList.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0) || dailyAttendanceAllowance;
-
-  const totalFixedAllowances = mgmtAllowance + transportAllowance + totalExtraAllowances;
-  const totalMonthlyPackage = totalBasicSalary + totalFixedAllowances;
+  const totalFixedAllowances = financialProfile.totalFixedAllowances;
+  const totalMonthlyPackage = financialProfile.totalMonthlyPackage;
 
   return (
     <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px', maxWidth: '1100px', margin: '0 auto' }}>
@@ -495,12 +411,13 @@ export default function EmployeeProfileModule({
               <thead>
                 <tr style={{ background: '#f8fafc', borderBottom: '1.5px solid #cbd5e1' }}>
                   <th style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>الفرع</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر الساعة الشهري</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>نظام الأجر</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>الراتب / الساعة الشهري</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>الراتب الأساسي</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>ساعات / يوم</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>أيام / شهر</th>
                   <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر اليوم</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر الساعة الصافي</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>سعر الساعة</th>
                 </tr>
               </thead>
               <tbody>
@@ -510,24 +427,29 @@ export default function EmployeeProfileModule({
                       📍 {b.branchName}
                       {b.branchCode && <span style={{ fontSize: '11px', color: '#64748b', marginRight: '4px' }}>({b.branchCode})</span>}
                     </td>
+                    <td style={{ padding: '9px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                      <span style={{ fontSize: '10.5px', padding: '2px 7px', borderRadius: '10px', fontWeight: 800, background: b.isFixed ? '#ccfbf1' : '#e0f2fe', color: b.isFixed ? '#0f766e' : '#0369a1' }}>
+                        {b.isFixed ? `💼 ثابت (${b.fixedLogicLabel})` : '⏱️ ساعات'}
+                      </span>
+                    </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 700, color: '#4f46e5', whiteSpace: 'nowrap' }}>
-                      {fmt(b.hourlyRateInput)} ج.م
+                      {fmt(b.salaryInput)} ج.م
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 800, color: '#047857', whiteSpace: 'nowrap' }}>
-                      {fmt(b.basicSalary)} ج.م
+                      {fmt(b.monthlySalary)} ج.م
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                      <strong>{b.workHours}</strong> س
+                      <strong>{b.workHoursPerDay}</strong> س
                       {b.breakHours > 0 && <span style={{ fontSize: '10.5px', color: '#94a3b8', display: 'block' }}>({b.breakHours}س بريك)</span>}
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                      {b.workDays} يوم
+                      {b.workDaysPerMonth} يوم
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 700, color: '#0369a1', whiteSpace: 'nowrap' }}>
-                      {fmt(b.dayRate)} ج.م
+                      {fmt(b.dailyRate)} ج.م
                     </td>
                     <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 800, color: '#b45309', whiteSpace: 'nowrap' }}>
-                      {fmt(b.hourRate)} ج.م
+                      {fmt(b.hourlyRate)} ج.م
                     </td>
                   </tr>
                 ))}
@@ -579,7 +501,7 @@ export default function EmployeeProfileModule({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
                     <span style={{ fontSize: '11.5px', color: '#6b21a8', fontWeight: 700 }} title={ea.title}>
-                      🏷️ {ea.title || `أجر إضافي ${cIdx + 1}`}
+                      🏷️ {ea.title || `أجر إضافي ${cIdx + 1}`}{ea.branchName && computedBranches.length > 1 ? ` (${ea.branchName})` : ''}
                     </span>
                     <span style={{ fontSize: '10px', background: '#f3e8ff', color: '#7e22ce', padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }}>
                       بدل مخصص

@@ -4,21 +4,33 @@
  * 
  * يضمن دائماً أنه عند نسخ أي رابط داخل تطبيق سطح المكتب (Windows Electron) أو بيئة المتصفح (HTTP/HTTPS)
  * يضمن دائماً أنه عند نسخ أي رابط داخل تطبيق سطح المكتب (Windows Electron) أو بيئة المتصفح (HTTP/HTTPS)
- * يتم نسخ الرابط العام الحي الرسمي لسيرفر الـ VPS المعتمد الجديد (https://169-58-214-20.sslip.io) بدلاً من روابط محليه أو روابط السيرفر القديم المتوقف.
+ * يتم نسخ الرابط العام الحي الرسمي للمنظومة (https://pharmasystem.net) بدلاً من الروابط المحلية أو النطاقات القديمة.
  */
 
-export const DEFAULT_PRODUCTION_URL = 'https://169-58-214-20.sslip.io';
+export const DEFAULT_PRODUCTION_URL = 'https://pharmasystem.net';
 
-// تنظيف فوري واستباقي لأي قيم قديمة مخزنة في المتصفح للسيرفر القديم المتوقف (63.183.147.199)
+// تنظيف فوري واستباقي لأي قيم قديمة مخزنة في المتصفح للنطاقات أو الإيبيهات السابقة
 try {
   if (typeof localStorage !== 'undefined') {
+    const legacyPattern = /apexthunder\.com|172\.20\.10\.3|vercel\.app|63\.183\.147\.199|63-183-147-199|169\.58\.214\.20|169-58-214-20\.sslip\.io|pharmacore\.site/i;
     const saved = localStorage.getItem('pharmacy_system_url');
-    if (saved && (saved.includes('apexthunder.com') || saved.includes('172.20.10.3') || saved.includes('vercel.app') || saved.includes('63.183.147.199') || saved.includes('63-183-147-199'))) {
+    if (saved && legacyPattern.test(saved)) {
       localStorage.setItem('pharmacy_system_url', DEFAULT_PRODUCTION_URL);
     }
     const localGmail = localStorage.getItem('pharmacy_gmail_config');
-    if (localGmail && (localGmail.includes('apexthunder.com') || localGmail.includes('63.183.147.199') || localGmail.includes('63-183-147-199'))) {
-      localStorage.setItem('pharmacy_gmail_config', localGmail.replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io)/g, DEFAULT_PRODUCTION_URL).replace(/https?:\/\/[^"'\s]*apexthunder\.com/gi, DEFAULT_PRODUCTION_URL));
+    if (localGmail && legacyPattern.test(localGmail)) {
+      localStorage.setItem(
+        'pharmacy_gmail_config',
+        localGmail
+          .replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io|169\.58\.214\.20|169-58-214-20\.sslip\.io|(?:[a-z0-9-]+\.)?pharmacore\.site)(?::\d+)?/gi, DEFAULT_PRODUCTION_URL)
+          .replace(/https?:\/\/[^"'\s]*apexthunder\.com/gi, DEFAULT_PRODUCTION_URL)
+      );
+    }
+    for (const waKey of ['PHARMACY_DEVICE_WA_URL', 'pharmacy_wa_server_url']) {
+      const savedWa = localStorage.getItem(waKey);
+      if (savedWa && legacyPattern.test(savedWa)) {
+        localStorage.setItem(waKey, `${DEFAULT_PRODUCTION_URL}/whatsapp`);
+      }
     }
   }
 } catch {}
@@ -40,6 +52,9 @@ export function isLocalOrDesktopUrl(url) {
     trimmed.includes('172.20.10.3') ||
     trimmed.includes('63.183.147.199') ||
     trimmed.includes('63-183-147-199') ||
+    trimmed.includes('169.58.214.20') ||
+    trimmed.includes('169-58-214-20') ||
+    trimmed.includes('pharmacore.site') ||
     trimmed.includes('pharmacy-hr-system.vercel.app')
   );
 }
@@ -125,6 +140,9 @@ export function sanitizeSystemUrl(text) {
   return text
     .replace(/https?:\/\/63\.183\.147\.199(:\d+)?/gi, publicOrigin)
     .replace(/https?:\/\/[^/]*63-183-147-199\.sslip\.io(:\d+)?/gi, publicOrigin)
+    .replace(/https?:\/\/169\.58\.214\.20(:\d+)?/gi, publicOrigin)
+    .replace(/https?:\/\/[^/]*169-58-214-20\.sslip\.io(:\d+)?/gi, publicOrigin)
+    .replace(/https?:\/\/(?:[a-z0-9-]+\.)?pharmacore\.site(:\d+)?/gi, publicOrigin)
     .replace(/https?:\/\/[^/]*apexthunder\.com/gi, publicOrigin)
     .replace(/https?:\/\/172\.20\.10\.3(:\d+)?/gi, publicOrigin)
     .replace(/https?:\/\/pharmacy-hr-system\.vercel\.app/gi, publicOrigin)
@@ -240,6 +258,9 @@ export function installClipboardUrlSanitizer() {
         let sanitized = String(text || '')
           .replace(/https?:\/\/63\.183\.147\.199(:\d+)?/gi, publicOrigin)
           .replace(/https?:\/\/[^/]*63-183-147-199\.sslip\.io(:\d+)?/gi, publicOrigin)
+          .replace(/https?:\/\/169\.58\.214\.20(:\d+)?/gi, publicOrigin)
+          .replace(/https?:\/\/[^/]*169-58-214-20\.sslip\.io(:\d+)?/gi, publicOrigin)
+          .replace(/https?:\/\/(?:[a-z0-9-]+\.)?pharmacore\.site(:\d+)?/gi, publicOrigin)
           .replace(/app:\/\/localhost/gi, publicOrigin)
           .replace(/https?:\/\/localhost:\d+/gi, publicOrigin)
           .replace(/https?:\/\/127\.0\.0\.1:\d+/gi, publicOrigin)
@@ -267,6 +288,9 @@ export function installClipboardUrlSanitizer() {
       sanitizedText = sanitizedText
         .replace(/https?:\/\/63\.183\.147\.199(:\d+)?/gi, publicOrigin)
         .replace(/https?:\/\/[^/]*63-183-147-199\.sslip\.io(:\d+)?/gi, publicOrigin)
+        .replace(/https?:\/\/169\.58\.214\.20(:\d+)?/gi, publicOrigin)
+        .replace(/https?:\/\/[^/]*169-58-214-20\.sslip\.io(:\d+)?/gi, publicOrigin)
+        .replace(/https?:\/\/(?:[a-z0-9-]+\.)?pharmacore\.site(:\d+)?/gi, publicOrigin)
         .replace(/app:\/\/localhost/gi, publicOrigin)
         .replace(/https?:\/\/localhost:\d+/gi, publicOrigin)
         .replace(/https?:\/\/127\.0\.0\.1:\d+/gi, publicOrigin)
@@ -299,11 +323,10 @@ export function getResolvedWhatsAppServerUrl(state = null) {
     }
 
     if (
-      hostname === '169.58.214.20' ||
+      hostname === 'pharmasystem.net' ||
+      (hostname && hostname.endsWith('.pharmasystem.net')) ||
       (hostname && hostname.includes('169-58-214-20')) ||
-      (hostname && hostname.includes('sslip.io')) ||
-      hostname === 'pharmacore.site' ||
-      (hostname && hostname.endsWith('.pharmacore.site'))
+      (hostname && hostname.includes('sslip.io'))
     ) {
       return `${origin}/whatsapp`;
     }
@@ -343,7 +366,7 @@ export function getResolvedWhatsAppServerUrl(state = null) {
     return configured.replace(/\/+$/, '');
   }
 
-  return 'https://169-58-214-20.sslip.io/whatsapp';
+  return 'https://pharmasystem.net/whatsapp';
 }
 
 export const getWhatsAppServerUrl = getResolvedWhatsAppServerUrl;

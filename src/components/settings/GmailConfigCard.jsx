@@ -44,7 +44,7 @@ export default function GmailConfigCard({
       adminEmails: parsedAdminEmails,
       systemUrl: (() => {
         const val = stateCfg.systemUrl || localSaved?.systemUrl || '';
-        if (!val || val.includes('apexthunder.com') || val.includes('172.20.10.3') || val.includes('localhost')) {
+        if (!val || val.includes('apexthunder.com') || val.includes('172.20.10.3') || val.includes('localhost') || val.includes('sslip.io') || val.includes('169.58.214.20') || val.includes('pharmacore.site')) {
           return getPublicSystemOrigin();
         }
         return val;
@@ -99,7 +99,7 @@ export default function GmailConfigCard({
     if (effective.appPassword) setAppPassword(effective.appPassword);
     if (effective.adminEmails && effective.adminEmails.length > 0) setAdminEmails(effective.adminEmails);
     if (effective.systemUrl) {
-      const clean = (effective.systemUrl.includes('apexthunder.com') || effective.systemUrl.includes('172.20.10.3')) ? getPublicSystemOrigin() : effective.systemUrl;
+      const clean = (effective.systemUrl.includes('apexthunder.com') || effective.systemUrl.includes('172.20.10.3') || effective.systemUrl.includes('sslip.io') || effective.systemUrl.includes('169.58.214.20') || effective.systemUrl.includes('pharmacore.site')) ? getPublicSystemOrigin() : effective.systemUrl;
       setSystemUrl(clean);
     }
     if (effective.serviceUrl) setServiceUrl(effective.serviceUrl);
@@ -665,7 +665,7 @@ function doGet(e) {
             type="text"
             value={systemUrl}
             onChange={(e) => setSystemUrl(e.target.value)}
-            placeholder="https://169-58-214-20.sslip.io"
+            placeholder="https://pharmasystem.net"
             style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--surface)' }}
           />
           <span style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px', display: 'block' }}>

@@ -138,7 +138,7 @@ export default function OutstockCommandPalette({
         title: 'متابعة تسليم الأصناف والشحن للفروع',
         category: 'إدارة المشتريات',
         icon: Activity,
-        roles: ['procurement', 'owner'],
+        roles: ['procurement'],
         action: () => {
           onNavigate('delivery_tracking');
           onClose();
@@ -149,9 +149,53 @@ export default function OutstockCommandPalette({
         title: 'أصناف غير متوفرة بالسوق والبدائل الدوائية',
         category: 'إدارة المشتريات',
         icon: AlertTriangle,
-        roles: ['procurement', 'owner'],
+        roles: ['procurement'],
         action: () => {
           onNavigate('unavailable_items');
+          onClose();
+        }
+      },
+      {
+        id: 'owner_returns',
+        title: 'مرتجعات الفروع وطلبات الاسترداد',
+        category: 'إدارة المالك',
+        icon: Package,
+        roles: ['owner'],
+        action: () => {
+          onNavigate('owner_returns');
+          onClose();
+        }
+      },
+      {
+        id: 'owner_complaints',
+        title: 'شكاوى الفروع المصعدة للمالك',
+        category: 'إدارة المالك',
+        icon: AlertTriangle,
+        roles: ['owner'],
+        action: () => {
+          onNavigate('owner_complaints');
+          onClose();
+        }
+      },
+      {
+        id: 'owner_procurement',
+        title: 'مراقبة أداء المشتريات والأصناف المتأخرة',
+        category: 'إدارة المالك',
+        icon: Activity,
+        roles: ['owner'],
+        action: () => {
+          onNavigate('owner_procurement');
+          onClose();
+        }
+      },
+      {
+        id: 'owner_procurement_team_kpi',
+        title: 'مؤشرات كفاءة فريق المشتريات (KPI)',
+        category: 'إدارة المالك',
+        icon: Users,
+        roles: ['owner'],
+        action: () => {
+          onNavigate('owner_procurement_team_kpi');
           onClose();
         }
       },
@@ -413,11 +457,12 @@ export default function OutstockCommandPalette({
                           <Pill size={15} />
                         </div>
                         <div>
-                          <div style={{ fontSize: '13px', fontWeight: 800, color: '#0f172a' }}>
-                            {med.name || med.trade_name}
+                          <div style={{ fontSize: '13px', fontWeight: 800, color: 'var(--text, #0f172a)' }}>
+                            {med.trade_name_ar || med.trade_name_en || med.name || med.trade_name}
+                            {med.trade_name_ar && med.trade_name_en ? ` (${med.trade_name_en})` : ''}
                           </div>
-                          <div style={{ fontSize: '11px', color: '#64748b', marginTop: '1px' }}>
-                            {med.active_substance || med.activeIngredient || med.company || 'مواصفة دوائية'}
+                          <div style={{ fontSize: '11px', color: 'var(--muted, #64748b)', marginTop: '1px' }}>
+                            {med.generic_name || med.active_substance || med.activeIngredient || med.manufacturer || 'مواصفة دوائية'}
                           </div>
                         </div>
                       </div>
@@ -430,7 +475,9 @@ export default function OutstockCommandPalette({
                             fontFamily: 'var(--outstock-font-mono)'
                           }}
                         >
-                          {med.price || med.public_price ? `${parseFloat(med.price || med.public_price).toFixed(2)} ج.م` : 'غير مسعر'}
+                          {Number(med.public_price ?? med.price ?? 0) > 0
+                            ? `${parseFloat(med.public_price ?? med.price).toFixed(2)} ج.م`
+                            : 'غير مسعر'}
                         </span>
                       </div>
                     </button>

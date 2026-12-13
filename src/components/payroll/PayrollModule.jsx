@@ -18,6 +18,7 @@ import {
   FIXED_HOURS_DEFICIT_REJECTION_TEXT,
   getWageModeDisplayMeta,
   buildFixedPayslipDisplayData,
+  buildSalaryPreviewCardsModel,
   resolveTieredLateDisplayTotals
 } from '../../utils/fixedPayslipViewModel';
 
@@ -116,14 +117,71 @@ const PayrollEmployeeRow = React.memo(function PayrollEmployeeRow({
         )}
       </td>
       <td>
-        {wageMeta.isFixed ? (
+        {wageMeta.isMixed ? (
           <>
             <strong style={{ color: wageMeta.text }}>
-              {empSum.accomplishedWorkDaysCount || 0} يوم عمل محتسب
+              {(empSum.paidWorkDaysCount ?? empSum.accomplishedWorkDaysCount ?? 0)} يوم{(empSum.accomplishedWorkDaysCount || 0) > 0 ? ` من ${empSum.accomplishedWorkDaysCount}` : ''} ثابت + {fmt(empSum.hourlyHours || 0)} س
+            </strong>
+            <div style={{ fontSize: '10.5px', color: '#475569', fontWeight: '700', marginTop: '2px' }}>
+              ثابت: {fmt(empSum.unpaidLeaveDeduction > 0 ? Math.max(0, (empSum.fixedBaseEarnings || 0) - (empSum.unpaidLeaveDeduction || 0)) : (empSum.fixedBaseEarnings || 0))} ج.م | ساعات: {fmt(empSum.hourlyBaseEarnings || 0)} ج.م
+            </div>
+            {empSum.fixedLogicType === 'fixed_full' && (() => {
+              const firstFixedBranch = Object.values(empSum.perBranch || {}).find((pb) => pb?.wageMode === 'fixed_salary' && pb?.fixedLogicType === 'fixed_full');
+              if (!firstFixedBranch) return null;
+              const isLinked = firstFixedBranch.countLeavesInFixedFull !== false;
+              const restCount = Number(firstFixedBranch.scheduledRestDaysCount || 0);
+              return (
+                <div style={{ marginTop: '3px' }}>
+                  <span style={{
+                    fontSize: '10px',
+                    fontWeight: 800,
+                    padding: '1px 6px',
+                    borderRadius: '5px',
+                    display: 'inline-block',
+                    background: isLinked ? '#f0fdf4' : '#f8fafc',
+                    color: isLinked ? '#15803d' : '#475569',
+                    border: `1px solid ${isLinked ? '#bbf7d0' : '#cbd5e1'}`
+                  }}>
+                    {isLinked
+                      ? `🔗 مرتبط بالجدول الشهري${restCount > 0 ? ` • راحات: ${restCount}` : ''}${firstFixedBranch.unpaidLeaveDaysCount > 0 ? ` • خصم إجازة: ${firstFixedBranch.unpaidLeaveDaysCount}` : ''}`
+                      : '🛡️ صرف تقويمي مستقل (دون جدول شهري)'}
+                  </span>
+                </div>
+              );
+            })()}
+          </>
+        ) : wageMeta.isFixed ? (
+          <>
+            <strong style={{ color: wageMeta.text }}>
+              {(empSum.paidWorkDaysCount ?? empSum.accomplishedWorkDaysCount ?? 0)} يوم{(empSum.accomplishedWorkDaysCount || 0) > 0 ? ` من ${empSum.accomplishedWorkDaysCount}` : ''} عمل مدفوع
             </strong>
             <div style={{ fontSize: '10.5px', color: '#475569', fontWeight: '700', marginTop: '2px' }}>
               {empSum.completedCycle ? '✅ دورة مكتملة' : '📅 مستحق حتى تاريخه'} • ({empSum.hours || 0} س مسجلة)
             </div>
+            {empSum.fixedLogicType === 'fixed_full' && (() => {
+              const firstFixedBranch = Object.values(empSum.perBranch || {}).find((pb) => pb?.wageMode === 'fixed_salary' && pb?.fixedLogicType === 'fixed_full');
+              if (!firstFixedBranch) return null;
+              const isLinked = firstFixedBranch.countLeavesInFixedFull !== false;
+              const restCount = Number(firstFixedBranch.scheduledRestDaysCount || 0);
+              return (
+                <div style={{ marginTop: '3px' }}>
+                  <span style={{
+                    fontSize: '10px',
+                    fontWeight: 800,
+                    padding: '1px 6px',
+                    borderRadius: '5px',
+                    display: 'inline-block',
+                    background: isLinked ? '#f0fdf4' : '#f8fafc',
+                    color: isLinked ? '#15803d' : '#475569',
+                    border: `1px solid ${isLinked ? '#bbf7d0' : '#cbd5e1'}`
+                  }}>
+                    {isLinked
+                      ? `🔗 مرتبط بالجدول الشهري${restCount > 0 ? ` • راحات: ${restCount}` : ''}${firstFixedBranch.unpaidLeaveDaysCount > 0 ? ` • خصم إجازة: ${firstFixedBranch.unpaidLeaveDaysCount}` : ''}`
+                      : '🛡️ صرف تقويمي مستقل (دون جدول شهري)'}
+                  </span>
+                </div>
+              );
+            })()}
           </>
         ) : (
           <strong style={{ color: '#0f766e' }}>{empSum.hours || 0} س أساسي</strong>
@@ -1651,8 +1709,12 @@ function PayrollModule({
 
         const totalDed = empSum.totalDeduction || 0;
         const fixedDisplay = buildFixedPayslipDisplayData(empSum, selectedEmpTimeline, selectedEmpModal);
+        const salaryCardsModel = buildSalaryPreviewCardsModel(empSum, selectedEmpModal, state.branches || [], monthPicker);
         const modalWageMeta = fixedDisplay.wageMeta;
         const tieredLateDisplay = resolveTieredLateDisplayTotals(empSum, selectedEmpLateIncidents);
+        const card1ContractualValue = modalWageMeta.isMixed
+          ? salaryCardsModel.fixedContractualMonthlySalary
+          : (fixedDisplay.isFixedSalary ? (salaryCardsModel.fixedContractualMonthlySalary || empSum.monthlySalary || empSalary) : empSalary);
 
         return (
           <div className="modal-backdrop">
@@ -1693,13 +1755,134 @@ function PayrollModule({
                 {fixedDisplay.isFixedSalary && (
                   <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '11.5px' }}>
                     <span style={{ background: '#ffffff', border: '1px solid #cbd5e1', color: '#0f172a', padding: '3px 9px', borderRadius: '7px' }}>
-                      الأيام المحتسبة: {empSum.accomplishedWorkDaysCount || 0} ({empSum.completedCycle ? 'دورة مكتملة' : 'حتى تاريخه'})
+                      الأيام المحتسبة (الثابت): {(empSum.paidWorkDaysCount ?? empSum.accomplishedWorkDaysCount ?? 0)}
+                      {(empSum.paidWorkDaysCount !== undefined && empSum.paidWorkDaysCount < (empSum.accomplishedWorkDaysCount || 0))
+                        ? ` صافي (من أصل ${empSum.accomplishedWorkDaysCount} مقضي)`
+                        : ''}
+                      {empSum.fixedLogicType === 'fixed_full' && !empSum.completedCycle && (empSum.cycleTotalDaysCount || salaryCardsModel.cycleTotalDaysCount)
+                        ? ` / ${empSum.cycleTotalDaysCount || salaryCardsModel.cycleTotalDaysCount}`
+                        : ''} ({empSum.completedCycle ? 'دورة مكتملة' : 'حتى تاريخه'})
                     </span>
-                    <span style={{ background: '#ffffff', border: '1px solid #cbd5e1', color: '#0f766e', padding: '3px 9px', borderRadius: '7px' }}>
-                      أجر اليوم: {fmt(empSum.dailyRate || 0)} ج.م | الساعة: {fmt(empSum.hourlyRate || empSum.rate || 0)} ج.م
-                    </span>
+                    {!modalWageMeta.isMixed && (
+                      <span style={{ background: '#ffffff', border: '1px solid #cbd5e1', color: '#0f766e', padding: '3px 9px', borderRadius: '7px' }}>
+                        أجر اليوم: {fmt(empSum.dailyRate || 0)} ج.م | الساعة: {fmt(empSum.hourlyRate || empSum.rate || 0)} ج.م
+                      </span>
+                    )}
                   </div>
                 )}
+              </div>
+
+              {/* 💼 بطاقة نظام الأجر والراتب الثابت والمنطق المحاسبي الموضوع للموظف */}
+              <div style={{
+                background: '#ffffff',
+                border: '1.5px solid #cbd5e1',
+                borderRadius: '12px',
+                padding: '12px 14px',
+                marginBottom: '14px',
+                boxShadow: '0 1px 4px rgba(15, 23, 42, 0.04)'
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                  <div style={{ fontWeight: 800, fontSize: '13.5px', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span>💼</span>
+                    <span>بطاقة الراتب الثابت ونظام احتساب الأجور الموضوع ({salaryCardsModel.branchesCards.length} {salaryCardsModel.branchesCards.length > 1 ? 'فروع' : 'فرع'})</span>
+                  </div>
+                  {salaryCardsModel.fixedContractualMonthlySalary > 0 && (
+                    <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #93c5fd', padding: '2px 10px', borderRadius: '99px', fontSize: '11.5px', fontWeight: 800 }}>
+                      إجمالي الراتب الثابت المقرر: {fmt(salaryCardsModel.fixedContractualMonthlySalary)} ج.م
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '10px' }}>
+                  {salaryCardsModel.branchesCards.map((bc) => (
+                    <div
+                      key={bc.branchId}
+                      style={{
+                        background: bc.isFixedBranch ? '#f8fafc' : '#f0fdfa',
+                        border: `1.5px solid ${bc.wageMeta.border}`,
+                        borderRadius: '10px',
+                        padding: '10px 12px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: '12.5px', color: '#0f172a' }}>📍 {bc.branchName}</strong>
+                        <span style={{
+                          background: bc.wageMeta.bg,
+                          color: bc.wageMeta.text,
+                          border: `1px solid ${bc.wageMeta.border}`,
+                          padding: '2px 8px',
+                          borderRadius: '6px',
+                          fontSize: '10.5px',
+                          fontWeight: 800
+                        }}>
+                          {bc.wageMeta.label}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: '11px', color: '#475569', lineHeight: 1.5 }}>
+                        {bc.logicRuleSummary}
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
+                        {bc.hireDate && (
+                          <div style={{ fontSize: '10.5px', color: '#0369a1', fontWeight: 700, background: '#e0f2fe', border: '1px solid #bae6fd', padding: '2px 7px', borderRadius: '6px' }}>
+                            📅 تاريخ التعيين / بدء الاحتساب: {bc.hireDate}
+                          </div>
+                        )}
+                        {bc.isFixedBranch && bc.fixedLogicType === 'fixed_full' && (
+                          <div style={{
+                            fontSize: '10.5px',
+                            fontWeight: 700,
+                            padding: '2px 7px',
+                            borderRadius: '6px',
+                            background: bc.countLeavesInFixedFull ? '#f0fdf4' : '#f8fafc',
+                            color: bc.countLeavesInFixedFull ? '#15803d' : '#475569',
+                            border: `1px solid ${bc.countLeavesInFixedFull ? '#bbf7d0' : '#cbd5e1'}`
+                          }}>
+                            {bc.countLeavesInFixedFull
+                              ? `🔗 مرتبط بالجدول الشهري${bc.scheduledRestDaysCount > 0 ? ` • راحات مدفوعة: ${bc.scheduledRestDaysCount}` : ''}`
+                              : '🛡️ تجاهل الجدول الشهري والإجازات (صرف كامل)'}
+                          </div>
+                        )}
+                      </div>
+
+                      {bc.isFixedBranch && bc.unpaidLeaveDaysCount > 0 && bc.unpaidLeaveDeduction > 0 && (
+                        <div style={{ fontSize: '10.5px', color: '#b91c1c', fontWeight: 700, background: '#fef2f2', border: '1px solid #fecaca', padding: '3px 7px', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span>⏸️ خصم إجازة بدون أجر ({bc.unpaidLeaveDaysCount} يوم):</span>
+                          <strong>-{fmt(bc.unpaidLeaveDeduction)} ج.م</strong>
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px dashed #cbd5e1', paddingTop: '6px', fontSize: '11.5px', flexWrap: 'wrap', gap: '6px' }}>
+                        <div>
+                          <span style={{ color: '#64748b' }}>{bc.isFixedBranch ? 'الراتب الثابت:' : 'سعر الساعة الشهري:'}</span>{' '}
+                          <strong style={{ color: '#0f172a' }}>{fmt(bc.isFixedBranch ? bc.contractualMonthlySalary : bc.effectiveSalary)} ج.م</strong>
+                          <span style={{ color: '#64748b', fontSize: '10.5px', marginRight: '6px' }}>
+                            (اليوم: {fmt(bc.dailyRate)} | س: {fmt(bc.hourlyRate)})
+                          </span>
+                        </div>
+                        <div style={{ fontWeight: 800, color: bc.isFixedBranch ? bc.wageMeta.text : '#0f766e', textAlign: 'left' }}>
+                          {bc.isFixedBranch ? (
+                            <>
+                              {bc.accomplishedWorkDaysCount > 0
+                                ? `${bc.paidWorkDaysCount} يوم من ${bc.accomplishedWorkDaysCount} (${fmt(bc.netBaseEarnings)} ج.م)`
+                                : `${bc.paidWorkDaysCount} يوم (${fmt(bc.netBaseEarnings)} ج.م)`}
+                              {bc.fixedLogicType === 'fixed_full' && !bc.completedCycle && bc.cycleTotalDaysCount > 0 && (
+                                <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 700 }}>
+                                  الدورة التقويمية: {bc.cycleTotalDaysCount} يوم
+                                  {bc.unpaidLeaveDeduction > 0 ? ` • أصل: ${fmt(bc.baseEarnings)} - خصم إجازة: ${fmt(bc.unpaidLeaveDeduction)} ج.م` : ''}
+                                </div>
+                              )}
+                            </>
+                          ) : `${fmt(bc.hours)} س (${fmt(bc.baseEarnings)} ج.م)`}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {selectedEmpModal.noMonthlySchedule && (
@@ -1715,12 +1898,18 @@ function PayrollModule({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '14px', marginBottom: '20px' }}>
                 <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)' }}>
                   <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                    {fixedDisplay.isFixedSalary ? '1. الراتب الشهري التعاقدي (ثابت)' : '1. الراتب التعاقدي / المعيار المعتمد'}
+                    {modalWageMeta.isMixed
+                      ? '1. الراتب الشهري الثابت (للفروع الثابتة)'
+                      : (fixedDisplay.isFixedSalary ? '1. الراتب الشهري التعاقدي (ثابت)' : '1. الراتب التعاقدي / المعيار المعتمد')}
                   </span>
                   <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>
-                    {fmt(fixedDisplay.isFixedSalary ? (empSum.monthlySalary || empSalary) : empSalary)} ج.م
+                    {fmt(card1ContractualValue)} ج.م
                   </h4>
-                  {fixedDisplay.isFixedSalary && (
+                  {modalWageMeta.isMixed ? (
+                    <div style={{ fontSize: '11px', color: '#475569', marginTop: '3px' }}>
+                      فروع الساعات: {fmt(salaryCardsModel.hourlyContractualMonthlySalary)} ج.م تعاقدي
+                    </div>
+                  ) : fixedDisplay.isFixedSalary && (
                     <div style={{ fontSize: '11px', color: '#475569', marginTop: '3px' }}>
                       أجر اليوم: {fmt(empSum.dailyRate || 0)} ج.م · الساعة: {fmt(empSum.hourlyRate || empSum.rate || 0)} ج.م
                     </div>
@@ -1729,14 +1918,22 @@ function PayrollModule({
 
                 <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)' }}>
                   <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                    {fixedDisplay.isFixedSalary ? '2. أيام العمل المحتسبة والاستحقاق الأساسي' : '2. ساعات العمل والإجازات المدفوعة'}
+                    {modalWageMeta.isMixed
+                      ? '2. الاستحقاق الأساسي (ثابت + ساعات)'
+                      : (fixedDisplay.isFixedSalary ? '2. أيام العمل المحتسبة والاستحقاق الأساسي' : '2. ساعات العمل والإجازات المدفوعة')}
                   </span>
                   <h4 style={{ margin: '4px 0 0 0', color: 'var(--primary-dark)' }}>
-                    {fixedDisplay.isFixedSalary
-                      ? `${empSum.accomplishedWorkDaysCount || 0} يوم (${fmt(empSum.baseEarnings)} ج.م)`
-                      : `${fmt(empSum.hours || 0)} ساعة (${fmt(empSum.baseEarnings)} ج.م)`}
+                    {modalWageMeta.isMixed
+                      ? `${fmt(empSum.baseEarnings)} ج.م`
+                      : (fixedDisplay.isFixedSalary
+                        ? `${empSum.accomplishedWorkDaysCount || 0} يوم (${fmt(empSum.baseEarnings)} ج.م)`
+                        : `${fmt(empSum.hours || 0)} ساعة (${fmt(empSum.baseEarnings)} ج.م)`)}
                   </h4>
-                  {fixedDisplay.isFixedSalary && (
+                  {modalWageMeta.isMixed ? (
+                    <div style={{ fontSize: '11px', color: '#334155', marginTop: '3px', fontWeight: '600' }}>
+                      ثابت: {empSum.accomplishedWorkDaysCount || 0} يوم ({fmt(salaryCardsModel.fixedBaseEarnings)} ج.م) + ساعات: {fmt(salaryCardsModel.hourlyHours)} س ({fmt(salaryCardsModel.hourlyBaseEarnings)} ج.م)
+                    </div>
+                  ) : fixedDisplay.isFixedSalary && (
                     <div style={{ fontSize: '11px', color: '#334155', marginTop: '3px', fontWeight: '600' }}>
                       ساعات مسجلة: {fmt(empSum.hours || 0)} س • {empSum.completedCycle ? 'راتب كامل للدورة' : 'تراكم يومي حتى تاريخه'}
                     </div>

@@ -146,7 +146,15 @@ export function mutateLeaveRequestAttributes({
       days: effectiveDaysCount,
       leaveDays: effectiveDaysCount,
       ...(nextDateList ? { dates: nextDateList, customDates: nextDateList } : {}),
-      ...(effectiveBranchId ? { branchId: effectiveBranchId } : {}),
+      ...(effectiveBranchId ? {
+        branchId: effectiveBranchId,
+        isSingleBranchOnly: effectiveBranchId !== 'all',
+        leaveScope: effectiveBranchId === 'all' ? 'all_branches' : 'branch_only',
+        applyOnlyToBranch: effectiveBranchId !== 'all',
+        ...(Array.isArray(baseItem?.cancelledBranchIds) && effectiveBranchId !== 'all'
+          ? { cancelledBranchIds: baseItem.cancelledBranchIds.filter((cb) => String(cb) !== String(effectiveBranchId)) }
+          : {})
+      } : {}),
       ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
       reason: resolvedReason || baseItem.reason || '',
       details: resolvedReason || baseItem.details || '',

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   RefreshCw,
   Printer,
@@ -49,15 +49,34 @@ export default function BranchAttendanceTimelineModule({
     return typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
   });
 
-  // حساب دقيقة الوقت اللحظي اليوم (0 - 1440) بتوقيت القاهرة UTC+2
+  // حساب دقيقة الوقت اللحظي اليوم (0 - 1440) بتوقيت القاهرة (Africa/Cairo — يدعم التوقيت الصيفي والشتوي تلقائياً)
+  const [liveTick, setLiveTick] = useState(0);
+  useEffect(() => {
+    const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
+    if (selectedDate !== today) return undefined;
+    const timer = setInterval(() => setLiveTick((t) => t + 1), 30000);
+    return () => clearInterval(timer);
+  }, [selectedDate]);
+
   const liveMinute = useMemo(() => {
+    void liveTick;
     const today = typeof getRealTodayStr === 'function' ? getRealTodayStr() : new Date().toISOString().slice(0, 10);
     if (selectedDate !== today) return null;
-    const now = new Date();
-    const cairoHour = (now.getUTCHours() + 2) % 24;
-    const cairoMin = now.getUTCMinutes();
-    return cairoHour * 60 + cairoMin;
-  }, [selectedDate]);
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Cairo',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).formatToParts(new Date());
+      const h = parseInt(parts.find((p) => p.type === 'hour')?.value || '0', 10) % 24;
+      const m = parseInt(parts.find((p) => p.type === 'minute')?.value || '0', 10);
+      return h * 60 + m;
+    } catch {
+      const now = new Date();
+      return ((now.getUTCHours() + 2) % 24) * 60 + now.getUTCMinutes();
+    }
+  }, [selectedDate, liveTick]);
 
   // الفرع المختار (افتراضي: الفرع الأول أو 'matrix' إذا رغب في المصفوفة)
   const [selectedBranchId, setSelectedBranchId] = useState(() => {
@@ -72,6 +91,15 @@ export default function BranchAttendanceTimelineModule({
 
   // تصفية الوظيفة في مخطط الكثافة الساعية
   const [roleFilter, setRoleFilter] = useState('all');
+
+  // اتجاه خط الوقت (افتراضي: 'rtl' بحيث تبدأ 00:00 من اليمين بجوار اسم الموظف)
+  const [timeDirection, setTimeDirection] = useState(() => {
+    try {
+      return localStorage.getItem('branch_timeline_direction') || 'rtl';
+    } catch {
+      return 'rtl';
+    }
+  });
 
   // مراجع مزامنة التمرير الأفقي بين المخطط الزمني (Gantt) والرسم البياني للكثافة (Density Chart)
   const ganttScrollRef = useRef(null);
@@ -325,15 +353,6 @@ export default function BranchAttendanceTimelineModule({
     setViewMode('single');
   };
 
-  // اتجاه خط الوقت (افتراضي: 'rtl' بحيث تبدأ 00:00 من اليمين بجوار اسم الموظف)
-  const [timeDirection, setTimeDirection] = useState(() => {
-    try {
-      return localStorage.getItem('branch_timeline_direction') || 'rtl';
-    } catch {
-      return 'rtl';
-    }
-  });
-
   const handleToggleTimeDirection = () => {
     const next = timeDirection === 'rtl' ? 'ltr' : 'rtl';
     setTimeDirection(next);
@@ -412,13 +431,13 @@ export default function BranchAttendanceTimelineModule({
         if (hasAttendance && segments.length > 0) {
           for (const seg of segments) {
             if (!seg) continue;
-            if (seg.isOvernight && !seg.type && !seg.isCarryOverFromPrevDay && seg.endMin < seg.startMin) {
+            if (seg.isOvernight && !seg.type && !seg.isCarryOverFromPrevDay && !seg.isNextDayWrapAround && seg.endMin < seg.startMin) {
               if (sampleMinute >= seg.startMin || sampleMinute <= seg.endMin) {
                 isPresent = true;
                 matchedSeg = seg;
                 break;
               }
-            } else if (seg.isCarryOverFromPrevDay) {
+            } else if (seg.isCarryOverFromPrevDay || seg.isNextDayWrapAround) {
               const overlap = Math.min(seg.endMin, hourEnd) - Math.max(seg.startMin, hourStart);
               if (overlap > 0 || (sampleMinute >= seg.startMin && sampleMinute <= seg.endMin)) {
                 isPresent = true;
@@ -441,6 +460,9 @@ export default function BranchAttendanceTimelineModule({
           if (matchedSeg.isActive) {
             cellBg = '#0284c7';
             label = 'جاري';
+          } else if (matchedSeg.isNextDayWrapAround) {
+            cellBg = '#d97706';
+            label = '↪ ليلي';
           } else if (simOt) {
             cellBg = '#ea580c';
             label = 'تداخل';
@@ -1197,8 +1219,8 @@ export default function BranchAttendanceTimelineModule({
                   <span>فترة حضور طبيعية (من أول بصمة لآخر بصمة).</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <span style={{ width: '32px', height: '14px', borderRadius: '7px', background: 'linear-gradient(135deg, #f97316 0%, #ea580c 100%)' }} />
-                  <span>استمرار الشفت في اليوم التالي (يظهر بسهم مؤشر ◀).</span>
+                  <span style={{ width: '32px', height: '14px', borderRadius: '7px', background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' }} />
+                  <span>وردية ليلية ممتدة بعد منتصف الليل (تظهر تكملتها على جهة 00:00 في نفس اليوم ↪).</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <span style={{ width: '32px', height: '14px', borderRadius: '7px', background: 'linear-gradient(135deg, #e11d48 0%, #be123c 100%)' }} />
@@ -1238,7 +1260,7 @@ export default function BranchAttendanceTimelineModule({
               <ol style={{ margin: 0, paddingRight: '20px', fontSize: '12px', lineHeight: '1.8', color: '#1e293b' }}>
                 <li>يتم عرض جدول بصمات يوم محدد مع اختيار الفرع وساعات عمله الرسمية.</li>
                 <li>كل موظف يظهر كسطر أفقي من وقت أول بصمة إلى وقت آخر بصمة.</li>
-                <li>دعم كامل للشفتات التي تمتد لليوم التالي (يظهر جزء بعد 23:59 مع مؤشر سهم).</li>
+                <li>دعم كامل للشفتات الليلية التي تمتد بعد منتصف الليل (يظهر باقي الخط الزمني على جهة 00:00 في نفس اليوم).</li>
                 <li>إظهار إجمالي ساعات العمل وحالة اليوم (طبيعي / متأخر / إضافي متزامن / غياب).</li>
                 <li>عرض عدد الموظفين في كل ساعة أسفل الجدول لمتابعة التداخل (OVERLAP).</li>
                 <li>عند النقر على سطر الموظف، تظهر تفاصيل البصمات والأجهزة في نافذة منبثقة.</li>

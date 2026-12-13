@@ -693,6 +693,8 @@ export default function ItemInquiryAndCorrectionTab({
 
       if (replyTargetRequest.medication_id) {
         const updatePayload = {
+          trade_name_ar: valsToApply.trade_name_ar || undefined,
+          trade_name_en: valsToApply.trade_name_en || undefined,
           arabic_name: valsToApply.trade_name_ar || undefined,
           trade_name: valsToApply.trade_name_en || undefined,
           invoice_display_name: valsToApply.invoice_display_name || undefined,
@@ -701,8 +703,10 @@ export default function ItemInquiryAndCorrectionTab({
           pack_size: valsToApply.pack_size ? parseInt(valsToApply.pack_size, 10) : undefined,
           unit_name: valsToApply.unit_name || undefined,
           strength: valsToApply.strength || undefined,
+          generic_name: valsToApply.active_ingredient || undefined,
           active_ingredient: valsToApply.active_ingredient || undefined,
           manufacturer: valsToApply.manufacturer || undefined,
+          gtin_barcode: valsToApply.barcode || undefined,
           barcode: valsToApply.barcode || undefined
         };
         await outstockUpdateMedicationDetails(replyTargetRequest.medication_id, updatePayload);
@@ -1331,9 +1335,11 @@ export default function ItemInquiryAndCorrectionTab({
                       <td style={{ padding: '12px 16px' }}>
                         <span
                           style={{
+                            display: 'inline-block',
+                            whiteSpace: 'nowrap',
                             fontSize: '11.5px',
                             fontWeight: '800',
-                            padding: '3px 8px',
+                            padding: '4px 9px',
                             borderRadius: '6px',
                             background: statusBadge.bg,
                             color: statusBadge.color
@@ -1344,7 +1350,7 @@ export default function ItemInquiryAndCorrectionTab({
                       </td>
 
                       {/* رد المشتريات */}
-                      <td style={{ padding: '12px 16px', maxWidth: '250px' }}>
+                      <td style={{ padding: '12px 16px', minWidth: '210px', maxWidth: '280px' }}>
                         {isItemReplied ? (
                           <div
                             onClick={() => setPreviewReplyRequest(reqItem)}
@@ -1352,20 +1358,57 @@ export default function ItemInquiryAndCorrectionTab({
                               fontSize: '12.5px',
                               color: '#0369a1',
                               background: '#f0f9ff',
-                              padding: '7px 10px',
-                              borderRadius: '9px',
+                              padding: '8px 11px',
+                              borderRadius: '10px',
                               border: '1px solid #bae6fd',
                               cursor: 'pointer',
-                              transition: 'all 0.15s ease'
+                              transition: 'all 0.15s ease',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px'
                             }}
                             title="انقر للمعاينة الموسعة للرد والقرار"
                           >
-                            <div style={{ maxHeight: '42px', overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 600 }}>
+                            <div
+                              style={{
+                                display: '-webkit-box',
+                                WebkitLineClamp: 2,
+                                WebkitBoxOrient: 'vertical',
+                                overflow: 'hidden',
+                                lineHeight: '1.5',
+                                fontWeight: 600,
+                                wordBreak: 'break-word'
+                              }}
+                            >
                               {replyText || 'تم حفظ القرار والرد من المشتريات.'}
                             </div>
-                            <div style={{ fontSize: '10.5px', color: '#0284c7', marginTop: '3px', fontWeight: 'bold', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span>— {replierName}</span>
-                              <span style={{ color: '#0284c7', textDecoration: 'underline' }}>معاينة التفاصيل 👁️</span>
+                            <div
+                              style={{
+                                fontSize: '11px',
+                                color: '#0284c7',
+                                fontWeight: 'bold',
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                                gap: '6px 10px',
+                                paddingTop: '4px',
+                                borderTop: '1px dashed #bae6fd'
+                              }}
+                            >
+                              <span style={{ color: '#0c4a6e', wordBreak: 'break-word' }}>— {replierName}</span>
+                              <span
+                                style={{
+                                  color: '#0369a1',
+                                  background: '#e0f2fe',
+                                  padding: '2px 7px',
+                                  borderRadius: '6px',
+                                  whiteSpace: 'nowrap',
+                                  flexShrink: 0
+                                }}
+                              >
+                                معاينة التفاصيل 👁️
+                              </span>
                             </div>
                           </div>
                         ) : (
@@ -3542,9 +3585,9 @@ export default function ItemInquiryAndCorrectionTab({
             /* ── 3. نموذج رد المشتريات: جدول تسعير وتوفير أصناف الاستعلام ── */
             /* ══════════════════════════════════════════════════════════════════ */
             <div
-              className="outstock-modal-panel"
+              className="outstock-modal-panel modal-xl"
               onClick={(e) => e.stopPropagation()}
-              style={{ maxWidth: '680px', width: '100%', background: '#ffffff', borderRadius: '18px', overflow: 'hidden' }}
+              style={{ maxWidth: '880px', width: '95%', background: '#ffffff', borderRadius: '18px', overflow: 'hidden', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}
             >
               <div style={{ padding: '16px 20px', background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>

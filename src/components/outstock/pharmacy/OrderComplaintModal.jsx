@@ -20,13 +20,14 @@ export default function OrderComplaintModal({
   onSuccess,
   showToast
 }) {
+  const isBranchOrder = (order?.order_type === 'branch' || order?.orderType === 'branch');
   const [complaintType, setComplaintType] = useState('delayed_response');
   // دعم التحديد المتعدد للأصناف المعنية بالشكوى (صنف واحد، أصناف محددة، أو كامل الطلب)
   const [isAllSelected, setIsAllSelected] = useState(true);
   const [selectedItemIds, setSelectedItemIds] = useState([]);
   const [notes, setNotes] = useState('');
   const [pharmacistName, setPharmacistName] = useState(
-    currentPharmacist || order?.responsible_pharmacist || ''
+    currentPharmacist || order?.responsible_pharmacist || order?.order_receiver_name || ''
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -202,10 +203,12 @@ export default function OrderComplaintModal({
             </div>
             <div>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '800', color: '#991b1b' }}>
-                تصعيد شكوى للمالك مباشرة 🚨
+                {isBranchOrder ? 'تصعيد شكوى بخصوص طلب فرع إلى المالك والمشتريات 🚨' : 'تصعيد شكوى للمالك مباشرة 🚨'}
               </h3>
               <p style={{ margin: '2px 0 0', fontSize: '12px', color: '#b91c1c' }}>
-                تأخير الرد أو عدم وصول الصنف بالرغم من موافقة المشتريات
+                {isBranchOrder
+                  ? 'ترفع الشكوى مباشرة للمالك وإدارة المشتريات مع تفاصيل الأصناف وردود الطرفين'
+                  : 'تأخير الرد أو عدم وصول الصنف بالرغم من موافقة المشتريات'}
               </p>
             </div>
           </div>
@@ -274,14 +277,34 @@ export default function OrderComplaintModal({
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '12.5px' }}>
-                <div style={{ color: '#475569' }}>
-                  <User size={13} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '4px' }} />
-                  العميل: <strong style={{ color: '#1e293b' }}>{order?.customer_name || order?.customerName || 'عميل نقدي'}</strong>
-                </div>
-                <div style={{ color: '#475569' }}>
-                  <Phone size={13} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '4px' }} />
-                  الهاتف: <strong style={{ color: '#0284c7', direction: 'ltr', display: 'inline-block' }}>{order?.customer_phone || order?.customerPhone || '—'}</strong>
-                </div>
+                {isBranchOrder ? (
+                  <>
+                    <div style={{ color: '#475569' }}>
+                      <Building2 size={13} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '4px' }} />
+                      نوع الطلب: <strong style={{ color: '#0369a1' }}>طلب رصيد للفرع 📦</strong>
+                    </div>
+                    <div style={{ color: '#475569' }}>
+                      <User size={13} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '4px' }} />
+                      مرسل الطلب: <strong style={{ color: '#1e293b' }}>{order?.order_receiver_name || order?.responsible_pharmacist || 'صيدلي الفرع'}</strong>
+                    </div>
+                    {order?.branch_request_reason && (
+                      <div style={{ gridColumn: '1 / -1', color: '#475569', background: '#e0f2fe', padding: '4px 8px', borderRadius: '6px' }}>
+                        📌 سبب طلب الفرع: <strong style={{ color: '#0369a1' }}>{order.branch_request_reason}</strong>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div style={{ color: '#475569' }}>
+                      <User size={13} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '4px' }} />
+                      العميل: <strong style={{ color: '#1e293b' }}>{order?.customer_name || order?.customerName || 'عميل نقدي'}</strong>
+                    </div>
+                    <div style={{ color: '#475569' }}>
+                      <Phone size={13} style={{ display: 'inline', verticalAlign: 'middle', marginLeft: '4px' }} />
+                      الهاتف: <strong style={{ color: '#0284c7', direction: 'ltr', display: 'inline-block' }}>{order?.customer_phone || order?.customerPhone || '—'}</strong>
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* اختيار وتحديد الصنف المعني بالشكوى (دعم التحديد المتعدد) */}
@@ -517,22 +540,86 @@ export default function OrderComplaintModal({
                       ❌ الصنف لم يتوفر بالرغم من موافقة المشتريات على توفيره
                     </strong>
                     <span style={{ fontSize: '11.5px', color: '#64748b' }}>
-                      سيتم إرسال تنبيه عاجل للمشتريات: "الصنف لم يتوفر بالرغم أنك وافقت على توفيره"
+                      سيتم إرسال تنبيه عاجل للمشتريات والمالك: "الصنف لم يتوفر بالرغم من تأكيد التوفير"
                     </span>
                   </div>
                 </label>
+
+                {isBranchOrder && (
+                  <>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        padding: '10px 14px',
+                        borderRadius: '8px',
+                        border: complaintType === 'wrong_quantity' ? '2px solid #dc2626' : '1px solid #cbd5e1',
+                        background: complaintType === 'wrong_quantity' ? '#fef2f2' : '#ffffff',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name="complaintType"
+                        value="wrong_quantity"
+                        checked={complaintType === 'wrong_quantity'}
+                        onChange={(e) => setComplaintType(e.target.value)}
+                      />
+                      <div>
+                        <strong style={{ fontSize: '13px', color: '#991b1b', display: 'block' }}>
+                          📦 نقص أو اختلاف في الكمية الموردة للفرع
+                        </strong>
+                        <span style={{ fontSize: '11.5px', color: '#64748b' }}>
+                          وصلت كمية أقل من المطلوب أو تم تخفيض الكمية دون توضيح كافٍ
+                        </span>
+                      </div>
+                    </label>
+
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        padding: '10px 14px',
+                        borderRadius: '8px',
+                        border: complaintType === 'urgent_branch_need' ? '2px solid #dc2626' : '1px solid #cbd5e1',
+                        background: complaintType === 'urgent_branch_need' ? '#fef2f2' : '#ffffff',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name="complaintType"
+                        value="urgent_branch_need"
+                        checked={complaintType === 'urgent_branch_need'}
+                        onChange={(e) => setComplaintType(e.target.value)}
+                      />
+                      <div>
+                        <strong style={{ fontSize: '13px', color: '#991b1b', display: 'block' }}>
+                          🚨 احتياج عاجل وحرج لرفوف الفرع وتأخر التنفيذ
+                        </strong>
+                        <span style={{ fontSize: '11.5px', color: '#64748b' }}>
+                          تصعيد فوري للمالك وإدارة المشتريات لتأمين الرصيد الحرج بالفرع
+                        </span>
+                      </div>
+                    </label>
+                  </>
+                )}
               </div>
             </div>
 
             {/* تفاصيل الملاحظة */}
             <div className="outstock-form-group">
               <label style={{ fontSize: '13px', fontWeight: '800', color: '#1e293b', marginBottom: '6px', display: 'block' }}>
-                تفاصيل الشكوى والملاحظات للمالك * :
+                تفاصيل الشكوى والملاحظات للمالك والمشتريات * :
               </label>
               <textarea
                 required
                 rows={3}
-                placeholder="اكتب تفاصيل التأخير أو تواصلك مع المشتريات أو رغبة العميل المستعجلة..."
+                placeholder={isBranchOrder
+                  ? 'اكتب تفاصيل شكوى طلب الفرع (مثال: تأخر التوريد منذ أمس رغم نفاد الرصيد، أو نقص الكمية المستلمة)...'
+                  : 'اكتب تفاصيل التأخير أو تواصلك مع المشتريات أو رغبة العميل المستعجلة...'}
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 className="outstock-form-textarea"

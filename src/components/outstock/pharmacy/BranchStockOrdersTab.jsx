@@ -25,6 +25,7 @@ import {
   ensureValidOutstockToken
 } from '../../../utils/outstockApiClient';
 import NewBranchStockOrderModal from './NewBranchStockOrderModal';
+import OrderComplaintModal from './OrderComplaintModal';
 import EmployeeCodeAuthModal from '../common/EmployeeCodeAuthModal';
 
 /**
@@ -33,7 +34,7 @@ import EmployeeCodeAuthModal from '../common/EmployeeCodeAuthModal';
  * - عرض وتتبع طلبات بضاعة الفرع المرسلة للمشتريات
  * - فلتر افتراضي: "بانتظار رد المشتريات" أو "تم توفيرها بالمشتريات" عند التوافر
  * - فلاتر أخرى: تم إرسالها، تم توفيرها، غير متوفرة، الكل
- * - إشعار وتحديث لحظي عند رد المشتريات وتأكيد استلام البضاعة
+ * - إشعار وتحديث لحظي عند رد المشتريات وتأكيد استلام البضاعة ورفع الشكاوى للمالك والمشتريات
  */
 export default function BranchStockOrdersTab({
   branchId,
@@ -47,6 +48,7 @@ export default function BranchStockOrdersTab({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('pending_procurement');
   const [isNewOrderModalOpen, setIsNewOrderModalOpen] = useState(false);
+  const [complaintOrderTarget, setComplaintOrderTarget] = useState(null);
   const [isReceiverAuthOpen, setIsReceiverAuthOpen] = useState(false);
   const [authenticatedReceiver, setAuthenticatedReceiver] = useState(null);
   const [receivingOrderId, setReceivingOrderId] = useState(null);
@@ -114,12 +116,16 @@ export default function BranchStockOrdersTab({
     window.addEventListener('outstock:branch_order_replied', handleSyncEvent);
     window.addEventListener('outstock:item_status_updated', handleSyncEvent);
     window.addEventListener('outstock:items_status_updated', handleSyncEvent);
+    window.addEventListener('outstock:complaint_updated', handleSyncEvent);
+    window.addEventListener('outstock:owner_replied_complaint', handleSyncEvent);
 
     return () => {
       window.removeEventListener('outstock:order_created', handleSyncEvent);
       window.removeEventListener('outstock:branch_order_replied', handleSyncEvent);
       window.removeEventListener('outstock:item_status_updated', handleSyncEvent);
       window.removeEventListener('outstock:items_status_updated', handleSyncEvent);
+      window.removeEventListener('outstock:complaint_updated', handleSyncEvent);
+      window.removeEventListener('outstock:owner_replied_complaint', handleSyncEvent);
     };
   }, [branchId, showToast]);
 
@@ -172,7 +178,7 @@ export default function BranchStockOrdersTab({
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       result = result.filter((o) => {
-        const matchId = String(o.id || '').includes(q);
+        const matchId = String(o.order_number || o.orderNumber || o.id || '').toLowerCase().includes(q);
         const matchCode = String(o.barcode || o.barcode_data || '').toLowerCase().includes(q);
         const matchReason = String(o.branch_request_reason || '').toLowerCase().includes(q);
         const matchPharmacist = String(o.order_receiver_name || o.orderReceiverName || '').toLowerCase().includes(q);
@@ -471,9 +477,9 @@ export default function BranchStockOrdersTab({
         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           {filteredOrders.map((order) => {
             const items = order.items || [];
-            const hasPending = items.some((it) => !it.status || it.status === 'pending');
-            const hasAvailable = items.some((it) => it.status === 'available');
-            const hasUnavailable = items.some((it) => it.status === 'unavailable');
+            const hasPending = items.some((it) => getItemStatus(it) === 'pending');
+            const hasAvailable = items.some((it) => getItemStatus(it) === 'available');
+            const hasUnavailable = items.some((it) => getItemStatus(it) === 'unavailable');
             const hasModified = items.some((it) => it.procurement_modified_qty || it.procurementModifiedQty);
 
             return (
@@ -513,8 +519,27 @@ export default function BranchStockOrdersTab({
                         fontFamily: 'monospace'
                       }}
                     >
-                      طلب فرع #{order.id}
+                      طلب فرع #{order.order_number || order.orderNumber || order.id}
                     </span>
+                    {(order.has_complaint || Number(order.complaints_count || 0) > 0) && (
+                      <span
+                        style={{
+                          background: '#fee2e2',
+                          color: '#b91c1c',
+                          border: '1px solid #fecaca',
+                          fontSize: '11px',
+                          fontWeight: '900',
+                          padding: '3px 9px',
+                          borderRadius: '8px',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px'
+                        }}
+                      >
+                        <AlertTriangle size={12} />
+                        شكوى مرفوعة ({order.complaints_count || 1})
+                      </span>
+                    )}
 
                     {order.branch_request_reason && (
                       <span
@@ -664,6 +689,30 @@ export default function BranchStockOrdersTab({
                         <span>{receivingOrderId === order.id ? 'جاري تأكيد الاستلام...' : 'تأكيد استلام البضاعة بالفرع 📦'}</span>
                       </button>
                     ) : null}
+
+                    {/* زر تصعيد شكوى بخصوص طلب الفرع إلى المالك وإدارة المشتريات */}
+                    <button
+                      type="button"
+                      onClick={() => setComplaintOrderTarget({ ...order, order_type: 'branch' })}
+                      className="outstock-btn"
+                      style={{
+                        background: order.has_complaint ? '#fef2f2' : '#fff1f2',
+                        color: '#be123c',
+                        border: '1.5px solid #fda4af',
+                        padding: '5px 12px',
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                        fontWeight: '900',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px'
+                      }}
+                      title="تصعيد شكوى بخصوص هذا الطلب إلى المالك وإدارة المشتريات"
+                    >
+                      <AlertTriangle size={13} />
+                      <span>{order.has_complaint ? 'تصعيد / شكوى إضافية 🚨' : 'رفع شكوى للمالك والمشتريات 🚨'}</span>
+                    </button>
                   </div>
                 </div>
 
@@ -883,6 +932,23 @@ export default function BranchStockOrdersTab({
               showToast('✅ تم إرسال طلب بضاعة الفرع إلى إدارة المشتريات بنجاح', 'success');
             }
           }}
+        />
+      )}
+
+      {/* نافذة تصعيد شكوى على طلب الفرع للمالك والمشتريات */}
+      {complaintOrderTarget && (
+        <OrderComplaintModal
+          order={complaintOrderTarget}
+          branch={branch}
+          currentPharmacist={currentPharmacist}
+          onClose={() => setComplaintOrderTarget(null)}
+          onSuccess={() => {
+            fetchBranchOrders();
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('outstock:refresh_notifications'));
+            }
+          }}
+          showToast={showToast}
         />
       )}
     </div>

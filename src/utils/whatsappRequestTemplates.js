@@ -493,7 +493,7 @@ export function renderRequestWhatsAppPreview({
   const normKey = normalizeWhatsAppRequestTypeKey(req);
   const meta = REQUEST_TYPE_META_MAP[normKey] || { label: req.typeLabel || 'طلب إداري', icon: '📋' };
   const orgName = (orgSettings?.orgName || orgSettings?.pharmacyName || orgSettings?.name || 'مجموعة الصيدليات').trim();
-  const origin = systemOrigin || (typeof window !== 'undefined' ? window.location.origin : 'https://pharmacore.site');
+  const origin = systemOrigin || (typeof window !== 'undefined' ? window.location.origin : 'https://pharmasystem.net');
 
   const shortCode = req.shortCode || '1042';
   const branchMgrLine = req.branchApproved

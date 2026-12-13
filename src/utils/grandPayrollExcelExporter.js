@@ -429,11 +429,16 @@ function mergeUnifiedBranchSummary(bSummary, unifiedEntry) {
     nextDeficitDed +
     nextLateDed
   );
+  const nextMgmtAllow = unifiedEntry.managementAllowance ?? bSummary.managementAllowance ?? 0;
+  const nextTransAllow = unifiedEntry.transportAllowance ?? bSummary.transportAllowance ?? 0;
+  const nextExtraAllow = unifiedEntry.extraAllowance ?? bSummary.extraAllowance ?? 0;
+  const nextDailyAllow = unifiedEntry.dailyAllowanceTotal ?? bSummary.dailyAllowanceTotal ?? 0;
+  const nextTotalAllowances = unifiedEntry.totalAllowances ?? bSummary.totalAllowances ?? 0;
   const nextNet = round2(
     nextBaseEarnings +
     nextOtEarnings +
     (bSummary.totalBonus || 0) +
-    (bSummary.totalAllowances || 0) -
+    nextTotalAllowances -
     nextTotalDed
   );
 
@@ -448,6 +453,11 @@ function mergeUnifiedBranchSummary(bSummary, unifiedEntry) {
     dailyRate: unifiedEntry.dailyRate ?? bSummary.dailyRate,
     approvedOvertimeHours: nextOtHours,
     overtimeEarnings: nextOtEarnings,
+    managementAllowance: nextMgmtAllow,
+    transportAllowance: nextTransAllow,
+    extraAllowance: nextExtraAllow,
+    dailyAllowanceTotal: nextDailyAllow,
+    totalAllowances: nextTotalAllowances,
     absenceDaysCount: unifiedEntry.absenceDaysCount ?? bSummary.absenceDaysCount,
     absenceDeduction: nextAbsenceDed,
     unpaidLeaveDaysCount: unifiedEntry.unpaidLeaveDaysCount ?? bSummary.unpaidLeaveDaysCount,

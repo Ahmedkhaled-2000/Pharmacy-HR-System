@@ -19,6 +19,10 @@ import QRCode from 'qrcode';
 import { useUI } from '../../context/UIContext';
 import DailySummarySection from './DailySummarySection';
 import RequestsWhatsAppSection from './RequestsWhatsAppSection';
+import WhatsAppOutboxRecoverySection from './WhatsAppOutboxRecoverySection';
+import WhatsAppPairingBox from './WhatsAppPairingBox';
+import { requestSessionPairingCode, isWhatsAppPendingPairingStatus } from '../../utils/whatsappPairingClient';
+import { getSocket } from '../../utils/socketClient';
 
 const BIOMETRIC_TEMPLATE_DEFINITIONS = [
   { key: 'admin_check_in', label: '🟢 حضور (للإدارة العليا)', target: 'admin', action: 'check_in' },
@@ -164,14 +168,17 @@ export default function WhatsAppCenterModule({
   const [attachPdfPayslip, setAttachPdfPayslip] = useState(true);
 
   // حالة خادم الواتساب الحية
-  const [waStatus, setWaStatus] = useState('checking'); // 'checking' | 'CONNECTED' | 'CONNECTING' | 'QR_READY' | 'DISCONNECTED'
+  const [waStatus, setWaStatus] = useState('checking'); // 'checking' | 'CONNECTED' | 'CONNECTING' | 'QR_READY' | 'PAIRING_CODE_READY' | 'DISCONNECTED'
   const [waPhone, setWaPhone] = useState('');
   const [waLiveQr, setWaLiveQr] = useState('');
+  const [waPairingInfo, setWaPairingInfo] = useState({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
   const [waLastError, setWaLastError] = useState(null);
   const [isRestarting, setIsRestarting] = useState(false);
   const [isChangingNumber, setIsChangingNumber] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [sendProgressText, setSendProgressText] = useState('');
+  const [activeBatchProgress, setActiveBatchProgress] = useState(null);
+  const [isRetryingFailedBatch, setIsRetryingFailedBatch] = useState(false);
 
   // استكشاف ومعلومات الشبكة للأجهزة الأخرى
   const [networkInfo, setNetworkInfo] = useState(null);
@@ -220,7 +227,7 @@ export default function WhatsAppCenterModule({
 
     // 1. في بيئة المتصفح السحابية / VPS (أي HTTPS أو نطاق VPS):
     // استخدام نفس المنشأ عبر /whatsapp مباشرة لمنع Mixed Content وحظر المتصفح نهائياً
-    if (isHttps || hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname.includes('sslip.io') || hostname.includes('pharmacore.site')) {
+    if (isHttps || hostname === 'pharmasystem.net' || hostname.endsWith('.pharmasystem.net') || hostname.includes('169-58-214-20') || hostname.includes('sslip.io')) {
       return `${origin}/whatsapp`;
     }
 
@@ -254,7 +261,7 @@ export default function WhatsAppCenterModule({
       return configured.replace(/\/+$/, '');
     }
 
-    return 'https://169-58-214-20.sslip.io/whatsapp';
+    return 'https://pharmasystem.net/whatsapp';
   }, [deviceServerUrl, isDesktop, state?.orgSettings?.waServerUrl, state?.orgSettings?.waServerLanUrl, isPrivateLanIp]);
 
   // احتساب عنوان خادم الواتساب المقترح لربط الهواتف والموبايلات والأجهزة
@@ -263,11 +270,10 @@ export default function WhatsAppCenterModule({
       const { hostname, origin, protocol } = window.location;
       if (
         protocol === 'https:' ||
-        hostname === '169.58.214.20' ||
+        hostname === 'pharmasystem.net' ||
+        hostname.endsWith('.pharmasystem.net') ||
         hostname.includes('169-58-214-20') ||
-        hostname.includes('sslip.io') ||
-        hostname === 'pharmacore.site' ||
-        hostname.endsWith('.pharmacore.site')
+        hostname.includes('sslip.io')
       ) {
         return `${origin}/whatsapp`;
       }
@@ -283,13 +289,13 @@ export default function WhatsAppCenterModule({
     if (networkInfo?.suggestedLanUrl && !networkInfo.suggestedLanUrl.includes('172.20.10.3')) {
       return networkInfo.suggestedLanUrl.replace(/\/+$/, '');
     }
-    return 'https://169-58-214-20.sslip.io/whatsapp';
+    return 'https://pharmasystem.net/whatsapp';
   }, [networkInfo, state?.orgSettings?.waServerLanUrl, state?.orgSettings?.waServerUrl]);
 
   // هل الخادم الحالي هو سيرفر الـ VPS السحابي؟
   const isVpsServer = useMemo(() => {
     const url = primaryLanUrl || serverUrl || '';
-    return Boolean(url.includes('169.58.214.20') || url.includes('169-58-214-20') || url.includes('sslip.io') || url.includes('pharmacore.site') || url.includes('/whatsapp'));
+    return Boolean(url.includes('pharmasystem.net') || url.includes('169-58-214-20') || url.includes('sslip.io') || url.includes('/whatsapp'));
   }, [primaryLanUrl, serverUrl]);
 
   // هل خدمة الـ IP معلنة ومفعلة حالياً للهواتف والأجهزة الأخرى؟
@@ -315,7 +321,7 @@ export default function WhatsAppCenterModule({
   const handleSwitchToVpsServer = async () => {
     const vpsUrl = typeof window !== 'undefined' && window.location?.origin
       ? `${window.location.origin}/whatsapp`
-      : 'https://169-58-214-20.sslip.io/whatsapp';
+      : 'https://pharmasystem.net/whatsapp';
     try {
       localStorage.removeItem('PHARMACY_DEVICE_WA_URL');
       setDeviceServerUrl('');
@@ -327,7 +333,7 @@ export default function WhatsAppCenterModule({
   // إظهار باركود QR للهواتف لربط الموبايل بنقرة واحدة
   const handleOpenMobileQr = async () => {
     try {
-      const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://169-58-214-20.sslip.io';
+      const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://pharmasystem.net';
       const connectUrl = `${origin}?wa_url=${encodeURIComponent(primaryLanUrl)}`;
       const qr = await QRCode.toDataURL(connectUrl, { width: 280, margin: 2 });
       setMobileQrDataUrl(qr);
@@ -770,6 +776,19 @@ export default function WhatsAppCenterModule({
     }, 500);
   };
 
+  const applyStatusSnapshot = useCallback((data) => {
+    setWaStatus(data?.status || 'DISCONNECTED');
+    setWaPhone(data?.phone || '');
+    setWaLiveQr(data?.qrCodeDataUrl || '');
+    setWaPairingInfo({
+      pairingCode: data?.pairingCode || '',
+      pairingCodeFormatted: data?.pairingCodeFormatted || '',
+      pairingPhone: data?.pairingPhone || '',
+      pairingExpiresAt: data?.pairingExpiresAt || null
+    });
+    setWaLastError(data?.lastError || null);
+  }, []);
+
   // 3. فحص حالة الخادم الحقيقية
   const fetchWaStatus = useCallback(async (silent = false, overrideUrl = null) => {
     let activeUrl = (overrideUrl || serverUrl || '').trim();
@@ -789,10 +808,7 @@ export default function WhatsAppCenterModule({
       });
       if (res.ok) {
         const data = await res.json();
-        setWaStatus(data.status || 'DISCONNECTED');
-        setWaPhone(data.phone || '');
-        setWaLiveQr(data.qrCodeDataUrl || '');
-        setWaLastError(data.lastError || null);
+        applyStatusSnapshot(data);
         statusFound = true;
         if (!silent && data.status === 'CONNECTED') {
           showToast?.(`🟢 خادم الواتساب (جلسة الـ HR) متصل ومقترن بنجاح (+${data.phone})`);
@@ -809,10 +825,7 @@ export default function WhatsAppCenterModule({
         });
         if (fallbackRes.ok) {
           const data = await fallbackRes.json();
-          setWaStatus(data.status || 'DISCONNECTED');
-          setWaPhone(data.phone || '');
-          setWaLiveQr(data.qrCodeDataUrl || '');
-          setWaLastError(data.lastError || null);
+          applyStatusSnapshot(data);
           statusFound = true;
         }
       } catch { }
@@ -823,9 +836,7 @@ export default function WhatsAppCenterModule({
       try {
         const desktopStatus = await window.desktopAPI.getWhatsAppServerStatus();
         if (desktopStatus && desktopStatus.status && desktopStatus.status !== 'DISCONNECTED') {
-          setWaStatus(desktopStatus.status);
-          setWaPhone(desktopStatus.phone || '');
-          setWaLiveQr(desktopStatus.qrCodeDataUrl || '');
+          applyStatusSnapshot(desktopStatus);
           statusFound = true;
         }
       } catch { }
@@ -925,9 +936,8 @@ export default function WhatsAppCenterModule({
       const { hostname, origin } = window.location;
       addCandidate(`${origin}/whatsapp`);
       addCandidate(`http://${hostname}:3100`);
-      if (hostname === '169.58.214.20' || hostname.includes('169-58-214-20') || hostname === 'pharmacore.site' || hostname.endsWith('.pharmacore.site')) {
-        addCandidate('https://169-58-214-20.sslip.io/whatsapp');
-        addCandidate('http://169.58.214.20:3100');
+      if (hostname === 'pharmasystem.net' || hostname.endsWith('.pharmasystem.net') || hostname.includes('169-58-214-20') || hostname.includes('sslip.io')) {
+        addCandidate('https://pharmasystem.net/whatsapp');
       }
     }
 
@@ -1149,12 +1159,26 @@ export default function WhatsAppCenterModule({
   // - عند الاتصال: فحص هادئ كل 10 ثوانٍ للتأكد من استمرار الجلسة
   useEffect(() => {
     fetchWaStatus(true);
-    const pollTime = waStatus === 'QR_READY' ? 2500 : 10000;
+    const pollTime = isWhatsAppPendingPairingStatus(waStatus) ? 2500 : 10000;
     const interval = setInterval(() => {
       fetchWaStatus(true);
     }, pollTime);
     return () => clearInterval(interval);
   }, [fetchWaStatus, waStatus]);
+
+  // طلب رمز اقتران برقم الهاتف لجلسة الإدارة الرئيسية (hr_main)
+  const handleRequestPhonePairing = useCallback(async (phone) => {
+    const res = await requestSessionPairingCode({
+      serverUrl,
+      sessionId: 'hr_main',
+      phone,
+      useDesktopIpc: isDesktop
+    });
+    if (res?.success) {
+      applyStatusSnapshot(res);
+    }
+    return res;
+  }, [serverUrl, isDesktop, applyStatusSnapshot]);
 
   // إعادة تشغيل خادم الواتساب
   const handleRestartServer = async () => {
@@ -1216,6 +1240,7 @@ export default function WhatsAppCenterModule({
       setWaStatus('CONNECTING');
       setWaPhone('');
       setWaLiveQr('');
+      setWaPairingInfo({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
     } catch (err) {
       console.warn('Force reset error:', err);
     }
@@ -1264,6 +1289,7 @@ export default function WhatsAppCenterModule({
       setWaStatus('DISCONNECTED');
       setWaPhone('');
       setWaLiveQr('');
+      setWaPairingInfo({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
       showToast?.('🔄 تم فك الارتباط بنجاح، جاري توليد وتجهيز رمز الـ QR الجديد...');
     } catch (err) {
       console.warn('Logout WhatsApp error:', err);
@@ -1281,9 +1307,7 @@ export default function WhatsAppCenterModule({
         });
         if (res.ok) {
           const data = await res.json();
-          setWaStatus(data.status || 'DISCONNECTED');
-          setWaPhone(data.phone || '');
-          setWaLiveQr(data.qrCodeDataUrl || '');
+          applyStatusSnapshot(data);
 
           if (data.status === 'QR_READY' && data.qrCodeDataUrl) {
             clearInterval(pollInterval);
@@ -1374,7 +1398,49 @@ export default function WhatsAppCenterModule({
     return null;
   };
 
-  // بدء عملية الإرسال
+  // الاشتراك في التحديث اللحظي لخط أنابيب إرسال كشوف الرواتب PDF عبر Socket.IO
+  useEffect(() => {
+    const socket = getSocket();
+    if (!socket) return;
+    const onBatchProgress = (payload) => {
+      if (!payload?.batchId) return;
+      setActiveBatchProgress((prev) => {
+        if (prev && prev.batchId && prev.batchId !== payload.batchId && prev.status === 'RUNNING') {
+          return prev;
+        }
+        return payload;
+      });
+    };
+    socket.on('payroll_wa:batch_progress', onBatchProgress);
+    return () => {
+      socket.off('payroll_wa:batch_progress', onBatchProgress);
+    };
+  }, []);
+
+  const handleRetryFailedPayrollBatch = async () => {
+    if (!activeBatchProgress?.batchId) return;
+    setIsRetryingFailedBatch(true);
+    try {
+      const resp = await fetch(`/api/payroll/whatsapp-dispatch/${activeBatchProgress.batchId}/retry-failed`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${localStorage.getItem('app_auth_token') || ''}`,
+          'X-App-Role': localStorage.getItem('app_auth_role') || 'owner'
+        }
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.success && data.batchId) {
+        showToast?.(`🔄 بدأت إعادة إرسال ${data.totalCount} رسالة فاشلة بالمحرك السريع!`);
+      } else {
+        showToast?.(`⚠️ تعذر إعادة الإرسال: ${data.error || 'خطأ في الخادم'}`);
+      }
+    } finally {
+      setIsRetryingFailedBatch(false);
+    }
+  };
+
+  // بدء عملية الإرسال (خط أنابيب الخادم السريع مع Fallback تلقائي لوضع سطح المكتب المحلي)
   const handleSendBroadcast = async (e) => {
     e.preventDefault();
 
@@ -1398,18 +1464,18 @@ export default function WhatsAppCenterModule({
     }
 
     setIsSending(true);
-    setSendProgressText(`جاري تحضير وتجهيز ملفات ورسائل ${validRecipients.length} موظف...`);
+    setSendProgressText(`جاري تجهيز بيانات ${validRecipients.length} موظف للإرسال السريع...`);
 
     try {
-      const messagesPayload = [];
+      const shouldAttachPdf = Boolean(attachPdfPayslip && selectedTemplate?.supportsPdf);
+      const isPromotion = selectedTemplate?.category === 'promotions';
+      const stateVer = state?.version || state?.updatedAt || '1';
 
-      for (let i = 0; i < validRecipients.length; i++) {
-        const emp = validRecipients[i];
+      const preparedItems = validRecipients.map((emp) => {
         const branchObj = branches.find(b => b.id === emp.branchId);
         const summary = getEmpSummaryData(emp.id);
 
         const inc = emp?.lastIncrease || (emp?.salaryIncreases && emp.salaryIncreases[emp.salaryIncreases.length - 1]) || {};
-        const isPromotion = selectedTemplate?.category === 'promotions';
         const promoData = {
           type: inc.type || 'annual',
           typeLabel: inc.type === 'exceptional' ? 'زيادة استثنائية لكفاءة وتميز' : 'زيادة سنوية دورية',
@@ -1422,7 +1488,6 @@ export default function WhatsAppCenterModule({
           includePdf: attachPdfPayslip
         };
 
-        // تخصيص نص الرسالة لكل موظف إذا كان قالباً، أو استخدام النص المكتوب
         let msgBody = editableMessage;
         if (selectedTemplate) {
           msgBody = populateWhatsAppTemplate(
@@ -1436,10 +1501,7 @@ export default function WhatsAppCenterModule({
           );
         }
 
-        // إنشاء ملف الـ PDF المشفر إذا كان خيار الـ PDF مفعل
-        let pdfBase64 = null;
         let pdfHtml = null;
-        const shouldAttachPdf = Boolean(attachPdfPayslip && selectedTemplate?.supportsPdf);
         if (shouldAttachPdf) {
           pdfHtml = isPromotion
             ? generateSalaryIncreaseCertificateHtml(emp, promoData, orgSettings, branchObj?.name)
@@ -1454,30 +1516,107 @@ export default function WhatsAppCenterModule({
                 printFitMode: 'single_page',
                 forHeadlessPdf: true
               });
-
-          setSendProgressText(`توليد مستند PDF معتمد (${i + 1}/${validRecipients.length}): ${getEmpDisplayName(emp)}...`);
-          pdfBase64 = await generateEmpPdfBase64(emp, summary, pdfHtml);
         }
 
-        // استخدام رقم الواتساب المخصص للموظف أو أول رقم صالح في قائمة الأرقام
         const empWaPhone = getEmpWhatsAppPhone(emp);
         const fileName = isPromotion
           ? `شهادة_زيادة_راتب_${getEmpDisplayName(emp).replace(/\s+/g, '_')}_${(emp.code || 'EMP')}.pdf`
           : `كشف_مرتب_${getEmpDisplayName(emp).replace(/\s+/g, '_')}_${activeMonth}.pdf`;
 
-        messagesPayload.push({
+        return {
+          emp,
+          summary,
+          empId: emp.id,
+          empName: getEmpDisplayName(emp),
           phone: empWaPhone,
           message: msgBody,
-          empName: getEmpDisplayName(emp),
-          pdfBase64,
-          // نرسل pdfHtml كاحتياطي فقط إذا فشل التوليد المسبق لتقليل حجم الحمولة بنسبة 50%
-          pdfHtml: pdfBase64 ? null : pdfHtml,
+          pdfHtml,
           requirePdf: shouldAttachPdf,
-          fileName
+          fileName,
+          cacheKey: `${isPromotion ? 'promo' : 'payslip'}_${activeMonth}_${emp.id}_v${stateVer}`
+        };
+      });
+
+      // 1. المسار الفائق السرعة عبر الخادم (Warm Chromium Pool + Redis Cache + Pipelined Lookahead + Live Socket Tracker)
+      let pipelineDispatched = false;
+      const canUseBackendPipeline = !isDesktop || isVpsServer;
+      if (canUseBackendPipeline) {
+        try {
+          setSendProgressText(`جاري تمرير ${preparedItems.length} كشفاً لمحرك الخادم المتوازي...`);
+          const pipelineResp = await fetch('/api/payroll/whatsapp-dispatch', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${localStorage.getItem('app_auth_token') || ''}`,
+              'X-App-Role': localStorage.getItem('app_auth_role') || 'owner'
+            },
+            body: JSON.stringify({
+              sessionId: 'hr_main',
+              cycleMonth: activeMonth,
+              templateId: selectedTemplateId,
+              items: preparedItems.map(({ emp, summary, ...rest }) => rest)
+            })
+          });
+
+          if (pipelineResp.ok) {
+            const pData = await pipelineResp.json().catch(() => ({}));
+            if (pData?.success && pData.batchId) {
+              pipelineDispatched = true;
+              setActiveBatchProgress({
+                batchId: pData.batchId,
+                sessionId: 'hr_main',
+                cycleMonth: activeMonth,
+                totalCount: pData.totalCount || preparedItems.length,
+                sentCount: 0,
+                failedCount: 0,
+                cacheHits: 0,
+                avgRenderMs: 0,
+                status: 'RUNNING',
+                items: preparedItems.map((it, idx) => ({
+                  index: idx,
+                  empId: it.empId,
+                  empName: it.empName,
+                  phone: it.phone,
+                  status: 'QUEUED'
+                }))
+              });
+              showToast?.(`⚡ بدأت معالجة وإرسال ${pData.totalCount || preparedItems.length} رسالة بالمحرك السريع (توليد متوازٍ + كاش ذكي)!`);
+            }
+          } else if (pipelineResp.status === 503) {
+            const errJson = await pipelineResp.json().catch(() => ({}));
+            showToast?.(`⚠️ ${errJson.error || 'خادم الواتساب غير متصل'}`);
+            return;
+          }
+        } catch (pipeErr) {
+          console.warn('[Payroll Pipeline Fallback]:', pipeErr.message);
+        }
+      }
+
+      if (pipelineDispatched) {
+        return;
+      }
+
+      // 2. Fallback للمحرك المحلي (Electron Offline أو اتصال مباشر بالبوابة 3100)
+      const messagesPayload = [];
+      for (let i = 0; i < preparedItems.length; i++) {
+        const it = preparedItems[i];
+        let pdfBase64 = null;
+        if (it.requirePdf && it.pdfHtml && typeof window !== 'undefined' && window.desktopAPI?.generatePdfBase64) {
+          setSendProgressText(`توليد مستند PDF (${i + 1}/${preparedItems.length}): ${it.empName}...`);
+          pdfBase64 = await generateEmpPdfBase64(it.emp, it.summary, it.pdfHtml);
+        }
+        messagesPayload.push({
+          empId: it.empId,
+          phone: it.phone,
+          message: it.message,
+          empName: it.empName,
+          pdfBase64,
+          pdfHtml: pdfBase64 ? null : it.pdfHtml,
+          requirePdf: it.requirePdf,
+          fileName: it.fileName
         });
       }
 
-      // تقسيم الإرسال إلى دفعات آمنة (15 موظفاً لكل دفعة) لتفادي تجاوز حد حجم الطلب في الخادم أو Nginx
       const BATCH_SIZE = 15;
       let totalAccepted = 0;
       for (let start = 0; start < messagesPayload.length; start += BATCH_SIZE) {
@@ -1499,11 +1638,7 @@ export default function WhatsAppCenterModule({
       }
 
       if (totalAccepted > 0) {
-        const preGeneratedCount = messagesPayload.filter(m => Boolean(m.pdfBase64)).length;
-        const pdfInfo = (attachPdfPayslip && selectedTemplate?.supportsPdf)
-          ? ` (تم تجهيز PDF مسبقاً لـ ${preGeneratedCount}/${totalAccepted})`
-          : '';
-        showToast?.(`🚀 بدأ إرسال ${totalAccepted} رسالة بنجاح عبر الواتساب${pdfInfo}!`);
+        showToast?.(`🚀 بدأ إرسال ${totalAccepted} رسالة بنجاح عبر الواتساب (توليد متدفق على البوابة)!`);
       }
     } catch (err) {
       console.error('Send broadcast error:', err);
@@ -2060,7 +2195,7 @@ export default function WhatsAppCenterModule({
       <div style={{
         background: waStatus === 'CONNECTED'
           ? 'linear-gradient(135deg, #059669 0%, #10b981 100%)'
-          : (waStatus === 'QR_READY' || waStatus === 'CONNECTING' || waStatus === 'checking')
+          : (isWhatsAppPendingPairingStatus(waStatus) || waStatus === 'CONNECTING' || waStatus === 'checking')
             ? 'linear-gradient(135deg, #d97706 0%, #f59e0b 100%)'
             : 'linear-gradient(135deg, #dc2626 0%, #ef4444 100%)',
         color: '#fff',
@@ -2078,14 +2213,16 @@ export default function WhatsAppCenterModule({
           <h4 style={{ margin: '0 0 4px 0', fontSize: '15.5px', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '8px' }}>
             {waStatus === 'CONNECTED' && `🟢 خادم الواتساب: متصل ومقترن بنجاح ${waPhone ? `(+${waPhone})` : ''}`}
             {waStatus === 'CONNECTING' && `🟡 خادم الواتساب: جاري استعادة الاتصال والاقتران تلقائياً... ${waPhone ? `(+${waPhone})` : ''}`}
-            {waStatus === 'QR_READY' && '🟡 خادم الواتساب: بانتظار مسح رمز QR للاقتران بالهاتف'}
+            {waStatus === 'QR_READY' && '🟡 خادم الواتساب: بانتظار مسح رمز QR أو الربط برقم الهاتف'}
+            {waStatus === 'PAIRING_CODE_READY' && `🔑 خادم الواتساب: بانتظار إدخال رمز الأمان على الهاتف ${waPairingInfo?.pairingPhone ? `(+${waPairingInfo.pairingPhone})` : ''}`}
             {waStatus === 'DISCONNECTED' && '🔴 خادم الواتساب: غير متصل أو قيد الإطلاق'}
             {waStatus === 'checking' && '⏳ جاري فحص حالة اتصال الخادم...'}
           </h4>
           <span style={{ fontSize: '12.5px', opacity: 0.95, fontWeight: 500 }}>
             {waStatus === 'CONNECTED' && 'الخادم يعمل بالخلفية 24/7 ومستعد لإرسال مفردات المرتبات وملفات الـ PDF فوراً وبأمان تام.'}
             {waStatus === 'CONNECTING' && 'البوابة السحابية تعمل وجاري ربط الجلسة مع خوادم واتساب ويب تلقائياً دون الحاجة لإعادة المسح.'}
-            {waStatus === 'QR_READY' && 'امسح رمز الـ QR الظاهر بالأسفل من واتساب الهاتف لمرة واحدة فقط لربط الجهازين.'}
+            {waStatus === 'QR_READY' && 'امسح رمز الـ QR الظاهر بالأسفل أو اختر "الربط برقم الهاتف" للحصول على رمز أمان من 8 خانات.'}
+            {waStatus === 'PAIRING_CODE_READY' && 'أدخل رمز الأمان الظاهر بالأسفل داخل تطبيق واتساب على هاتفك (الأجهزة المرتبطة ➔ الربط برقم الهاتف).'}
             {waStatus === 'DISCONNECTED' && 'اضغط على زر "إعادة تشغيل الخادم" لتشغيله في الخلفية وحل أي تعليق تلقائياً.'}
             {waStatus === 'checking' && 'يتم التحقق من استجابة المقبس الخلفي للواتساب...'}
           </span>
@@ -2189,37 +2326,22 @@ export default function WhatsAppCenterModule({
         </div>
       </div>
 
-      {/* ── بطاقة اقتران QR عند الحاجة ─────────────────────────────────────── */}
-      {waStatus === 'QR_READY' && waLiveQr && (
-        <div style={{
-          background: '#ffffff',
-          border: '2px dashed #f59e0b',
-          borderRadius: '16px',
-          padding: '22px',
-          marginBottom: '22px',
-          textAlign: 'center',
-          boxShadow: '0 6px 20px rgba(245, 158, 11, 0.12)'
-        }}>
-          <h3 style={{ margin: '0 0 6px 0', color: '#b45309', fontSize: '17px', fontWeight: 800 }}>
-            📱 امسح رمز الـ QR لربط هاتف الواتساب بالمنظومة
-          </h3>
-          <p style={{ color: '#64748b', fontSize: '13px', margin: '0 0 14px 0' }}>
-            افتح WhatsApp ➔ الأجهزة المرتبطة (Linked Devices) ➔ ربط جهاز ووجّه الكاميرا:
-          </p>
-          <div style={{ display: 'inline-block', background: '#fff', padding: '10px', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
-            <img src={waLiveQr} alt="WhatsApp QR Code" style={{ width: '220px', height: '220px', display: 'block' }} />
-          </div>
-          <div style={{ marginTop: '12px' }}>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              style={{ fontSize: '12px', padding: '5px 14px' }}
-              onClick={() => handleRestartServer()}
-            >
-              🔄 تجديد رمز الـ QR
-            </button>
-          </div>
-        </div>
+      {/* ── بطاقة الاقتران الموحدة (QR Code أو رقم الهاتف) عند الحاجة ────────── */}
+      {((waStatus === 'QR_READY' && waLiveQr) || waStatus === 'PAIRING_CODE_READY' || Boolean(waPairingInfo?.pairingCode)) && (
+        <WhatsAppPairingBox
+          status={waStatus}
+          qrCodeDataUrl={waLiveQr}
+          pairingCode={waPairingInfo.pairingCode}
+          pairingCodeFormatted={waPairingInfo.pairingCodeFormatted}
+          pairingPhone={waPairingInfo.pairingPhone}
+          pairingExpiresAt={waPairingInfo.pairingExpiresAt}
+          onRequestPairingCode={handleRequestPhonePairing}
+          onRefreshQr={handleRestartServer}
+          isActionLoading={isRestarting}
+          title="امسح رمز الـ QR أو اربط برقم الهاتف"
+          theme="amber"
+          showToast={showToast}
+        />
       )}
 
       {/* ── شريط التبويبات الرئيسي الموحد لمركز مراسلات الواتساب الذكي ── */}
@@ -2284,6 +2406,13 @@ export default function WhatsAppCenterModule({
             badge: state?.orgSettings?.dailySummaryConfig?.enabled !== false
               ? `مجدول ${state?.orgSettings?.dailySummaryConfig?.dispatchTime || '03:00'}`
               : 'معطل'
+          },
+          {
+            id: 'outboxRecovery',
+            label: 'صندوق الفاشلة والطوارئ',
+            icon: RotateCcw,
+            badge: 'حارس 24/7',
+            highlight: true
           }
         ].map((tab) => {
           const isActive = activeMainTab === tab.id;
@@ -2356,6 +2485,15 @@ export default function WhatsAppCenterModule({
           setState={setState}
           saveState={saveState}
           showToast={showToast}
+        />
+      )}
+
+      {/* ── تبويب: صندوق الرسائل الفاشلة وحارس الجلسات ── */}
+      {activeMainTab === 'outboxRecovery' && (
+        <WhatsAppOutboxRecoverySection
+          branches={branches}
+          showToast={showToast}
+          onOpenPairingTab={() => setActiveMainTab('payslips')}
         />
       )}
 
@@ -4195,6 +4333,85 @@ export default function WhatsAppCenterModule({
               </div>
             </form>
           </div>
+
+          {/* ── لوحة المتابعة الحية لإرسال كشوف الرواتب PDF (Live Dispatch Tracker) ── */}
+          {activeBatchProgress && (
+            <div style={{
+              background: 'var(--surface)',
+              border: '2px solid #10b981',
+              borderRadius: '16px',
+              padding: '16px 20px',
+              marginBottom: '20px',
+              boxShadow: '0 6px 20px rgba(16, 185, 129, 0.12)'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+                <div>
+                  <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: '#065f46' }}>
+                    📡 المتابعة الحية لإرسال كشوف المرتبات ({activeBatchProgress.status === 'RUNNING' ? 'جاري التنفيذ...' : 'اكتملت الدفعة'})
+                  </h4>
+                  <div style={{ fontSize: '12px', color: '#475569', marginTop: '3px' }}>
+                    تم الإرسال: <strong style={{ color: '#15803d' }}>{activeBatchProgress.sentCount}</strong> / {activeBatchProgress.totalCount}
+                    {activeBatchProgress.failedCount > 0 && (
+                      <> · فشل: <strong style={{ color: '#dc2626' }}>{activeBatchProgress.failedCount}</strong></>
+                    )}
+                    {activeBatchProgress.cacheHits > 0 && (
+                      <> · من الكاش الفوري: <strong>{activeBatchProgress.cacheHits}</strong></>
+                    )}
+                    {activeBatchProgress.avgRenderMs > 0 && (
+                      <> · متوسط توليد PDF: <strong>{activeBatchProgress.avgRenderMs}ms</strong></>
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  {activeBatchProgress.failedCount > 0 && activeBatchProgress.status !== 'RUNNING' && (
+                    <button
+                      type="button"
+                      disabled={isRetryingFailedBatch}
+                      onClick={handleRetryFailedPayrollBatch}
+                      style={{ padding: '6px 12px', borderRadius: '8px', border: 'none', background: '#dc2626', color: '#fff', fontWeight: 800, fontSize: '12px', cursor: 'pointer' }}
+                    >
+                      {isRetryingFailedBatch ? 'جاري الإعادة...' : '🔄 إعادة إرسال الفاشل'}
+                    </button>
+                  )}
+                  {activeBatchProgress.status !== 'RUNNING' && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveBatchProgress(null)}
+                      style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid var(--border)', background: 'transparent', fontSize: '12px', cursor: 'pointer' }}
+                    >
+                      إخفاء
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ height: '8px', background: '#e2e8f0', borderRadius: '99px', overflow: 'hidden', marginBottom: '12px' }}>
+                <div style={{
+                  height: '100%',
+                  width: `${Math.min(100, Math.round((((activeBatchProgress.sentCount || 0) + (activeBatchProgress.failedCount || 0)) / Math.max(1, activeBatchProgress.totalCount || 1)) * 100))}%`,
+                  background: activeBatchProgress.failedCount > 0 ? 'linear-gradient(90deg, #10b981, #f59e0b)' : 'linear-gradient(90deg, #059669, #10b981)',
+                  transition: 'width 0.3s ease'
+                }} />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: '8px', maxHeight: '200px', overflowY: 'auto' }}>
+                {(activeBatchProgress.items || []).map((it) => {
+                  const st = it.status;
+                  const bg = st === 'SENT' ? '#f0fdf4' : (st === 'FAILED' || st === 'FAILED_PDF_RENDER') ? '#fef2f2' : (st === 'SENDING' || st === 'RENDERING_PDF') ? '#eff6ff' : '#f8fafc';
+                  const clr = st === 'SENT' ? '#15803d' : (st === 'FAILED' || st === 'FAILED_PDF_RENDER') ? '#dc2626' : (st === 'SENDING' || st === 'RENDERING_PDF') ? '#1d4ed8' : '#64748b';
+                  const lbl = st === 'SENT' ? '✅ تم التسليم' : st === 'SENDING' ? '📤 جاري الإرسال' : st === 'RENDERING_PDF' ? '⚡ توليد PDF' : (st === 'FAILED' || st === 'FAILED_PDF_RENDER') ? `❌ ${it.error || 'فشل'}` : '⏳ بالانتظار';
+                  return (
+                    <div key={`${it.index}_${it.phone}`} style={{ padding: '7px 10px', borderRadius: '8px', background: bg, border: `1px solid ${clr}33`, fontSize: '11.5px' }}>
+                      <div style={{ fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{it.empName}</div>
+                      <div style={{ color: clr, fontWeight: 700, marginTop: '2px' }}>
+                        {lbl}{typeof it.renderMs === 'number' ? ` (${it.renderMs}ms${it.cacheHit ? ' كاش' : ''})` : ''}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* ── جدول الموظفين المستهدفين وحالة أرقام الهواتف ─────────────────────── */}
           <h4 style={{ margin: '0 0 12px 0', fontSize: '16px', fontWeight: 800 }}>

@@ -802,11 +802,20 @@ export async function smartLoadState(options = {}) {
       
       if (remoteData && !remoteData.notModified) {
         try {
+          const activeRemoteRosterIds = new Set(
+            (Array.isArray(remoteData.rosters) ? remoteData.rosters : [])
+              .filter((r) => r && r.id && (r.status === 'approved' || r.adminApproved === true))
+              .map((r) => String(r.id).trim().toLowerCase())
+          );
           const rawLocalDeleted = typeof localStorage !== 'undefined' ? localStorage.getItem('app_deleted_ids_snapshot') : null;
           if (rawLocalDeleted) {
             const snapArr = JSON.parse(rawLocalDeleted);
             if (Array.isArray(snapArr) && snapArr.length > 0) {
-              remoteData._deletedIds = Array.from(new Set([...(remoteData._deletedIds || []), ...snapArr])).slice(-25000);
+              const filteredSnap = snapArr.filter((id) => !activeRemoteRosterIds.has(String(id).trim().toLowerCase()));
+              if (filteredSnap.length !== snapArr.length && typeof localStorage !== 'undefined') {
+                localStorage.setItem('app_deleted_ids_snapshot', JSON.stringify(filteredSnap.slice(-25000)));
+              }
+              remoteData._deletedIds = Array.from(new Set([...(remoteData._deletedIds || []), ...filteredSnap])).slice(-25000);
             }
           }
         } catch {}

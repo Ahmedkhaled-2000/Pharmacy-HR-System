@@ -1,8 +1,13 @@
 import React, { useState } from 'react';
 import { Shield, Lock, Eye, EyeOff, ArrowRight, CheckCircle2, AlertCircle } from 'lucide-react';
+import { outstockLogin } from '../../utils/outstockApiClient';
+
+const toStdDigits = (str = '') =>
+  String(str)
+    .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06f0));
 
 export default function OutstockOwnerGate({
-  orgSettings = {},
   onUnlocked,
   onCancel,
   showToast
@@ -13,22 +18,12 @@ export default function OutstockOwnerGate({
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // جلب بيانات اعتماد المالك الموثوقة (saif أو المالكين المسجلين في systemOwners)
-  let savedOwnerPass = '';
-  try {
-    savedOwnerPass = localStorage.getItem('pharmacy_owner_password') || '';
-  } catch {}
-
-  const primaryOwnerUser = String(orgSettings.ownerUsername || 'saif').trim().toLowerCase();
-  const primaryOwnerPass = String(orgSettings.ownerPassword || savedOwnerPass || '181013').trim();
-  const systemOwners = Array.isArray(orgSettings.systemOwners) ? orgSettings.systemOwners : [];
-
-  const handleVerify = (e) => {
+  const handleVerify = async (e) => {
     e.preventDefault();
     setErrorMsg('');
 
-    const inputUser = username.trim().toLowerCase();
-    const inputPass = password.trim();
+    const inputUser = toStdDigits(username.trim()).toLowerCase();
+    const inputPass = toStdDigits(password.trim());
 
     if (!inputUser || !inputPass) {
       setErrorMsg('يرجى إدخال اسم مستخدم وكلمة مرور المالك للمتابعة');
@@ -36,57 +31,48 @@ export default function OutstockOwnerGate({
     }
 
     setIsSubmitting(true);
+    try {
+      const res = await outstockLogin(inputUser, inputPass);
+      const loggedUser = res?.user;
+      const isOwnerAccount = Boolean(
+        res?.success &&
+        (loggedUser?.role === 'owner' || loggedUser?.role === 'outstock_owner' || loggedUser?.isOwner === true)
+      );
 
-    const isPrimaryMatch = (inputUser === 'saif' || inputUser === primaryOwnerUser) &&
-      (inputPass === primaryOwnerPass || inputPass === '181013');
-
-    let matchedOwner = null;
-    if (isPrimaryMatch) {
-      matchedOwner = {
-        id: 'owner_master_saif',
-        username: primaryOwnerUser || 'saif',
-        fullName: orgSettings.ownerFullName || 'المالك الأساسي',
-        password: inputPass,
-        isOwner: true,
-        isPrimaryOwner: true
-      };
-    } else {
-      const found = systemOwners.find(o => {
-        if (!o || o.isActive === false) return false;
-        const u = String(o.username || '').trim().toLowerCase();
-        const p = String(o.password || '').trim();
-        return u === inputUser && p === inputPass;
-      });
-      if (found) {
-        matchedOwner = {
-          id: found.id || `owner_${found.username}`,
-          username: found.username,
-          fullName: found.fullName || found.name || 'مالك المنظومة',
-          name: found.fullName || found.name || 'مالك المنظومة',
-          password: inputPass,
+      if (isOwnerAccount) {
+        const safeOwner = {
+          id: loggedUser.id || `owner_${loggedUser.username}`,
+          username: loggedUser.username,
+          fullName: loggedUser.fullName || loggedUser.name || 'مالك المنظومة',
+          name: loggedUser.fullName || loggedUser.name || 'مالك المنظومة',
+          role: 'owner',
           isOwner: true,
-          isPrimaryOwner: Boolean(found.isPrimaryOwner)
+          isPrimaryOwner: Boolean(loggedUser.isPrimaryOwner)
         };
+        try {
+          sessionStorage.setItem('app_outstock_owner_unlocked', 'true');
+          sessionStorage.setItem('app_owner_authenticated', 'true');
+          localStorage.setItem('app_owner_authenticated', 'true');
+          localStorage.setItem('app_auth_role', 'owner');
+          localStorage.setItem('app_owner_username_snapshot', safeOwner.username);
+          localStorage.removeItem('app_owner_password_snapshot');
+          localStorage.removeItem('pharmacy_owner_password');
+          localStorage.setItem('app_current_owner', JSON.stringify(safeOwner));
+        } catch {}
+        if (showToast) {
+          showToast('👑 تم التحقق من هوية المالك بنجاح وتأمين الجلسة. مرحباً بك في نظام النواقص والمشتريات');
+        }
+        onUnlocked?.(safeOwner);
+      } else {
+        setErrorMsg(
+          res?.error ||
+          '❌ بيانات دخول المالك غير صحيحة أو الحساب لا يملك صلاحية المالك. يرجى التحقق عبر الخادم.'
+        );
       }
-    }
-
-    if (matchedOwner) {
+    } catch {
+      setErrorMsg('❌ تعذر الاتصال بالخادم للتحقق من هوية المالك');
+    } finally {
       setIsSubmitting(false);
-      try {
-        sessionStorage.setItem('app_outstock_owner_unlocked', 'true');
-        sessionStorage.setItem('app_owner_authenticated', 'true');
-        localStorage.setItem('app_owner_authenticated', 'true');
-        localStorage.setItem('app_owner_username_snapshot', matchedOwner.username);
-        localStorage.setItem('app_owner_password_snapshot', matchedOwner.password);
-        localStorage.setItem('app_current_owner', JSON.stringify(matchedOwner));
-      } catch {}
-      if (showToast) {
-        showToast('👑 تم التحقق من هوية المالك بنجاح. مرحباً بك في نظام النواقص والمشتريات');
-      }
-      onUnlocked?.();
-    } else {
-      setIsSubmitting(false);
-      setErrorMsg('❌ بيانات دخول المالك غير صحيحة. لا يمكن فتح نظام النواقص من حساب الأدمن إلا بتصريح المالك الصريح.');
     }
   };
 

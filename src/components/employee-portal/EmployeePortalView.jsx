@@ -26,6 +26,7 @@ import { uploadBiometricAttendancePhoto, getAuthoritativeDriveConfig } from '../
 import { sendBiometricRegistrationRequestEmail, sendBiometricResetRequestEmail } from '../../utils/gmailService';
 import { computeLatenessFinancialAmount, isApprovedPermissionForDate, getEffectiveShiftHours, getShiftHoursMetrics } from '../../utils/latePenaltyEngine';
 import { getEmployeeDaySchedule, getResolvedEmployeeRoster } from '../../utils/rosterEngine';
+import { resolveEffectiveBranchHireDate } from '../../utils/wagePolicyHelper';
 import { buildUnifiedAttendanceTimeline } from '../../utils/workHoursEngine';
 import { printEmployeePayslipDirect } from '../../utils/printHelper';
 import { useLiveRealTime } from '../../hooks/useLiveRealTime';
@@ -2003,6 +2004,11 @@ export default function EmployeePortalView({
 
       // Dynamic day schedule taking into account shift swaps and off swaps
       const daySchedule = getEmployeeDaySchedule(emp.id, dateStr, state);
+      if (daySchedule?.isPreHire) continue;
+      if (daySchedule?.branchId) {
+        const schedBranchHire = resolveEffectiveBranchHireDate(emp, daySchedule.branchId);
+        if (schedBranchHire && dateStr < schedBranchHire) continue;
+      }
       if (!daySchedule || daySchedule.type === 'off' || daySchedule.isOff) continue; // rest day / swapped off
 
       // Check if there's a punch for this day

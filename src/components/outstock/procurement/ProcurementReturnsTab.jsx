@@ -28,11 +28,14 @@ import {
   outstockSaveSettings
 } from '../../../utils/outstockApiClient';
 import { printReturnReceipt } from '../../../utils/printReturnReceipt';
+import { ORDER_TYPE_FILTER_PILLS, getOutstockOrderTypeMeta } from '../../../utils/outstockOrderTypeHelper';
 
-export default function ProcurementReturnsTab({ showToast, categoryScope = null }) {
+export default function ProcurementReturnsTab({ showToast, categoryScope = null, userRole = 'procurement' }) {
   const [returns, setReturns] = useState([]);
+  const [serverCounts, setServerCounts] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [activeStatusFilter, setActiveStatusFilter] = useState('pending_procurement'); // 'all' | 'pending_procurement' | 'approved' | 'rejected'
+  const [orderTypeFilter, setOrderTypeFilter] = useState('all'); // 'all' | 'customer' | 'branch'
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedBranchId, setSelectedBranchId] = useState('all');
   const [branches, setBranches] = useState([]);
@@ -110,6 +113,9 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
       if (activeStatusFilter !== 'all') {
         params.status = activeStatusFilter;
       }
+      if (orderTypeFilter !== 'all') {
+        params.orderType = orderTypeFilter;
+      }
       if (searchQuery.trim()) {
         params.search = searchQuery.trim();
       }
@@ -120,6 +126,9 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
       const res = await outstockGetOrderReturns(params);
       if (res?.success && Array.isArray(res.returns)) {
         setReturns(res.returns);
+        if (res.counts) {
+          setServerCounts(res.counts);
+        }
       } else {
         setReturns([]);
       }
@@ -129,14 +138,34 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
     } finally {
       setIsLoading(false);
     }
-  }, [selectedBranchId, activeStatusFilter, searchQuery, categoryScope, showToast]);
+  }, [selectedBranchId, activeStatusFilter, orderTypeFilter, searchQuery, categoryScope, showToast]);
 
   useEffect(() => {
     fetchReturns();
   }, [fetchReturns]);
 
-  // إحصائيات سريعة
+  useEffect(() => {
+    const onLiveReturn = () => fetchReturns();
+    window.addEventListener('outstock:order_return_created', onLiveReturn);
+    window.addEventListener('outstock:order_return_updated', onLiveReturn);
+    return () => {
+      window.removeEventListener('outstock:order_return_created', onLiveReturn);
+      window.removeEventListener('outstock:order_return_updated', onLiveReturn);
+    };
+  }, [fetchReturns]);
+
+  // إحصائيات سريعة (من عدادات الخادم الشاملة لكل الحالات مع fallback محلي)
   const stats = useMemo(() => {
+    if (serverCounts) {
+      return {
+        total: parseInt(serverCounts.total || 0, 10),
+        pending: parseInt(serverCounts.pending_procurement || 0, 10),
+        approved: parseInt(serverCounts.approved || 0, 10),
+        rejected: parseInt(serverCounts.rejected || 0, 10),
+        totalRefundSum: parseFloat(serverCounts.total_refund_sum || 0)
+      };
+    }
+
     let pending = 0;
     let approved = 0;
     let rejected = 0;
@@ -158,7 +187,7 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
       rejected,
       totalRefundSum
     };
-  }, [returns]);
+  }, [returns, serverCounts]);
 
   // تصفية المرتجعات محلياً عند البحث
   const filteredReturns = useMemo(() => {
@@ -284,7 +313,7 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
             </div>
             <div>
               <h2 style={{ margin: 0, fontSize: '20px', fontWeight: '900', color: '#f8fafc' }}>
-                إدارة مرتجعات العملاء من الفروع ↩️
+                {userRole === 'owner' ? '👑 متابعة واعتماد مرتجعات الفروع (الإدارة العليا) ↩️' : 'إدارة مرتجعات العملاء من الفروع ↩️'}
               </h2>
               <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#94a3b8' }}>
                 مراجعة واعتماد أو رفض طلبات المرتجعات، تسوية عهدة الفروع، وتحويل العربون تلقائياً لمحفظة العميل
@@ -293,14 +322,15 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
           </div>
         </div>
 
-        {/* بطاقات الإحصائيات السريعة وضبط المهلة */}
+        {/* بطاقات الإحصائيات السريعة وضبط المهلة (للمالك ومدير المشتريات) */}
         <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            onClick={() => {
-              setEditReturnDays(allowedReturnDays);
-              setIsReturnSettingsOpen(true);
-            }}
+          {(userRole === 'owner' || userRole === 'procurement_manager' || userRole === 'procurement') && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditReturnDays(allowedReturnDays);
+                setIsReturnSettingsOpen(true);
+              }}
             style={{
               background: 'rgba(236, 72, 153, 0.25)',
               border: '1.5px solid rgba(244, 114, 182, 0.6)',
@@ -320,6 +350,7 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
             <div style={{ fontSize: '11px', color: '#fbcfe8', fontWeight: 'bold' }}>⚙️ مهلة المرتجع</div>
             <div style={{ fontSize: '16px', fontWeight: '900', color: '#ffffff' }}>{allowedReturnDays} يوم</div>
           </button>
+          )}
 
           <div
             style={{
@@ -425,6 +456,18 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
 
         {/* فلاتر البحث والفرع والتحديث */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1', justifyContent: 'flex-end' }}>
+          {/* فلتر نوع الطلب (عميل / عجز فرع) */}
+          <select
+            className="outstock-form-select"
+            value={orderTypeFilter}
+            onChange={(e) => setOrderTypeFilter(e.target.value)}
+            style={{ width: 'auto', minWidth: '165px', padding: '7px 10px', fontSize: '12.5px' }}
+          >
+            {ORDER_TYPE_FILTER_PILLS.map((ot) => (
+              <option key={ot.id} value={ot.id}>{ot.label}</option>
+            ))}
+          </select>
+
           {/* فلتر الفرع */}
           <select
             className="outstock-form-select"
@@ -462,6 +505,52 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
           </button>
         </div>
       </div>
+
+      {/* شريط الفصل التفصيلي لطلبات المرتجعات: عملاء مقابل عجز فرع */}
+      {serverCounts && (serverCounts.customer_orders !== undefined || serverCounts.branch_orders !== undefined) && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '10px' }}>
+          <button
+            type="button"
+            onClick={() => setOrderTypeFilter((p) => (p === 'customer' ? 'all' : 'customer'))}
+            style={{
+              textAlign: 'right',
+              padding: '9px 14px',
+              borderRadius: '10px',
+              border: `1.5px solid ${orderTypeFilter === 'customer' ? '#0284c7' : '#bae6fd'}`,
+              background: orderTypeFilter === 'customer' ? '#e0f2fe' : '#f0f9ff',
+              cursor: 'pointer',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}
+          >
+            <span style={{ fontSize: '12px', fontWeight: 800, color: '#0369a1' }}>👤 مرتجعات طلبات العملاء</span>
+            <span style={{ fontSize: '12px', fontWeight: 900, color: '#0c4a6e' }}>
+              {serverCounts.customer_orders || 0} طلب • {serverCounts.customer_items || 0} صنف
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setOrderTypeFilter((p) => (p === 'branch' ? 'all' : 'branch'))}
+            style={{
+              textAlign: 'right',
+              padding: '9px 14px',
+              borderRadius: '10px',
+              border: `1.5px solid ${orderTypeFilter === 'branch' ? '#d97706' : '#fde68a'}`,
+              background: orderTypeFilter === 'branch' ? '#fef3c7' : '#fffbeb',
+              cursor: 'pointer',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}
+          >
+            <span style={{ fontSize: '12px', fontWeight: 800, color: '#b45309' }}>📦 مرتجعات عجز الفروع</span>
+            <span style={{ fontSize: '12px', fontWeight: 900, color: '#92400e' }}>
+              {serverCounts.branch_orders || 0} طلب • {serverCounts.branch_items || 0} صنف
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* ── 3. قائمة كروت المرتجعات ── */}
       {isLoading ? (
@@ -526,6 +615,15 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
                     >
                       طلب رقم: #{ret.order_number}
                     </span>
+
+                    {(() => {
+                      const retOt = getOutstockOrderTypeMeta(ret.order_type);
+                      return (
+                        <span style={{ fontSize: '11px', fontWeight: 800, padding: '3px 9px', borderRadius: '99px', background: retOt.bg, color: retOt.darkText, border: `1px solid ${retOt.border}` }}>
+                          {retOt.badgeLabel}
+                        </span>
+                      );
+                    })()}
 
                     <span
                       style={{
@@ -864,8 +962,8 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
 
       {/* ── 5. نافذة اعتماد المرتجع التفاعلية (بديل window.confirm) ── */}
       {approvingReturn && (
-        <div className="outstock-modal-overlay">
-          <div className="outstock-modal-card" style={{ maxWidth: '520px', width: '92%' }}>
+        <div className="outstock-modal-overlay" onClick={() => !isSubmittingReply && setApprovingReturn(null)}>
+          <div className="outstock-modal-card modal-lg" style={{ maxWidth: '680px', width: '95%', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: '12px', marginBottom: '14px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <CheckCircle2 size={20} color="#16a34a" />
@@ -958,11 +1056,13 @@ export default function ProcurementReturnsTab({ showToast, categoryScope = null 
           }}
         >
           <div
-            className="outstock-modal-panel"
+            className="outstock-modal-panel modal-lg"
             style={{
               background: '#ffffff',
               borderRadius: '16px',
-              maxWidth: '460px',
+              maxWidth: '620px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
               width: '100%',
               padding: '24px',
               boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.2)',

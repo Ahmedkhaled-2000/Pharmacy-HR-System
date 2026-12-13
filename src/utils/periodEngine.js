@@ -7,6 +7,7 @@
 import { getRealDate, getRealTodayStr, getRealCairoParts } from './timeEngine.js';
 import { getEmployeeDaySchedule } from './rosterEngine.js';
 import { getEmployeeCurrentApprovedLeave } from './formatters.js';
+import { resolveEffectiveBranchHireDate } from './wagePolicyHelper.js';
 
 export const AR_MONTHS_NAMES = [
   'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
@@ -880,7 +881,9 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
   const todayPendingDays = [];
 
   const rawHireDate = employee.hireDate || employee.hiring_date || employee.contractStartDate;
-  const hireDate = rawHireDate ? String(rawHireDate).slice(0, 10) : '';
+  const hireDate = options.branchId
+    ? resolveEffectiveBranchHireDate(employee, options.branchId)
+    : (rawHireDate ? String(rawHireDate).slice(0, 10) : '');
   const resignationDate = employee.resignationDate || employee.terminationDate ? String(employee.resignationDate || employee.terminationDate).slice(0, 10) : '';
 
   const scheduleResolver = typeof options.getEmployeeDaySchedule === 'function'
@@ -893,16 +896,33 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
 
   // 5. فحص وبناء كل تاريخ في الدورة
   datesList.forEach((dateStr) => {
-    // حصانة ما قبل التعيين وما بعد انتهاء الخدمة
-    if (hireDate && dateStr < hireDate) return;
-    if (resignationDate && dateStr > resignationDate) return;
+    const dayShifts = shiftsByDate.get(dateStr);
+    const hasRecordedShifts = Boolean(dayShifts && dayShifts.length > 0);
+
+    // حصانة ما قبل التعيين وما بعد انتهاء الخدمة: عدم إخفاء أي وردية/بصمة مسجلة فعلياً أبداً
+    if (!hasRecordedShifts && hireDate && dateStr < hireDate) return;
+    if (!hasRecordedShifts && resignationDate && dateStr > resignationDate) return;
 
     const isFuture = dateStr > todayStr;
     const isToday = dateStr === todayStr;
     const isPast = dateStr < todayStr;
 
-    const dayShifts = shiftsByDate.get(dateStr);
-    const daySchedule = typeof scheduleResolver === 'function' ? scheduleResolver(employee.id, dateStr, state) : null;
+    const daySchedule = typeof scheduleResolver === 'function' ? scheduleResolver(employee.id, dateStr, state, options.branchId || null) : null;
+    const effSchedHire = daySchedule?.branchId
+      ? resolveEffectiveBranchHireDate(employee, daySchedule.branchId)
+      : hireDate;
+    const isGenuinePreHire = Boolean(
+      (effSchedHire && dateStr < effSchedHire) ||
+      (!effSchedHire && daySchedule?.isPreHire)
+    );
+    if (!hasRecordedShifts && isGenuinePreHire) {
+      if (options.branchId) return;
+      if (!hireDate || dateStr < hireDate) return;
+    }
+    if (!hasRecordedShifts && !options.branchId && daySchedule?.branchId) {
+      const schedHire = resolveEffectiveBranchHireDate(employee, daySchedule.branchId);
+      if (schedHire && dateStr < schedHire && (!hireDate || dateStr < hireDate)) return;
+    }
     const isFlexEmp = Boolean(
       employee.noMonthlySchedule || employee.isVariableHours || employee.variableHours ||
       employee.hasNoRoster || employee.scheduleType === 'flexible' || employee.scheduleType === 'variable'
@@ -911,7 +931,12 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
       daySchedule?.type === 'no_shift' || daySchedule?.isNoShift === true ||
       (!daySchedule && !isFlexEmp)
     );
-    let isScheduledOff = Boolean(!isNoShiftDay && (daySchedule?.isOff === true || daySchedule?.type === 'off'));
+    let isScheduledOff = Boolean(
+      !isNoShiftDay &&
+      !daySchedule?.isPreHire &&
+      !daySchedule?.isOtherBranchShift &&
+      (daySchedule?.isOff === true || daySchedule?.type === 'off')
+    );
 
     // 🛡️ صمام أمان للراحات الأسبوعية: فحص أيام الراحة الأسبوعية بملف الموظف لذوي المواعيد المتغيرة فقط
     if (isFlexEmp && (!daySchedule || daySchedule?.isFallback)) {
@@ -948,19 +973,35 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
 
     if (dayShifts && dayShifts.length > 0) {
       // ── الحالة الأولى: يوجد وردية فعلية أو أكثر في هذا اليوم ──
+      // الخيار (أ): تقييم حالة الراحة الأسبوعية وفق جدول فرع الوردية نفسها (s.branchId)
       dayShifts.forEach((s) => {
         const isLive = Boolean(s.isLiveActive || (isToday && (!s.timeOut || s.timeOut === '—' || s.timeOut === 'قيد العمل الآن')));
+        const shiftBranchId = s.branchId || options.branchId || null;
+        const shiftDaySchedule = (typeof scheduleResolver === 'function' && shiftBranchId && String(shiftBranchId) !== String(options.branchId || ''))
+          ? scheduleResolver(employee.id, dateStr, state, shiftBranchId)
+          : daySchedule;
+        const shiftNoShift = Boolean(
+          shiftDaySchedule?.type === 'no_shift' || shiftDaySchedule?.isNoShift === true || (!shiftDaySchedule && !isFlexEmp)
+        );
+        let shiftIsOff = Boolean(
+          !shiftNoShift &&
+          !shiftDaySchedule?.isPreHire &&
+          (shiftDaySchedule?.isOff === true || shiftDaySchedule?.type === 'off' || shiftDaySchedule?.isRestInTargetBranch === true)
+        );
+        if (!shiftDaySchedule && isFlexEmp) {
+          shiftIsOff = isScheduledOff;
+        }
         timeline.push({
           ...s,
           recordType: 'shift',
           isLiveActive: isLive,
           timeOut: isLive ? 'قيد العمل الآن' : (s.timeOut || '—'),
           timeIn: s.timeIn || '—',
-          isScheduledOffDay: isScheduledOff,
-          isWorkOnOffDay: isScheduledOff,
+          isScheduledOffDay: shiftIsOff,
+          isWorkOnOffDay: shiftIsOff,
           isOnApprovedLeave: Boolean(approvedLeave),
           approvedLeaveObj: approvedLeave,
-          daySchedule,
+          daySchedule: shiftDaySchedule || daySchedule,
           isFuture: false
         });
       });
@@ -1269,6 +1310,7 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
   // 7. احتساب الإحصائيات والأرقام المعتمدة للدورة
   let shiftCount = 0;
   let liveShiftCount = 0;
+  let restDayWorkShiftCount = 0;
   let leaveCount = 0;
   let offDayCount = 0;
   let pastAbsenceCount = 0;
@@ -1278,6 +1320,7 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
     if (item.recordType === 'shift') {
       shiftCount++;
       if (item.isLiveActive) liveShiftCount++;
+      if (item.isScheduledOffDay || item.isWorkOnOffDay) restDayWorkShiftCount++;
     } else if (item.recordType === 'leave') {
       leaveCount++;
     } else if (item.recordType === 'off_day') {
@@ -1293,8 +1336,10 @@ export function buildCycleAttendanceTimeline(employee, shifts = [], state = {}, 
     all: timeline.length,
     shifts: shiftCount,
     liveShifts: liveShiftCount,
+    restDayWorkShifts: restDayWorkShiftCount,
     leaves: leaveCount,
-    offDays: offDayCount,
+    offDays: offDayCount + restDayWorkShiftCount,
+    unworkedOffDays: offDayCount,
     pastAbsences: pastAbsenceCount + pastAbsencesList.length,
     futureDays: futureCount,
     todayPending: todayPendingDays.length,

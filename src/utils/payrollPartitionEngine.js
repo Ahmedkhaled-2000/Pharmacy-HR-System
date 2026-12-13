@@ -671,6 +671,7 @@ function serializeFixedCfg(cfg) {
     cfg.workHoursPerDay ?? '',
     cfg.breakHoursPerDay ?? cfg.breakHours ?? '',
     cfg.enableLatePenaltyPolicy ? '1' : '0',
+    cfg.countLeavesInFixedFull === false ? '0' : '1',
     cfg.requireMinHoursThreshold ? '1' : '0',
     cfg.thresholdMode || '',
     cfg.thresholdValue ?? '',
@@ -740,7 +741,11 @@ export function computePayrollStabilitySignatures(state, monthStr = null) {
     if (!e) continue;
     empSalaryAcc += (parseFloat(e.salary) || 0) + (parseFloat(e.dailyAllowanceAmount) || 0) + (parseFloat(e.managementAllowance) || 0) + (parseFloat(e.transportAllowance) || 0) + (parseFloat(e.fixedSalaryConfig?.monthlyBaseSalary) || 0);
     const branchesSig = Array.isArray(e.branchesDetails)
-      ? e.branchesDetails.map((b) => `${b?.branchId || ''}:${b?.wageMode || ''}:${b?.salary ?? ''}:${b?.workDaysPerMonth ?? ''}:${b?.workHoursPerDay ?? ''}:${b?.breakHours ?? ''}:${b?.hireDate || ''}:${b?.terminationDate || ''}:${b?.explicitZeroSalary ? 1 : 0}:${serializeFixedCfg(b?.fixedSalaryConfig)}:${serializeWageHistory(b?.wageHistory)}`).join(',')
+      ? e.branchesDetails.map((b) => {
+          const al = b?.allowances;
+          const alSig = al ? `${al.hasExplicitConfig ? 1 : 0}:${al.transportAllowance ?? 0}:${al.managementAllowance ?? 0}:${al.dailyAllowanceAmount ?? 0}:${al.extraAllowance ?? 0}` : '';
+          return `${b?.branchId || ''}:${b?.wageMode || ''}:${b?.salary ?? ''}:${b?.workDaysPerMonth ?? ''}:${b?.workHoursPerDay ?? ''}:${b?.breakHours ?? ''}:${b?.hireDate || ''}:${b?.terminationDate || ''}:${b?.explicitZeroSalary ? 1 : 0}:${alSig}:${serializeFixedCfg(b?.fixedSalaryConfig)}:${serializeWageHistory(b?.wageHistory)}`;
+        }).join(',')
       : '';
     const archivedSig = Array.isArray(e.archivedBranchesDetails)
       ? e.archivedBranchesDetails.map((ad) => `${ad?.branchId || ''}:${ad?.wageMode || ''}:${ad?.salary ?? ''}:${ad?.terminationDate || ''}:${serializeFixedCfg(ad?.fixedSalaryConfig)}:${serializeWageHistory(ad?.wageHistory)}`).join(',')
@@ -787,7 +792,9 @@ export function computeEmployeeDataHash(empId, state, partition = null, monthStr
   if (Array.isArray(emp.branchesDetails)) {
     for (const bd of emp.branchesDetails) {
       if (bd) {
-        mix(`${bd.branchId}:${bd.salary}:${bd.workHoursPerDay}:${bd.workDaysPerMonth}:${bd.breakHours}:${bd.isResigned}:${bd.status}:${bd.wageMode || ''}:${bd.hireDate || ''}:${bd.terminationDate || ''}:${serializeFixedCfg(bd.fixedSalaryConfig)}:${serializeWageHistory(bd.wageHistory)}`);
+        const al = bd.allowances;
+        const alSig = al ? `${al.hasExplicitConfig ? 1 : 0}:${al.transportAllowance ?? 0}:${al.managementAllowance ?? 0}:${al.dailyAllowanceAmount ?? 0}:${al.extraAllowance ?? 0}` : '';
+        mix(`${bd.branchId}:${bd.salary}:${bd.workHoursPerDay}:${bd.workDaysPerMonth}:${bd.breakHours}:${bd.isResigned}:${bd.status}:${bd.wageMode || ''}:${bd.hireDate || ''}:${bd.terminationDate || ''}:${alSig}:${serializeFixedCfg(bd.fixedSalaryConfig)}:${serializeWageHistory(bd.wageHistory)}`);
       }
     }
   }

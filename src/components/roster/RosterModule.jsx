@@ -10,8 +10,13 @@ import {
   isVariableScheduleProfile,
   classifyEmployeeRosterStatus,
   doesEmployeeMatchRosterBranch,
-  computeRosterStatusStats
+  computeRosterStatusStats,
+  inspectMultiBranchRosterIsolation,
+  buildIsolatedBranchRostersForEmployee
 } from '../../utils/rosterEngine';
+import { apiSaveRosterAtomic } from '../../utils/apiClient';
+import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
+import { markRosterMutationStarted, markRosterMutationSettled } from '../../utils/rosterMutationFence';
 
 export const DEFAULT_ROSTER_SCHEDULE = {
   'السبت': { type: 'shift', start: '08:00', end: '16:00' },
@@ -49,6 +54,7 @@ export default function RosterModule({
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'approved' | 'pending' | 'none' | 'no_schedule_variable' | 'seconded_away'
   const [selectedRosterEmp, setSelectedRosterEmp] = useState(null);
   const [rosterModalConfig, setRosterModalConfig] = useState({ isOpen: false, employee: null });
+  const [batchIsolating, setBatchIsolating] = useState(false);
 
   // Sync with monthPicker if updated externally
   useEffect(() => {
@@ -410,6 +416,119 @@ export default function RosterModule({
       state
     });
   }, [employees, selectedBranch, state.rosters, state.requests, state.secondments, selectedMonth]);
+
+  // تدقيق حالة عزل الجداول لجميع الموظفين متعددي الفروع النشطين في الدورة المختارة
+  const multiBranchIsolationMap = useMemo(() => {
+    const map = new Map();
+    (employees || []).forEach((emp) => {
+      if (!emp || !isEmployeeActive(emp)) return;
+      if (Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 1) {
+        map.set(String(emp.id), inspectMultiBranchRosterIsolation(emp, state, selectedMonth));
+      }
+    });
+    return map;
+  }, [employees, state, selectedMonth]);
+
+  const unisolatedMultiBranchEmployees = useMemo(() => {
+    return (employees || []).filter((emp) => {
+      const h = emp ? multiBranchIsolationMap.get(String(emp.id)) : null;
+      return Boolean(h && h.missingBranchIds.length > 0);
+    });
+  }, [employees, multiBranchIsolationMap]);
+
+  const handleBatchIsolateAllMultiBranch = async () => {
+    if (batchIsolating || unisolatedMultiBranchEmployees.length === 0) return;
+    setBatchIsolating(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const allCreatedRosters = [];
+      const perEmpPayloads = [];
+      const createdIds = new Set();
+      const createdLowerIds = new Set();
+
+      unisolatedMultiBranchEmployees.forEach((emp) => {
+        const res = buildIsolatedBranchRostersForEmployee({
+          employee: emp,
+          state,
+          monthKey: selectedMonth,
+          nowIso
+        });
+        if (res.createdBranchRosters.length > 0) {
+          res.createdBranchRosters.forEach((r) => {
+            allCreatedRosters.push(r);
+            createdIds.add(String(r.id));
+            createdLowerIds.add(String(r.id).toLowerCase());
+          });
+          perEmpPayloads.push({
+            emp,
+            rosters: res.createdBranchRosters,
+            employeeBranchesSchedules: res.employeeBranchesSchedules
+          });
+        }
+      });
+
+      if (allCreatedRosters.length === 0) {
+        showToast?.('✅ جميع جداول الموظفين متعددي الفروع معزولة بالفعل');
+        setBatchIsolating(false);
+        return;
+      }
+
+      const nextRosters = [...allCreatedRosters, ...(state?.rosters || []).filter((r) => r && !createdIds.has(String(r.id)))];
+      const nextEmployees = (state?.employees || []).map((emp) => {
+        const empIdStr = String(emp.id || '');
+        const match = perEmpPayloads.find((p) => String(p.emp.id) === empIdStr);
+        if (!match) return emp;
+        return {
+          ...emp,
+          branchesDetails: (emp.branchesDetails || []).map((bd) => {
+            const sch = match.employeeBranchesSchedules[String(bd.branchId)];
+            return sch ? { ...bd, schedule: sch } : bd;
+          }),
+          updatedAt: nowIso
+        };
+      });
+      const nextDeletedIds = (state?._deletedIds || []).filter((id) => !createdIds.has(String(id)) && !createdLowerIds.has(String(id).toLowerCase()));
+      const nextState = { ...state, rosters: nextRosters, employees: nextEmployees, _deletedIds: nextDeletedIds };
+
+      perEmpPayloads.forEach((p) => markRosterMutationStarted(p.emp.id, p.rosters.map((r) => r.id)));
+      setState?.(nextState);
+      broadcastStateChange(nextState);
+      await saveStateLocally(nextState).catch(() => {});
+
+      let savedCount = 0;
+      try {
+        for (const p of perEmpPayloads) {
+          const res = await apiSaveRosterAtomic({
+            employeeId: p.emp.id,
+            employeeCode: p.emp.code || '',
+            employeeName: p.emp.name || '',
+            month: selectedMonth,
+            branchId: p.rosters[0].branchId,
+            preserveOtherBranchRosters: true,
+            roster: p.rosters[0],
+            rosters: p.rosters,
+            employeeBranchesSchedules: p.employeeBranchesSchedules,
+            shifts: [],
+            requests: [],
+            notifications: []
+          }, { keepalive: true });
+          if (res?.success) savedCount += 1;
+        }
+        if (savedCount === perEmpPayloads.length) {
+          showToast?.(`✅ تم عزل وتوليد (${allCreatedRosters.length}) جدول فرعي لعدد (${savedCount}) موظف وحفظها بالسحابة!`, 'success');
+        } else {
+          showToast?.(`⚠️ تم العزل محلياً وتأكيد حفظ (${savedCount}/${perEmpPayloads.length}) موظف بالسحابة`, 'warning');
+        }
+      } finally {
+        perEmpPayloads.forEach((p) => markRosterMutationSettled(p.emp.id, p.rosters.map((r) => r.id)));
+      }
+    } catch (err) {
+      console.error('[BatchIsolateMultiBranch] Error:', err);
+      showToast?.('❌ تعذر إتمام العزل الشامل للجداول');
+    } finally {
+      setBatchIsolating(false);
+    }
+  };
 
   const filteredEmployees = employees.filter((emp) => {
     if (!isEmployeeActive(emp)) return false;
@@ -1062,6 +1181,39 @@ export default function RosterModule({
             <span>⚡</span>
             <span>تعيين جدول شهري لموظف</span>
           </button>
+          {multiBranchIsolationMap.size > 0 && (
+            <button
+              type="button"
+              onClick={handleBatchIsolateAllMultiBranch}
+              disabled={batchIsolating || unisolatedMultiBranchEmployees.length === 0}
+              style={{
+                background: unisolatedMultiBranchEmployees.length > 0
+                  ? 'linear-gradient(135deg, #d97706 0%, #b45309 100%)'
+                  : '#ecfdf5',
+                color: unisolatedMultiBranchEmployees.length > 0 ? '#ffffff' : '#047857',
+                border: unisolatedMultiBranchEmployees.length > 0 ? 'none' : '1px solid #86efac',
+                padding: '7px 14px',
+                borderRadius: '8px',
+                fontSize: '12.5px',
+                fontWeight: 800,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                cursor: (batchIsolating || unisolatedMultiBranchEmployees.length === 0) ? 'default' : 'pointer',
+                boxShadow: unisolatedMultiBranchEmployees.length > 0 ? '0 2px 8px rgba(217, 119, 6, 0.25)' : 'none'
+              }}
+              title="عزل وتوليد وثائق مستقلة لكل فرع لجميع الموظفين متعددي الفروع"
+            >
+              <span>{batchIsolating ? '⏳' : (unisolatedMultiBranchEmployees.length > 0 ? '🔧' : '✅')}</span>
+              <span>
+                {batchIsolating
+                  ? 'جاري عزل كافة الفروع...'
+                  : (unisolatedMultiBranchEmployees.length > 0
+                    ? `عزل ومزامنة كافة الفروع المتعددة (${unisolatedMultiBranchEmployees.length})`
+                    : 'كافة الفروع المتعددة معزولة')}
+              </span>
+            </button>
+          )}
         </div>
 
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1137,6 +1289,7 @@ export default function RosterModule({
               filteredEmployees.map((emp) => {
                 const b = branches.find((br) => String(br.id) === String(emp.branchId));
                 const statusInfo = getEmployeeRosterStatusInfo(emp, selectedBranch);
+                const mbHealth = multiBranchIsolationMap.get(String(emp.id));
 
                 return (
                   <tr key={emp.id}>
@@ -1144,7 +1297,28 @@ export default function RosterModule({
                     <td style={{ fontWeight: '800' }}>{getEmpDisplayName(emp)}</td>
                     <td>{b?.name || 'المركز الرئيسي'}</td>
                     <td>{emp.jobTitle}</td>
-                    <td>{statusInfo.badge}</td>
+                    <td>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
+                        {statusInfo.badge}
+                        {mbHealth && mbHealth.isMultiBranch && (
+                          <span
+                            style={{
+                              fontSize: '10.5px',
+                              fontWeight: 800,
+                              padding: '2px 7px',
+                              borderRadius: '6px',
+                              background: mbHealth.missingBranchIds.length === 0 ? '#ecfdf5' : '#fffbeb',
+                              color: mbHealth.missingBranchIds.length === 0 ? '#047857' : '#b45309',
+                              border: `1px solid ${mbHealth.missingBranchIds.length === 0 ? '#86efac' : '#fcd34d'}`
+                            }}
+                          >
+                            {mbHealth.missingBranchIds.length === 0
+                              ? `✅ معزول (${mbHealth.dedicatedCount}/${mbHealth.totalBranches} فروع)`
+                              : `⚠️ يحتاج عزل (${mbHealth.dedicatedCount}/${mbHealth.totalBranches} فروع)`}
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td>
                       <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
                         <button

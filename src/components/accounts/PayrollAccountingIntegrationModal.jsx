@@ -68,12 +68,48 @@ export default function PayrollAccountingIntegrationModal({
     return cashierShortageAdjustments.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
   }, [cashierShortageAdjustments]);
 
-  const totalBasicAndAllowances = (payrollSummary.totalBaseEarnings || 0) + (payrollSummary.totalAllowances || 0) + (payrollSummary.totalDailyAllowances || 0);
+  // totalAllowances from computeEmployeeSummaryPure already includes dailyAllowanceTotal + secondmentAllowance
+  const totalBasicAndAllowances = (payrollSummary.totalBaseEarnings || 0) + (payrollSummary.totalAllowances || 0);
   const totalOvertime = payrollSummary.totalOvertimeEarnings || 0;
   const totalBonus = payrollSummary.totalBonus || 0;
   const totalGrossPayroll = totalBasicAndAllowances + totalOvertime + totalBonus;
   const totalDeductionsAdvances = payrollSummary.totalDeduction || 0;
   const netPayable = payrollSummary.totalNetSalary || (totalGrossPayroll - totalDeductionsAdvances);
+
+  const branchCostCenters = useMemo(() => {
+    const map = new Map();
+    const branchesList = state?.branches || [];
+    Object.values(payrollSummary.perEmp || {}).forEach((empSum) => {
+      if (!empSum || !empSum.perBranch) return;
+      Object.values(empSum.perBranch).forEach((pb) => {
+        if (!pb || !pb.branchId) return;
+        const bKey = String(pb.branchId);
+        const bObj = branchesList.find((br) => String(br.id) === bKey);
+        const bName = pb.branchName || bObj?.name || bKey;
+        const prev = map.get(bKey) || {
+          branchId: bKey,
+          branchName: bName,
+          empCount: 0,
+          baseEarnings: 0,
+          otEarnings: 0,
+          totalAllowances: 0,
+          dailyAllowanceTotal: 0,
+          branchTotalCost: 0
+        };
+        const grossBranchCost = (pb.baseEarnings || 0) + (pb.otEarnings || 0) + (pb.totalAllowances || 0);
+        if (grossBranchCost > 0 || (pb.hours || 0) > 0) {
+          prev.empCount += 1;
+        }
+        prev.baseEarnings = Math.round((prev.baseEarnings + (pb.baseEarnings || 0)) * 100) / 100;
+        prev.otEarnings = Math.round((prev.otEarnings + (pb.otEarnings || 0)) * 100) / 100;
+        prev.totalAllowances = Math.round((prev.totalAllowances + (pb.totalAllowances || 0)) * 100) / 100;
+        prev.dailyAllowanceTotal = Math.round((prev.dailyAllowanceTotal + (pb.dailyAllowanceTotal || 0)) * 100) / 100;
+        prev.branchTotalCost = Math.round((prev.branchTotalCost + grossBranchCost) * 100) / 100;
+        map.set(bKey, prev);
+      });
+    });
+    return Array.from(map.values()).filter((c) => c.branchTotalCost > 0 || c.empCount > 0);
+  }, [payrollSummary.perEmp, state?.branches]);
 
   // Remaining general advances/penalties
   const totalOtherDeductions = Math.max(0, totalDeductionsAdvances - totalCashierShortageDeductions);
@@ -297,6 +333,32 @@ export default function PayrollAccountingIntegrationModal({
               <strong style={{ fontFamily: 'monospace', fontSize: '13px' }}>
                 {totalCashierShortageDeductions.toLocaleString()} ج.م (حـ/ 11603)
               </strong>
+            </div>
+          )}
+
+          {/* Branch Cost Attribution Breakdown (P&L Centers) */}
+          {branchCostCenters.length > 0 && (
+            <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '10px 12px', marginBottom: '16px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 800, color: '#0f766e', marginBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>🏢 توزيع تكلفة الرواتب والبدلات حسب الفروع (مراكز التكلفة)</span>
+                <span style={{ fontSize: '11px', color: '#64748b' }}>يشمل بدلات كل فرع بدقة</span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '8px' }}>
+                {branchCostCenters.map((cc) => (
+                  <div key={cc.branchId} style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 10px' }}>
+                    <div style={{ fontSize: '11.5px', fontWeight: 800, color: '#0f172a', marginBottom: '4px' }}>
+                      📍 {cc.branchName} <span style={{ fontSize: '10px', color: '#64748b' }}>({cc.empCount})</span>
+                    </div>
+                    <div style={{ fontSize: '13px', fontWeight: 900, color: '#0d9488', fontFamily: 'monospace' }}>
+                      {cc.branchTotalCost.toLocaleString(undefined, { minimumFractionDigits: 2 })} ج.م
+                    </div>
+                    <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
+                      أساسي: {cc.baseEarnings.toLocaleString()} • بدلات: {cc.totalAllowances.toLocaleString()}
+                      {cc.dailyAllowanceTotal > 0 ? ` (يومي: ${cc.dailyAllowanceTotal.toLocaleString()})` : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

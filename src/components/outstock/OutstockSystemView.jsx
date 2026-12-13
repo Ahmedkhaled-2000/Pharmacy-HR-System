@@ -44,7 +44,12 @@ import {
 } from 'lucide-react';
 import OutstockNotificationModal from './common/OutstockNotificationModal';
 import OutstockCommandPalette from './common/OutstockCommandPalette';
-import { outstockGetMe, outstockGetNotificationsSummary } from '../../utils/outstockApiClient';
+import MedicationMasterCardModal from './common/MedicationMasterCardModal';
+import {
+  outstockGetMe,
+  outstockGetNotificationsSummary,
+  outstockGetMedicationMasterCard
+} from '../../utils/outstockApiClient';
 import {
   initOutstockSyncService,
   subscribeToSyncState,
@@ -1108,6 +1113,7 @@ export default function OutstockSystemView({
     } else if (userRole === 'owner') {
       const ownerTabs = [
         'owner_branches',
+        'owner_returns',
         'owner_complaints',
         'owner_inquiries',
         'owner_procurement',
@@ -1138,9 +1144,16 @@ export default function OutstockSystemView({
     branchRestockedItemsCount: 0,
     ownerPendingComplaintsCount: 0,
     procurementPendingComplaintsCount: 0,
+    procurementOwnerRepliesUnreadCount: 0,
     branchPendingComplaintsCount: 0,
+    branchComplaintUpdatesCount: 0,
     pendingReturnsCount: 0
   });
+
+  // نافذة كارتة الدواء السريعة من شريط الأوامر (Ctrl+K)
+  const [inspectedMedId, setInspectedMedId] = useState(null);
+  const [inspectedMedData, setInspectedMedData] = useState(null);
+  const [isLoadingInspectedMed, setIsLoadingInspectedMed] = useState(false);
 
   // نافذة شكاوى الفروع المصعدة للمالك
   const [isOwnerComplaintsModalOpen, setIsOwnerComplaintsModalOpen] = useState(false);
@@ -1184,8 +1197,26 @@ export default function OutstockSystemView({
     window.addEventListener('outstock:medication_request_created', handleRefresh);
     window.addEventListener('outstock:medication_request_replied', handleRefresh);
     window.addEventListener('outstock:owner_complaint_escalation', handleRefresh);
+    window.addEventListener('outstock:owner_replied_complaint', handleRefresh);
+    window.addEventListener('outstock:branch_complaint_reply', handleRefresh);
     window.addEventListener('outstock:complaint_created', handleRefresh);
     window.addEventListener('outstock:complaint_updated', handleRefresh);
+
+    const handleInspectMed = async (e) => {
+      const med = e?.detail;
+      const medId = med?.id || med?.medicationId;
+      if (!medId) return;
+      setInspectedMedId(medId);
+      setInspectedMedData({ medication: med, substitutes: [], priceHistory: [] });
+      setIsLoadingInspectedMed(true);
+      try {
+        const res = await outstockGetMedicationMasterCard(medId);
+        if (res?.success) setInspectedMedData(res);
+      } catch { /* fallback to initial med card */ } finally {
+        setIsLoadingInspectedMed(false);
+      }
+    };
+    window.addEventListener('outstock:inspect_medication', handleInspectMed);
 
     return () => {
       clearInterval(interval);
@@ -1198,8 +1229,11 @@ export default function OutstockSystemView({
       window.removeEventListener('outstock:medication_request_created', handleRefresh);
       window.removeEventListener('outstock:medication_request_replied', handleRefresh);
       window.removeEventListener('outstock:owner_complaint_escalation', handleRefresh);
+      window.removeEventListener('outstock:owner_replied_complaint', handleRefresh);
+      window.removeEventListener('outstock:branch_complaint_reply', handleRefresh);
       window.removeEventListener('outstock:complaint_created', handleRefresh);
       window.removeEventListener('outstock:complaint_updated', handleRefresh);
+      window.removeEventListener('outstock:inspect_medication', handleInspectMed);
     };
   }, [fetchNotificationsSummary, effectiveBranchId, userRole, triggerNotification]);
 
@@ -1278,19 +1312,19 @@ export default function OutstockSystemView({
   // ── 5. الاستماع لاختصارات لوحة المفاتيح المخصصة للنظام ──────────────────
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // تجنب مقاطعة الكتابة داخل الحقول النصية ما لم يكن مفتاحاً وظيفياً خاصاً
-      const isInput = ['INPUT', 'TEXTAREA'].includes(e.target?.tagName);
-      const isSpecial = e.key === 'Escape' || /^F\d{1,2}$/i.test(e.key) || e.altKey;
-      if (isInput && !isSpecial) return;
-
-      const shortcuts = getActiveShortcuts();
-
-      // Ctrl+K أو Cmd+K: شريط الأوامر والبحث السريع المركزي
+      // Ctrl+K أو Cmd+K: يعمل من أي مكان حتى داخل حقول الإدخال
       if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
         setIsCommandPaletteOpen(prev => !prev);
         return;
       }
+
+      // تجنب مقاطعة الكتابة داخل الحقول النصية ما لم يكن مفتاحاً وظيفياً خاصاً
+      const isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName);
+      const isSpecial = e.key === 'Escape' || /^F\d{1,2}$/i.test(e.key) || e.altKey;
+      if (isInput && !isSpecial) return;
+
+      const shortcuts = getActiveShortcuts();
 
       // F1: دليل الاختصارات
       const helpItem = shortcuts.find(s => s.id === 'help');
@@ -1947,6 +1981,15 @@ export default function OutstockSystemView({
                     {notificationsSummary.procurementPendingComplaintsCount}
                   </span>
                 )}
+                {(notificationsSummary.procurementOwnerRepliesUnreadCount || 0) > 0 && (
+                  <span
+                    className="outstock-nav-badge"
+                    style={{ background: '#7c3aed', color: '#ffffff' }}
+                    title={`${notificationsSummary.procurementOwnerRepliesUnreadCount} رد جديد من المالك بانتظار الاطلاع`}
+                  >
+                    👑 {notificationsSummary.procurementOwnerRepliesUnreadCount}
+                  </span>
+                )}
               </button>
 
               {isCosmeticsOfficer && (
@@ -2371,6 +2414,7 @@ export default function OutstockSystemView({
               <div style={{ display: activeTab === 'procurement_responded_archive' ? 'block' : 'none' }}>
                 <OwnerProcurementRespondedOrdersTab
                   showOrderNumber={false}
+                  showStageTimelines={false}
                   categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
                   pageTitle={isCosmeticsOfficer ? 'أرشيف المستحضرات التي تم حسمها والرد عليها' : 'سجل وأرشيف الأصناف التي تم حسمها والرد عليها'}
                   showToast={triggerNotification}
@@ -2382,6 +2426,7 @@ export default function OutstockSystemView({
               <div style={{ display: activeTab === 'procurement_restocked_items' ? 'block' : 'none' }}>
                 <OwnerProcurementRespondedOrdersTab
                   showOrderNumber={false}
+                  showStageTimelines={false}
                   initialDecision="restocked"
                   categoryScope={isCosmeticsOfficer ? 'cosmetics' : null}
                   pageTitle={isCosmeticsOfficer ? 'مستحضرات تم إعادة توافرها من قبل المشتريات' : 'أصناف تم إعادة توافرها من قبل المشتريات'}
@@ -2519,6 +2564,7 @@ export default function OutstockSystemView({
             {visitedTabs.has('owner_returns') && (
               <div style={{ display: activeTab === 'owner_returns' ? 'block' : 'none' }}>
                 <ProcurementReturnsTab
+                  userRole="owner"
                   showToast={triggerNotification}
                   categoryScope={null}
                 />
@@ -2527,7 +2573,7 @@ export default function OutstockSystemView({
 
             {visitedTabs.has('owner_procurement') && (
               <div style={{ display: activeTab === 'owner_procurement' ? 'block' : 'none' }}>
-                <OwnerProcurementMonitoringTab />
+                <OwnerProcurementMonitoringTab showToast={triggerNotification} />
               </div>
             )}
 
@@ -3256,6 +3302,19 @@ export default function OutstockSystemView({
             fetchNotificationsSummary();
           }}
           showToast={triggerNotification}
+        />
+      )}
+
+      {/* ── نافذة كارتة الدواء المنبثقة من شريط الأوامر ── */}
+      {inspectedMedId && (
+        <MedicationMasterCardModal
+          medicationId={inspectedMedId}
+          masterCardData={inspectedMedData}
+          isLoading={isLoadingInspectedMed}
+          onClose={() => {
+            setInspectedMedId(null);
+            setInspectedMedData(null);
+          }}
         />
       )}
     </div>

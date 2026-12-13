@@ -21,6 +21,7 @@ import {
   resolveEmployeePeriodPunches,
   buildScopedPartitionedState,
   buildShiftRowViewModel,
+  computeSameDayAndCrossBranchMeta,
   createCycleLruCache,
   getAuthoritativeRateFast,
   resolveBranchNameFast
@@ -491,9 +492,13 @@ function AttendancePunchesModalContent({
     let shifts = 0;
     let leaves = 0;
     let offDays = 0;
+    let restDayWorkShifts = 0;
     let pastAbsences = 0;
     (attendanceTimeline || []).forEach((item) => {
-      if (item.recordType === 'shift') shifts++;
+      if (item.recordType === 'shift') {
+        shifts++;
+        if (item.isScheduledOffDay || item.isWorkOnOffDay) restDayWorkShifts++;
+      }
       else if (item.recordType === 'leave') leaves++;
       else if (item.recordType === 'off_day') offDays++;
       else if (item.recordType === 'past_absence' || item.recordType === 'missing_shift') pastAbsences++;
@@ -501,8 +506,10 @@ function AttendancePunchesModalContent({
     return {
       all: attendanceTimeline.length,
       shifts,
+      restDayWorkShifts,
       leaves,
-      offDays,
+      offDays: offDays + restDayWorkShifts,
+      unworkedOffDays: offDays,
       pastAbsences,
       futureDays: attendanceTimeline?.futureScheduledDays?.length || 0,
       cycleTotalDays: 30,
@@ -516,11 +523,14 @@ function AttendancePunchesModalContent({
     if (timelineFilter === 'shifts') {
       return attendanceTimeline.filter((item) => item.recordType === 'shift');
     }
+    if (timelineFilter === 'rest_work') {
+      return attendanceTimeline.filter((item) => item.recordType === 'shift' && (item.isScheduledOffDay || item.isWorkOnOffDay));
+    }
     if (timelineFilter === 'leaves') {
       return attendanceTimeline.filter((item) => item.recordType === 'leave');
     }
     if (timelineFilter === 'off_days') {
-      return attendanceTimeline.filter((item) => item.recordType === 'off_day');
+      return attendanceTimeline.filter((item) => item.recordType === 'off_day' || item.isScheduledOffDay || item.isWorkOnOffDay);
     }
     if (timelineFilter === 'past_absences') {
       return attendanceTimeline.filter((item) => item.recordType === 'past_absence' || item.recordType === 'missing_shift');
@@ -2008,7 +2018,121 @@ function AttendancePunchesModalContent({
     }
   }, [monthPunches, stateWithPartition, showToast, executeOvertimeDecision, totalPendingOtHours, showConfirm, employee.name, executeWithOwnerGuard]);
 
+  const handleReassignOperationalDate = useCallback(async (punch, dayDelta = 1) => {
+    if (!punch || !punch.id || !employee?.id) return;
+    const origDate = String(punch.date || '').slice(0, 10);
+    if (!origDate) return;
+
+    let targetDate = origDate;
+    if (dayDelta < 0 && punch.actualPunchDate) {
+      targetDate = String(punch.actualPunchDate).slice(0, 10);
+    } else {
+      const dt = new Date(`${origDate}T12:00:00Z`);
+      dt.setUTCDate(dt.getUTCDate() + dayDelta);
+      targetDate = dt.toISOString().slice(0, 10);
+    }
+    if (!targetDate || targetDate === origDate) return;
+
+    const performReassign = async () => {
+      const nowIso = new Date().toISOString();
+      const targetBranchId = punch.branchId || employee.branchId || '';
+      const actualOriginDate = String(punch.actualPunchDate || origDate).slice(0, 10);
+      const daySched = getEmployeeDaySchedule(employee.id, targetDate, stateWithPartition, targetBranchId);
+      const isOffDay = Boolean(daySched && !daySched.isPreHire && !daySched.isNoShift && (daySched.isOff || daySched.type === 'off' || daySched.isRestInTargetBranch));
+      const metricsAfter = getShiftHoursMetrics({
+        ...punch,
+        date: targetDate,
+        actualPunchDate: actualOriginDate,
+        scheduledHours: (!isOffDay && daySched?.hours > 0) ? daySched.hours : punch.scheduledHours,
+        scheduledStart: (!isOffDay && daySched?.start) ? daySched.start : undefined,
+        scheduledEnd: (!isOffDay && daySched?.end) ? daySched.end : undefined
+      }, stateWithPartition);
+
+      const mutationId = createClientMutationId('reassign');
+      const shiftPatch = stampShiftDecision({
+        ...punch,
+        id: String(punch.id),
+        date: targetDate,
+        actualPunchDate: actualOriginDate,
+        isEarlyOvernightIn: targetDate > actualOriginDate,
+        manualReassignedDate: true,
+        autoReconciledToNextDay: false,
+        scheduledStart: (!isOffDay && daySched?.start) ? daySched.start : undefined,
+        scheduledEnd: (!isOffDay && daySched?.end) ? daySched.end : undefined,
+        scheduledHours: isOffDay ? 0 : (daySched?.hours > 0 ? daySched.hours : (punch.scheduledHours || 8)),
+        regularHours: isOffDay ? 0 : metricsAfter.regularHours,
+        overtimeHours: metricsAfter.overtimeHours,
+        isScheduledOffDay: isOffDay,
+        isWorkOnOffDay: isOffDay,
+        notes: `${punch.notes ? `${punch.notes} | ` : ''}[📅 ترحيل التاريخ التشغيلي: ${origDate} ➔ ${targetDate} (تاريخ البصمة الفعلي: ${actualOriginDate})]`,
+        note: `${punch.note ? `${punch.note} | ` : ''}[📅 ترحيل التاريخ التشغيلي: ${origDate} ➔ ${targetDate}]`,
+        editedAt: nowIso
+      }, punch, { isManual: true, nowIso, mutationId });
+
+      const { updatedState: reconPreview } = reconcileEmployeeScheduleOrPunchChange({
+        employeeId: employee.id,
+        changedDates: [origDate, targetDate],
+        state: {
+          ...stateWithPartition,
+          shifts: (stateWithPartition.shifts || []).map((s) => (String(s.id) === String(punch.id) ? shiftPatch : s))
+        },
+        options: { reason: `ترحيل التاريخ التشغيلي (${origDate} ➔ ${targetDate})`, clearPenaltiesOnChangedDates: true }
+      });
+
+      const empIdStr = String(employee.id || '');
+      const empCodeStr = employee.code ? String(employee.code) : '';
+      const incDeltas = (reconPreview.lateIncidents || []).filter((i) =>
+        i && (String(i.employeeId) === empIdStr || (empCodeStr && String(i.employeeCode) === empCodeStr))
+      );
+
+      const mutRes = await dispatchAtomicShiftMutation({
+        setState,
+        showToast,
+        onSyncStatusChange: handleSyncStatusUpdate,
+        mutatePayload: {
+          action: 'UPSERT_SHIFT',
+          employeeId: employee.id,
+          employeeCode: employee.code || '',
+          shiftId: String(punch.id),
+          previousDate: origDate,
+          date: targetDate,
+          shiftPatch,
+          expectedRevision: punch.decisionRevision ?? null,
+          updatedIncidentsDelta: incDeltas,
+          clientMutationId: mutationId
+        },
+        applyOptimisticState: (prev) => ({
+          ...prev,
+          shifts: (prev.shifts || []).map((s) => (String(s.id) === String(punch.id) ? { ...s, ...shiftPatch } : s)),
+          lateIncidents: (prev.lateIncidents || []).map((i) => {
+            const match = incDeltas.find((di) => di && String(di.id) === String(i?.id));
+            return match || i;
+          })
+        })
+      });
+
+      if (mutRes.ok) {
+        showToast?.(`📅 تم ترحيل التاريخ التشغيلي للوردية بنجاح: ${origDate} ➔ ${targetDate} (البصمة الفعلية: ${actualOriginDate})`);
+      }
+    };
+
+    if (executeWithOwnerGuard) {
+      executeWithOwnerGuard({
+        lockKey: 'lockEditPastShifts',
+        actionTitle: `ترحيل التاريخ التشغيلي لوردية (${employee.name})`,
+        actionDetails: `نقل الوردية من ${origDate} إلى ${targetDate} (${punch.timeIn} → ${punch.timeOut})`,
+        onExecute: performReassign
+      });
+    } else {
+      await performReassign();
+    }
+  }, [employee, stateWithPartition, setState, showToast, handleSyncStatusUpdate, executeWithOwnerGuard]);
+
   // ⚡ التحضير المسبق لنماذج عرض الصفوف (Pre-computed Row ViewModels) مرة واحدة داخل useMemo بدلاً من الـ Render
+  const sameDayMetaMap = useMemo(() => {
+    return computeSameDayAndCrossBranchMeta(monthPunches, empPartition?.branchesByKey || null);
+  }, [monthPunches, empPartition]);
+
   const rowVMByKey = useMemo(() => {
     const map = new Map();
     if (!empPartition || !stateWithPartition) return map;
@@ -2020,11 +2144,12 @@ function AttendancePunchesModalContent({
         partition: empPartition,
         stateWithPartition,
         employee,
-        getBranchRate
+        getBranchRate,
+        sameDayMetaMap
       }));
     }
     return map;
-  }, [displayedTimeline, empPartition, stateWithPartition, employee, getBranchRate]);
+  }, [displayedTimeline, empPartition, stateWithPartition, employee, getBranchRate, sameDayMetaMap]);
 
   // تقسيم الفروع المحسوب مسبقاً للعرض متعدد الفروع بدون أي Reduce أثناء الـ JSX Render
   const branchPanelsData = useMemo(() => {
@@ -2097,7 +2222,8 @@ function AttendancePunchesModalContent({
             stateWithPartition,
             employee,
             getBranchRate,
-            branchObjOverride: bd
+            branchObjOverride: bd,
+            sameDayMetaMap
           }));
         });
 
@@ -2121,7 +2247,7 @@ function AttendancePunchesModalContent({
           bTotalEarned: (bShiftsEarned + bPaidLeaveEarnings).toFixed(2)
         };
       });
-  }, [isMultiBranch, state.branches, employeeBranchesList, selectedBranchFilter, empPartition, monthPunches, displayedTimeline, stateWithPartition, employee, getBranchRate]);
+  }, [isMultiBranch, state.branches, employeeBranchesList, selectedBranchFilter, empPartition, monthPunches, displayedTimeline, stateWithPartition, employee, getBranchRate, sameDayMetaMap]);
 
   const branchPunchCountsMap = useMemo(() => {
     const counts = new Map();
@@ -2620,6 +2746,84 @@ function AttendancePunchesModalContent({
               </div>
             )}
 
+            {/* ── شريط صحة تطابق الجدول الشهري والواقع (Roster-vs-Attendance Health Strip) ── */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '8px',
+              padding: '9px 14px',
+              background: '#f8fafc',
+              borderRadius: '10px',
+              border: '1px solid #cbd5e1',
+              marginBottom: '12px',
+              fontSize: '12px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 800, color: '#0f172a' }}>🩺 مطابقة الجدول والبصمات:</span>
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter(timelineFilter === 'rest_work' ? 'all' : 'rest_work')}
+                  style={{
+                    padding: '3px 10px',
+                    borderRadius: '16px',
+                    fontSize: '11.5px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    background: (timelineCounts.restDayWorkShifts || 0) > 0 ? (timelineFilter === 'rest_work' ? '#dc2626' : '#fef2f2') : '#f1f5f9',
+                    color: (timelineCounts.restDayWorkShifts || 0) > 0 ? (timelineFilter === 'rest_work' ? '#ffffff' : '#b91c1c') : '#64748b',
+                    border: `1px solid ${(timelineCounts.restDayWorkShifts || 0) > 0 ? '#fca5a5' : '#cbd5e1'}`
+                  }}
+                  title="تصفية وعرض كافة الورديات التي تمت خلال أيام الراحة الأسبوعية المجدولة لكل فرع"
+                >
+                  ⚡ عمل في أيام الراحة: {timelineCounts.restDayWorkShifts || 0}
+                </button>
+                <span style={{
+                  padding: '3px 10px',
+                  borderRadius: '16px',
+                  fontSize: '11.5px',
+                  fontWeight: 800,
+                  background: totalPendingOtHours > 0 ? '#fffbeb' : '#f1f5f9',
+                  color: totalPendingOtHours > 0 ? '#b45309' : '#64748b',
+                  border: `1px solid ${totalPendingOtHours > 0 ? '#fde68a' : '#cbd5e1'}`
+                }}>
+                  ⏳ إضافي معلق: {totalPendingOtHours.toFixed(2)} س
+                </span>
+              </div>
+              {isMultiBranch && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  {employeeBranchesList.map((bd) => {
+                    const bIdStr = String(bd.branchId);
+                    const hasDedicated = (state?.rosters || []).some((r) =>
+                      r &&
+                      !r.isUnifiedMaster &&
+                      !String(r.id || '').includes('unified') &&
+                      (!r.month || String(r.month).slice(0, 7) === String(modalMonth || '').slice(0, 7)) &&
+                      (String(r.employeeId) === String(employee.id) || (employee.code && String(r.employeeCode) === String(employee.code))) &&
+                      (String(r.branchId || '') === bIdStr || String(r.id || '').includes(`_b_${bIdStr}`))
+                    );
+                    return (
+                      <span
+                        key={bIdStr}
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: '12px',
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          background: hasDedicated ? '#f0fdf4' : '#fffbeb',
+                          color: hasDedicated ? '#15803d' : '#b45309',
+                          border: `1px solid ${hasDedicated ? '#bbf7d0' : '#fde68a'}`
+                        }}
+                      >
+                        {hasDedicated ? '🟢' : '⚠️'} {bd.branchName}: {hasDedicated ? 'جدول مستقل' : 'مستخرج من الموحد'}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* ── شريط فلاتر الخط الزمني لسجل البصمات (كافة الأيام / ورديات / إجازات / أيام راحة) ── */}
             <div style={{
               display: 'flex',
@@ -2701,8 +2905,26 @@ function AttendancePunchesModalContent({
                     border: timelineFilter === 'off_days' ? 'none' : '1px solid #cbd5e1'
                   }}
                 >
-                  ☕ أيام الراحة المجدولة ({timelineCounts.offDays})
+                  ☕ أيام الراحة ({timelineCounts.offDays})
                 </button>
+                {(timelineCounts.restDayWorkShifts || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTimelineFilter('rest_work')}
+                    style={{
+                      padding: '6px 14px',
+                      borderRadius: '20px',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      background: timelineFilter === 'rest_work' ? 'linear-gradient(135deg, #dc2626, #b91c1c)' : '#fef2f2',
+                      color: timelineFilter === 'rest_work' ? '#ffffff' : '#b91c1c',
+                      border: timelineFilter === 'rest_work' ? 'none' : '1.5px solid #fca5a5'
+                    }}
+                  >
+                    ⚡ عمل في أيام الراحة ({timelineCounts.restDayWorkShifts})
+                  </button>
+                )}
                 {timelineCounts.pastAbsences > 0 && (
                   <button
                     type="button"
@@ -2942,6 +3164,7 @@ function AttendancePunchesModalContent({
                                       onApproveAndCalculateShift={handleApproveAndCalculateShift}
                                       onQuickApproveOvertime={handleQuickApproveOvertime}
                                       onQuickRejectOvertime={handleQuickRejectOvertime}
+                                      onReassignOperationalDate={handleReassignOperationalDate}
                                     />
                                   );
                                 })
@@ -3038,6 +3261,7 @@ function AttendancePunchesModalContent({
                             onApproveAndCalculateShift={handleApproveAndCalculateShift}
                             onQuickApproveOvertime={handleQuickApproveOvertime}
                             onQuickRejectOvertime={handleQuickRejectOvertime}
+                            onReassignOperationalDate={handleReassignOperationalDate}
                           />
                         );
                       })

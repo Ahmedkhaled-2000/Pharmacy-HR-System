@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { arabicWeekday, fmt, isEmployeeActive } from '../../utils/formatters';
 import { DAYS_OF_WEEK, formatTime12H, formatShiftRange12H } from './BranchMonthlyRosterModule';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
+import { resolveEffectiveBranchHireDate } from '../../utils/wagePolicyHelper';
+import { markRosterMutationStarted, markRosterMutationSettled } from '../../utils/rosterMutationFence';
 import { getRealTodayStr } from '../../utils/timeEngine';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import {
@@ -16,7 +18,9 @@ import {
   isNoShiftDayItem,
   isOffDayItem,
   resolveDayItemType,
-  buildNonWorkingDayItem
+  buildNonWorkingDayItem,
+  sanitizeBranchRosterSchedule,
+  mergeBranchDayShiftIntoUnifiedEntry
 } from '../../utils/rosterEngine';
 
 function getDayTypeSelectStyles(dayType) {
@@ -234,8 +238,13 @@ export default function EmployeeRosterEditModal({
   const existingRoster = useMemo(() => {
     if (!targetEmp) return null;
 
-    // 🌟 للموظف متعدد الفروع: البحث عن الجدول الموحد الشامل أولاً لمنع تجزئة أو تفريغ فروع الموظف
+    // 🌟 للموظف متعدد الفروع: استخدام getResolvedEmployeeRoster بدون branchId لأنها تدمج _unified مع تعديلات الفروع الأحدث
     if (isMultiBranchEmp) {
+      const resolvedMaster = getResolvedEmployeeRoster(targetEmp, null, state, selectedMonth);
+      if (resolvedMaster && !resolvedMaster.isFallback && resolvedMaster.schedule && typeof resolvedMaster.schedule === 'object' && Object.keys(resolvedMaster.schedule).length > 0) {
+        return resolvedMaster;
+      }
+
       const unifiedApproved = (state?.rosters || []).find(
         (r) =>
           !r.isFallback &&
@@ -246,12 +255,6 @@ export default function EmployeeRosterEditModal({
           r.schedule && Object.keys(r.schedule).length > 0
       );
       if (unifiedApproved) return unifiedApproved;
-
-      // استرجاع الجدول الموحد الكامل بدون تقييد بفرع محدد
-      const resolvedMaster = getResolvedEmployeeRoster(targetEmp, null, state, selectedMonth);
-      if (resolvedMaster && !resolvedMaster.isFallback && resolvedMaster.schedule && typeof resolvedMaster.schedule === 'object' && Object.keys(resolvedMaster.schedule).length > 0) {
-        return resolvedMaster;
-      }
     }
 
     const resolved = getResolvedEmployeeRoster(targetEmp, targetEmp.branchId || branchId, state, selectedMonth);
@@ -634,7 +637,15 @@ export default function EmployeeRosterEditModal({
   const [defaultApplyBranchId, setDefaultApplyBranchId] = useState('all');
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const targetEmpHireDate = targetEmp?.hireDate || targetEmp?.hiring_date || targetEmp?.contractStartDate;
+  const activeRosterBranchRef = activeBranchTab !== 'all'
+    ? activeBranchTab
+    : (defaultApplyBranchId !== 'all' ? defaultApplyBranchId : null);
+  // عزل صارم: عند اختيار تبويب فرع محدد نلتزم بتاريخ تعيين هذا الفرع فقط؛ وفي العرض الموحد نعتمد أقدم تاريخ تعيين نشط
+  const targetEmpHireDate = (isMultiBranchEmp && activeBranchTab === 'all')
+    ? resolveEffectiveBranchHireDate(targetEmp, null)
+    : (activeRosterBranchRef
+      ? resolveEffectiveBranchHireDate(targetEmp, activeRosterBranchRef)
+      : (targetEmp?.hireDate || targetEmp?.hiring_date || targetEmp?.contractStartDate));
 
   // توليد كافة أيام دورة الرواتب الفعلية للشهر المحدد مع تدقيق تاريخ التعيين
   const cycleDays = useMemo(() => {
@@ -961,7 +972,84 @@ export default function EmployeeRosterEditModal({
   const handleToggleDayType = (dateStr, newType) => {
     setMonthlyDaysSchedule((prev) => {
       const cur = prev[dateStr] || {};
-      const defBId = activeBranchTab !== 'all' ? activeBranchTab : (cur.branchId || defaultBranchId);
+      const isBranchScoped = isMultiBranchEmp && activeBranchTab !== 'all';
+      if (isBranchScoped) {
+        const curShifts = getDayShiftsList(cur);
+        const siblingShifts = curShifts.filter((s) => String(s?.branchId || '') !== String(activeBranchTab));
+        const activeBName = availableBranchesForEmp.find((b) => String(b.id) === String(activeBranchTab))?.name || branchName || '';
+        const prevMap = { ...(cur.branchNonWorkTypes || {}) };
+        if (newType === 'off' || newType === 'no_shift') {
+          if (siblingShifts.length > 0) {
+            prevMap[activeBranchTab] = newType;
+            const totalSiblingHours = Math.round(siblingShifts.reduce((acc, s) => acc + (Number(s.hours) || 0), 0) * 10) / 10;
+            const prim = siblingShifts[0];
+            const sec = siblingShifts[1] || null;
+            return {
+              ...prev,
+              [dateStr]: {
+                ...cur,
+                type: 'shift',
+                isOff: false,
+                isNoShift: false,
+                shifts: siblingShifts,
+                start: prim?.start || '',
+                end: prim?.end || '',
+                hours: totalSiblingHours,
+                branchId: prim?.branchId || defaultBranchId,
+                branchName: prim?.branchName || '',
+                hasSecondShift: Boolean(sec),
+                secondShift: sec ? { ...sec } : null,
+                branchNonWorkTypes: prevMap
+              }
+            };
+          }
+          prevMap[activeBranchTab] = newType;
+          const baseNonWork = buildToggledDayConfig(cur, newType, activeBranchTab, `shift_${Date.now()}`);
+          return {
+            ...prev,
+            [dateStr]: { ...baseNonWork, branchNonWorkTypes: prevMap }
+          };
+        }
+        delete prevMap[activeBranchTab];
+        const hasSelfShift = curShifts.some((s) => String(s?.branchId || '') === String(activeBranchTab));
+        if (!hasSelfShift && siblingShifts.length > 0) {
+          const addedShift = {
+            id: `shift_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+            shiftIndex: siblingShifts.length + 1,
+            branchId: String(activeBranchTab),
+            branchName: activeBName,
+            start: '08:00',
+            end: '16:00',
+            hours: 8
+          };
+          const nextShifts = [...siblingShifts, addedShift];
+          const totalH = Math.round(nextShifts.reduce((acc, s) => acc + (Number(s.hours) || 0), 0) * 10) / 10;
+          return {
+            ...prev,
+            [dateStr]: {
+              ...cur,
+              type: 'shift',
+              isOff: false,
+              isNoShift: false,
+              shifts: nextShifts,
+              start: nextShifts[0].start,
+              end: nextShifts[0].end,
+              hours: totalH,
+              branchId: nextShifts[0].branchId,
+              branchName: nextShifts[0].branchName,
+              hasSecondShift: nextShifts.length > 1,
+              secondShift: nextShifts[1] ? { ...nextShifts[1] } : null,
+              branchNonWorkTypes: prevMap
+            }
+          };
+        }
+        const updatedSelf = buildToggledDayConfig(cur, newType, activeBranchTab, `shift_${Date.now()}`);
+        return {
+          ...prev,
+          [dateStr]: { ...updatedSelf, branchNonWorkTypes: prevMap }
+        };
+      }
+      const defBId = cur.branchId || defaultBranchId;
       const updated = buildToggledDayConfig(cur, newType, defBId, `shift_${Date.now()}`);
       return {
         ...prev,
@@ -1707,7 +1795,7 @@ export default function EmployeeRosterEditModal({
       };
 
       const safeInputs = projectRosterToMonth(combinedInputs, cycleRange || selectedMonth, {
-        hireDate: targetEmpHireDate,
+        hireDate: isMultiBranchEmp ? resolveEffectiveBranchHireDate(targetEmp, null) : targetEmpHireDate,
         branchId: defaultBranchId,
         branchName: branchName || '',
         orgSettings: state?.orgSettings
@@ -1770,10 +1858,12 @@ export default function EmployeeRosterEditModal({
           }
         }
       });
-      // 🛡️ الحصانة المطلقة: تأمين وتثبيت أيام ما قبل التعيين كأيام راحة خارج نطاق التعاقد
+      // 🛡️ الحصانة المطلقة: تأمين أيام ما قبل التعيين فقط إذا كانت سابقة لجميع الفروع النشطة (أو تاريخ الفرع الوحيد)
       if (cycleDays && cycleDays.length > 0) {
+        const minGlobalHire = isMultiBranchEmp ? resolveEffectiveBranchHireDate(targetEmp, null) : targetEmpHireDate;
         cycleDays.forEach((cd) => {
-          if (cd.isPreHire) {
+          const trulyPreAllBranches = Boolean(minGlobalHire && cd.dateStr < minGlobalHire);
+          if (trulyPreAllBranches) {
             safeInputs[cd.dateStr] = {
               type: 'off',
               isOff: true,
@@ -1781,7 +1871,13 @@ export default function EmployeeRosterEditModal({
               hours: 0,
               start: '',
               end: '',
-              label: `خارج نطاق التعاقد (تاريخ التعيين: ${cd.hireDate})`
+              label: `خارج نطاق التعاقد (تاريخ التعيين: ${minGlobalHire})`
+            };
+          } else if (safeInputs[cd.dateStr]?.isPreHire) {
+            const { isPreHire: _dropPre, disabled: _dropDis, ...cleanRest } = safeInputs[cd.dateStr];
+            safeInputs[cd.dateStr] = {
+              ...cleanRest,
+              ...(typeof cleanRest.label === 'string' && cleanRest.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
             };
           }
         });
@@ -1829,8 +1925,19 @@ export default function EmployeeRosterEditModal({
         };
 
         // 🌟 حصر معرفات الروستر القديمة لتسجيلها في شواهد القبور وحذفها ذرياً من السيرفر
+        const isBranchScopedSubmit = isMultiBranchEmp && activeBranchTab !== 'all';
+        const scopedBranchObj = isBranchScopedSubmit
+          ? availableBranchesForEmp.find((b) => String(b.id) === String(activeBranchTab))
+          : null;
+        const scopedBranchId = isBranchScopedSubmit ? String(activeBranchTab) : null;
+        const scopedBranchName = scopedBranchObj?.name || allBranches.find((b) => String(b.id) === String(scopedBranchId))?.name || '';
         const replacedRosterIds = (state?.rosters || [])
-          .filter(isTargetEmpRosterForSameCycle)
+          .filter((r) => {
+            if (!isTargetEmpRosterForSameCycle(r)) return false;
+            if (!isBranchScopedSubmit) return true;
+            const rIsUni = Boolean(r.isUnifiedMaster || String(r.id || '').includes('unified'));
+            return !rIsUni && String(r.branchId || '') === scopedBranchId;
+          })
           .map(r => r.id)
           .filter(Boolean);
 
@@ -1838,10 +1945,95 @@ export default function EmployeeRosterEditModal({
         let masterRosterObj = null;
         let branchRosterObjs = [];
         let newRosterObj = null;
+        let branchSplits = null;
 
-        if (isMultiBranchEmp) {
+        if (isBranchScopedSubmit) {
+          const buildScopedBranchPayload = () => {
+            const rawBranchSched = {};
+            Object.entries(safeInputs).forEach(([k, v]) => {
+              if (!v || typeof v !== 'object') return;
+              const explicitNonWork = v.branchNonWorkTypes?.[scopedBranchId];
+              const dayShifts = getDayShiftsList(v).filter((s) => String(s?.branchId || '') === scopedBranchId);
+              if (dayShifts.length === 0 && explicitNonWork === 'no_shift') {
+                rawBranchSched[k] = buildNonWorkingDayItem('no_shift', {
+                  branchId: scopedBranchId,
+                  branchName: scopedBranchName,
+                  editedByAdmin: true
+                });
+              } else {
+                rawBranchSched[k] = v;
+              }
+            });
+            return sanitizeBranchRosterSchedule(rawBranchSched, scopedBranchId, targetEmp, allBranches);
+          };
+
+          const scopedSchedule = buildScopedBranchPayload();
+          const targetBranchRosterId = `roster_${targetEmp.id}_${selectedMonth}_b_${scopedBranchId}`;
+          const nowSaveStamp = new Date().toISOString();
+          const scopedBranchRosterObj = {
+            id: targetBranchRosterId,
+            employeeId: targetEmp.id,
+            employeeCode: targetEmp.code || '',
+            employeeName: targetEmp.name,
+            branchId: scopedBranchId,
+            branchName: scopedBranchName,
+            isMultiBranch: true,
+            isUnifiedMaster: false,
+            month: selectedMonth,
+            fromDate: fromDate || cycleRange?.startDate,
+            toDate: toDate || cycleRange?.endDate,
+            schedule: scopedSchedule,
+            status: 'approved',
+            adminApproved: true,
+            branchApproved: true,
+            approvedAt: nowSaveStamp,
+            approvedBy: `الإدارة العليا (جدول فرع ${scopedBranchName})`,
+            notes: notes.trim(),
+            updatedAt: nowSaveStamp
+          };
+
+          const existingMaster = (state?.rosters || []).find(
+            (r) => isTargetEmpRosterForSameCycle(r) && (r.isUnifiedMaster || String(r.id || '').includes('unified'))
+          );
+          const mergedMasterSched = { ...(existingMaster?.schedule || {}) };
+          Object.entries(scopedSchedule).forEach(([k, bDay]) => {
+            if (/^\d{4}-\d{2}-\d{2}$/.test(k) && !bDay?.isPreHire) {
+              mergedMasterSched[k] = mergeBranchDayShiftIntoUnifiedEntry(
+                mergedMasterSched[k],
+                scopedBranchId,
+                bDay,
+                scopedBranchName
+              );
+            }
+          });
+          masterRosterObj = {
+            ...(existingMaster || {}),
+            id: existingMaster?.id || `roster_${targetEmp.id}_${selectedMonth}_unified`,
+            employeeId: targetEmp.id,
+            employeeCode: targetEmp.code || '',
+            employeeName: targetEmp.name,
+            branchId: effectiveBranchId,
+            branchName: effectiveBranchName,
+            isUnifiedMaster: true,
+            isMultiBranch: true,
+            month: selectedMonth,
+            fromDate: fromDate || cycleRange?.startDate,
+            toDate: toDate || cycleRange?.endDate,
+            schedule: mergedMasterSched,
+            status: 'approved',
+            adminApproved: true,
+            branchApproved: true,
+            approvedAt: existingMaster?.approvedAt || nowSaveStamp,
+            updatedAt: nowSaveStamp
+          };
+
+          branchRosterObjs = [scopedBranchRosterObj];
+          const replacedIdSet = new Set([scopedBranchRosterObj.id, masterRosterObj.id, ...replacedRosterIds]);
+          const preservedOtherRosters = (state?.rosters || []).filter((r) => r && !replacedIdSet.has(r.id));
+          updatedRosters = [scopedBranchRosterObj, masterRosterObj, ...preservedOtherRosters];
+        } else if (isMultiBranchEmp) {
           // 🌟 تقسيم ذكي وتلقائي لكل فرع على حدة مع جدول موحد رئيسي متكامل
-          const branchSplits = splitUnifiedRosterForBranches(safeInputs, targetEmp, allBranches);
+          branchSplits = splitUnifiedRosterForBranches(safeInputs, targetEmp, allBranches);
 
           // حذف أي جداول سابقة لهذا الموظف لنفس الدورة لمنع التكرار أو التضارب
           const otherEmpRosters = (state?.rosters || []).filter((r) => !isTargetEmpRosterForSameCycle(r));
@@ -1878,6 +2070,7 @@ export default function EmployeeRosterEditModal({
             branchId: bs.branchId,
             branchName: bs.branchName,
             isMultiBranch: true,
+            isUnifiedMaster: false,
             month: selectedMonth,
             fromDate: fromDate || cycleRange?.startDate,
             toDate: toDate || cycleRange?.endDate,
@@ -1923,21 +2116,25 @@ export default function EmployeeRosterEditModal({
           updatedRosters = [newRosterObj, ...otherEmpRosters];
         }
 
-        // 🌟 حسم وتجاوز أي طلبات روستر أو تعديل شيفت سابقة لهذا الموظف لنفس الشهر كي لا تعود لتخطف الجدول المعتمد
+        // 🌟 حسم وتجاوز أي طلبات روستر أو تعديل شيفت سابقة لهذا الموظف لنفس الشهر (والفرع إذا كان التعديل خاصاً بفرع)
+        const modifiedRequests = [];
         const updatedRequests = (state?.requests || []).map((r) => {
           if (
             r &&
             (String(r.employeeId) === String(targetEmp.id) || (targetEmp.code && String(r.employeeCode) === String(targetEmp.code))) &&
+            (!isBranchScopedSubmit || !r.branchId || String(r.branchId) === scopedBranchId) &&
             (r.month === selectedMonth || !r.month || (r.date && r.date.startsWith(selectedMonth))) &&
             (r.type === 'roster_update' || r.type === 'roster_edit' || r.type === 'roster_edit_request' || r.type === 'schedule_edit' || r.type === 'shift_adjustment')
           ) {
-            return {
+            const patchedReq = {
               ...r,
               status: 'superseded',
               supersededByAdmin: true,
               supersededAt: new Date().toISOString(),
               supersededReason: 'تم استبداله وتعيين جدول رسمي جديد ومباشر من الإدارة العليا'
             };
+            modifiedRequests.push(patchedReq);
+            return patchedReq;
           }
           return r;
         });
@@ -1947,19 +2144,39 @@ export default function EmployeeRosterEditModal({
           id: `notif_roster_${Date.now()}`,
           employeeId: targetEmp.id,
           title: '📅 تم اعتماد وتعيين جدولك الشهري',
-          message: `قامت الإدارة العليا باعتماد وتعيين جدولك الشهري لشهر (${selectedMonth}) للفرع (${effectiveBranchName}) بنجاح.`,
+          message: `قامت الإدارة العليا باعتماد وتعيين جدولك الشهري لشهر (${selectedMonth}) للفرع (${isBranchScopedSubmit ? scopedBranchName : effectiveBranchName}) بنجاح.`,
           type: 'roster_approved',
           createdAt: new Date().toISOString(),
           read: false
         };
 
+        const nowSaveIso = new Date().toISOString();
         let updatedEmployees = state?.employees || [];
-        if (isMultiBranchEmp && targetEmp) {
-          const branchSplits = splitUnifiedRosterForBranches(safeInputs, targetEmp, allBranches);
+        if (isBranchScopedSubmit && targetEmp) {
+          const scopedSched = branchRosterObjs[0]?.schedule || {};
           updatedEmployees = (state?.employees || []).map((emp) => {
             if (String(emp.id) === String(targetEmp.id)) {
               const newDetails = (emp.branchesDetails || []).map((bd) => {
-                const sp = branchSplits.find((s) => String(s.branchId) === String(bd.branchId));
+                if (String(bd.branchId) === scopedBranchId) {
+                  return { ...bd, schedule: scopedSched };
+                }
+                return bd;
+              });
+              return {
+                ...emp,
+                branchesDetails: newDetails,
+                roster: { ...(emp.roster || {}), schedule: masterRosterObj?.schedule || emp.roster?.schedule || {} },
+                updatedAt: nowSaveIso
+              };
+            }
+            return emp;
+          });
+        } else if (isMultiBranchEmp && targetEmp) {
+          const splitsToUse = branchSplits || splitUnifiedRosterForBranches(safeInputs, targetEmp, allBranches);
+          updatedEmployees = (state?.employees || []).map((emp) => {
+            if (String(emp.id) === String(targetEmp.id)) {
+              const newDetails = (emp.branchesDetails || []).map((bd) => {
+                const sp = splitsToUse.find((s) => String(s.branchId) === String(bd.branchId));
                 if (sp) {
                   return { ...bd, schedule: sp.schedule };
                 }
@@ -1968,7 +2185,8 @@ export default function EmployeeRosterEditModal({
               return {
                 ...emp,
                 branchesDetails: newDetails,
-                roster: { ...(emp.roster || {}), schedule: safeInputs }
+                roster: { ...(emp.roster || {}), schedule: safeInputs },
+                updatedAt: nowSaveIso
               };
             }
             return emp;
@@ -1985,7 +2203,8 @@ export default function EmployeeRosterEditModal({
               return {
                 ...emp,
                 branchesDetails: cleanedBranches.length > 0 ? cleanedBranches : emp.branchesDetails,
-                roster: { ...(emp.roster || {}), schedule: safeInputs }
+                roster: { ...(emp.roster || {}), schedule: safeInputs },
+                updatedAt: nowSaveIso
               };
             }
             return emp;
@@ -2012,85 +2231,95 @@ export default function EmployeeRosterEditModal({
           options: { reason: 'تعديل واعتماد الجدول الشهري', clearPenaltiesOnChangedDates: false }
         });
 
-        // ⚡ 1. تحديث الحالة فوراً على الشاشة (Optimistic UI)
+        const newRostersListPre = (isBranchScopedSubmit
+          ? [...branchRosterObjs, masterRosterObj]
+          : (isMultiBranchEmp ? [masterRosterObj, ...branchRosterObjs] : [newRosterObj])
+        ).filter(Boolean);
+        const fenceRosterIds = newRostersListPre.map((r) => r?.id).filter(Boolean);
+        markRosterMutationStarted(targetEmp.id, fenceRosterIds);
+
+        // ⚡ 1. تحديث الحالة وبثها وحفظها في IndexedDB قبل التثبيت السحابي لمنع ارتداد التعديلات عند إعادة التحميل
         setState?.(reconciledState);
-
-        // ⚡ 2. بث التغيير وحفظه في الذاكرة المحلية فوراً
-        saveStateLocally(reconciledState).catch(() => { });
         broadcastStateChange(reconciledState);
+        await saveStateLocally(reconciledState).catch(() => { });
 
-        // ⚡ 3. إظهار إشعار النجاح فوراً للمستخدم
-        if (reconSummary?.waivedDeductionMinutes > 0) {
-          showToast?.(`✅ تم اعتماد الجدول وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة خصم (${reconSummary.waivedAmount} ج.م) تلقائياً لتطابق الحضور!`, 'success');
-        } else {
-          showToast?.(`✅ تم تعيين واعتماد الجدول الشهري للموظف (${targetEmp.name}) بنجاح!`, 'success');
+        // ⚡ 2. المزامنة الذرية السريعة مع الخادم مع انتظار التأكيد الفعلي قبل إغلاق النافذة
+        let atomicSaveSuccess = false;
+        try {
+          const newRostersList = newRostersListPre;
+          const newRosterIds = new Set(newRostersList.map(r => r?.id).filter(Boolean));
+          const safeDeletedRosterIds = (replacedRosterIds || []).filter(id => !newRosterIds.has(id));
+
+          const effectiveFromDate = fromDate || cycleRange?.startDate || (cycleDateKeys.length > 0 ? cycleDateKeys.slice().sort()[0] : null);
+          const effectiveToDate = toDate || cycleRange?.endDate || (cycleDateKeys.length > 0 ? cycleDateKeys.slice().sort().reverse()[0] : null);
+
+          const isDateInRosterCycle = (d) => {
+            if (!d) return false;
+            if (effectiveFromDate && effectiveToDate) {
+              return d >= effectiveFromDate && d <= effectiveToDate;
+            }
+            return !selectedMonth || String(d).slice(0, 7) === selectedMonth;
+          };
+
+          const changedShifts = (reconciledState.shifts || []).filter(s =>
+            s && (String(s.employeeId) === String(targetEmp.id) || (targetEmp.code && String(s.employeeCode) === String(targetEmp.code))) &&
+            isDateInRosterCycle(s.date)
+          );
+          const changedLateIncidents = (reconciledState.lateIncidents || []).filter(inc =>
+            inc && (String(inc.employeeId) === String(targetEmp.id) || (targetEmp.code && String(inc.employeeCode) === String(targetEmp.code))) &&
+            isDateInRosterCycle(inc.date)
+          );
+          const empBranchesSchedMap = {};
+          const updatedEmpObj = (reconciledState.employees || []).find(e =>
+            e && (String(e.id) === String(targetEmp.id) || (targetEmp.code && String(e.code) === String(targetEmp.code)))
+          );
+          (updatedEmpObj?.branchesDetails || []).forEach(bd => {
+            if (bd?.branchId && bd?.schedule) empBranchesSchedMap[String(bd.branchId)] = bd.schedule;
+          });
+
+          const atomicRes = await apiSaveRosterAtomic({
+            employeeId: targetEmp.id,
+            employeeCode: targetEmp.code || '',
+            employeeName: targetEmp.name,
+            month: selectedMonth,
+            fromDate: effectiveFromDate,
+            toDate: effectiveToDate,
+            branchId: isBranchScopedSubmit ? scopedBranchId : effectiveBranchId,
+            branchName: isBranchScopedSubmit ? scopedBranchName : effectiveBranchName,
+            preserveOtherBranchRosters: Boolean(isBranchScopedSubmit),
+            roster: isBranchScopedSubmit ? branchRosterObjs[0] : (isMultiBranchEmp ? masterRosterObj : newRosterObj),
+            rosters: newRostersList,
+            employeeBranchesSchedules: empBranchesSchedMap,
+            shifts: changedShifts,
+            lateIncidents: changedLateIncidents,
+            requests: modifiedRequests,
+            notifications: [newNotification],
+            deletedRosterIds: safeDeletedRosterIds
+          }, { keepalive: true });
+          atomicSaveSuccess = Boolean(atomicRes?.success);
+        } catch (atomicErr) {
+          console.warn('[RosterAtomicSave] Background sync fallback:', atomicErr);
         }
 
-        // ⚡ 4. إغلاق النافذة فوراً وبشكل لحظي دون أي انتظار (< 10ms)
-        onClose?.();
-
-        // ⚡ 5. المزامنة الذرية في الخلفية مع الخادم دون تجميد واجهة المستخدم إطلاقاً
-        (async () => {
-          let atomicSaveSuccess = false;
+        if (!atomicSaveSuccess && saveState) {
           try {
-            const newRostersList = isMultiBranchEmp ? [masterRosterObj, ...branchRosterObjs].filter(Boolean) : [newRosterObj].filter(Boolean);
-            const newRosterIds = new Set(newRostersList.map(r => r?.id).filter(Boolean));
-            const safeDeletedRosterIds = (replacedRosterIds || []).filter(id => !newRosterIds.has(id));
-
-            const effectiveFromDate = fromDate || cycleRange?.startDate || (cycleDateKeys.length > 0 ? cycleDateKeys.slice().sort()[0] : null);
-            const effectiveToDate = toDate || cycleRange?.endDate || (cycleDateKeys.length > 0 ? cycleDateKeys.slice().sort().reverse()[0] : null);
-
-            const isDateInRosterCycle = (d) => {
-              if (!d) return false;
-              if (effectiveFromDate && effectiveToDate) {
-                return d >= effectiveFromDate && d <= effectiveToDate;
-              }
-              return !selectedMonth || String(d).slice(0, 7) === selectedMonth;
-            };
-
-            // ⚡ حمولة مركزة ودقيقة للغاية تشمل كامل نطاق دورة الروستر (من 21 السابق إلى 20 الحالي)
-            const changedShifts = (reconciledState.shifts || []).filter(s =>
-              s && (String(s.employeeId) === String(targetEmp.id) || (targetEmp.code && String(s.employeeCode) === String(targetEmp.code))) &&
-              isDateInRosterCycle(s.date)
-            );
-            const changedEmployees = (reconciledState.employees || []).filter(e =>
-              e && (String(e.id) === String(targetEmp.id) || (targetEmp.code && String(e.code) === String(targetEmp.code)))
-            );
-            const changedLateIncidents = (reconciledState.lateIncidents || []).filter(inc =>
-              inc && (String(inc.employeeId) === String(targetEmp.id) || (targetEmp.code && String(inc.employeeCode) === String(targetEmp.code))) &&
-              isDateInRosterCycle(inc.date)
-            );
-
-            await apiSaveRosterAtomic({
-              employeeId: targetEmp.id,
-              employeeCode: targetEmp.code || '',
-              employeeName: targetEmp.name,
-              month: selectedMonth,
-              fromDate: effectiveFromDate,
-              toDate: effectiveToDate,
-              branchId: effectiveBranchId,
-              branchName: effectiveBranchName,
-              roster: isMultiBranchEmp ? masterRosterObj : newRosterObj,
-              rosters: newRostersList,
-              employees: changedEmployees,
-              shifts: changedShifts,
-              lateIncidents: changedLateIncidents,
-              requests: reconciledState.requests,
-              notifications: reconciledState.notifications,
-              deletedRosterIds: safeDeletedRosterIds
-            });
+            await saveState(reconciledState, { entityType: 'rosters', immediate: true, keepalive: true });
             atomicSaveSuccess = true;
-          } catch (atomicErr) {
-            console.warn('[RosterAtomicSave] Background sync fallback:', atomicErr);
+          } catch (err) {
+            console.error('[RosterSave] Fallback failed:', err);
           }
+        }
+        markRosterMutationSettled(targetEmp.id, fenceRosterIds);
 
-          if (!atomicSaveSuccess && saveState) {
-            saveState(reconciledState, { entityType: 'rosters' }).catch(err => {
-              console.error('[RosterSave] Fallback failed:', err);
-              showToast?.('⚠️ تعذر المزامنة السحابية، تم حفظ الجدول محلياً', 'warning');
-            });
-          }
-        })();
+        if (!atomicSaveSuccess) {
+          showToast?.('⚠️ تعذر تأكيد المزامنة السحابية — تم حفظ الجدول محلياً وسيتم ترحيله تلقائياً', 'warning');
+        } else if (reconSummary?.waivedDeductionMinutes > 0) {
+          showToast?.(`✅ تم اعتماد الجدول وتثبيته وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة خصم (${reconSummary.waivedAmount} ج.م)!`, 'success');
+        } else {
+          showToast?.(`✅ تم تعيين واعتماد الجدول الشهري لـ (${targetEmp.name}) وتثبيته نهائياً بالسحابة!`, 'success');
+        }
+
+        onClose?.();
       } else {
         // ─────────────────────────────────────────────────────────────
         // الحالة الثانية: مدير الفرع (Branch Manager) ➔ إنشاء طلب اعتماد للإدارة
@@ -2939,15 +3168,18 @@ export default function EmployeeRosterEditModal({
                         }
 
                         const conf = monthlyDaysSchedule[day.dateStr] || { ...DEFAULT_SCHEDULE[day.dayLabel], branchId: defaultBranchId };
-                        const dayType = resolveDayItemType(conf);
+                        const dayShifts = getDayShiftsList(conf);
+                        const hasShiftInActiveBranch = activeBranchTab === 'all' || dayShifts.some(s => String(s.branchId) === activeBranchTab);
+                        const rawDayType = resolveDayItemType(conf);
+                        const dayType = (isMultiBranchEmp && activeBranchTab !== 'all' && !hasShiftInActiveBranch)
+                          ? (conf?.branchNonWorkTypes?.[activeBranchTab] || (rawDayType === 'no_shift' ? 'no_shift' : 'off'))
+                          : rawDayType;
                         const isOff = dayType === 'off';
                         const isNoShift = dayType === 'no_shift';
                         const isNonWork = isOff || isNoShift;
                         const dtStyle = getDayTypeSelectStyles(dayType);
                         const isFri = day.dayLabel === 'الجمعة';
-                        const dayShifts = getDayShiftsList(conf);
                         const hasOverlap = checkAnyShiftsOverlap(dayShifts);
-                        const hasShiftInActiveBranch = activeBranchTab === 'all' || dayShifts.some(s => String(s.branchId) === activeBranchTab);
 
                         return (
                           <tr

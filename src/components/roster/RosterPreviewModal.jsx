@@ -2,7 +2,9 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { getEmpDisplayName, arabicWeekday, getRealTodayStr } from '../../utils/formatters';
 import { getCycleDateRange, getActivePayrollMonth } from '../../utils/periodEngine';
-import { getEmployeeDaySchedule, getDayScheduleFromMap, getResolvedEmployeeRoster, normalizeDateStr, isVariableScheduleProfile, isNoShiftDayItem, isOffDayItem, resolveDayItemType, buildNonWorkingDayItem } from '../../utils/rosterEngine';
+import { getEmployeeDaySchedule, getDayScheduleFromMap, getResolvedEmployeeRoster, normalizeDateStr, isVariableScheduleProfile, isNoShiftDayItem, isOffDayItem, resolveDayItemType, buildNonWorkingDayItem, mergeBranchDayShiftIntoUnifiedEntry, sanitizeBranchRosterSchedule, splitUnifiedRosterForBranches, inspectMultiBranchRosterIsolation, buildIsolatedBranchRostersForEmployee } from '../../utils/rosterEngine';
+import { resolveEffectiveBranchHireDate } from '../../utils/wagePolicyHelper';
+import { markRosterMutationStarted, markRosterMutationSettled } from '../../utils/rosterMutationFence';
 import { reconcileEmployeeScheduleOrPunchChange } from '../../utils/latePenaltyEngine';
 import { apiSaveRosterAtomic } from '../../utils/apiClient';
 import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync';
@@ -90,6 +92,7 @@ export default function RosterPreviewModal({
   const [editHours, setEditHours] = useState(8);
   const [editNote, setEditNote] = useState('');
   const [savingDayEdit, setSavingDayEdit] = useState(false);
+  const [isolatingBranches, setIsolatingBranches] = useState(false);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -185,12 +188,15 @@ export default function RosterPreviewModal({
     return list;
   }, [cycleRange]);
 
-  // 🛡️ فحص وتدقيق تاريخ التعيين الرسمي للموظف
-  const rawHireDate = currentEmployee?.hireDate || currentEmployee?.hiring_date || currentEmployee?.contractStartDate;
-  const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
-
   // 🏢 فحص تعدد الفروع للموظف
   const isMultiBranch = Boolean(currentEmployee?.branchesDetails && currentEmployee.branchesDetails.length > 1);
+
+  // 🛡️ فحص وتدقيق تاريخ التعيين الرسمي للموظف مع عزل كامل لتاريخ تعيين كل فرع
+  const rawHireDate = currentEmployee?.hireDate || currentEmployee?.hiring_date || currentEmployee?.contractStartDate;
+  const globalHireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
+  const hireDate = isMultiBranch
+    ? (resolveEffectiveBranchHireDate(currentEmployee, activeBranchTab !== 'all' ? activeBranchTab : null) || globalHireDate)
+    : globalHireDate;
 
   // مصفوفة فروع الموظف المعرفة بدقة
   const employeeBranches = useMemo(() => {
@@ -229,6 +235,37 @@ export default function RosterPreviewModal({
     }
     return null;
   }, [isMultiBranch, editingDay, editBranchId, employeeBranches, state, currentEmployee]);
+
+  // ── مراقب العزل والتداخل بين الفروع للموظف متعدد الفروع ──
+  const branchIsolationHealth = useMemo(() => {
+    if (!currentEmployee || !isMultiBranch) {
+      return { isMultiBranch: false, totalBranches: 0, dedicatedCount: 0, items: [], missingBranchIds: [], overlapDates: [], hasIssues: false };
+    }
+    return inspectMultiBranchRosterIsolation(currentEmployee, state, activeMonth, cycleDates);
+  }, [currentEmployee, isMultiBranch, state, activeMonth, cycleDates]);
+
+  // ── ملخص حالة اليوم المختار عبر كافة فروع الموظف متعدد الفروع ──
+  const editingDayBranchStatuses = useMemo(() => {
+    if (!currentEmployee || !isMultiBranch || !editingDay?.dateStr) return [];
+    return employeeBranches.map((b) => {
+      const bHire = resolveEffectiveBranchHireDate(currentEmployee, b.branchId);
+      if (bHire && editingDay.dateStr < bHire) {
+        return { branchId: b.branchId, branchName: b.branchName, kind: 'pre_hire', label: `🔒 خارج التعاقد (من ${bHire})` };
+      }
+      const s = getEmployeeDaySchedule(currentEmployee.id, editingDay.dateStr, state, b.branchId);
+      const t = s ? resolveDayItemType(s) : 'unscheduled';
+      if (!s) {
+        return { branchId: b.branchId, branchName: b.branchName, kind: 'unscheduled', label: 'غير محدد' };
+      }
+      if (t === 'no_shift') {
+        return { branchId: b.branchId, branchName: b.branchName, kind: 'no_shift', label: '⏸️ ليس له وردية' };
+      }
+      if (t === 'off') {
+        return { branchId: b.branchId, branchName: b.branchName, kind: 'off', label: '🔴 راحة أسبوعية' };
+      }
+      return { branchId: b.branchId, branchName: b.branchName, kind: 'shift', label: `🟢 ${s.start || '—'}-${s.end || '—'}` };
+    });
+  }, [currentEmployee, isMultiBranch, editingDay, employeeBranches, state]);
 
   if (!currentEmployee) return null;
 
@@ -281,9 +318,16 @@ export default function RosterPreviewModal({
 
   // ── فتح نافذة تعديل شفت يوم معين مع دعم الفروع المحددة وتأمين ما قبل التعيين ──
   const handleOpenEditDay = (dateStr, dayName, currentShift, targetBranchId = null) => {
-    // 🛡️ الحصانة المطلقة: منع تعديل أي يوم يقع قبل تاريخ التعيين الرسمي
-    if (hireDate && dateStr < hireDate) {
-      showToast?.(`⚠️ لا يمكن تعديل هذا اليوم: يقع قبل تاريخ التعيين الرسمي للموظف (${hireDate}) وهو خارج نطاق التعاقد`, 'warning');
+    const resolvedBranchId = String(
+      targetBranchId || (activeBranchTab !== 'all' ? activeBranchTab : (employeeBranches[0]?.branchId || currentEmployee.branchId || ''))
+    );
+    const branchHireDate = isMultiBranch
+      ? (resolveEffectiveBranchHireDate(currentEmployee, resolvedBranchId) || hireDate)
+      : hireDate;
+
+    // 🛡️ الحصانة المطلقة: منع تعديل أي يوم يقع قبل تاريخ التعيين الرسمي للفرع المحدد
+    if (branchHireDate && dateStr < branchHireDate) {
+      showToast?.(`⚠️ لا يمكن تعديل هذا اليوم: يقع قبل تاريخ التعيين الرسمي لهذا الفرع (${branchHireDate}) وهو خارج نطاق التعاقد`, 'warning');
       return;
     }
 
@@ -292,9 +336,6 @@ export default function RosterPreviewModal({
     const s = currentShift?.start || '08:00';
     const e = currentShift?.end || '16:00';
 
-    const resolvedBranchId = String(
-      targetBranchId || (activeBranchTab !== 'all' ? activeBranchTab : (employeeBranches[0]?.branchId || currentEmployee.branchId || ''))
-    );
     const branchObj = employeeBranches.find((b) => b.branchId === resolvedBranchId);
     const bHours = branchObj?.workHoursPerDay || currentEmployee.workHoursPerDay || 8;
     const computedH = (!isNonWork && s && e) ? calculateHoursBetween(s, e) : (isNonWork ? 0 : bHours);
@@ -372,28 +413,46 @@ export default function RosterPreviewModal({
       const existingRosters = state?.rosters || [];
       const targetMonthKey = activeMonth || cycleRange.month || targetDay.dateStr.slice(0, 7);
 
-      // البحث عن جدول الفرع المحدد أو الجدول الموحد
+      // البحث عن جدول الفرع المحدد بدون التقاط _unified كبديل خاطئ
+      const canonicalBranchRosterId = isMultiBranch
+        ? `roster_${currentEmployee.id}_${targetMonthKey}_b_${targetBId}`
+        : `roster_${currentEmployee.id}_${targetMonthKey}`;
       const matchingBranchRoster = existingRosters.find((r) =>
         (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
         (!r.month || r.month === targetMonthKey) &&
-        (String(r.branchId || '') === targetBId || (!r.branchId && !isMultiBranch))
+        !r.isUnifiedMaster &&
+        !(r.id && String(r.id).includes('unified')) &&
+        (String(r.id || '') === canonicalBranchRosterId || String(r.branchId || '') === targetBId || (!r.branchId && !isMultiBranch))
       );
 
       // البحث عن الجدول الرئيسي إن وجد
       const matchingMasterRoster = existingRosters.find((r) =>
         (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
         (!r.month || r.month === targetMonthKey) &&
-        (r.isUnifiedMaster || !r.branchId)
+        (r.isUnifiedMaster || (r.id && String(r.id).includes('unified')) || !r.branchId)
       );
 
-      const baseBranchSchedule = matchingBranchRoster?.schedule || {};
-      const updatedBranchSchedule = {
-        ...baseBranchSchedule,
+      let baseBranchSchedule = matchingBranchRoster?.schedule || null;
+      if ((!baseBranchSchedule || Object.keys(baseBranchSchedule).length === 0) && isMultiBranch) {
+        const resolvedForBranch = getResolvedEmployeeRoster(currentEmployee, targetBId, state, targetMonthKey);
+        if (resolvedForBranch?.schedule && Object.keys(resolvedForBranch.schedule).length > 0) {
+          baseBranchSchedule = resolvedForBranch.schedule;
+        } else if (matchingMasterRoster?.schedule) {
+          const splitMatch = splitUnifiedRosterForBranches(matchingMasterRoster.schedule, currentEmployee, state?.branches || [])
+            .find((bs) => String(bs.branchId) === targetBId);
+          if (splitMatch?.schedule) baseBranchSchedule = splitMatch.schedule;
+        }
+      }
+      const rawUpdatedBranchSchedule = {
+        ...(baseBranchSchedule || {}),
         [targetDay.dateStr]: shiftPayload
       };
+      const updatedBranchSchedule = isMultiBranch
+        ? sanitizeBranchRosterSchedule(rawUpdatedBranchSchedule, targetBId, currentEmployee, state?.branches || [])
+        : rawUpdatedBranchSchedule;
 
       const nowIso = new Date().toISOString();
-      const rosterId = matchingBranchRoster?.id || `roster_${currentEmployee.id}_${targetBId}_${targetMonthKey}`;
+      const rosterId = canonicalBranchRosterId;
       const updatedBranchRosterObj = {
         ...(matchingBranchRoster || {}),
         id: rosterId,
@@ -403,6 +462,9 @@ export default function RosterPreviewModal({
         month: targetMonthKey,
         status: 'approved',
         adminApproved: true,
+        branchApproved: true,
+        isMultiBranch: Boolean(isMultiBranch),
+        isUnifiedMaster: false,
         branchId: targetBId,
         branchName: targetBName,
         schedule: updatedBranchSchedule,
@@ -413,18 +475,39 @@ export default function RosterPreviewModal({
       let updatedMasterRosterObj = null;
       if (matchingMasterRoster && matchingMasterRoster.id !== rosterId) {
         const baseMasterSched = matchingMasterRoster.schedule || {};
+        const mergedMasterDayEntry = isMultiBranch
+          ? mergeBranchDayShiftIntoUnifiedEntry(baseMasterSched[targetDay.dateStr], targetBId, shiftPayload, targetBName)
+          : shiftPayload;
         updatedMasterRosterObj = {
           ...matchingMasterRoster,
           schedule: {
             ...baseMasterSched,
-            [targetDay.dateStr]: shiftPayload
+            [targetDay.dateStr]: mergedMasterDayEntry
           },
           updatedAt: nowIso
         };
       }
 
+      const legacySameBranchIds = new Set(
+        existingRosters
+          .filter((r) =>
+            r &&
+            r.id &&
+            !r.isUnifiedMaster &&
+            !(String(r.id).includes('unified')) &&
+            (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
+            (!r.month || r.month === targetMonthKey) &&
+            String(r.branchId || '') === targetBId &&
+            String(r.id) !== rosterId
+          )
+          .map((r) => String(r.id))
+      );
+
       const otherRosters = existingRosters.filter((r) =>
-        r.id !== updatedBranchRosterObj.id && (!updatedMasterRosterObj || r.id !== updatedMasterRosterObj.id)
+        r &&
+        r.id !== updatedBranchRosterObj.id &&
+        (!updatedMasterRosterObj || r.id !== updatedMasterRosterObj.id) &&
+        !legacySameBranchIds.has(String(r.id))
       );
       const updatedRosters = [updatedBranchRosterObj];
       if (updatedMasterRosterObj) {
@@ -436,16 +519,19 @@ export default function RosterPreviewModal({
         if (String(emp.id) === String(currentEmployee.id) || (currentEmployee.code && String(emp.code) === String(currentEmployee.code))) {
           const updatedBranchesDetails = (emp.branchesDetails || []).map((bd) => {
             if (String(bd.branchId) === String(targetBId)) {
+              const sanitizedBdSched = isMultiBranch
+                ? sanitizeBranchRosterSchedule({ ...(bd.schedule || {}), [targetDay.dateStr]: shiftPayload }, targetBId, emp, state?.branches || [])
+                : { ...(bd.schedule || {}), [targetDay.dateStr]: shiftPayload };
               return {
                 ...bd,
-                schedule: {
-                  ...(bd.schedule || {}),
-                  [targetDay.dateStr]: shiftPayload
-                }
+                schedule: sanitizedBdSched
               };
             }
             return bd;
           });
+          const mergedRootRosterDay = isMultiBranch
+            ? mergeBranchDayShiftIntoUnifiedEntry(emp.roster?.schedule?.[targetDay.dateStr], targetBId, shiftPayload, targetBName)
+            : shiftPayload;
           return {
             ...emp,
             branchesDetails: updatedBranchesDetails.length > 0 ? updatedBranchesDetails : emp.branchesDetails,
@@ -453,7 +539,7 @@ export default function RosterPreviewModal({
               ...(emp.roster || {}),
               schedule: {
                 ...(emp.roster?.schedule || {}),
-                [targetDay.dateStr]: shiftPayload
+                [targetDay.dateStr]: mergedRootRosterDay
               }
             },
             updatedAt: nowIso
@@ -462,18 +548,30 @@ export default function RosterPreviewModal({
         return emp;
       });
 
-      // إلغاء أو تسوية أي طلب قديم لنفس التاريخ
+      // تسوية فقط طلبات الروستر/تعديل الشفت القديمة لنفس التاريخ والفرع (مع حماية تامة للإجازات والأذونات والسلف والجزاءات)
+      const ROSTER_SUPERSEDABLE_TYPES = new Set([
+        'roster_update',
+        'roster_edit',
+        'roster_edit_request',
+        'schedule_edit',
+        'shift_adjustment',
+        'shift_edit'
+      ]);
+      const modifiedRequests = [];
       const updatedRequests = (state?.requests || []).map((r) => {
-        if (
-          r && (String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code))) &&
-          (r.date === targetDay.dateStr || (r.schedule && r.schedule[targetDay.dateStr]) || (r.newSchedule && r.newSchedule[targetDay.dateStr]))
-        ) {
+        if (!r) return r;
+        const reqType = String(r.type || r.requestType || '').toLowerCase();
+        if (!ROSTER_SUPERSEDABLE_TYPES.has(reqType)) return r;
+        const sameEmp = String(r.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(r.employeeCode) === String(currentEmployee.code));
+        if (!sameEmp) return r;
+        if (isMultiBranch && r.branchId && String(r.branchId) !== targetBId) return r;
+        if (r.date === targetDay.dateStr || (r.schedule && r.schedule[targetDay.dateStr]) || (r.newSchedule && r.newSchedule[targetDay.dateStr])) {
           const newSched = r.schedule ? { ...r.schedule } : null;
           if (newSched) delete newSched[targetDay.dateStr];
           const newNewSched = r.newSchedule ? { ...r.newSchedule } : null;
           if (newNewSched) delete newNewSched[targetDay.dateStr];
 
-          return {
+          const patchedReq = {
             ...r,
             schedule: newSched,
             newSchedule: newNewSched,
@@ -481,6 +579,8 @@ export default function RosterPreviewModal({
             status: 'superseded',
             updatedAt: nowIso
           };
+          modifiedRequests.push(patchedReq);
+          return patchedReq;
         }
         return r;
       });
@@ -512,82 +612,184 @@ export default function RosterPreviewModal({
         console.warn('[RosterPreviewModal] Recon non-critical warn:', reconErr);
       }
 
-      // ⚡ 1. إغلاق نافذة تعديل الشفت فوراً وبشكل لحظي
+      const fenceRosterIds = [updatedBranchRosterObj?.id, updatedMasterRosterObj?.id].filter(Boolean);
+      markRosterMutationStarted(currentEmployee.id, fenceRosterIds);
+
+      // ⚡ 1. تحديث الحالة وبثها وحفظها في IndexedDB قبل التثبيت السحابي لمنع أي ارتداد عند إعادة التحميل
+      setState?.(reconciledState);
+      broadcastStateChange(reconciledState);
+      await saveStateLocally(reconciledState).catch(() => {});
+
+      let serverSaved = false;
+      try {
+        const rosterFromDate = updatedBranchRosterObj?.fromDate;
+        const rosterToDate = updatedBranchRosterObj?.toDate;
+        const scheduleDates = Object.keys(updatedBranchRosterObj?.schedule || {}).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k));
+        const minDate = rosterFromDate || (scheduleDates.length > 0 ? scheduleDates.slice().sort()[0] : null);
+        const maxDate = rosterToDate || (scheduleDates.length > 0 ? scheduleDates.slice().sort().reverse()[0] : null);
+
+        const isDateInCycle = (d) => {
+          if (!d) return false;
+          if (minDate && maxDate) return d >= minDate && d <= maxDate;
+          return !targetMonthKey || String(d).slice(0, 7) === targetMonthKey;
+        };
+
+        const empShifts = (reconciledState.shifts || []).filter((s) =>
+          s && (String(s.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(s.employeeCode) === String(currentEmployee.code))) &&
+          isDateInCycle(s.date)
+        );
+        const empIncidents = (reconciledState.lateIncidents || []).filter((inc) =>
+          inc && (String(inc.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(inc.employeeCode) === String(currentEmployee.code))) &&
+          isDateInCycle(inc.date)
+        );
+
+        const atomicRes = await apiSaveRosterAtomic({
+          employeeId: currentEmployee.id,
+          employeeCode: currentEmployee.code || '',
+          employeeName: currentEmployee.name || '',
+          month: targetMonthKey,
+          fromDate: minDate,
+          toDate: maxDate,
+          branchId: targetBId,
+          preserveOtherBranchRosters: true,
+          deletedRosterIds: Array.from(legacySameBranchIds || []),
+          roster: updatedBranchRosterObj,
+          rosters: [updatedBranchRosterObj, ...(updatedMasterRosterObj ? [updatedMasterRosterObj] : [])],
+          employeeBranchesSchedules: { [targetBId]: updatedBranchRosterObj.schedule },
+          shifts: empShifts,
+          lateIncidents: empIncidents,
+          requests: modifiedRequests,
+          notifications: []
+        }, { keepalive: true });
+        serverSaved = Boolean(atomicRes?.success);
+      } catch (atomicErr) {
+        console.warn('[RosterAtomicSave] Fallback in RosterPreviewModal:', atomicErr);
+        if (saveState) {
+          try {
+            await saveState(reconciledState, { entityType: 'rosters', immediate: true, keepalive: true });
+            serverSaved = true;
+          } catch (err) {
+            console.error('[RosterSave] Fallback failed:', err);
+          }
+        }
+      } finally {
+        markRosterMutationSettled(currentEmployee.id, fenceRosterIds);
+      }
+
       setEditingDay(null);
       setSavingDayEdit(false);
 
-      // ⚡ 2. تحديث الحالة فوراً على الشاشة (Optimistic UI)
-      setState?.(reconciledState);
-
-      // ⚡ 3. إظهار إشعار النجاح فوراً للمستخدم
-      if (reconSummary?.waivedDeductionMinutes > 0) {
-        showToast?.(`✅ تم حفظ شفت يوم ${targetDay.dayName} (${targetBName}) وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة تأخير (${reconSummary.waivedAmount} ج.م) تلقائياً!`, 'success');
+      if (!serverSaved) {
+        showToast?.('⚠️ تعذر تأكيد الحفظ بالسحابة — تم الحفظ محلياً وسيُزامن تلقائياً', 'warning');
+      } else if (reconSummary?.waivedDeductionMinutes > 0) {
+        showToast?.(`✅ تم حفظ وتثبيت شفت يوم ${targetDay.dayName} (${targetBName}) وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة تأخير (${reconSummary.waivedAmount} ج.م)!`, 'success');
       } else {
-        showToast?.(`✅ تم حفظ وتثبيت شفت يوم ${targetDay.dayName} (${targetDay.dateStr}) بـ ${targetBName} بنجاح`, 'success');
+        showToast?.(`✅ تم حفظ وتثبيت شفت يوم ${targetDay.dayName} (${targetDay.dateStr}) بـ ${targetBName} نهائياً بالسحابة`, 'success');
       }
-
-      // ⚡ 4. بث التغيير وحفظه في الذاكرة المحلية فوراً
-      saveStateLocally(reconciledState).catch(() => {});
-      broadcastStateChange(reconciledState);
-
-      // ⚡ 5. المزامنة الذرية في الخلفية مع الخادم دون تجميد واجهة المستخدم
-      (async () => {
-        try {
-          const rosterFromDate = updatedBranchRosterObj?.fromDate;
-          const rosterToDate = updatedBranchRosterObj?.toDate;
-          const scheduleDates = Object.keys(updatedBranchRosterObj?.schedule || {}).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k));
-          const minDate = rosterFromDate || (scheduleDates.length > 0 ? scheduleDates.slice().sort()[0] : null);
-          const maxDate = rosterToDate || (scheduleDates.length > 0 ? scheduleDates.slice().sort().reverse()[0] : null);
-
-          const isDateInCycle = (d) => {
-            if (!d) return false;
-            if (minDate && maxDate) return d >= minDate && d <= maxDate;
-            return !targetMonthKey || String(d).slice(0, 7) === targetMonthKey;
-          };
-
-          const empShifts = (reconciledState.shifts || []).filter((s) =>
-            s && (String(s.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(s.employeeCode) === String(currentEmployee.code))) &&
-            isDateInCycle(s.date)
-          );
-          const empIncidents = (reconciledState.lateIncidents || []).filter((inc) =>
-            inc && (String(inc.employeeId) === String(currentEmployee.id) || (currentEmployee.code && String(inc.employeeCode) === String(currentEmployee.code))) &&
-            isDateInCycle(inc.date)
-          );
-          const empOnly = (reconciledState.employees || []).filter((e) =>
-            e && (String(e.id) === String(currentEmployee.id) || (currentEmployee.code && String(e.code) === String(currentEmployee.code)))
-          );
-
-          await apiSaveRosterAtomic({
-            employeeId: currentEmployee.id,
-            employeeCode: currentEmployee.code || '',
-            employeeName: currentEmployee.name || '',
-            month: targetMonthKey,
-            fromDate: minDate,
-            toDate: maxDate,
-            branchId: targetBId,
-            roster: updatedBranchRosterObj,
-            rosters: [updatedBranchRosterObj, ...(updatedMasterRosterObj ? [updatedMasterRosterObj] : [])],
-            employees: empOnly,
-            shifts: empShifts,
-            lateIncidents: empIncidents,
-            requests: reconciledState.requests,
-            notifications: reconciledState.notifications
-          });
-        } catch (atomicErr) {
-          console.warn('[RosterAtomicSave] Background sync fallback in RosterPreviewModal:', atomicErr);
-          if (saveState) {
-            saveState(reconciledState, { entityType: 'rosters' }).catch((err) => {
-              console.error('[RosterSave] Fallback failed:', err);
-              showToast?.('⚠️ تعذر المزامنة السحابية، تم حفظ التعديل محلياً', 'warning');
-            });
-          }
-        }
-      })();
     } catch (saveErr) {
       console.error('Error saving day edit:', saveErr);
       showToast?.('❌ حدث خطأ أثناء حفظ شفت اليوم');
       setEditingDay(null);
       setSavingDayEdit(false);
+    }
+  };
+
+  // 🔧 عزل وتوليد الجداول المستقلة لكل فرع للموظف متعدد الفروع بضغطة واحدة وفي طلب ذري موحد
+  const handleIsolateBranchRosters = async () => {
+    if (!currentEmployee || !isMultiBranch || isolatingBranches) return;
+    setIsolatingBranches(true);
+    try {
+      const targetMonthKey = activeMonth || cycleRange?.month || '';
+      const empIdStr = String(currentEmployee.id || '');
+      const empCodeStr = String(currentEmployee.code || '');
+      const nowIso = new Date().toISOString();
+
+      const { createdBranchRosters, employeeBranchesSchedules } = buildIsolatedBranchRostersForEmployee({
+        employee: currentEmployee,
+        state,
+        monthKey: targetMonthKey,
+        cycleDates,
+        cycleRange,
+        nowIso
+      });
+
+      if (createdBranchRosters.length === 0) {
+        showToast?.('✅ كافة جداول فروع الموظف معزولة ومستقلة بالفعل');
+        setIsolatingBranches(false);
+        return;
+      }
+
+      const existingRosters = state?.rosters || [];
+      const createdIds = new Set(createdBranchRosters.map((r) => String(r.id)));
+      const createdLowerIds = new Set(createdBranchRosters.map((r) => String(r.id).toLowerCase()));
+      const nextRosters = [...createdBranchRosters, ...existingRosters.filter((r) => r && !createdIds.has(String(r.id)))];
+      const nextEmployees = (state?.employees || []).map((emp) => {
+        if (String(emp.id) !== empIdStr && (!empCodeStr || String(emp.code) !== empCodeStr)) return emp;
+        const nextBDs = (emp.branchesDetails || []).map((bd) => {
+          const matchedNew = createdBranchRosters.find((nr) => String(nr.branchId) === String(bd.branchId));
+          return matchedNew ? { ...bd, schedule: matchedNew.schedule } : bd;
+        });
+        return { ...emp, branchesDetails: nextBDs, updatedAt: nowIso };
+      });
+      const nextDeletedIds = (state?._deletedIds || []).filter((id) => !createdIds.has(String(id)) && !createdLowerIds.has(String(id).toLowerCase()));
+      try {
+        const rawSnap = localStorage.getItem('app_deleted_ids_snapshot');
+        if (rawSnap) {
+          const snapArr = JSON.parse(rawSnap);
+          if (Array.isArray(snapArr)) {
+            const cleanSnap = snapArr.filter((id) => !createdIds.has(String(id)) && !createdLowerIds.has(String(id).toLowerCase()));
+            localStorage.setItem('app_deleted_ids_snapshot', JSON.stringify(cleanSnap));
+          }
+        }
+      } catch { }
+
+      const nextState = { ...state, rosters: nextRosters, employees: nextEmployees, _deletedIds: nextDeletedIds };
+      const fenceIds = createdBranchRosters.map((r) => r.id);
+      markRosterMutationStarted(currentEmployee.id, fenceIds);
+      setState?.(nextState);
+      broadcastStateChange(nextState);
+      await saveStateLocally(nextState).catch(() => {});
+
+      let serverSaved = false;
+      try {
+        const res = await apiSaveRosterAtomic({
+          employeeId: currentEmployee.id,
+          employeeCode: currentEmployee.code || '',
+          employeeName: currentEmployee.name || '',
+          month: targetMonthKey,
+          fromDate: cycleRange?.startDate || null,
+          toDate: cycleRange?.endDate || null,
+          branchId: createdBranchRosters[0].branchId,
+          preserveOtherBranchRosters: true,
+          roster: createdBranchRosters[0],
+          rosters: createdBranchRosters,
+          employeeBranchesSchedules,
+          shifts: [],
+          requests: [],
+          notifications: []
+        }, { keepalive: true });
+        serverSaved = Boolean(res?.success);
+      } catch (atomicErr) {
+        console.warn('[IsolateBranchRosters] Atomic fallback to saveState:', atomicErr);
+        if (saveState) {
+          try {
+            await saveState(nextState, { entityType: 'rosters', immediate: true, keepalive: true });
+            serverSaved = true;
+          } catch { }
+        }
+      } finally {
+        markRosterMutationSettled(currentEmployee.id, fenceIds);
+      }
+      if (serverSaved) {
+        showToast?.(`✅ تم عزل وتوليد (${createdBranchRosters.length}) جدول فرعي مستقل وحفظه بالسحابة نهائياً!`, 'success');
+      } else {
+        showToast?.('⚠️ تم العزل محلياً وتعذر تأكيد السحابة الآن — سيُزامن تلقائياً', 'warning');
+      }
+    } catch (err) {
+      console.error('[IsolateBranchRosters] Error:', err);
+      showToast?.('❌ تعذر عزل الجداول المستقلة للفروع');
+    } finally {
+      setIsolatingBranches(false);
     }
   };
 
@@ -756,6 +958,55 @@ export default function RosterPreviewModal({
                   );
                 })}
               </div>
+
+              {/* Multi-Branch Isolation & Overlap Watchdog Bar */}
+              {branchIsolationHealth.hasIssues && (
+                <div style={{
+                  background: '#fffbeb',
+                  border: '1.5px solid #f59e0b',
+                  borderRadius: '10px',
+                  padding: '10px 14px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                  fontSize: '12px'
+                }}>
+                  {branchIsolationHealth.missingBranchIds.length > 0 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                      <span style={{ color: '#92400e', fontWeight: 700 }}>
+                        ⚠️ توجد فروع ما زالت تعتمد على الجدول الموحد دون وثيقة مستقلة: (
+                        {branchIsolationHealth.items.filter((i) => !i.hasDedicated).map((i) => i.branchName).join('، ')}
+                        )
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleIsolateBranchRosters}
+                        disabled={isolatingBranches}
+                        style={{
+                          background: '#0f766e',
+                          color: '#ffffff',
+                          border: 'none',
+                          borderRadius: '8px',
+                          padding: '5px 12px',
+                          fontSize: '11.5px',
+                          fontWeight: 800,
+                          cursor: isolatingBranches ? 'wait' : 'pointer',
+                          opacity: isolatingBranches ? 0.7 : 1
+                        }}
+                      >
+                        {isolatingBranches ? '⏳ جاري العزل...' : '🔧 عزل وتوليد الجداول المستقلة للفروع فوراً'}
+                      </button>
+                    </div>
+                  )}
+                  {branchIsolationHealth.overlapDates.length > 0 && (
+                    <div style={{ color: '#991b1b', fontWeight: 700, fontSize: '11.5px' }}>
+                      ⏱️ تنبيه تداخل زمني بين ورديات الفروع في ({branchIsolationHealth.overlapDates.length} يوم):{' '}
+                      {branchIsolationHealth.overlapDates.slice(0, 3).map((o) => `${o.dateStr} [${o.summary}]`).join(' • ')}
+                      {branchIsolationHealth.overlapDates.length > 3 ? ` (+${branchIsolationHealth.overlapDates.length - 3} أيام أخرى)` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Status Header for Selected Branch Tab */}
               {activeBranchTab !== 'all' ? (() => {
@@ -1120,7 +1371,7 @@ export default function RosterPreviewModal({
                         }
                       }
                     } else {
-                      daySched = getEmployeeDaySchedule(currentEmployee.id, item.dateStr, state, currentEmployee.branchId || currentEmployee.primaryBranchId);
+                      daySched = getEmployeeDaySchedule(currentEmployee.id, item.dateStr, state, isMultiBranch ? null : (currentEmployee.branchId || currentEmployee.primaryBranchId));
                       if (!daySched && singleSchedule) {
                         const jsDay = new Date(item.dateStr + 'T00:00:00').getDay();
                         daySched = getDayScheduleFromMap(singleSchedule, jsDay, item.dateStr);
@@ -1575,6 +1826,41 @@ export default function RosterPreviewModal({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', fontSize: '13px' }}>
+              {/* Per-Branch Current Status Strip for Selected Date */}
+              {isMultiBranch && editingDayBranchStatuses.length > 0 && (
+                <div style={{
+                  background: '#f8fafc',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '8px',
+                  padding: '8px 10px',
+                  fontSize: '11.5px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '5px'
+                }}>
+                  <div style={{ fontWeight: 800, color: '#334155' }}>
+                    🏢 حالة يوم ({editingDay?.dateStr}) الحالية في فروع الموظف (معزولة لكل فرع):
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {editingDayBranchStatuses.map((bs) => (
+                      <span
+                        key={bs.branchId}
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: '6px',
+                          fontWeight: 700,
+                          border: bs.branchId === String(editBranchId) ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                          background: bs.kind === 'shift' ? '#f0fdf4' : bs.kind === 'off' ? '#fef2f2' : bs.kind === 'no_shift' ? '#f1f5f9' : '#fffbeb',
+                          color: bs.kind === 'shift' ? '#15803d' : bs.kind === 'off' ? '#b91c1c' : '#334155'
+                        }}
+                      >
+                        {bs.branchName}: {bs.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Branch Selector for Multi-Branch Employees */}
               {isMultiBranch && (
                 <div>

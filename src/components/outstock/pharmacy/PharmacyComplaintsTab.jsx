@@ -1,36 +1,51 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { AlertTriangle, Clock, CheckCircle2, MessageSquare, RefreshCw, Check, ArrowRight, User, Package, Calendar } from 'lucide-react';
-import { outstockGetOwnerComplaints, outstockListenBroadcast, listenToOutstockLocalMessages } from '../../../utils/outstockApiClient';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { AlertTriangle, Clock, CheckCircle2, MessageSquare, RefreshCw, Check, Package } from 'lucide-react';
+import {
+  outstockGetOwnerComplaints,
+  outstockMarkBranchComplaintsSeen,
+  outstockListenBroadcast,
+  listenToOutstockLocalMessages
+} from '../../../utils/outstockApiClient';
 import { getSocket } from '../../../utils/socketClient';
+
+const COMPLAINT_TYPE_META = {
+  delayed_response: { label: '⏳ تأخر رد المشتريات', bg: '#fee2e2', color: '#991b1b' },
+  available_but_not_arrived: { label: '🚚 لم يصل رغم التأكيد', bg: '#fef3c7', color: '#92400e' },
+  not_available_despite_approval: { label: '⚠️ لم يتوفر رغم الموافقة', bg: '#fef3c7', color: '#92400e' },
+  wrong_quantity: { label: '📦 نقص / اختلاف الكمية', bg: '#ffedd5', color: '#9a3412' },
+  urgent_branch_need: { label: '🚨 احتياج عاجل للفرع', bg: '#ffe4e6', color: '#9f1239' },
+  other: { label: '📝 شكوى إدارية', bg: '#f1f5f9', color: '#334155' }
+};
 
 /**
  * PharmacyComplaintsTab.jsx
  * صفحة "الشكاوى" في بوابة الصيدلية
- * تستعرض كافة الشكاوى المرسلة من هذا الفرع مع تتبع حي لردود المشتريات وقرار المالك
+ * تستعرض كافة الشكاوى المرسلة (طلبات العملاء وطلبات الفرع) مع متابعة حية لردود المشتريات والمالك
  */
-export default function PharmacyComplaintsTab({ branchId, branch, currentPharmacist = '', showToast }) {
-  const [complaints, setComplaints] = useState([]);
+export default function PharmacyComplaintsTab({ branchId }) {
+  const [allComplaints, setAllComplaints] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [filterStatus, setFilterStatus] = useState('pending'); // default: 'pending' (قيد الانتظار)
+  const [filterStatus, setFilterStatus] = useState('pending'); // 'all' | 'pending' | 'owner_replied' | 'resolved'
+  const [orderTypeFilter, setOrderTypeFilter] = useState('all'); // 'all' | 'customer' | 'branch'
 
   const fetchComplaints = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await outstockGetOwnerComplaints({
-        branchId,
-        status: filterStatus === 'all' ? undefined : filterStatus
-      });
+      const res = await outstockGetOwnerComplaints({ branchId, status: 'all' });
       if (res?.success && Array.isArray(res.complaints)) {
-        setComplaints(res.complaints);
+        setAllComplaints(res.complaints);
       } else {
-        setComplaints([]);
+        setAllComplaints([]);
+      }
+      if (branchId) {
+        outstockMarkBranchComplaintsSeen({ branchId }).catch(() => {});
       }
     } catch (err) {
       console.warn('Fetch pharmacy complaints error:', err);
     } finally {
       setIsLoading(false);
     }
-  }, [branchId, filterStatus]);
+  }, [branchId]);
 
   useEffect(() => {
     fetchComplaints();
@@ -41,6 +56,8 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
     const handleUpdate = () => fetchComplaints();
     if (socket) {
       socket.on('outstock:complaint_updated', handleUpdate);
+      socket.on('outstock:owner_replied_complaint', handleUpdate);
+      socket.on('outstock:branch_complaint_reply', handleUpdate);
       socket.on('outstock:owner_complaint_escalation', handleUpdate);
     }
     const unsubLocal = (typeof outstockListenBroadcast === 'function' ? outstockListenBroadcast : listenToOutstockLocalMessages)(() => {
@@ -49,14 +66,30 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
     return () => {
       if (socket) {
         socket.off('outstock:complaint_updated', handleUpdate);
+        socket.off('outstock:owner_replied_complaint', handleUpdate);
+        socket.off('outstock:branch_complaint_reply', handleUpdate);
         socket.off('outstock:owner_complaint_escalation', handleUpdate);
       }
       unsubLocal?.();
     };
   }, [fetchComplaints]);
 
-  const pendingCount = complaints.filter(c => c.status !== 'resolved').length;
-  const resolvedCount = complaints.filter(c => c.status === 'resolved').length;
+  const scopedByType = useMemo(() => {
+    if (orderTypeFilter === 'all') return allComplaints;
+    return allComplaints.filter(c => (c.order_type || 'customer') === orderTypeFilter);
+  }, [allComplaints, orderTypeFilter]);
+
+  const pendingCount = useMemo(() => scopedByType.filter(c => c.status !== 'resolved').length, [scopedByType]);
+  const ownerRepliedCount = useMemo(() => scopedByType.filter(c => Boolean(c.owner_reply)).length, [scopedByType]);
+  const resolvedCount = useMemo(() => scopedByType.filter(c => c.status === 'resolved').length, [scopedByType]);
+  const branchOrdersCount = useMemo(() => allComplaints.filter(c => c.order_type === 'branch').length, [allComplaints]);
+
+  const complaints = useMemo(() => {
+    if (filterStatus === 'pending') return scopedByType.filter(c => c.status !== 'resolved');
+    if (filterStatus === 'owner_replied') return scopedByType.filter(c => Boolean(c.owner_reply));
+    if (filterStatus === 'resolved') return scopedByType.filter(c => c.status === 'resolved');
+    return scopedByType;
+  }, [scopedByType, filterStatus]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', direction: 'rtl' }}>
@@ -105,7 +138,7 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
               color: filterStatus === 'all' ? '#991b1b' : '#475569'
             }}
           >
-            كافة الشكاوى ({complaints.length})
+            كافة الشكاوى ({scopedByType.length})
           </button>
 
           <button
@@ -127,6 +160,23 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
 
           <button
             type="button"
+            onClick={() => setFilterStatus('owner_replied')}
+            style={{
+              padding: '8px 16px',
+              borderRadius: '8px',
+              fontSize: '12.5px',
+              fontWeight: 800,
+              cursor: 'pointer',
+              border: filterStatus === 'owner_replied' ? '2px solid #7c3aed' : '1px solid #fca5a5',
+              background: filterStatus === 'owner_replied' ? '#ffffff' : 'rgba(255, 255, 255, 0.6)',
+              color: filterStatus === 'owner_replied' ? '#6d28d9' : '#475569'
+            }}
+          >
+            👑 بها رد المالك ({ownerRepliedCount})
+          </button>
+
+          <button
+            type="button"
             onClick={() => setFilterStatus('resolved')}
             style={{
               padding: '8px 16px',
@@ -141,6 +191,32 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
           >
             ✅ تم الحل والاعتماد ({resolvedCount})
           </button>
+
+          <div style={{ display: 'flex', gap: '6px', marginRight: 'auto', alignItems: 'center' }}>
+            {[
+              { id: 'all', label: 'الكل' },
+              { id: 'customer', label: 'طلبات عملاء' },
+              { id: 'branch', label: `📦 طلبات الفرع (${branchOrdersCount})` }
+            ].map(t => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setOrderTypeFilter(t.id)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '99px',
+                  fontSize: '11.5px',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  border: orderTypeFilter === t.id ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                  background: orderTypeFilter === t.id ? '#e0f2fe' : '#ffffff',
+                  color: orderTypeFilter === t.id ? '#0369a1' : '#475569'
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -179,9 +255,24 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
                       <span style={{ fontSize: '14px', fontWeight: 900, color: '#0f172a' }}>
                         طلب رقم #{c.order_number}
                       </span>
-                      <span style={{ background: c.complaint_type === 'delayed_response' ? '#fee2e2' : '#fef3c7', color: c.complaint_type === 'delayed_response' ? '#991b1b' : '#92400e', fontSize: '11.5px', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
-                        {c.complaint_type === 'delayed_response' ? '⏳ تأخر رد المشتريات' : '⚠️ الصنف لم يتوفر رغم الموافقة'}
+                      <span style={{
+                        background: c.order_type === 'branch' ? '#e0f2fe' : '#f1f5f9',
+                        color: c.order_type === 'branch' ? '#0369a1' : '#475569',
+                        fontSize: '11px',
+                        padding: '2px 8px',
+                        borderRadius: '6px',
+                        fontWeight: 900
+                      }}>
+                        {c.order_type === 'branch' ? '📦 طلب فرع' : '👤 طلب عميل'}
                       </span>
+                      {(() => {
+                        const meta = COMPLAINT_TYPE_META[c.complaint_type] || { label: '⚠️ شكوى طلب', bg: '#fef3c7', color: '#92400e' };
+                        return (
+                          <span style={{ background: meta.bg, color: meta.color, fontSize: '11.5px', padding: '2px 8px', borderRadius: '6px', fontWeight: 800 }}>
+                            {meta.label}
+                          </span>
+                        );
+                      })()}
                       {c.medication_name && (
                         <span style={{ background: '#ede9fe', color: '#6d28d9', fontSize: '11.5px', padding: '2px 8px', borderRadius: '6px', fontWeight: 800, border: '1px solid #ddd6fe' }}>
                           💊 الصنف: {c.medication_name}
@@ -352,8 +443,8 @@ export default function PharmacyComplaintsTab({ branchId, branch, currentPharmac
                     </div>
                     <div style={{ flex: 1 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontSize: '12.5px', fontWeight: 900, color: isResolved ? '#15803d' : '#64748b' }}>
-                          👑 قرار واعتماد المالك (سيف):
+                        <span style={{ fontSize: '12.5px', fontWeight: 900, color: isResolved ? '#15803d' : (c.owner_reply ? '#6d28d9' : '#64748b') }}>
+                          👑 رد وتوجيه المالك ({c.owner_responder_name || 'المالك'}):
                         </span>
                         {c.owner_replied_at && (
                           <span style={{ fontSize: '11px', color: '#64748b' }}>

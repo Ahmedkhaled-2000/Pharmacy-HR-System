@@ -1600,11 +1600,11 @@ export default function OwnerSettingsTab({
                 </div>
 
                 <div className="outstock-form-group">
-                  <label>كلمة المرور *</label>
+                  <label>{editingUser ? 'كلمة المرور (اتركها فارغة للإبقاء)' : 'كلمة المرور *'}</label>
                   <input
-                    type="text"
-                    required
-                    placeholder="كلمة مرور قوية"
+                    type="password"
+                    required={!editingUser}
+                    placeholder={editingUser ? 'اتركها فارغة للإبقاء على كلمة المرور الحالية' : 'كلمة مرور قوية (6 أحرف على الأقل)'}
                     value={userPassword}
                     onChange={(e) => setUserPassword(e.target.value)}
                     className="outstock-form-input"
@@ -1621,7 +1621,7 @@ export default function OwnerSettingsTab({
                   onChange={(e) => setUserRole(e.target.value)}
                   className="outstock-form-select"
                 >
-                  <option value="procurement">مدير مشتريات (كامل الفروع والصلاحيات)</option>
+                  <option value="procurement_manager">مدير مشتريات (كامل الفروع والصلاحيات)</option>
                   <option value="procurement">مسؤول مشتريات مساعد (محدد بفروع معينة)</option>
                 </select>
               </div>
@@ -2580,6 +2580,7 @@ export default function OwnerSettingsTab({
           {/* ── نافذة الاستعادة المنبثقة (Restore / Rollback Modal) ── */}
           {showRestoreModal && selectedBackupForRestore && (
             <div
+              onClick={() => !isRestoring && setShowRestoreModal(false)}
               style={{
                 position: 'fixed',
                 top: 0,
@@ -2596,11 +2597,15 @@ export default function OwnerSettingsTab({
               }}
             >
               <div
+                onClick={(e) => e.stopPropagation()}
                 style={{
                   background: '#ffffff',
                   borderRadius: '16px',
                   width: '100%',
-                  maxWidth: '550px',
+                  maxWidth: '640px',
+                  maxHeight: '90vh',
+                  display: 'flex',
+                  flexDirection: 'column',
                   boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
                   overflow: 'hidden',
                   direction: 'rtl'
@@ -2631,7 +2636,7 @@ export default function OwnerSettingsTab({
                   </button>
                 </div>
 
-                <form onSubmit={handleExecuteRestoreSubmit} style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                <form onSubmit={handleExecuteRestoreSubmit} style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '18px', overflowY: 'auto', flex: 1 }}>
                   <div style={{ background: '#f8fafc', padding: '14px', borderRadius: '10px', border: '1px solid #e2e8f0', fontSize: '13px', lineHeight: '1.7' }}>
                     <div style={{ fontWeight: '800', color: '#0f172a' }}>
                       {selectedBackupForRestore.backup_name}

@@ -34,8 +34,10 @@ import {
   getEmployeeDaySchedule,
   normalizeSchedule,
   projectRosterToMonth,
+  mergeBranchDayShiftIntoUnifiedEntry,
   DEFAULT_WEEKLY_SCHEDULE
 } from '../../utils/rosterEngine';
+import { markRosterMutationStarted, markRosterMutationSettled } from '../../utils/rosterMutationFence';
 import {
   getActivePayrollMonth,
   getCycleDateRange
@@ -49,7 +51,7 @@ import { saveStateLocally, broadcastStateChange } from '../../utils/offlineSync'
 import { checkShiftConflicts } from '../../utils/workHoursEngine';
 import { isBranchMatch } from '../../utils/branchMatcher';
 import { getAuthoritativeEmployeeRates } from '../../utils/unifiedPayrollEngine';
-import { getFixedLogicBadgeLabel } from '../../utils/wageFormHelper';
+import { getFixedLogicBadgeLabel, buildEmployeeFinancialProfileViewModel } from '../../utils/wageFormHelper';
 
 export default function EmployeeComprehensiveDossierModal(props) {
   if (!props.emp) return null;
@@ -192,6 +194,10 @@ function EmployeeComprehensiveDossierModalContent({
 
   // حساب أجر اليوم والساعة والدقيقة المعتمد للموظف (يدعم الراتب الثابت الأساسي ونظام الساعات)
   const authRates = getAuthoritativeEmployeeRates(emp, emp.branchId || null, state, selectedMonth);
+  const financialProfile = useMemo(
+    () => buildEmployeeFinancialProfileViewModel(emp, branches, selectedMonth),
+    [emp, branches, selectedMonth]
+  );
   const empWageMode = authRates.wageMode || 'monthly_hourly';
   const empFixedLogic = authRates.fixedPolicy?.logicType || null;
   const empSalary = parseFloat(authRates.baseSalary ?? emp.salary) || 0;
@@ -958,42 +964,64 @@ function EmployeeComprehensiveDossierModalContent({
     setEditingRosterDayModal(null);
 
     const isOff = type === 'off';
+    const targetBId = String(emp.branchId || emp.primaryBranchId || 'main');
+    const targetBName = emp.branchName || '';
+    const nowIso = new Date().toISOString();
     const dayEntry = {
       type: isOff ? 'off' : 'shift',
       isOff,
       start: isOff ? '' : start,
       end: isOff ? '' : end,
-      hours: isOff ? 0 : (parseFloat(hours) || empWorkHours)
+      hours: isOff ? 0 : (parseFloat(hours) || empWorkHours),
+      branchId: targetBId,
+      branchName: targetBName,
+      editedByAdmin: true,
+      updatedAt: nowIso
     };
 
-    // 🛡️ استبعاد كافة السجلات القديمة المتنافسة لهذا الموظف لنفس الشهر لمنع أي ارتداد
-    const otherRosters = (state?.rosters || []).filter(
-      (r) => !((String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) && (r.month === selectedMonth || !r.month))
-    );
+    const masterRosterId = `roster_${emp.id}_${selectedMonth}_unified`;
+    const isMultiB = Boolean(emp.isMultiBranch || (Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 1));
+
+    // الحفاظ التام على جداول الفروع الأخرى (_b_*) عند التعديل من السجل الشامل
+    const otherRosters = (state?.rosters || []).filter((r) => {
+      if (!r) return false;
+      const sameEmp = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
+      if (!sameEmp) return true;
+      const sameMonth = r.month === selectedMonth || !r.month;
+      if (!sameMonth) return true;
+      const rIsUnified = Boolean(r.isUnifiedMaster || String(r.id || '').includes('unified') || !r.branchId);
+      if (isMultiB && !rIsUnified && String(r.branchId || '') !== targetBId) return true;
+      return false;
+    });
 
     const existingRosterObj = resolvedRoster || (state?.rosters || []).find(
       (r) => (String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) && (r.month === selectedMonth || !r.month)
     );
 
     const baseSchedule = existingRosterObj?.schedule ? { ...existingRosterObj.schedule } : { ...DEFAULT_WEEKLY_SCHEDULE };
-    if (dateStr) baseSchedule[dateStr] = dayEntry;
-    if (dayName) baseSchedule[dayName] = dayEntry;
+    if (dateStr) {
+      baseSchedule[dateStr] = isMultiB
+        ? mergeBranchDayShiftIntoUnifiedEntry(baseSchedule[dateStr], targetBId, dayEntry, targetBName)
+        : dayEntry;
+    }
+    if (dayName && !isMultiB) baseSchedule[dayName] = dayEntry;
 
     // إسقاط كامل للجدول المحدث على أيام الشهر
     const fullSchedule = projectRosterToMonth(baseSchedule, cycleRange || selectedMonth, {
-      branchId: emp.branchId || 'main',
-      branchName: emp.branchName || '',
+      branchId: targetBId,
+      branchName: targetBName,
       orgSettings: state?.orgSettings
     }) || baseSchedule;
 
     const newRosterObj = {
-      id: `roster_${emp.id}_${selectedMonth}_unified`,
+      id: masterRosterId,
       employeeId: emp.id,
       employeeCode: emp.code || '',
       employeeName: emp.name || '',
-      branchId: emp.branchId || 'main',
-      branchName: emp.branchName || '',
+      branchId: targetBId,
+      branchName: targetBName,
       isUnifiedMaster: true,
+      isMultiBranch: isMultiB,
       month: selectedMonth,
       fromDate: cycleRange?.startDate,
       toDate: cycleRange?.endDate,
@@ -1001,8 +1029,8 @@ function EmployeeComprehensiveDossierModalContent({
       status: 'approved',
       adminApproved: true,
       branchApproved: true,
-      approvedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      approvedAt: existingRosterObj?.approvedAt || nowIso,
+      updatedAt: nowIso
     };
 
     const currentRosterList = [newRosterObj, ...otherRosters];
@@ -1012,7 +1040,8 @@ function EmployeeComprehensiveDossierModalContent({
       if (String(e.id) === empIdStr || (empCodeStr && String(e.code) === empCodeStr)) {
         return {
           ...e,
-          roster: { ...(e.roster || {}), schedule: fullSchedule }
+          roster: { ...(e.roster || {}), schedule: fullSchedule },
+          updatedAt: nowIso
         };
       }
       return e;
@@ -1043,32 +1072,50 @@ function EmployeeComprehensiveDossierModalContent({
       ? `✅ تم تحديث جدول يوم (${dayName}) وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة خصم (${reconSummary.waivedAmount} ج.م) لتطابق الحضور مع المواعيد الجديدة!`
       : `✅ تم تحديث واعتماد جدول يوم (${dayName} ${dateStr}) بنجاح`;
 
-    await commitStateChange(reconciledState, toastMsg, slicePairs);
+    markRosterMutationStarted(emp.id, [masterRosterId]);
+    try {
+      await commitStateChange(reconciledState, toastMsg, slicePairs);
+    } finally {
+      markRosterMutationSettled(emp.id, [masterRosterId]);
+    }
   };
 
   const handleApplyBatchWeeklyRoster = async () => {
     setShowRosterBatchModal(false);
+    const nowIso = new Date().toISOString();
+    const targetBId = String(emp.branchId || emp.primaryBranchId || 'main');
+    const targetBName = emp.branchName || '';
+    const isMultiB = Boolean(emp.isMultiBranch || (Array.isArray(emp.branchesDetails) && emp.branchesDetails.length > 1));
+    const masterRosterId = `roster_${emp.id}_${selectedMonth}_unified`;
 
-    // 🛡️ استبعاد كافة السجلات القديمة المتنافسة لهذا الموظف لنفس الشهر لمنع أي ارتداد
-    const otherRosters = (state?.rosters || []).filter(
-      (r) => !((String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr)) && (r.month === selectedMonth || !r.month))
-    );
+    // استبعاد فقط الجدول الموحد مع الحفاظ على جداول الفروع الأخرى (_b_*)
+    const otherRosters = (state?.rosters || []).filter((r) => {
+      if (!r) return false;
+      const sameEmp = String(r.employeeId) === empIdStr || (empCodeStr && String(r.employeeCode) === empCodeStr);
+      if (!sameEmp) return true;
+      const sameMonth = r.month === selectedMonth || !r.month;
+      if (!sameMonth) return true;
+      const rIsUnified = Boolean(r.isUnifiedMaster || String(r.id || '').includes('unified') || !r.branchId);
+      if (isMultiB && !rIsUnified) return true;
+      return false;
+    });
 
     // إسقاط كامل للنمط الأسبوعي على كامل أيام الدورة الشهرية
     const fullSchedule = projectRosterToMonth(batchWeeklyRoster, cycleRange || selectedMonth, {
-      branchId: emp.branchId || 'main',
-      branchName: emp.branchName || '',
+      branchId: targetBId,
+      branchName: targetBName,
       orgSettings: state?.orgSettings
     }) || { ...batchWeeklyRoster };
 
     const newRosterObj = {
-      id: `roster_${emp.id}_${selectedMonth}_unified`,
+      id: masterRosterId,
       employeeId: emp.id,
       employeeCode: emp.code || '',
       employeeName: emp.name || '',
-      branchId: emp.branchId || 'main',
-      branchName: emp.branchName || '',
+      branchId: targetBId,
+      branchName: targetBName,
       isUnifiedMaster: true,
+      isMultiBranch: isMultiB,
       month: selectedMonth,
       fromDate: cycleRange?.startDate,
       toDate: cycleRange?.endDate,
@@ -1076,8 +1123,8 @@ function EmployeeComprehensiveDossierModalContent({
       status: 'approved',
       adminApproved: true,
       branchApproved: true,
-      approvedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      approvedAt: nowIso,
+      updatedAt: nowIso
     };
 
     const currentRosterList = [newRosterObj, ...otherRosters];
@@ -1087,7 +1134,8 @@ function EmployeeComprehensiveDossierModalContent({
       if (String(e.id) === empIdStr || (empCodeStr && String(e.code) === empCodeStr)) {
         return {
           ...e,
-          roster: { ...(e.roster || {}), schedule: fullSchedule }
+          roster: { ...(e.roster || {}), schedule: fullSchedule },
+          updatedAt: nowIso
         };
       }
       return e;
@@ -1118,7 +1166,12 @@ function EmployeeComprehensiveDossierModalContent({
       ? `✅ تم تعميم الجدول وإعادة احتساب الساعات وإسقاط ${reconSummary.waivedDeductionMinutes} دقيقة تأخير (${reconSummary.waivedAmount} ج.م) لتطابق البصمات!`
       : '✅ تم تعميم وتطبيق الجدول الأسبوعي على كامل دورة الشهر وإعادة احتساب البصمات بنجاح';
 
-    await commitStateChange(reconciledState, toastMsg, slicePairs);
+    markRosterMutationStarted(emp.id, [masterRosterId]);
+    try {
+      await commitStateChange(reconciledState, toastMsg, slicePairs);
+    } finally {
+      markRosterMutationSettled(emp.id, [masterRosterId]);
+    }
   };
 
   // ── ج. دوال المكافآت والخصومات (Adjustments CRUD) ──
@@ -1794,11 +1847,41 @@ function EmployeeComprehensiveDossierModalContent({
               <div>رقم الهاتف: <strong>${emp.phone || '—'}</strong></div>
               <div>الرقم القومي: <strong>${emp.nationalId || '—'}</strong></div>
               <div>تاريخ التعيين: <strong>${emp.hireDate || emp.hiring_date || '—'}</strong></div>
-              <div>أجر الساعة: <strong>${fmt(empHourlyRate)} ج.م</strong></div>
+              <div>نظام الأجر: <strong>${financialProfile.overallWageMode === 'mixed' ? 'مختلط (ثابت + ساعات)' : (financialProfile.hasFixed ? `راتب ثابت (${getFixedLogicBadgeLabel(empFixedLogic)})` : 'نظام الساعات / الشهري')}</strong></div>
               <div>ساعات اليوم: <strong>${empWorkHours} س</strong></div>
               <div>نظام الدوام: <strong>${isFlexibleSchedule ? 'دوام حر ومواعيد متغيرة' : 'جدول شهري مقيد'}</strong></div>
             </div>
           </div>
+
+          ${financialProfile.branches.length > 0 ? `
+            <h3 style="font-size: 13.5px; color: #0f766e; margin: 12px 0 6px;">💵 الهيكل المالي وأجر كل فرع (${financialProfile.branches.length}):</h3>
+            <table style="width: 100%; border-collapse: collapse; font-size: 10.5px; text-align: center; margin-bottom: 14px;">
+              <thead>
+                <tr style="background: #f1f5f9;">
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">الفرع</th>
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">نظام الأجر</th>
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">الراتب التعاقدي / الساعة</th>
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">أجر اليوم</th>
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">أجر الساعة</th>
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">تاريخ التعيين بالفرع</th>
+                  <th style="padding: 5px; border: 1px solid #cbd5e1;">بدلات الفرع</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${financialProfile.branches.map((br) => `
+                  <tr>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1; font-weight: bold;">${br.branchName}${br.isPrimary ? ' (رئيسي)' : ''}</td>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1;">${br.isFixed ? `راتب ثابت (${br.fixedLogicLabel})` : 'نظام الساعات'}</td>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1;">${br.isFixed ? `${fmt(br.monthlySalary)} ج.م` : `${fmt(br.salaryInput)} ج.م (${fmt(br.monthlySalary)} ج.م/ش)`}</td>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1;">${fmt(br.dailyRate)} ج.م</td>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1;">${fmt(br.hourlyRate)} ج.م</td>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1;">${br.hireDate || '—'}</td>
+                    <td style="padding: 4px; border: 1px solid #cbd5e1;">ثابت: ${fmt(br.allowances.fixedMonthlyAllowancesTotal)} • يومي: ${fmt(br.allowances.dailyAllowanceRate)}/ي</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          ` : ''}
 
           <!-- ملخص المؤشرات الحيوية -->
           <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px;">
@@ -2488,62 +2571,188 @@ function EmployeeComprehensiveDossierModalContent({
                   </div>
                 </div>
 
-                {/* 3. Financial Structure & Hourly Rate */}
+                {/* 3. Financial Structure & Per-Branch Hourly / Fixed Rate */}
                 <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '14px', padding: '16px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '8px', marginBottom: '12px', gap: '8px', flexWrap: 'wrap' }}>
                     <h4 style={{ margin: 0, fontSize: '14px', color: '#0f766e' }}>
-                      💵 الهيكل المالي وأجر الساعة:
+                      💵 الهيكل المالي وأجر الساعة ({financialProfile.branches.length} {financialProfile.branches.length > 1 ? 'فروع' : 'فرع'}):
                     </h4>
                     <span
                       style={{
                         fontSize: '11px',
-                        padding: '2px 8px',
+                        padding: '2px 9px',
                         borderRadius: '12px',
                         fontWeight: 800,
-                        background: empWageMode === 'fixed_salary' ? '#ccfbf1' : '#e0f2fe',
-                        color: empWageMode === 'fixed_salary' ? '#0f766e' : '#0369a1'
+                        background: financialProfile.overallWageMode === 'mixed'
+                          ? '#f3e8ff'
+                          : (financialProfile.hasFixed ? '#ccfbf1' : '#e0f2fe'),
+                        color: financialProfile.overallWageMode === 'mixed'
+                          ? '#6b21a8'
+                          : (financialProfile.hasFixed ? '#0f766e' : '#0369a1')
                       }}
                     >
-                      {empWageMode === 'fixed_salary'
-                        ? `💼 راتب ثابت (${getFixedLogicBadgeLabel(empFixedLogic)})`
-                        : '⏱️ نظام الساعات / الشهري'}
+                      {financialProfile.overallWageMode === 'mixed'
+                        ? '⚡ نظام مختلط (راتب ثابت + نظام الساعات)'
+                        : (financialProfile.hasFixed
+                            ? `💼 راتب ثابت (${getFixedLogicBadgeLabel(empFixedLogic)})`
+                            : '⏱️ نظام الساعات / الشهري')}
                     </span>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '12.5px' }}>
-                    <div>
-                      {empWageMode === 'fixed_salary' ? 'الراتب الثابت الأساسي:' : 'الراتب الأساسي الشهري:'}{' '}
-                      <strong style={{ color: '#0f766e' }}>{fmt(empSalary)} ج.م</strong>
+
+                  {financialProfile.branches.length <= 1 ? (() => {
+                    const br = financialProfile.branches[0] || {
+                      isFixed: empWageMode === 'fixed_salary',
+                      salaryInput: empSalary,
+                      monthlySalary: empSalary,
+                      hourlyRate: empHourlyRate,
+                      workHoursPerDay: empWorkHours,
+                      workDaysPerMonth: empWorkDays,
+                      breakHours: emp.breakHours || 0,
+                      dailyRate: empDailyRate,
+                      minuteRate: empMinuteRate,
+                      hireDate: emp.hireDate || emp.hiring_date || '',
+                      fixedLogicType: empFixedLogic,
+                      countLeavesInFixedFull: true
+                    };
+                    return (
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '12.5px' }}>
+                        <div>
+                          {br.isFixed ? 'الراتب الثابت الأساسي:' : 'سعر الساعة الشهري:'}{' '}
+                          <strong style={{ color: '#0f766e' }}>{fmt(br.salaryInput)} ج.م</strong>
+                          {!br.isFixed && (
+                            <span style={{ fontSize: '11px', color: '#64748b', marginRight: '4px' }}>
+                              ({fmt(br.monthlySalary)} ج.م/ش)
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          {br.isFixed ? 'أجر الساعة الإجمالي:' : 'أجر الساعة الفعلي:'}{' '}
+                          <strong>{fmt(br.hourlyRate)} ج.م/ساعة</strong>
+                        </div>
+                        <div>ساعات العمل اليومية: <strong>{br.workHoursPerDay} ساعات</strong></div>
+                        <div>أيام العمل الشهرية: <strong>{br.workDaysPerMonth} يوماً</strong></div>
+                        <div>ساعات البريك اليومية: <strong>{br.breakHours} ساعات</strong></div>
+                        <div>أجر اليوم المعتمد: <strong>{fmt(br.dailyRate)} ج.م</strong></div>
+                        <div>أجر الدقيقة: <strong>{br.minuteRate > 0 ? br.minuteRate.toFixed(3) : '0'} ج.م</strong></div>
+                        {br.hireDate && <div>تاريخ التعيين بالفرع: <strong>{br.hireDate}</strong></div>}
+                        {br.isFixed && br.fixedLogicType === 'fixed_full' && (
+                          <div style={{ gridColumn: '1 / -1', fontSize: '11.5px', color: '#0f766e', background: '#f0fdfa', padding: '5px 8px', borderRadius: '8px' }}>
+                            🌴 سياسة الإجازات بالمنطق 1: <strong>{br.countLeavesInFixedFull ? 'احتساب الإجازات (خصم بدون أجر فقط)' : 'عدم احتساب الإجازات مالياً (صرف كامل)'}</strong>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })() : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                      {financialProfile.branches.map((br, bIdx) => (
+                        <div
+                          key={br.branchId || bIdx}
+                          style={{
+                            background: br.isFixed ? '#f0fdfa' : '#f8fafc',
+                            border: `1px solid ${br.isFixed ? '#99f6e4' : '#e2e8f0'}`,
+                            borderRadius: '10px',
+                            padding: '10px 12px',
+                            fontSize: '12px'
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '6px' }}>
+                            <strong style={{ color: '#0f172a', fontSize: '12.5px' }}>
+                              📍 {br.branchName} {br.isPrimary && <span style={{ fontSize: '10.5px', color: '#0284c7' }}>(الفرع الرئيسي)</span>}
+                            </strong>
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                              <span
+                                style={{
+                                  fontSize: '10.5px',
+                                  padding: '1px 7px',
+                                  borderRadius: '10px',
+                                  fontWeight: 800,
+                                  background: br.isFixed ? '#ccfbf1' : '#e0f2fe',
+                                  color: br.isFixed ? '#0f766e' : '#0369a1'
+                                }}
+                              >
+                                {br.isFixed ? `💼 راتب ثابت (${br.fixedLogicLabel})` : '⏱️ نظام الساعات'}
+                              </span>
+                              {br.isFixed && br.fixedLogicType === 'fixed_full' && br.countLeavesInFixedFull === false && (
+                                <span style={{ fontSize: '10.5px', padding: '1px 7px', borderRadius: '10px', fontWeight: 700, background: '#fef3c7', color: '#92400e' }}>
+                                  🌴 بدون خصم إجازات
+                                </span>
+                              )}
+                              {br.hireDate && (
+                                <span style={{ fontSize: '10.5px', color: '#475569', background: '#fff', border: '1px solid #cbd5e1', padding: '1px 6px', borderRadius: '8px' }}>
+                                  📅 تعيين: {br.hireDate}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '6px', color: '#334155' }}>
+                            <div>
+                              {br.isFixed ? 'الراتب الثابت:' : 'سعر الساعة الشهري:'}{' '}
+                              <strong style={{ color: br.isFixed ? '#0f766e' : '#4f46e5' }}>{fmt(br.salaryInput)} ج.م</strong>
+                              {!br.isFixed && br.monthlySalary > 0 && (
+                                <span style={{ fontSize: '10.5px', color: '#64748b' }}> ({fmt(br.monthlySalary)}/ش)</span>
+                              )}
+                            </div>
+                            <div>أجر اليوم: <strong>{fmt(br.dailyRate)} ج.م</strong></div>
+                            <div>أجر الساعة: <strong>{fmt(br.hourlyRate)} ج.م/س</strong></div>
+                            <div>الدوام: <strong>{br.workHoursPerDay} س × {br.workDaysPerMonth} ي</strong>{br.breakHours > 0 ? ` (${br.breakHours}س بريك)` : ''}</div>
+                          </div>
+                        </div>
+                      ))}
+                      {(financialProfile.fixedMonthlyTotal > 0 || financialProfile.hourlyMonthlyTotal > 0) && (
+                        <div style={{ background: '#f1f5f9', borderRadius: '8px', padding: '7px 10px', fontSize: '11.5px', color: '#334155', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                          {financialProfile.fixedMonthlyTotal > 0 && (
+                            <span>💼 إجمالي الثابت التعاقدي: <strong style={{ color: '#0f766e' }}>{fmt(financialProfile.fixedMonthlyTotal)} ج.م</strong></span>
+                          )}
+                          {financialProfile.hourlyMonthlyTotal > 0 && (
+                            <span>⏱️ إجمالي الساعي التعاقدي: <strong style={{ color: '#0369a1' }}>{fmt(financialProfile.hourlyMonthlyTotal)} ج.م</strong></span>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div>
-                      {empWageMode === 'fixed_salary' ? 'أجر الساعة الإجمالي:' : 'أجر الساعة الفعلي:'}{' '}
-                      <strong>{fmt(empHourlyRate)} ج.م/ساعة</strong>
-                    </div>
-                    <div>ساعات العمل اليومية: <strong>{empWorkHours} ساعات</strong></div>
-                    <div>أيام العمل الشهرية: <strong>{empWorkDays} يوماً</strong></div>
-                    <div>ساعات البريك اليومية: <strong>{emp.breakHours || 0} ساعات</strong></div>
-                    <div>أجر اليوم المعتمد: <strong>{fmt(empDailyRate)} ج.م</strong></div>
-                    <div>أجر الدقيقة: <strong>{empMinuteRate > 0 ? empMinuteRate.toFixed(3) : '0'} ج.م</strong></div>
-                  </div>
+                  )}
                 </div>
 
-                {/* 4. Allowances & Additional Perks */}
+                {/* 4. Allowances & Additional Perks (Per-Branch Attributed) */}
                 <div style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: '14px', padding: '16px' }}>
                   <h4 style={{ margin: '0 0 12px', fontSize: '14px', color: '#0f766e', borderBottom: '1px solid #f1f5f9', paddingBottom: '8px' }}>
                     🎁 البدلات الثابتة والحوافز التعاقدية:
                   </h4>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '12.5px' }}>
-                    <div>بدل الإدارة: <strong>{fmt(emp.managementAllowance || 0)} ج.م</strong></div>
-                    <div>بدل الانتقال: <strong>{fmt(emp.transportAllowance || 0)} ج.م</strong></div>
-                    <div>بدل الحضور اليومي: <strong>{fmt(emp.dailyAllowanceAmount || 0)} ج.م/يوم</strong></div>
+                    <div>بدل الإدارة: <strong>{fmt(financialProfile.managementAllowance)} ج.م</strong></div>
+                    <div>بدل الانتقال: <strong>{fmt(financialProfile.transportAllowance)} ج.م</strong></div>
                     <div>
-                      البدلات الإضافية المخصصة: <strong>{fmt(emp.extraAllowance || 0)} ج.م</strong>
-                      {Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0 && (
+                      بدل الحضور اليومي: <strong>{fmt(financialProfile.dailyAllowanceRate)} ج.م/يوم</strong>
+                      {financialProfile.dailyAllowancesList.length > 0 && (
+                        <div style={{ fontSize: '11px', color: '#059669', marginTop: '2px' }}>
+                          ({financialProfile.dailyAllowancesList.map(a => `${a.title}: ${fmt(a.amount)}${a.branchName && financialProfile.branches.length > 1 ? ` [${a.branchName}]` : ''}`).join(' + ')})
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      البدلات الإضافية المخصصة: <strong>{fmt(financialProfile.extraAllowance)} ج.م</strong>
+                      {financialProfile.extraAllowancesList.length > 0 && (
                         <div style={{ fontSize: '11px', color: '#7c3aed', marginTop: '2px' }}>
-                          ({emp.extraAllowances.map(a => `${a.title}: ${fmt(a.amount)} ج.م`).join(' + ')})
+                          ({financialProfile.extraAllowancesList.map(a => `${a.title}: ${fmt(a.amount)} ج.م${a.branchName && financialProfile.branches.length > 1 ? ` [${a.branchName}]` : ''}`).join(' + ')})
                         </div>
                       )}
                     </div>
                   </div>
+                  {financialProfile.branches.length > 1 && financialProfile.branches.some(b => b.allowances.dailyAllowanceRate > 0 || b.allowances.fixedMonthlyAllowancesTotal > 0) && (
+                    <div style={{ marginTop: '10px', paddingTop: '8px', borderTop: '1px dashed #e2e8f0', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px' }}>
+                      <strong style={{ color: '#475569' }}>📌 توزيع البدلات حسب الفرع:</strong>
+                      {financialProfile.branches
+                        .filter(b => b.allowances.dailyAllowanceRate > 0 || b.allowances.fixedMonthlyAllowancesTotal > 0)
+                        .map((b, i) => (
+                          <div key={b.branchId || i} style={{ background: '#f8fafc', padding: '4px 8px', borderRadius: '6px', color: '#334155', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                            <span>📍 <strong>{b.branchName}</strong></span>
+                            <span>
+                              {b.allowances.fixedMonthlyAllowancesTotal > 0 ? `ثابت: ${fmt(b.allowances.fixedMonthlyAllowancesTotal)} ج.م ` : ''}
+                              {b.allowances.dailyAllowanceRate > 0 ? `• يومي: ${fmt(b.allowances.dailyAllowanceRate)} ج.م/يوم` : ''}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

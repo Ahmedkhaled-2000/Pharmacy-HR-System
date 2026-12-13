@@ -78,9 +78,9 @@ export default function OwnerMedicationsPricingTab({
   // التحقق من صلاحية تعديل بيانات وأسعار الأصناف
   const canEditItems = currentUser ? (currentUser.role === 'procurement_manager' || currentUser.isProcurementManager || currentUser.role === 'owner' || (currentUser.permissions?.can_edit_items !== false && currentUser.can_edit_items !== false)) : true;
 
-  // ── 1. الحالات العامة ──
+  // ── 1. الحالات العامة (بدون أي أرقام افتراضية ثابتة قبل تحميل الخادم) ──
   const [stats, setStats] = useState({
-    total_medications: 26633,
+    total_medications: 0,
     table_drugs_count: 0,
     refrigerated_count: 0,
     total_price_revisions: 0
@@ -717,7 +717,7 @@ export default function OwnerMedicationsPricingTab({
           <div>
             <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '700' }}>إجمالي الأدوية المسجلة</div>
             <div className="tabular-nums" style={{ fontSize: '26px', fontWeight: '900', color: '#0f172a', marginTop: '4px', fontFamily: 'var(--outstock-font-mono)' }}>
-              {(stats.total_medications || 26633).toLocaleString('ar-EG')} صنف
+              {Number(stats.total_medications || 0).toLocaleString('ar-EG')} صنف
             </div>
             <div style={{ fontSize: '11px', color: '#059669', fontWeight: '600', marginTop: '2px' }}>
               قاعدة بيانات هيئة الدواء المصرية ودراج آي
@@ -783,7 +783,7 @@ export default function OwnerMedicationsPricingTab({
           <div>
             <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '700' }}>أدوية الجداول والمخدرات</div>
             <div style={{ fontSize: '26px', fontWeight: '900', color: '#dc2626', marginTop: '4px' }}>
-              {(stats.table_drugs_count || 124).toLocaleString('ar-EG')} صنف
+              {Number(stats.table_drugs_count || 0).toLocaleString('ar-EG')} صنف
             </div>
             <div style={{ fontSize: '11.5px', color: '#ef4444', fontWeight: '700', marginTop: '2px' }}>
               تخضع للرقابة الصيدلية المشددة
@@ -1916,7 +1916,9 @@ export default function OwnerMedicationsPricingTab({
             background: '#ffffff',
             borderRadius: '20px',
             width: '100%',
-            maxWidth: '520px',
+            maxWidth: '680px',
+            maxHeight: '90vh',
+            overflowY: 'auto',
             padding: '24px',
             boxShadow: '0 20px 45px rgba(0, 0, 0, 0.25)',
             position: 'relative'
@@ -2064,8 +2066,9 @@ export default function OwnerMedicationsPricingTab({
               background: '#ffffff',
               borderRadius: '16px',
               width: '100%',
-              maxWidth: '480px',
-              overflow: 'hidden',
+              maxWidth: '640px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
               boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
               direction: 'rtl'
             }}
@@ -2285,12 +2288,14 @@ export default function OwnerMedicationsPricingTab({
           }}
         >
           <div
-            className="outstock-modal-panel"
+            className="outstock-modal-panel modal-lg"
             onClick={(e) => e.stopPropagation()}
             style={{
               background: '#ffffff',
               borderRadius: '20px',
-              maxWidth: '520px',
+              maxWidth: '680px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
               width: '100%',
               padding: '24px',
               boxShadow: '0 20px 40px rgba(0, 0, 0, 0.2)',
@@ -2518,12 +2523,14 @@ export default function OwnerMedicationsPricingTab({
           }}
         >
           <div
-            className="outstock-modal-panel"
+            className="outstock-modal-panel modal-xl"
             onClick={(e) => e.stopPropagation()}
             style={{
               background: '#ffffff',
               borderRadius: '20px',
-              maxWidth: '560px',
+              maxWidth: '760px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
               width: '100%',
               padding: '24px',
               boxShadow: '0 20px 40px rgba(0, 0, 0, 0.2)',

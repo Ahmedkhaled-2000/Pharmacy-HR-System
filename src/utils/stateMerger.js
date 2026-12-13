@@ -1282,8 +1282,13 @@ export function mergeRosters(localRosters = [], remoteRosters = [], options = {}
   const map = new Map();
 
   const combineRosterEntries = (existing, incoming) => {
-    const timeExist = new Date(existing.approvedAt || existing.updatedAt || existing.createdAt || 0).getTime() || 0;
-    const timeIncom = new Date(incoming.approvedAt || incoming.updatedAt || incoming.createdAt || 0).getTime() || 0;
+    const getRosterBestTime = (r) => Math.max(
+      getItemTime(r?.updatedAt),
+      getItemTime(r?.approvedAt),
+      getItemTime(r?.createdAt)
+    );
+    const timeExist = getRosterBestTime(existing);
+    const timeIncom = getRosterBestTime(incoming);
     const isIncomingApproved = incoming.status === 'approved' || incoming.adminApproved === true;
     const isExistingApproved = existing.status === 'approved' || existing.adminApproved === true;
 
@@ -1296,12 +1301,15 @@ export function mergeRosters(localRosters = [], remoteRosters = [], options = {}
     } else if (!isIncomingApproved && isExistingApproved) {
       base = existing;
       other = incoming;
-    } else if (timeIncom >= timeExist) {
+    } else if (timeIncom > timeExist) {
       base = incoming;
       other = existing;
-    } else {
+    } else if (timeExist > timeIncom) {
       base = existing;
       other = incoming;
+    } else {
+      base = incoming;
+      other = existing;
     }
 
     const chosenSchedule = (base.schedule && typeof base.schedule === 'object' && Object.keys(base.schedule).length > 0)

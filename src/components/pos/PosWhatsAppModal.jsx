@@ -4,6 +4,8 @@ import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
 import { useUI } from '../../context/UIContext';
 import { getWhatsAppServerUrl } from '../../utils/systemUrlHelper';
+import WhatsAppPairingBox from '../whatsapp/WhatsAppPairingBox';
+import { requestSessionPairingCode, isWhatsAppPendingPairingStatus } from '../../utils/whatsappPairingClient';
 import {
   MessageSquare,
   Send,
@@ -37,12 +39,16 @@ export default function PosWhatsAppModal() {
   const waServerUrl = useMemo(() => getWhatsAppServerUrl(state), [state]);
   const branchSessionId = useMemo(() => `branch_${currentBranch?.id || 'main'}`, [currentBranch?.id]);
 
-  // حالة الاتصال والـ QR
+  // حالة الاتصال والـ QR والاقتران برقم الهاتف
   const [waState, setWaState] = useState({
-    status: 'CONNECTING', // 'CONNECTED' | 'QR_READY' | 'CONNECTING' | 'DISCONNECTED'
+    status: 'CONNECTING', // 'CONNECTED' | 'QR_READY' | 'PAIRING_CODE_READY' | 'CONNECTING' | 'DISCONNECTED'
     phone: '',
     deviceName: '',
     qrCodeDataUrl: '',
+    pairingCode: '',
+    pairingCodeFormatted: '',
+    pairingPhone: '',
+    pairingExpiresAt: null,
     sentCount: 0,
     lastError: null
   });
@@ -79,12 +85,16 @@ export default function PosWhatsAppModal() {
           phone: data.phone || '',
           deviceName: data.deviceName || '',
           qrCodeDataUrl: data.qrCodeDataUrl || '',
+          pairingCode: data.pairingCode || '',
+          pairingCodeFormatted: data.pairingCodeFormatted || '',
+          pairingPhone: data.pairingPhone || '',
+          pairingExpiresAt: data.pairingExpiresAt || null,
           sentCount: data.sentCount || 0,
           lastError: data.lastError || null
         });
 
-        // إذا كان السيرفر بانتظار مسح الـ QR ولم نكن في تبويب QR، وجه الصيدلي للـ QR
-        if (data.status === 'QR_READY' && data.qrCodeDataUrl && !silent) {
+        // إذا كان السيرفر بانتظار الاقتران ولم نكن في تبويب الربط، وجه الصيدلي له
+        if (isWhatsAppPendingPairingStatus(data.status) && !silent) {
           setActiveTab('qr');
         }
       } else {
@@ -111,10 +121,30 @@ export default function PosWhatsAppModal() {
     fetchWhatsAppStatus();
     const interval = setInterval(() => {
       fetchWhatsAppStatus(true);
-    }, waState.status === 'QR_READY' ? 3500 : 12000);
+    }, isWhatsAppPendingPairingStatus(waState.status) ? 3500 : 12000);
 
     return () => clearInterval(interval);
   }, [isWhatsAppModalOpen, fetchWhatsAppStatus, waState.status]);
+
+  const handleRequestPosPhonePairing = useCallback(async (phone) => {
+    const res = await requestSessionPairingCode({
+      serverUrl: waServerUrl,
+      sessionId: branchSessionId,
+      phone
+    });
+    if (res?.success) {
+      setWaState((prev) => ({
+        ...prev,
+        status: res.status || 'PAIRING_CODE_READY',
+        qrCodeDataUrl: '',
+        pairingCode: res.pairingCode || '',
+        pairingCodeFormatted: res.pairingCodeFormatted || '',
+        pairingPhone: res.pairingPhone || '',
+        pairingExpiresAt: res.pairingExpiresAt || null
+      }));
+    }
+    return res;
+  }, [waServerUrl, branchSessionId]);
 
   // ── 2. إجراءات إدارة خادم الواتساب (إعادة تشغيل / تصفير / فك اقتران) ──
   const handleRestartServer = async () => {
@@ -264,7 +294,7 @@ export default function PosWhatsAppModal() {
   if (!isWhatsAppModalOpen) return null;
 
   const isConnected = waState.status === 'CONNECTED';
-  const isQrReady = waState.status === 'QR_READY' && Boolean(waState.qrCodeDataUrl);
+  const isQrReady = isWhatsAppPendingPairingStatus(waState.status);
 
   return (
     <div
@@ -338,8 +368,10 @@ export default function PosWhatsAppModal() {
                 <span>
                   {isConnected
                     ? `متصل بالرقم (+${waState.phone || 'هاتف الفرع'})`
+                    : waState.status === 'PAIRING_CODE_READY'
+                    ? 'بانتظار إدخال رمز الأمان على الهاتف 🔑'
                     : isQrReady
-                    ? 'جاهز للمسح والربط (امسح كود QR)'
+                    ? 'جاهز للربط (QR أو رقم الهاتف)'
                     : waState.status === 'CONNECTING'
                     ? 'جاري الاتصال بالسيرفر...'
                     : 'سيرفر الواتساب غير متصل'}
@@ -527,73 +559,22 @@ export default function PosWhatsAppModal() {
                   </div>
                 </div>
               ) : isQrReady ? (
-                /* عرض الـ QR الفعلي للمسح */
-                <div
-                  style={{
-                    background: '#fffbeb',
-                    border: '1.5px dashed #f59e0b',
-                    borderRadius: '16px',
-                    padding: '16px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '20px',
-                    flexWrap: 'wrap'
-                  }}
-                >
-                  <div
-                    style={{
-                      background: '#ffffff',
-                      padding: '10px',
-                      borderRadius: '14px',
-                      boxShadow: '0 6px 18px rgba(0,0,0,0.08)',
-                      border: '1px solid #fef3c7'
-                    }}
-                  >
-                    <img
-                      src={waState.qrCodeDataUrl}
-                      alt="WhatsApp QR Code"
-                      style={{ width: '190px', height: '190px', display: 'block', borderRadius: '8px' }}
-                    />
-                  </div>
-
-                  <div style={{ flex: 1, minWidth: '220px' }}>
-                    <h4 style={{ margin: '0 0 8px', fontSize: '14px', fontWeight: 900, color: '#92400e', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <Smartphone size={17} />
-                      <span>امسح الرمز لربط واتساب الفرع:</span>
-                    </h4>
-                    <ol style={{ margin: 0, paddingRight: '18px', fontSize: '11.5px', color: '#78350f', lineHeight: 1.7 }}>
-                      <li>افتح تطبيق <strong>WhatsApp</strong> على هاتف الصيدلية.</li>
-                      <li>اضغط على <strong>القائمة (⋮)</strong> ➔ <strong>الأجهزة المرتبطة</strong>.</li>
-                      <li>اضغط على <strong>ربط جهاز (Link a Device)</strong>.</li>
-                      <li>وجّه كاميرا الهاتف نحو كود الـ QR وسيتم الاقتران فورياً.</li>
-                    </ol>
-
-                    <div style={{ display: 'flex', gap: '8px', marginTop: '12px' }}>
-                      <button
-                        type="button"
-                        disabled={isActionLoading}
-                        onClick={handleForceReset}
-                        style={{
-                          padding: '6px 12px',
-                          borderRadius: '8px',
-                          background: '#ffffff',
-                          border: '1px solid #d97706',
-                          color: '#b45309',
-                          fontSize: '11px',
-                          fontWeight: 800,
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '4px'
-                        }}
-                      >
-                        <RefreshCw size={12} />
-                        تحديث رمز الـ QR
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                /* عرض واجهة الاقتران الموحدة (QR أو رقم الهاتف) */
+                <WhatsAppPairingBox
+                  status={waState.status}
+                  qrCodeDataUrl={waState.qrCodeDataUrl}
+                  pairingCode={waState.pairingCode}
+                  pairingCodeFormatted={waState.pairingCodeFormatted}
+                  pairingPhone={waState.pairingPhone}
+                  pairingExpiresAt={waState.pairingExpiresAt}
+                  onRequestPairingCode={handleRequestPosPhonePairing}
+                  onRefreshQr={handleForceReset}
+                  isActionLoading={isActionLoading}
+                  title="ربط واتساب الفرع بالمنظومة"
+                  theme="amber"
+                  compact
+                  showToast={showToast}
+                />
               ) : (
                 /* حالة عدم الاتصال بالسيرفر أو انقطاعه */
                 <div

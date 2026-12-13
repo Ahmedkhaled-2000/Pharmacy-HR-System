@@ -154,6 +154,9 @@ async function executeOutstockFetch(endpoint, options = {}, isRetry = false) {
 
     return data || { success: true };
   } catch (err) {
+    if (err?.name === 'AbortError') {
+      return { success: false, aborted: true, error: 'تم إلغاء الطلب السابق' };
+    }
     console.warn('[OutstockApiClient Error]:', err.message);
     return { success: false, error: 'تعذر الاتصال بالخادم، يرجى التحقق من الشبكة', networkError: true };
   }
@@ -170,6 +173,8 @@ async function outstockRequest(endpoint, options = {}, ttlMs = 0, forceRefresh =
         invalidateOutstockCache('orders');
         invalidateOutstockCache('procurement');
         invalidateOutstockCache('notifications');
+        invalidateOutstockCache('owner');
+        invalidateOutstockCache('reports');
       } else if (endpoint.startsWith('medications') || endpoint.startsWith('catalog')) {
         invalidateOutstockCache('medications');
         invalidateOutstockCache('catalog');
@@ -188,6 +193,15 @@ async function outstockRequest(endpoint, options = {}, ttlMs = 0, forceRefresh =
 
     if (!forceRefresh && cached && (now - cached.timestamp < ttlMs)) {
       return cached.data;
+    }
+
+    // عندما يمرر المستدعي AbortSignal، نتجنب مشاركة نفس الـ Promise حتى لا يلغي أحد المستدعين طلب الآخر
+    if (options.signal) {
+      const data = await executeOutstockFetch(endpoint, options);
+      if (data && data.success) {
+        outstockMemoryCache.set(cacheKey, { data, timestamp: Date.now() });
+      }
+      return data;
     }
 
     // دمج الطلبات المتزامنة المتطابقة
@@ -551,16 +565,17 @@ export async function outstockGetProcurementTracking(params = {}) {
   return await outstockRequest(`procurement/delivery-tracking?${qs.toString()}`, { method: 'GET' });
 }
 
-export async function outstockGetUnavailableItems(params = {}) {
+export async function outstockGetUnavailableItems(params = {}, forceRefresh = false) {
+  const safeParams = params && typeof params === 'object' ? params : {};
   const qs = new URLSearchParams();
-  if (params.category_scope) qs.append('category_scope', params.category_scope);
-  if (params.categoryScope) qs.append('category_scope', params.categoryScope);
-  if (params.category) qs.append('category', params.category);
-  if (params.itemType) qs.append('itemType', params.itemType);
-  if (params.branchId) qs.append('branchId', params.branchId);
-  if (params.search) qs.append('search', params.search);
+  if (safeParams.category_scope) qs.append('category_scope', safeParams.category_scope);
+  if (safeParams.categoryScope) qs.append('category_scope', safeParams.categoryScope);
+  if (safeParams.category) qs.append('category', safeParams.category);
+  if (safeParams.itemType) qs.append('itemType', safeParams.itemType);
+  if (safeParams.branchId) qs.append('branchId', safeParams.branchId);
+  if (safeParams.search) qs.append('search', safeParams.search);
   const query = qs.toString();
-  return await outstockRequest(`procurement/unavailable-items${query ? `?${query}` : ''}`, { method: 'GET' });
+  return await outstockRequest(`procurement/unavailable-items${query ? `?${query}` : ''}`, { method: 'GET' }, 15000, Boolean(forceRefresh));
 }
 
 export async function outstockNotifyRestocked(payload) {
@@ -621,14 +636,149 @@ export async function outstockReorderDeficiency(deficiencyId, responsiblePharmac
   });
 }
 
-export async function outstockGetBranchStock(branchId = '', forceRefresh = false) {
-  const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
-  return await outstockRequest(`branch-stock${qs}`, { method: 'GET' }, 15000, forceRefresh);
+export async function outstockGetBranchStock(branchId = '', forceRefresh = false, includeDelivered = false, month = '', orderType = 'all', itemType = 'all') {
+  const qs = new URLSearchParams();
+  if (branchId && branchId !== 'all') qs.append('branchId', branchId);
+  if (includeDelivered) qs.append('includeDelivered', 'true');
+  if (month && month !== 'all') qs.append('month', month);
+  if (orderType && orderType !== 'all') qs.append('orderType', orderType);
+  if (itemType && itemType !== 'all') qs.append('itemType', itemType);
+  const queryStr = qs.toString();
+  return await outstockRequest(`branch-stock${queryStr ? `?${queryStr}` : ''}`, { method: 'GET' }, 15000, forceRefresh);
+}
+
+export async function outstockGetBranchStockItemOrders({ branchId = '', medicationName = '', unitType = '', month = '', orderType = 'all' } = {}, forceRefresh = false) {
+  const qs = new URLSearchParams();
+  if (branchId && branchId !== 'all') qs.append('branchId', branchId);
+  if (medicationName) qs.append('medicationName', medicationName);
+  if (unitType) qs.append('unitType', unitType);
+  if (month && month !== 'all') qs.append('month', month);
+  if (orderType && orderType !== 'all') qs.append('orderType', orderType);
+  return await outstockRequest(`branch-stock/item-orders?${qs.toString()}`, { method: 'GET' }, 15000, forceRefresh);
 }
 
 // ── 8. لوحة المالك ──────────────────────────────────────────────────────────
-export async function outstockGetOwnerOverview(forceRefresh = false) {
-  return await outstockRequest('owner/overview', { method: 'GET' }, 15000, forceRefresh);
+export async function outstockGetOwnerOverview(monthOrForce = false, forceRefresh = false, orderType = 'all') {
+  const isBoolArg = typeof monthOrForce === 'boolean';
+  const actualForce = isBoolArg ? monthOrForce : Boolean(forceRefresh);
+  const monthVal = !isBoolArg && typeof monthOrForce === 'string' ? monthOrForce.trim() : '';
+  const qs = new URLSearchParams();
+  if (monthVal && monthVal !== 'all') qs.append('month', monthVal);
+  if (orderType && orderType !== 'all') qs.append('orderType', orderType);
+  if (actualForce) qs.append('forceRefresh', '1');
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/overview${queryStr ? `?${queryStr}` : ''}`, { method: 'GET' }, 15000, actualForce);
+}
+
+export async function outstockGetOwnerRespondedItems(params = {}, forceRefresh = false) {
+  const safe = params && typeof params === 'object' ? params : {};
+  const qs = new URLSearchParams();
+  if (safe.branchId && safe.branchId !== 'all') qs.append('branchId', safe.branchId);
+  if (safe.decision && safe.decision !== 'all') qs.append('decision', safe.decision);
+  if (safe.categoryScope) qs.append('categoryScope', safe.categoryScope);
+  if (safe.itemType && safe.itemType !== 'all') qs.append('itemType', safe.itemType);
+  if (safe.orderType && safe.orderType !== 'all') qs.append('orderType', safe.orderType);
+  if (safe.month) qs.append('month', safe.month);
+  if (safe.fromDate) qs.append('fromDate', safe.fromDate);
+  if (safe.toDate) qs.append('toDate', safe.toDate);
+  if (safe.search) qs.append('search', safe.search);
+  if (safe.page) qs.append('page', String(safe.page));
+  if (safe.pageSize) qs.append('pageSize', String(safe.pageSize));
+  if (forceRefresh) qs.append('forceRefresh', '1');
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/responded-items${queryStr ? `?${queryStr}` : ''}`, { method: 'GET', ...(safe.signal ? { signal: safe.signal } : {}) }, 20000, forceRefresh);
+}
+
+export async function outstockGetOwnerSlaItems(params = {}, forceRefresh = false) {
+  const safe = params && typeof params === 'object' ? params : {};
+  const qs = new URLSearchParams();
+  if (safe.branchId && safe.branchId !== 'all') qs.append('branchId', safe.branchId);
+  if (safe.speedFilter && safe.speedFilter !== 'all') qs.append('speedFilter', safe.speedFilter);
+  if (safe.decisionStage && safe.decisionStage !== 'all') qs.append('decisionStage', safe.decisionStage);
+  if (safe.orderType && safe.orderType !== 'all') qs.append('orderType', safe.orderType);
+  if (safe.month) qs.append('month', safe.month);
+  if (safe.fromDate) qs.append('fromDate', safe.fromDate);
+  if (safe.toDate) qs.append('toDate', safe.toDate);
+  if (safe.search) qs.append('search', safe.search);
+  if (safe.page) qs.append('page', String(safe.page));
+  if (safe.pageSize) qs.append('pageSize', String(safe.pageSize));
+  if (forceRefresh) qs.append('forceRefresh', '1');
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/sla-items${queryStr ? `?${queryStr}` : ''}`, { method: 'GET', ...(safe.signal ? { signal: safe.signal } : {}) }, 25000, forceRefresh);
+}
+
+export async function outstockGetProcurementMonitoring(params = {}, forceRefresh = false) {
+  const safe = params && typeof params === 'object' ? params : {};
+  const qs = new URLSearchParams();
+  if (safe.month) qs.append('month', safe.month);
+  if (safe.compareMonth) qs.append('compareMonth', safe.compareMonth);
+  if (safe.branchId && safe.branchId !== 'all') qs.append('branchId', safe.branchId);
+  if (safe.shortageScope) qs.append('shortageScope', safe.shortageScope);
+  if (safe.itemType) qs.append('itemType', safe.itemType);
+  if (safe.orderType && safe.orderType !== 'all') qs.append('orderType', safe.orderType);
+  if (safe.search) qs.append('search', safe.search);
+  if (forceRefresh) qs.append('forceRefresh', '1');
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/procurement-monitoring${queryStr ? `?${queryStr}` : ''}`, { method: 'GET', ...(safe.signal ? { signal: safe.signal } : {}) }, 25000, forceRefresh);
+}
+
+export async function outstockGetOwnerProcurementTeamKpi(params = {}, forceRefresh = false) {
+  const safe = params && typeof params === 'object' ? params : {};
+  const qs = new URLSearchParams();
+  if (safe.branchId && safe.branchId !== 'all') qs.append('branchId', safe.branchId);
+  if (safe.orderType && safe.orderType !== 'all') qs.append('orderType', safe.orderType);
+  if (safe.dateRangeType) qs.append('dateRangeType', safe.dateRangeType);
+  if (safe.month) qs.append('month', safe.month);
+  if (safe.search) qs.append('search', safe.search);
+  if (forceRefresh) qs.append('forceRefresh', '1');
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/procurement-team-kpi${queryStr ? `?${queryStr}` : ''}`, { method: 'GET', ...(safe.signal ? { signal: safe.signal } : {}) }, 20000, forceRefresh);
+}
+
+export async function outstockGetBranchFinancialOrders(params = {}, forceRefresh = false) {
+  const safe = params && typeof params === 'object' ? params : {};
+  const qs = new URLSearchParams();
+  if (safe.branchId) qs.append('branchId', safe.branchId);
+  if (safe.month) qs.append('month', safe.month);
+  if (safe.fromDate) qs.append('fromDate', safe.fromDate);
+  if (safe.toDate) qs.append('toDate', safe.toDate);
+  if (safe.orderType) qs.append('orderType', safe.orderType);
+  if (safe.status && safe.status !== 'all') qs.append('status', safe.status);
+  if (safe.search) qs.append('search', safe.search);
+  if (safe.page) qs.append('page', String(safe.page));
+  if (safe.pageSize) qs.append('pageSize', String(safe.pageSize));
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/branch-financial-orders${queryStr ? `?${queryStr}` : ''}`, { method: 'GET', ...(safe.signal ? { signal: safe.signal } : {}) }, 20000, forceRefresh);
+}
+
+export async function outstockGetOwnerEmployeeSales(params = {}, forceRefresh = false) {
+  const safe = params && typeof params === 'object' ? params : {};
+  const qs = new URLSearchParams();
+  if (safe.branchId && safe.branchId !== 'all') qs.append('branchId', safe.branchId);
+  if (safe.orderType) qs.append('orderType', safe.orderType);
+  if (safe.statusFilter && safe.statusFilter !== 'all') qs.append('statusFilter', safe.statusFilter);
+  if (safe.smartSearch) qs.append('smartSearch', safe.smartSearch);
+  if (safe.employeeSearch) qs.append('employeeSearch', safe.employeeSearch);
+  if (safe.customerSearch) qs.append('customerSearch', safe.customerSearch);
+  if (safe.fromDate) qs.append('fromDate', safe.fromDate);
+  if (safe.toDate) qs.append('toDate', safe.toDate);
+  if (safe.month) qs.append('month', safe.month);
+  if (safe.compareMonth) qs.append('compareMonth', safe.compareMonth);
+  if (safe.commissionType) qs.append('commissionType', safe.commissionType);
+  if (safe.commissionValue !== undefined && safe.commissionValue !== null) qs.append('commissionValue', String(safe.commissionValue));
+  if (safe.page) qs.append('page', String(safe.page));
+  if (safe.pageSize) qs.append('pageSize', String(safe.pageSize));
+  if (forceRefresh) qs.append('forceRefresh', '1');
+  const queryStr = qs.toString();
+  return await outstockRequest(`owner/employee-sales${queryStr ? `?${queryStr}` : ''}`, { method: 'GET', ...(safe.signal ? { signal: safe.signal } : {}) }, 25000, forceRefresh);
+}
+
+export async function outstockGetCrossBranchItemHistory(medicationName, limit = 80, forceRefresh = false) {
+  const qs = new URLSearchParams({
+    medicationName: String(medicationName || '').trim(),
+    limit: String(limit)
+  });
+  return await outstockRequest(`medications/cross-branch-history?${qs.toString()}`, { method: 'GET' }, 15000, forceRefresh);
 }
 
 // ── 9. كتالوج أدوية هيئة الدواء المصرية ودراج آي (EDA & Drug Eye Catalog) ───
@@ -759,12 +909,27 @@ export async function outstockUpdateMedicationDetails(medicationId, updateData) 
   });
 }
 
-export async function outstockGetFinancialReports({ branchId, fromDate, toDate } = {}) {
+export async function outstockGetFinancialReports({ branchId, fromDate, toDate, month, orderType = 'customer', signal, forceRefresh = false } = {}) {
   const qs = new URLSearchParams();
   if (branchId) qs.append('branchId', branchId);
+  if (month) qs.append('month', month);
   if (fromDate) qs.append('fromDate', fromDate);
   if (toDate) qs.append('toDate', toDate);
-  return await outstockRequest(`reports/financial?${qs.toString()}`, { method: 'GET' });
+  if (orderType) qs.append('orderType', orderType);
+  if (forceRefresh) qs.append('forceRefresh', '1');
+  return await outstockRequest(`reports/financial?${qs.toString()}`, { method: 'GET', ...(signal ? { signal } : {}) }, 45000, Boolean(forceRefresh));
+}
+
+export async function outstockGetEmployeeSalesReport({ branchId, dateFrom, dateTo, forceRefresh = false } = {}) {
+  const qs = new URLSearchParams();
+  if (branchId) qs.append('branchId', branchId);
+  if (dateFrom) qs.append('dateFrom', dateFrom);
+  if (dateTo) qs.append('dateTo', dateTo);
+  return await outstockRequest(`reports/employee-sales?${qs.toString()}`, { method: 'GET' }, 20000, Boolean(forceRefresh));
+}
+
+export async function outstockGetRebalanceSuggestions(forceRefresh = false) {
+  return await outstockRequest('reports/rebalance-suggestions', { method: 'GET' }, 15000, Boolean(forceRefresh));
 }
 
 // ── 12. التحقق من كود الموظف السري (طلب العميل وتسليم الطلب) ───────────────────
@@ -1251,13 +1416,14 @@ export async function outstockSendOrderComplaint(orderId, payload) {
   });
 }
 
-export async function outstockGetOwnerComplaints(params = {}) {
+export async function outstockGetOwnerComplaints(params = {}, options = {}) {
   const query = new URLSearchParams();
   if (params.status) query.set('status', params.status);
   if (params.branchId) query.set('branchId', params.branchId);
+  if (params.orderType) query.set('orderType', params.orderType);
   if (params.category_scope) query.set('category_scope', params.category_scope);
   if (params.categoryScope) query.set('category_scope', params.categoryScope);
-  return outstockRequest(`owner/complaints?${query.toString()}`);
+  return outstockRequest(`owner/complaints?${query.toString()}`, { method: 'GET' }, 15000, Boolean(options.forceRefresh || params.forceRefresh));
 }
 
 export async function outstockUpdateComplaintStatus(complaintId, payload) {
@@ -1267,9 +1433,30 @@ export async function outstockUpdateComplaintStatus(complaintId, payload) {
   });
 }
 
+export async function outstockReplyComplaintOwner(complaintId, payload) {
+  return outstockRequest(`owner/complaints/${encodeURIComponent(complaintId)}/reply`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
 export async function outstockReplyComplaintProcurement(complaintId, payload) {
   return outstockRequest(`procurement/complaints/${encodeURIComponent(complaintId)}/reply`, {
     method: 'PUT',
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function outstockAckOwnerReplyProcurement(complaintId) {
+  return outstockRequest(`procurement/complaints/${encodeURIComponent(complaintId)}/ack-owner-reply`, {
+    method: 'POST',
+    body: JSON.stringify({})
+  });
+}
+
+export async function outstockMarkBranchComplaintsSeen(payload = {}) {
+  return outstockRequest('pharmacy/complaints/mark-seen', {
+    method: 'POST',
     body: JSON.stringify(payload)
   });
 }
@@ -1373,6 +1560,7 @@ export async function outstockGetOrderReturns(params = {}) {
   const query = new URLSearchParams();
   if (params.branchId) query.append('branchId', params.branchId);
   if (params.status) query.append('status', params.status);
+  if (params.orderType && params.orderType !== 'all') query.append('orderType', params.orderType);
   if (params.search) query.append('search', params.search);
   if (params.dateFrom) query.append('dateFrom', params.dateFrom);
   if (params.dateTo) query.append('dateTo', params.dateTo);
@@ -1538,13 +1726,13 @@ export async function outstockGetMonitoringReport(params = {}) {
   if (params.toDate) query.append('toDate', params.toDate);
   if (params.rangeMode) query.append('rangeMode', params.rangeMode);
   if (params.branchId) query.append('branchId', params.branchId);
+  if (params.orderType && params.orderType !== 'all') query.append('orderType', params.orderType);
   if (params.sections) query.append('sections', JSON.stringify(params.sections));
   const qStr = query.toString();
   return outstockRequest(`monitoring/comprehensive-report${qStr ? `?${qStr}` : ''}`, {}, 25000);
 }
 
 export async function outstockDownloadMonitoringPdf(params = {}) {
-  const token = getOutstockToken();
   const query = new URLSearchParams();
   if (params.fromDate) query.append('fromDate', params.fromDate);
   if (params.toDate) query.append('toDate', params.toDate);
@@ -1552,18 +1740,26 @@ export async function outstockDownloadMonitoringPdf(params = {}) {
   if (params.branchId) query.append('branchId', params.branchId);
   if (params.sections) query.append('sections', JSON.stringify(params.sections));
   const url = `${API_BASE_URL}/outstock/monitoring/comprehensive-report/pdf?${query.toString()}`;
+  const getHeaders = () => {
+    const tk = getOutstockToken() || localStorage.getItem('pharmacy_hr_token') || '';
+    return tk ? { 'Authorization': `Bearer ${tk}` } : {};
+  };
   try {
-    const res = await fetch(url, {
-      headers: {
-        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+    let res = await fetch(url, { headers: getHeaders() });
+    if (res.status === 401) {
+      // محاولة تحديث توكن HR تلقائياً أو إعادة المحاولة بالتوكن المحدث
+      const hrToken = localStorage.getItem('pharmacy_hr_token');
+      if (hrToken) {
+        res = await fetch(url, { headers: { 'Authorization': `Bearer ${hrToken}` } });
       }
-    });
+    }
     if (!res.ok) throw new Error('فشل توليد ملف الـ PDF التنفيذي');
     const blob = await res.blob();
     const downloadUrl = window.URL.createObjectURL(blob);
+    const cairoDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
     const a = document.createElement('a');
     a.href = downloadUrl;
-    a.download = `OutStock_Monitoring_Report_${params.fromDate || new Date().toISOString().slice(0, 10)}.pdf`;
+    a.download = `OutStock_Monitoring_Report_${params.fromDate || cairoDate}.pdf`;
     document.body.appendChild(a);
     a.click();
     window.URL.revokeObjectURL(downloadUrl);

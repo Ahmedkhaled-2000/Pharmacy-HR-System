@@ -857,6 +857,57 @@ export const OUTSTOCK_TEMPLATE_CATALOG = [
 ⚖️ *الحالة الآن:* الشكوى بانتظار قراركم النهائي كمالك للمنظومة.`
   },
   {
+    key: 'branch_order_complaint_to_owner',
+    group: 'owner_escalations',
+    title: '🚨 شكوى طلب فرع مصعدة للمالك والمشتريات',
+    description: 'يُرسل فوراً لأرقام المالك عند تصعيد شكوى بخصوص طلب بضاعة فرع مرسل لإدارة المشتريات.',
+    variables: ['branch_name', 'order_number', 'reporter_name', 'branch_request_reason', 'complaint_type_label', 'items_list', 'notes'],
+    sampleData: {
+      branch_name: 'فرع المعادي',
+      order_number: 'BRN-MAIN-20261208-1042',
+      reporter_name: 'د. أحمد فؤاد',
+      branch_request_reason: 'نواقص مخزون الصيدلية (عجز رفوف)',
+      complaint_type_label: 'تأخر رد المشتريات على طلب الفرع',
+      items_list: '  1. Augmentin 1gm (5 علبة)',
+      notes: 'الرفوف فارغة منذ صباح أمس ولم يتم توفير الصنف'
+    },
+    defaultText: `🚨 *شكوى عاجلة على طلب بضاعة فرع ({branch_name})*
+🏢 *نوع الطلب:* طلب رصيد فرع داخلي
+📋 *رقم الطلب:* #{order_number}
+📌 *سبب الطلب:* {branch_request_reason}
+👤 *الصيدلي محرر الشكوى:* {reporter_name}
+⚠️ *سبب الشكوى:* {complaint_type_label}
+💊 *الأصناف المعنية بالشكوى:*
+{items_list}
+📝 *تفاصيل الشكوى:* {notes}
+⏳ *الحالة:* تم إرسالها للمالك وإدارة المشتريات للمتابعة والرد الفوري.`
+  },
+  {
+    key: 'complaint_owner_reply_to_procurement',
+    group: 'owner_escalations',
+    title: '👑 توجيه ورد المالك على شكوى فرع (لإدارة المشتريات)',
+    description: 'يُرسل فوراً لإدارة المشتريات عند قيام المالك بالرد أو إصدار توجيه على شكوى طلب فرع أو عميل.',
+    variables: ['branch_name', 'order_number', 'order_type_label', 'owner_name', 'owner_reply', 'status_label'],
+    sampleData: {
+      branch_name: 'فرع المعادي',
+      order_number: 'BRN-MAIN-20261208-1042',
+      order_type_label: 'طلب فرع',
+      owner_name: 'المالك',
+      owner_reply: 'يرجى توفير الصنف فوراً من المورد الرئيسي أو تحويله من أقرب فرع وإفادتنا اليوم.',
+      status_label: 'مفتوحة بانتظار تنفيذ التوجيه'
+    },
+    defaultText: `👑 *رد وتوجيه عاجل من المالك على شكوى ({order_type_label})*
+🏢 *الفرع:* {branch_name}
+📋 *رقم الطلب:* #{order_number}
+👤 *بواسطة:* {owner_name}
+📌 *الحالة:* {status_label}
+━━━━━━━━━━━━━━━━━━
+💬 *توجيه وقرار المالك:*
+"{owner_reply}"
+━━━━━━━━━━━━━━━━━━
+يرجى الاطلاع داخل تبويب "شكاوى الفروع" بمنظومة OutStock وإضافة رد المتابعة.`
+  },
+  {
     key: 'inquiry_complaint_to_owner',
     group: 'owner_escalations',
     title: '🚨 تصعيد شكوى تأخر رد على استعلام صنف (للمالك)',

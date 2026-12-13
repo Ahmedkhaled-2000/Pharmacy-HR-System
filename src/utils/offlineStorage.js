@@ -190,8 +190,8 @@ export function sanitizeInsecureAttachmentUrls(data) {
   if (!data) return data;
   try {
     const str = typeof data === 'string' ? data : JSON.stringify(data);
-    if (str.includes('http://63.183.147.199/api/attachments') || str.includes('http://63-183-147-199.sslip.io/api/attachments')) {
-      const clean = str.replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io)\/api\/attachments/g, '/api/attachments');
+    if (str.includes('/api/attachments') && (str.includes('63.183.147.199') || str.includes('63-183-147-199') || str.includes('169.58.214.20') || str.includes('169-58-214-20') || str.includes('pharmacore.site'))) {
+      const clean = str.replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io|169\.58\.214\.20|169-58-214-20\.sslip\.io|(?:[a-z0-9-]+\.)?pharmacore\.site)(?::\d+)?\/api\/attachments/gi, '/api/attachments');
       return typeof data === 'string' ? clean : JSON.parse(clean);
     }
   } catch {}

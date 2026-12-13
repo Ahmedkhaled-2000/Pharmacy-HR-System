@@ -8,6 +8,7 @@ import {
   normalizeFixedSalaryConfig,
   runWhatIfCycleSimulation
 } from '../../utils/wageFormHelper';
+import { normalizeBranchAllowancesHelper } from '../../utils/wagePolicyHelper';
 
 const WAGE_MODE_LABELS = {
   fixed_salary: '💼 راتب ثابت أساسي',
@@ -295,7 +296,10 @@ export default function BranchWageModePanel({
   branchName,
   isPrimary = false,
   isFloatingStaff = false,
+  isManagement = false,
+  earliestBranchPunchDate = '',
   activeCycle = '',
+  globalHireDate = '',
   onChangeBranch,
   onOpenWhatIf
 }) {
@@ -312,12 +316,43 @@ export default function BranchWageModePanel({
     bd?.effectiveFromCycle || activeCycle
   );
 
+  const branchAllowances = useMemo(
+    () => normalizeBranchAllowancesHelper(bd, null, { allowRootFallback: false }),
+    [bd]
+  );
+  const [showAllowancesEditor, setShowAllowancesEditor] = useState(
+    () =>
+      branchAllowances.dailyAllowanceRate > 0 ||
+      branchAllowances.fixedMonthlyAllowancesTotal > 0
+  );
+
+  const hasHireDateConflict = Boolean(
+    bd?.hireDate &&
+    earliestBranchPunchDate &&
+    String(bd.hireDate).slice(0, 10) > String(earliestBranchPunchDate).slice(0, 10)
+  );
+
   const preview = computeBranchPreviewRates({ ...bd, wageMode, fixedSalaryConfig: cfg });
   const effectiveCycleVal = bd?.effectiveFromCycle || cfg.effectiveFromCycle || activeCycle || '';
   const breakVal = parseFloat(bd?.breakHours) || 0;
 
   const updateField = (patch) => {
     onChangeBranch?.(idx, patch);
+  };
+
+  const updateBranchAllowances = (allowPatch) => {
+    const merged = {
+      ...branchAllowances,
+      ...allowPatch,
+      hasExplicitConfig: true
+    };
+    const norm = normalizeBranchAllowancesHelper({ allowances: merged }, null, { allowRootFallback: false });
+    updateField({
+      allowances: {
+        ...norm,
+        hasExplicitConfig: true
+      }
+    });
   };
 
   const updateFixedConfig = (cfgPatch) => {
@@ -402,6 +437,21 @@ export default function BranchWageModePanel({
             {WAGE_MODE_LABELS[wageMode]}
             {isFixed ? ` • ${getFixedLogicBadgeLabel(cfg.logicType)}` : ''}
           </span>
+          {bd?.hireDate && (
+            <span
+              style={{
+                background: '#eff6ff',
+                color: '#1d4ed8',
+                border: '1px solid #bfdbfe',
+                padding: '2px 9px',
+                borderRadius: '16px',
+                fontSize: '11px',
+                fontWeight: 800
+              }}
+            >
+              📅 بداية الاحتساب بالفرع: {bd.hireDate}
+            </span>
+          )}
         </div>
 
         {onOpenWhatIf && (
@@ -614,6 +664,87 @@ export default function BranchWageModePanel({
         </div>
       </div>
 
+      {/* Per-Branch Hire / Start Date */}
+      <div
+        style={{
+          marginTop: '10px',
+          background: '#ffffff',
+          border: '1px solid #cbd5e1',
+          borderRadius: '10px',
+          padding: '8px 12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '8px'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '12px', fontWeight: 800, color: '#334155' }}>
+            📅 تاريخ التعيين / بدء الاحتساب بهذا الفرع:
+          </span>
+          <input
+            type="date"
+            value={bd?.hireDate || ''}
+            min={globalHireDate || undefined}
+            onChange={(e) => updateField({ hireDate: e.target.value })}
+            style={{ padding: '4px 8px', borderRadius: '7px', border: '1px solid #cbd5e1', fontWeight: 700, fontSize: '12.5px', color: bd?.hireDate ? '#0f766e' : '#64748b', background: '#f8fafc' }}
+          />
+          {bd?.hireDate && (
+            <button
+              type="button"
+              onClick={() => updateField({ hireDate: '' })}
+              style={{ border: '1px solid #cbd5e1', background: '#f1f5f9', color: '#334155', borderRadius: '6px', padding: '3px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              ✕ مسح (استخدام التعيين العام)
+            </button>
+          )}
+        </div>
+        <span style={{ fontSize: '11px', color: '#64748b' }}>
+          {bd?.hireDate
+            ? `يُحسب الراتب وتُقيّم الغيابات في هذا الفرع بدءاً من ${bd.hireDate}`
+            : `الافتراضي: تاريخ التعيين العام (${globalHireDate || 'غير محدد'})`}
+        </span>
+      </div>
+
+      {/* Hire Date Integrity Watchdog Warning */}
+      {hasHireDateConflict && (
+        <div
+          style={{
+            marginTop: '8px',
+            background: '#fffbeb',
+            border: '1.5px solid #f59e0b',
+            borderRadius: '10px',
+            padding: '8px 12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '8px'
+          }}
+        >
+          <span style={{ fontSize: '11.5px', color: '#92400e', fontWeight: 700, lineHeight: 1.5 }}>
+            ⚠️ <strong>تنبيه سلامة السجل:</strong> توجد بصمات مسجلة لهذا الموظف بهذا الفرع منذ <strong>{earliestBranchPunchDate}</strong> (قبل تاريخ التعيين المحدد <strong>{bd.hireDate}</strong>). ضبط التاريخ على هذا النحو قد يستبعد أيام البصمة السابقة من الحساب الأساسي!
+          </span>
+          <button
+            type="button"
+            onClick={() => updateField({ hireDate: earliestBranchPunchDate })}
+            style={{
+              background: '#f59e0b',
+              color: '#ffffff',
+              border: 'none',
+              borderRadius: '7px',
+              padding: '4px 10px',
+              fontSize: '11.5px',
+              fontWeight: 800,
+              cursor: 'pointer'
+            }}
+          >
+            🔧 تصحيح تلقائي إلى {earliestBranchPunchDate}
+          </button>
+        </div>
+      )}
+
       {/* Fixed Salary 3-Logic & Rules Configuration */}
       {isFixed && (
         <div
@@ -679,6 +810,58 @@ export default function BranchWageModePanel({
               );
             })}
           </div>
+
+          {/* Logic 1 Conditional Leave Option */}
+          {cfg.logicType === 'fixed_full' && (
+            <div style={{ background: '#f0fdfa', border: '1.5px solid #5eead4', borderRadius: '10px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ fontWeight: 800, fontSize: '12.5px', color: '#0f766e', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                <span>🌴 سياسة احتساب الإجازات في المنطق الأول (راتب كامل ثابت)</span>
+                <span style={{ fontSize: '11px', background: '#ccfbf1', color: '#115e59', padding: '2px 8px', borderRadius: '12px', fontWeight: 700 }}>
+                  {cfg.countLeavesInFixedFull !== false ? '🔗 مرتبط بالجدول الشهري للفرع' : '🛡️ بدون جدول شهري (صرف كامل)'}
+                </span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => updateFixedConfig({ countLeavesInFixedFull: true })}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    border: cfg.countLeavesInFixedFull !== false ? '2px solid #0d9488' : '1px solid #cbd5e1',
+                    background: cfg.countLeavesInFixedFull !== false ? '#ffffff' : '#f8fafc',
+                    textAlign: 'right',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <div style={{ fontWeight: 800, fontSize: '12px', color: cfg.countLeavesInFixedFull !== false ? '#0f766e' : '#334155' }}>
+                    {cfg.countLeavesInFixedFull !== false ? '◉ ' : '○ '}احتساب الإجازات والراحات (ربط بالجدول الشهري)
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                    ينظر ويرتبط بالجدول الشهري للفرع: أيام الراحة الأسبوعية مدفوعة الأجر، وتُخصم الإجازات بدون أجر فقط بأجر اليوم.
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateFixedConfig({ countLeavesInFixedFull: false })}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    border: cfg.countLeavesInFixedFull === false ? '2px solid #0d9488' : '1px solid #cbd5e1',
+                    background: cfg.countLeavesInFixedFull === false ? '#ffffff' : '#f8fafc',
+                    textAlign: 'right',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <div style={{ fontWeight: 800, fontSize: '12px', color: cfg.countLeavesInFixedFull === false ? '#0f766e' : '#334155' }}>
+                    {cfg.countLeavesInFixedFull === false ? '◉ ' : '○ '}عدم احتساب خصم الراحات أو الإجازات (تجاهل الجدول الشهري)
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                    لا ينظر النظام إلى الجدول الشهري للفرع ولا يحاسب الموظف عليه (صرف كامل مع متابعة الرصيد السنوي).
+                  </div>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Logic 2 Conditional Controls */}
           {cfg.logicType === 'fixed_punch_day' && (
@@ -795,6 +978,249 @@ export default function BranchWageModePanel({
           </div>
         </div>
       )}
+
+      {/* Per-Branch Allowances Editor (Daily Attendance + Transport + Management + Custom Extra) */}
+      <div
+        style={{
+          marginTop: '12px',
+          background: '#ffffff',
+          border: (branchAllowances.dailyAllowanceRate > 0 || branchAllowances.fixedMonthlyAllowancesTotal > 0)
+            ? '1.5px solid #10b981'
+            : '1px solid #cbd5e1',
+          borderRadius: '12px',
+          overflow: 'hidden'
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setShowAllowancesEditor((v) => !v)}
+          style={{
+            width: '100%',
+            padding: '10px 14px',
+            background: '#f8fafc',
+            border: 'none',
+            borderBottom: showAllowancesEditor ? '1px solid #e2e8f0' : 'none',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '8px',
+            cursor: 'pointer',
+            textAlign: 'right'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontWeight: 800, fontSize: '13px', color: '#0f766e' }}>
+              🎁 بدلات ومخصصات فرع ({branchName})
+            </span>
+            {branchAllowances.dailyAllowanceRate > 0 && (
+              <span style={{ background: '#d1fae5', color: '#065f46', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 800 }}>
+                📅 بدل يومي: {fmt(branchAllowances.dailyAllowanceRate)} ج.م/يوم
+              </span>
+            )}
+            {branchAllowances.fixedMonthlyAllowancesTotal > 0 && (
+              <span style={{ background: '#dbeafe', color: '#1e40af', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 800 }}>
+                💼 بدلات شهرية: {fmt(branchAllowances.fixedMonthlyAllowancesTotal)} ج.م
+              </span>
+            )}
+            {branchAllowances.dailyAllowanceRate === 0 && branchAllowances.fixedMonthlyAllowancesTotal === 0 && (
+              <span style={{ color: '#64748b', fontSize: '11.5px', fontWeight: 600 }}>
+                (لا توجد بدلات مخصصة لهذا الفرع بعد — تُحسب تكلفة البدلات على الفرع المحدد هنا بدقة)
+              </span>
+            )}
+          </div>
+          <span style={{ fontSize: '12px', fontWeight: 800, color: '#0284c7' }}>
+            {showAllowancesEditor ? '▲ إخفاء البدلات' : '▼ تخصيص بدلات هذا الفرع'}
+          </span>
+        </button>
+
+        {showAllowancesEditor && (
+          <div style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {/* 1. Daily Attendance Allowances for this branch */}
+            <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '10px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                <div>
+                  <div style={{ fontWeight: 800, fontSize: '12.5px', color: '#065f46' }}>
+                    📅 البدل اليومي المرتبط ببصمة حضور فرع ({branchName})
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#047857' }}>
+                    يُصرف تلقائياً عن كل يوم بصمة دخول مسجلة في هذا الفرع فقط، وتُحمّل تكلفته على هذا الفرع.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextList = [
+                      ...(branchAllowances.dailyAllowances || []),
+                      { id: `daily_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, title: 'بدل يومي', amount: 0 }
+                    ];
+                    updateBranchAllowances({ dailyAllowances: nextList });
+                  }}
+                  style={{ background: '#10b981', color: '#fff', border: 'none', borderRadius: '7px', padding: '4px 10px', fontSize: '11.5px', fontWeight: 800, cursor: 'pointer' }}
+                >
+                  ➕ إضافة بدل يومي للفرع
+                </button>
+              </div>
+
+              {(branchAllowances.dailyAllowances || []).length === 0 ? (
+                <div style={{ fontSize: '11.5px', color: '#047857', background: '#fff', border: '1px dashed #6ee7b7', borderRadius: '8px', padding: '8px 10px', textAlign: 'center' }}>
+                  لا يوجد بدل يومي مضاف لهذا الفرع. اضغط <strong>(➕ إضافة بدل يومي للفرع)</strong> لإضافته وتحديد قيمته.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {branchAllowances.dailyAllowances.map((da, daIdx) => (
+                    <div key={da.id || daIdx} style={{ display: 'flex', gap: '8px', alignItems: 'center', background: '#fff', padding: '6px 8px', borderRadius: '8px', border: '1px solid #a7f3d0' }}>
+                      <input
+                        type="text"
+                        placeholder="مسمى البدل (مثال: بدل انتقال يومي / بدل وجبة)"
+                        value={da.title || ''}
+                        onChange={(e) => {
+                          const nextList = branchAllowances.dailyAllowances.map((item, k) =>
+                            k === daIdx ? { ...item, title: e.target.value } : item
+                          );
+                          updateBranchAllowances({ dailyAllowances: nextList });
+                        }}
+                        style={{ flex: 1, padding: '6px 8px', borderRadius: '6px', border: '1px solid #6ee7b7', fontSize: '12.5px', fontWeight: 700, background: '#f0fdf4' }}
+                      />
+                      <div style={{ width: '150px', position: 'relative', display: 'flex', alignItems: 'center' }}>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={da.amount}
+                          onChange={(e) => {
+                            const nextList = branchAllowances.dailyAllowances.map((item, k) =>
+                              k === daIdx ? { ...item, amount: parseFloat(e.target.value) || 0 } : item
+                            );
+                            updateBranchAllowances({ dailyAllowances: nextList });
+                          }}
+                          style={{ width: '100%', padding: '6px 8px', paddingLeft: '55px', borderRadius: '6px', border: '1px solid #6ee7b7', fontSize: '13px', fontWeight: 800, color: '#047857', background: '#fff' }}
+                        />
+                        <span style={{ position: 'absolute', left: '8px', fontSize: '10.5px', color: '#059669', fontWeight: 700, pointerEvents: 'none' }}>ج.م/يوم</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="del-btn"
+                        onClick={() => {
+                          const nextList = branchAllowances.dailyAllowances.filter((_, k) => k !== daIdx);
+                          updateBranchAllowances({ dailyAllowances: nextList });
+                        }}
+                        style={{ padding: '5px 9px', fontSize: '11.5px' }}
+                        title="حذف البدل اليومي من هذا الفرع"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 2. Fixed Monthly Allowances for this branch */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '10px' }}>
+              <div className="field" style={{ margin: 0, background: '#eff6ff', padding: '8px 10px', borderRadius: '8px', border: '1px solid #bfdbfe' }}>
+                <label style={{ fontSize: '11.5px', fontWeight: 800, color: '#1e40af', marginBottom: '4px' }}>
+                  🚗 بدل مواصلات (شهري ثابت بالفرع)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={branchAllowances.transportAllowance || 0}
+                  onChange={(e) => updateBranchAllowances({ transportAllowance: parseFloat(e.target.value) || 0 })}
+                  style={{ background: '#fff', borderColor: '#bfdbfe', fontWeight: 800, color: '#1d4ed8', height: '36px' }}
+                />
+              </div>
+
+              <div className="field" style={{ margin: 0, background: isManagement ? '#f0fdf4' : '#f1f5f9', padding: '8px 10px', borderRadius: '8px', border: isManagement ? '1px solid #86efac' : '1px dashed #cbd5e1', opacity: isManagement ? 1 : 0.7 }}>
+                <label style={{ fontSize: '11.5px', fontWeight: 800, color: isManagement ? '#166534' : '#64748b', marginBottom: '4px' }}>
+                  👔 بدل إدارة (شهري ثابت بالفرع)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  disabled={!isManagement}
+                  value={isManagement ? (branchAllowances.managementAllowance || 0) : 0}
+                  onChange={(e) => updateBranchAllowances({ managementAllowance: parseFloat(e.target.value) || 0 })}
+                  style={{ background: isManagement ? '#fff' : '#e2e8f0', borderColor: isManagement ? '#86efac' : '#cbd5e1', fontWeight: 800, color: isManagement ? '#15803d' : '#64748b', height: '36px', cursor: isManagement ? 'text' : 'not-allowed' }}
+                />
+              </div>
+            </div>
+
+            {/* 3. Custom Extra Allowances for this branch */}
+            <div style={{ background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: '10px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                <span style={{ fontWeight: 800, fontSize: '12px', color: '#6b21a8' }}>
+                  🏷️ بدلات وحوافز شهرية مخصصة لهذا الفرع
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextList = [
+                      ...(branchAllowances.extraAllowances || []),
+                      { id: `extra_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, title: '', amount: 0 }
+                    ];
+                    updateBranchAllowances({ extraAllowances: nextList });
+                  }}
+                  style={{ background: '#9333ea', color: '#fff', border: 'none', borderRadius: '7px', padding: '4px 10px', fontSize: '11.5px', fontWeight: 800, cursor: 'pointer' }}
+                >
+                  ➕ إضافة بدل مخصص للفرع
+                </button>
+              </div>
+
+              {(branchAllowances.extraAllowances || []).length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {branchAllowances.extraAllowances.map((ea, eaIdx) => (
+                    <div key={ea.id || eaIdx} style={{ display: 'flex', gap: '8px', alignItems: 'center', background: '#fff', padding: '6px 8px', borderRadius: '8px', border: '1px solid #e9d5ff' }}>
+                      <input
+                        type="text"
+                        placeholder="مسمى البدل / الحافز المخصص"
+                        value={ea.title || ''}
+                        onChange={(e) => {
+                          const nextList = branchAllowances.extraAllowances.map((item, k) =>
+                            k === eaIdx ? { ...item, title: e.target.value } : item
+                          );
+                          updateBranchAllowances({ extraAllowances: nextList });
+                        }}
+                        style={{ flex: 1, padding: '6px 8px', borderRadius: '6px', border: '1px solid #d8b4fe', fontSize: '12.5px', fontWeight: 700, background: '#faf5ff' }}
+                      />
+                      <div style={{ width: '140px', position: 'relative', display: 'flex', alignItems: 'center' }}>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={ea.amount}
+                          onChange={(e) => {
+                            const nextList = branchAllowances.extraAllowances.map((item, k) =>
+                              k === eaIdx ? { ...item, amount: parseFloat(e.target.value) || 0 } : item
+                            );
+                            updateBranchAllowances({ extraAllowances: nextList });
+                          }}
+                          style={{ width: '100%', padding: '6px 8px', paddingLeft: '45px', borderRadius: '6px', border: '1px solid #d8b4fe', fontSize: '13px', fontWeight: 800, color: '#7e22ce', background: '#fff' }}
+                        />
+                        <span style={{ position: 'absolute', left: '8px', fontSize: '10.5px', color: '#7e22ce', fontWeight: 700, pointerEvents: 'none' }}>ج.م</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="del-btn"
+                        onClick={() => {
+                          const nextList = branchAllowances.extraAllowances.filter((_, k) => k !== eaIdx);
+                          updateBranchAllowances({ extraAllowances: nextList });
+                        }}
+                        style={{ padding: '5px 9px', fontSize: '11.5px' }}
+                        title="حذف البدل المخصص"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Live Rate Preview Strip */}
       {isFixed ? (

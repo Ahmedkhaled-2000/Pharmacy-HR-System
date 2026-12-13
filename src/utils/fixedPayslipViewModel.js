@@ -8,7 +8,8 @@
 
 import { arabicWeekday, fmt } from './formatters.js';
 import { FIXED_HOURS_DEFICIT_REJECTION_REASON } from './fixedSalaryEngine.js';
-import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from './wagePolicyHelper.js';
+import { resolveEffectiveWagePolicy, calculateFixedSalaryRates, resolveEffectiveBranchHireDate } from './wagePolicyHelper.js';
+import { isBranchMatch, findBranchSummaryEntry, resolveEffectiveBranchSalary, calculateRatesAndSalaries } from './branchMatcher.js';
 
 export const FIXED_HOURS_DEFICIT_REJECTION_TEXT = FIXED_HOURS_DEFICIT_REJECTION_REASON;
 export const FIXED_HOURS_DEFICIT_PENDING_TEXT = 'بانتظار موافقة الإدارة العليا على ساعات اليوم';
@@ -396,13 +397,19 @@ export function buildFixedPayslipDisplayData(summary = {}, timeline = null, emp 
 
   const fixedDeductionItems = [];
   if (summaryMetrics.unpaidLeaveDeduction > 0) {
+    const formattedLeaveDates = unpaidLeaveRows
+      .map((r) => `${r.dayName ? `${r.dayName} ` : ''}${r.date}`.trim())
+      .filter(Boolean);
+    const leaveDateSummary = formattedLeaveDates.length > 0
+      ? formattedLeaveDates.join('، ')
+      : `${summaryMetrics.unpaidLeaveDaysCount || unpaidLeaveRows.length} يوم`;
     fixedDeductionItems.push({
       id: 'fixed_unpaid_leave_deduction',
-      date: `${summaryMetrics.unpaidLeaveDaysCount || unpaidLeaveRows.length} يوم`,
+      date: leaveDateSummary,
       typeLabel: '⏸️ خصم إجازات بدون أجر',
       amount: summaryMetrics.unpaidLeaveDeduction,
       isPositive: false,
-      details: `خصم ${summaryMetrics.unpaidLeaveDaysCount || unpaidLeaveRows.length} يوم إجازة بدون أجر × أجر اليوم (${fmt(dailyRate)} ج.م)`,
+      details: `خصم ${summaryMetrics.unpaidLeaveDaysCount || unpaidLeaveRows.length} يوم إجازة بدون أجر${formattedLeaveDates.length > 0 ? ` (${leaveDateSummary})` : ''} × أجر اليوم (${fmt(dailyRate)} ج.م)`,
       color: '#475569'
     });
   }
@@ -643,5 +650,197 @@ export function buildFixedHoursRequestCardViewModel(req = {}, emp = null) {
     isCancelled,
     decisionImpactText,
     rejectionReasonText: FIXED_HOURS_DEFICIT_REJECTION_TEXT
+  };
+}
+
+/**
+ * بناء بطاقات عرض نظام الأجر والراتب الثابت والمنطق المحاسبي لكل فرع في نافذة معاينة الراتب
+ */
+export function buildSalaryPreviewCardsModel(summary = {}, emp = null, branches = [], monthStr = null) {
+  const safeSummary = summary || {};
+  const safeEmp = emp || {};
+  const branchesList = Array.isArray(branches) ? branches : [];
+  const wageMeta = getWageModeDisplayMeta(safeSummary, safeEmp);
+  const perBranch = (safeSummary.perBranch && typeof safeSummary.perBranch === 'object') ? safeSummary.perBranch : {};
+  const empBranchesDetails = Array.isArray(safeEmp.branchesDetails) ? safeEmp.branchesDetails : [];
+
+  const seenKeys = new Set();
+  const branchEntries = [];
+
+  const resolveBranchObj = (bId) => branchesList.find((b) => isBranchMatch(bId, b)) || null;
+  const resolveBranchDetail = (bId) => empBranchesDetails.find((bd) => bd && isBranchMatch(bd.branchId, { id: bId })) || null;
+
+  const pushBranchEntry = (bId, bSumRaw, bdRaw) => {
+    const canonObj = resolveBranchObj(bId);
+    const canonId = String(canonObj?.id || bId || safeEmp.branchId || 'main');
+    if (seenKeys.has(canonId)) return;
+    seenKeys.add(canonId);
+
+    const bSum = bSumRaw || findBranchSummaryEntry(perBranch, canonId) || {};
+    const bd = bdRaw || resolveBranchDetail(canonId) || null;
+    if (bSum.isArchivedTerminationGrace && (bSum.hours || 0) === 0 && (bSum.baseEarnings || 0) === 0 && (bSum.otEarnings || 0) === 0) {
+      return;
+    }
+
+    const policy = resolveEffectiveWagePolicy(safeEmp, bd, monthStr);
+    const bWageMeta = getWageModeDisplayMeta(bSum?.wageMode ? bSum : null, bd || safeEmp);
+    const isFixedBranch = bWageMeta.isFixed;
+    const bName = canonObj?.name || bSum.branchName || bd?.branchName || (canonId === String(safeEmp.branchId) ? (safeEmp.branchName || 'الفرع الرئيسي') : canonId);
+    const hireDate = bSum.hireDate || resolveEffectiveBranchHireDate(safeEmp, bd || canonId) || '';
+
+    let contractualMonthlySalary = round2(bSum.contractualMonthlySalary ?? 0);
+    let effectiveSalary = round2(bSum.effectiveSalary ?? 0);
+    let dailyRate = round2(bSum.dailyRate ?? 0);
+    let hourlyRate = round2(bSum.hourlyRate ?? bSum.rate ?? 0);
+
+    if (contractualMonthlySalary === 0 && dailyRate === 0) {
+      if (isFixedBranch) {
+        const fr = calculateFixedSalaryRates({
+          monthlyBaseSalary: policy.monthlyBaseSalary,
+          workDaysPerMonth: policy.workDaysPerMonth,
+          workHoursPerDay: policy.workHoursPerDay,
+          breakHours: policy.breakHours
+        });
+        contractualMonthlySalary = fr.monthlySalary;
+        effectiveSalary = fr.monthlySalary;
+        dailyRate = fr.dailyRate;
+        hourlyRate = fr.hourlyRate;
+      } else {
+        const { salary: effSal } = resolveEffectiveBranchSalary(bd, safeEmp);
+        const lr = calculateRatesAndSalaries({
+          salaryInput: effSal,
+          workHoursPerDay: bd?.workHoursPerDay || bd?.workHours || safeEmp.workHoursPerDay || 8,
+          workDaysPerMonth: bd?.workDaysPerMonth || bd?.workDays || safeEmp.workDaysPerMonth || 26,
+          breakHours: bd?.breakHours ?? safeEmp.breakHours ?? 0
+        });
+        contractualMonthlySalary = lr.monthlySalary;
+        effectiveSalary = effSal;
+        dailyRate = lr.dailyRate;
+        hourlyRate = lr.hourlyRate;
+      }
+    }
+
+    const countLeavesInFixedFull = bWageMeta.fixedLogicType === 'fixed_full'
+      ? (bSum.countLeavesInFixedFull !== undefined ? bSum.countLeavesInFixedFull !== false : policy.countLeavesInFixedFull !== false)
+      : true;
+    const unpaidLeaveDaysCount = Number(bSum.unpaidLeaveDaysCount ?? 0);
+    const unpaidLeaveDeduction = round2(bSum.unpaidLeaveDeduction ?? 0);
+    const paidLeaveDaysCount = Number(bSum.paidLeaveDaysCount ?? 0);
+    const accomplishedDays = Number(bSum.accomplishedWorkDaysCount ?? 0);
+    const paidWorkDaysCount = bSum.paidWorkDaysCount !== undefined
+      ? Number(bSum.paidWorkDaysCount)
+      : Math.max(0, accomplishedDays - (bWageMeta.fixedLogicType === 'fixed_full' && !countLeavesInFixedFull ? 0 : unpaidLeaveDaysCount) - Number(bSum.absenceDaysCount ?? 0));
+    const baseEarn = round2(bSum.baseEarnings ?? 0);
+    const netBaseEarnings = bSum.netBaseEarnings !== undefined
+      ? round2(bSum.netBaseEarnings)
+      : round2(Math.max(0, baseEarn - unpaidLeaveDeduction - round2(bSum.absenceDeduction ?? 0)));
+
+    let logicRuleSummary = bWageMeta.description;
+    if (bWageMeta.fixedLogicType === 'fixed_full') {
+      logicRuleSummary = countLeavesInFixedFull
+        ? 'مرتبط بالجدول الشهري للفرع: أيام الراحة المجدولة مدفوعة الأجر مع خصم الإجازات بدون أجر فقط (0 إضافي، 0 لائحة تأخير).'
+        : 'صرف كامل مستقل بدون النظر للجدول الشهري أو الراحات مع عدم خصم أي إجازات (0 إضافي، 0 لائحة تأخير).';
+    } else if (bWageMeta.fixedLogicType === 'fixed_punch_day') {
+      const threshText = policy.requireMinHoursThreshold
+        ? (policy.thresholdMode === 'fixed_hours'
+          ? `اشتراط حد أدنى ${policy.thresholdValue} س صافية`
+          : `اشتراط ${policy.thresholdValue}% من صافي ساعات اليوم`)
+        : 'بدون اشتراط حد أدنى للساعات';
+      logicRuleSummary = `يُحتسب اليوم بالبصمة (دخول + خروج) • ${threshText} • اعتماد الإضافي${policy.enableLatePenaltyPolicy ? ' + لائحة التأخير' : ''}.`;
+    } else if (bWageMeta.fixedLogicType === 'fixed_actual_strict') {
+      logicRuleSummary = `التزام صارم بدقائق التأخير (سماح ${policy.graceMinutes} د) والخروج المبكر بسقف أجر اليوم${policy.enableLatePenaltyPolicy ? ' + لائحة التأخير التدريجية' : ''}.`;
+    }
+
+    const scheduledRestDaysCount = Number(
+      bSum.scheduledRestDaysCount ??
+      (bSum.dailyBreakdownByDate
+        ? Object.values(bSum.dailyBreakdownByDate).filter((r) => r && r.inEffectiveSpan && r.isScheduledOff).length
+        : 0)
+    );
+
+    branchEntries.push({
+      branchId: canonId,
+      branchName: bName,
+      isFixedBranch,
+      wageMode: bWageMeta.wageMode,
+      fixedLogicType: bWageMeta.fixedLogicType,
+      countLeavesInFixedFull,
+      isRosterLinked: bWageMeta.fixedLogicType === 'fixed_full' ? countLeavesInFixedFull : true,
+      scheduledRestDaysCount,
+      wageMeta: bWageMeta,
+      logicRuleSummary,
+      hireDate,
+      contractualMonthlySalary,
+      effectiveSalary,
+      dailyRate,
+      hourlyRate,
+      accomplishedWorkDaysCount: accomplishedDays,
+      paidWorkDaysCount,
+      cycleTotalDaysCount: Number(bSum.cycleTotalDaysCount ?? safeSummary.cycleTotalDaysCount ?? 30),
+      proRataDailyRate: round2(bSum.proRataDailyRate ?? (contractualMonthlySalary / Math.max(1, Number(bSum.cycleTotalDaysCount ?? safeSummary.cycleTotalDaysCount ?? 30)))),
+      completedCycle: Boolean(bSum.completedCycle),
+      unpaidLeaveDaysCount,
+      unpaidLeaveDeduction,
+      paidLeaveDaysCount,
+      hours: round2(bSum.hours ?? 0),
+      actualWorkedHours: round2(bSum.actualWorkedHours ?? bSum.hours ?? 0),
+      baseEarnings: baseEarn,
+      netBaseEarnings,
+      approvedOtHours: round2(bSum.approvedOtHours ?? bSum.approvedOvertimeHours ?? 0),
+      otEarnings: round2(bSum.otEarnings ?? bSum.overtimeEarnings ?? 0)
+    });
+  };
+
+  for (const bd of empBranchesDetails) {
+    if (!bd || !bd.branchId) continue;
+    pushBranchEntry(bd.branchId, findBranchSummaryEntry(perBranch, bd.branchId), bd);
+  }
+  for (const [bKey, bSum] of Object.entries(perBranch)) {
+    pushBranchEntry(bKey, bSum, resolveBranchDetail(bKey));
+  }
+  if (branchEntries.length === 0) {
+    pushBranchEntry(safeEmp.branchId || 'main', null, null);
+  }
+
+  const fixedBranches = branchEntries.filter((b) => b.isFixedBranch);
+  const hourlyBranches = branchEntries.filter((b) => !b.isFixedBranch);
+
+  const fixedContractualMonthlySalary = safeSummary.fixedContractualMonthlySalary !== undefined
+    ? round2(safeSummary.fixedContractualMonthlySalary)
+    : round2(fixedBranches.reduce((acc, b) => acc + b.contractualMonthlySalary, 0));
+  const hourlyContractualMonthlySalary = safeSummary.hourlyContractualMonthlySalary !== undefined
+    ? round2(safeSummary.hourlyContractualMonthlySalary)
+    : round2(hourlyBranches.reduce((acc, b) => acc + b.contractualMonthlySalary, 0));
+  const fixedBaseEarnings = safeSummary.fixedBaseEarnings !== undefined
+    ? round2(safeSummary.fixedBaseEarnings)
+    : round2(fixedBranches.reduce((acc, b) => acc + b.baseEarnings, 0));
+  const hourlyBaseEarnings = safeSummary.hourlyBaseEarnings !== undefined
+    ? round2(safeSummary.hourlyBaseEarnings)
+    : round2(hourlyBranches.reduce((acc, b) => acc + b.baseEarnings, 0));
+  const fixedHours = safeSummary.fixedHours !== undefined
+    ? round2(safeSummary.fixedHours)
+    : round2(fixedBranches.reduce((acc, b) => acc + b.hours, 0));
+  const hourlyHours = safeSummary.hourlyHours !== undefined
+    ? round2(safeSummary.hourlyHours)
+    : round2(hourlyBranches.reduce((acc, b) => acc + b.hours, 0));
+  const accomplishedWorkDaysCount = Number(
+    safeSummary.accomplishedWorkDaysCount ?? fixedBranches.reduce((acc, b) => acc + b.accomplishedWorkDaysCount, 0)
+  );
+
+  return {
+    wageMeta,
+    isFixedSalary: wageMeta.isFixed,
+    isMixed: wageMeta.isMixed,
+    fixedContractualMonthlySalary,
+    hourlyContractualMonthlySalary,
+    fixedBaseEarnings,
+    hourlyBaseEarnings,
+    fixedHours,
+    hourlyHours,
+    accomplishedWorkDaysCount,
+    cycleTotalDaysCount: Number(safeSummary.cycleTotalDaysCount ?? fixedBranches[0]?.cycleTotalDaysCount ?? 30),
+    fixedBranches,
+    hourlyBranches,
+    branchesCards: branchEntries
   };
 }

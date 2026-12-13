@@ -739,7 +739,7 @@ export default function SubscriptionBillingCard({
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px' }}>
             {(paymentMethods.length > 0 ? paymentMethods : [
-              { id: 'pm_instapay', title: '📱 انستاباي (InstaPay)', badge_text: 'موصى به', account_identifier: 'pharmacore@instapay', instructions: 'تحويل فوري عبر تطبيق انستاباي' },
+              { id: 'pm_instapay', title: '📱 انستاباي (InstaPay)', badge_text: 'موصى به', account_identifier: 'pharmasystem@instapay', instructions: 'تحويل فوري عبر تطبيق انستاباي' },
               { id: 'pm_vodafone', title: '🔴 محفظة كاش (فودافون كاش)', badge_text: 'فوري', account_identifier: '01000000000', instructions: 'تحويل عبر محفظة الهاتف' },
               { id: 'pm_bank', title: '🏛️ تحويل بنكي رسمي (IBAN)', badge_text: 'بنك مصر / CIB', account_identifier: 'EG3800020001000000123456789', instructions: 'تحويل بنكي مباشر' }
             ]).map((pm) => (
@@ -1312,8 +1312,8 @@ export default function SubscriptionBillingCard({
               </div>
               <div>
                 <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 700 }}>الجهة المصدرة:</div>
-                <div style={{ fontSize: '14px', fontWeight: 900, color: '#0ea5e9', marginTop: '2px' }}>PharmaCore SaaS Solutions</div>
-                <div style={{ fontSize: '12px', color: '#334155' }}>البريد: support@pharmacore.site</div>
+                <div style={{ fontSize: '14px', fontWeight: 900, color: '#0ea5e9', marginTop: '2px' }}>PharmaSystem SaaS Solutions</div>
+                <div style={{ fontSize: '12px', color: '#334155' }}>البريد: support@pharmasystem.net</div>
                 <div style={{ fontSize: '12px', color: '#334155' }}>الرقم الضريبي الموحد: 849-291-772</div>
               </div>
             </div>

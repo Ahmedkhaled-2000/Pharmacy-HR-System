@@ -909,15 +909,29 @@ export function calcSimultaneousOvertime(
         empId: resolved.empId,
         employee: resolved.employee,
         roleGroup,
+        todayRoster: rosterBundle.todayRoster,
+        prevRoster: rosterBundle.prevRoster,
         actualIntervals: [],
+        todayOnlyIntervals: [],
+        hasTodayShiftSegment: false,
         rosterTargetIntervals: rosterBundle.rosterTargetIntervals
       });
     }
-    empPresenceMap.get(resolved.empId).actualIntervals.push([seg.startMin, seg.endMin]);
+    const empEntry = empPresenceMap.get(resolved.empId);
+    empEntry.actualIntervals.push([seg.startMin, seg.endMin]);
+    if (!seg.isCarryOverFromPrevDay) {
+      empEntry.hasTodayShiftSegment = true;
+      empEntry.todayOnlyIntervals.push([seg.startMin, seg.endMin]);
+    }
   }
 
   for (const entry of empPresenceMap.values()) {
     entry.actualIntervals = mergeIntervals(entry.actualIntervals);
+    entry.todayOnlyIntervals = mergeIntervals(entry.todayOnlyIntervals);
+    entry.isOnlyCarryOverOnOffDay = Boolean(
+      !entry.hasTodayShiftSegment &&
+      (entry.todayRoster?.status === 'off' || entry.todayRoster?.status === 'no_shift')
+    );
   }
 
   const results = [];
@@ -981,6 +995,7 @@ export function calcSimultaneousOvertime(
       if (other.empId === item.empId) continue;
       if (other.roleGroup.isExempt) continue;
       if (other.roleGroup.groupKey !== item.roleGroup.groupKey) continue;
+      if (item.isCarryOverFromPrevDay && (item.todayRoster?.status === 'off' || item.todayRoster?.status === 'no_shift') && other.isOnlyCarryOverOnOffDay) continue;
 
       const rawOverlaps = intersectIntervalSets(unscheduledPunchIntervals, other.actualIntervals);
       if (rawOverlaps.length === 0) continue;
@@ -1109,68 +1124,66 @@ export function buildEmployeeTimelineData(
   });
 
   const empSimOts = simOvertimeList.filter(
-    (ot) => String(ot.employeeId) === empId || (empCode && String(ot.employeeId) === empCode)
+    (ot) => !ot.isCarryOverFromPrevDay && (String(ot.employeeId) === empId || (empCode && String(ot.employeeId) === empCode))
   );
   const simOt = empSimOts[0] || null;
-  const findSegmentSimOt = (shiftId, isCarryOver) => {
+  const findSegmentSimOt = (shiftId) => {
     return empSimOts.find((ot) => {
-      const sameCarry = Boolean(ot.isCarryOverFromPrevDay) === Boolean(isCarryOver);
-      if (!sameCarry) return false;
       if (shiftId && ot.shiftId) return String(ot.shiftId) === String(shiftId);
       return true;
     }) || null;
   };
 
-  // استخراج امتدادات الورديات الليلية من اليوم السابق لهذا الموظف
-  const carryOverSegments = extractTargetDateSegments(shifts, dateStr, branch, liveMinute)
+  // فحص خروج فجري هادئ من وردية الأمس لغرض الإشارة النصية التوضيحية فقط (دون شريط أو ساعات أو إثبات حضور في اليوم التالي)
+  const prevDayRawCarryOvers = extractTargetDateSegments(shifts, dateStr, branch, liveMinute)
     .filter((seg) => {
       if (!seg.isCarryOverFromPrevDay) return false;
       const sEmpId = seg.shift.employeeId ? String(seg.shift.employeeId) : (seg.shift.empId ? String(seg.shift.empId) : null);
       const sEmpCode = seg.shift.employeeCode ? String(seg.shift.employeeCode) : null;
       return (sEmpId && sEmpId === empId) || (empCode && sEmpCode === empCode);
-    })
-    .map((seg) => {
-      const morningSeg = seg.interval.segments?.find((s) => s.type === 'overnight_morning');
-      const baseSeg = morningSeg || {
-        segmentId: `${seg.shift.id || 's'}_carryover`,
-        type: 'overnight_morning',
-        startMin: 0,
-        endMin: seg.endMin,
-        firstPunch: '00:00',
-        lastPunch: minutesToTime(seg.endMin),
-        displayFirstPunch: `◀ الأمس (${seg.interval.firstPunch})`,
-        label: `◀ استمرار الوردية حتى ${minutesToTime(seg.endMin)}`,
-        isOvernight: true,
-        isCarryOverFromPrevDay: true
-      };
-      const segShiftId = seg.shift?.id || null;
-      return {
-        ...baseSeg,
-        shiftId: segShiftId,
-        isCarryOverFromPrevDay: true,
-        simultaneousOvertime: findSegmentSimOt(segShiftId, true)
-      };
     });
+  const prevDayCarryOverEndTime = prevDayRawCarryOvers.length > 0
+    ? minutesToTime(prevDayRawCarryOvers[prevDayRawCarryOvers.length - 1].endMin)
+    : null;
+  const carryOverSegments = [];
 
   const intervals = dayShifts
     .map((s) => extractShiftInterval(s, liveMinute))
     .filter(Boolean);
 
-  const hasAttendance = intervals.length > 0 || carryOverSegments.length > 0;
+  // قاعدة ملكية الوردية ليوم بدايتها: الحضور يُحتسب حصراً للورديات التي بدأت في هذا التاريخ
+  const hasAttendance = intervals.length > 0;
 
-  // تجميع المقاطع الزمنية للتمثيل البصري (مقاطع اليوم + امتداد ليلة الأمس)
-  const allSegments = [...carryOverSegments];
+  // تجميع المقاطع الزمنية للتمثيل البصري في نفس اليوم (مع التفاف ما بعد منتصف الليل إلى جهة 00:00 لنفس الخط)
+  const allSegments = [];
   for (const inv of intervals) {
     if (inv.segments && inv.segments.length > 0) {
-      const segSimOt = findSegmentSimOt(inv.shiftId, false);
+      const segSimOt = findSegmentSimOt(inv.shiftId);
       if (inv.isOvernight) {
         const eveningSeg = inv.segments.find((s) => s.type === 'overnight_evening');
         if (eveningSeg) {
           allSegments.push({
             ...eveningSeg,
             shiftId: inv.shiftId || null,
+            pairGroupId: inv.shiftId || null,
             isCarryOverFromPrevDay: false,
+            isNextDayWrapAround: false,
             simultaneousOvertime: segSimOt
+          });
+        }
+        // عرض باقي الخط الزمني لما بعد منتصف الليل في نفس اليوم ولكن على الناحية الأخرى (00:00 ➔ الخروج)
+        const wrapMorningSeg = inv.segments.find((s) => s.type === 'overnight_morning');
+        if (wrapMorningSeg && wrapMorningSeg.endMin > 0) {
+          allSegments.push({
+            ...wrapMorningSeg,
+            segmentId: `${inv.shiftId || 's'}_same_day_wrap`,
+            shiftId: inv.shiftId || null,
+            pairGroupId: inv.shiftId || null,
+            isCarryOverFromPrevDay: false,
+            isNextDayWrapAround: true,
+            displayFirstPunch: `00:00 (${inv.firstPunch})`,
+            label: `↪ بعد منتصف الليل حتى ${wrapMorningSeg.lastPunch} (بدأت ${inv.firstPunch})`,
+            simultaneousOvertime: null
           });
         }
       } else {
@@ -1190,23 +1203,14 @@ export function buildEmployeeTimelineData(
   for (const inv of intervals) {
     totalMinutes += inv.totalWorkedMinutes;
   }
-  if (intervals.length === 0 && carryOverSegments.length > 0) {
-    for (const cSeg of carryOverSegments) {
-      totalMinutes += Math.max(0, cSeg.endMin - cSeg.startMin);
-    }
-  }
 
   const hours = Math.floor(totalMinutes / 60);
   const mins = totalMinutes % 60;
   const totalHoursFormatted = `${hours}:${String(mins).padStart(2, '0')}`;
 
-  const firstPunch = intervals.length > 0
-    ? intervals[0].firstPunch
-    : (carryOverSegments.length > 0 ? '00:00' : '--:--');
-  const lastPunch = intervals.length > 0
-    ? intervals[intervals.length - 1].lastPunch
-    : (carryOverSegments.length > 0 ? carryOverSegments[carryOverSegments.length - 1].lastPunch : '--:--');
-  const isOvernight = intervals.some((inv) => inv.isOvernight) || carryOverSegments.length > 0;
+  const firstPunch = intervals.length > 0 ? intervals[0].firstPunch : '--:--';
+  const lastPunch = intervals.length > 0 ? intervals[intervals.length - 1].lastPunch : '--:--';
+  const isOvernight = intervals.some((inv) => inv.isOvernight);
   const isActive = intervals.some((inv) => inv.isActive);
 
   let status = 'normal';
@@ -1251,8 +1255,6 @@ export function buildEmployeeTimelineData(
     } else {
       rosterComplianceStatus = 'unscheduled';
     }
-  } else if (intervals.length === 0 && carryOverSegments.length > 0) {
-    rosterComplianceStatus = 'carry_over_continuation';
   } else if (rosterInfo.status === 'off' || rosterInfo.status === 'no_shift') {
     rosterComplianceStatus = 'unplanned_shift_attendance';
   } else if (rosterInfo.status === 'unscheduled') {
@@ -1262,7 +1264,7 @@ export function buildEmployeeTimelineData(
   } else {
     const todayRosterIntervals = projectRosterIntervalsToTargetDate(rosterInfo, null);
     const actualTodayIntervals = allSegments
-      .filter((seg) => !seg.isCarryOverFromPrevDay)
+      .filter((seg) => !seg.isCarryOverFromPrevDay && !seg.isNextDayWrapAround)
       .map((seg) => [seg.startMin, seg.endMin]);
     const outside = subtractIntervals(actualTodayIntervals, todayRosterIntervals);
     rosterComplianceStatus = outside.length > 0 ? 'outside_roster_window' : 'compliant';
@@ -1284,7 +1286,8 @@ export function buildEmployeeTimelineData(
     interval: intervals[0] || null,
     segments: allSegments,
     carryOverSegments,
-    carryOverEndTime: carryOverSegments.length > 0 ? carryOverSegments[carryOverSegments.length - 1].lastPunch : null,
+    carryOverEndTime: null,
+    prevDayCarryOverEndTime,
     firstPunch,
     lastPunch,
     totalMinutes,
@@ -1370,5 +1373,95 @@ export function calcBranchCoverageMetrics(hourlyDensity = [], shifts = [], branc
     totalSimOvertimeHours,
     totalSimFinancialWaste,
     balanceScore: Math.round(balanceScore)
+  };
+}
+
+/**
+ * توزيع مقاطع الخط الزمني داخل الصف الواحد على مسارات رأسية غير متداخلة (Interval Lane Packing)
+ * يمنع تداخل أشرطة الرسم والوسوم الخارجية عند تلاقي ورديات اليوم مع امتداد الأمس أو تكملة ما بعد منتصف الليل
+ */
+export function packTimelineSegmentsIntoLanes(segments = []) {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return { items: [], laneCount: 1 };
+  }
+
+  const normalized = segments.map((seg, origIdx) => {
+    const startMin = Math.max(0, Number(seg.startMin) || 0);
+    const endMin = Math.min(1440, Math.max(startMin, Number(seg.endMin) || 0));
+    const durationMin = Math.max(0, endMin - startMin);
+    const barPosPercent = (startMin / 1440) * 100;
+    const rawWidth = (durationMin / 1440) * 100;
+    const minVisualWidth = seg.type === 'overnight_morning' ? 1.4 : 1.8;
+    const maxAvailableWidth = Math.max(0.4, 100 - barPosPercent);
+    const barWidthPercent = Math.min(maxAvailableWidth, Math.max(minVisualWidth, rawWidth));
+    const visualEndPercent = Math.min(100, barPosPercent + barWidthPercent);
+    return {
+      seg,
+      origIdx,
+      startMin,
+      endMin,
+      barPosPercent,
+      barWidthPercent,
+      visualEndPercent,
+      isCarryOverOrder: seg.isCarryOverFromPrevDay ? 0 : (seg.isNextDayWrapAround ? 1 : 2)
+    };
+  });
+
+  const sorted = [...normalized].sort((a, b) => {
+    if (Math.abs(a.barPosPercent - b.barPosPercent) > 0.01) {
+      return a.barPosPercent - b.barPosPercent;
+    }
+    if (a.isCarryOverOrder !== b.isCarryOverOrder) {
+      return a.isCarryOverOrder - b.isCarryOverOrder;
+    }
+    return a.origIdx - b.origIdx;
+  });
+
+  const laneEnds = [];
+  const LANE_GAP_PERCENT = 0.6;
+  const packed = sorted.map((item) => {
+    let assignedLane = -1;
+    for (let l = 0; l < laneEnds.length; l++) {
+      if (item.barPosPercent >= laneEnds[l] + LANE_GAP_PERCENT) {
+        assignedLane = l;
+        laneEnds[l] = item.visualEndPercent;
+        break;
+      }
+    }
+    if (assignedLane === -1) {
+      assignedLane = laneEnds.length;
+      laneEnds.push(item.visualEndPercent);
+    }
+    return {
+      ...item,
+      laneIndex: assignedLane
+    };
+  });
+
+  const enriched = packed.map((item, idx) => {
+    const hasCloseAfter = packed.some(
+      (other, oIdx) =>
+        oIdx !== idx &&
+        other.laneIndex === item.laneIndex &&
+        other.startMin >= item.endMin &&
+        other.startMin < item.endMin + 145
+    );
+    const hasCloseBefore = packed.some(
+      (other, oIdx) =>
+        oIdx !== idx &&
+        other.laneIndex === item.laneIndex &&
+        other.endMin <= item.startMin &&
+        other.endMin > item.startMin - 145
+    );
+    return {
+      ...item,
+      hasCloseAfter,
+      hasCloseBefore
+    };
+  });
+
+  return {
+    items: enriched,
+    laneCount: Math.max(1, laneEnds.length)
   };
 }

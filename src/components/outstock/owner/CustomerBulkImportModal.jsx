@@ -25,14 +25,16 @@ export default function CustomerBulkImportModal({ isOpen, onClose, onSuccess, br
 
   if (!isOpen) return null;
 
-  // تنظيف وتوحيد رقم الهاتف المصري
+  // تنظيف وتوحيد رقم الهاتف المصري (مع تحويل الأرقام العربية وتصحيح بادئة 0020 / +20)
   const cleanEgyptianPhone = (raw) => {
     if (!raw) return '';
-    let digits = String(raw).replace(/\D/g, '');
+    const std = String(raw)
+      .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06f0));
+    let digits = std.replace(/\D/g, '');
     if (digits.startsWith('0020')) digits = digits.slice(4);
     else if (digits.startsWith('20') && digits.length === 12) digits = digits.slice(2);
-    else if (digits.startsWith('01') && digits.length === 11) digits = digits;
-    else if (digits.startsWith('1') && digits.length === 10) digits = '0' + digits;
+    if (digits.startsWith('1') && digits.length === 10) digits = '0' + digits;
     return digits;
   };
 
@@ -233,8 +235,12 @@ export default function CustomerBulkImportModal({ isOpen, onClose, onSuccess, br
   };
 
   return (
-    <div className="outstock-modal-backdrop" style={{ zIndex: 12000 }}>
-      <div className="outstock-modal" style={{ maxWidth: '850px', width: '95%', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}>
+    <div className="outstock-modal-backdrop" style={{ zIndex: 12000 }} onClick={() => !isSubmitting && onClose?.()}>
+      <div
+        className="outstock-modal-panel modal-xl"
+        style={{ width: '95%', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* الترويسة */}
         <div className="outstock-modal-header" style={{ background: '#f0fdfa', borderBottom: '1px solid #ccfbf1' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -368,7 +374,7 @@ export default function CustomerBulkImportModal({ isOpen, onClose, onSuccess, br
               </div>
 
               {/* جدول المعاينة */}
-              <div style={{ maxHeight: '280px', overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px' }}>
+              <div style={{ maxHeight: '300px', overflowY: 'auto', overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px' }}>
                 <table className="outstock-table" style={{ fontSize: '12px' }}>
                   <thead>
                     <tr>

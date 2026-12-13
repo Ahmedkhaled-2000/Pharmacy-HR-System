@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import '../../styles/developer.css';
+import WhatsAppPairingBox from '../whatsapp/WhatsAppPairingBox';
+import { requestSessionPairingCode, isWhatsAppPendingPairingStatus } from '../../utils/whatsappPairingClient';
 import {
   ShieldAlert,
   Building2,
@@ -327,9 +329,9 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
   const [activeRootDomain, setActiveRootDomain] = useState(() => {
     try {
       const cached = localStorage.getItem('cached_auth_settings');
-      return cached ? JSON.parse(cached)?.root_domain || 'pharmacore.site' : 'pharmacore.site';
+      return cached ? JSON.parse(cached)?.root_domain || 'pharmasystem.net' : 'pharmasystem.net';
     } catch {
-      return 'pharmacore.site';
+      return 'pharmasystem.net';
     }
   });
 
@@ -1088,8 +1090,8 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
   // ── Invoice Settings & Individual Invoice Handlers ──
   const handleOpenEditInvoiceSettings = () => {
     setInvoiceSettingsForm({
-      issuer_name: invoiceSettings.issuer_name || 'PharmaCore SaaS Solutions',
-      issuer_email: invoiceSettings.issuer_email || 'support@pharmacore.site',
+      issuer_name: invoiceSettings.issuer_name || 'PharmaSystem SaaS Solutions',
+      issuer_email: invoiceSettings.issuer_email || 'support@pharmasystem.net',
       tax_number: invoiceSettings.tax_number || '849-291-772',
       issuer_phone: invoiceSettings.issuer_phone || '',
       invoice_title: invoiceSettings.invoice_title || 'فاتورة اشتراك سحابية رسمية',
@@ -1686,6 +1688,42 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
       showToast?.(`❌ تعذر إعادة الضبط: ${err.message}`);
     }
   };
+
+  const handleRequestDevPhonePairing = useCallback(async (phone) => {
+    return await requestSessionPairingCode({
+      sessionId: 'dev_master',
+      phone,
+      customRequestFn: async ({ phone: cleanPhone }) => {
+        try {
+          const res = await fetch(`${API_BASE_URL}/developer/whatsapp/pair-code`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: cleanPhone }),
+            signal: AbortSignal.timeout(22000)
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data?.success !== false && data?.pairingCode) {
+            setWaStatus((prev) => ({ ...prev, ...data }));
+            return { success: true, ...data };
+          }
+          if (res.status === 400 || res.status === 409) {
+            return { success: false, error: data?.error || 'طلب غير صالح' };
+          }
+        } catch { }
+
+        const waBase = getWaGatewayBase();
+        const fallbackRes = await requestSessionPairingCode({
+          serverUrl: waBase,
+          sessionId: 'dev_master',
+          phone: cleanPhone
+        });
+        if (fallbackRes?.success) {
+          setWaStatus((prev) => ({ ...prev, ...fallbackRes }));
+        }
+        return fallbackRes;
+      }
+    });
+  }, [API_BASE_URL, getAuthHeaders, getWaGatewayBase]);
 
   const pendingRenewalsCount = useMemo(
     () => renewalRequests.filter((r) => r && r.status === 'pending').length,
@@ -2970,14 +3008,16 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     justifyContent: 'center',
                     fontSize: '22px'
                   }}>
-                    {waStatus.status === 'CONNECTED' ? '🟢' : waStatus.status === 'QR_READY' ? '📷' : '⚠️'}
+                    {waStatus.status === 'CONNECTED' ? '🟢' : waStatus.status === 'PAIRING_CODE_READY' ? '🔑' : waStatus.status === 'QR_READY' ? '📷' : '⚠️'}
                   </div>
                   <div>
                     <div style={{ fontSize: '16px', fontWeight: 900, color: '#ffffff' }}>
                       {waStatus.status === 'CONNECTED'
                         ? `خادم الواتساب متصل بنجاح (${waStatus.phone || 'متصل'})`
+                        : waStatus.status === 'PAIRING_CODE_READY'
+                          ? 'بانتظار إدخال رمز الأمان على الهاتف'
                         : waStatus.status === 'QR_READY'
-                          ? 'بانتظار مسح رمز الاستجابة السريعة (QR Code)'
+                          ? 'بانتظار مسح رمز QR أو الربط برقم الهاتف'
                           : waStatus.status === 'CONNECTING'
                             ? 'جاري محاولة الاتصال بالخادم...'
                             : 'خادم الواتساب غير متصل حالياً'}
@@ -2985,8 +3025,10 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     <div style={{ fontSize: '12.5px', color: '#cbd5e1', marginTop: '3px' }}>
                       {waStatus.status === 'CONNECTED'
                         ? `الجهاز المقترن: ${waStatus.deviceName || 'WhatsApp Gateway'} · الرسائل المرسلة: ${waStatus.sentCount || 0}`
+                        : waStatus.status === 'PAIRING_CODE_READY'
+                          ? 'أدخل رمز الأمان المكون من 8 خانات داخل تطبيق واتساب على هاتف المطور'
                         : waStatus.status === 'QR_READY'
-                          ? 'افتح تطبيق واتساب على هاتفك > الأجهزة المرتبطة > ربط جهاز وامسح الرمز أدناه'
+                          ? 'افتح واتساب > الأجهزة المرتبطة > ربط جهاز وامسح الرمز أو اختر الربط برقم الهاتف'
                           : (waStatus.lastError || 'يرجى تشغيل السيرفر أو فحص الاتصال')}
                     </div>
                   </div>
@@ -2998,26 +3040,31 @@ export default function DeveloperPortalView({ onLogout, showToast }) {
                     borderRadius: '20px',
                     fontSize: '12px',
                     fontWeight: 800,
-                    background: waStatus.status === 'CONNECTED' ? '#10b981' : waStatus.status === 'QR_READY' ? '#f59e0b' : '#f43f5e',
+                    background: waStatus.status === 'CONNECTED' ? '#10b981' : isWhatsAppPendingPairingStatus(waStatus.status) ? '#f59e0b' : '#f43f5e',
                     color: '#ffffff'
                   }}>
-                    {waStatus.status === 'CONNECTED' ? 'CONNECTED' : waStatus.status === 'QR_READY' ? 'QR READY' : 'OFFLINE'}
+                    {waStatus.status === 'CONNECTED' ? 'CONNECTED' : waStatus.status === 'PAIRING_CODE_READY' ? 'PAIRING CODE' : waStatus.status === 'QR_READY' ? 'QR READY' : 'OFFLINE'}
                   </span>
                 </div>
               </div>
 
-              {/* QR Code Section (if available) */}
-              {waStatus.qrCodeDataUrl && waStatus.status !== 'CONNECTED' && (
-                <div className="dev-glass-panel" style={{ textAlign: 'center', padding: '28px', marginBottom: '20px' }}>
-                  <div style={{ display: 'inline-block', padding: '16px', background: '#ffffff', borderRadius: '16px', boxShadow: '0 8px 30px rgba(0,0,0,0.5)' }}>
-                    <img src={waStatus.qrCodeDataUrl} alt="WhatsApp QR Code" style={{ width: '240px', height: '240px', display: 'block' }} />
-                  </div>
-                  <div style={{ marginTop: '16px', fontSize: '15px', fontWeight: 900, color: '#ffffff' }}>
-                    امسح رمز الـ QR للاقتران الفوري مع منظومة الإشعارات
-                  </div>
-                  <div style={{ fontSize: '13px', color: '#94a3b8', marginTop: '4px' }}>
-                    يتم تحديث الرمز تلقائياً كل بضع ثوانٍ. بعد المسح سيتم تفعيل الإرسال السحابي فوراً.
-                  </div>
+              {/* QR Code / Phone Pairing Section (if available) */}
+              {waStatus.status !== 'CONNECTED' && (waStatus.qrCodeDataUrl || waStatus.status === 'PAIRING_CODE_READY' || Boolean(waStatus.pairingCode)) && (
+                <div style={{ marginBottom: '20px' }}>
+                  <WhatsAppPairingBox
+                    status={waStatus.status}
+                    qrCodeDataUrl={waStatus.qrCodeDataUrl || ''}
+                    pairingCode={waStatus.pairingCode || ''}
+                    pairingCodeFormatted={waStatus.pairingCodeFormatted || ''}
+                    pairingPhone={waStatus.pairingPhone || ''}
+                    pairingExpiresAt={waStatus.pairingExpiresAt || null}
+                    onRequestPairingCode={handleRequestDevPhonePairing}
+                    onRefreshQr={handleDisconnectWa}
+                    title="ربط واتساب المطور السيادي (dev_master)"
+                    subtitle="اختر مسح رمز QR أو الربط المباشر برقم الهاتف لتفعيل إشعارات المطور فوراً."
+                    theme="dark"
+                    showToast={showToast}
+                  />
                 </div>
               )}
 

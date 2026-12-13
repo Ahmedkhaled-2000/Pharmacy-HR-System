@@ -76,9 +76,9 @@ function findMatchingSegmentForHour(row, hour) {
     const eMin = safeNum(seg.endMin, -1);
     if (sMin < 0 || eMin < 0) continue;
 
-    if (seg.isOvernight && !seg.type && !seg.isCarryOverFromPrevDay && eMin < sMin) {
+    if (seg.isOvernight && !seg.type && !seg.isCarryOverFromPrevDay && !seg.isNextDayWrapAround && eMin < sMin) {
       if (sampleMinute >= sMin || sampleMinute <= eMin) return seg;
-    } else if (seg.isCarryOverFromPrevDay) {
+    } else if (seg.isCarryOverFromPrevDay || seg.isNextDayWrapAround) {
       const overlap = Math.min(eMin, hourEnd) - Math.max(sMin, hourStart);
       if (overlap > 0 || (sampleMinute >= sMin && sampleMinute <= eMin)) return seg;
     } else if (sampleMinute >= sMin && sampleMinute <= eMin) {
@@ -202,7 +202,7 @@ export async function exportBranchTimelineExcel({
   // 4. دليل الألوان البصري (Legend Row)
   wsGantt.mergeCells('A4:AG4');
   const legendCell = wsGantt.getCell('A4');
-  legendCell.value = '🟩 شفت عمل اعتيادي   |   🟦 وردية جارية الآن   |   🟧 تداخل غير مخطط (نفس الوظيفة)   |   🟨 وردية ليلية / امتداد الأمس   |   🛡️ مدير الفرع مستثنى من التداخل';
+  legendCell.value = '🟩 شفت عمل اعتيادي   |   🟦 وردية جارية الآن   |   🟧 تداخل غير مخطط (نفس الوظيفة)   |   🟨 وردية ليلية (وممتدة بعد منتصف الليل بنفس اليوم)   |   🛡️ مدير الفرع مستثنى من التداخل';
   legendCell.font = { name: 'Arial', bold: true, size: 9, color: { argb: THEME.mutedText } };
   legendCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'F8FAFC' } };
   legendCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -334,6 +334,9 @@ export async function exportBranchTimelineExcel({
         if (matchedSeg.isActive) {
           cell.value = 'جاري';
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: THEME.activeShift } };
+        } else if (matchedSeg.isNextDayWrapAround) {
+          cell.value = '↪ ليلي';
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: THEME.overnightShift } };
         } else if (simOt) {
           cell.value = 'تداخل';
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: THEME.overlapShift } };

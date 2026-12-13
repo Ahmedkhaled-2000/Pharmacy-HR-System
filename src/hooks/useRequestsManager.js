@@ -1047,9 +1047,13 @@ export function useRequestsManager() {
               const rMonthNorm = ros.month ? String(ros.month).slice(0, 7) : null;
               const isSameMonth = !rMonthNorm || !targetMonthNorm || rMonthNorm === targetMonthNorm;
 
-              if (isMultiBranchEmp && targetBranch && ros.branchId && String(ros.branchId) !== String(targetBranch)) {
-                // الحفاظ على جداول الفروع الأخرى للموظف متعدد الفروع
-                return true;
+              if (isMultiBranchEmp && targetBranch) {
+                const rosIsUni = Boolean(ros.isUnifiedMaster || String(ros.id || '').includes('unified'));
+                if (rosIsUni) return true;
+                if (ros.branchId && String(ros.branchId) !== String(targetBranch)) {
+                  // الحفاظ على جداول الفروع الأخرى للموظف متعدد الفروع
+                  return true;
+                }
               }
 
               return !(isSameMonth || isSameId);
@@ -1829,16 +1833,7 @@ export function useRequestsManager() {
           reviewer: { role, name: finalApprovedReq?.approvedBy || finalApprovedReq?.branchApproverName || state.currentUser?.name || 'الإدارة العليا' },
           branchId: target.branchId || target.branch_id
         },
-        showToast,
-        onServerSuccess: (srvRes) => {
-          emitLiveRequestUpdated({
-            request: srvRes?.request || finalApprovedReq,
-            notification: decisionNotif,
-            decision: 'approve',
-            requestId,
-            newStatus: srvRes?.status || (isFullyApproved ? 'approved' : 'pending_admin')
-          });
-        }
+        showToast
       });
 
       if (!dispatchApproveRes.ok) return;
@@ -2392,16 +2387,7 @@ export function useRequestsManager() {
           reviewer: { role },
           branchId: targetReq?.branchId || targetReq?.branch_id
         },
-        showToast,
-        onServerSuccess: (srvRes) => {
-          emitLiveRequestUpdated({
-            request: srvRes?.request || targetReq,
-            notification: decisionNotif,
-            decision: 'reject',
-            requestId,
-            newStatus: srvRes?.status || 'rejected'
-          });
-        }
+        showToast
       });
 
       if (!dispatchRejectRes.ok) return;

@@ -987,10 +987,45 @@ export function normalizeState(parsed) {
   const approvalRules = toSafeArray(parsed.approvalRules).filter((r) => r && typeof r === 'object');
   const rosters = toSafeArray(parsed.rosters)
     .filter((r) => r && typeof r === 'object')
-    .map((r) => ({
-      ...r,
-      employeeId: remapEmpId(r.employeeId)
-    }));
+    .map((r) => {
+      const mapped = {
+        ...r,
+        employeeId: remapEmpId(r.employeeId)
+      };
+      // حارس التطهير التلقائي أثناء القراءة: منع بقاء أي يوم مملوك لفرع آخر داخل وثيقة فرع مستقلة
+      const isUni = Boolean(mapped.isUnifiedMaster || String(mapped.id || '').includes('unified'));
+      const rBId = String(mapped.branchId || '').trim();
+      if (!isUni && rBId && mapped.schedule && typeof mapped.schedule === 'object') {
+        let changed = false;
+        const cleanSch = {};
+        for (const [k, item] of Object.entries(mapped.schedule)) {
+          if (item && typeof item === 'object') {
+            const hasShifts = Array.isArray(item.shifts) && item.shifts.length > 0;
+            const itemBId = String(item.branchId || '').trim();
+            if (!hasShifts && itemBId && itemBId !== rBId) {
+              changed = true;
+              cleanSch[k] = {
+                type: 'off',
+                isOff: true,
+                isNoShift: false,
+                start: '',
+                end: '',
+                hours: 0,
+                shifts: [],
+                branchId: rBId,
+                branchName: mapped.branchName || ''
+              };
+              continue;
+            }
+          }
+          cleanSch[k] = item;
+        }
+        if (changed) {
+          return { ...mapped, schedule: cleanSch };
+        }
+      }
+      return mapped;
+    });
   const secondments = toSafeArray(parsed.secondments)
     .filter((s) => s && typeof s === 'object' && s.id && !deletedSet.has(String(s.id).trim().toLowerCase()) && s.status !== 'CANCELLED')
     .map((s) => ({

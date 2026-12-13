@@ -3,6 +3,7 @@ export { arabicWeekday };
 import { getRealTodayStr } from './timeEngine.js';
 import { getActivePayrollMonth, getCycleDateRange, extractPayrollSettings } from './periodEngine.js';
 import { getActiveSecondment, isDateOrPeriodCovered, isEmployeeInBranchWithSecondment } from './secondmentEngine.js';
+import { resolveEffectiveBranchHireDate } from './wagePolicyHelper.js';
 
 export const AR_WEEKDAYS_MAP = {
   0: ['sunday', ' الأحد', 'الأحد', 'الاحد'],
@@ -75,6 +76,93 @@ export function buildNonWorkingDayItem(dayType, baseMeta = {}) {
     hasSecondShift: false,
     secondShift: null,
     label: isNoShift ? 'ليس له وردية' : (baseMeta.label || 'راحة أسبوعية')
+  };
+}
+
+function doesBranchRefMatchTarget(refBranchId, targetBranchId, targetBranchObj = null) {
+  const ref = String(refBranchId || '').trim().toLowerCase();
+  const tgt = String(targetBranchId || '').trim().toLowerCase();
+  if (!ref || !tgt) return false;
+  if (ref === tgt) return true;
+  if (targetBranchObj) {
+    if (ref === String(targetBranchObj.id || '').trim().toLowerCase()) return true;
+    if (targetBranchObj.branchCode && ref === String(targetBranchObj.branchCode).trim().toLowerCase()) return true;
+    if (targetBranchObj.name && ref === String(targetBranchObj.name).trim().toLowerCase()) return true;
+  }
+  return false;
+}
+
+export function findBranchStateEntry(branchStates, targetBranchId, targetBranchObj = null) {
+  if (!branchStates || typeof branchStates !== 'object' || !targetBranchId) return null;
+  const cleanId = String(targetBranchId).trim();
+  if (branchStates[cleanId] && typeof branchStates[cleanId] === 'object') {
+    return branchStates[cleanId];
+  }
+  if (targetBranchObj?.id && branchStates[String(targetBranchObj.id)] && typeof branchStates[String(targetBranchObj.id)] === 'object') {
+    return branchStates[String(targetBranchObj.id)];
+  }
+  for (const [k, v] of Object.entries(branchStates)) {
+    if (v && typeof v === 'object' && doesBranchRefMatchTarget(k, cleanId, targetBranchObj)) {
+      return v;
+    }
+  }
+  return null;
+}
+
+function resolveNonWorkItemForBranch(dayItem, targetBranchId, targetBranchObj = null, fallbackBranchName = '') {
+  const bIdStr = String(targetBranchId || '').trim();
+  const bName = targetBranchObj?.name || fallbackBranchName || '';
+  const explicitState = findBranchStateEntry(dayItem?.branchStates, bIdStr, targetBranchObj);
+  if (explicitState) {
+    const stType = resolveDayItemType(explicitState);
+    if (stType === ROSTER_DAY_TYPES.NO_SHIFT) {
+      return buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+        branchId: bIdStr,
+        branchName: bName || explicitState.branchName || '',
+        note: explicitState.note || dayItem?.note || ''
+      });
+    }
+    if (stType === ROSTER_DAY_TYPES.OFF) {
+      return {
+        ...buildNonWorkingDayItem(ROSTER_DAY_TYPES.OFF, {
+          branchId: bIdStr,
+          branchName: bName || explicitState.branchName || ''
+        }),
+        isRestInTargetBranch: true
+      };
+    }
+  }
+  if (dayItem && isNoShiftDayItem(dayItem)) {
+    const itemOwnerB = String(dayItem.branchId || '').trim();
+    if (!itemOwnerB || doesBranchRefMatchTarget(itemOwnerB, bIdStr, targetBranchObj)) {
+      return buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+        ...dayItem,
+        branchId: bIdStr,
+        branchName: bName || dayItem.branchName || ''
+      });
+    }
+    return {
+      ...buildNonWorkingDayItem(ROSTER_DAY_TYPES.OFF, {
+        branchId: bIdStr,
+        branchName: bName
+      }),
+      isRestInTargetBranch: true
+    };
+  }
+  const { branchStates: _dropStates, ...restDayItem } = (dayItem && typeof dayItem === 'object') ? dayItem : {};
+  return {
+    ...restDayItem,
+    type: 'off',
+    isOff: true,
+    isNoShift: false,
+    start: '',
+    end: '',
+    hours: 0,
+    shifts: [],
+    hasSecondShift: false,
+    secondShift: null,
+    branchId: bIdStr,
+    branchName: bName || restDayItem.branchName || ''
   };
 }
 
@@ -420,9 +508,10 @@ export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId
     ? partition.empByKey.get(empIdStr)
     : (state?.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
 
-  // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف
-  const rawHireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
-  const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
+  // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف (أو الفرع المستهدف)
+  const hireDate = targetBranchId
+    ? resolveEffectiveBranchHireDate(emp, targetBranchId)
+    : normalizeDateStr(emp?.hireDate || emp?.hiring_date || emp?.contractStartDate);
   if (hireDate && dateStr && dateStr < hireDate) {
     return {
       type: 'off',
@@ -525,16 +614,38 @@ export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId
   const jsDay = new Date(dateStr + 'T00:00:00').getDay();
   const defaultBranch = roster.branchId || emp?.branchId || null;
   const defaultBranchIdStr = String(defaultBranch || '').trim();
-  const sched = getDayScheduleFromMap(roster.schedule, jsDay, dateStr) || getDayScheduleFromMap(roster.schedule, jsDay, null);
-  if (!sched) return null;
+  const rawSched = getDayScheduleFromMap(roster.schedule, jsDay, dateStr) || getDayScheduleFromMap(roster.schedule, jsDay, null);
+  if (!rawSched) return null;
 
-  // إذا تم طلب جدول لفرع محدد وكان في هذا اليوم ورديات متعددة عبر الفروع
+  // تطهير أي ختم isPreHire قديم لم يعد سارياً مقارنة بتاريخ التعيين الفعلي للفرع
+  const effectiveCheckHire = targetBranchId
+    ? resolveEffectiveBranchHireDate(emp, targetBranchId)
+    : (rawSched.branchId ? resolveEffectiveBranchHireDate(emp, rawSched.branchId) : hireDate);
+  let sched = rawSched;
+  if (rawSched.isPreHire && (!effectiveCheckHire || dateStr >= effectiveCheckHire)) {
+    const { isPreHire: _dropPre, disabled: _dropDis, ...cleanedSched } = rawSched;
+    const hasInnerShifts = Array.isArray(cleanedSched.shifts) && cleanedSched.shifts.length > 0;
+    sched = {
+      ...cleanedSched,
+      ...(hasInnerShifts ? { type: 'shift', isOff: false } : {}),
+      ...(typeof cleanedSched.label === 'string' && cleanedSched.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
+    };
+  }
+
+  // إذا تم طلب جدول لفرع محدد وكان في هذا اليوم ورديات متعددة أو حالات معزولة عبر الفروع
   if (targetBranchId) {
     const tgtBId = String(targetBranchId).trim();
+    const targetBObj = (state?.branches || []).find((b) =>
+      b && (
+        String(b.id || '').trim().toLowerCase() === tgtBId.toLowerCase() ||
+        (b.branchCode && String(b.branchCode).trim().toLowerCase() === tgtBId.toLowerCase()) ||
+        (b.name && String(b.name).trim().toLowerCase() === tgtBId.toLowerCase())
+      )
+    ) || null;
     const allShifts = getDayShiftsList(sched, defaultBranch);
     const branchShifts = allShifts.filter(s => {
       const sBId = String(s.branchId || defaultBranchIdStr).trim();
-      return sBId === tgtBId || (!sBId && (!defaultBranchIdStr || defaultBranchIdStr === tgtBId));
+      return doesBranchRefMatchTarget(sBId, tgtBId, targetBObj) || (!sBId && (!defaultBranchIdStr || doesBranchRefMatchTarget(defaultBranchIdStr, tgtBId, targetBObj)));
     });
 
     if (branchShifts.length > 0) {
@@ -545,11 +656,24 @@ export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId
         ...prim,
         branchId: targetBranchId,
         branchName: prim.branchName || sched.branchName || null,
+        isNoShift: false,
+        isOff: false,
+        type: 'shift',
         isBranchSpecificShift: true,
         shifts: branchShifts,
         otherBranchShifts: otherShifts
       };
-    } else if (allShifts.length > 0 && allShifts.some(s => s.branchId && String(s.branchId).trim() !== tgtBId)) {
+    }
+
+    const explicitBranchState = findBranchStateEntry(sched.branchStates, tgtBId, targetBObj);
+    if (explicitBranchState) {
+      return {
+        ...resolveNonWorkItemForBranch(sched, tgtBId, targetBObj, targetBObj?.name || ''),
+        ...(allShifts.length > 0 ? { isOtherBranchShift: true, otherBranchShifts: allShifts } : {})
+      };
+    }
+
+    if (allShifts.length > 0 && allShifts.some(s => s.branchId && !doesBranchRefMatchTarget(s.branchId, tgtBId, targetBObj))) {
       // 🌟 حماية حاسمة: الموظف لديه وردية في هذا اليوم ولكن في فرع آخر صريح!
       // إذن في الفرع المستهدف targetBranchId هذا اليوم هو راحة (غير مجدول به اليوم)
       const otherNames = allShifts.map(s => s.branchName || `فرع ${s.branchId}`).filter(Boolean).join(' و ');
@@ -557,22 +681,80 @@ export function getEmployeeBaseDaySchedule(empId, dateStr, state, targetBranchId
         ...sched,
         type: 'off',
         isOff: true,
+        isNoShift: false,
         hours: 0,
         start: '',
         end: '',
         branchId: targetBranchId,
+        isRestInTargetBranch: true,
         isOtherBranchShift: true,
         otherBranchShifts: allShifts,
         label: `مجدول بـ ${otherNames || 'فرع آخر'} (${allShifts.map(s => `${s.start || '—'} إلى ${s.end || '—'}`).join('، ')})`
+      };
+    }
+
+    if (isNoShiftDayItem(sched) || isOffDayItem(sched)) {
+      const scopedNonWork = resolveNonWorkItemForBranch(
+        sched,
+        tgtBId,
+        targetBObj,
+        targetBObj?.name || roster.branchName || ''
+      );
+      if (roster.isUnifiedMaster || String(roster.id || '').includes('unified') || !doesBranchRefMatchTarget(sched.branchId || defaultBranchIdStr, tgtBId, targetBObj)) {
+        return scopedNonWork;
+      }
+      return {
+        ...scopedNonWork,
+        branchId: targetBranchId,
+        branchName: scopedNonWork.branchName || roster.branchName || null
+      };
+    }
+  }
+
+  const resolvedSchedBranch = sched.branchId || defaultBranch;
+  const schedHasShiftTimes = Boolean(!isOffDayItem(sched) && !isNoShiftDayItem(sched) && (sched.start || (Array.isArray(sched.shifts) && sched.shifts.length > 0)));
+  if (!targetBranchId && resolvedSchedBranch && schedHasShiftTimes) {
+    const branchHire = resolveEffectiveBranchHireDate(emp, resolvedSchedBranch);
+    if (branchHire && dateStr && dateStr < branchHire) {
+      return {
+        type: 'off',
+        isOff: true,
+        isPreHire: true,
+        hireDate: branchHire,
+        branchId: resolvedSchedBranch,
+        hours: 0,
+        start: '',
+        end: '',
+        label: `خارج نطاق التعاقد بالفرع (تاريخ التعيين: ${branchHire})`,
+        disabled: true
       };
     }
   }
 
   return {
     ...sched,
-    branchId: sched.branchId || defaultBranch,
+    branchId: resolvedSchedBranch,
     branchName: sched.branchName || roster.branchName || null
   };
+}
+
+function getBestRosterTimestampMs(item) {
+  if (!item || typeof item !== 'object') return 0;
+  const candidates = [
+    item.updatedAt,
+    item.approvedAt,
+    item.adminApprovedAt,
+    item.branchApprovedAt,
+    item.editedAt,
+    item.createdAt
+  ];
+  let best = 0;
+  for (const c of candidates) {
+    if (!c) continue;
+    const ms = new Date(c).getTime();
+    if (Number.isFinite(ms) && ms > best) best = ms;
+  }
+  return best;
 }
 
 /**
@@ -604,9 +786,10 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
     : (state?.employees || []).find(e => e && (String(e.id) === empIdStr || (e.code && String(e.code) === empIdStr)));
   const empCodeStr = emp?.code ? String(emp.code) : '';
 
-  // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف
-  const rawHireDate = emp?.hireDate || emp?.hiring_date || emp?.contractStartDate;
-  const hireDate = rawHireDate ? normalizeDateStr(rawHireDate) : '';
+  // 🛡️ القاعدة الذهبية المركزية: الحصانة المطلقة لما قبل تاريخ التعيين الرسمي للموظف (أو الفرع المستهدف)
+  const hireDate = targetBranchId
+    ? resolveEffectiveBranchHireDate(emp, targetBranchId)
+    : normalizeDateStr(emp?.hireDate || emp?.hiring_date || emp?.contractStartDate);
   if (hireDate && dateStr && dateStr < hireDate) {
     return cacheAndReturn({
       type: 'off',
@@ -705,7 +888,7 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
 
   // 0. فحص طلبات تعديل الشيفت أو الجداول الشهرية المعتمدة لهذا الموظف والتاريخ
   const activeRosterForAdj = findEmployeeRoster(empId, dateStr, state, targetBranchId);
-  const rosterTimeForAdj = activeRosterForAdj ? new Date(activeRosterForAdj.approvedAt || activeRosterForAdj.updatedAt || activeRosterForAdj.createdAt || 0).getTime() : 0;
+  const rosterTimeForAdj = getBestRosterTimestampMs(activeRosterForAdj);
   const hasExplicitDateInRoster = Boolean(activeRosterForAdj && activeRosterForAdj.schedule && activeRosterForAdj.schedule[dateStr]);
 
   const empBucket = partition ? (partition.reqBucketsByEmp.get(emp?.id ? String(emp.id) : empIdStr) || (empCodeStr ? partition.reqBucketsByEmp.get(empCodeStr) : null)) : null;
@@ -744,7 +927,7 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
   });
 
   if (approvedShiftAdj) {
-    const adjTime = new Date(approvedShiftAdj.approvedAt || approvedShiftAdj.updatedAt || approvedShiftAdj.createdAt || 0).getTime();
+    const adjTime = getBestRosterTimestampMs(approvedShiftAdj);
     // 🛡️ إذا كان الروستر المعتمد أحدث من طلب تعديل الشيفت وله إعداد مخصص لهذا اليوم، فالروستر الأحدث يفوز
     if (rosterTimeForAdj > adjTime && hasExplicitDateInRoster) {
       // الروستر الأحدث المعتمد يلغي الطلب القديم
@@ -847,9 +1030,9 @@ export function getEmployeeDaySchedule(empId, dateStr, state, targetBranchId = n
   });
 
   if (approvedSwap) {
-    const swapTime = new Date(approvedSwap.approvedAt || approvedSwap.createdAt || 0).getTime();
+    const swapTime = getBestRosterTimestampMs(approvedSwap);
     const activeRoster = findEmployeeRoster(empId, dateStr, state, targetBranchId);
-    const rosterTime = activeRoster ? new Date(activeRoster.approvedAt || activeRoster.updatedAt || activeRoster.createdAt || 0).getTime() : 0;
+    const rosterTime = getBestRosterTimestampMs(activeRoster);
     const hasExplicitDateInRoster = Boolean(activeRoster && activeRoster.schedule && activeRoster.schedule[dateStr]);
 
     // إذا كان الروستر المعتمد أحدث من التبديل وله إعداد مخصص لهذا التاريخ، نعتمد الروستر الأحدث ونتخطى التبديل السابق
@@ -1228,6 +1411,7 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
     };
 
     isoDates.forEach(({ dateStr, item }) => {
+      if (!item || item.isPreHire) return;
       try {
         const jsDay = new Date(dateStr + 'T00:00:00').getDay();
         const arDay = arDayNames[jsDay];
@@ -1238,7 +1422,7 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
     });
 
     Object.entries(weekdayBuckets).forEach(([arDay, items]) => {
-      if (items.length > 0) {
+      if (items.length > 0 && !normalized[arDay]) {
         let offCount = 0;
         let noShiftCount = 0;
         let shiftCount = 0;
@@ -1260,7 +1444,10 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
 
         // إذا كان هناك إجماع أو أغلبية واضحة للأيام في الشهر
         if (noShiftCount > shiftCount && noShiftCount >= offCount) {
-          normalized[arDay] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT);
+          normalized[arDay] = {
+            ...buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT),
+            isSynthesizedWeekdayPattern: true
+          };
         } else if (offCount > shiftCount) {
           normalized[arDay] = {
             type: 'off',
@@ -1268,7 +1455,8 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
             isNoShift: false,
             start: '',
             end: '',
-            hours: 0
+            hours: 0,
+            isSynthesizedWeekdayPattern: true
           };
         } else if (shiftCount >= (offCount + noShiftCount) && sampleShift) {
           normalized[arDay] = {
@@ -1278,10 +1466,11 @@ export function normalizeSchedule(rawSchedule, monthOrCycleRange = null, options
             isNoShift: false,
             start: sampleShift.start || '08:00',
             end: sampleShift.end || '16:00',
-            hours: sampleShift.hours !== undefined ? sampleShift.hours : 8
+            hours: sampleShift.hours !== undefined ? sampleShift.hours : 8,
+            isSynthesizedWeekdayPattern: true
           };
-        } else if (!normalized[arDay] && items[0]) {
-          normalized[arDay] = items[0];
+        } else if (items[0]) {
+          normalized[arDay] = { ...items[0], isSynthesizedWeekdayPattern: true };
         }
       }
     });
@@ -1586,17 +1775,15 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     return String(val).trim();
   };
 
-  // Flexible Branch matching
+  // Flexible Branch matching (عزل صارم: في حالة تعدد الفروع لا ينسحب روستر بلا فرع على فرع محدد)
   const branchMatches = (itemBranchId) => {
     if (!targetBIdStr) return true;
     const itemBStr = extractBranchStr(itemBranchId);
 
-    // If item explicitly has no branch specified, check if employee belongs to targetBranch
     if (!itemBStr || itemBStr === 'all' || itemBStr === 'all_branches') {
-      return true;
+      return !isMultiBranch;
     }
 
-    // Direct string match (case-insensitive)
     if (itemBStr.toLowerCase() === targetBIdStr.toLowerCase()) return true;
 
     if (targetBObj) {
@@ -1607,30 +1794,7 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
       }
     }
 
-    // إذا كان للروستر فرع صريح، يجب أن يطابق الفرع المطلوب بدقة
-    if (itemBStr && itemBStr !== 'all' && itemBStr !== 'all_branches') {
-      const matchesTarget = itemBStr.toLowerCase() === targetBIdStr.toLowerCase() ||
-        (targetBObj && (
-          itemBStr === String(targetBObj.id) ||
-          (targetBObj.branchCode && itemBStr.toLowerCase() === String(targetBObj.branchCode).toLowerCase()) ||
-          (targetBObj.name && itemBStr.toLowerCase() === String(targetBObj.name).trim().toLowerCase())
-        ));
-      return Boolean(matchesTarget);
-    }
-
-    // إذا لم يكن للروستر فرع محدد (جدول عام)، نتحقق من أن الموظف يعمل بالفعل في هذا الفرع المستهدف
-    const empPrimaryBStr = extractBranchStr(effectiveEmp.branchId);
-    if (empPrimaryBStr && (empPrimaryBStr === targetBIdStr || (targetBObj && empPrimaryBStr === String(targetBObj.id)))) {
-      return true;
-    }
-
-    const isCurrentlyInBranch = Array.isArray(effectiveEmp.branchesDetails) && effectiveEmp.branchesDetails.some(bd => {
-      if (!bd || bd.isResigned || bd.resigned || bd.status === 'resigned') return false;
-      const bdStr = extractBranchStr(bd.branchId || bd.id);
-      return bdStr === targetBIdStr || (targetBObj && bdStr === String(targetBObj.id));
-    });
-
-    return Boolean(isCurrentlyInBranch);
+    return false;
   };
 
   // Determine Cycle Date Range if selectedMonth is provided
@@ -1713,16 +1877,20 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
       }
     }
 
-    // أولوية مطلقة للسجلات المتطابقة صراحة مع الفرع المستهدف (+200 نقطة)
+    // أولوية مطلقة لجدول الفرع المستقل (_b_<branchId>) على أي سجل _unified عند استعلام فرع محدد
+    const isUnifiedItem = Boolean(item.isUnifiedMaster || String(item.id || '').includes('unified') || (item.isMultiBranch && !String(item.id || '').includes('_b_')));
     if (targetBIdStr && item.branchId) {
       const itemBStr = extractBranchStr(item.branchId);
       if (itemBStr.toLowerCase() === targetBIdStr.toLowerCase() || (targetBObj && itemBStr === String(targetBObj.id))) {
-        score += 200;
+        score += isUnifiedItem ? 150 : 350;
       }
+    }
+    if (targetBIdStr && !isUnifiedItem && String(item.id || '').includes(`_b_${targetBIdStr}`)) {
+      score += 350;
     }
 
     // إذا لم يحدد فرع مستهدف وطلبنا جدولاً شاملاً، نمنح أولوية إضافية للجدول الموحد الرئيسي (+50 نقطة كمعيار فرعي)
-    if (!targetBIdStr && (item.isUnifiedMaster || item.id?.includes('unified') || (item.isMultiBranch && !String(item.id || '').includes('_b_')))) {
+    if (!targetBIdStr && isUnifiedItem) {
       score += 50;
     }
 
@@ -1731,6 +1899,24 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
 
   const isUnifiedMultiBranchRecord = (item) =>
     Boolean(item && (item.isUnifiedMaster || String(item.id || '').includes('unified') || (item.isMultiBranch && !String(item.id || '').includes('_b_'))));
+
+  const scheduleExplicitlyContainsBranch = (rawSch, bIdStr, bObj) => {
+    if (!rawSch || typeof rawSch !== 'object' || !bIdStr) return false;
+    const bLower = String(bIdStr).trim().toLowerCase();
+    return Object.values(rawSch).some((dayItem) => {
+      if (!dayItem || typeof dayItem !== 'object') return false;
+      if (findBranchStateEntry(dayItem.branchStates, bIdStr, bObj)) return true;
+      const shiftsArr = getDayShiftsList(dayItem);
+      if (shiftsArr.some((sh) => {
+        const sB = String(sh?.branchId || '').trim().toLowerCase();
+        return sB && (sB === bLower || (bObj && (sB === String(bObj.id).toLowerCase() || (bObj.branchCode && sB === String(bObj.branchCode).toLowerCase()))));
+      })) {
+        return true;
+      }
+      const dB = String(dayItem.branchId || '').trim().toLowerCase();
+      return Boolean(!isOffDayItem(dayItem) && !isNoShiftDayItem(dayItem) && dB && (dB === bLower || (bObj && dB === String(bObj.id).toLowerCase())));
+    });
+  };
 
   const candidates = [];
 
@@ -1752,7 +1938,11 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
       (!r.status && hasValidSch);
 
     if (!isApproved) return;
-    if (!branchMatches(r.branchId) && !isUnifiedMultiBranchRecord(r)) return;
+    const directBranchMatch = branchMatches(r.branchId);
+    const unifiedAllowsTarget = !targetBIdStr
+      ? isUnifiedMultiBranchRecord(r)
+      : (isUnifiedMultiBranchRecord(r) && scheduleExplicitlyContainsBranch(rawSch, targetBIdStr, targetBObj));
+    if (!directBranchMatch && !unifiedAllowsTarget) return;
 
     const score = getCandidateScore({ ...r, schedule: rawSch });
     candidates.push({
@@ -1923,10 +2113,10 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     }
   }
 
-  // 4. Fallback: Employee profile direct roster (employee.roster or employee.workSchedule or employee.schedule)
+  // 4. Fallback: Employee profile direct roster (عزل تام: لا يُسقط جدول الملف العام على فرع آخر لموظف متعدد الفروع)
   const profileSchedule = employee.roster?.schedule || employee.workSchedule || employee.schedule;
   if (profileSchedule && typeof profileSchedule === 'object' && Object.keys(profileSchedule).length > 0) {
-    const isBranchApplicable = !targetBIdStr || !isMultiBranch || branchMatches(employee.branchId);
+    const isBranchApplicable = !targetBIdStr || (!isMultiBranch && branchMatches(employee.branchId));
     if (isBranchApplicable) {
       candidates.push({
         id: `emp_profile_${employee.id}`,
@@ -1948,13 +2138,13 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
     return cacheRosterRes(null);
   }
 
-  // Sort candidates by score descending, then by approval timestamp descending
+  // Sort candidates by score descending, then by latest update/approval timestamp descending
   candidates.sort((a, b) => {
     if (b.score !== a.score) {
       return b.score - a.score;
     }
-    const timeA = new Date(a.approvedAt || a.updatedAt || a.createdAt || 0).getTime() || 0;
-    const timeB = new Date(b.approvedAt || b.updatedAt || b.createdAt || 0).getTime() || 0;
+    const timeA = getBestRosterTimestampMs(a);
+    const timeB = getBestRosterTimestampMs(b);
     return timeB - timeA;
   });
 
@@ -1962,17 +2152,30 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
   let resolvedSchedule = normalizeSchedule(winner.schedule, normSelectedMonth);
 
   // 🌟 دمج آمن لجداول الفروع المتعددة عند طلب الجدول الشامل (targetBIdStr === null)
-  // في حال كانت بيانات الموظف مخزنة كجداول فرعية منفصلة لكل فرع بدون سجل isUnifiedMaster موحد
+  // يشمل أيضاً حالة وجود جداول فرعية (_b_*) أحدث من الجدول الموحد لتلافي حجب تعديل فرعي بسجل _unified قديم
   const isWinnerUnified = Boolean(
     winner.isUnifiedMaster ||
     String(winner.id || '').includes('unified') ||
     winner.isSecondmentRoster
   );
-  if (!targetBIdStr && isMultiBranch && !isWinnerUnified) {
+  const winnerUpdatedMs = getBestRosterTimestampMs(winner);
+  const hasNewerBranchSubRoster = Boolean(
+    !targetBIdStr &&
+    isMultiBranch &&
+    isWinnerUnified &&
+    candidates.some((c) =>
+      c &&
+      c !== winner &&
+      !isUnifiedMultiBranchRecord(c) &&
+      (c.source === 'rosters' || c.source === 'requests' || c.source === 'employee_branchesDetails') &&
+      getBestRosterTimestampMs(c) > winnerUpdatedMs
+    )
+  );
+  if (!targetBIdStr && isMultiBranch && (!isWinnerUnified || hasNewerBranchSubRoster)) {
     const sameTierCandidates = candidates.filter((c) => {
       if (!c || !c.schedule || c.isSecondmentRoster) return false;
       if (winner.source === 'rosters' || winner.source === 'requests') {
-        return (c.source === 'rosters' || c.source === 'requests') && Math.abs(c.score - winner.score) <= 260;
+        return (c.source === 'rosters' || c.source === 'requests' || c.source === 'employee_branchesDetails') && Math.abs(c.score - winner.score) <= 260;
       }
       return c.source === winner.source;
     });
@@ -1999,6 +2202,7 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
       allKeys.forEach((key) => {
         const collectedShifts = [];
         const seenShiftSig = new Set();
+        const collectedBranchStates = {};
         let preHireEntry = null;
         let sampleShiftMeta = null;
 
@@ -2007,6 +2211,28 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
           if (!item || typeof item !== 'object') return;
           if (item.isPreHire && !preHireEntry) {
             preHireEntry = item;
+          }
+          if (item.branchStates && typeof item.branchStates === 'object') {
+            Object.entries(item.branchStates).forEach(([bK, bV]) => {
+              if (bK && bV && typeof bV === 'object') {
+                collectedBranchStates[bK] = { ...bV, branchId: bV.branchId || bK };
+              }
+            });
+          } else if (src.branchId && !item.isPreHire) {
+            const srcBId = String(src.branchId).trim();
+            const srcType = resolveDayItemType(item);
+            if (!collectedBranchStates[srcBId]) {
+              collectedBranchStates[srcBId] = {
+                type: srcType,
+                isOff: srcType === ROSTER_DAY_TYPES.OFF,
+                isNoShift: srcType === ROSTER_DAY_TYPES.NO_SHIFT,
+                branchId: srcBId,
+                branchName: item.branchName || '',
+                start: srcType === ROSTER_DAY_TYPES.SHIFT ? (item.start || '') : '',
+                end: srcType === ROSTER_DAY_TYPES.SHIFT ? (item.end || '') : '',
+                hours: srcType === ROSTER_DAY_TYPES.SHIFT ? (parseFloat(item.hours) || 0) : 0
+              };
+            }
           }
           const dayShifts = getDayShiftsList(item, src.branchId);
           dayShifts.forEach((sh) => {
@@ -2032,6 +2258,7 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
             ...(sampleShiftMeta || {}),
             type: 'shift',
             isOff: false,
+            isNoShift: false,
             isOtherBranchShift: false,
             start: prim.start || '08:00',
             end: prim.end || '16:00',
@@ -2041,9 +2268,17 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
             shifts: collectedShifts,
             hasSecondShift: Boolean(sec),
             secondShift: sec ? { ...sec } : null,
-            otherBranchShifts: collectedShifts.slice(1)
+            otherBranchShifts: collectedShifts.slice(1),
+            ...(Object.keys(collectedBranchStates).length > 0 ? { branchStates: collectedBranchStates } : {})
           };
-        } else if (preHireEntry) {
+        } else if (preHireEntry && (() => {
+          const activeList = Array.isArray(effectiveEmp?.branchesDetails) ? effectiveEmp.branchesDetails : [];
+          if (activeList.length === 0) return true;
+          return activeList.every((b) => {
+            const bHire = resolveEffectiveBranchHireDate(effectiveEmp, b?.branchId);
+            return Boolean(bHire && key < bHire);
+          });
+        })()) {
           mergedSchedule[key] = preHireEntry;
         } else {
           const dayItems = normalizedSources.map((src) => src.schedule?.[key]).filter((it) => it && typeof it === 'object');
@@ -2051,10 +2286,13 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
           const hasExplicitOff = dayItems.some((it) => !it.isPreHire && !it.isOtherBranchShift && isOffDayItem(it));
           const firstItem = dayItems[0];
           if (noShiftItem && !hasExplicitOff) {
-            mergedSchedule[key] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
-              ...noShiftItem,
-              isOtherBranchShift: false
-            });
+            mergedSchedule[key] = {
+              ...buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
+                ...noShiftItem,
+                isOtherBranchShift: false
+              }),
+              ...(Object.keys(collectedBranchStates).length > 0 ? { branchStates: collectedBranchStates } : {})
+            };
           } else {
             mergedSchedule[key] = {
               ...(firstItem || {}),
@@ -2065,7 +2303,8 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
               start: '',
               end: '',
               hours: 0,
-              shifts: []
+              shifts: [],
+              ...(Object.keys(collectedBranchStates).length > 0 ? { branchStates: collectedBranchStates } : {})
             };
           }
         }
@@ -2087,18 +2326,41 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
         customizedSchedule[key] = dayItem;
         return;
       }
-      if (dayItem.isPreHire) {
-        customizedSchedule[key] = dayItem;
+      const targetBranchHire = resolveEffectiveBranchHireDate(effectiveEmp, targetBIdStr);
+      if (targetBranchHire && /^\d{4}-\d{2}-\d{2}$/.test(key) && key < targetBranchHire) {
+        customizedSchedule[key] = {
+          ...dayItem,
+          type: 'off',
+          isOff: true,
+          isPreHire: true,
+          hireDate: targetBranchHire,
+          branchId: targetBIdStr,
+          hours: 0,
+          start: '',
+          end: '',
+          shifts: []
+        };
         return;
       }
 
-      const allShifts = getDayShiftsList(dayItem);
+      // تطهير أي ختم isPreHire عابر من فرع آخر عند استعراض فرع معين
+      let cleanDayItem = dayItem;
+      if (cleanDayItem.isPreHire) {
+        const { isPreHire: _dropPre, disabled: _dropDis, ...restItem } = cleanDayItem;
+        cleanDayItem = {
+          ...restItem,
+          ...(typeof restItem.label === 'string' && restItem.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
+        };
+      }
+
+      const allShifts = getDayShiftsList(cleanDayItem);
+      const explicitBranchState = findBranchStateEntry(cleanDayItem.branchStates, targetBIdStr, targetBObj);
       if (allShifts.length === 0) {
-        customizedSchedule[key] = dayItem;
+        customizedSchedule[key] = resolveNonWorkItemForBranch(cleanDayItem, targetBIdStr, targetBObj, targetBObj?.name || '');
         return;
       }
 
-      // هل يوجد أي وردية لهذا الفرع المستهدف في هذا اليوم؟
+      // هل يوجد أي وردية لهذا الفرع المستهدف في هذا اليوم؟ (عزل صارم بدون افتراض الفرع الرئيسي لورديات غير معنونة إن وجد فرع آخر صريح)
       const primaryBId = String(effectiveEmp?.branchesDetails?.[0]?.branchId || effectiveEmp?.branchId || '').trim();
       const branchShifts = allShifts.filter(s => {
         const sBId = String(s.branchId || '').trim();
@@ -2113,11 +2375,12 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
         const prim = branchShifts[0];
         const sec = branchShifts[1] || null;
         customizedSchedule[key] = {
-          ...dayItem,
+          ...cleanDayItem,
           branchId: targetBIdStr,
-          branchName: targetBObj ? targetBObj.name : (prim.branchName || dayItem.branchName || ''),
+          branchName: targetBObj ? targetBObj.name : (prim.branchName || cleanDayItem.branchName || ''),
           type: 'shift',
           isOff: false,
+          isNoShift: false,
           start: prim.start,
           end: prim.end,
           hours: prim.hours,
@@ -2126,12 +2389,19 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
           secondShift: sec ? { ...sec } : null,
           otherBranchShifts: otherShifts
         };
+      } else if (explicitBranchState && isNoShiftDayItem(explicitBranchState)) {
+        customizedSchedule[key] = {
+          ...resolveNonWorkItemForBranch(cleanDayItem, targetBIdStr, targetBObj, targetBObj?.name || ''),
+          isOtherBranchShift: true,
+          otherBranchShifts: otherShifts
+        };
       } else {
         const otherNames = otherShifts.map(s => s.branchName || `فرع ${s.branchId}`).filter(Boolean).join(' و ');
         customizedSchedule[key] = {
-          ...dayItem,
+          ...cleanDayItem,
           branchId: targetBIdStr,
-          branchName: targetBObj ? targetBObj.name : (dayItem.branchName || ''),
+          branchName: targetBObj ? targetBObj.name : (cleanDayItem.branchName || ''),
+          isRestInTargetBranch: true,
           isOtherBranchShift: true,
           otherBranchShifts: otherShifts,
           type: 'off',
@@ -2157,8 +2427,164 @@ export function getResolvedEmployeeRoster(employee, targetBranchId, arg3, arg4 =
 }
 
 /**
+ * 🧹 تطهير جدول شهري من أي أختام isPreHire قديمة بعد تعديل تاريخ تعيين الفرع
+ */
+export function sanitizeRosterSchedulePreHire(schedule, branchHireDate = '') {
+  if (!schedule || typeof schedule !== 'object') return schedule;
+  const cleanHire = branchHireDate ? String(branchHireDate).slice(0, 10) : '';
+  let changed = false;
+  const out = {};
+  for (const [k, item] of Object.entries(schedule)) {
+    if (!item || typeof item !== 'object') {
+      out[k] = item;
+      continue;
+    }
+    const isDateKey = /^\d{4}-\d{2}-\d{2}$/.test(k);
+    if (item.isPreHire && (!cleanHire || (isDateKey && k >= cleanHire) || !isDateKey)) {
+      const { isPreHire: _dropPre, disabled: _dropDis, ...rest } = item;
+      const hasInnerShifts = Array.isArray(rest.shifts) && rest.shifts.length > 0;
+      const isOffButHasShifts = hasInnerShifts && isOffDayItem(rest);
+      out[k] = {
+        ...rest,
+        ...(isOffButHasShifts ? { type: 'shift', isOff: false } : {}),
+        ...(typeof rest.label === 'string' && rest.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
+      };
+      changed = true;
+    } else {
+      out[k] = item;
+    }
+  }
+  return changed ? out : schedule;
+}
+
+/**
+ * 🛡️ عزل صارم لجدول فرع واحد في الموظف متعدد الفروع:
+ * يزيل أي ورديات تابعة لفروع أخرى من أيام هذا الفرع، ويُبقي أيام الفروع الأخرى كـ isOtherBranchShift
+ * مع تطبيق تاريخ التعيين الخاص بهذا الفرع فقط وتنظيف أي أختام isPreHire متسربة.
+ */
+export function sanitizeBranchRosterSchedule(schedule, targetBranchId, employee = null, allBranches = []) {
+  if (!schedule || typeof schedule !== 'object') return {};
+  const bIdStr = String(targetBranchId || '').trim();
+  if (!bIdStr) return schedule;
+
+  const bObj = (allBranches || []).find(
+    (b) => b && (String(b.id) === bIdStr || (b.branchCode && String(b.branchCode) === bIdStr) || b.name === bIdStr)
+  );
+  const bName = bObj?.name || (employee?.branchesDetails || []).find((bd) => String(bd.branchId) === bIdStr)?.branchName || '';
+  const primaryBId = String(employee?.branchesDetails?.[0]?.branchId || employee?.branchId || '').trim();
+  const branchHire = employee ? resolveEffectiveBranchHireDate(employee, bIdStr) : '';
+
+  const out = {};
+  Object.entries(schedule).forEach(([key, rawDayItem]) => {
+    if (!rawDayItem || typeof rawDayItem !== 'object') {
+      out[key] = rawDayItem;
+      return;
+    }
+    const isDateKey = /^\d{4}-\d{2}-\d{2}$/.test(key);
+    if (branchHire && isDateKey && key < branchHire) {
+      out[key] = {
+        type: 'off',
+        isOff: true,
+        isPreHire: true,
+        hireDate: branchHire,
+        branchId: bIdStr,
+        branchName: bName,
+        hours: 0,
+        start: '',
+        end: '',
+        shifts: [],
+        hasSecondShift: false,
+        secondShift: null,
+        label: `خارج نطاق التعاقد بالفرع (تاريخ التعيين: ${branchHire})`
+      };
+      return;
+    }
+
+    let dayItem = rawDayItem;
+    if (dayItem.isPreHire) {
+      const { isPreHire: _dropPre, disabled: _dropDis, ...cleanRest } = dayItem;
+      dayItem = {
+        ...cleanRest,
+        ...(typeof cleanRest.label === 'string' && cleanRest.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
+      };
+    }
+
+    const explicitBranchState = findBranchStateEntry(dayItem.branchStates, bIdStr, bObj);
+    const allShifts = getDayShiftsList(dayItem);
+    const branchShifts = allShifts.filter((s) => {
+      const sBId = String(s?.branchId || '').trim();
+      if (!sBId) return bIdStr === primaryBId;
+      return sBId === bIdStr || (bObj && (sBId === String(bObj.id) || (bObj.branchCode && sBId === String(bObj.branchCode))));
+    });
+    const otherShifts = allShifts.filter((s) => !branchShifts.includes(s));
+
+    if (branchShifts.length === 0 && (allShifts.length === 0 || (explicitBranchState && isNoShiftDayItem(explicitBranchState)))) {
+      if (isNoShiftDayItem(explicitBranchState) || (allShifts.length === 0 && isNoShiftDayItem(dayItem))) {
+        const resolvedNs = resolveNonWorkItemForBranch(dayItem, bIdStr, bObj, bName);
+        if (allShifts.length > 0) {
+          out[key] = { ...resolvedNs, isOtherBranchShift: true, otherBranchShifts: otherShifts };
+        } else {
+          out[key] = resolvedNs;
+        }
+        return;
+      }
+      if (allShifts.length === 0) {
+        out[key] = resolveNonWorkItemForBranch(dayItem, bIdStr, bObj, bName);
+        return;
+      }
+    }
+
+    if (branchShifts.length > 0) {
+      const prim = branchShifts[0];
+      const sec = branchShifts[1] || null;
+      const totalHrs = Math.round(branchShifts.reduce((acc, s) => acc + (s.hours !== undefined ? Number(s.hours) : 8), 0) * 10) / 10;
+      const { branchStates: _dropStates, ...cleanBase } = dayItem;
+      out[key] = {
+        ...cleanBase,
+        branchId: bIdStr,
+        branchName: bName || prim.branchName || '',
+        type: 'shift',
+        isOff: false,
+        isNoShift: false,
+        isOtherBranchShift: false,
+        start: prim.start,
+        end: prim.end,
+        hours: prim.hours !== undefined ? prim.hours : totalHrs,
+        totalBranchHours: totalHrs,
+        shifts: branchShifts,
+        hasSecondShift: Boolean(sec),
+        secondShift: sec ? { ...sec } : null,
+        otherBranchShifts: otherShifts,
+        isMultiShiftDay: allShifts.length > 1
+      };
+    } else {
+      const otherNames = otherShifts.map((s) => s.branchName || `فرع ${s.branchId}`).filter(Boolean).join(' و ');
+      const { branchStates: _dropStates, ...cleanBase } = dayItem;
+      out[key] = {
+        ...cleanBase,
+        branchId: bIdStr,
+        branchName: bName,
+        isOtherBranchShift: true,
+        otherBranchShifts: otherShifts,
+        type: 'off',
+        isOff: true,
+        isNoShift: false,
+        start: '',
+        end: '',
+        hours: 0,
+        shifts: [],
+        hasSecondShift: false,
+        secondShift: null,
+        label: `مجدول بـ ${otherNames || 'فرع آخر'} (${otherShifts.map((s) => `${s.start || '—'} إلى ${s.end || '—'}`).join('، ')})`
+      };
+    }
+  });
+  return out;
+}
+
+/**
  * 🌟 محرك تقسيم الجدول الموحد متعدد الفروع إلى جداول فرعية متوافقة لكل فرع على حدة
- * يدعم أي عدد من الفروع (فرعين، 3 فروع، 4 فروع أو أكثر) وورديات متعددة في اليوم الواحد
+ * يدعم أي عدد من الفروع (فرعين، 3 فروع، 4 فروع أو أكثر) وورديات متعددة في اليوم الواحد مع عزل تام لتاريخ التعيين
  */
 export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBranches = [], options = {}) {
   if (!unifiedSchedule || typeof unifiedSchedule !== 'object' || !employee) return [];
@@ -2169,10 +2595,11 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
   if (branchesDetails.length <= 1) {
     const bId = branchesDetails[0]?.branchId || employee.branchId || '';
     const bObj = allBranches.find(b => String(b.id) === String(bId));
+    const singleHire = resolveEffectiveBranchHireDate(employee, branchesDetails[0] || bId);
     return [{
       branchId: bId,
       branchName: bObj ? bObj.name : (employee.branchName || 'الفرع الرئيسي'),
-      schedule: unifiedSchedule
+      schedule: sanitizeRosterSchedulePreHire(unifiedSchedule, singleHire)
     }];
   }
 
@@ -2180,71 +2607,53 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
     const bId = String(bd.branchId).trim();
     const bObj = allBranches.find(b => String(b.id) === bId || (b.branchCode && String(b.branchCode) === bId));
     const bName = bObj ? bObj.name : (bd.branchName || `فرع ${bId}`);
+    const branchHire = resolveEffectiveBranchHireDate(employee, bd);
     const branchSchedule = {};
 
-    Object.entries(unifiedSchedule).forEach(([key, dayItem]) => {
-      if (!dayItem || typeof dayItem !== 'object') {
-        branchSchedule[key] = dayItem;
+    Object.entries(unifiedSchedule).forEach(([key, rawDayItem]) => {
+      if (!rawDayItem || typeof rawDayItem !== 'object') {
+        branchSchedule[key] = rawDayItem;
         return;
       }
-      if (dayItem.isPreHire) {
-        branchSchedule[key] = dayItem;
-        return;
-      }
-      if (isNoShiftDayItem(dayItem)) {
-        branchSchedule[key] = buildNonWorkingDayItem(ROSTER_DAY_TYPES.NO_SHIFT, {
-          ...dayItem,
-          branchId: bId,
-          branchName: bName
-        });
-        return;
-      }
-      if (isOffDayItem(dayItem)) {
+      const isDateKey = /^\d{4}-\d{2}-\d{2}$/.test(key);
+      if (branchHire && isDateKey && key < branchHire) {
         branchSchedule[key] = {
-          ...dayItem,
-          branchId: bId,
-          branchName: bName,
           type: 'off',
           isOff: true,
-          isNoShift: false,
+          isPreHire: true,
+          hireDate: branchHire,
+          branchId: bId,
+          branchName: bName,
           hours: 0,
-          shifts: []
+          start: '',
+          end: '',
+          shifts: [],
+          label: `خارج نطاق التعاقد بالفرع (تاريخ التعيين: ${branchHire})`
         };
         return;
       }
 
-      // استخراج كافة الورديات المجدولة في هذا اليوم عبر كافة الفروع
+      // إزالة أي ختم isPreHire متسرب من فرع آخر قبل معالجة هذا الفرع
+      let dayItem = rawDayItem;
+      if (rawDayItem.isPreHire) {
+        const { isPreHire: _dropPre, disabled: _dropDis, ...cleanRest } = rawDayItem;
+        dayItem = {
+          ...cleanRest,
+          ...(typeof cleanRest.label === 'string' && cleanRest.label.includes('خارج نطاق التعاقد') ? { label: '' } : {})
+        };
+      }
+
+      const explicitBranchState = findBranchStateEntry(dayItem.branchStates, bId, bObj);
       const allShifts = getDayShiftsList(dayItem);
-      if (allShifts.length === 0) {
-        branchSchedule[key] = {
-          ...dayItem,
-          branchId: bId,
-          branchName: bName,
-          type: 'off',
-          isOff: true,
-          isNoShift: false,
-          hours: 0,
-          shifts: []
-        };
-        return;
-      }
-
-      // الورديات التابعة لهذا الفرع تحديداً
       const primaryBId = String(branchesDetails[0]?.branchId || '').trim();
       const branchShifts = allShifts.filter((s) => {
         const sBId = String(s.branchId || '').trim();
-        if (!sBId) {
-          // إذا لم يحدد فرع للوردية لموظف متعدد الفروع، تُنسب للفرع الرئيسي فقط وليس لكافة الفروع
-          return bId === primaryBId;
-        }
+        if (!sBId) return bId === primaryBId;
         return sBId === bId || (bObj && (sBId === String(bObj.id) || sBId === String(bObj.branchCode)));
       });
-
-      // الورديات التابعة لفروع أخرى في نفس اليوم
       const otherShifts = allShifts.filter((s) => !branchShifts.includes(s));
 
       if (branchShifts.length > 0) {
-        // الموظف لديه وردية أو أكثر في هذا الفرع اليوم
         const prim = branchShifts[0];
         const sec = branchShifts[1] || null;
         let branchHoursSum = 0;
@@ -2252,13 +2661,15 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
           branchHoursSum += s.hours !== undefined ? Number(s.hours) : 8;
         });
         branchHoursSum = Math.round(branchHoursSum * 10) / 10;
-
+        const { branchStates: _dropStates, ...cleanBase } = dayItem;
         branchSchedule[key] = {
-          ...dayItem,
+          ...cleanBase,
           branchId: bId,
           branchName: bName,
           type: 'shift',
           isOff: false,
+          isNoShift: false,
+          isOtherBranchShift: false,
           start: prim.start,
           end: prim.end,
           hours: prim.hours,
@@ -2269,17 +2680,26 @@ export function splitUnifiedRosterForBranches(unifiedSchedule, employee, allBran
           otherBranchShifts: otherShifts,
           isMultiShiftDay: allShifts.length > 1
         };
+      } else if (explicitBranchState && isNoShiftDayItem(explicitBranchState)) {
+        const nsItem = resolveNonWorkItemForBranch(dayItem, bId, bObj, bName);
+        branchSchedule[key] = allShifts.length > 0
+          ? { ...nsItem, isOtherBranchShift: true, otherBranchShifts: otherShifts }
+          : nsItem;
+      } else if (allShifts.length === 0) {
+        branchSchedule[key] = resolveNonWorkItemForBranch(dayItem, bId, bObj, bName);
       } else {
         // الموظف مجدول في فرع آخر في هذا اليوم -> راحة في هذا الفرع مع إيضاح موقعه
         const otherNames = otherShifts.map((s) => s.branchName || `فرع ${s.branchId}`).filter(Boolean).join(' و ');
+        const { branchStates: _dropStates, ...cleanBase } = dayItem;
         branchSchedule[key] = {
-          ...dayItem,
+          ...cleanBase,
           branchId: bId,
           branchName: bName,
           isOtherBranchShift: true,
           otherBranchShifts: otherShifts,
           type: 'off',
           isOff: true,
+          isNoShift: false,
           start: '',
           end: '',
           hours: 0,
@@ -2554,6 +2974,380 @@ export function computeRosterStatusStats(employees = [], { selectedBranch = '', 
     secondedAway
   };
 }
+
+/**
+ * Merges a single branch's day payload into a unified multi-branch day entry without
+ * erasing other branches' scheduled shifts on that date.
+ */
+export function mergeBranchDayShiftIntoUnifiedEntry(prevMasterDayEntry, targetBranchId, branchDayPayload, fallbackBranchName = '') {
+  const bIdStr = String(targetBranchId || branchDayPayload?.branchId || '').trim();
+  const isNoShift = isNoShiftDayItem(branchDayPayload);
+  const isNonWork = !branchDayPayload || isOffDayItem(branchDayPayload) || isNoShift;
+  const resolvedBranchName = branchDayPayload?.branchName || fallbackBranchName || '';
+
+  const prevShifts = prevMasterDayEntry ? getDayShiftsList(prevMasterDayEntry) : [];
+  const otherBranchShifts = prevShifts.filter((s) => {
+    const sBId = String(s?.branchId || prevMasterDayEntry?.branchId || '').trim();
+    return Boolean(bIdStr && sBId && sBId !== bIdStr);
+  });
+
+  const targetShifts = isNonWork
+    ? []
+    : getDayShiftsList({ ...branchDayPayload, branchId: bIdStr || branchDayPayload?.branchId }).map((s) => ({
+      ...s,
+      branchId: String(s?.branchId || bIdStr || ''),
+      branchName: s?.branchName || resolvedBranchName
+    }));
+
+  const prevBranchStates = (prevMasterDayEntry?.branchStates && typeof prevMasterDayEntry.branchStates === 'object')
+    ? { ...prevMasterDayEntry.branchStates }
+    : {};
+  if (prevMasterDayEntry && typeof prevMasterDayEntry === 'object' && Object.keys(prevBranchStates).length === 0) {
+    const prevOwnerB = String(prevMasterDayEntry.branchId || '').trim();
+    if (prevOwnerB && prevOwnerB !== bIdStr && (isOffDayItem(prevMasterDayEntry) || isNoShiftDayItem(prevMasterDayEntry))) {
+      const prevT = resolveDayItemType(prevMasterDayEntry);
+      prevBranchStates[prevOwnerB] = {
+        type: prevT,
+        isOff: prevT === ROSTER_DAY_TYPES.OFF,
+        isNoShift: prevT === ROSTER_DAY_TYPES.NO_SHIFT,
+        branchId: prevOwnerB,
+        branchName: prevMasterDayEntry.branchName || '',
+        start: '',
+        end: '',
+        hours: 0
+      };
+    }
+  }
+
+  const nextBranchStates = { ...prevBranchStates };
+  if (bIdStr) {
+    if (isNoShift) {
+      nextBranchStates[bIdStr] = {
+        type: ROSTER_DAY_TYPES.NO_SHIFT,
+        isOff: false,
+        isNoShift: true,
+        branchId: bIdStr,
+        branchName: resolvedBranchName,
+        start: '',
+        end: '',
+        hours: 0,
+        note: branchDayPayload?.note || ''
+      };
+    } else if (isNonWork) {
+      nextBranchStates[bIdStr] = {
+        type: ROSTER_DAY_TYPES.OFF,
+        isOff: true,
+        isNoShift: false,
+        branchId: bIdStr,
+        branchName: resolvedBranchName,
+        start: '',
+        end: '',
+        hours: 0
+      };
+    } else {
+      const targetHrs = Math.round(targetShifts.reduce((acc, s) => acc + (parseFloat(s?.hours) || 0), 0) * 10) / 10;
+      nextBranchStates[bIdStr] = {
+        type: ROSTER_DAY_TYPES.SHIFT,
+        isOff: false,
+        isNoShift: false,
+        branchId: bIdStr,
+        branchName: resolvedBranchName,
+        start: targetShifts[0]?.start || '',
+        end: targetShifts[0]?.end || '',
+        hours: targetHrs
+      };
+    }
+  }
+
+  const mergedShifts = [...otherBranchShifts, ...targetShifts].map((s, idx) => ({
+    ...s,
+    shiftIndex: idx + 1
+  }));
+
+  if (mergedShifts.length > 0) {
+    const totalHours = Math.round(
+      mergedShifts.reduce((sum, s) => sum + (parseFloat(s?.hours) || 0), 0) * 10
+    ) / 10;
+    const primary = mergedShifts[0];
+    return {
+      ...(prevMasterDayEntry && typeof prevMasterDayEntry === 'object' ? prevMasterDayEntry : {}),
+      type: 'shift',
+      isOff: false,
+      isNoShift: false,
+      isPreHire: false,
+      isOtherBranchShift: false,
+      start: primary.start || '',
+      end: primary.end || '',
+      hours: totalHours,
+      branchId: primary.branchId || bIdStr,
+      branchName: primary.branchName || resolvedBranchName,
+      shifts: mergedShifts,
+      hasSecondShift: mergedShifts.length > 1,
+      secondShift: mergedShifts[1] ? { ...mergedShifts[1] } : null,
+      otherBranchShifts: [],
+      otherBranchSecondShift: null,
+      isMultiShiftDay: mergedShifts.length > 1,
+      branchStates: nextBranchStates,
+      editedByAdmin: true,
+      updatedAt: branchDayPayload?.updatedAt || new Date().toISOString()
+    };
+  }
+
+  // Only promote nonWorkType across unified view cleanly while preserving per-branch map
+  const otherStateEntries = Object.entries(nextBranchStates).filter(([k]) => !bIdStr || k !== bIdStr);
+  const anyOtherOff = otherStateEntries.some(([, v]) => isOffDayItem(v));
+  const nonWorkType = (isNoShift && !anyOtherOff) ? ROSTER_DAY_TYPES.NO_SHIFT : ROSTER_DAY_TYPES.OFF;
+  return {
+    ...(branchDayPayload && typeof branchDayPayload === 'object' ? branchDayPayload : {}),
+    type: nonWorkType,
+    isOff: nonWorkType === ROSTER_DAY_TYPES.OFF,
+    isNoShift: nonWorkType === ROSTER_DAY_TYPES.NO_SHIFT,
+    isPreHire: false,
+    isOtherBranchShift: false,
+    start: '',
+    end: '',
+    hours: 0,
+    branchId: bIdStr || branchDayPayload?.branchId || '',
+    branchName: resolvedBranchName,
+    shifts: [],
+    hasSecondShift: false,
+    secondShift: null,
+    otherBranchShifts: [],
+    otherBranchSecondShift: null,
+    isMultiShiftDay: false,
+    branchStates: nextBranchStates
+  };
+}
+
+/**
+ * فحص حالة عزل جداول الفروع وتداخل الأوقات للموظف متعدد الفروع في دورة شهرية محددة.
+ */
+export function inspectMultiBranchRosterIsolation(employee, state, monthKey, cycleDatesOverride = null) {
+  const branchesDetails = Array.isArray(employee?.branchesDetails) ? employee.branchesDetails : [];
+  if (!employee || branchesDetails.length <= 1) {
+    return { isMultiBranch: false, totalBranches: branchesDetails.length, dedicatedCount: branchesDetails.length, items: [], missingBranchIds: [], overlapDates: [], hasIssues: false };
+  }
+
+  const targetM = String(monthKey || '').slice(0, 7);
+  const existingRosters = Array.isArray(state?.rosters) ? state.rosters : [];
+  const allBranches = Array.isArray(state?.branches) ? state.branches : [];
+  const empIdStr = String(employee.id || '').trim();
+  const empCodeStr = String(employee.code || '').trim();
+
+  const items = [];
+  const missingBranchIds = [];
+  const empBranches = branchesDetails.map((bd) => {
+    const bId = String(bd.branchId || bd.id || '').trim();
+    const bObj = allBranches.find((b) => b && (String(b.id) === bId || b.name === bId));
+    return { branchId: bId, branchName: bObj?.name || bd.branchName || `فرع ${bId}` };
+  });
+
+  empBranches.forEach((b) => {
+    const hasDedicated = existingRosters.some((r) => {
+      if (!r || r.isUnifiedMaster || String(r.id || '').includes('unified')) return false;
+      if (r.month && String(r.month).slice(0, 7) !== targetM) return false;
+      const matchesEmp = String(r.employeeId || '') === empIdStr || (empCodeStr && String(r.employeeCode || '') === empCodeStr);
+      if (!matchesEmp) return false;
+      const matchesBranch = String(r.branchId || '') === b.branchId || String(r.id || '').includes(`_b_${b.branchId}`);
+      if (!matchesBranch) return false;
+      return Boolean(r.schedule && typeof r.schedule === 'object' && Object.keys(r.schedule).length > 0);
+    });
+    items.push({ branchId: b.branchId, branchName: b.branchName, hasDedicated });
+    if (!hasDedicated) missingBranchIds.push(b.branchId);
+  });
+
+  let cycleDates = Array.isArray(cycleDatesOverride) ? cycleDatesOverride : null;
+  if (!cycleDates && targetM) {
+    const range = getCycleDateRange(targetM, state?.orgSettings || {});
+    cycleDates = [];
+    if (range?.startDate && range?.endDate) {
+      let curr = new Date(`${range.startDate}T00:00:00`);
+      const end = new Date(`${range.endDate}T00:00:00`);
+      while (curr <= end) {
+        const dtStr = `${curr.getFullYear()}-${String(curr.getMonth() + 1).padStart(2, '0')}-${String(curr.getDate()).padStart(2, '0')}`;
+        cycleDates.push({ dateStr: dtStr, dayName: arabicWeekday(dtStr) });
+        curr.setDate(curr.getDate() + 1);
+      }
+    }
+  }
+
+  const parseM = (t) => {
+    if (!t || !String(t).includes(':')) return null;
+    const [h, m] = String(t).split(':').map(Number);
+    return Number.isNaN(h) ? null : h * 60 + (m || 0);
+  };
+
+  const overlapDates = [];
+  (cycleDates || []).forEach((dObj) => {
+    const dateStr = typeof dObj === 'string' ? dObj : dObj?.dateStr;
+    if (!dateStr) return;
+    const perBShifts = [];
+    empBranches.forEach((b) => {
+      const s = getEmployeeDaySchedule(employee.id, dateStr, state, b.branchId);
+      if (s && s.type !== 'off' && !s.isOff && !s.isNoShift && !s.isOtherBranchShift && s.start && s.end) {
+        const stM = parseM(s.start);
+        let enM = parseM(s.end);
+        if (stM !== null && enM !== null) {
+          if (enM <= stM) enM += 24 * 60;
+          perBShifts.push({ branchName: b.branchName, start: s.start, end: s.end, stM, enM });
+        }
+      }
+    });
+    if (perBShifts.length >= 2) {
+      let hasTimeOverlap = false;
+      for (let i = 0; i < perBShifts.length; i++) {
+        for (let j = i + 1; j < perBShifts.length; j++) {
+          if (Math.max(perBShifts[i].stM, perBShifts[j].stM) < Math.min(perBShifts[i].enM, perBShifts[j].enM)) {
+            hasTimeOverlap = true;
+          }
+        }
+      }
+      if (hasTimeOverlap) {
+        overlapDates.push({
+          dateStr,
+          dayName: (typeof dObj === 'object' ? dObj?.dayName : '') || arabicWeekday(dateStr),
+          summary: perBShifts.map((x) => `${x.branchName} (${x.start}-${x.end})`).join(' × ')
+        });
+      }
+    }
+  });
+
+  return {
+    isMultiBranch: true,
+    totalBranches: empBranches.length,
+    dedicatedCount: empBranches.length - missingBranchIds.length,
+    items,
+    missingBranchIds,
+    overlapDates,
+    hasIssues: missingBranchIds.length > 0 || overlapDates.length > 0
+  };
+}
+
+/**
+ * توليد وبناء وثائق الجداول المستقلة لكل فرع ناقص للموظف متعدد الفروع في دفعة ذرية واحدة.
+ */
+export function buildIsolatedBranchRostersForEmployee({
+  employee,
+  state,
+  monthKey,
+  cycleDates = null,
+  cycleRange = null,
+  nowIso = new Date().toISOString()
+}) {
+  const branchesDetails = Array.isArray(employee?.branchesDetails) ? employee.branchesDetails : [];
+  if (!employee || branchesDetails.length <= 1) {
+    return { createdBranchRosters: [], employeeBranchesSchedules: {} };
+  }
+
+  const targetMonthKey = String(monthKey || cycleRange?.month || '').slice(0, 7);
+  const existingRosters = Array.isArray(state?.rosters) ? state.rosters : [];
+  const allBranches = Array.isArray(state?.branches) ? state.branches : [];
+  const empIdStr = String(employee.id || '').trim();
+  const empCodeStr = String(employee.code || '').trim();
+  const effRange = cycleRange || getCycleDateRange(targetMonthKey, state?.orgSettings || {});
+
+  let effDates = Array.isArray(cycleDates) ? cycleDates.map((d) => (typeof d === 'string' ? d : d?.dateStr)).filter(Boolean) : [];
+  if (effDates.length === 0 && effRange?.startDate && effRange?.endDate) {
+    let curr = new Date(`${effRange.startDate}T00:00:00`);
+    const end = new Date(`${effRange.endDate}T00:00:00`);
+    while (curr <= end) {
+      effDates.push(`${curr.getFullYear()}-${String(curr.getMonth() + 1).padStart(2, '0')}-${String(curr.getDate()).padStart(2, '0')}`);
+      curr.setDate(curr.getDate() + 1);
+    }
+  }
+
+  const matchEmp = (r) => r && (String(r.employeeId || '') === empIdStr || (empCodeStr && String(r.employeeCode || '') === empCodeStr));
+  const masterRoster = existingRosters.find((r) =>
+    matchEmp(r) &&
+    (!r.month || String(r.month).slice(0, 7) === targetMonthKey) &&
+    (r.isUnifiedMaster || String(r.id || '').includes('unified') || !r.branchId)
+  );
+
+  const createdBranchRosters = [];
+  const employeeBranchesSchedules = {};
+
+  branchesDetails.forEach((bd) => {
+    const bId = String(bd.branchId || bd.id || '').trim();
+    if (!bId) return;
+    const bObj = allBranches.find((b) => b && (String(b.id) === bId || b.name === bId));
+    const bName = bObj?.name || bd.branchName || `فرع ${bId}`;
+    const canonicalId = `roster_${employee.id}_${targetMonthKey}_b_${bId}`;
+
+    const existingDedicated = existingRosters.find((r) =>
+      matchEmp(r) &&
+      !r.isUnifiedMaster &&
+      !String(r.id || '').includes('unified') &&
+      (!r.month || String(r.month).slice(0, 7) === targetMonthKey) &&
+      (String(r.id || '') === canonicalId || String(r.branchId || '') === bId)
+    );
+    if (existingDedicated && existingDedicated.schedule && Object.keys(existingDedicated.schedule).length > 0) {
+      return;
+    }
+
+    const resolvedForB = getResolvedEmployeeRoster(employee, bId, state, targetMonthKey);
+    let rawSchedule = resolvedForB?.schedule && Object.keys(resolvedForB.schedule).length > 0
+      ? { ...resolvedForB.schedule }
+      : null;
+    if (!rawSchedule && masterRoster?.schedule) {
+      const splitMatch = splitUnifiedRosterForBranches(masterRoster.schedule, employee, allBranches)
+        .find((bs) => String(bs.branchId) === bId);
+      if (splitMatch?.schedule) rawSchedule = { ...splitMatch.schedule };
+    }
+    if (!rawSchedule) rawSchedule = {};
+
+    const normalizedBranchSched = {};
+    effDates.forEach((dateStr) => {
+      const item = rawSchedule[dateStr];
+      if (!item || item.isOtherBranchShift || isOffDayItem(item)) {
+        normalizedBranchSched[dateStr] = {
+          type: 'off',
+          isOff: true,
+          isNoShift: false,
+          start: '',
+          end: '',
+          hours: 0,
+          branchId: bId,
+          branchName: bName,
+          shifts: []
+        };
+      } else {
+        normalizedBranchSched[dateStr] = item;
+      }
+    });
+    Object.entries(rawSchedule).forEach(([k, v]) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(k) && v && !normalizedBranchSched[k]) {
+        normalizedBranchSched[k] = (v.isOtherBranchShift || isOffDayItem(v))
+          ? { type: 'off', isOff: true, isNoShift: false, start: '', end: '', hours: 0, branchId: bId, branchName: bName, shifts: [] }
+          : v;
+      }
+    });
+
+    const sanitized = sanitizeBranchRosterSchedule(normalizedBranchSched, bId, employee, allBranches);
+    employeeBranchesSchedules[bId] = sanitized;
+    createdBranchRosters.push({
+      id: canonicalId,
+      employeeId: employee.id,
+      employeeCode: employee.code || '',
+      employeeName: employee.name || '',
+      month: targetMonthKey,
+      fromDate: effRange?.startDate || null,
+      toDate: effRange?.endDate || null,
+      status: 'approved',
+      adminApproved: true,
+      branchApproved: true,
+      isMultiBranch: true,
+      isUnifiedMaster: false,
+      branchId: bId,
+      branchName: bName,
+      schedule: sanitized,
+      approvedAt: masterRoster?.approvedAt || nowIso,
+      updatedAt: nowIso
+    });
+  });
+
+  return { createdBranchRosters, employeeBranchesSchedules };
+}
+
 
 
 

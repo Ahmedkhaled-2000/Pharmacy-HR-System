@@ -5,7 +5,7 @@ import { outstockGetOwnerComplaints, outstockUpdateComplaintStatus } from '../..
 export default function OwnerComplaintsModal({ onClose, showToast }) {
   const [complaints, setComplaints] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [filterStatus, setFilterStatus] = useState('pending'); // 'all' | 'pending' | 'resolved'
+  const [filterStatus, setFilterStatus] = useState('pending_owner'); // 'all' | 'pending_owner' | 'resolved'
   const [resolvingId, setResolvingId] = useState(null);
   const [ownerNotes, setOwnerNotes] = useState('');
 
@@ -93,7 +93,7 @@ export default function OwnerComplaintsModal({ onClose, showToast }) {
         <div style={{ padding: '12px 20px', borderBottom: '1px solid #e2e8f0', display: 'flex', gap: '8px', background: '#f8fafc' }}>
           <button
             type="button"
-            onClick={() => setFilterStatus('pending')}
+            onClick={() => setFilterStatus('pending_owner')}
             style={{
               padding: '6px 14px',
               borderRadius: '8px',

@@ -46,6 +46,10 @@ const getApiBaseUrl = () => {
       const customApi = localStorage.getItem('app_custom_cloud_api_url');
       if (customApi && customApi.startsWith('http')) {
         let clean = customApi.replace(/\/+$/, '');
+        if (/169[\.\-]58[\.\-]214[\.\-]20|63[\.\-]183[\.\-]147[\.\-]199|sslip\.io|pharmacore\.site/i.test(clean)) {
+          clean = 'https://pharmasystem.net/api';
+          try { localStorage.setItem('app_custom_cloud_api_url', clean); } catch {}
+        }
         if (window.location?.protocol === 'https:' && clean.startsWith('http:')) {
           clean = clean.replace(/^http:/, 'https:');
         }
@@ -73,8 +77,8 @@ const getApiBaseUrl = () => {
     return envUrl;
   }
 
-  // 4. الرابط السحابي المركزي الموثوق والمشفر عالمياً (HTTPS) للسيرفر المعتمد الجديد
-  return 'https://169-58-214-20.sslip.io/api';
+  // 4. الرابط السحابي المركزي الموثوق والمشفر عالمياً (HTTPS)
+  return 'https://pharmasystem.net/api';
 };
 
 export const API_BASE_URL = getApiBaseUrl();
@@ -98,7 +102,7 @@ export function extractValidSubdomain(hostname) {
     return sub;
   }
 
-  // الدومينات المخصصة القياسية (مثل alamal.pharmacore.site)
+  // الدومينات المخصصة القياسية (مثل alamal.pharmasystem.net)
   if (parts.length >= 3) {
     const sub = parts[0];
     if (['www', 'api', 'admin', 'portal', 'mail'].includes(sub) || /^\d+-\d+-\d+-\d+$/.test(sub)) return '';
@@ -754,8 +758,8 @@ export async function apiFetchSettings(key = null, options = {}) {
   if (val && typeof val === 'object') {
     try {
       const sStr = JSON.stringify(val);
-      if (sStr.includes('http://63.183.147.199/api/attachments') || sStr.includes('http://63-183-147-199.sslip.io/api/attachments')) {
-        val = JSON.parse(sStr.replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io)\/api\/attachments/g, '/api/attachments'));
+      if (sStr.includes('/api/attachments') && (sStr.includes('63.183.147.199') || sStr.includes('63-183-147-199') || sStr.includes('169.58.214.20') || sStr.includes('169-58-214-20') || sStr.includes('pharmacore.site'))) {
+        val = JSON.parse(sStr.replace(/https?:\/\/(?:63\.183\.147\.199|63-183-147-199\.sslip\.io|169\.58\.214\.20|169-58-214-20\.sslip\.io|(?:[a-z0-9-]+\.)?pharmacore\.site)(?::\d+)?\/api\/attachments/gi, '/api/attachments'));
       }
     } catch { }
   }
@@ -819,17 +823,54 @@ export async function apiSubmitRequestDecision(payload, options = {}) {
   });
 }
 
+// ── اعتماد / رفض دفعة طلبات في معاملة ذرية واحدة ──
+export async function apiSubmitBatchRequestDecisions(payload, options = {}) {
+  resetBackendCircuitBreaker();
+  return await request('requests/decide-batch', {
+    method: 'POST',
+    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    timeout: options.timeout || 30000,
+    retries: options.retries !== undefined ? options.retries : 2,
+    noCache: true,
+    isBackground: options.isBackground || false,
+    keepalive: Boolean(options.keepalive)
+  });
+}
+
 // ── حفظ واعتماد الجدول الشهري ذرياً وبسرعة فائقة (< 50ms) مع إعادة مطابقة البصمات والجزاءات ──
 export async function apiSaveRosterAtomic(payload, options = {}) {
   resetBackendCircuitBreaker();
-  return await request('rosters/save', {
+  let originClientId = payload?.originClientId || null;
+  if (!originClientId && typeof window !== 'undefined') {
+    try {
+      const mod = await import('./socketClient.js');
+      originClientId = mod?.CLIENT_SESSION_ID || null;
+    } catch { }
+  }
+  const bodyStr = JSON.stringify({
+    key: payload?.key || getActiveStorageKey(),
+    ...(originClientId ? { originClientId } : {}),
+    ...payload
+  });
+  const byteSize = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(bodyStr).length : bodyStr.length * 2;
+  const allowKeepalive = options.keepalive !== false && byteSize < 60000;
+  const res = await request('rosters/save', {
     method: 'POST',
-    body: JSON.stringify({ key: payload?.key || getActiveStorageKey(), ...payload }),
+    body: bodyStr,
     timeout: options.timeout || 25000,
     retries: options.retries !== undefined ? options.retries : 2,
     noCache: true,
-    isBackground: options.isBackground || false
+    isBackground: options.isBackground || false,
+    keepalive: allowKeepalive
   });
+  if (res?.success && res?.version && typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('hr:server-version-applied', {
+        detail: { version: res.version, updated_at: res.updated_at }
+      }));
+    } catch { }
+  }
+  return res;
 }
 
 // ── تأجيل استحقاق السلفة أو ترحيل الأقساط ذرياً عبر الخادم ──
@@ -1185,6 +1226,14 @@ export async function apiSaveMobilePermissions(permissionsConfig) {
   return await request('settings/mobile-permissions', {
     method: 'POST',
     body: JSON.stringify({ permissions: permissionsConfig }),
+    noCache: true
+  });
+}
+
+export async function apiRevokeMobileTimedGrant({ employeeCode, employeeId, permKey, grantId, actorName }) {
+  return await request('settings/mobile-permissions/revoke-grant', {
+    method: 'POST',
+    body: JSON.stringify({ employeeCode, employeeId, permKey, grantId, actorName }),
     noCache: true
   });
 }

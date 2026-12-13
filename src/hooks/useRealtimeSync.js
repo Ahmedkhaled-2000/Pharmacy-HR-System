@@ -32,6 +32,8 @@ import {
   isIncidentActivelyWaived,
   isShiftActivelyWaived
 } from '../utils/penaltyDecisionHelpers';
+import { isRequestMutationProtected } from '../utils/requestDecisionDispatcher';
+import { mergeIncomingRostersSafely, mergeIncomingEmployeesSafely, isRosterEmployeeProtected } from '../utils/rosterMutationFence';
 import { clearAllRequestsLocal } from '../utils/localDatabase';
 import {
   listenToLiveBroadcasts,
@@ -94,13 +96,22 @@ export function useRealtimeSync(props = {}) {
     }
     if (!parsed || typeof parsed !== 'object') return;
     try {
+      const activeRemoteRosterIds = new Set(
+        (Array.isArray(parsed.rosters) ? parsed.rosters : [])
+          .filter((r) => r && r.id && (r.status === 'approved' || r.adminApproved === true))
+          .map((r) => String(r.id).trim().toLowerCase())
+      );
       const rawPreSnap = localStorage.getItem('app_deleted_ids_snapshot');
       if (rawPreSnap) {
         const snapIds = JSON.parse(rawPreSnap);
         if (Array.isArray(snapIds) && snapIds.length > 0) {
+          const filteredSnap = snapIds.filter((id) => !activeRemoteRosterIds.has(String(id).trim().toLowerCase()));
+          if (filteredSnap.length !== snapIds.length) {
+            localStorage.setItem('app_deleted_ids_snapshot', JSON.stringify(filteredSnap.slice(-25000)));
+          }
           parsed = {
             ...parsed,
-            _deletedIds: Array.from(new Set([...(parsed._deletedIds || []), ...snapIds])).slice(-25000)
+            _deletedIds: Array.from(new Set([...(parsed._deletedIds || []), ...filteredSnap])).slice(-25000)
           };
         }
       }
@@ -337,38 +348,9 @@ export function useRealtimeSync(props = {}) {
           }
         }
 
-        // تأمين أولوية الموظفين المضافين أو المحدثين محلياً حديثاً (خلال آخر 120 ثانية) من ارتداد الكاش السحابي
+        // تأمين أولوية الموظفين المضافين أو المحدثين محلياً حديثاً (خلال آخر 180 ثانية) أو المحميين بحاجز تعديل الجداول من ارتداد الكاش السحابي
         const now = Date.now();
-        const localRecentEmps = (prev.employees || []).filter(e => {
-          if (!e) return false;
-          const eId = String(e.id || '');
-          const eCode = String(e.code || '').trim().toLowerCase();
-          if (allDeletedIds.has(eId) || (eCode && allDeletedIds.has(eCode)) || e._isDeleted || e.isDeleted || e.status === 'deleted') {
-            return false;
-          }
-          const eTime = new Date(e.updatedAt || e.createdAt || 0).getTime();
-          return (now - eTime) < 120000;
-        });
-
-        if (localRecentEmps.length > 0) {
-          const remoteEmpIds = new Set((merged.employees || []).map(e => String(e.id)));
-          const remoteEmpCodes = new Set((merged.employees || []).map(e => String(e.code || '').trim().toLowerCase()).filter(Boolean));
-          const missingEmps = [];
-
-          for (const le of localRecentEmps) {
-            const leId = String(le.id);
-            const leCode = String(le.code || '').trim().toLowerCase();
-            if (allDeletedIds.has(leId) || (leCode && allDeletedIds.has(leCode))) continue;
-            const exists = remoteEmpIds.has(leId) || (leCode && remoteEmpCodes.has(leCode));
-            if (!exists) {
-              missingEmps.push(le);
-            }
-          }
-
-          if (missingEmps.length > 0) {
-            merged.employees = [...(merged.employees || []), ...missingEmps];
-          }
-        }
+        merged.employees = mergeIncomingEmployeesSafely(prev.employees, merged.employees, allDeletedIds);
 
         // 🛡️ حماية الورديات والخصومات والجداول والطلبات المحدثة محلياً حديثاً من ارتداد الكاش مع منع إحياء المحذوفات
         const preserveRecentEntities = (localList, remoteList, idField = 'id') => {
@@ -397,6 +379,11 @@ export function useRealtimeSync(props = {}) {
               res.unshift(loc);
             } else {
               const rem = remoteMap.get(locId);
+              if (isRequestMutationProtected(locId, rem)) {
+                const idx = resIndexMap.get(locId);
+                if (idx !== undefined && idx >= 0) res[idx] = loc;
+                continue;
+              }
               const auth = compareDecisionAuthority(loc, rem);
               let shouldLocalWin = false;
 
@@ -437,7 +424,7 @@ export function useRealtimeSync(props = {}) {
 
         merged.shifts = preserveRecentEntities(prev.shifts, merged.shifts, 'id');
         merged.lateIncidents = preserveRecentEntities(prev.lateIncidents, merged.lateIncidents, 'id');
-        merged.rosters = preserveRecentEntities(prev.rosters, merged.rosters, 'id');
+        merged.rosters = mergeIncomingRostersSafely(prev.rosters, preserveRecentEntities(prev.rosters, merged.rosters, 'id'));
         merged.requests = preserveRecentEntities(prev.requests, merged.requests, 'id');
         merged.leaveRequests = preserveRecentEntities(prev.leaveRequests, merged.leaveRequests, 'id');
         merged.loans = preserveRecentEntities(prev.loans, merged.loans, 'id');
@@ -673,8 +660,11 @@ export function useRealtimeSync(props = {}) {
           const isMatch = (r) => r && (String(r.id) === reqIdStr || (rawIdStr && String(r.id).replace(/^(req_|leave_|swap_|res_|loan_|medreq_|perm_)/, '') === rawIdStr));
           const exists = existingReqs.some(isMatch);
 
-          // تحديث الطلب القائم بحالته الجديدة فورياً مع حماية القرارات الباتة ومقارنة الرتب
+          // تحديث الطلب القائم بحالته الجديدة فورياً مع حماية القرارات الباتة ومقارنة الرتب وحاجز التزامن
           const mergeReqSafely = (prevItem) => {
+            if (isRequestMutationProtected(prevItem?.id || incomingReq.id, incomingReq)) {
+              return prevItem;
+            }
             const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(prevItem.status || '').toLowerCase()) || prevItem.adminApproved === true || prevItem.isCancelled === true || prevItem.waived === true;
             const incIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(incomingReq.status || '').toLowerCase()) || incomingReq.adminApproved === true || incomingReq.isCancelled === true || incomingReq.waived === true;
             if (prevIsTerminal && !incIsTerminal) {
@@ -773,7 +763,7 @@ export function useRealtimeSync(props = {}) {
             case 'employee':
             case 'employees': {
               if (entityId === 'all' || Array.isArray(data)) {
-                return { ...prev, employees: Array.isArray(data) ? [...data] : prev.employees, _lastDeltaSyncAt: nowIso };
+                return { ...prev, employees: Array.isArray(data) ? mergeIncomingEmployeesSafely(prev.employees, data) : prev.employees, _lastDeltaSyncAt: nowIso };
               }
               const list = Array.isArray(prev.employees) ? [...prev.employees] : [];
               const targetId = entityId ? String(entityId) : (data?.id ? String(data.id) : null);
@@ -786,9 +776,15 @@ export function useRealtimeSync(props = {}) {
               }
               const idx = list.findIndex((e) => e && (String(e.id) === targetId || (data?.code && String(e.code) === String(data.code))));
               if (idx >= 0) {
-                list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+                const loc = list[idx];
+                const locTs = new Date(loc?.updatedAt || 0).getTime() || 0;
+                const remTs = new Date(data?.updatedAt || timestamp || 0).getTime() || 0;
+                if (isRosterEmployeeProtected(loc?.id) && locTs > remTs) {
+                  return prev;
+                }
+                list[idx] = { ...loc, ...data, updatedAt: data?.updatedAt || nowIso };
               } else if (data) {
-                list.unshift({ ...data, updatedAt: nowIso });
+                list.unshift({ ...data, updatedAt: data?.updatedAt || nowIso });
               }
               return { ...prev, employees: list, _lastDeltaSyncAt: nowIso };
             }
@@ -826,7 +822,11 @@ export function useRealtimeSync(props = {}) {
             case 'roster':
             case 'rosters': {
               if (entityId === 'all' || Array.isArray(data)) {
-                return { ...prev, rosters: Array.isArray(data) ? [...data] : prev.rosters, _lastDeltaSyncAt: nowIso };
+                return {
+                  ...prev,
+                  rosters: Array.isArray(data) ? mergeIncomingRostersSafely(prev.rosters, data) : prev.rosters,
+                  _lastDeltaSyncAt: nowIso
+                };
               }
               if (Array.isArray(prev.rosters)) {
                 const list = [...prev.rosters];
@@ -836,9 +836,15 @@ export function useRealtimeSync(props = {}) {
                 }
                 const idx = list.findIndex((r) => r && String(r.id) === targetId);
                 if (idx >= 0) {
-                  list[idx] = { ...list[idx], ...data, updatedAt: nowIso };
+                  const loc = list[idx];
+                  const locTs = new Date(loc?.updatedAt || loc?.approvedAt || 0).getTime() || 0;
+                  const remTs = new Date(data?.updatedAt || data?.approvedAt || timestamp || 0).getTime() || 0;
+                  if (isRosterEmployeeProtected(loc?.employeeId) && locTs > remTs) {
+                    return prev;
+                  }
+                  list[idx] = { ...loc, ...data, updatedAt: data?.updatedAt || nowIso };
                 } else if (data) {
-                  list.push({ ...data, updatedAt: nowIso });
+                  list.push({ ...data, updatedAt: data?.updatedAt || nowIso });
                 }
                 return { ...prev, rosters: list, _lastDeltaSyncAt: nowIso };
               } else if (typeof prev.rosters === 'object') {
@@ -910,17 +916,21 @@ export function useRealtimeSync(props = {}) {
               const idx = list.findIndex(isMatch);
               if (idx >= 0) {
                 const prevR = list[idx];
-                const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(prevR.status || '').toLowerCase()) || prevR.adminApproved === true || prevR.isCancelled === true || prevR.waived === true;
-                const incomingIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(updatedReqObj.status || '').toLowerCase()) || updatedReqObj.adminApproved === true || updatedReqObj.isCancelled === true || updatedReqObj.waived === true;
-                if (prevIsTerminal && !incomingIsTerminal) {
-                  list[idx] = { ...list[idx], ...updatedReqObj, status: prevR.status, adminApproved: prevR.adminApproved, updatedAt: nowIso };
-                } else if (prevIsTerminal && incomingIsTerminal) {
-                  const auth = compareDecisionAuthority(prevR, updatedReqObj);
-                  if (auth.winner !== 'local') {
+                if (isRequestMutationProtected(prevR?.id || targetId, updatedReqObj)) {
+                  // طلب قيد المعالجة/التثبيت محلياً — لا نسمح بارتداد حالته
+                } else {
+                  const prevIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(prevR.status || '').toLowerCase()) || prevR.adminApproved === true || prevR.isCancelled === true || prevR.waived === true;
+                  const incomingIsTerminal = PENALTY_TERMINAL_STATUS_SET.has(String(updatedReqObj.status || '').toLowerCase()) || updatedReqObj.adminApproved === true || updatedReqObj.isCancelled === true || updatedReqObj.waived === true;
+                  if (prevIsTerminal && !incomingIsTerminal) {
+                    list[idx] = { ...list[idx], ...updatedReqObj, status: prevR.status, adminApproved: prevR.adminApproved, updatedAt: nowIso };
+                  } else if (prevIsTerminal && incomingIsTerminal) {
+                    const auth = compareDecisionAuthority(prevR, updatedReqObj);
+                    if (auth.winner !== 'local') {
+                      list[idx] = { ...list[idx], ...updatedReqObj, updatedAt: updatedReqObj.updatedAt || nowIso };
+                    }
+                  } else {
                     list[idx] = { ...list[idx], ...updatedReqObj, updatedAt: updatedReqObj.updatedAt || nowIso };
                   }
-                } else {
-                  list[idx] = { ...list[idx], ...updatedReqObj, updatedAt: updatedReqObj.updatedAt || nowIso };
                 }
               } else if (updatedReqObj) {
                 list.unshift({ ...updatedReqObj, updatedAt: nowIso });
@@ -1161,6 +1171,16 @@ export function useRealtimeSync(props = {}) {
     };
     window.addEventListener('hr:entity-highlight', handleHighlightEvent);
 
+    const handleServerVersionApplied = (e) => {
+      const v = Number(e?.detail?.version || 0);
+      if (v > 0 && lastAppliedVersion > 0 && v <= lastAppliedVersion + 2) {
+        lastAppliedVersion = Math.max(lastAppliedVersion, v);
+        lastKnownVersion = Math.max(lastKnownVersion, v);
+        if (e?.detail?.updated_at) lastKnownUpdatedAt = e.detail.updated_at;
+      }
+    };
+    window.addEventListener('hr:server-version-applied', handleServerVersionApplied);
+
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible' || document.hasFocus()) {
         pollFailures = 0; // تصفير الفشل فور تفاعل المستخدم
@@ -1186,6 +1206,7 @@ export function useRealtimeSync(props = {}) {
       if (unsubEntityChanges) unsubEntityChanges();
       if (liveSocket) liveSocket.off('payroll:loans_auto_settled', handleLoansAutoSettled);
       unsubBroadcast();
+      window.removeEventListener('hr:server-version-applied', handleServerVersionApplied);
       window.removeEventListener('hr:entity-highlight', handleHighlightEvent);
       window.removeEventListener('focus', handleFocusOrVisible);
       window.removeEventListener('online', handleFocusOrVisible);

@@ -53,12 +53,21 @@ const REPORT_SECTIONS_META = [
   { key: 'complaintsAndSuppliers', label: 'الشكاوى والموردين' }
 ];
 
+const getCairoTodayDate = () => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+};
+
 export default function OutstockMonitoringTab({ showToast, branches = [], ownerRoutingPhones = [] }) {
-  // فلاتر التقرير المباشر
+  // فلاتر التقرير المباشر بتوقيت القاهرة الدقيق
   const [rangeMode, setRangeMode] = useState('today');
-  const [customFromDate, setCustomFromDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [customToDate, setCustomToDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [customFromDate, setCustomFromDate] = useState(getCairoTodayDate);
+  const [customToDate, setCustomToDate] = useState(getCairoTodayDate);
   const [branchId, setBranchId] = useState('all');
+  const [orderTypeFilter, setOrderTypeFilter] = useState('all'); // 'all' | 'customer' | 'branch'
   const [includedSections, setIncludedSections] = useState({
     financial: true,
     branches: true,
@@ -103,6 +112,7 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
       const params = {
         rangeMode,
         branchId,
+        orderType: orderTypeFilter,
         sections: includedSections
       };
       if (rangeMode === 'custom') {
@@ -124,7 +134,7 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
     } finally {
       setIsLoadingReport(false);
     }
-  }, [rangeMode, customFromDate, customToDate, branchId, includedSections, showToast]);
+  }, [rangeMode, customFromDate, customToDate, branchId, orderTypeFilter, includedSections, showToast]);
 
   const fetchConfigAndHistory = useCallback(async () => {
     try {
@@ -134,6 +144,9 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
       ]);
       if (cfgRes?.success && cfgRes.config) {
         setConfig(cfgRes.config);
+        if (cfgRes.config.includedSections && typeof cfgRes.config.includedSections === 'object') {
+          setIncludedSections((prev) => ({ ...prev, ...cfgRes.config.includedSections }));
+        }
       }
       if (histRes?.success && Array.isArray(histRes.history)) {
         setHistory(histRes.history);
@@ -255,6 +268,7 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
       const payload = {
         rangeMode,
         branchId,
+        orderType: orderTypeFilter,
         includedSections,
         customPhones: targetPhones,
         attachPdf: attachPdfFlag
@@ -280,7 +294,7 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
   const handleDownloadPdf = async () => {
     setIsDownloadingPdf(true);
     try {
-      const params = { rangeMode, branchId, sections: includedSections };
+      const params = { rangeMode, branchId, orderType: orderTypeFilter, sections: includedSections };
       if (rangeMode === 'custom') {
         params.fromDate = customFromDate;
         params.toDate = customToDate;
@@ -485,6 +499,22 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
                 <option value="month_to_date">الشهر حتى تاريخه</option>
               </select>
             </div>
+            <div>
+              <label style={{ fontSize: '11px', fontWeight: '800', color: '#475569', display: 'block', marginBottom: '3px' }}>
+                نطاق الفروع بالجدولة:
+              </label>
+              <select
+                value={config.branchScope || 'all'}
+                onChange={(e) => setConfig((prev) => ({ ...prev, branchScope: e.target.value }))}
+                className="outstock-form-select"
+                style={{ height: '36px', fontSize: '12px', fontWeight: '700' }}
+              >
+                <option value="all">🏢 كافة الفروع ({branches.length})</option>
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {config.frequency === 'weekly' && (
@@ -555,6 +585,39 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
       }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11.5px', fontWeight: '800', color: '#475569' }}>الأقسام المضمنة:</span>
+            {REPORT_SECTIONS_META.map((sec) => {
+              const checked = includedSections[sec.key] !== false;
+              return (
+                <label
+                  key={sec.key}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '4px 10px',
+                    borderRadius: '99px',
+                    border: checked ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                    background: checked ? '#f0fdfa' : '#f8fafc',
+                    color: checked ? '#0f766e' : '#64748b',
+                    fontSize: '11.5px',
+                    fontWeight: 800,
+                    cursor: 'pointer'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => setIncludedSections((prev) => ({ ...prev, [sec.key]: e.target.checked }))}
+                    style={{ accentColor: '#0d9488' }}
+                  />
+                  <span>{sec.label}</span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <Activity size={18} color="#0d9488" />
             <span style={{ fontSize: '14.5px', fontWeight: '900', color: '#0f172a' }}>
               نطاق التقرير المباشر والإرسال الفوري:
@@ -592,6 +655,17 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
               ))}
             </select>
 
+            <select
+              value={orderTypeFilter}
+              onChange={(e) => setOrderTypeFilter(e.target.value)}
+              className="outstock-form-select"
+              style={{ height: '36px', fontSize: '12px', fontWeight: '800', minWidth: '155px' }}
+            >
+              <option value="all">🌐 الكل (عملاء + عجز فرع)</option>
+              <option value="customer">👤 طلبات العملاء فقط</option>
+              <option value="branch">📦 عجز الفروع فقط</option>
+            </select>
+
             <button
               type="button"
               onClick={fetchReport}
@@ -602,6 +676,39 @@ export default function OutstockMonitoringTab({ showToast, branches = [], ownerR
               <RefreshCw size={14} className={isLoadingReport ? 'animate-spin' : ''} />
               <span>تحديث البيانات</span>
             </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11.5px', fontWeight: '800', color: '#475569' }}>الأقسام المضمنة:</span>
+            {REPORT_SECTIONS_META.map((sec) => {
+              const checked = includedSections[sec.key] !== false;
+              return (
+                <label
+                  key={sec.key}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '4px 10px',
+                    borderRadius: '99px',
+                    border: checked ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                    background: checked ? '#f0fdfa' : '#f8fafc',
+                    color: checked ? '#0f766e' : '#64748b',
+                    fontSize: '11.5px',
+                    fontWeight: 800,
+                    cursor: 'pointer'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => setIncludedSections((prev) => ({ ...prev, [sec.key]: e.target.checked }))}
+                    style={{ accentColor: '#0d9488' }}
+                  />
+                  <span>{sec.label}</span>
+                </label>
+              );
+            })}
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>

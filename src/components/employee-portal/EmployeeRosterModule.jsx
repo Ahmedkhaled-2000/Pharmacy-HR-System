@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { notifyAdminOnNewRequest } from '../../utils/gmailService';
 import { shouldRouteDirectToAdmin, isBranchWithoutManager } from '../../utils/jobsHelper';
 import { getEmployeeDaySchedule, getResolvedEmployeeRoster, normalizeSchedule, normalizeDateStr } from '../../utils/rosterEngine';
+import { resolveEffectiveBranchHireDate } from '../../utils/wagePolicyHelper';
 import { getCycleDateRange } from '../../utils/periodEngine';
 import PendingRosterModal from './PendingRosterModal';
 
@@ -737,7 +738,8 @@ export default function EmployeeRosterModule({
               const bName = branchObj ? branchObj.name : `فرع ${bId}`;
               const bRoster = getResolvedEmployeeRoster(emp, bId, selectedMonth, state);
               const bSchedule = bRoster?.schedule || null;
-              const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId, hireDate);
+              const bHireDate = resolveEffectiveBranchHireDate(emp, bd || bId) || hireDate;
+              const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId, bHireDate);
               const bWorkDays = bCalendar.filter((d) => !d.isPreHire && d.daySchedule && !isOffSched(d.daySchedule) && !isNoShiftSched(d.daySchedule)).length;
               const bOffDays = bCalendar.filter((d) => !d.isPreHire && isOffSched(d.daySchedule)).length;
               const bDailyHours = bd.workHoursPerDay || 8;
@@ -797,7 +799,8 @@ export default function EmployeeRosterModule({
           );
 
           const bSchedule = bRoster?.schedule || null;
-          const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId, hireDate);
+          const bHireDate = resolveEffectiveBranchHireDate(emp, bd || bId) || hireDate;
+          const bCalendar = buildMonthCalendar(selectedMonth, bSchedule, bRoster?.fromDate || fromDate, bRoster?.toDate || toDate, emp?.id, state, bId, bHireDate);
           const bWorkDays = bCalendar.filter(d => !d.isPreHire && d.daySchedule && !isOffSched(d.daySchedule) && !isNoShiftSched(d.daySchedule)).length;
           const bOffDays = bCalendar.filter(d => !d.isPreHire && isOffSched(d.daySchedule)).length;
 

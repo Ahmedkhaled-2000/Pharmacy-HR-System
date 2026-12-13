@@ -20,7 +20,8 @@ const AttendanceTimelineRow = memo(function AttendanceTimelineRow({
   onDeletePunch,
   onApproveAndCalculateShift,
   onQuickApproveOvertime,
-  onQuickRejectOvertime
+  onQuickRejectOvertime,
+  onReassignOperationalDate = null
 }) {
   if (!item) return null;
 
@@ -250,8 +251,15 @@ const AttendanceTimelineRow = memo(function AttendanceTimelineRow({
     punchMethod,
     branchDisplayName,
     isManualPunch,
+    sameDaySiblingMeta = null,
+    otherBranchCoverageHints = [],
+    operationalShiftDateBadge = null,
     detailsPayload
   } = rowVM;
+
+  const shiftInHour = Number(String(p.timeIn || p.checkIn || p.inTime || '0').split(':')[0]);
+  const isAlreadyShiftedForward = Boolean(p.actualPunchDate && String(p.actualPunchDate).slice(0, 10) < dateStr);
+  const canShiftForward = Boolean(!p.isLiveActive && !p.isStaleUnclosed && p.timeOut && p.timeOut !== '—' && Number.isFinite(shiftInHour) && shiftInHour >= 17 && !isAlreadyShiftedForward);
 
   return (
     <tr
@@ -297,6 +305,58 @@ const AttendanceTimelineRow = memo(function AttendanceTimelineRow({
         {(p.isScheduledOffDay || p.isWorkOnOffDay) && (
           <span style={{ display: 'block', marginTop: '2px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fca5a5', padding: '1px 6px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 800 }}>
             ⚡ عمل في يوم راحة مجدول
+          </span>
+        )}
+        {sameDaySiblingMeta && sameDaySiblingMeta.order >= 2 && (
+          <span
+            style={{
+              display: 'block',
+              marginTop: '2px',
+              background: sameDaySiblingMeta.gapHours !== null && sameDaySiblingMeta.gapHours < 3 ? '#fffbeb' : '#f0f9ff',
+              color: sameDaySiblingMeta.gapHours !== null && sameDaySiblingMeta.gapHours < 3 ? '#b45309' : '#0369a1',
+              border: `1px solid ${sameDaySiblingMeta.gapHours !== null && sameDaySiblingMeta.gapHours < 3 ? '#fde68a' : '#bae6fd'}`,
+              padding: '2px 6px',
+              borderRadius: '4px',
+              fontSize: '10px',
+              fontWeight: 800
+            }}
+            title={`الوردية السابقة بنفس اليوم والفرع: ${sameDaySiblingMeta.prevTimeIn} ← ${sameDaySiblingMeta.prevTimeOut}`}
+          >
+            📌 وردية #{sameDaySiblingMeta.order} في نفس اليوم{sameDaySiblingMeta.gapHours !== null ? ` (فارق ${sameDaySiblingMeta.gapHours} س عن ${sameDaySiblingMeta.prevTimeIn}←${sameDaySiblingMeta.prevTimeOut})` : ''}
+          </span>
+        )}
+        {operationalShiftDateBadge && (
+          <span
+            style={{
+              display: 'block',
+              marginTop: '2px',
+              background: '#ecfeff',
+              color: '#0e7490',
+              border: '1px solid #a5f3fc',
+              padding: '1px 6px',
+              borderRadius: '4px',
+              fontSize: '10px',
+              fontWeight: 800
+            }}
+          >
+            🔁 {operationalShiftDateBadge.autoReconciled ? 'مُرحّلة تلقائياً' : 'مُرحّلة تشغيلياً'} (بصمت {operationalShiftDateBadge.actualPunchDate})
+          </span>
+        )}
+        {otherBranchCoverageHints.length > 0 && (
+          <span
+            style={{
+              display: 'block',
+              marginTop: '2px',
+              background: '#f8fafc',
+              color: '#475569',
+              border: '1px solid #cbd5e1',
+              padding: '1px 6px',
+              borderRadius: '4px',
+              fontSize: '10px',
+              fontWeight: 700
+            }}
+          >
+            🏢 تغطية أخرى بنفس اليوم: {otherBranchCoverageHints.map((h) => `${h.branchName} (${h.timeIn}→${h.timeOut})`).join(' · ')}
           </span>
         )}
         {isSecondmentPunch && (
@@ -452,6 +512,27 @@ const AttendanceTimelineRow = memo(function AttendanceTimelineRow({
               >
                 ⏹ إنهاء
               </button>
+              {typeof onReassignOperationalDate === 'function' && (canShiftForward || isAlreadyShiftedForward) && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '3px 7px',
+                    fontSize: '11px',
+                    color: isAlreadyShiftedForward ? '#0e7490' : '#b45309',
+                    border: `1px solid ${isAlreadyShiftedForward ? '#a5f3fc' : '#fde68a'}`,
+                    background: isAlreadyShiftedForward ? '#ecfeff' : '#fffbeb',
+                    borderRadius: '6px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title={isAlreadyShiftedForward ? 'إرجاع التاريخ التشغيلي إلى تاريخ البصمة الأصلي (-1 يوم)' : 'ترحيل التاريخ التشغيلي للوردية الليلية لليوم التالي (+1 يوم)'}
+                  onClick={() => onReassignOperationalDate(p, isAlreadyShiftedForward ? -1 : 1)}
+                >
+                  {isAlreadyShiftedForward ? '↩ الأصل' : '📅 +1 يوم'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -486,6 +567,27 @@ const AttendanceTimelineRow = memo(function AttendanceTimelineRow({
               >
                 ⏹ إغلاق
               </button>
+              {typeof onReassignOperationalDate === 'function' && (canShiftForward || isAlreadyShiftedForward) && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '3px 7px',
+                    fontSize: '11px',
+                    color: isAlreadyShiftedForward ? '#0e7490' : '#b45309',
+                    border: `1px solid ${isAlreadyShiftedForward ? '#a5f3fc' : '#fde68a'}`,
+                    background: isAlreadyShiftedForward ? '#ecfeff' : '#fffbeb',
+                    borderRadius: '6px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title={isAlreadyShiftedForward ? 'إرجاع التاريخ التشغيلي إلى تاريخ البصمة الأصلي (-1 يوم)' : 'ترحيل التاريخ التشغيلي للوردية الليلية لليوم التالي (+1 يوم)'}
+                  onClick={() => onReassignOperationalDate(p, isAlreadyShiftedForward ? -1 : 1)}
+                >
+                  {isAlreadyShiftedForward ? '↩ الأصل' : '📅 +1 يوم'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -539,6 +641,27 @@ const AttendanceTimelineRow = memo(function AttendanceTimelineRow({
                     ❌ رفض الإضافي
                   </button>
                 </>
+              )}
+              {typeof onReassignOperationalDate === 'function' && (canShiftForward || isAlreadyShiftedForward) && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '3px 7px',
+                    fontSize: '11px',
+                    color: isAlreadyShiftedForward ? '#0e7490' : '#b45309',
+                    border: `1px solid ${isAlreadyShiftedForward ? '#a5f3fc' : '#fde68a'}`,
+                    background: isAlreadyShiftedForward ? '#ecfeff' : '#fffbeb',
+                    borderRadius: '6px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title={isAlreadyShiftedForward ? 'إرجاع التاريخ التشغيلي إلى تاريخ البصمة الأصلي (-1 يوم)' : 'ترحيل التاريخ التشغيلي للوردية الليلية لليوم التالي (+1 يوم)'}
+                  onClick={() => onReassignOperationalDate(p, isAlreadyShiftedForward ? -1 : 1)}
+                >
+                  {isAlreadyShiftedForward ? '↩ الأصل' : '📅 +1 يوم'}
+                </button>
               )}
               <button
                 type="button"

@@ -26,6 +26,8 @@ import {
 } from 'lucide-react';
 import { getEmpDisplayName, getEmpWhatsAppPhone } from '../../utils/formatters';
 import { getResolvedWhatsAppServerUrl } from '../../utils/systemUrlHelper';
+import WhatsAppPairingBox from '../whatsapp/WhatsAppPairingBox';
+import { requestSessionPairingCode, isWhatsAppPendingPairingStatus } from '../../utils/whatsappPairingClient';
 
 // Ready-made Branch Directives Templates
 const BRANCH_DIRECTIVE_TEMPLATES = [
@@ -136,8 +138,9 @@ export default function BranchWhatsAppModule({
   const [attachedFile, setAttachedFile] = useState(null); // { name, size, type, dataUrl, base64 }
   const [isSending, setIsSending] = useState(false);
   const [sendProgress, setSendProgress] = useState({ current: 0, total: 0, text: '' });
-  const [waServerStatus, setWaServerStatus] = useState('checking'); // 'CONNECTED' | 'DISCONNECTED' | 'QR_READY' | 'CONNECTING' | 'checking'
+  const [waServerStatus, setWaServerStatus] = useState('checking'); // 'CONNECTED' | 'DISCONNECTED' | 'QR_READY' | 'PAIRING_CODE_READY' | 'CONNECTING' | 'checking'
   const [waLiveQr, setWaLiveQr] = useState('');
+  const [waPairingInfo, setWaPairingInfo] = useState({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
   const [waConnectedPhone, setWaConnectedPhone] = useState('');
   const [waDeviceName, setWaDeviceName] = useState('');
   const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
@@ -224,6 +227,12 @@ export default function BranchWhatsAppModule({
         setWaConnectedPhone(data.phone || '');
         setWaDeviceName(data.deviceName || '');
         setWaLiveQr(data.qrCodeDataUrl || '');
+        setWaPairingInfo({
+          pairingCode: data.pairingCode || '',
+          pairingCodeFormatted: data.pairingCodeFormatted || '',
+          pairingPhone: data.pairingPhone || '',
+          pairingExpiresAt: data.pairingExpiresAt || null
+        });
 
         if (!silent && newStatus === 'CONNECTED' && data.phone) {
           showToast?.(`🟢 واتساب الفرع مقترن بنجاح (+${data.phone})`);
@@ -231,10 +240,12 @@ export default function BranchWhatsAppModule({
       } else {
         setWaServerStatus('DISCONNECTED');
         setWaLiveQr('');
+        setWaPairingInfo({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
       }
     } catch {
       setWaServerStatus('DISCONNECTED');
       setWaLiveQr('');
+      setWaPairingInfo({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
     } finally {
       if (!silent) setIsRefreshingStatus(false);
     }
@@ -244,15 +255,35 @@ export default function BranchWhatsAppModule({
     fetchBranchWaStatus(false);
   }, [fetchBranchWaStatus]);
 
-  // فحص دوري ذكي: كل ثانيتين ونصف عند انتظار مسح الـ QR أو فتح النافذة، وكل 15 ثانية عند الاستقرار
+  // فحص دوري ذكي: كل ثانيتين ونصف عند انتظار الاقتران أو فتح النافذة، وكل 15 ثانية عند الاستقرار
   useEffect(() => {
-    const isWaitingQr = waServerStatus === 'QR_READY' || waServerStatus === 'CONNECTING' || showQrModal;
+    const isWaitingQr = isWhatsAppPendingPairingStatus(waServerStatus) || waServerStatus === 'CONNECTING' || showQrModal;
     const intervalMs = isWaitingQr ? 2500 : 15000;
     const timer = setInterval(() => {
       fetchBranchWaStatus(true);
     }, intervalMs);
     return () => clearInterval(timer);
   }, [fetchBranchWaStatus, waServerStatus, showQrModal]);
+
+  const handleRequestBranchPhonePairing = useCallback(async (phone) => {
+    const serverUrl = getResolvedWhatsAppServerUrl(state?.orgSettings);
+    const res = await requestSessionPairingCode({
+      serverUrl,
+      sessionId: branchSessionId,
+      phone
+    });
+    if (res?.success) {
+      setWaServerStatus(res.status || 'PAIRING_CODE_READY');
+      setWaLiveQr('');
+      setWaPairingInfo({
+        pairingCode: res.pairingCode || '',
+        pairingCodeFormatted: res.pairingCodeFormatted || '',
+        pairingPhone: res.pairingPhone || '',
+        pairingExpiresAt: res.pairingExpiresAt || null
+      });
+    }
+    return res;
+  }, [state?.orgSettings, branchSessionId]);
 
   // ── 2. إجراءات الخادم الخاصة بجلسة هذا الفرع ──────────────────────────────────
   // تصفير الجلسة وتوليد رمز QR جديد فوري
@@ -273,6 +304,7 @@ export default function BranchWhatsAppModule({
       });
       if (res.ok) {
         setWaLiveQr('');
+        setWaPairingInfo({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
         setWaServerStatus('CONNECTING');
         setTimeout(() => fetchBranchWaStatus(false), 1200);
       } else {
@@ -306,6 +338,7 @@ export default function BranchWhatsAppModule({
         setWaServerStatus('DISCONNECTED');
         setWaConnectedPhone('');
         setWaLiveQr('');
+        setWaPairingInfo({ pairingCode: '', pairingCodeFormatted: '', pairingPhone: '', pairingExpiresAt: null });
         setTimeout(() => fetchBranchWaStatus(false), 1000);
       } else {
         showToast?.('تعذر فك الارتباط');
@@ -643,7 +676,7 @@ export default function BranchWhatsAppModule({
               }} />
               <span>واتساب الفرع مقترن {waConnectedPhone ? `(+${waConnectedPhone})` : '🟢'}</span>
             </div>
-          ) : waServerStatus === 'QR_READY' ? (
+          ) : isWhatsAppPendingPairingStatus(waServerStatus) ? (
             <button
               type="button"
               onClick={() => setShowQrModal(true)}
@@ -668,7 +701,7 @@ export default function BranchWhatsAppModule({
                 background: '#f59e0b',
                 boxShadow: '0 0 8px #f59e0b'
               }} />
-              <span>بانتظار مسح رمز QR الفرع 📱</span>
+              <span>{waServerStatus === 'PAIRING_CODE_READY' ? 'بانتظار إدخال رمز الأمان 🔑' : 'بانتظار اقتران الفرع 📱'}</span>
             </button>
           ) : waServerStatus === 'CONNECTING' ? (
             <div style={{
@@ -739,7 +772,7 @@ export default function BranchWhatsAppModule({
               type="button"
               onClick={() => {
                 setShowQrModal(true);
-                if (waServerStatus !== 'QR_READY') fetchBranchWaStatus(false);
+                if (!isWhatsAppPendingPairingStatus(waServerStatus)) fetchBranchWaStatus(false);
               }}
               style={{
                 padding: '6px 12px',
@@ -756,7 +789,7 @@ export default function BranchWhatsAppModule({
               }}
             >
               <QrCode size={13} />
-              <span>رمز الـ QR</span>
+              <span>ربط الهاتف (QR / رقم)</span>
             </button>
           )}
 
@@ -995,120 +1028,61 @@ export default function BranchWhatsAppModule({
             </button>
           </div>
         </div>
-      ) : waServerStatus === 'QR_READY' && waLiveQr ? (
-        <div style={{
-          background: 'linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%)',
-          border: '2px dashed #f59e0b',
-          borderRadius: '16px',
-          padding: '20px',
-          marginBottom: '20px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: '28px',
-          flexWrap: 'wrap',
-          boxShadow: '0 4px 16px rgba(245, 158, 11, 0.12)'
-        }}>
-          {/* QR Code Container */}
-          <div style={{
-            background: '#ffffff',
-            padding: '14px',
-            borderRadius: '16px',
-            boxShadow: '0 6px 18px rgba(0,0,0,0.1)',
-            border: '1.5px solid #fde68a',
-            textAlign: 'center'
-          }}>
-            <img
-              src={waLiveQr}
-              alt="WhatsApp QR Code"
-              style={{ width: '220px', height: '220px', display: 'block', borderRadius: '8px' }}
-            />
-            <div style={{ marginTop: '8px', fontSize: '11.5px', fontWeight: 800, color: '#92400e' }}>
-              📱 امسح الرمز من واتساب الفرع
-            </div>
-          </div>
-
-          {/* Instructions & Controls */}
-          <div style={{ maxWidth: '440px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-              <span style={{ fontSize: '22px' }}>📲</span>
-              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 900, color: '#92400e' }}>
-                ربط واتساب فرع {branchName} (جلسة مستقلة):
-              </h3>
-            </div>
-            <p style={{ margin: '0 0 10px', fontSize: '12.5px', color: '#b45309', lineHeight: 1.6 }}>
-              لكل فرع جلسة واتساب مستقلة تماماً لا تتداخل مع الإدارة أو الفروع الأخرى. امسح هذا الرمز لربط هاتف الفرع لإرسال التوجيهات آلياً:
-            </p>
-            <ol style={{ margin: 0, paddingRight: '20px', fontSize: '12px', color: '#78350f', lineHeight: 1.8 }}>
-              <li>افتح تطبيق <strong>WhatsApp</strong> على هاتف الصيدلية أو هاتف المدير.</li>
-              <li>اضغط على <strong>القائمة (⋮)</strong> أو الإعدادات ➔ <strong>الأجهزة المرتبطة (Linked Devices)</strong>.</li>
-              <li>اضغط على <strong>ربط جهاز (Link a Device)</strong>.</li>
-              <li>وجّه كاميرا الهاتف نحو مربع الـ QR المقابل ليتم الاقتران فورياً.</li>
-            </ol>
-
-            <div style={{ display: 'flex', gap: '10px', marginTop: '16px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                onClick={handleForceResetSession}
-                disabled={isResettingSession}
-                style={{
-                  padding: '7px 14px',
-                  borderRadius: '8px',
-                  border: '1px solid #d97706',
-                  background: '#ffffff',
-                  color: '#b45309',
-                  fontSize: '12px',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <RefreshCw size={13} className={isResettingSession ? 'animate-spin' : ''} />
-                <span>تحديث رمز الـ QR</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowQrModal(true)}
-                style={{
-                  padding: '7px 14px',
-                  borderRadius: '8px',
-                  border: 'none',
-                  background: '#f59e0b',
-                  color: '#ffffff',
-                  fontSize: '12px',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <Maximize2 size={13} />
-                <span>تكبير الرمز في نافذة منبثقة</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => fetchBranchWaStatus(false)}
-                disabled={isRefreshingStatus}
-                style={{
-                  padding: '7px 12px',
-                  borderRadius: '8px',
-                  border: '1px solid #fde68a',
-                  background: 'rgba(255,255,255,0.7)',
-                  color: '#78350f',
-                  fontSize: '12px',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
-              >
-                ⚡ فحص الاتصال
-              </button>
-            </div>
-            <div style={{ marginTop: '8px', fontSize: '11px', color: '#b45309' }}>
-              ⏳ يتجدد الرمز تلقائياً عند انتهاء صلاحيته لضمان الأمان.
-            </div>
+      ) : ((waServerStatus === 'QR_READY' && waLiveQr) || waServerStatus === 'PAIRING_CODE_READY' || Boolean(waPairingInfo?.pairingCode)) ? (
+        <div style={{ marginBottom: '20px' }}>
+          <WhatsAppPairingBox
+            status={waServerStatus}
+            qrCodeDataUrl={waLiveQr}
+            pairingCode={waPairingInfo.pairingCode}
+            pairingCodeFormatted={waPairingInfo.pairingCodeFormatted}
+            pairingPhone={waPairingInfo.pairingPhone}
+            pairingExpiresAt={waPairingInfo.pairingExpiresAt}
+            onRequestPairingCode={handleRequestBranchPhonePairing}
+            onRefreshQr={handleForceResetSession}
+            isActionLoading={isResettingSession}
+            title={`ربط واتساب فرع ${branchName} (جلسة مستقلة)`}
+            subtitle="لكل فرع جلسة واتساب مستقلة تماماً لا تتداخل مع الإدارة أو الفروع الأخرى."
+            theme="amber"
+            showToast={showToast}
+          />
+          <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', marginTop: '-10px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setShowQrModal(true)}
+              style={{
+                padding: '7px 14px',
+                borderRadius: '8px',
+                border: 'none',
+                background: '#f59e0b',
+                color: '#ffffff',
+                fontSize: '12px',
+                fontWeight: 800,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px'
+              }}
+            >
+              <Maximize2 size={13} />
+              <span>فتح في نافذة منبثقة</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => fetchBranchWaStatus(false)}
+              disabled={isRefreshingStatus}
+              style={{
+                padding: '7px 12px',
+                borderRadius: '8px',
+                border: '1px solid #fde68a',
+                background: '#fffbeb',
+                color: '#78350f',
+                fontSize: '12px',
+                fontWeight: 700,
+                cursor: 'pointer'
+              }}
+            >
+              ⚡ فحص الاتصال
+            </button>
           </div>
         </div>
       ) : waServerStatus === 'CONNECTING' ? (
@@ -1691,77 +1665,32 @@ export default function BranchWhatsAppModule({
             <h3 style={{ margin: '0 0 6px', fontSize: '18px', fontWeight: 900, color: '#0f172a' }}>
               ربط واتساب فرع: {branchName}
             </h3>
-            <p style={{ margin: '0 0 16px', fontSize: '12.5px', color: '#64748b' }}>
-              جلسة مستقلة تماماً ({branchSessionId}) • امسح الرمز للاقتران الفوري
+            <p style={{ margin: '0 0 14px', fontSize: '12.5px', color: '#64748b' }}>
+              جلسة مستقلة تماماً ({branchSessionId}) • اختر مسح QR أو الربط برقم الهاتف
             </p>
 
-            {/* QR Image Box */}
-            <div style={{
-              background: '#f8fafc',
-              border: '2px dashed #cbd5e1',
-              borderRadius: '16px',
-              padding: '16px',
-              display: 'inline-block',
-              margin: '0 auto 16px',
-              minWidth: '240px',
-              minHeight: '240px'
-            }}>
-              {waLiveQr ? (
-                <img
-                  src={waLiveQr}
-                  alt="WhatsApp Branch QR Code"
-                  style={{ width: '240px', height: '240px', display: 'block', borderRadius: '8px' }}
-                />
-              ) : (
-                <div style={{ width: '240px', height: '240px', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '10px', color: '#64748b' }}>
-                  <RefreshCw size={28} className="animate-spin" />
-                  <span style={{ fontSize: '13px', fontWeight: 700 }}>جاري جلب رمز الـ QR...</span>
-                </div>
-              )}
-            </div>
+            <WhatsAppPairingBox
+              status={waServerStatus}
+              qrCodeDataUrl={waLiveQr}
+              pairingCode={waPairingInfo.pairingCode}
+              pairingCodeFormatted={waPairingInfo.pairingCodeFormatted}
+              pairingPhone={waPairingInfo.pairingPhone}
+              pairingExpiresAt={waPairingInfo.pairingExpiresAt}
+              onRequestPairingCode={handleRequestBranchPhonePairing}
+              onRefreshQr={handleForceResetSession}
+              isActionLoading={isResettingSession}
+              title={`ربط واتساب فرع: ${branchName}`}
+              theme="amber"
+              compact
+              showToast={showToast}
+            />
 
-            {/* Steps Guide */}
-            <div style={{ background: '#f8fafc', borderRadius: '12px', padding: '12px 14px', textAlign: 'right', marginBottom: '18px', border: '1px solid #e2e8f0' }}>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a', marginBottom: '4px' }}>
-                📋 خطوات الربط بالهاتف:
-              </div>
-              <div style={{ fontSize: '11.5px', color: '#475569', lineHeight: 1.7 }}>
-                1. افتح <strong>واتساب</strong> على هاتف الفرع.<br />
-                2. اضغط <strong>الأجهزة المرتبطة (Linked Devices)</strong>.<br />
-                3. اختر <strong>ربط جهاز</strong> ووجّه الكاميرا نحو الرمز أعلاه.
-              </div>
-            </div>
-
-            {/* Action Buttons */}
-            <div style={{ display: 'flex', gap: '10px', justifyContent: 'center' }}>
-              <button
-                type="button"
-                onClick={handleForceResetSession}
-                disabled={isResettingSession}
-                style={{
-                  flex: 1,
-                  padding: '9px 14px',
-                  borderRadius: '10px',
-                  border: '1px solid #0d9488',
-                  background: '#f0fdfa',
-                  color: '#0f766e',
-                  fontSize: '12.5px',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px'
-                }}
-              >
-                <RefreshCw size={14} className={isResettingSession ? 'animate-spin' : ''} />
-                <span>تحديث الرمز الآن</span>
-              </button>
+            <div style={{ display: 'flex', justifyContent: 'center', marginTop: '14px' }}>
               <button
                 type="button"
                 onClick={() => setShowQrModal(false)}
                 style={{
-                  padding: '9px 18px',
+                  padding: '9px 22px',
                   borderRadius: '10px',
                   border: '1px solid #cbd5e1',
                   background: '#ffffff',

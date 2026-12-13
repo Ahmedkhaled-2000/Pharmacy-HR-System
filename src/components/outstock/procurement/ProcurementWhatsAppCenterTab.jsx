@@ -25,6 +25,8 @@ import {
   BarChart3
 } from 'lucide-react';
 import { getResolvedWhatsAppServerUrl } from '../../../utils/systemUrlHelper';
+import WhatsAppPairingBox from '../../whatsapp/WhatsAppPairingBox';
+import { requestSessionPairingCode, isWhatsAppPendingPairingStatus } from '../../../utils/whatsappPairingClient';
 import { outstockGetBranches, outstockGetProcurementAggregated, outstockGetWhatsappTemplates } from '../../../utils/outstockApiClient';
 import { renderOutstockClientTemplate, setCachedOutstockTemplates } from '../../../utils/outstockWhatsappTemplates';
 import ProcurementReportsDispatchPanel from './ProcurementReportsDispatchPanel';
@@ -46,10 +48,14 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
   const [activeSubTab, setActiveSubTab] = useState('reports_to_manager'); // 'branches' | 'reports_to_manager' | 'team_numbers'
   // حالة خادم الواتساب
   const [waState, setWaState] = useState({
-    status: 'CHECKING', // 'CHECKING' | 'CONNECTED' | 'QR_READY' | 'DISCONNECTED'
+    status: 'CHECKING', // 'CHECKING' | 'CONNECTED' | 'QR_READY' | 'PAIRING_CODE_READY' | 'DISCONNECTED'
     phone: '',
     deviceName: '',
     qrCodeDataUrl: '',
+    pairingCode: '',
+    pairingCodeFormatted: '',
+    pairingPhone: '',
+    pairingExpiresAt: null,
     sentCount: 0,
     lastError: null
   });
@@ -115,6 +121,10 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
         phone: data.phone || '',
         deviceName: data.deviceName || '',
         qrCodeDataUrl: data.qrCodeDataUrl || '',
+        pairingCode: data.pairingCode || '',
+        pairingCodeFormatted: data.pairingCodeFormatted || '',
+        pairingPhone: data.pairingPhone || '',
+        pairingExpiresAt: data.pairingExpiresAt || null,
         sentCount: data.sentCount || 0,
         lastError: data.lastError || null
       });
@@ -133,10 +143,30 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
     fetchWhatsAppStatus();
     const interval = setInterval(() => {
       fetchWhatsAppStatus(true);
-    }, waState.status === 'QR_READY' ? 4000 : 25000);
+    }, isWhatsAppPendingPairingStatus(waState.status) ? 4000 : 25000);
 
     return () => clearInterval(interval);
   }, [fetchWhatsAppStatus, waState.status]);
+
+  const handleRequestProcurementPhonePairing = useCallback(async (phone) => {
+    const res = await requestSessionPairingCode({
+      serverUrl: waServerUrl,
+      sessionId: procurementSessionId,
+      phone
+    });
+    if (res?.success) {
+      setWaState((prev) => ({
+        ...prev,
+        status: res.status || 'PAIRING_CODE_READY',
+        qrCodeDataUrl: '',
+        pairingCode: res.pairingCode || '',
+        pairingCodeFormatted: res.pairingCodeFormatted || '',
+        pairingPhone: res.pairingPhone || '',
+        pairingExpiresAt: res.pairingExpiresAt || null
+      }));
+    }
+    return res;
+  }, [waServerUrl]);
 
   // ── 2. جلب فروع الصيدليات ──────────────────────────────────────────────────
   const fetchBranches = useCallback(async () => {
@@ -465,11 +495,11 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
             width: '46px',
             height: '46px',
             borderRadius: '12px',
-            background: waState.status === 'CONNECTED' ? '#dcfce7' : waState.status === 'QR_READY' ? '#fef3c7' : '#fee2e2',
+            background: waState.status === 'CONNECTED' ? '#dcfce7' : isWhatsAppPendingPairingStatus(waState.status) ? '#fef3c7' : '#fee2e2',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            color: waState.status === 'CONNECTED' ? '#15803d' : waState.status === 'QR_READY' ? '#b45309' : '#dc2626'
+            color: waState.status === 'CONNECTED' ? '#15803d' : isWhatsAppPendingPairingStatus(waState.status) ? '#b45309' : '#dc2626'
           }}>
             <MessageSquare size={24} />
           </div>
@@ -484,11 +514,17 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
                 borderRadius: '12px',
                 fontSize: '11px',
                 fontWeight: '800',
-                background: waState.status === 'CONNECTED' ? '#ecfdf5' : waState.status === 'QR_READY' ? '#fffbeb' : '#fef2f2',
-                color: waState.status === 'CONNECTED' ? '#065f46' : waState.status === 'QR_READY' ? '#92400e' : '#991b1b',
-                border: `1px solid ${waState.status === 'CONNECTED' ? '#a7f3d0' : waState.status === 'QR_READY' ? '#fde68a' : '#fecaca'}`
+                background: waState.status === 'CONNECTED' ? '#ecfdf5' : isWhatsAppPendingPairingStatus(waState.status) ? '#fffbeb' : '#fef2f2',
+                color: waState.status === 'CONNECTED' ? '#065f46' : isWhatsAppPendingPairingStatus(waState.status) ? '#92400e' : '#991b1b',
+                border: `1px solid ${waState.status === 'CONNECTED' ? '#a7f3d0' : isWhatsAppPendingPairingStatus(waState.status) ? '#fde68a' : '#fecaca'}`
               }}>
-                {waState.status === 'CONNECTED' ? '● متصل ومقترن بالهاتف' : waState.status === 'QR_READY' ? '⏳ بانتظار مسح الـ QR' : '○ غير متصل'}
+                {waState.status === 'CONNECTED'
+                  ? '● متصل ومقترن بالهاتف'
+                  : waState.status === 'PAIRING_CODE_READY'
+                  ? '🔑 بانتظار إدخال رمز الأمان'
+                  : waState.status === 'QR_READY'
+                  ? '⏳ بانتظار مسح QR أو الربط برقم الهاتف'
+                  : '○ غير متصل'}
               </span>
 
               <span style={{
@@ -553,42 +589,23 @@ export default function ProcurementWhatsAppCenterTab({ currentOfficer = 'مسؤ�
         </div>
       </div>
 
-      {/* ── 2. نافذة الـ QR المباشر إذا كان الخادم بانتظار الاقتران ── */}
-      {waState.status === 'QR_READY' && waState.qrCodeDataUrl && (
-        <div style={{
-          background: 'linear-gradient(135deg, #f0fdf4 0%, #ffffff 100%)',
-          border: '2px dashed #059669',
-          borderRadius: '16px',
-          padding: '20px',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          gap: '12px',
-          textAlign: 'center'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#065f46', fontWeight: '800', fontSize: '15px' }}>
-            <QrCode size={20} />
-            <span>امسح رمز الـ QR بهاتف إدارة المشتريات لربط النظام فوراً</span>
-          </div>
-
-          <div style={{
-            background: '#ffffff',
-            padding: '12px',
-            borderRadius: '14px',
-            boxShadow: '0 8px 24px rgba(0,0,0,0.08)',
-            border: '1px solid #e2e8f0'
-          }}>
-            <img
-              src={waState.qrCodeDataUrl}
-              alt="WhatsApp QR Code"
-              style={{ width: '220px', height: '220px', display: 'block', borderRadius: '8px' }}
-            />
-          </div>
-
-          <p style={{ margin: 0, fontSize: '12px', color: '#475569', maxWidth: '440px' }}>
-            افتح تطبيق واتساب على الهاتف ⟵ الإعدادات (أو النقاط الثلاث) ⟵ <strong>الأجهزة المرتبطة</strong> ⟵ <strong>ربط جهاز</strong> ⟵ وجه الكاميرا نحو الرمز أعلاه.
-          </p>
-        </div>
+      {/* ── 2. نافذة الاقتران المباشر (QR Code أو رقم الهاتف) ── */}
+      {((waState.status === 'QR_READY' && waState.qrCodeDataUrl) || waState.status === 'PAIRING_CODE_READY' || Boolean(waState.pairingCode)) && (
+        <WhatsAppPairingBox
+          status={waState.status}
+          qrCodeDataUrl={waState.qrCodeDataUrl}
+          pairingCode={waState.pairingCode}
+          pairingCodeFormatted={waState.pairingCodeFormatted}
+          pairingPhone={waState.pairingPhone}
+          pairingExpiresAt={waState.pairingExpiresAt}
+          onRequestPairingCode={handleRequestProcurementPhonePairing}
+          onRefreshQr={handleRestartServer}
+          isActionLoading={isActionLoading}
+          title="ربط هاتف إدارة المشتريات"
+          subtitle="امسح رمز الـ QR بهاتف إدارة المشتريات أو اختر الربط برقم الهاتف"
+          theme="emerald"
+          showToast={showToast}
+        />
       )}
 
       {/* ── شريط التبويبات الفرعية لمركز واتساب المشتريات ── */}

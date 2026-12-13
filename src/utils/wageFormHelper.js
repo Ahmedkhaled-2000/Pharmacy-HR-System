@@ -4,7 +4,14 @@
  */
 
 import { getActivePayrollMonth } from './periodEngine.js';
-import { calculateFixedSalaryRates, resolveEffectiveWagePolicy } from './wagePolicyHelper.js';
+import {
+  calculateFixedSalaryRates,
+  resolveEffectiveWagePolicy,
+  resolveEffectiveBranchHireDate,
+  resolveEmployeeAllowancesByBranch,
+  normalizeBranchAllowancesHelper,
+  aggregateEmployeeAllowancesRollup
+} from './wagePolicyHelper.js';
 import { calculateRatesAndSalaries } from './branchMatcher.js';
 import { computeEmployeeSummaryPure } from './payrollSummaryEngine.js';
 
@@ -15,7 +22,7 @@ export const FIXED_SALARY_LOGIC_OPTIONS = [
     value: 'fixed_full',
     badge: 'راتب كامل',
     title: 'المنطق 1: راتب كامل ثابت',
-    subtitle: 'يُصرف الراتب الشهري كاملاً بغض النظر عن البصمات (خصم الإجازة بدون أجر فقط، 0 إضافي، 0 لائحة تأخير).'
+    subtitle: 'يُصرف الراتب الشهري كاملاً بغض النظر عن البصمات، مع خيار احتساب الإجازات (خصم بدون أجر فقط) أو عدم احتسابها مالياً (0 إضافي، 0 تأخير).'
   },
   {
     value: 'fixed_punch_day',
@@ -98,6 +105,9 @@ export function normalizeFixedSalaryConfig(rawCfg = {}, baseDefaults = {}, defau
   );
   const logicType = normalizeLogicType(cfg.logicType);
   const enableLatePenaltyPolicy = logicType === 'fixed_full' ? false : Boolean(cfg.enableLatePenaltyPolicy);
+  const countLeavesInFixedFull = logicType === 'fixed_full'
+    ? (cfg.countLeavesInFixedFull !== false)
+    : true;
   const requireMinHoursThreshold = Boolean(cfg.requireMinHoursThreshold);
   const thresholdMode = cfg.thresholdMode === 'fixed_hours' ? 'fixed_hours' : 'percentage';
   const parsedThreshold = parseFloat(cfg.thresholdValue);
@@ -115,6 +125,7 @@ export function normalizeFixedSalaryConfig(rawCfg = {}, baseDefaults = {}, defau
     workHoursPerDay,
     breakHoursPerDay,
     enableLatePenaltyPolicy,
+    countLeavesInFixedFull,
     requireMinHoursThreshold,
     thresholdMode,
     thresholdValue,
@@ -133,10 +144,25 @@ function cloneWageHistoryList(list) {
     }));
 }
 
-export function normalizeBranchWageFormState(rawBranch = {}, fallbackEmp = null, defaultCycle = null) {
+function normalizeBranchHireDateVal(raw) {
+  if (!raw) return '';
+  const clean = String(raw).trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : '';
+}
+
+export function normalizeBranchWageFormState(rawBranch = {}, fallbackEmp = null, defaultCycle = null, branchIndex = 0) {
   const bd = rawBranch && typeof rawBranch === 'object' ? rawBranch : {};
   const empFallback = fallbackEmp && typeof fallbackEmp === 'object' ? fallbackEmp : null;
   const hasExplicitBranchPolicy = Boolean(bd.wageMode || bd.fixedSalaryConfig);
+  const anyExplicitBranchAllowances = Array.isArray(empFallback?.branchesDetails)
+    && empFallback.branchesDetails.some((b) => Boolean(b?.allowances?.hasExplicitConfig || b?.allowances));
+  const isPrimaryForFallback = !anyExplicitBranchAllowances && (
+    branchIndex === 0 ||
+    (bd.branchId && empFallback?.branchId && String(bd.branchId) === String(empFallback.branchId))
+  );
+  const allowances = normalizeBranchAllowancesHelper(bd, empFallback, {
+    allowRootFallback: isPrimaryForFallback
+  });
 
   const wageMode = normalizeWageMode(
     bd.wageMode ?? (hasExplicitBranchPolicy ? 'monthly_hourly' : empFallback?.wageMode)
@@ -187,8 +213,9 @@ export function normalizeBranchWageFormState(rawBranch = {}, fallbackEmp = null,
     effectiveFromCycle: effectiveCycle,
     fixedSalaryConfig,
     wageHistory,
+    allowances,
     ...(bd.explicitZeroSalary ? { explicitZeroSalary: true } : {}),
-    ...(bd.hireDate ? { hireDate: bd.hireDate } : {}),
+    ...(normalizeBranchHireDateVal(bd.hireDate) ? { hireDate: normalizeBranchHireDateVal(bd.hireDate) } : {}),
     ...(bd.terminationDate ? { terminationDate: bd.terminationDate } : {}),
     ...(bd.payrollGraceCycle ? { payrollGraceCycle: bd.payrollGraceCycle } : {}),
     ...(Array.isArray(bd.weeklyRestDays) ? { weeklyRestDays: [...bd.weeklyRestDays] } : {}),
@@ -399,6 +426,11 @@ export function buildBranchWageSavePayload({
           nowIso
         });
 
+    const normalizedAllowances = normalizeBranchAllowancesHelper(bd, null, { allowRootFallback: false });
+    const allowances = isArchived
+      ? normalizedAllowances
+      : { ...normalizedAllowances, hasExplicitConfig: true };
+
     return {
       branchId: bd.branchId,
       branchName: branchObj ? branchObj.name : (bd.branchName || 'فرع غير معروف'),
@@ -411,8 +443,9 @@ export function buildBranchWageSavePayload({
       wageMode,
       fixedSalaryConfig: normalizedCfg,
       wageHistory: nextWageHistory,
+      allowances,
       ...(bd.explicitZeroSalary ? { explicitZeroSalary: true } : {}),
-      ...(bd.hireDate ? { hireDate: bd.hireDate } : {}),
+      ...(normalizeBranchHireDateVal(bd.hireDate) ? { hireDate: normalizeBranchHireDateVal(bd.hireDate) } : {}),
       ...(bd.terminationDate ? { terminationDate: bd.terminationDate } : {}),
       ...(bd.payrollGraceCycle ? { payrollGraceCycle: bd.payrollGraceCycle } : {}),
       ...(Array.isArray(bd.weeklyRestDays) ? { weeklyRestDays: [...bd.weeklyRestDays] } : {}),
@@ -471,7 +504,8 @@ export function buildBranchWageSavePayload({
     activeCycle,
     branchesDetails: finalBranchesDetails,
     archivedBranchesDetails: validArchivedBranchesDetails,
-    rootWageFields
+    rootWageFields,
+    rootAllowanceFields: aggregateEmployeeAllowancesRollup(finalBranchesDetails)
   };
 }
 
@@ -498,12 +532,13 @@ export function buildSimulatedEmployeeForWhatIf({
 
   return {
     ...baseEmp,
-    ...overrides,
     id: simId,
     branchId: payload.branchesDetails[0]?.branchId || baseEmp.branchId || '',
     ...payload.rootWageFields,
+    ...(payload.rootAllowanceFields || {}),
     branchesDetails: payload.branchesDetails,
-    archivedBranchesDetails: payload.archivedBranchesDetails
+    archivedBranchesDetails: payload.archivedBranchesDetails,
+    ...overrides
   };
 }
 
@@ -635,6 +670,7 @@ export function buildQuickEmployeeWageSyncPayload({
           workDaysPerMonth: daysNum,
           breakHoursPerDay: breakHours,
           enableLatePenaltyPolicy: normLogic === 'fixed_full' ? false : Boolean(baseFixedCfg.enableLatePenaltyPolicy),
+          countLeavesInFixedFull: normLogic === 'fixed_full' ? (baseFixedCfg.countLeavesInFixedFull !== false) : true,
           effectiveFromCycle: effectiveCycle
         }
       : null,
@@ -662,5 +698,141 @@ export function buildQuickEmployeeWageSyncPayload({
     wageChanged,
     rootWageFields: payload.rootWageFields,
     branchesDetails: nextBranchesDetails
+  };
+}
+
+/**
+ * بناء نموذج العرض المالي الشامل للموظف across all branches (سجل الموظف الشامل + بوابة الموظف)
+ * يوحد حساب الراتب الثابت / الساعي / المختلط وتفاصيل البدلات حسب كل فرع بدقة
+ */
+export function buildEmployeeFinancialProfileViewModel(emp = {}, branches = [], monthStr = null) {
+  const safeEmp = emp && typeof emp === 'object' ? emp : {};
+  const branchesList = Array.isArray(branches) ? branches : [];
+  const rawBranches = Array.isArray(safeEmp.branchesDetails) && safeEmp.branchesDetails.length > 0
+    ? safeEmp.branchesDetails
+    : [{
+        branchId: safeEmp.branchId || '',
+        salary: safeEmp.salary || 0,
+        workHoursPerDay: safeEmp.workHoursPerDay || safeEmp.workHours || 8,
+        workDaysPerMonth: safeEmp.workDaysPerMonth || safeEmp.workDays || 26,
+        breakHours: safeEmp.breakHours || safeEmp.defaultBreakHours || 0,
+        wageMode: safeEmp.wageMode,
+        fixedSalaryConfig: safeEmp.fixedSalaryConfig,
+        wageHistory: safeEmp.wageHistory
+      }];
+
+  const mainBranchId = safeEmp.branchId || rawBranches[0]?.branchId || '';
+
+  const computedBranches = rawBranches.map((bd, idx) => {
+    const bId = bd.branchId || mainBranchId || '';
+    const bObj = branchesList.find((b) => String(b.id) === String(bId) || (b.branchCode && String(b.branchCode) === String(bId)));
+    const branchName = bObj ? bObj.name : (bd.branchName || (idx === 0 ? (safeEmp.branchName || 'الفرع الرئيسي') : `فرع ${idx + 1}`));
+    const branchCode = bObj?.branchCode || bd.branchCode || '';
+    const policy = resolveEffectiveWagePolicy(safeEmp, bd, monthStr);
+    const isFixed = policy.wageMode === 'fixed_salary';
+
+    const rates = isFixed
+      ? calculateFixedSalaryRates({
+          monthlyBaseSalary: policy.monthlyBaseSalary,
+          workDaysPerMonth: policy.workDaysPerMonth,
+          workHoursPerDay: policy.workHoursPerDay,
+          breakHours: policy.breakHours
+        })
+      : calculateRatesAndSalaries({
+          salaryInput: policy.salaryInput,
+          workHoursPerDay: policy.workHoursPerDay,
+          workDaysPerMonth: policy.workDaysPerMonth,
+          breakHours: policy.breakHours
+        });
+
+    const minuteRate = rates.minuteRate || (rates.hourlyRate > 0 ? rates.hourlyRate / 60 : 0);
+    const hireDate = resolveEffectiveBranchHireDate(safeEmp, bd) || '';
+    const allowances = resolveEmployeeAllowancesByBranch(safeEmp, bId || null, idx);
+
+    return {
+      branchId: bId,
+      branchName,
+      branchCode,
+      isPrimary: bId ? String(bId) === String(mainBranchId) : idx === 0,
+      wageMode: policy.wageMode,
+      isFixed,
+      fixedLogicType: isFixed ? policy.logicType : null,
+      fixedLogicLabel: isFixed ? getFixedLogicBadgeLabel(policy.logicType) : null,
+      countLeavesInFixedFull: isFixed && policy.logicType === 'fixed_full' ? (policy.countLeavesInFixedFull !== false) : true,
+      enableLatePenaltyPolicy: Boolean(policy.enableLatePenaltyPolicy),
+      salaryInput: round2(policy.salaryInput),
+      monthlySalary: round2(rates.monthlySalary),
+      dailyRate: round2(rates.dailyRate),
+      hourlyRate: round2(rates.hourlyRate),
+      minuteRate,
+      workHoursPerDay: policy.workHoursPerDay || 8,
+      workDaysPerMonth: policy.workDaysPerMonth || 26,
+      breakHours: policy.breakHours || 0,
+      netHours: rates.netHours || Math.max(1, (policy.workHoursPerDay || 8) - (policy.breakHours || 0)),
+      hireDate,
+      allowances
+    };
+  });
+
+  const hasFixed = computedBranches.some((b) => b.isFixed);
+  const hasHourly = computedBranches.some((b) => !b.isFixed);
+  const overallWageMode = hasFixed && hasHourly ? 'mixed' : (hasFixed ? 'fixed_salary' : 'monthly_hourly');
+
+  const fixedMonthlyTotal = round2(computedBranches.filter((b) => b.isFixed).reduce((s, b) => s + b.monthlySalary, 0));
+  const hourlyMonthlyTotal = round2(computedBranches.filter((b) => !b.isFixed).reduce((s, b) => s + b.monthlySalary, 0));
+  const totalBasicSalary = round2(fixedMonthlyTotal + hourlyMonthlyTotal);
+
+  let managementAllowance = 0;
+  let transportAllowance = 0;
+  let extraAllowance = 0;
+  let dailyAllowanceRate = 0;
+  const extraAllowancesList = [];
+  const dailyAllowancesList = [];
+
+  computedBranches.forEach((b) => {
+    const al = b.allowances;
+    managementAllowance = round2(managementAllowance + (al.managementAllowance || 0));
+    transportAllowance = round2(transportAllowance + (al.transportAllowance || 0));
+    extraAllowance = round2(extraAllowance + (al.extraAllowancesTotal || 0));
+    dailyAllowanceRate = round2(dailyAllowanceRate + (al.dailyAllowanceRate || 0));
+    (al.extraAllowances || []).forEach((item) => {
+      if ((parseFloat(item.amount) || 0) > 0 || item.title) {
+        extraAllowancesList.push({
+          ...item,
+          branchId: b.branchId,
+          branchName: b.branchName
+        });
+      }
+    });
+    (al.dailyAllowances || []).forEach((item) => {
+      if ((parseFloat(item.amount) || 0) > 0 || item.title) {
+        dailyAllowancesList.push({
+          ...item,
+          branchId: b.branchId,
+          branchName: b.branchName
+        });
+      }
+    });
+  });
+
+  const totalFixedAllowances = round2(managementAllowance + transportAllowance + extraAllowance);
+  const totalMonthlyPackage = round2(totalBasicSalary + totalFixedAllowances);
+
+  return {
+    overallWageMode,
+    hasFixed,
+    hasHourly,
+    branches: computedBranches,
+    fixedMonthlyTotal,
+    hourlyMonthlyTotal,
+    totalBasicSalary,
+    managementAllowance,
+    transportAllowance,
+    extraAllowance,
+    extraAllowancesList,
+    dailyAllowanceRate,
+    dailyAllowancesList,
+    totalFixedAllowances,
+    totalMonthlyPackage
   };
 }

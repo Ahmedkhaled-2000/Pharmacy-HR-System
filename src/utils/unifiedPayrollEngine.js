@@ -17,7 +17,12 @@ import { getActiveSecondment } from './secondmentEngine.js';
 import { getCycleDateRange } from './periodEngine.js';
 import { arabicWeekday, getEmployeeApprovedLeaves } from './formatters.js';
 import { calculateRatesAndSalaries, isBranchMatch } from './branchMatcher.js';
-import { resolveEffectiveWagePolicy, calculateFixedSalaryRates } from './wagePolicyHelper.js';
+import {
+  resolveEffectiveWagePolicy,
+  calculateFixedSalaryRates,
+  resolveEmployeeAllowancesByBranch,
+  normalizeBranchAllowancesHelper
+} from './wagePolicyHelper.js';
 import { computeEmployeeSummaryPure } from './payrollSummaryEngine.js';
 
 // الثوابت القياسية الافتراضية
@@ -458,6 +463,12 @@ export function calculateAuthoritativeCycleSummary({
       pendingOvertimeHours: pureSum.pendingOvertimeHours,
       baseSalary: pureSum.monthlySalary,
       monthlySalary: pureSum.monthlySalary,
+      fixedContractualMonthlySalary: pureSum.fixedContractualMonthlySalary,
+      hourlyContractualMonthlySalary: pureSum.hourlyContractualMonthlySalary,
+      fixedBaseEarnings: pureSum.fixedBaseEarnings,
+      hourlyBaseEarnings: pureSum.hourlyBaseEarnings,
+      fixedHours: pureSum.fixedHours,
+      hourlyHours: pureSum.hourlyHours,
       dailyRate: pureSum.dailyRate,
       hourlyRate: pureSum.hourlyRate,
       baseEarnings: pureSum.baseEarnings,
@@ -797,14 +808,42 @@ export function calculateAuthoritativeCycleSummary({
   let totalDailyAllowanceRate = 0;
   let dailyAllowanceTotal = 0;
 
-  if (!isMultiBranchFilter || isPrimaryBranch) {
-    mgmt = parseFloat(emp.managementAllowance) || 0;
-    trans = parseFloat(emp.transportAllowance) || 0;
-    extra = parseFloat(emp.extraAllowance) || 0;
-    if (Array.isArray(emp.extraAllowances) && emp.extraAllowances.length > 0) {
-      const sumList = emp.extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
-      if (sumList > 0 || extra === 0) extra = sumList;
-    }
+  const anyExplicitBranchAllowances = Array.isArray(emp.branchesDetails)
+    && emp.branchesDetails.some((bd) => Boolean(bd?.allowances?.hasExplicitConfig || bd?.allowances));
+
+  if (anyExplicitBranchAllowances) {
+    const targetBranchesList = isMultiBranchFilter
+      ? (empBranches.filter((b) => String(b.branchId) === String(targetBranchId)))
+      : (empBranches.length > 0 ? empBranches : [{ branchId: emp.branchId }]);
+
+    const globalDailyDates = new Set();
+    targetBranchesList.forEach((b, idx) => {
+      const bId = b?.branchId || emp.branchId;
+      const bAllow = resolveEmployeeAllowancesByBranch(emp, bId, idx);
+      mgmt += bAllow.managementAllowance || 0;
+      trans += bAllow.transportAllowance || 0;
+      extra += bAllow.extraAllowancesTotal || 0;
+      const bRate = bAllow.dailyAllowanceRate || 0;
+      totalDailyAllowanceRate += bRate;
+      const bDates = new Set();
+      empShifts.forEach((s) => {
+        if (!s.date || s.excludeDailyAllowance) return;
+        const sMatch = !s.branchId ? (idx === 0 || String(bId) === String(emp.branchId)) : isBranchMatch(s.branchId, { id: bId });
+        if (sMatch && (s.timeIn || s.checkIn || (parseFloat(s.hours) || 0) > 0)) {
+          bDates.add(s.date);
+          globalDailyDates.add(s.date);
+        }
+      });
+      dailyAllowanceTotal += bDates.size * bRate;
+    });
+    attendedDaysCount = globalDailyDates.size;
+    dailyAllowanceTotal = Math.round(dailyAllowanceTotal * 100) / 100;
+    allowancesTotal = Math.round((mgmt + trans + extra + dailyAllowanceTotal + totalSecondmentAllowance) * 100) / 100;
+  } else if (!isMultiBranchFilter || isPrimaryBranch) {
+    const legacyAllow = normalizeBranchAllowancesHelper({}, emp, { allowRootFallback: true });
+    mgmt = legacyAllow.managementAllowance || 0;
+    trans = legacyAllow.transportAllowance || 0;
+    extra = legacyAllow.extraAllowancesTotal || 0;
 
     // بدل الحضور اليومي
     const attendedDatesSet = new Set();
@@ -815,14 +854,7 @@ export function calculateAuthoritativeCycleSummary({
       }
     });
     attendedDaysCount = attendedDatesSet.size;
-    const baseDailyAllowanceAmount = parseFloat(emp.dailyAllowanceAmount) || 0;
-    let dailyAllowancesList = Array.isArray(emp.dailyAllowances) && emp.dailyAllowances.length > 0
-      ? emp.dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0)
-      : [];
-    if (dailyAllowancesList.length === 0 && baseDailyAllowanceAmount > 0) {
-      dailyAllowancesList = [{ id: 'default', amount: baseDailyAllowanceAmount }];
-    }
-    totalDailyAllowanceRate = dailyAllowancesList.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0) || baseDailyAllowanceAmount;
+    totalDailyAllowanceRate = legacyAllow.dailyAllowanceRate || 0;
     dailyAllowanceTotal = attendedDaysCount * totalDailyAllowanceRate;
 
     allowancesTotal = Math.round((mgmt + trans + extra + dailyAllowanceTotal + totalSecondmentAllowance) * 100) / 100;

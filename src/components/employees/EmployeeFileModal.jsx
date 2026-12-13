@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { compressImage } from '../../utils/imageCompressor';
 import { DEFAULT_JOBS, isManagementJob, DEFAULT_DEPARTMENTS, getJobsList, getDepartmentsList } from '../../utils/jobsHelper';
 import { syncEmployeeEntireDrive } from '../../utils/googleDriveService';
@@ -17,6 +17,12 @@ import {
   normalizeBranchWageFormState,
   resolveActiveCycleMonth
 } from '../../utils/wageFormHelper';
+import {
+  aggregateEmployeeAllowancesRollup,
+  normalizeBranchAllowancesHelper,
+  resolveEffectiveBranchHireDate
+} from '../../utils/wagePolicyHelper';
+import { sanitizeRosterSchedulePreHire } from '../../utils/rosterEngine';
 
 export default function EmployeeFileModal({
   isOpen,
@@ -156,50 +162,51 @@ export default function EmployeeFileModal({
   ]);
   // Preserved/Archived financial data for branches the employee was unassigned from
   const [archivedBranchesDetails, setArchivedBranchesDetails] = useState([]);
+  const [selectedAllowanceBranchIdx, setSelectedAllowanceBranchIdx] = useState(0);
   const [isWhatIfOpen, setIsWhatIfOpen] = useState(false);
 
-  // Financial Allowances States
-  const [managementAllowance, setManagementAllowance] = useState('0');
-  const [transportAllowance, setTransportAllowance] = useState('0');
-  const [extraAllowance, setExtraAllowance] = useState('0');
-  const [extraAllowanceTitle, setExtraAllowanceTitle] = useState('');
-  // Multiple Extra Allowances: Array of { id, title, amount }
-  const [extraAllowances, setExtraAllowances] = useState([]);
+  const earliestPunchByBranch = useMemo(() => {
+    const map = {};
+    const punchesList = Array.isArray(state?.punches) ? state.punches : [];
+    if (!currentEmp || (!currentEmp.id && !currentEmp.code) || punchesList.length === 0) return map;
+    const targetId = currentEmp.id ? String(currentEmp.id).trim() : '';
+    const targetCode = currentEmp.code ? String(currentEmp.code).trim().toLowerCase() : '';
+    punchesList.forEach((p) => {
+      if (!p || p.ignored) return;
+      const pEmpId = p.employeeId ? String(p.employeeId).trim() : '';
+      const pEmpCode = p.employeeCode ? String(p.employeeCode).trim().toLowerCase() : '';
+      const matchesEmp = (targetId && pEmpId === targetId) || (targetCode && pEmpCode === targetCode);
+      if (!matchesEmp) return;
+      const rawDate = String(p.date || p.punchDate || (p.timestamp ? String(p.timestamp).slice(0, 10) : '')).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return;
+      const bKey = String(p.branchId || '').trim();
+      if (!bKey) return;
+      if (!map[bKey] || rawDate < map[bKey]) {
+        map[bKey] = rawDate;
+      }
+    });
+    return map;
+  }, [state?.punches, currentEmp]);
 
-  // Daily Attendance Allowance States (البدل اليومي المرتبط بالبصمة)
-  const [dailyAllowanceAmount, setDailyAllowanceAmount] = useState('0');
-  const [dailyAllowanceTitle, setDailyAllowanceTitle] = useState('بدل يومي');
-  const [dailyAllowances, setDailyAllowances] = useState([]);
-
-  const handleAddDailyAllowance = () => {
-    setDailyAllowances([
-      ...dailyAllowances,
-      { id: Date.now().toString() + '_' + Math.random().toString(36).substr(2, 4), title: '', amount: '0' }
-    ]);
+  const updateBranchAllowancesByIdx = (branchIdx, patch) => {
+    setBranchesDetails((prev) =>
+      prev.map((bd, i) => {
+        if (i !== branchIdx) return bd;
+        const curr = normalizeBranchAllowancesHelper(bd, null, { allowRootFallback: false });
+        const nextNorm = normalizeBranchAllowancesHelper(
+          { allowances: { ...curr, ...patch, hasExplicitConfig: true } },
+          null,
+          { allowRootFallback: false }
+        );
+        return {
+          ...bd,
+          allowances: { ...nextNorm, hasExplicitConfig: true }
+        };
+      })
+    );
   };
 
-  const handleDailyAllowanceChange = (id, field, value) => {
-    setDailyAllowances(dailyAllowances.map(a => a.id === id ? { ...a, [field]: value } : a));
-  };
-
-  const handleRemoveDailyAllowance = (id) => {
-    setDailyAllowances(dailyAllowances.filter(a => a.id !== id));
-  };
-
-  const handleAddExtraAllowance = () => {
-    setExtraAllowances([
-      ...extraAllowances,
-      { id: Date.now().toString() + '_' + Math.random().toString(36).substr(2, 4), title: '', amount: '0' }
-    ]);
-  };
-
-  const handleExtraAllowanceChange = (id, field, value) => {
-    setExtraAllowances(extraAllowances.map(a => a.id === id ? { ...a, [field]: value } : a));
-  };
-
-  const handleRemoveExtraAllowance = (id) => {
-    setExtraAllowances(extraAllowances.filter(a => a.id !== id));
-  };
+  // Allowances are stored & edited per-branch inside branchesDetails[i].allowances (rolled up cleanly on save)
 
   // Salary Increases / Raises States (سجل الزيادات السنوية والاستثنائية)
   const [salaryIncreases, setSalaryIncreases] = useState([]);
@@ -439,61 +446,16 @@ export default function EmployeeFileModal({
       setCode(initialEmpCode);
       setJobTitle(editingEmp.jobTitle || 'صيدلي');
       setDepartment(editingEmp.department || jobs.find(j => j.title === editingEmp.jobTitle)?.department || departments[0] || 'الصيدلية');
-      
-      // Load allowances
-      setManagementAllowance(String(editingEmp.managementAllowance !== undefined ? editingEmp.managementAllowance : '0'));
-      setTransportAllowance(String(editingEmp.transportAllowance !== undefined ? editingEmp.transportAllowance : '0'));
-      setExtraAllowance(String(editingEmp.extraAllowance !== undefined ? editingEmp.extraAllowance : '0'));
-      setExtraAllowanceTitle(editingEmp.extraAllowanceTitle || '');
 
-      // Load multiple extra allowances
-      const existingExtraList = (Array.isArray(editingEmp.extraAllowances) && editingEmp.extraAllowances.length > 0)
-        ? editingEmp.extraAllowances
-        : (Array.isArray(editingEmp.customAllowances) && editingEmp.customAllowances.length > 0 ? editingEmp.customAllowances : null);
-
-      if (existingExtraList) {
-        setExtraAllowances(existingExtraList.map(a => ({
-          id: a.id || Math.random().toString(),
-          title: a.title || '',
-          amount: String(a.amount !== undefined ? a.amount : '0')
-        })));
-      } else if ((parseFloat(editingEmp.extraAllowance) || 0) > 0 || (editingEmp.extraAllowanceTitle && editingEmp.extraAllowanceTitle.trim())) {
-        setExtraAllowances([{
-          id: '1',
-          title: editingEmp.extraAllowanceTitle || 'أجر إضافي',
-          amount: String(editingEmp.extraAllowance || '0')
-        }]);
-      } else {
-        setExtraAllowances([]);
-      }
-
-      // Load daily attendance allowance (البدل اليومي)
-      setDailyAllowanceAmount(String(editingEmp.dailyAllowanceAmount !== undefined ? editingEmp.dailyAllowanceAmount : '0'));
-      setDailyAllowanceTitle(editingEmp.dailyAllowanceTitle || 'بدل يومي');
-      if (Array.isArray(editingEmp.dailyAllowances) && editingEmp.dailyAllowances.length > 0) {
-        setDailyAllowances(editingEmp.dailyAllowances.map(a => ({
-          id: a.id || Math.random().toString(),
-          title: a.title || '',
-          amount: String(a.amount !== undefined ? a.amount : '0')
-        })));
-      } else if ((parseFloat(editingEmp.dailyAllowanceAmount) || 0) > 0) {
-        setDailyAllowances([{
-          id: 'daily_1',
-          title: editingEmp.dailyAllowanceTitle || 'بدل يومي',
-          amount: String(editingEmp.dailyAllowanceAmount || '0')
-        }]);
-      } else {
-        setDailyAllowances([]);
-      }
-
-      // Load branchesDetails if they exist, otherwise fallback to legacy fields
+      // Load branchesDetails if they exist, otherwise fallback to legacy fields (per-branch allowances hydrated automatically)
       let loadedActiveBranches = [];
       if (editingEmp.branchesDetails && editingEmp.branchesDetails.length > 0) {
         loadedActiveBranches = editingEmp.branchesDetails.map((bd, idx) =>
           normalizeBranchWageFormState(
             { ...bd, id: bd.id || Math.random().toString() },
-            idx === 0 ? editingEmp : null,
-            activePayrollCycle
+            editingEmp,
+            activePayrollCycle,
+            idx
           )
         );
       } else {
@@ -514,11 +476,13 @@ export default function EmployeeFileModal({
               wageHistory: editingEmp.wageHistory
             },
             editingEmp,
-            activePayrollCycle
+            activePayrollCycle,
+            0
           )
         ];
       }
       setBranchesDetails(loadedActiveBranches);
+      setSelectedAllowanceBranchIdx(0);
 
       // Load preserved / archived branch salaries (retaining wageMode, fixedSalaryConfig, wageHistory)
       const activeIdsSet = new Set(loadedActiveBranches.map(b => String(b.branchId)).filter(Boolean));
@@ -593,15 +557,7 @@ export default function EmployeeFileModal({
       const defaultJob = jobs[0]?.title || '';
       setJobTitle(defaultJob);
       setDepartment(jobs[0]?.department || departments[0] || 'الصيدلية');
-      
-      setManagementAllowance('0');
-      setTransportAllowance('0');
-      setExtraAllowance('0');
-      setExtraAllowanceTitle('');
-      setExtraAllowances([]);
-      setDailyAllowanceAmount('0');
-      setDailyAllowanceTitle('بدل يومي');
-      setDailyAllowances([]);
+      setSelectedAllowanceBranchIdx(0);
 
       setBranchesDetails([
         normalizeBranchWageFormState(
@@ -820,11 +776,23 @@ export default function EmployeeFileModal({
       return;
     }
 
-    // بناء حزمة الفروع والأجور مع حفظ wageMode و fixedSalaryConfig و wageHistory المؤرخ بالدورة
-    const firstBd = branchesDetails[0] || {};
+    // بناء حزمة الفروع والأجور مع حفظ wageMode و fixedSalaryConfig و wageHistory وبدلات كل فرع المؤرخة بالدورة
+    const isMgmt = isManagementJob(jobTitle, jobs);
+    const sanitizedBranchesForSave = branchesDetails.map((bd) => {
+      const normAllow = normalizeBranchAllowancesHelper(bd, null, { allowRootFallback: false });
+      return {
+        ...bd,
+        allowances: {
+          ...normAllow,
+          managementAllowance: isMgmt ? normAllow.managementAllowance : 0,
+          hasExplicitConfig: true
+        }
+      };
+    });
+    const firstBd = sanitizedBranchesForSave[0] || {};
     const defaultBranchAssignmentId = firstBd.branchId || editingEmp?.branchId || branches[0]?.id || '';
     const wagePayload = buildBranchWageSavePayload({
-      branchesDetails,
+      branchesDetails: sanitizedBranchesForSave,
       archivedBranchesDetails,
       editingEmp,
       branches,
@@ -850,17 +818,7 @@ export default function EmployeeFileModal({
 
     const primaryPhone = validPhones[0]?.number || (phone ? String(phone).replace(/\D/g, '').trim() : (editingEmp?.phone || ''));
 
-    const isMgmt = isManagementJob(jobTitle, jobs);
-
-    const validExtraAllowances = extraAllowances
-      .filter(a => (parseFloat(a.amount) > 0) || (a.title && a.title.trim()))
-      .map(a => ({
-        id: a.id || Math.random().toString(),
-        title: a.title?.trim() || 'أجر إضافي',
-        amount: parseFloat(a.amount) || 0
-      }));
-    const totalExtraAllowance = validExtraAllowances.reduce((acc, a) => acc + (a.amount || 0), 0);
-    const combinedExtraTitle = validExtraAllowances.map(a => a.title).join(' + ');
+    const rolledAllowances = wagePayload.rootAllowanceFields || aggregateEmployeeAllowancesRollup(finalBranchesDetails);
 
     const employeeData = {
       ...(editingEmp || {}),
@@ -894,35 +852,21 @@ export default function EmployeeFileModal({
       username: code,
       jobTitle: jobTitle.trim(),
       department: department || (departments[0] || 'الصيدلية'),
-      // Allowances
-      managementAllowance: isMgmt ? (parseFloat(managementAllowance) || 0) : 0,
-      transportAllowance: parseFloat(transportAllowance) || 0,
-      extraAllowances: validExtraAllowances,
-      customAllowances: validExtraAllowances,
-      extraAllowance: totalExtraAllowance,
-      extraAllowanceTitle: combinedExtraTitle.trim(),
-      // Daily Attendance Allowance (البدل اليومي المرتبط بالحضور الفعلي)
-      dailyAllowanceAmount: (dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).length > 0)
-        ? dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).reduce((s, a) => s + (parseFloat(a.amount) || 0), 0)
-        : (parseFloat(dailyAllowanceAmount) || 0),
-      dailyAllowanceTitle: (dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).length > 0)
-        ? dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).map(a => a.title?.trim() || 'بدل يومي').join(' + ')
-        : (dailyAllowanceTitle.trim() || 'بدل يومي'),
-      dailyAllowances: dailyAllowances
-        .filter(a => (parseFloat(a.amount) > 0) || (a.title && a.title.trim()))
-        .map(a => ({
-          id: a.id || Math.random().toString(),
-          title: a.title?.trim() || 'بدل يومي',
-          amount: parseFloat(a.amount) || 0
-        })),
+      // Allowances (Rolled up from per-branch allowances so legacy & summary views stay 100% synced)
+      ...rolledAllowances,
+      managementAllowance: isMgmt ? (parseFloat(rolledAllowances.managementAllowance) || 0) : 0,
       // For backwards compatibility and main branch logic, sync branchesDetails[0] wageMode/fixedSalaryConfig/wageHistory onto root
       isFloatingStaff: Boolean(isFloatingStaff),
       primaryBranchId: isFloatingStaff ? null : (finalBranchesDetails[0]?.branchId || defaultBranchAssignmentId || ''),
       branchId: finalBranchesDetails[0]?.branchId || editingEmp?.branchId || defaultBranchAssignmentId || '',
       isMultiBranch: finalBranchesDetails.length > 1 || Boolean(isFloatingStaff),
       ...wagePayload.rootWageFields,
-      // Store all active branches details here
-      branchesDetails: finalBranchesDetails,
+      // Store all active branches details here (تطهير أختام isPreHire القديمة عند تعديل تاريخ التعيين لكل فرع بعزل تام)
+      branchesDetails: (finalBranchesDetails || []).map((bd) => {
+        if (!bd || !bd.schedule || typeof bd.schedule !== 'object') return bd;
+        const effBdHire = resolveEffectiveBranchHireDate({ hireDate, branchesDetails: finalBranchesDetails }, bd);
+        return { ...bd, schedule: sanitizeRosterSchedulePreHire(bd.schedule, effBdHire) };
+      }),
       // Store preserved/archived branch salaries here
       archivedBranchesDetails: validArchivedBranchesDetails,
       
@@ -1088,10 +1032,30 @@ export default function EmployeeFileModal({
             d => d !== null && d !== undefined && !keysToUnblock.has(String(d).trim().toLowerCase())
           );
 
+          // ── تطهير أختام isPreHire القديمة في جداول الموظف المحفوظة وفق تواريخ التعيين الجديدة لكل فرع بعزل تام ──
+          const empMinGlobalHire = resolveEffectiveBranchHireDate(employeeData, null);
+          const cleanedRosters = Array.isArray(currentState.rosters)
+            ? currentState.rosters.map((r) => {
+                if (!r || !r.schedule || typeof r.schedule !== 'object') return r;
+                const matchEmp =
+                  String(r.employeeId) === String(employeeData.id) ||
+                  (employeeData.code && String(r.employeeCode) === String(employeeData.code));
+                if (!matchEmp) return r;
+                const isUnifiedR = Boolean(r.isUnifiedMaster || String(r.id || '').includes('unified'));
+                const rHire = isUnifiedR
+                  ? empMinGlobalHire
+                  : resolveEffectiveBranchHireDate(employeeData, r.branchId || null);
+                const cleanedSch = sanitizeRosterSchedulePreHire(r.schedule, rHire);
+                if (cleanedSch === r.schedule) return r;
+                return { ...r, schedule: cleanedSch, updatedAt: new Date().toISOString() };
+              })
+            : currentState.rosters;
+
           // تطبيع وضمان عدم وجود تكرار وإعادة توجيه أي علاقات
           const updatedState = normalizeState({
             ...currentState,
             employees: updatedEmps,
+            rosters: cleanedRosters,
             recruitmentApplications: updatedApplications,
             _deletedIds: cleanedDeletedIds
           });
@@ -1190,22 +1154,39 @@ export default function EmployeeFileModal({
         }
       }
 
-      // 2. فحص تغير البدلات والأجور الإضافية
+      // 2. فحص تغير البدلات والأجور الإضافية (على الجذر وعلى مستوى كل فرع)
       const oldMgmt = parseFloat(targetEmp.managementAllowance) || 0;
       const newMgmt = parseFloat(employeeData.managementAllowance) || 0;
       const oldTrans = parseFloat(targetEmp.transportAllowance) || 0;
       const newTrans = parseFloat(employeeData.transportAllowance) || 0;
       const oldExtra = parseFloat(targetEmp.extraAllowance) || 0;
       const newExtra = parseFloat(employeeData.extraAllowance) || 0;
+      const oldDailyAmt = parseFloat(targetEmp.dailyAllowanceAmount) || 0;
+      const newDailyAmt = parseFloat(employeeData.dailyAllowanceAmount) || 0;
       if (Math.abs(oldMgmt - newMgmt) > 0.01 ||
           Math.abs(oldTrans - newTrans) > 0.01 ||
-          Math.abs(oldExtra - newExtra) > 0.01) {
+          Math.abs(oldExtra - newExtra) > 0.01 ||
+          Math.abs(oldDailyAmt - newDailyAmt) > 0.01) {
         isAllowancesChanged = true;
       }
       const oldExtraList = Array.isArray(targetEmp.extraAllowances) ? targetEmp.extraAllowances : [];
       const newExtraList = Array.isArray(employeeData.extraAllowances) ? employeeData.extraAllowances : [];
       if (oldExtraList.length !== newExtraList.length) {
         isAllowancesChanged = true;
+      }
+      if (!isAllowancesChanged) {
+        for (const nb of newBranches) {
+          const ob = oldBranches.find(b => String(b.branchId) === String(nb.branchId));
+          const nbAllow = normalizeBranchAllowancesHelper(nb, null, { allowRootFallback: false });
+          const obAllow = ob ? normalizeBranchAllowancesHelper(ob, targetEmp, { allowRootFallback: String(ob.branchId) === String(targetEmp.branchId) }) : normalizeBranchAllowancesHelper({}, null);
+          if (Math.abs(nbAllow.managementAllowance - obAllow.managementAllowance) > 0.01 ||
+              Math.abs(nbAllow.transportAllowance - obAllow.transportAllowance) > 0.01 ||
+              Math.abs(nbAllow.extraAllowancesTotal - obAllow.extraAllowancesTotal) > 0.01 ||
+              Math.abs(nbAllow.dailyAllowanceRate - obAllow.dailyAllowanceRate) > 0.01) {
+            isAllowancesChanged = true;
+            break;
+          }
+        }
       }
 
       // 3. فحص تغير ساعات وأيام العمل (دورة المرتبات والقواعد)
@@ -1849,7 +1830,7 @@ export default function EmployeeFileModal({
                 </div>
                 
                 {branchesDetails.map((bd, idx) => (
-                  <div key={bd.id} style={{ display: 'flex', gap: '8px', marginBottom: '8px', alignItems: 'center' }}>
+                  <div key={bd.id} style={{ display: 'flex', gap: '8px', marginBottom: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <span style={{
                       minWidth: '110px',
                       fontSize: '11px',
@@ -1866,7 +1847,7 @@ export default function EmployeeFileModal({
                     <select 
                       value={bd.branchId} 
                       onChange={(e) => handleBranchSelectChange(idx, e.target.value)}
-                      style={{ flex: 1 }}
+                      style={{ flex: '1 1 220px' }}
                     >
                       <option value="">-- اختر الفرع --</option>
                       {branches.map((b) => (
@@ -1875,6 +1856,28 @@ export default function EmployeeFileModal({
                         </option>
                       ))}
                     </select>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '3px 8px' }} title={`تاريخ مباشرة العمل واحتساب الراتب في هذا الفرع (الافتراضي: ${hireDate || 'تاريخ التعيين العام'})`}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#475569', whiteSpace: 'nowrap' }}>
+                        📅 التعيين بالفرع:
+                      </span>
+                      <input
+                        type="date"
+                        value={bd.hireDate || ''}
+                        min={hireDate || undefined}
+                        onChange={(e) => handleBranchRowChange(idx, { hireDate: e.target.value })}
+                        style={{ border: 'none', background: 'transparent', fontSize: '12px', fontWeight: 700, color: bd.hireDate ? '#0f766e' : '#64748b', padding: '2px 0' }}
+                      />
+                      {bd.hireDate && (
+                        <button
+                          type="button"
+                          onClick={() => handleBranchRowChange(idx, { hireDate: '' })}
+                          title="مسح تاريخ الفرع والعودة لتاريخ التعيين العام"
+                          style={{ border: 'none', background: '#e2e8f0', color: '#334155', borderRadius: '50%', width: '18px', height: '18px', fontSize: '10px', cursor: 'pointer', lineHeight: 1 }}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
                     {branchesDetails.length > 1 && (
                       <button 
                         type="button" 
@@ -1888,6 +1891,9 @@ export default function EmployeeFileModal({
                     )}
                   </div>
                 ))}
+                <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
+                  ℹ️ <strong>تاريخ التعيين بالفرع:</strong> اختياري — عند تحديده لفرع منتدب أو جديد يبدأ احتساب راتبه وجدوله في ذلك الفرع من هذا التاريخ دون احتساب الأيام السابقة كغياب.
+                </div>
 
                 {archivedBranchesDetails.length > 0 && (
                   <div style={{ marginTop: '8px', padding: '10px 14px', background: '#f8fafc', borderRadius: '8px', border: '1px dashed #cbd5e1', fontSize: '12px', color: '#475569', lineHeight: '1.6' }}>
@@ -2291,7 +2297,10 @@ export default function EmployeeFileModal({
                       branchName={branchName}
                       isPrimary={idx === 0}
                       isFloatingStaff={isFloatingStaff}
+                      isManagement={isManagementJob(jobTitle, effectiveJobs)}
+                      earliestBranchPunchDate={earliestPunchByBranch[String(bd.branchId || '').trim()] || ''}
                       activeCycle={activePayrollCycle}
+                      globalHireDate={hireDate}
                       onChangeBranch={handleBranchRowChange}
                       onOpenWhatIf={state ? () => setIsWhatIfOpen(true) : null}
                     />
@@ -2463,47 +2472,114 @@ export default function EmployeeFileModal({
                 </div>
               )}
 
-              {/* ── قسم البدلات والأجور الإضافية الشهرية الثابتة ── */}
+              {/* ── مركز البدلات الشهرية الثابتة والبدل اليومي حسب كل فرع (Branch Allowances Attribution Hub) ── */}
               {(() => {
                 const isMgmt = isManagementJob(jobTitle, jobs);
+                const safeIdx = branchesDetails[selectedAllowanceBranchIdx] ? selectedAllowanceBranchIdx : 0;
+                const activeTargetBd = branchesDetails[safeIdx] || branchesDetails[0];
+                const activeTargetName = branches.find(b => String(b.id) === String(activeTargetBd?.branchId))?.name || `فرع رقم ${safeIdx + 1}`;
+                const targetAllow = normalizeBranchAllowancesHelper(activeTargetBd, null, { allowRootFallback: false });
+
                 const baseMonthly = branchesDetails.reduce((acc, bd) => {
                   const previewRates = computeBranchPreviewRates(bd);
                   return acc + (previewRates.monthlySalary || 0);
                 }, 0);
 
-                const mgmtVal = isMgmt ? (parseFloat(managementAllowance) || 0) : 0;
-                const transVal = parseFloat(transportAllowance) || 0;
-                const extraListSum = extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
-                const totalAllowances = mgmtVal + transVal + extraListSum;
-                const totalEstimatedCompensation = baseMonthly + totalAllowances;
+                const rolled = aggregateEmployeeAllowancesRollup(branchesDetails);
+                const totalMgmt = isMgmt ? (rolled.managementAllowance || 0) : 0;
+                const totalTrans = rolled.transportAllowance || 0;
+                const totalExtra = rolled.extraAllowance || 0;
+                const totalDailyRate = rolled.dailyAllowanceAmount || 0;
+                const totalEstimatedCompensation = baseMonthly + totalMgmt + totalTrans + totalExtra;
 
                 return (
                   <div style={{ background: '#f8fafc', padding: '18px', borderRadius: '14px', border: '1.5px solid #cbd5e1', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                    <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontFamily: 'Cairo', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      💵 البدلات الشهرية الثابتة والأجور الإضافية
-                    </h4>
-                    <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--muted)' }}>
-                      يتم إضافة هذه البدلات تلقائياً إلى مستحقات الموظف في مسير الرواتب الشهري وكشف الحساب الرسمي.
-                    </p>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                      <div>
+                        <h4 style={{ margin: 0, color: 'var(--primary-dark)', fontFamily: 'Cairo', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          💵 البدلات الشهرية واليومية المنسوبة لكل فرع (تحديد تكلفة الفروع بدقة)
+                        </h4>
+                        <p style={{ margin: '3px 0 0 0', fontSize: '12.5px', color: 'var(--muted)' }}>
+                          اختر الفرع المستهدف لإضافة البدل اليومي أو البدلات الثابتة إليه، لتُحمّل تكلفته بدقة في كشوف الرواتب والقيود المحاسبية للفرع.
+                        </p>
+                      </div>
+                      {branchesDetails.length > 1 && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#fff', padding: '6px 10px', borderRadius: '10px', border: '1.5px solid #0d9488' }}>
+                          <span style={{ fontSize: '12px', fontWeight: 800, color: '#0f766e' }}>📍 الفرع المحدد للتعديل:</span>
+                          <select
+                            value={safeIdx}
+                            onChange={(e) => setSelectedAllowanceBranchIdx(parseInt(e.target.value, 10) || 0)}
+                            style={{ padding: '4px 10px', borderRadius: '7px', border: '1px solid #cbd5e1', fontWeight: 800, color: '#0f172a', background: '#f0fdfa' }}
+                          >
+                            {branchesDetails.map((b, bIdx) => {
+                              const bLabel = branches.find(br => String(br.id) === String(b.branchId))?.name || `فرع (${bIdx + 1})`;
+                              return (
+                                <option key={b.id || bIdx} value={bIdx}>
+                                  {bLabel}{bIdx === 0 && !isFloatingStaff ? ' (الرئيسي)' : ''}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Multi-Branch Attribution Matrix Strip */}
+                    {branchesDetails.length > 1 && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '8px' }}>
+                        {branchesDetails.map((b, bIdx) => {
+                          const bLabel = branches.find(br => String(br.id) === String(b.branchId))?.name || `فرع (${bIdx + 1})`;
+                          const ba = normalizeBranchAllowancesHelper(b, null, { allowRootFallback: false });
+                          const isSelected = bIdx === safeIdx;
+                          return (
+                            <button
+                              key={b.id || bIdx}
+                              type="button"
+                              onClick={() => setSelectedAllowanceBranchIdx(bIdx)}
+                              style={{
+                                textAlign: 'right',
+                                padding: '9px 12px',
+                                borderRadius: '10px',
+                                border: isSelected ? '2px solid #0d9488' : '1px solid #cbd5e1',
+                                background: isSelected ? '#f0fdfa' : '#ffffff',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '4px'
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                <span style={{ fontWeight: 800, fontSize: '12.5px', color: isSelected ? '#0f766e' : '#1e293b' }}>
+                                  {isSelected ? '◉ ' : '○ '}{bLabel}
+                                </span>
+                                <span style={{ fontSize: '11px', fontWeight: 800, color: ba.fixedMonthlyAllowancesTotal + ba.dailyAllowanceRate > 0 ? '#059669' : '#64748b' }}>
+                                  {fmt(ba.fixedMonthlyAllowancesTotal)} ج.م/ش + {fmt(ba.dailyAllowanceRate)}/ي
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
-                      {/* 1. بدل إدارة (ديناميكي: يظهر عند اختيار وظيفة إدارية) */}
+                      {/* 1. بدل إدارة */}
                       {isMgmt ? (
                         <div className="field" style={{ background: '#f0fdf4', padding: '12px', borderRadius: '10px', border: '1px solid #86efac' }}>
                           <label style={{ color: '#166534', fontWeight: 'bold' }}>
-                            👔 بدل إدارة (شهري) *
+                            👔 بدل إدارة ({activeTargetName}) *
                           </label>
                           <input
                             type="number"
                             min="0"
                             step="any"
-                            value={managementAllowance}
-                            onChange={(e) => setManagementAllowance(e.target.value)}
+                            value={targetAllow.managementAllowance || 0}
+                            onChange={(e) => updateBranchAllowancesByIdx(safeIdx, { managementAllowance: parseFloat(e.target.value) || 0 })}
                             placeholder="0"
                             style={{ background: '#fff', borderColor: '#86efac', fontWeight: 'bold', color: '#15803d' }}
                           />
                           <span style={{ fontSize: '11px', color: '#166534', marginTop: '4px', display: 'block' }}>
-                            * يظهر لأن الموظف يشغل وظيفة إدارية ({jobTitle}).
+                            * يُنسب في التكلفة المحاسبية إلى فرع: {activeTargetName}.
                           </span>
                         </div>
                       ) : (
@@ -2523,41 +2599,47 @@ export default function EmployeeFileModal({
                         </div>
                       )}
 
-                      {/* 2. بدل مواصلات (حقل ثابت) */}
+                      {/* 2. بدل مواصلات */}
                       <div className="field" style={{ background: '#eff6ff', padding: '12px', borderRadius: '10px', border: '1px solid #bfdbfe' }}>
                         <label style={{ color: '#1e40af', fontWeight: 'bold' }}>
-                          🚗 بدل مواصلات (شهري ثابت)
+                          🚗 بدل مواصلات ({activeTargetName})
                         </label>
                         <input
                           type="number"
                           min="0"
                           step="any"
-                          value={transportAllowance}
-                          onChange={(e) => setTransportAllowance(e.target.value)}
+                          value={targetAllow.transportAllowance || 0}
+                          onChange={(e) => updateBranchAllowancesByIdx(safeIdx, { transportAllowance: parseFloat(e.target.value) || 0 })}
                           placeholder="0"
                           style={{ background: '#fff', borderColor: '#bfdbfe', fontWeight: 'bold', color: '#1d4ed8' }}
                         />
                         <span style={{ fontSize: '11px', color: '#1e40af', marginTop: '4px', display: 'block' }}>
-                          * يضاف إلى مفردات الراتب تحت بند (بدل المواصلات).
+                          * يضاف شهرياً لمستحقات وتكلفة فرع: {activeTargetName}.
                         </span>
                       </div>
                     </div>
 
-                    {/* 3. الأجور والبدلات الإضافية المخصصة (متعددة بديناميكية +) */}
+                    {/* 3. الأجور والبدلات الإضافية المخصصة للفرع المحدد */}
                     <div style={{ background: '#faf5ff', padding: '14px', borderRadius: '12px', border: '1px solid #e9d5ff', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                         <div>
                           <label style={{ color: '#6b21a8', fontWeight: 'bold', margin: 0, fontSize: '14px' }}>
-                            🏷️ الأجور والبدلات الإضافية المخصصة (حوافز / بدلات مخصصة)
+                            🏷️ الأجور والبدلات المخصصة لفرع ({activeTargetName})
                           </label>
                           <p style={{ margin: '2px 0 0 0', fontSize: '11.5px', color: '#7e22ce' }}>
-                            يمكنك إضافة أكثر من مسمى للأجر الإضافي بقيمته لتظهر مفصلة في نظام أجور الموظف وكشوف الحساب.
+                            تُحمل جميع هذه البدلات على تكلفة فرع <strong>{activeTargetName}</strong>.
                           </p>
                         </div>
                         <button
                           type="button"
                           className="btn btn-ghost"
-                          onClick={handleAddExtraAllowance}
+                          onClick={() => {
+                            const nextList = [
+                              ...(targetAllow.extraAllowances || []),
+                              { id: `extra_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, title: '', amount: 0 }
+                            ];
+                            updateBranchAllowancesByIdx(safeIdx, { extraAllowances: nextList });
+                          }}
                           style={{
                             background: '#f3e8ff',
                             color: '#6b21a8',
@@ -2570,24 +2652,29 @@ export default function EmployeeFileModal({
                             gap: '4px'
                           }}
                         >
-                          ➕ إضافة أجر إضافي آخر
+                          ➕ إضافة أجر إضافي للفرع
                         </button>
                       </div>
 
-                      {extraAllowances.length === 0 ? (
-                        <div style={{ textAlign: 'center', padding: '12px', background: '#fff', borderRadius: '8px', border: '1px dashed #d8b4fe', color: '#6b21a8', fontSize: '12.5px' }}>
-                          لا توجد أجور إضافية مخصصة لهذا الموظف. انقر على <strong>(➕ إضافة أجر إضافي آخر)</strong> لإضافة حافز أو بدل مخصص.
+                      {(targetAllow.extraAllowances || []).length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: '10px', background: '#fff', borderRadius: '8px', border: '1px dashed #d8b4fe', color: '#6b21a8', fontSize: '12.5px' }}>
+                          لا توجد بدلات مخصصة مضافة لفرع <strong>{activeTargetName}</strong>.
                         </div>
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                          {extraAllowances.map((ea, idx) => (
+                          {targetAllow.extraAllowances.map((ea, idx) => (
                             <div key={ea.id || idx} style={{ display: 'flex', gap: '8px', alignItems: 'center', background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid #e9d5ff' }}>
                               <div style={{ flex: 1 }}>
                                 <input
                                   type="text"
                                   placeholder="مسمى الأجر (مثال: حافز تميز / بدل سكن / بدل مخاطر)"
-                                  value={ea.title}
-                                  onChange={(e) => handleExtraAllowanceChange(ea.id, 'title', e.target.value)}
+                                  value={ea.title || ''}
+                                  onChange={(e) => {
+                                    const nextList = targetAllow.extraAllowances.map((item, k) =>
+                                      k === idx ? { ...item, title: e.target.value } : item
+                                    );
+                                    updateBranchAllowancesByIdx(safeIdx, { extraAllowances: nextList });
+                                  }}
                                   style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #d8b4fe', fontSize: '13px', background: '#faf5ff' }}
                                 />
                               </div>
@@ -2598,14 +2685,22 @@ export default function EmployeeFileModal({
                                   step="any"
                                   placeholder="القيمة ج.م"
                                   value={ea.amount}
-                                  onChange={(e) => handleExtraAllowanceChange(ea.id, 'amount', e.target.value)}
+                                  onChange={(e) => {
+                                    const nextList = targetAllow.extraAllowances.map((item, k) =>
+                                      k === idx ? { ...item, amount: parseFloat(e.target.value) || 0 } : item
+                                    );
+                                    updateBranchAllowancesByIdx(safeIdx, { extraAllowances: nextList });
+                                  }}
                                   style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #d8b4fe', fontSize: '13px', fontWeight: 'bold', color: '#7e22ce', background: '#fff' }}
                                 />
                               </div>
                               <button
                                 type="button"
                                 className="del-btn"
-                                onClick={() => handleRemoveExtraAllowance(ea.id)}
+                                onClick={() => {
+                                  const nextList = targetAllow.extraAllowances.filter((_, k) => k !== idx);
+                                  updateBranchAllowancesByIdx(safeIdx, { extraAllowances: nextList });
+                                }}
                                 style={{ padding: '6px 10px', fontSize: '12px' }}
                                 title="حذف هذا البند"
                               >
@@ -2617,22 +2712,28 @@ export default function EmployeeFileModal({
                       )}
                     </div>
 
-                    {/* 4. البدل اليومي المرتبط ببصمة الدخول (Daily Attendance Allowance) */}
+                    {/* 4. البدل اليومي المرتبط ببصمة الدخول لفرع محدد */}
                     <div style={{ background: '#ecfdf5', padding: '16px', borderRadius: '12px', border: '1.5px solid #6ee7b7', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                         <div>
                           <label style={{ color: '#065f46', fontWeight: 'bold', margin: 0, fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
                             <span>📅</span>
-                            <span>البدل اليومي المرتبط ببصمة الدخول (Daily Attendance Allowance)</span>
+                            <span>البدل اليومي المرتبط ببصمة دخول فرع ({activeTargetName})</span>
                           </label>
                           <p style={{ margin: '3px 0 0 0', fontSize: '12px', color: '#047857' }}>
-                            يتم احتساب هذا البدل آلياً في كشف الراتب بضرب (عدد أيام الحضور المسجلة ببصمة دخول × قيمة البدل اليومي)، ولا يُصرف في أيام الغياب.
+                            يُحسب بضرب (أيام حضور الموظف ببصمة دخول في فرع {activeTargetName} × قيمة البدل اليومي للفرع)، وتُحمل تكلفته بالكامل على هذا الفرع.
                           </p>
                         </div>
                         <button
                           type="button"
                           className="btn btn-ghost"
-                          onClick={handleAddDailyAllowance}
+                          onClick={() => {
+                            const nextList = [
+                              ...(targetAllow.dailyAllowances || []),
+                              { id: `daily_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, title: 'بدل يومي', amount: 0 }
+                            ];
+                            updateBranchAllowancesByIdx(safeIdx, { dailyAllowances: nextList });
+                          }}
                           style={{
                             background: '#d1fae5',
                             color: '#065f46',
@@ -2645,57 +2746,29 @@ export default function EmployeeFileModal({
                             gap: '4px'
                           }}
                         >
-                          ➕ إضافة بدل يومي مخصص
+                          ➕ إضافة بدل يومي للفرع
                         </button>
                       </div>
 
-                      {/* Main / Default Daily Allowance inputs */}
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', background: '#fff', padding: '12px', borderRadius: '8px', border: '1px solid #a7f3d0' }}>
-                        <div className="field" style={{ margin: 0 }}>
-                          <label style={{ color: '#065f46', fontWeight: 'bold', fontSize: '12px' }}>
-                            🏷️ مسمى البدل اليومي
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="مثال: بدل انتقال يومي / بدل وجبة / بدل يومي"
-                            value={dailyAllowanceTitle}
-                            onChange={(e) => setDailyAllowanceTitle(e.target.value)}
-                            style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #6ee7b7', fontSize: '13px', background: '#f0fdf4', fontWeight: 'bold' }}
-                          />
+                      {(targetAllow.dailyAllowances || []).length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: '10px', background: '#fff', borderRadius: '8px', border: '1px dashed #6ee7b7', color: '#065f46', fontSize: '12.5px' }}>
+                          لا يوجد بدل يومي مضاف لفرع <strong>{activeTargetName}</strong>. انقر <strong>(➕ إضافة بدل يومي للفرع)</strong> لإضافته.
                         </div>
-                        <div className="field" style={{ margin: 0 }}>
-                          <label style={{ color: '#065f46', fontWeight: 'bold', fontSize: '12px' }}>
-                            💰 قيمة البدل لليوم الواحد (ج.م / يوم)
-                          </label>
-                          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              placeholder="0"
-                              value={dailyAllowanceAmount}
-                              onChange={(e) => setDailyAllowanceAmount(e.target.value)}
-                              style={{ width: '100%', padding: '8px 10px', paddingLeft: '65px', borderRadius: '6px', border: '1px solid #6ee7b7', fontSize: '14px', fontWeight: 'bold', color: '#047857', background: '#fff' }}
-                            />
-                            <span style={{ position: 'absolute', left: '10px', fontSize: '11px', color: '#059669', fontWeight: 'bold', pointerEvents: 'none' }}>ج.م / يوم</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Extra Daily Allowances if any */}
-                      {dailyAllowances.length > 0 && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' }}>
-                          <div style={{ fontSize: '12px', fontWeight: 'bold', color: '#065f46' }}>
-                            📌 بدلات يومية إضافية مخصصة:
-                          </div>
-                          {dailyAllowances.map((da, idx) => (
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                          {targetAllow.dailyAllowances.map((da, idx) => (
                             <div key={da.id || idx} style={{ display: 'flex', gap: '8px', alignItems: 'center', background: '#fff', padding: '8px 10px', borderRadius: '8px', border: '1px solid #a7f3d0' }}>
                               <div style={{ flex: 1 }}>
                                 <input
                                   type="text"
-                                  placeholder="مسمى البدل اليومي الإضافي"
-                                  value={da.title}
-                                  onChange={(e) => handleDailyAllowanceChange(da.id, 'title', e.target.value)}
+                                  placeholder="مسمى البدل اليومي (مثال: بدل مواصلات يومي / بدل وجبة)"
+                                  value={da.title || ''}
+                                  onChange={(e) => {
+                                    const nextList = targetAllow.dailyAllowances.map((item, k) =>
+                                      k === idx ? { ...item, title: e.target.value } : item
+                                    );
+                                    updateBranchAllowancesByIdx(safeIdx, { dailyAllowances: nextList });
+                                  }}
                                   style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #6ee7b7', fontSize: '13px', background: '#f0fdf4' }}
                                 />
                               </div>
@@ -2706,7 +2779,12 @@ export default function EmployeeFileModal({
                                   step="any"
                                   placeholder="0"
                                   value={da.amount}
-                                  onChange={(e) => handleDailyAllowanceChange(da.id, 'amount', e.target.value)}
+                                  onChange={(e) => {
+                                    const nextList = targetAllow.dailyAllowances.map((item, k) =>
+                                      k === idx ? { ...item, amount: parseFloat(e.target.value) || 0 } : item
+                                    );
+                                    updateBranchAllowancesByIdx(safeIdx, { dailyAllowances: nextList });
+                                  }}
                                   style={{ width: '100%', padding: '7px 10px', paddingLeft: '55px', borderRadius: '6px', border: '1px solid #6ee7b7', fontSize: '13px', fontWeight: 'bold', color: '#047857', background: '#fff' }}
                                 />
                                 <span style={{ position: 'absolute', left: '8px', fontSize: '10.5px', color: '#059669', fontWeight: 'bold', pointerEvents: 'none' }}>ج.م / يوم</span>
@@ -2714,7 +2792,10 @@ export default function EmployeeFileModal({
                               <button
                                 type="button"
                                 className="del-btn"
-                                onClick={() => handleRemoveDailyAllowance(da.id)}
+                                onClick={() => {
+                                  const nextList = targetAllow.dailyAllowances.filter((_, k) => k !== idx);
+                                  updateBranchAllowancesByIdx(safeIdx, { dailyAllowances: nextList });
+                                }}
                                 style={{ padding: '6px 10px', fontSize: '12px' }}
                                 title="حذف هذا البدل اليومي"
                               >
@@ -2728,7 +2809,7 @@ export default function EmployeeFileModal({
                       <div style={{ fontSize: '11.5px', color: '#065f46', background: 'rgba(255,255,255,0.7)', padding: '6px 10px', borderRadius: '6px', border: '1px dashed #6ee7b7', display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <span>💡</span>
                         <span>
-                          <strong>تطبيق عملي:</strong> في حال كان إجمالي البدل اليومي <strong>{(parseFloat(dailyAllowanceAmount) || 0) + dailyAllowances.reduce((s, a) => s + (parseFloat(a.amount) || 0), 0)} ج.م/يوم</strong> وسجل الموظف <strong>20 يوم حضور</strong> بالبصمة، سيتم صرف <strong>{((parseFloat(dailyAllowanceAmount) || 0) + dailyAllowances.reduce((s, a) => s + (parseFloat(a.amount) || 0), 0)) * 20} ج.م</strong> تلقائياً في كشف الراتب.
+                          <strong>معدل البدل اليومي في {activeTargetName}:</strong> {fmt(targetAllow.dailyAllowanceRate)} ج.م/يوم • إجمالي معدل البدل اليومي بكل الفروع: <strong>{fmt(totalDailyRate)} ج.م/يوم</strong>
                         </span>
                       </div>
                     </div>
@@ -2737,16 +2818,17 @@ export default function EmployeeFileModal({
                     <div style={{ background: '#0f766e', color: '#fff', padding: '12px 16px', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
                       <div style={{ display: 'flex', gap: '14px', fontSize: '13px', flexWrap: 'wrap', alignItems: 'center' }}>
                         <span>الأساسي: <strong>{baseMonthly.toLocaleString()} ج.م</strong></span>
-                        {mgmtVal > 0 && <span>+ بدل إدارة: <strong>+{mgmtVal.toLocaleString()} ج.م</strong></span>}
-                        {transVal > 0 && <span>+ بدل مواصلات: <strong>+{transVal.toLocaleString()} ج.م</strong></span>}
-                        {extraAllowances.filter(a => parseFloat(a.amount) > 0).map((a, i) => (
-                          <span key={a.id || i} style={{ background: 'rgba(255,255,255,0.15)', padding: '2px 8px', borderRadius: '6px' }}>
-                            + {a.title || 'أجر إضافي'}: <strong>+{parseFloat(a.amount).toLocaleString()} ج.م</strong>
+                        {totalMgmt > 0 && <span>+ بدل إدارة: <strong>+{totalMgmt.toLocaleString()} ج.م</strong></span>}
+                        {totalTrans > 0 && <span>+ بدل مواصلات: <strong>+{totalTrans.toLocaleString()} ج.م</strong></span>}
+                        {totalExtra > 0 && <span>+ بدلات إضافية: <strong>+{totalExtra.toLocaleString()} ج.م</strong></span>}
+                        {totalDailyRate > 0 && (
+                          <span style={{ background: 'rgba(255,255,255,0.18)', padding: '2px 8px', borderRadius: '6px' }}>
+                            📅 بدل يومي: <strong>{fmt(totalDailyRate)} ج.م/يوم</strong>
                           </span>
-                        ))}
+                        )}
                       </div>
                       <div style={{ fontSize: '14px', fontWeight: 'bold', background: 'rgba(255,255,255,0.2)', padding: '6px 12px', borderRadius: '8px' }}>
-                        💰 إجمالي الاستحقاق الشهري التقديري: {totalEstimatedCompensation.toLocaleString()} ج.م
+                        💰 إجمالي الاستحقاق الشهري الثابت التقديري: {totalEstimatedCompensation.toLocaleString()} ج.م
                       </div>
                     </div>
                   </div>
@@ -3320,26 +3402,24 @@ export default function EmployeeFileModal({
             initialMonthStr={activePayrollCycle}
             simulatedEmployee={buildSimulatedEmployeeForWhatIf({
               editingEmp: currentEmp,
-              branchesDetails,
+              branchesDetails: branchesDetails.map((bd) => {
+                const isMgmt = isManagementJob(jobTitle, jobs);
+                const normAllow = normalizeBranchAllowancesHelper(bd, null, { allowRootFallback: false });
+                return {
+                  ...bd,
+                  allowances: {
+                    ...normAllow,
+                    managementAllowance: isMgmt ? normAllow.managementAllowance : 0,
+                    hasExplicitConfig: true
+                  }
+                };
+              }),
               archivedBranchesDetails,
               branches,
               orgSettings: state?.orgSettings || {},
               overrides: {
                 jobTitle: jobTitle.trim(),
                 isFloatingStaff: Boolean(isFloatingStaff),
-                managementAllowance: isManagementJob(jobTitle, jobs) ? (parseFloat(managementAllowance) || 0) : 0,
-                transportAllowance: parseFloat(transportAllowance) || 0,
-                extraAllowances: extraAllowances
-                  .filter(a => (parseFloat(a.amount) > 0) || (a.title && a.title.trim()))
-                  .map(a => ({ id: a.id, title: a.title?.trim() || 'أجر إضافي', amount: parseFloat(a.amount) || 0 })),
-                extraAllowance: extraAllowances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0),
-                dailyAllowanceAmount: (dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).length > 0)
-                  ? dailyAllowances.filter(a => (parseFloat(a.amount) || 0) > 0).reduce((s, a) => s + (parseFloat(a.amount) || 0), 0)
-                  : (parseFloat(dailyAllowanceAmount) || 0),
-                dailyAllowanceTitle: dailyAllowanceTitle.trim() || 'بدل يومي',
-                dailyAllowances: dailyAllowances
-                  .filter(a => (parseFloat(a.amount) > 0) || (a.title && a.title.trim()))
-                  .map(a => ({ id: a.id, title: a.title?.trim() || 'بدل يومي', amount: parseFloat(a.amount) || 0 })),
                 noMonthlySchedule: Boolean(noMonthlySchedule),
                 weeklyRestDays: Array.isArray(weeklyRestDays) && weeklyRestDays.length > 0 ? weeklyRestDays : ['الجمعة'],
                 hireDate,

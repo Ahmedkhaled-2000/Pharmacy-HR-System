@@ -9,6 +9,7 @@ import { isModuleAllowed, isUserEligibleForSwitcher } from '../../utils/permissi
 import AndroidSettingsModal from '../modals/AndroidSettingsModal';
 import OwnerOverrideModal from '../common/OwnerOverrideModal';
 import { useData } from '../../context/DataContext';
+import { getSocket } from '../../utils/socketClient';
 
 // ── تحميل استباقي ذكي وخامل لأقسام النظام مع منع التكرار وإلغاء الاستدعاءات العشوائية ──
 let prefetchDebounceTimer = null;
@@ -68,6 +69,71 @@ const cancelTabPreload = () => {
     prefetchDebounceTimer = null;
   }
 };
+
+// ── شارة حارس جلسات الواتساب الاستباقية في الشريط العلوي (للمالك والإدارة فقط) ──
+const WhatsAppSessionGuardianBadge = React.memo(function WhatsAppSessionGuardianBadge({ currentRole, onNavigateWhatsApp }) {
+  const [downSessions, setDownSessions] = useState([]);
+  const isAdminViewer = currentRole === 'admin' || currentRole === 'owner' || currentRole === 'developer' || currentRole === 'super_admin';
+
+  useEffect(() => {
+    if (!isAdminViewer) return;
+    let cancelled = false;
+
+    const inspectHealth = (sessionsList) => {
+      if (cancelled || !Array.isArray(sessionsList)) return;
+      const down = sessionsList.filter((s) => s && s.status !== 'CONNECTED' && (s.isAlerting || s.sessionId === 'hr_main' || s.sessionId === 'procurement'));
+      setDownSessions(down);
+    };
+
+    const fetchInitial = async () => {
+      try {
+        const resp = await fetch('/api/whatsapp/sessions/monitor');
+        if (resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          if (data?.success) inspectHealth(data.sessions);
+        }
+      } catch { }
+    };
+
+    fetchInitial();
+    const socket = getSocket();
+    const onHealth = (payload) => inspectHealth(payload?.sessions);
+    if (socket) socket.on('wa:session_health', onHealth);
+    const timer = setInterval(fetchInitial, 180000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      if (socket) socket.off('wa:session_health', onHealth);
+    };
+  }, [isAdminViewer]);
+
+  if (!isAdminViewer || downSessions.length === 0) return null;
+
+  return (
+    <button
+      type="button"
+      onClick={onNavigateWhatsApp}
+      title={`تنبيه حارس الواتساب: ${downSessions.map((s) => s.sessionId).join(', ')} غير متصل`}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '5px',
+        padding: '4px 10px',
+        borderRadius: '8px',
+        border: '1.5px solid #ef4444',
+        background: '#fef2f2',
+        color: '#b91c1c',
+        fontSize: '11.5px',
+        fontWeight: 800,
+        cursor: 'pointer',
+        boxShadow: '0 2px 6px rgba(239, 68, 68, 0.18)'
+      }}
+    >
+      <span>⚠️</span>
+      <span>واتساب غير متصل ({downSessions.length})</span>
+    </button>
+  );
+});
 
 // ── مكون ذري فائق الأداء لعرض التوقيت اللحظي دون إعادة رسم شريط القوائم والغلاف الرئيسي ──
 const DesktopLiveClockBadge = React.memo(function DesktopLiveClockBadge({ variant = 'full' }) {
@@ -2969,6 +3035,14 @@ export default function DesktopLayout({
             </div>
 
             <DesktopLiveClockBadge variant="full" />
+
+            <WhatsAppSessionGuardianBadge
+              currentRole={currentRole}
+              onNavigateWhatsApp={() => {
+                setActiveTab?.('whatsapp-center');
+                setActiveSubTab?.('cards');
+              }}
+            />
 
             {setAdminFilterMode && (
               <div style={{

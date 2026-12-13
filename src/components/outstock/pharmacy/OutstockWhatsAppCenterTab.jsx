@@ -29,6 +29,8 @@ import {
   Sliders
 } from 'lucide-react';
 import { getResolvedWhatsAppServerUrl } from '../../../utils/systemUrlHelper';
+import WhatsAppPairingBox from '../../whatsapp/WhatsAppPairingBox';
+import { requestSessionPairingCode, isWhatsAppPendingPairingStatus } from '../../../utils/whatsappPairingClient';
 import {
   outstockGetOrders,
   outstockGetCustomers,
@@ -80,10 +82,14 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
 
   // حالة اتصال خادم الواتساب
   const [waState, setWaState] = useState({
-    status: 'CHECKING', // 'CHECKING' | 'CONNECTED' | 'QR_READY' | 'DISCONNECTED'
+    status: 'CHECKING', // 'CHECKING' | 'CONNECTED' | 'QR_READY' | 'PAIRING_CODE_READY' | 'DISCONNECTED'
     phone: '',
     deviceName: '',
     qrCodeDataUrl: '',
+    pairingCode: '',
+    pairingCodeFormatted: '',
+    pairingPhone: '',
+    pairingExpiresAt: null,
     sentCount: 0,
     logs: [],
     lastError: null
@@ -206,12 +212,12 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
   // عنوان سيرفر الواتساب المعتمد
   const waServerUrl = useMemo(() => getResolvedWhatsAppServerUrl(), []);
 
-  // معرف الجلسة المعزولة الخاصة بهذا الفرع حصراً
+  // معرف الجلسة المعزولة الخاصة بهذا الفرع حصراً (والرجوع لجلسة hr_main عندما يكون المالك في وضع all)
   const branchSessionId = useMemo(() => {
-    const raw = String(branchId || branch?.id || 'default').trim();
-    if (!raw || raw === 'default' || raw === 'main') return 'default';
+    const raw = String(branchId || branch?.id || '').trim();
+    if (!raw || raw === 'default' || raw === 'main' || raw === 'all') return 'hr_main';
     const cleanId = raw.replace(/^(branch_)+/i, '');
-    return cleanId ? `branch_${cleanId}` : 'default';
+    return cleanId ? `branch_${cleanId}` : 'hr_main';
   }, [branchId, branch?.id]);
 
   // جلب إعدادات المشتريات ومستحضرات التجميل وأرقام المالك المحفوظة
@@ -555,6 +561,10 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
         phone: data.phone || '',
         deviceName: data.deviceName || '',
         qrCodeDataUrl: data.qrCodeDataUrl || '',
+        pairingCode: data.pairingCode || '',
+        pairingCodeFormatted: data.pairingCodeFormatted || '',
+        pairingPhone: data.pairingPhone || '',
+        pairingExpiresAt: data.pairingExpiresAt || null,
         sentCount: data.sentCount || 0,
         logs: Array.isArray(data.logs) ? data.logs : [],
         lastError: data.lastError || null
@@ -570,19 +580,39 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
     }
   }, [waServerUrl, branchSessionId]);
 
-  // فحص دوري كل 4 ثوانٍ عند انتظار مسح الـ QR أو دوري كل 25 ثانية
+  // فحص دوري كل 4 ثوانٍ عند انتظار الاقتران أو دوري كل 25 ثانية
   useEffect(() => {
     fetchWhatsAppStatus();
     const interval = setInterval(() => {
       fetchWhatsAppStatus(true);
-    }, waState.status === 'QR_READY' ? 4000 : 25000);
+    }, isWhatsAppPendingPairingStatus(waState.status) ? 4000 : 25000);
 
     return () => clearInterval(interval);
   }, [fetchWhatsAppStatus, waState.status]);
 
+  const handleRequestOutstockPhonePairing = useCallback(async (phone) => {
+    const res = await requestSessionPairingCode({
+      serverUrl: waServerUrl,
+      sessionId: branchSessionId,
+      phone
+    });
+    if (res?.success) {
+      setWaState((prev) => ({
+        ...prev,
+        status: res.status || 'PAIRING_CODE_READY',
+        qrCodeDataUrl: '',
+        pairingCode: res.pairingCode || '',
+        pairingCodeFormatted: res.pairingCodeFormatted || '',
+        pairingPhone: res.pairingPhone || '',
+        pairingExpiresAt: res.pairingExpiresAt || null
+      }));
+    }
+    return res;
+  }, [waServerUrl, branchSessionId]);
+
   // جلب الطلبات الأخيرة لربط المراسلة
   useEffect(() => {
-    if (branchId) {
+    if (branchId && branchId !== 'all') {
       outstockGetOrders({ branchId, limit: 20 })
         .then(res => {
           if (res?.success && Array.isArray(res.orders)) {
@@ -876,11 +906,11 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
               width: '46px',
               height: '46px',
               borderRadius: '12px',
-              background: waState.status === 'CONNECTED' ? '#dcfce7' : waState.status === 'QR_READY' ? '#fef9c3' : '#fee2e2',
+              background: waState.status === 'CONNECTED' ? '#dcfce7' : isWhatsAppPendingPairingStatus(waState.status) ? '#fef9c3' : '#fee2e2',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              color: waState.status === 'CONNECTED' ? '#16a34a' : waState.status === 'QR_READY' ? '#ca8a04' : '#dc2626'
+              color: waState.status === 'CONNECTED' ? '#16a34a' : isWhatsAppPendingPairingStatus(waState.status) ? '#ca8a04' : '#dc2626'
             }}>
               <MessageSquare size={24} />
             </div>
@@ -906,7 +936,7 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
                     متصل ونشط
                   </span>
                 )}
-                {waState.status === 'QR_READY' && (
+                {isWhatsAppPendingPairingStatus(waState.status) && (
                   <span style={{
                     background: '#ca8a04',
                     color: '#ffffff',
@@ -919,7 +949,7 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
                     gap: '4px'
                   }}>
                     <QrCode size={12} />
-                    بانتظار المسح (Scan QR)
+                    {waState.status === 'PAIRING_CODE_READY' ? 'بانتظار إدخال رمز الأمان' : 'بانتظار الربط (QR أو رقم)'}
                   </span>
                 )}
                 {waState.status === 'DISCONNECTED' && (
@@ -1003,49 +1033,24 @@ export default function OutstockWhatsAppCenterTab({ branchId, branch, currentPha
           </div>
         </div>
 
-        {/* ── حالة انتظار الـ QR Code (Scan Section) ── */}
-        {waState.status === 'QR_READY' && waState.qrCodeDataUrl && (
-          <div style={{
-            marginTop: '16px',
-            padding: '16px',
-            background: '#fffbeb',
-            border: '1.5px dashed #f59e0b',
-            borderRadius: '14px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: '24px',
-            flexWrap: 'wrap'
-          }}>
-            <div style={{
-              background: '#ffffff',
-              padding: '10px',
-              borderRadius: '12px',
-              boxShadow: '0 4px 12px rgba(0,0,0,0.08)',
-              border: '1px solid #e2e8f0'
-            }}>
-              <img
-                src={waState.qrCodeDataUrl}
-                alt="WhatsApp QR Code"
-                style={{ width: '200px', height: '200px', display: 'block' }}
-              />
-            </div>
-
-            <div style={{ maxWidth: '380px' }}>
-              <h4 style={{ margin: '0 0 8px', fontSize: '15px', fontWeight: '900', color: '#92400e', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <Smartphone size={18} />
-                <span>خطوات ربط هاتف الصيدلية:</span>
-              </h4>
-              <ol style={{ margin: 0, paddingRight: '20px', fontSize: '12.5px', color: '#78350f', lineHeight: 1.6 }}>
-                <li>افتح تطبيق <strong>WhatsApp</strong> على هاتف الصيدلية أو مسؤول الشيفت.</li>
-                <li>اضغط على <strong>القائمة (⋮)</strong> أو الإعدادات ➔ <strong>الأجهزة المرتبطة (Linked Devices)</strong>.</li>
-                <li>اضغط على <strong>ربط جهاز (Link a Device)</strong>.</li>
-                <li>وجّه كاميرا الهاتف نحو مربع الـ QR المقابل ليتم الاتصال فورياً.</li>
-              </ol>
-              <div style={{ marginTop: '10px', fontSize: '11px', color: '#b45309' }}>
-                ⏳ يتجدد الرمز تلقائياً كل بضع ثوانٍ لحمايتك.
-              </div>
-            </div>
+        {/* ── حالة انتظار الاقتران (QR Code أو رقم الهاتف) ── */}
+        {((waState.status === 'QR_READY' && waState.qrCodeDataUrl) || waState.status === 'PAIRING_CODE_READY' || Boolean(waState.pairingCode)) && (
+          <div style={{ marginTop: '16px' }}>
+            <WhatsAppPairingBox
+              status={waState.status}
+              qrCodeDataUrl={waState.qrCodeDataUrl}
+              pairingCode={waState.pairingCode}
+              pairingCodeFormatted={waState.pairingCodeFormatted}
+              pairingPhone={waState.pairingPhone}
+              pairingExpiresAt={waState.pairingExpiresAt}
+              onRequestPairingCode={handleRequestOutstockPhonePairing}
+              onRefreshQr={handleRestartServer}
+              isActionLoading={isActionLoading}
+              title={`ربط هاتف صيدلية ${branch?.name || ''}`}
+              theme="amber"
+              compact
+              showToast={showToast}
+            />
           </div>
         )}
       </div>

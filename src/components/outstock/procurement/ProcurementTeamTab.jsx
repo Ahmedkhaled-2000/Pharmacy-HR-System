@@ -1215,8 +1215,12 @@ export default function ProcurementTeamTab({ showToast = alert, currentUser = nu
           نافذة إضافة / تعديل عضو فريق مشتريات
       ══════════════════════════════════════════════════════════════════════════ */}
       {isMemberModalOpen && (
-        <div className="outstock-modal-overlay">
-          <div className="outstock-modal-card" style={{ maxWidth: '540px', width: '92%' }}>
+        <div className="outstock-modal-overlay" onClick={() => setIsMemberModalOpen(false)}>
+          <div
+            className="outstock-modal-card modal-xl"
+            style={{ maxWidth: '820px', width: '95%', maxHeight: '90vh', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div
               style={{
                 display: 'flex',

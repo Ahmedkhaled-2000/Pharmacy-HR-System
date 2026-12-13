@@ -71,6 +71,7 @@ export default function ProcurementUnavailableTab({ showToast, categoryScope = n
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [branchFilter, setBranchFilter] = useState('all');
+  const [viewMode, setViewMode] = useState('unique_items'); // 'unique_items' (بدون تكرار الفروع والطلبات) | 'by_branch'
   const [categoryFilter, setCategoryFilter] = useState(() =>
     isCosmeticsScope
       ? 'cosmetics'
@@ -183,6 +184,51 @@ export default function ProcurementUnavailableTab({ showToast, categoryScope = n
       return med.includes(q) || branch.includes(q) || barcode.includes(q) || notes.includes(q);
     });
   }, [unavailableItems, searchQuery, branchFilter, isCosmeticsScope, categoryFilter, canViewMedicalSupplies, canViewPaperwork]);
+
+  // تجميع الأصناف غير المتوفرة بعدد الأصناف الفريدة بدون تكرار الفروع أو الطلبات، مع فصل عدد الطلبات والكميات
+  const { dedupedUniqueItems, totalOrdersCount, totalWantedQty } = useMemo(() => {
+    const map = new Map();
+    let ordersSum = 0;
+    let qtySum = 0;
+    for (const item of filteredItems) {
+      const medKey = String(item.medication_name || '').trim().toLowerCase();
+      if (!medKey) continue;
+      const ordCnt = parseInt(item.orders_count || item.customers_waiting_count || 1, 10) || 0;
+      const custCnt = parseInt(item.customers_waiting_count || 0, 10) || 0;
+      const qty = parseInt(item.total_wanted_qty || 1, 10) || 0;
+      ordersSum += ordCnt;
+      qtySum += qty;
+
+      if (!map.has(medKey)) {
+        map.set(medKey, {
+          ...item,
+          medKey,
+          branchEntries: [item],
+          branchesSet: new Set([item.branch_id || item.branch_name || 'all']),
+          total_wanted_qty: qty,
+          customers_waiting_count: custCnt,
+          orders_count: ordCnt
+        });
+      } else {
+        const entry = map.get(medKey);
+        entry.branchEntries.push(item);
+        entry.branchesSet.add(item.branch_id || item.branch_name || 'all');
+        entry.total_wanted_qty += qty;
+        entry.customers_waiting_count += custCnt;
+        entry.orders_count += ordCnt;
+        if (!entry.notes && item.notes) entry.notes = item.notes;
+        if (!entry.barcode && item.barcode) entry.barcode = item.barcode;
+      }
+    }
+    const list = Array.from(map.values()).map((entry) => ({
+      ...entry,
+      branchesCount: entry.branchesSet.size
+    }));
+    list.sort((a, b) => (b.customers_waiting_count - a.customers_waiting_count) || (b.total_wanted_qty - a.total_wanted_qty));
+    return { dedupedUniqueItems: list, totalOrdersCount: ordersSum, totalWantedQty: qtySum };
+  }, [filteredItems]);
+
+  const displayedRows = viewMode === 'unique_items' ? dedupedUniqueItems : filteredItems;
 
   // ── تصدير إكسل ──
   const handleExportExcel = () => {
@@ -578,8 +624,8 @@ export default function ProcurementUnavailableTab({ showToast, categoryScope = n
 
       {/* ── بطاقة جدول الأصناف غير المتوفرة بالسوق ── */}
       <div className="outstock-card">
-        <div className="outstock-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h3 className="outstock-card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+        <div className="outstock-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+          <h3 className="outstock-card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0, flexWrap: 'wrap' }}>
             <span>
               {isCosmeticsScope
                 ? '💄 أرشيف مستحضرات التجميل غير المتوفرة بالسوق (نواقص معلقة)'
@@ -594,15 +640,62 @@ export default function ProcurementUnavailableTab({ showToast, categoryScope = n
               borderRadius: '20px',
               border: '1px solid #fecaca'
             }}>
-              {filteredItems.length} صنف عجز سوقي
+              {dedupedUniqueItems.length} صنف فريد (بدون تكرار)
+            </span>
+            <span style={{
+              fontSize: '11.5px',
+              color: '#1e40af',
+              fontWeight: '700',
+              background: '#eff6ff',
+              padding: '3px 10px',
+              borderRadius: '20px',
+              border: '1px solid #bfdbfe'
+            }}>
+              في {totalOrdersCount} طلب ({filteredItems.length} سجل فرع)
             </span>
           </h3>
 
-          <div style={{ fontSize: '12.5px', color: '#64748b' }}>
-            <span>إجمالي الكمية المطلوبة بالسوق: </span>
-            <strong style={{ color: '#0f172a' }}>
-              {filteredItems.reduce((acc, curr) => acc + (parseInt(curr.total_wanted_qty || 0, 10) || 0), 0)}
-            </strong>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '10px', border: '1px solid #e2e8f0', gap: '3px' }}>
+              <button
+                type="button"
+                onClick={() => setViewMode('unique_items')}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  fontSize: '11.5px',
+                  fontWeight: '800',
+                  cursor: 'pointer',
+                  background: viewMode === 'unique_items' ? '#0f172a' : 'transparent',
+                  color: viewMode === 'unique_items' ? '#ffffff' : '#475569'
+                }}
+              >
+                أصناف بدون تكرار ({dedupedUniqueItems.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('by_branch')}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  fontSize: '11.5px',
+                  fontWeight: '800',
+                  cursor: 'pointer',
+                  background: viewMode === 'by_branch' ? '#0f172a' : 'transparent',
+                  color: viewMode === 'by_branch' ? '#ffffff' : '#475569'
+                }}
+              >
+                تفصيل الفروع ({filteredItems.length})
+              </button>
+            </div>
+            <div style={{ fontSize: '12.5px', color: '#64748b' }}>
+              <span>إجمالي الكمية المطلوبة بالسوق: </span>
+              <strong style={{ color: '#0f172a' }}>
+                {totalWantedQty}
+              </strong>
+            </div>
           </div>
         </div>
 
@@ -656,16 +749,41 @@ export default function ProcurementUnavailableTab({ showToast, categoryScope = n
                 </tr>
               </thead>
               <tbody>
-                {filteredItems.map((item, idx) => {
+                {displayedRows.map((item, idx) => {
+                  const entries = Array.isArray(item.branchEntries) && item.branchEntries.length > 0 ? item.branchEntries : [item];
+                  const isMultiBranch = entries.length > 1;
                   const key = `${item.branch_id}_${item.medication_name}`;
-                  const isNotifying = isNotifyingKey === key;
+                  const isNotifying = entries.some((e) => isNotifyingKey === `${e.branch_id}_${e.medication_name}`);
                   const isGeneralShortage = !item.branch_id || item.branch_id === 'all';
 
                   return (
                     <tr key={idx} style={{ background: idx % 2 === 0 ? '#ffffff' : '#fef2f2' }}>
-                      {/* الفرع */}
+                      {/* الفرع / الفروع */}
                       <td>
-                        {isGeneralShortage ? (
+                        {isMultiBranch ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                            {entries.map((ent, bIdx) => (
+                              <span
+                                key={`br_${bIdx}`}
+                                style={{
+                                  background: !ent.branch_id || ent.branch_id === 'all' ? '#fef3c7' : '#f0fdf4',
+                                  border: !ent.branch_id || ent.branch_id === 'all' ? '1px solid #fde68a' : '1px solid #bbf7d0',
+                                  padding: '3px 7px',
+                                  borderRadius: '6px',
+                                  fontWeight: '800',
+                                  fontSize: '11px',
+                                  color: !ent.branch_id || ent.branch_id === 'all' ? '#92400e' : '#166534',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                              >
+                                <Building2 size={11} />
+                                <span>{!ent.branch_id || ent.branch_id === 'all' ? 'عجز عام' : ent.branch_name} ({ent.customers_waiting_count || 0})</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : isGeneralShortage ? (
                           <span style={{
                             background: '#fef3c7',
                             border: '1px solid #fde68a',
@@ -812,23 +930,51 @@ export default function ProcurementUnavailableTab({ showToast, categoryScope = n
 
                       {/* زر أصبح متوفراً الآن */}
                       <td>
-                        <button
-                          type="button"
-                          disabled={isNotifying}
-                          className="outstock-btn outstock-btn-primary"
-                          style={{
-                            padding: '7px 14px',
-                            fontSize: '12.5px',
-                            width: '100%',
-                            justifyContent: 'center',
-                            background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                            borderColor: '#059669'
-                          }}
-                          onClick={() => handleNotifyRestocked(item)}
-                        >
-                          <Send size={13} />
-                          <span>{isNotifying ? 'جاري الإشعار...' : '🔄 أصبح متوفراً الآن!'}</span>
-                        </button>
+                        {isMultiBranch ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                            {entries.map((ent, bIdx) => {
+                              const entNotifying = isNotifyingKey === `${ent.branch_id}_${ent.medication_name}`;
+                              return (
+                                <button
+                                  key={`btn_${bIdx}`}
+                                  type="button"
+                                  disabled={entNotifying}
+                                  className="outstock-btn outstock-btn-primary"
+                                  style={{
+                                    padding: '5px 10px',
+                                    fontSize: '11.5px',
+                                    width: '100%',
+                                    justifyContent: 'center',
+                                    background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                                    borderColor: '#059669'
+                                  }}
+                                  onClick={() => handleNotifyRestocked(ent)}
+                                >
+                                  <Send size={12} />
+                                  <span>{entNotifying ? 'جاري الإشعار...' : `توفر: ${ent.branch_name || 'كل الفروع'}`}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isNotifying}
+                            className="outstock-btn outstock-btn-primary"
+                            style={{
+                              padding: '7px 14px',
+                              fontSize: '12.5px',
+                              width: '100%',
+                              justifyContent: 'center',
+                              background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                              borderColor: '#059669'
+                            }}
+                            onClick={() => handleNotifyRestocked(entries[0])}
+                          >
+                            <Send size={13} />
+                            <span>{isNotifying ? 'جاري الإشعار...' : '🔄 أصبح متوفراً الآن!'}</span>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

@@ -438,13 +438,15 @@ export function calculateShiftMetrics(shift, state) {
   const daySchedule = hasApprovedRoster ? getEmployeeDaySchedule(shift.employeeId || emp?.id, shift.date, state, shift.branchId) : null;
 
   const isOtherBranchDay = Boolean(daySchedule?.isOtherBranchShift);
-  const isScheduledNoShiftDay = Boolean(hasApprovedRoster && daySchedule && !isOtherBranchDay && isNoShiftDayItem(daySchedule));
-  const isScheduledOffDay = Boolean(hasApprovedRoster && daySchedule && !isScheduledNoShiftDay && !isOtherBranchDay && isOffDayItem(daySchedule));
-  const hasScheduledShiftWindow = Boolean(hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && daySchedule && daySchedule.start && daySchedule.end);
+  const isPreHireScheduleDay = Boolean(daySchedule?.isPreHire);
+  const isScheduledNoShiftDay = Boolean(hasApprovedRoster && daySchedule && !isOtherBranchDay && !isPreHireScheduleDay && isNoShiftDayItem(daySchedule));
+  // الخيار (أ): عند حضور الموظف بفرع الوردية وكان اليوم غير مجدول بهذا الفرع (راحة أسبوعية به)، يُعامل كعمل في يوم راحة أسبوعية
+  const isScheduledOffDay = Boolean(hasApprovedRoster && daySchedule && !isScheduledNoShiftDay && !isPreHireScheduleDay && (isOffDayItem(daySchedule) || daySchedule?.isRestInTargetBranch === true));
+  const hasScheduledShiftWindow = Boolean(hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && !isPreHireScheduleDay && daySchedule && daySchedule.start && daySchedule.end);
 
   // عندما يكون للموظف جدول شهري معتمد لهذا الفرع، تُستمد مواعيد الشفت الرسمية مباشرة من الجدول المعتمد
-  const schedStartStr = (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && (daySchedule?.start || shift.scheduledStart)) || '';
-  const schedEndStr = (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && (daySchedule?.end || shift.scheduledEnd)) || '';
+  const schedStartStr = (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && !isPreHireScheduleDay && (daySchedule?.start || shift.scheduledStart)) || '';
+  const schedEndStr = (hasApprovedRoster && !isScheduledOffDay && !isScheduledNoShiftDay && !isOtherBranchDay && !isPreHireScheduleDay && (daySchedule?.end || shift.scheduledEnd)) || '';
 
   let scheduledHours = profileHours;
   if (isScheduledOffDay || isScheduledNoShiftDay) {

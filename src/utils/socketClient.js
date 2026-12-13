@@ -14,6 +14,10 @@ const getSocketUrl = () => {
       const customApi = localStorage.getItem('app_custom_cloud_api_url');
       if (customApi && customApi.startsWith('http')) {
         let clean = customApi.replace(/\/+$/, '').replace(/\/api$/, '');
+        if (/169[\.\-]58[\.\-]214[\.\-]20|63[\.\-]183[\.\-]147[\.\-]199|sslip\.io|pharmacore\.site/i.test(clean)) {
+          clean = 'https://pharmasystem.net';
+          try { localStorage.setItem('app_custom_cloud_api_url', `${clean}/api`); } catch {}
+        }
         if (window.location?.protocol === 'https:' && clean.startsWith('http:')) {
           clean = clean.replace(/^http:/, 'https:');
         }
@@ -40,7 +44,7 @@ const getSocketUrl = () => {
     }
     return sUrl;
   }
-  return 'https://169-58-214-20.sslip.io';
+  return 'https://pharmasystem.net';
 };
 
 export const SOCKET_SERVER_URL = getSocketUrl();
@@ -188,6 +192,13 @@ export function subscribeToLiveState(callback, key = 'pharmacy-tracker-data') {
   if (!s || typeof callback !== 'function') return () => {};
 
   const handler = (payload) => {
+    if (
+      payload &&
+      ((payload.clientId && payload.clientId === CLIENT_SESSION_ID) ||
+        (payload.originClientId && payload.originClientId === CLIENT_SESSION_ID))
+    ) {
+      return;
+    }
     if (payload && (!payload.key || payload.key === key)) {
       console.log('⚡ [Socket.io] استلام تحديث فوري جديد من جهاز آخر (Realtime Sync)');
       callback(payload.value);
@@ -287,6 +298,9 @@ export function subscribeToLiveRequestUpdates(onUpdated) {
 
   const updateHandler = (payload) => {
     try {
+      if (payload && ((payload.clientId && payload.clientId === CLIENT_SESSION_ID) || (payload.originClientId && payload.originClientId === CLIENT_SESSION_ID))) {
+        return;
+      }
       onUpdated?.(payload);
     } catch (e) {
       console.warn('[Socket.io] Error handling request:updated:', e);
@@ -392,7 +406,11 @@ export function subscribeToEntityChanges(onEntityChanged) {
   const handler = (payload) => {
     try {
       // تجاهل التحديث إذا كان مرسلاً من نفس النافذة أو الجلسة الحالية
-      if (payload && payload.clientId && payload.clientId === CLIENT_SESSION_ID) {
+      if (
+        payload &&
+        ((payload.clientId && payload.clientId === CLIENT_SESSION_ID) ||
+          (payload.originClientId && payload.originClientId === CLIENT_SESSION_ID))
+      ) {
         return;
       }
       onEntityChanged(payload);

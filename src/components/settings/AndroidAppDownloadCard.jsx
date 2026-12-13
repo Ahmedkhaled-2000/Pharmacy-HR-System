@@ -12,7 +12,8 @@ export default function AndroidAppDownloadCard({
   isCompact = false,
   state,
   setState,
-  saveState
+  saveState,
+  executeWithOwnerGuard
 }) {
   const [copied, setCopied] = useState(false);
   const [serverManifest, setServerManifest] = useState(null);
@@ -583,7 +584,7 @@ export default function AndroidAppDownloadCard({
                 dir="ltr"
                 value={draftUrl}
                 onChange={(e) => setDraftUrl(e.target.value)}
-                placeholder="https://169-58-214-20.sslip.io/downloads/pharmacy-employee-portal.apk"
+                placeholder="https://pharmasystem.net/downloads/pharmacy-employee-portal.apk"
                 style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #99f6e4', fontSize: '13px', fontWeight: 600 }}
               />
             </div>
@@ -865,13 +866,14 @@ export default function AndroidAppDownloadCard({
         </div>
       </div>
 
-      {/* وحدة إدارة والتحكم في صلاحيات صفحات وميزات تطبيق الأندرويد */}
+      {/* وحدة إدارة والتحكم الموحدة في صلاحيات صفحات وميزات تطبيق الأندرويد */}
       {!isCompact && state && (
         <AndroidPermissionsManager
           state={state}
           setState={setState}
           saveState={saveState}
           showToast={showToast}
+          executeWithOwnerGuard={executeWithOwnerGuard}
         />
       )}
     </div>

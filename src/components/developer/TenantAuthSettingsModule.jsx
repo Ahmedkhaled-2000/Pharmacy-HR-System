@@ -18,7 +18,7 @@ export default function TenantAuthSettingsModule({
     enable_workspace_switcher: true,
     enable_subdomain_routing: true,
     enable_mobile_tenant_binding: true,
-    root_domain: 'pharmacore.site'
+    root_domain: 'pharmasystem.net'
   });
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -399,7 +399,7 @@ export default function TenantAuthSettingsModule({
               </h3>
             </div>
             <p style={{ margin: '0 0 16px 0', fontSize: '12.5px', color: '#64748b', lineHeight: '1.5' }}>
-              توجيه كل شركة تلقائياً عبر رابطها المخصص (مثل <code>alamal.pharmacore.site</code>):
+              توجيه كل شركة تلقائياً عبر رابطها المخصص (مثل <code>alamal.pharmasystem.net</code>):
             </p>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -434,7 +434,7 @@ export default function TenantAuthSettingsModule({
                   value={authSettings.root_domain}
                   onChange={(e) => setAuthSettings(prev => ({ ...prev, root_domain: e.target.value.trim().toLowerCase() }))}
                   className="dev-input-light"
-                  placeholder="pharmacore.site"
+                  placeholder="pharmasystem.net"
                   style={{ direction: 'ltr', textAlign: 'left', fontFamily: 'monospace', fontWeight: 700 }}
                 />
               </div>

@@ -309,28 +309,30 @@ export default function BranchStaffDensityChart({
                 fontWeight: selectedHour === item.hour ? 900 : 700,
                 color: selectedHour === item.hour ? '#0284c7' : '#475569',
                 cursor: 'pointer',
-                position: 'relative'
+                position: 'relative',
+                paddingTop: '14px'
               }}
             >
-              {item.hourLabel}
               {item.hour === 23 && (
                 <span
                   style={{
                     position: 'absolute',
-                    [isRTL ? 'left' : 'right']: '-2px',
-                    top: '-2px',
-                    fontSize: '9px',
+                    [isRTL ? 'left' : 'right']: '1px',
+                    top: '0px',
+                    fontSize: '8.5px',
                     fontWeight: 800,
                     color: '#dc2626',
                     background: '#fee2e2',
-                    padding: '1px 3px',
-                    borderRadius: '4px'
+                    padding: '0 3px',
+                    borderRadius: '4px',
+                    lineHeight: '13px'
                   }}
                   title="نهاية اليوم 23:59"
                 >
                   23:59
                 </span>
               )}
+              {item.hourLabel}
             </div>
           ))}
         </div>
