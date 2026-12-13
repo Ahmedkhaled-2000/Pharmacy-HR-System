@@ -515,8 +515,8 @@ function startLocalStaticServer(distDir) {
 function fetchCloudDataDirect() {
   return new Promise((resolve, reject) => {
     const cb = `_cb=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const targetUrl = `https://169-58-214-20.sslip.io/api/settings?key=pharmacy-tracker-data&${cb}`;
-    const fallbackUrl = `http://169.58.214.20:5000/api/settings?key=pharmacy-tracker-data&${cb}`;
+    const targetUrl = `https://pharmasystem.net/api/settings?key=pharmacy-tracker-data&${cb}`;
+    const fallbackUrl = `https://169-58-214-20.sslip.io/api/settings?key=pharmacy-tracker-data&${cb}`;
 
     const executeFetch = (urlToUse) => {
       const isHttps = urlToUse.startsWith('https');
@@ -613,7 +613,7 @@ async function ensureLocalStatePopulated() {
     }
 
     if (needsFetch) {
-      console.log('[Desktop State] Local state empty or missing. Fetching from new VPS (169.58.214.20)...');
+      console.log('[Desktop State] Local state empty or missing. Fetching from Cloud VPS (pharmasystem.net)...');
       const cloudData = await fetchCloudDataDirect();
       if (cloudData && Array.isArray(cloudData.employees) && cloudData.employees.length > 0) {
         fs.writeFileSync(LOCAL_STATE_FILE, JSON.stringify(cloudData), 'utf8');
@@ -1504,6 +1504,42 @@ ipcMain.handle('whatsapp:force-reset', async () => {
       });
       postReq.on('error', (err) => resolve({ success: false, error: err.message }));
       postReq.on('timeout', () => { postReq.destroy(); resolve({ success: false, error: 'Timeout' }); });
+      postReq.end();
+    } catch (e) {
+      resolve({ success: false, error: e.message });
+    }
+  });
+});
+
+ipcMain.handle('whatsapp:request-pairing-code', async (_event, payload = {}) => {
+  return new Promise((resolve) => {
+    try {
+      const bodyStr = JSON.stringify({
+        sessionId: payload?.sessionId || 'hr_main',
+        phone: payload?.phone || '',
+        forceReset: Boolean(payload?.forceReset)
+      });
+      const postReq = http.request('http://127.0.0.1:3100/api/pair-code', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(bodyStr)
+        },
+        timeout: 22000
+      }, (res) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(data));
+          } catch {
+            resolve({ success: false, error: 'استجابة غير صالحة من خادم الواتساب' });
+          }
+        });
+      });
+      postReq.on('error', (err) => resolve({ success: false, error: err.message }));
+      postReq.on('timeout', () => { postReq.destroy(); resolve({ success: false, error: 'انتهت مهلة الاتصال بخادم الواتساب' }); });
+      postReq.write(bodyStr);
       postReq.end();
     } catch (e) {
       resolve({ success: false, error: e.message });

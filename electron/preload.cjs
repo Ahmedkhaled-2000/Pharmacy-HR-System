@@ -71,6 +71,7 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   restartWhatsAppServer: () => ipcRenderer.invoke('whatsapp:restart-server'),
   logoutWhatsAppServer: () => ipcRenderer.invoke('whatsapp:logout'),
   forceResetWhatsAppServer: () => ipcRenderer.invoke('whatsapp:force-reset'),
+  requestWhatsAppPairingCode: (payload) => ipcRenderer.invoke('whatsapp:request-pairing-code', payload),
   getWhatsAppServerHealth: () => ipcRenderer.invoke('whatsapp:get-health'),
   getWhatsAppServerStatus: () => ipcRenderer.invoke('whatsapp:get-status'),
   getNetworkInfo: () => ipcRenderer.invoke('whatsapp:get-network-info'),

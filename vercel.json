@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://169-58-214-20.sslip.io/api/:path*"
+      "destination": "https://pharmasystem.net/api/:path*"
     },
     {
       "source": "/(.*)",

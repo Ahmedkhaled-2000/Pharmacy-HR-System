@@ -57,8 +57,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: 5000
-      PUBLIC_APP_URL: "https://169-58-214-20.sslip.io"
-      PUBLIC_SYSTEM_URL: "https://169-58-214-20.sslip.io"
+      PUBLIC_APP_URL: "https://pharmasystem.net"
+      PUBLIC_SYSTEM_URL: "https://pharmasystem.net"
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: postgres
@@ -71,7 +71,7 @@ services:
       AUTH_SECRET: "pharmacy_auth_secret_key_2026_pharmacore_site_secure"
       NODE_OPTIONS: "--max-old-space-size=384"
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5001:5000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -101,6 +101,25 @@ services:
       resources:
         limits:
           memory: 150M
+
+  hr-pdf-worker:
+    container_name: hr-pdf-worker
+    image: hr-system-stack-hr-whatsapp
+    restart: unless-stopped
+    command: ["node", "server/pdf-worker.js"]
+    environment:
+      NODE_ENV: production
+      PORT: 3200
+      PDF_WORKER_PORT: 3200
+      PDF_POOL_SIZE: 3
+    ports:
+      - "127.0.0.1:3200:3200"
+    volumes:
+      - ./server/pdf-worker.js:/app/server/pdf-worker.js:ro
+    deploy:
+      resources:
+        limits:
+          memory: 768M
 
 volumes:
   postgres-data:
