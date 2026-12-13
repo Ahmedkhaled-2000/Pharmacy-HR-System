@@ -1,0 +1,11 @@
+{
+  "name": "pharma-print-bridge",
+  "version": "1.0.2",
+  "description": "جسر طباعة الكاشير الذكي — Pharma Print Bridge Pro (LAN + Cloud Relay + Windows Silent + Raw ESC/POS)",
+  "main": "main.cjs",
+  "author": "Pharma Core Systems",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron ."
+  }
+}

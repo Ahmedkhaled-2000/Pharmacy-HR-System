@@ -187,8 +187,33 @@ function applyAutoStart(enabled) {
 }
 
 // معالجات اتصالات IPC مع الواجهة الرسومية
+let settingsUnlockedUntilMs = 0;
+
+function isSettingsAuthorized(password) {
+  if (Date.now() < settingsUnlockedUntilMs) return true;
+  if (typeof SentinelDaemon.verifyAdminPassword === 'function' && SentinelDaemon.verifyAdminPassword(password)) {
+    settingsUnlockedUntilMs = Date.now() + 10 * 60 * 1000;
+    return true;
+  }
+  return false;
+}
+
 function setupIpc() {
   ipcMain.handle('sentinel:get-state', () => daemon.getState());
+
+  ipcMain.handle('sentinel:verify-password', (_event, password) => {
+    const ok = typeof SentinelDaemon.verifyAdminPassword === 'function' && SentinelDaemon.verifyAdminPassword(password);
+    if (ok) {
+      settingsUnlockedUntilMs = Date.now() + 10 * 60 * 1000;
+      return { ok: true };
+    }
+    return { ok: false, error: 'كلمة المرور غير صحيحة' };
+  });
+
+  ipcMain.handle('sentinel:lock-settings', () => {
+    settingsUnlockedUntilMs = 0;
+    return { ok: true };
+  });
 
   ipcMain.handle('sentinel:trigger-heal', async () => {
     return await daemon.triggerSoftReboot(false);
@@ -199,12 +224,63 @@ function setupIpc() {
     return daemon.getState();
   });
 
-  ipcMain.handle('sentinel:save-settings', (_event, newSettings) => {
+  ipcMain.handle('sentinel:scan-lan', async () => {
+    const res = await daemon.scanLanNow(false);
+    await daemon.runCycle();
+    return { scan: res, state: daemon.getState() };
+  });
+
+  ipcMain.handle('sentinel:save-settings', (_event, payload) => {
+    const newSettings = payload && payload.settings ? payload.settings : payload;
+    const pwd = payload && payload.password ? payload.password : undefined;
+    if (!isSettingsAuthorized(pwd)) {
+      return { ok: false, error: 'يجب إدخال كلمة المرور الصحيحة لتعديل الإعدادات', state: daemon.getState() };
+    }
     daemon.saveSettings(newSettings);
     if (newSettings.autoStartWithWindows !== undefined) {
       applyAutoStart(newSettings.autoStartWithWindows);
     }
-    return daemon.getState();
+    return { ok: true, state: daemon.getState() };
+  });
+
+  ipcMain.handle('sentinel:set-cloud-port', async (_event, payload) => {
+    if (!isSettingsAuthorized(payload?.password)) {
+      return { success: false, reason: 'يجب فتح قفل الإعدادات بكلمة المرور أولاً' };
+    }
+    return await daemon.tryChangeCloudPort80({
+      serverIp: payload?.serverIp,
+      serverPort: payload?.serverPort || 80
+    });
+  });
+
+  ipcMain.handle('sentinel:sync-time', async () => {
+    return await daemon.syncTimeNow();
+  });
+
+  ipcMain.handle('sentinel:sync-users', async () => {
+    return await daemon.syncUsersNow();
+  });
+
+  ipcMain.handle('sentinel:run-commands', async () => {
+    return await daemon.pollAndExecutePendingCommands();
+  });
+
+  ipcMain.handle('sentinel:clear-logs', async (_event, payload) => {
+    if (!isSettingsAuthorized(payload?.password)) {
+      return { success: false, reason: 'يجب فتح قفل الإعدادات بكلمة المرور أولاً' };
+    }
+    return await daemon.clearDeviceLogsNow();
+  });
+
+  ipcMain.handle('sentinel:reboot-device', async (_event, payload) => {
+    if (!isSettingsAuthorized(payload?.password)) {
+      return { success: false, reason: 'يجب فتح قفل الإعدادات بكلمة المرور أولاً' };
+    }
+    return await daemon.triggerSoftReboot(false, payload?.target || null);
+  });
+
+  ipcMain.handle('sentinel:check-update', async () => {
+    return await daemon.checkForUpdates(true);
   });
 
   ipcMain.on('window:minimize', () => {
@@ -239,6 +315,28 @@ function setupIpc() {
         body: 'أعيد تنشيط كارت شبكة الماكينة برمجياً وعادت للاتصال بالسيرفر دون لمس الراوتر.'
       }).show();
     }
+  });
+
+  daemon.on('heal-blocked', (data) => {
+    if (Notification.isSupported() && daemon.settings.showNotifications !== false) {
+      new Notification({
+        title: '⚠️ تنبيه اتصال ماكينة البصمة',
+        body: data?.message || 'تم إيقاف الإنعاش التلقائي مؤقتاً بعد 3 محاولات؛ تأكد من ضبط المنفذ 80 بالماكينة.'
+      }).show();
+    }
+  });
+
+  daemon.on('update-ready', (data) => {
+    if (Notification.isSupported() && daemon.settings.showNotifications !== false) {
+      new Notification({
+        title: `🚀 تم تحديث حارس البصمة إلى v${data?.version || ''}`,
+        body: 'جاري إعادة تشغيل البرنامج تلقائياً لتفعيل التحديث الجديد...'
+      }).show();
+    }
+    setTimeout(() => {
+      app.relaunch({ args: process.argv.slice(1) });
+      app.exit(0);
+    }, 1500);
   });
 }
 

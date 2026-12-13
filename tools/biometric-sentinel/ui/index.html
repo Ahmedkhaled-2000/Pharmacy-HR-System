@@ -396,14 +396,48 @@
     .modal-content {
       background: #1e293b;
       border: 1px solid #334155;
-      width: 480px;
-      max-width: 90%;
+      width: 540px;
+      max-width: 94%;
+      max-height: 88vh;
+      overflow-y: auto;
       border-radius: 16px;
-      padding: 24px;
+      padding: 22px;
       box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
+    }
+
+    .control-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .control-feedback {
+      font-size: 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      display: none;
+      line-height: 1.5;
+    }
+
+    .control-feedback.show {
+      display: block;
+    }
+
+    .version-badge {
+      font-size: 11px;
+      font-weight: 700;
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      padding: 2px 8px;
+      border-radius: 99px;
+      margin-right: 6px;
     }
 
     .modal-title {
@@ -511,6 +545,7 @@
     <div class="title-bar-info">
       <span>🏛️</span>
       <span>حارس البصمة التلقائي — Pharma Sentinel Pro</span>
+      <span class="version-badge" id="appVersionBadge">v1.2.0</span>
     </div>
     <div class="window-controls">
       <button class="win-btn" id="btnMin" title="تصغير">🗕</button>
@@ -563,17 +598,25 @@
           <div class="card-icon">☁️</div>
           <div class="status-indicator checking" id="indicatorCloud"></div>
         </div>
-        <div class="card-title">خادم السحاب المركزي</div>
-        <div class="card-message" id="msgCloud">جاري فحص حالة المسار السحابي...</div>
-        <div class="card-meta" id="metaCloud">الخادم: 169.58.214.20</div>
+        <div class="card-title">اتصال الماكينة بالسحاب</div>
+        <div class="card-message" id="msgCloud">جاري فحص حالة الماكينة على السيرفر...</div>
+        <div class="card-meta" id="metaCloud">الخادم: pharmasystem.net</div>
       </div>
     </div>
 
     <!-- Quick Stats Ribbon -->
     <div class="stats-ribbon">
       <div class="stat-item">
-        <span>⚡ عمليات الإنعاش التلقائي الناجحة:</span>
+        <span>🌉 الجسر التلقائي (4370➔443):</span>
+        <strong id="statBridge">في وضع الاستعداد</strong>
+      </div>
+      <div class="stat-item">
+        <span>⚡ عمليات الإنعاش:</span>
         <strong id="statHealCount">0</strong>
+      </div>
+      <div class="stat-item">
+        <span>⚙️ أوامر السيرفر المنفذة:</span>
+        <strong id="statCmds">0</strong>
       </div>
       <div class="stat-item">
         <span>🕒 آخر إنعاش:</span>
@@ -595,9 +638,17 @@
         <span>🔄</span>
         <span>فحص فوري شامل</span>
       </button>
+      <button class="btn btn-secondary" id="btnScanLan">
+        <span>🔍</span>
+        <span>بحث تلقائي عن الماكينة</span>
+      </button>
       <button class="btn btn-ghost" id="btnOpenSettings">
-        <span>⚙️</span>
-        <span>إعدادات الفرع</span>
+        <span>🔒</span>
+        <span>إعدادات الفرع والتحكم</span>
+      </button>
+      <button class="btn btn-ghost" id="btnCheckUpdate">
+        <span>⬇️</span>
+        <span id="lblUpdateBtn">فحص التحديثات</span>
       </button>
       <button class="btn btn-ghost" id="btnHideTray">
         <span>📥</span>
@@ -618,32 +669,102 @@
 
   </div>
 
-  <!-- Settings Modal -->
+  <!-- Password Lock Modal -->
+  <div class="modal-backdrop" id="passwordModal">
+    <div class="modal-content" style="width: 390px;">
+      <div class="modal-title">
+        <span>🔒</span>
+        <span>تحقق الأمان — إعدادات الفرع</span>
+      </div>
+      <p style="font-size: 12.5px; color: #94a3b8; line-height: 1.6;">
+        هذه المنطقة محمية لمنع أي تعديل غير مصرح به في إعدادات ماكينة البصمة أو منفذ السيرفر. أدخل كلمة المرور للمتابعة:
+      </p>
+      <div class="form-group">
+        <label>كلمة المرور:</label>
+        <input type="password" class="form-control" id="inpAdminPassword" placeholder="أدخل كلمة المرور..." autocomplete="off">
+      </div>
+      <div id="pwdErrorMsg" style="display: none; font-size: 12px; color: #f87171; background: rgba(239,68,68,0.12); padding: 7px 10px; border-radius: 6px; border: 1px solid rgba(239,68,68,0.25);">
+        ❌ كلمة المرور غير صحيحة
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px;">
+        <button class="btn btn-ghost" id="btnCancelPassword">إلغاء</button>
+        <button class="btn btn-heal" id="btnSubmitPassword" style="flex: none; padding: 8px 18px;">🔓 فتح الإعدادات</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Machine Control Modal -->
   <div class="modal-backdrop" id="settingsModal">
     <div class="modal-content">
       <div class="modal-title">
         <span>⚙️</span>
-        <span>إعدادات الفرع وحارس البصمة</span>
+        <span>إعدادات الفرع والتحكم في الماكينة (TCP 4370)</span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+        <div class="form-group">
+          <label>عنوان IP ماكينة البصمة (LAN):</label>
+          <input type="text" class="form-control" id="inpDeviceIp" value="192.168.1.220">
+        </div>
+        <div class="form-group">
+          <label>منفذ الماكينة المحلي (Port):</label>
+          <input type="number" class="form-control" id="inpDevicePort" value="4370">
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+        <div class="form-group">
+          <label>الرقم التسلسلي (Serial Number):</label>
+          <input type="text" class="form-control" id="inpDeviceSerial" value="EUF7242701598">
+        </div>
+        <div class="form-group">
+          <label>عنوان خادم السحاب (Cloud IP):</label>
+          <input type="text" class="form-control" id="inpCloudIp" value="169.58.214.20">
+        </div>
       </div>
 
       <div class="form-group">
-        <label>عنوان IP ماكينة البصمة على شبكة الصيدلية:</label>
-        <input type="text" class="form-control" id="inpDeviceIp" value="192.168.1.220">
+        <label>منفذ خادم السحاب المستهدف بالماكينة (Server Port — الافتراضي 80):</label>
+        <input type="number" class="form-control" id="inpTargetCloudPort" value="80">
       </div>
 
-      <div class="form-group">
-        <label>منفذ الماكينة المحلي (Port):</label>
-        <input type="number" class="form-control" id="inpDevicePort" value="4370">
+      <!-- Machine Control via 4370 -->
+      <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid #334155; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px;">
+        <div style="font-size: 12.5px; font-weight: 700; color: #38bdf8;">🎛️ التحكم المباشر في الماكينة عبر المنفذ 4370</div>
+        <div class="control-grid">
+          <button class="btn btn-secondary" id="btnTryPort80" style="font-size: 12px; padding: 8px 10px;">🌐 محاولة تغيير المنفذ لـ 80</button>
+          <button class="btn btn-secondary" id="btnSyncTime" style="font-size: 12px; padding: 8px 10px;">🕒 مزامنة ساعة الماكينة</button>
+          <button class="btn btn-secondary" id="btnSyncUsers" style="font-size: 12px; padding: 8px 10px;">👥 مزامنة الموظفين للسيرفر</button>
+          <button class="btn btn-secondary" id="btnRunCommands" style="font-size: 12px; padding: 8px 10px;">⚡ تنفيذ أوامر السيرفر الآن</button>
+        </div>
+        <button class="btn btn-heal" id="btnRebootDeviceInSettings" style="font-size: 12px; padding: 8px 12px;">🔄 إرسال أمر إعادة تشغيل جهاز البصمة الآن (Reboot 4370 / Cloud)</button>
+        <div id="admsProxyBox" style="font-size: 11.5px; background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25); border-radius: 8px; padding: 8px 10px; color: #bae6fd; line-height: 1.55;">
+          🚇 <strong>نفق ADMS المحلي المشفّر:</strong> <span id="lblAdmsProxyAddr">جاري التحضير...</span>
+        </div>
+        <button class="btn btn-ghost" id="btnClearLogs" style="font-size: 11.5px; padding: 7px 10px; color: #fca5a5; border-color: rgba(239,68,68,0.3);">🗑️ مسح سجل الحركات من ذاكرة الماكينة (CLEAR LOG)</button>
+        <div class="control-feedback" id="controlFeedback"></div>
       </div>
 
-      <div class="form-group">
-        <label>الرقم التسلسلي للماكينة (Serial Number):</label>
-        <input type="text" class="form-control" id="inpDeviceSerial" value="EUF7242701598">
+      <div class="toggle-row">
+        <div>
+          <div class="toggle-label">الجسر التلقائي ونقل الأوامر (4370 ➔ HTTPS 443)</div>
+          <div class="toggle-sub">سحب البصمات وتنفيذ أوامر السيرفر محلياً عند تعطل المنفذ 5000</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkBridgeEnabled" checked>
+          <span class="slider"></span>
+        </label>
       </div>
 
-      <div class="form-group">
-        <label>عنوان خادم السحاب المباشر (Cloud Server IP):</label>
-        <input type="text" class="form-control" id="inpCloudIp" value="169.58.214.20">
+      <div class="toggle-row">
+        <div>
+          <div class="toggle-label">التحديث التلقائي الداخلي (OTA Auto-Update)</div>
+          <div class="toggle-sub">تحميل وتثبيت التحديثات الجديدة تلقائياً دون إعادة تثبيت البرنامج</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkAutoUpdate" checked>
+          <span class="slider"></span>
+        </label>
       </div>
 
       <div class="toggle-row">
@@ -668,8 +789,8 @@
         </label>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px;">
-        <button class="btn btn-ghost" id="btnCloseSettings">إلغاء</button>
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px;">
+        <button class="btn btn-ghost" id="btnCloseSettings">إغلاق</button>
         <button class="btn btn-heal" id="btnSaveSettings" style="flex: none; padding: 8px 20px;">💾 حفظ الإعدادات</button>
       </div>
     </div>
@@ -681,11 +802,22 @@
     const btnClose = document.getElementById('btnClose');
     const btnTriggerHeal = document.getElementById('btnTriggerHeal');
     const btnDiagnose = document.getElementById('btnDiagnose');
+    const btnScanLan = document.getElementById('btnScanLan');
     const btnOpenSettings = document.getElementById('btnOpenSettings');
+    const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+    const lblUpdateBtn = document.getElementById('lblUpdateBtn');
+    const appVersionBadge = document.getElementById('appVersionBadge');
     const btnCloseSettings = document.getElementById('btnCloseSettings');
     const btnSaveSettings = document.getElementById('btnSaveSettings');
     const btnHideTray = document.getElementById('btnHideTray');
     const settingsModal = document.getElementById('settingsModal');
+    const passwordModal = document.getElementById('passwordModal');
+    const inpAdminPassword = document.getElementById('inpAdminPassword');
+    const pwdErrorMsg = document.getElementById('pwdErrorMsg');
+    const btnCancelPassword = document.getElementById('btnCancelPassword');
+    const btnSubmitPassword = document.getElementById('btnSubmitPassword');
+    const controlFeedback = document.getElementById('controlFeedback');
+    let sessionVerifiedPwd = '';
 
     // UI Badges
     const indicatorInternet = document.getElementById('indicatorInternet');
@@ -697,6 +829,8 @@
     const metaInternet = document.getElementById('metaInternet');
     const metaDevice = document.getElementById('metaDevice');
     const metaCloud = document.getElementById('metaCloud');
+    const statBridge = document.getElementById('statBridge');
+    const statCmds = document.getElementById('statCmds');
     const statHealCount = document.getElementById('statHealCount');
     const statLastHeal = document.getElementById('statLastHeal');
     const statInterval = document.getElementById('statInterval');
@@ -708,25 +842,142 @@
     btnClose.addEventListener('click', () => window.sentinelApi.close());
     btnHideTray.addEventListener('click', () => window.sentinelApi.hideToTray());
 
-    // Settings Modal
+    // Password-Protected Settings & Control Modal
+    function showControlFeedback(msg, isOk = true) {
+      controlFeedback.textContent = msg;
+      controlFeedback.style.borderColor = isOk ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
+      controlFeedback.style.color = isOk ? '#6ee7b7' : '#fca5a5';
+      controlFeedback.classList.add('show');
+    }
+
     btnOpenSettings.addEventListener('click', () => {
-      settingsModal.classList.add('open');
-    });
-    btnCloseSettings.addEventListener('click', () => {
-      settingsModal.classList.remove('open');
+      inpAdminPassword.value = '';
+      pwdErrorMsg.style.display = 'none';
+      passwordModal.classList.add('open');
+      setTimeout(() => inpAdminPassword.focus(), 50);
     });
 
-    btnSaveSettings.addEventListener('click', () => {
+    btnCancelPassword.addEventListener('click', () => {
+      passwordModal.classList.remove('open');
+    });
+
+    async function attemptUnlockSettings() {
+      const pwd = inpAdminPassword.value;
+      const res = await window.sentinelApi.verifyPassword(pwd);
+      if (res && res.ok) {
+        sessionVerifiedPwd = pwd;
+        passwordModal.classList.remove('open');
+        controlFeedback.classList.remove('show');
+        settingsModal.classList.add('open');
+      } else {
+        pwdErrorMsg.style.display = 'block';
+        inpAdminPassword.select();
+      }
+    }
+
+    btnSubmitPassword.addEventListener('click', attemptUnlockSettings);
+    inpAdminPassword.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') attemptUnlockSettings();
+    });
+
+    btnCloseSettings.addEventListener('click', () => {
+      settingsModal.classList.remove('open');
+      sessionVerifiedPwd = '';
+      window.sentinelApi.lockSettings();
+    });
+
+    btnSaveSettings.addEventListener('click', async () => {
       const newSettings = {
         deviceIp: document.getElementById('inpDeviceIp').value.trim(),
         devicePort: parseInt(document.getElementById('inpDevicePort').value, 10) || 4370,
         deviceSerial: document.getElementById('inpDeviceSerial').value.trim(),
         cloudIp: document.getElementById('inpCloudIp').value.trim(),
+        bridgeEnabled: document.getElementById('chkBridgeEnabled').checked,
+        autoUpdateEnabled: document.getElementById('chkAutoUpdate').checked,
         autoStartWithWindows: document.getElementById('chkAutoStart').checked,
         minimizeToTray: document.getElementById('chkMinTray').checked
       };
-      window.sentinelApi.saveSettings(newSettings);
+      const res = await window.sentinelApi.saveSettings(newSettings, sessionVerifiedPwd);
+      if (res && res.ok === false) {
+        showControlFeedback(res.error || 'فشل الحفظ: كلمة المرور مطلوبة', false);
+        return;
+      }
       settingsModal.classList.remove('open');
+      sessionVerifiedPwd = '';
+      window.sentinelApi.lockSettings();
+    });
+
+    // Machine Control 4370 buttons
+    async function runControlAction(btn, label, fn) {
+      const orig = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '⏳ جاري التنفيذ...';
+      try {
+        const res = await fn();
+        const ok = Boolean(res?.ok || res?.success);
+        const msg = res?.message || res?.reason || (ok ? 'تم بنجاح' : 'تعذر التنفيذ');
+        showControlFeedback(msg, ok);
+      } catch (e) {
+        showControlFeedback(e.message, false);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = orig;
+      }
+    }
+
+    document.getElementById('btnTryPort80').addEventListener('click', function () {
+      const targetIp = document.getElementById('inpCloudIp').value.trim() || '169.58.214.20';
+      const targetPort = parseInt(document.getElementById('inpTargetCloudPort').value, 10) || 80;
+      runControlAction(this, 'تغيير المنفذ', () =>
+        window.sentinelApi.setCloudPort80(targetIp, targetPort, sessionVerifiedPwd)
+      );
+    });
+
+    document.getElementById('btnSyncTime').addEventListener('click', function () {
+      runControlAction(this, 'مزامنة الوقت', () => window.sentinelApi.syncTime());
+    });
+
+    document.getElementById('btnSyncUsers').addEventListener('click', function () {
+      runControlAction(this, 'مزامنة الموظفين', () => window.sentinelApi.syncUsers());
+    });
+
+    document.getElementById('btnRunCommands').addEventListener('click', function () {
+      runControlAction(this, 'تنفيذ أوامر السيرفر', async () => {
+        const res = await window.sentinelApi.runCommands();
+        return {
+          ok: Boolean(res?.ok),
+          message: res?.ok
+            ? (res.executed > 0 ? `تم تنفيذ ${res.succeeded}/${res.executed} أمر سحابي بنجاح` : 'لا توجد أوامر معلقة حالياً على السيرفر')
+            : (res?.reason || 'تعذر تنفيذ الأوامر')
+        };
+      });
+    });
+
+    document.getElementById('btnRebootDeviceInSettings').addEventListener('click', function () {
+      const target = {
+        deviceIp: document.getElementById('inpDeviceIp').value.trim(),
+        devicePort: parseInt(document.getElementById('inpDevicePort').value, 10) || 4370,
+        deviceSerial: document.getElementById('inpDeviceSerial').value.trim()
+      };
+      runControlAction(this, 'إعادة تشغيل الماكينة', () =>
+        window.sentinelApi.rebootDevice(target, sessionVerifiedPwd)
+      );
+    });
+
+    document.getElementById('btnClearLogs').addEventListener('click', function () {
+      if (!confirm('هل أنت متأكد من مسح سجل الحركات من ذاكرة ماكينة البصمة؟')) return;
+      runControlAction(this, 'مسح السجل', () => window.sentinelApi.clearLogs(sessionVerifiedPwd));
+    });
+
+    btnCheckUpdate.addEventListener('click', async () => {
+      btnCheckUpdate.disabled = true;
+      lblUpdateBtn.textContent = 'جاري الفحص...';
+      try {
+        await window.sentinelApi.checkUpdate();
+      } finally {
+        btnCheckUpdate.disabled = false;
+        lblUpdateBtn.textContent = 'فحص التحديثات';
+      }
     });
 
     // Actions
@@ -749,6 +1000,17 @@
       window.sentinelApi.runDiagnose();
     });
 
+    btnScanLan.addEventListener('click', async () => {
+      btnScanLan.disabled = true;
+      btnScanLan.innerHTML = '<span>⏳</span> جاري مسح الشبكة...';
+      try {
+        await window.sentinelApi.scanLan();
+      } finally {
+        btnScanLan.disabled = false;
+        btnScanLan.innerHTML = '<span>🔍</span><span>بحث تلقائي عن الماكينة</span>';
+      }
+    });
+
     // State Updates from IPC
     function updateUI(state) {
       if (!state) return;
@@ -766,19 +1028,49 @@
       // Cloud
       indicatorCloud.className = 'status-indicator ' + (state.cloud?.status || 'checking');
       msgCloud.textContent = state.cloud?.message || '—';
-      metaCloud.textContent = `الخادم: ${state.settings?.cloudIp || '169.58.214.20'}`;
+      metaCloud.textContent = `السيريال: ${state.settings?.deviceSerial || '—'} • ${state.settings?.cloudHost || 'pharmasystem.net'}`;
 
       // Stats
+      if (statBridge) {
+        if (state.bridge?.status === 'active') {
+          statBridge.textContent = `نشط (${state.bridgeSyncedCount || 0} بصمة)`;
+          statBridge.style.color = '#34d399';
+        } else if (state.bridge?.status === 'error') {
+          statBridge.textContent = 'متعذر مؤقتاً';
+          statBridge.style.color = '#f87171';
+        } else {
+          statBridge.textContent = 'استعداد';
+          statBridge.style.color = '#94a3b8';
+        }
+      }
+      if (appVersionBadge && state.appVersion) {
+        appVersionBadge.textContent = `v${state.appVersion}`;
+      }
+      const lblProxy = document.getElementById('lblAdmsProxyAddr');
+      if (lblProxy) {
+        const pInfo = state.admsProxy || {};
+        if (pInfo.active) {
+          const ipText = Array.isArray(pInfo.localIps) && pInfo.localIps[0] ? `${pInfo.localIps[0]}:${pInfo.port}` : `Port ${pInfo.port}`;
+          lblProxy.textContent = `نشط على (${ipText}) — يمرّر بيانات ADMS عبر HTTPS 443 بدون تقطيع من مزود الإنترنت${pInfo.forwardedCount ? ` (${pInfo.forwardedCount} طلب)` : ''}`;
+        } else {
+          lblProxy.textContent = 'في وضع الاستعداد';
+        }
+      }
+      if (statCmds) {
+        statCmds.textContent = state.commandsExecutedCount || 0;
+      }
       statHealCount.textContent = state.autoHealCount || 0;
       statLastHeal.textContent = state.lastHealAt || 'لم يحدث بعد';
       statInterval.textContent = `كل ${state.settings?.checkIntervalSec || 30} ثانية`;
 
-      // Inputs
-      if (state.settings) {
+      // Inputs (only update when settings modal is closed so typing isn't overwritten)
+      if (state.settings && !settingsModal.classList.contains('open')) {
         document.getElementById('inpDeviceIp').value = state.settings.deviceIp || '';
         document.getElementById('inpDevicePort').value = state.settings.devicePort || 4370;
         document.getElementById('inpDeviceSerial').value = state.settings.deviceSerial || '';
         document.getElementById('inpCloudIp').value = state.settings.cloudIp || '';
+        document.getElementById('chkBridgeEnabled').checked = state.settings.bridgeEnabled !== false;
+        document.getElementById('chkAutoUpdate').checked = state.settings.autoUpdateEnabled !== false;
         document.getElementById('chkAutoStart').checked = state.settings.autoStartWithWindows !== false;
         document.getElementById('chkMinTray').checked = state.settings.minimizeToTray !== false;
       }
