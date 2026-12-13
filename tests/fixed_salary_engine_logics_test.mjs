@@ -139,10 +139,9 @@ test('Logic 1 (fixed_full): full cycle pays monthlyBaseSalary, unpaid leaves ded
   assert.equal(res.lateDeduction, 0);
 });
 
-test('Logic 1 (fixed_full): in-progress cycle with mid-cycle hireDate accrues only accomplished workdays', () => {
-  const cycleDates = buildDateRange('2026-12-01', '2026-12-31');
-  // Hire date 2026-12-08 through today 2026-12-15:
-  // Dec 8 (Tue), 9 (Wed), 10 (Thu), 11 (Fri = rest), 12 (Sat), 13 (Sun), 14 (Mon), 15 (Tue) => 7 workdays
+test('Logic 1 (fixed_full): in-progress cycle with mid-cycle hireDate accrues all elapsed calendar days pro-rata', () => {
+  const cycleDates = buildDateRange('2026-12-01', '2026-12-31'); // 31 calendar days
+  // Hire date 2026-12-08 through today 2026-12-15: 8 elapsed calendar days (Dec 8..15 incl. Friday Dec 11)
   const emp = makeFixedEmp({
     hireDate: '2026-12-08',
     fixedSalaryConfig: {
@@ -163,8 +162,9 @@ test('Logic 1 (fixed_full): in-progress cycle with mid-cycle hireDate accrues on
   });
 
   assert.equal(res.completedCycle, false);
-  assert.equal(res.accomplishedWorkDaysCount, 7);
-  assert.equal(res.baseEarnings, 1400); // 7 * 200
+  assert.equal(res.accomplishedWorkDaysCount, 8);
+  assert.equal(res.cycleTotalDaysCount, 31);
+  assert.equal(res.baseEarnings, 1341.94); // round2(5200 * 8 / 31)
 });
 
 test('Completed 28-day Feb (24 workdays) & 31-day Dec (27 workdays) in Logic 2 & 3 anchor baseEarnings at monthlyBaseSalary', () => {

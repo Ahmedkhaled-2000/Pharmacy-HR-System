@@ -9,7 +9,7 @@ const agent = new https.Agent({ rejectUnauthorized: false });
 
 function fetchState() {
   return new Promise((resolve, reject) => {
-    https.get('https://169-58-214-20.sslip.io/api/settings', { agent }, (res) => {
+    https.get('https://pharmasystem.net/api/settings', { agent }, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {

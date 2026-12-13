@@ -10,10 +10,11 @@ const userHome = isNewVps ? '/home/admin' : '/home/ubuntu';
 
 console.log('📦 [1/6] Checking frontend production bundle...');
 const distIndex = 'dist/index.html';
-const isDistFresh = fs.existsSync(distIndex) && (Date.now() - fs.statSync(distIndex).mtimeMs < 10 * 60 * 1000);
+const skipBuild = process.env.SKIP_BUILD === '1';
+const isDistFresh = fs.existsSync(distIndex) && (skipBuild || (Date.now() - fs.statSync(distIndex).mtimeMs < 10 * 60 * 1000));
 if (!isDistFresh) {
-  console.log('Building frontend production bundle (npm run build)...');
-  execSync('npm run build', { stdio: 'inherit' });
+  console.log('Building frontend production bundle (vite build)...');
+  execSync('node ./node_modules/vite/bin/vite.js build', { stdio: 'inherit' });
 } else {
   console.log('Fresh build found in dist/ (skipping redundant build).');
 }

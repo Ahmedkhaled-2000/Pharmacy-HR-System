@@ -40,7 +40,7 @@ console.log('🧪 Running Android Link & Leaves/Payroll Comprehensive Test Suite
   assert.equal(defCfg.version, '1.2.81');
   assert.equal(defCfg.build, 63);
   assert.equal(defCfg.fileSizeLabel, '149.94 ميجابايت');
-  assert.equal(defCfg.downloadUrl, 'https://169-58-214-20.sslip.io/downloads/pharmacy-employee-portal.apk');
+  assert.equal(defCfg.downloadUrl, 'https://pharmasystem.net/downloads/pharmacy-employee-portal.apk');
 
   const customCfg = getAndroidReleaseConfig({
     androidAppRelease: {

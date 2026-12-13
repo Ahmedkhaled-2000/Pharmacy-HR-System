@@ -97,8 +97,9 @@ test('Contract 1: buildEmployeeTimelineData exposes rosterInfo, rosterIntervals,
   assert.notEqual(ph1Row.rosterComplianceStatus, 'compliant');
 
   const ph2Row = buildEmployeeTimelineData(ph2, shifts, [], targetDate, branch, simList, null, state);
-  assert.ok(ph2Row.carryOverSegments.length === 1, 'ph2 should have carry-over segment from prev day');
-  assert.ok(ph2Row.segments.some((seg) => seg.isCarryOverFromPrevDay), 'segments should include carry-over');
+  assert.equal(ph2Row.carryOverSegments.length, 0, 'Single-day shift ownership must NOT inject prev-day carryOverSegments');
+  assert.ok(!ph2Row.segments.some((seg) => seg.isCarryOverFromPrevDay), 'segments must not include prev-day carry-over');
+  assert.equal(ph2Row.prevDayCarryOverEndTime, '02:00', 'prevDayCarryOverEndTime should quietly retain prev-day exit time');
   assert.equal(ph2Row.firstPunch, '16:00', 'firstPunch must remain today shift start');
   assert.equal(ph2Row.lastPunch, '23:59', 'lastPunch must remain today shift end');
 });
@@ -130,8 +131,9 @@ test('Contract 3: exportBranchTimelineExcel builds 3 valid ExcelJS sheets with B
   const ph1 = { id: 'ph1', code: 'P01', name: 'د. سارة', jobTitle: 'صيدلي', branchId: 'b1', hourlyRate: 50 };
   const ph2 = { id: 'ph2', code: 'P02', name: 'د. علي', jobTitle: 'صيدلي أول', branchId: 'b1', hourlyRate: 60 };
   const del1 = { id: 'del1', code: 'D01', name: 'كريم دليفري', jobTitle: 'دليفري', branchId: 'b1', hourlyRate: 30 };
+  const offPrevEmp = { id: 'off_prev', code: 'A01', name: 'محمد عادل (راحة اليوم)', jobTitle: 'مساعد صيدلي', branchId: 'b1', hourlyRate: 35 };
 
-  const employees = [mgr, ph1, ph2, del1];
+  const employees = [mgr, ph1, ph2, del1, offPrevEmp];
   const rosters = [
     {
       id: 'r_ph1',
@@ -147,19 +149,20 @@ test('Contract 3: exportBranchTimelineExcel builds 3 valid ExcelJS sheets with B
       branchId: 'b1',
       month: '2026-11',
       status: 'approved',
-      schedule: { '2026-11-15': { type: 'shift', start: '16:00', end: '23:59' } }
+      schedule: { '2026-11-15': { type: 'shift', start: '16:00', end: '02:00' } }
     }
   ];
   const state = { employees, branches: [branch], rosters, orgSettings: { name: 'صيدليات النخبة' } };
 
   // Hours 08:00..09:59 have ONLY mgr + del1 (pharmacist gap = 2 hours!)
-  // Hours 16:00..18:00 have ph1 + ph2 overlap (16:00..18:00 = 2h, ph1 out at 18:00, wait ph1 scheduled 10:00-18:00, let's make ph1 stay until 19:00 with ot=1 -> unplanned!)
+  // ph2 works overnight 16:00 -> 02:00 on targetDate (so 00:00..02:00 wraps onto same day in Excel as '↪ ليلي')
+  // offPrevEmp had overnight yesterday ending 08:42 today, did NOT punch in today -> 0 attendance on today's sheet
   const shifts = [
     { id: 's_mgr', employeeId: 'mgr1', branchId: 'b1', date: targetDate, timeIn: '08:00', timeOut: '17:00', overtimeHours: 1 },
     { id: 's_del', employeeId: 'del1', branchId: 'b1', date: targetDate, timeIn: '08:00', timeOut: '17:00', overtimeHours: 0 },
     { id: 's_ph1', employeeId: 'ph1', branchId: 'b1', date: targetDate, timeIn: '10:00', timeOut: '19:30', overtimeHours: 1.5 },
-    { id: 's_ph2', employeeId: 'ph2', branchId: 'b1', date: targetDate, timeIn: '16:00', timeOut: '23:59', overtimeHours: 0 },
-    { id: 's_ph2_prev', employeeId: 'ph2', branchId: 'b1', date: '2026-11-14', timeIn: '19:00', timeOut: '02:00', overtimeHours: 0 }
+    { id: 's_ph2', employeeId: 'ph2', branchId: 'b1', date: targetDate, timeIn: '16:00', timeOut: '02:00', overtimeHours: 0 },
+    { id: 's_off_prev', employeeId: 'off_prev', branchId: 'b1', date: '2026-11-14', timeIn: '19:00', timeOut: '08:42', overtimeHours: 0 }
   ];
 
   const opHours = getBranchOperatingHours(branch);
@@ -220,7 +223,8 @@ test('Contract 3: exportBranchTimelineExcel builds 3 valid ExcelJS sheets with B
   assert.ok(ganttText.includes('عجز صيادلة') || ganttText.includes('بدون صيدلي'), 'Sheet 1 KPI must report pharmacist gap count');
   assert.ok(ganttText.includes('مستثنى'), 'Sheet 1 must show Branch Manager exemption');
   assert.ok(ganttText.includes('10:00 - 18:00'), 'Sheet 1 must include roster scheduled window');
-  assert.ok(ganttText.includes('◀ ليلي'), 'Sheet 1 must render overnight carry-over cell from prev day');
+  assert.ok(ganttText.includes('↪ ليلي'), 'Sheet 1 must render same-day overnight wrap-around cell on 00:00 side');
+  assert.ok(!ganttText.includes('◀ ليلي'), 'Sheet 1 must not inject prev-day carry-over bars');
 
   // Verify Sheet 2 only lists the 1 same-role overlap case (ph1 with ph2), NOT mgr1 or del1
   let overlapText = '';
@@ -292,10 +296,72 @@ test('Contract 4: Brief (<15m) prev-day carry-over does not inflate 00:00 densit
   const e2Row = buildEmployeeTimelineData(emp2, shifts, rosters, targetDate, branch, simList, null, { rosters, employees, branches: [branch] });
 
   assert.equal(e2Row.firstPunch, '12:00');
-  assert.equal(e2Row.carryOverEndTime, '00:10');
+  assert.equal(e2Row.carryOverSegments.length, 0);
+  assert.equal(e2Row.prevDayCarryOverEndTime, '00:10');
   const carrySeg = e2Row.segments.find((s) => s.isCarryOverFromPrevDay);
   const todaySeg = e2Row.segments.find((s) => !s.isCarryOverFromPrevDay);
-  assert.ok(carrySeg && todaySeg, 'e2Row must expose both carry-over and today segments');
-  assert.equal(carrySeg.simultaneousOvertime, null, 'Carry-over segment must NOT inherit today simultaneousOvertime flag');
-  assert.ok(todaySeg.simultaneousOvertime, 'Today overlapping shift segment must retain simultaneousOvertime metadata');
+  assert.equal(carrySeg, undefined, 'Carry-over segment must NOT render on targetDate');
+  assert.ok(todaySeg && todaySeg.simultaneousOvertime, 'Today overlapping shift segment must retain simultaneousOvertime metadata');
+});
+
+test('Contract 5: BranchAttendanceTimelineModule & BranchTimelineGantt render single-line amber wrap without purple bars', async () => {
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { createServer } = await import('vite');
+
+  const vite = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    appType: 'custom',
+    logLevel: 'silent'
+  });
+
+  try {
+    const { default: BranchAttendanceTimelineModule } = await vite.ssrLoadModule(
+      '/src/components/branches/BranchAttendanceTimelineModule.jsx'
+    );
+    const { default: BranchTimelineGantt } = await vite.ssrLoadModule(
+      '/src/components/branches/BranchTimelineGantt.jsx'
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(BranchAttendanceTimelineModule, {
+        state: {
+          branches: [branch],
+          employees: [
+            { id: 'ph1', code: '102', name: 'د. سارة', jobTitle: 'صيدلي', branchId: 'b1' }
+          ],
+          shifts: [
+            { id: 's1', employeeId: 'ph1', branchId: 'b1', date: targetDate, timeIn: '18:04', timeOut: '08:42' }
+          ],
+          rosters: []
+        },
+        onSwitchSubTab: () => {},
+        showToast: () => {}
+      })
+    );
+    assert.ok(html.includes('متابعة البصمات اليومية'), 'Rendered markup must include page heading');
+
+    const nightRow = buildEmployeeTimelineData(
+      { id: 'ph1', code: '102', name: 'د. سارة', jobTitle: 'صيدلي', branchId: 'b1' },
+      [{ id: 's1', employeeId: 'ph1', branchId: 'b1', date: targetDate, timeIn: '18:04', timeOut: '08:42' }],
+      [],
+      targetDate,
+      branch,
+      [],
+      null,
+      {}
+    );
+    const ganttHtml = renderToStaticMarkup(
+      React.createElement(BranchTimelineGantt, {
+        timelineRows: [nightRow],
+        timeDirection: 'rtl'
+      })
+    );
+    assert.ok(ganttHtml.includes('height:38px'), 'Single-line row height must be 38px');
+    assert.ok(ganttHtml.includes('↪ بعد منتصف الليل'), 'Post-midnight wrap-around must render on same-day 00:00 side');
+    assert.ok(!ganttHtml.includes('#6366f1') && !ganttHtml.includes('6366f1') && !ganttHtml.includes('4338ca'), 'Zero purple bars allowed in BranchTimelineGantt');
+  } finally {
+    await vite.close();
+  }
 });

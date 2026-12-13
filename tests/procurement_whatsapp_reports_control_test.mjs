@@ -453,14 +453,14 @@ let passed = 0;
   assert.equal(ctlMod.sanitizePublicBaseUrl('http://localhost:5000', ''), '');
   assert.equal(ctlMod.sanitizePublicBaseUrl('http://127.0.0.1:5000', ''), '');
   assert.equal(ctlMod.sanitizePublicBaseUrl('http://172.18.0.4:5000', ''), '');
-  assert.equal(ctlMod.sanitizePublicBaseUrl('http://169-58-214-20.sslip.io/', ''), 'https://169-58-214-20.sslip.io');
+  assert.equal(ctlMod.sanitizePublicBaseUrl('http://pharmasystem.net/', ''), 'https://pharmasystem.net');
 
   const resolvedFromInternalReq = await ctlMod.resolvePublicAppBaseUrl(null, {
     protocol: 'http',
     headers: { host: 'hr-backend-server:5000' },
     get: () => 'hr-backend-server:5000'
   });
-  assert.equal(resolvedFromInternalReq, 'https://169-58-214-20.sslip.io');
+  assert.equal(resolvedFromInternalReq, 'https://pharmasystem.net');
 
   const mockTokenDb = {
     query: async () => ({ rows: [] })
@@ -472,9 +472,9 @@ let passed = 0;
     },
     baseUrl: 'http://hr-backend-server:5000'
   });
-  assert.ok(tokMeta.batchPortalUrl.startsWith('https://169-58-214-20.sslip.io/api/outstock/wa-action/view/'));
+  assert.ok(tokMeta.batchPortalUrl.startsWith('https://pharmasystem.net/api/outstock/wa-action/view/'));
   assert.ok(!tokMeta.batchPortalUrl.includes('hr-backend-server'));
-  assert.ok(tokMeta.actionLinksMap.it1.startsWith('https://169-58-214-20.sslip.io/api/outstock/wa-action/view/'));
+  assert.ok(tokMeta.actionLinksMap.it1.startsWith('https://pharmasystem.net/api/outstock/wa-action/view/'));
   console.log('✅ Test 11 Passed: Public URL resolver blocks internal Docker hosts & emits HTTPS action links');
   passed++;
 }

@@ -1,26 +1,26 @@
 async function check() {
   try {
-    const resHealth = await fetch('https://169-58-214-20.sslip.io/api/health');
+    const resHealth = await fetch('https://pharmasystem.net/api/health');
     const healthJson = await resHealth.json();
-    const resHtml = await fetch('https://169-58-214-20.sslip.io/');
+    const resHtml = await fetch('https://pharmasystem.net/');
     const htmlText = await resHtml.text();
     const match = htmlText.match(/assets\/index-[^"]*/);
-    console.log('✅ New VPS (169.58.214.20):', {
+    console.log('✅ Primary Domain (pharmasystem.net):', {
       apiHealth: healthJson,
       activeBundle: match ? match[0] : 'unknown'
     });
   } catch (e) {
-    console.error('❌ New VPS error:', e.message);
+    console.error('❌ Primary Domain error:', e.message);
   }
 
   try {
-    const resHealthHttp = await fetch('http://169.58.214.20:5000/api/health');
-    const healthHttpJson = await resHealthHttp.json();
-    console.log('✅ New VPS Direct Port 5000:', {
-      apiHealth: healthHttpJson
+    const resTemp = await fetch('https://169-58-214-20.sslip.io/api/health');
+    const tempJson = await resTemp.json();
+    console.log('✅ Transition Domain API (sslip.io):', {
+      apiHealth: tempJson
     });
   } catch (e) {
-    console.error('❌ Direct Port 5000 error:', e.message);
+    console.error('❌ Transition Domain API error:', e.message);
   }
 }
 

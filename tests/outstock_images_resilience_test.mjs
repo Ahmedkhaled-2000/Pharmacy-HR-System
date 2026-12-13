@@ -99,7 +99,7 @@ describe('Outstock Images Resilience & Normalization Engine', () => {
   it('rejects virtual API links and prevents overwriting images with relative URLs', () => {
     const virtualLink1 = '/api/outstock/order-items/item_1794939571152_lqvko0/image';
     const virtualLink2 = '/api/outstock/orders/ord_123/image';
-    const virtualLink3 = 'https://169-58-214-20.sslip.io/api/outstock/order-items/item_abc/image';
+    const virtualLink3 = 'https://pharmasystem.net/api/outstock/order-items/item_abc/image';
 
     assert.equal(isOutstockVirtualImageUrl(virtualLink1), true);
     assert.equal(isOutstockVirtualImageUrl(virtualLink2), true);

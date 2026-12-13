@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
+const crypto = require('crypto');
 const os = require('os');
 
 const rootDir = path.resolve(__dirname, '..');
@@ -10,13 +11,18 @@ const outputDir = path.join(rootDir, 'dist', 'Pharma_Sentinel_Portable');
 const desktopDir = path.join(os.homedir(), 'Desktop');
 const zipFileDesktop = path.join(desktopDir, 'Pharma_Sentinel_Portable.zip');
 
-console.log('1. Preparing standalone distribution directory...');
-if (fs.existsSync(outputDir)) {
-  fs.rmSync(outputDir, { recursive: true, force: true });
-}
-fs.mkdirSync(outputDir, { recursive: true });
+const otaOnly = process.argv.includes('--ota-only');
 
-console.log('2. Copying Electron runtime binary assets...');
+if (!otaOnly) {
+  console.log('1. Preparing standalone distribution directory...');
+  if (fs.existsSync(outputDir)) {
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  }
+  fs.mkdirSync(outputDir, { recursive: true });
+}
+
+if (!otaOnly) {
+  console.log('2. Copying Electron runtime binary assets...');
 // Copy all files from electron/dist
 function copyRecursive(src, dest) {
   const stat = fs.statSync(src);
@@ -117,26 +123,82 @@ const readme = `🏛️ برنامج حارس ماكينات البصمة الت
    عند الضغط على علامة (X)، يصغر البرنامج بجوار الساعة ويظل يعمل في صمت دون مضايقة الكاشير.
 `;
 fs.writeFileSync(path.join(outputDir, 'اقرأني_دليل_الاستخدام.txt'), readme, 'utf8');
+}
 
-console.log('5. Compressing into standalone ZIP archive...');
-const zipScript = `
-$src = "${outputDir.replace(/\\/g, '\\\\')}"
-$zip = "${zipFileDesktop.replace(/\\/g, '\\\\')}"
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($src, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-`;
-
-const psTmp = path.join(rootDir, 'temp_zip.ps1');
-fs.writeFileSync(psTmp, zipScript, 'utf8');
-execSync(`powershell -ExecutionPolicy Bypass -File "${psTmp}"`);
-if (fs.existsSync(psTmp)) fs.unlinkSync(psTmp);
-
-// Also copy to public/downloads and dist/downloads
 const pubDownloads = path.join(rootDir, 'public', 'downloads');
 const distDownloads = path.join(rootDir, 'dist', 'downloads');
 if (!fs.existsSync(pubDownloads)) fs.mkdirSync(pubDownloads, { recursive: true });
 if (!fs.existsSync(distDownloads)) fs.mkdirSync(distDownloads, { recursive: true });
+
+// Always generate OTA Auto-Update manifests (sentinel-app-bundle.json & sentinel-version.json) first
+console.log('Generating OTA auto-update manifests (sentinel-app-bundle.json & sentinel-version.json)...');
+const appPkg = JSON.parse(fs.readFileSync(path.join(sourceAppDir, 'package.json'), 'utf8'));
+const bundleFiles = {};
+const skipDirs = new Set(['node_modules', '.git']);
+const skipFiles = new Set(['sentinel-settings.json', 'sentinel-bridge-state.json']);
+
+function collectBundleFiles(dir, relBase = '') {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      if (!skipDirs.has(entry.name)) collectBundleFiles(full, rel);
+    } else if (entry.isFile() && !skipFiles.has(entry.name)) {
+      const buf = fs.readFileSync(full);
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      bundleFiles[rel] = { sha256, contentBase64: buf.toString('base64') };
+    }
+  }
+}
+collectBundleFiles(sourceAppDir);
+
+const bundleHashParts = Object.keys(bundleFiles).sort().map((rel) => `${rel}:${bundleFiles[rel].sha256}`);
+const bundleHash = crypto.createHash('sha256').update(bundleHashParts.join('\n'), 'utf8').digest('hex');
+const releasedAt = new Date().toISOString();
+
+const bundlePayload = {
+  version: appPkg.version,
+  bundleHash,
+  releasedAt,
+  files: bundleFiles
+};
+
+const versionPayload = {
+  version: appPkg.version,
+  bundleHash,
+  releasedAt,
+  bundleUrl: '/downloads/sentinel-app-bundle.json'
+};
+
+for (const dir of [pubDownloads, distDownloads]) {
+  fs.writeFileSync(path.join(dir, 'sentinel-app-bundle.json'), JSON.stringify(bundlePayload), 'utf8');
+  fs.writeFileSync(path.join(dir, 'sentinel-version.json'), JSON.stringify(versionPayload, null, 2), 'utf8');
+}
+console.log(`✅ OTA manifests ready: v${appPkg.version} (${Object.keys(bundleFiles).length} files, hash ${bundleHash.slice(0, 12)})`);
+
+if (process.argv.includes('--ota-only')) {
+  process.exit(0);
+}
+
+console.log('5. Compressing into standalone ZIP archive...');
+if (fs.existsSync(zipFileDesktop)) {
+  fs.unlinkSync(zipFileDesktop);
+}
+try {
+  execSync(`tar -a -cf "${zipFileDesktop}" -C "${outputDir}" .`, { stdio: 'inherit' });
+} catch {
+  const zipScript = `
+$src = "${outputDir.replace(/\\/g, '\\\\')}"
+$zip = "${zipFileDesktop.replace(/\\/g, '\\\\')}"
+if (Test-Path $zip) { Remove-Item $zip -Force }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory($src, $zip, [System.IO.Compression.CompressionLevel]::Fastest, $false)
+`;
+  const psTmp = path.join(rootDir, 'temp_zip.ps1');
+  fs.writeFileSync(psTmp, zipScript, 'utf8');
+  execSync(`powershell -ExecutionPolicy Bypass -File "${psTmp}"`);
+  if (fs.existsSync(psTmp)) fs.unlinkSync(psTmp);
+}
 
 fs.copyFileSync(zipFileDesktop, path.join(pubDownloads, 'Pharma_Sentinel_Portable.zip'));
 fs.copyFileSync(zipFileDesktop, path.join(distDownloads, 'Pharma_Sentinel_Portable.zip'));

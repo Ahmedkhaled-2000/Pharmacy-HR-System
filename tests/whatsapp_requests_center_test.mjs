@@ -126,11 +126,11 @@ await test('4. Live template rendering replaces all variables cleanly across req
       sampleRequest: sample,
       orgSettings: { orgName: 'صيدليات الأمل' },
       interactiveControl: cfg.interactiveControl,
-      systemOrigin: 'https://pharmacore.site'
+      systemOrigin: 'https://pharmasystem.net'
     });
     assert.ok(!/\{[^{}]+\}/.test(rendered), `Unreplaced template token found for ${key}: ${rendered}`);
     assert.ok(rendered.includes('#1042'), `Missing shortCode for ${key}`);
-    assert.ok(rendered.includes('https://pharmacore.site/api/wa-action/view/a/'), `Missing approve link for ${key}`);
+    assert.ok(rendered.includes('https://pharmasystem.net/api/wa-action/view/a/'), `Missing approve link for ${key}`);
   }
 });
 

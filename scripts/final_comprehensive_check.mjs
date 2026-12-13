@@ -1,8 +1,8 @@
 import fs from 'fs';
 
 const servers = [
-  { name: 'Primary VPS Direct API (169.58.214.20:5000)', url: 'http://169.58.214.20:5000/api' },
-  { name: 'Primary VPS HTTPS Domain (169-58-214-20.sslip.io)', url: 'https://169-58-214-20.sslip.io/api' }
+  { name: 'Primary Domain HTTPS (pharmasystem.net)', url: 'https://pharmasystem.net/api' },
+  { name: 'Transition Domain HTTPS (169-58-214-20.sslip.io)', url: 'https://169-58-214-20.sslip.io/api' }
 ];
 
 async function checkServer(s) {

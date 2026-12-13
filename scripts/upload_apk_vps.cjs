@@ -21,5 +21,5 @@ const remoteCmd = [
 const output = execSync(`ssh -i ${sshKey} -o StrictHostKeyChecking=no ${host} "${remoteCmd}"`).toString();
 console.log(output);
 console.log('✅ Android APK uploaded & available at:');
-console.log('   - https://169-58-214-20.sslip.io/downloads/app-release.apk');
-console.log('   - https://169-58-214-20.sslip.io/downloads/pharmacy-employee-portal.apk');
+console.log('   - https://pharmasystem.net/downloads/app-release.apk');
+console.log('   - https://pharmasystem.net/downloads/pharmacy-employee-portal.apk');

@@ -16,24 +16,46 @@ const CONFIG = {
   deviceIp: process.env.BIOMETRIC_IP || '192.168.1.220',
   devicePort: parseInt(process.env.BIOMETRIC_PORT || '4370', 10),
   deviceSerial: process.env.BIOMETRIC_SN || 'EUF7242701598',
-  cloudServerHost: '169-58-214-20.sslip.io',
+  cloudServerHost: 'pharmasystem.net',
   cloudServerIp: '169.58.214.20',
   cloudServerPort: 443,
-  checkIntervalMs: 60 * 1000, // كل دقيقة
-  consecutiveOfflineThreshold: 3 // 3 دقائق قبل الإنعاش التلقائي
+  checkIntervalMs: 30 * 1000, // كل 30 ثانية
+  consecutiveOfflineThreshold: 2,
+  healCooldownMs: 5 * 60 * 1000,
+  maxConsecutiveHeals: 3,
+  circuitBreakerPauseMs: 30 * 60 * 1000
 };
 
 let offlineStreak = 0;
+let wasInternetDown = false;
+let lastPublicIp = null;
+let lastHealAtMs = 0;
+let consecutiveHeals = 0;
+let circuitBreakerUntilMs = 0;
 
-// فحص الاتصال بالإنترنت الخارجي
-function checkInternet() {
+function fetchHttpsJson(url, timeout = 4500) {
   return new Promise((resolve) => {
-    const req = https.get(`https://${CONFIG.cloudServerHost}/api/developer/health/telemetry`, { timeout: 4000, rejectUnauthorized: false }, (res) => {
-      resolve(res.statusCode >= 200 && res.statusCode < 500);
+    const req = https.get(url, { timeout, rejectUnauthorized: false }, (res) => {
+      let raw = '';
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(raw); } catch {}
+        resolve({ statusCode: res.statusCode, json });
+      });
     });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve({ statusCode: 0, json: null }));
+    req.on('timeout', () => { req.destroy(); resolve({ statusCode: 0, json: null }); });
   });
+}
+
+// فحص الاتصال بالإنترنت الخارجي ومعرفة IP الفرع الحالي
+async function checkInternet() {
+  const res = await fetchHttpsJson(`https://${CONFIG.cloudServerHost}/api/ping`);
+  if (res.statusCode === 200 && res.json?.status === 'ok') {
+    return { ok: true, clientIp: res.json.clientIp || null };
+  }
+  return { ok: false, clientIp: null };
 }
 
 // فحص وجود ماكينة البصمة على الشبكة المحلية
@@ -55,15 +77,13 @@ function probeLocalDevice(ip, port) {
   });
 }
 
-// فحص حالة الماكينة على السيرفر السحابي
-function checkCloudDeviceStatus(sn) {
-  return new Promise((resolve) => {
-    const req = http.get(`http://${CONFIG.cloudServerIp}:5000/iclock/cdata?SN=${sn}`, { timeout: 4000 }, (res) => {
-      resolve(true);
-    });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
-  });
+// فحص حالة الماكينة الفعلية على السيرفر السحابي دون نبض وهمي
+async function checkCloudDeviceStatus(sn) {
+  const res = await fetchHttpsJson(`https://${CONFIG.cloudServerHost}/api/biometrics/devices/${encodeURIComponent(sn)}/heartbeat-status`);
+  if (res.statusCode === 200 && res.json?.success) {
+    return { reachedServer: true, hardwareOnline: Boolean(res.json.hardwareOnline), seconds: res.json.secondsSinceHardwareHeartbeat };
+  }
+  return { reachedServer: false, hardwareOnline: false, seconds: null };
 }
 
 function inChecksum(buffer) {
@@ -235,12 +255,19 @@ async function sendZkSoftReboot(ip, port = 4370) {
 }
 
 async function runHealthCycle() {
-  const isInternetUp = await checkInternet();
-  if (!isInternetUp) {
+  const now = Date.now();
+  const netState = await checkInternet();
+  if (!netState.ok) {
     console.log(`[${new Date().toLocaleTimeString('ar-EG')}] 🔴 الإنترنت منقطع حالياً في الفرع (انتظار عودة الخدمة...)`);
+    wasInternetDown = true;
     offlineStreak = 0;
     return;
   }
+
+  const internetRecovered = wasInternetDown;
+  wasInternetDown = false;
+  const ipChanged = Boolean(lastPublicIp && netState.clientIp && lastPublicIp !== netState.clientIp);
+  if (netState.clientIp) lastPublicIp = netState.clientIp;
 
   const isLocalUp = await probeLocalDevice(CONFIG.deviceIp, CONFIG.devicePort);
   if (!isLocalUp) {
@@ -248,9 +275,35 @@ async function runHealthCycle() {
     return;
   }
 
-  // إذا كان الإنترنت يعمل محلياً، نفحص هل الماكينة متصلة بالسيرفر
-  console.log(`[${new Date().toLocaleTimeString('ar-EG')}] 🟢 الإنترنت والشبكة المحلية بحالة ممتازة.`);
-  // في حال رغبة الإنعاش عند تجمد الماكينة
+  const cloudState = await checkCloudDeviceStatus(CONFIG.deviceSerial);
+  if (!cloudState.reachedServer) {
+    console.log(`[${new Date().toLocaleTimeString('ar-EG')}] ⚠️ تعذر الاستعلام عن حالة الماكينة من السيرفر حالياً.`);
+    return;
+  }
+
+  if (cloudState.hardwareOnline) {
+    offlineStreak = 0;
+    consecutiveHeals = 0;
+    circuitBreakerUntilMs = 0;
+    console.log(`[${new Date().toLocaleTimeString('ar-EG')}] 🟢 الإنترنت والماكينة والسيرفر بحالة ممتازة (آخر نبض منذ ${cloudState.seconds ?? 0} ث).`);
+    return;
+  }
+
+  offlineStreak++;
+  const immediate = (internetRecovered || ipChanged) && (cloudState.seconds === null || cloudState.seconds >= 90);
+  if (immediate || offlineStreak >= CONFIG.consecutiveOfflineThreshold) {
+    if (circuitBreakerUntilMs > now) return;
+    if (lastHealAtMs > 0 && (now - lastHealAtMs) < CONFIG.healCooldownMs) return;
+    if (consecutiveHeals >= CONFIG.maxConsecutiveHeals) {
+      circuitBreakerUntilMs = now + CONFIG.circuitBreakerPauseMs;
+      console.warn(`[${new Date().toLocaleTimeString('ar-EG')}] ⛔ إيقاف مؤقت للإنعاش (30 د) بعد 3 محاولات دون استجابة الماكينة على السحاب — تأكد من منفذ 80 بالماكينة.`);
+      return;
+    }
+    lastHealAtMs = now;
+    consecutiveHeals++;
+    console.log(`[${new Date().toLocaleTimeString('ar-EG')}] ⚡ بدء إنعاش الماكينة (${consecutiveHeals}/${CONFIG.maxConsecutiveHeals})...`);
+    await sendZkSoftReboot(CONFIG.deviceIp, CONFIG.devicePort);
+  }
 }
 
 console.log('🛡️ تم بدء تشغيل حارس البصمة التلقائي للفرع (Branch Biometric Sentinel)');
